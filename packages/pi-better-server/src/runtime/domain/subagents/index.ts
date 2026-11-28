@@ -214,6 +214,7 @@ import {
     blankCatalogSelector,
     hasCatalogSelector,
     loadSharedLaunchSnapshot,
+    readConsoleCatalog,
     noteCatalogHost,
     prepareCatalogJob,
     catalogDefaultNote,
@@ -254,7 +255,6 @@ import {
     type WorkerOperationsHost,
 } from "./worker-waits.ts";
 import { defaultUserRoot, type CatalogSnapshot } from "./catalog-store.ts";
-import { inspectCatalog } from "./catalog-resolver.ts";
 import { restrictContextFilesToWorktree } from "./shared-worktree-context.ts";
 import { noteCatalogHostContext, closeCatalogHost } from "./catalog-host-admission.ts";
 
@@ -4590,12 +4590,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         request.reply((async () => {
             const host = catalogHostFrom(request.ctx);
             if (request.personal) host.projectTrusted = false;
-            const snapshot = await loadSharedLaunchSnapshot(host);
-            return [...snapshot.roles.values(), ...snapshot.agents.values()].map(entry => ({
-                ...inspectCatalog(snapshot, entry.id), name: entry.id, source: entry.kind === "role" ? "Roles" : "Named Agents",
-                sessionSettings: snapshot.sessionSettings?.[entry.id], savedSettings: snapshot.savedSettings?.[entry.id],
-                preferenceSources: snapshot.preferenceSources?.[entry.id],
-            }));
+            return readConsoleCatalog(host);
         })());
     });
     const registerSettings = () => {

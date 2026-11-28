@@ -6,7 +6,7 @@
  * extensions, and it does not read task prose for model choices.
  */
 import { describeDefaultLaunchCapabilities, formatModelEffort, LEGACY_CAPABILITY_CONTROLS } from "./agent-inspection.domain.mjs";
-import { resolveSelection } from "./catalog-resolver.domain.mjs";
+import { inspectCatalog, resolveSelection } from "./catalog-resolver.domain.mjs";
 import { defaultUserRoot, loadCatalog } from "./catalog-store.domain.mjs";
 import { loadConfig } from "./config.domain.mjs";
 import { assessCatalog, launchParameters, resolveModel, } from "./model-resolution.domain.mjs";
@@ -67,6 +67,20 @@ export async function loadSharedLaunchSnapshot(host) {
     const remote = await openSharedCatalog(host.cwd, host.userRoot, "catalog-launch", host.projectTrusted);
     try {
         return await remote.get(host.getSessionSettings?.() ?? host.sessionSettings);
+    }
+    finally {
+        remote.close();
+    }
+}
+export async function readConsoleCatalog(host) {
+    const remote = await openSharedCatalog(host.cwd, host.userRoot, "console", host.projectTrusted, undefined, undefined, true);
+    try {
+        const snapshot = await remote.get(host.getSessionSettings?.() ?? host.sessionSettings);
+        return [...snapshot.roles.values(), ...snapshot.agents.values()].map(entry => ({
+            ...inspectCatalog(snapshot, entry.id), name: entry.id, source: entry.kind === "role" ? "Roles" : "Named Agents",
+            sessionSettings: snapshot.sessionSettings?.[entry.id], savedSettings: snapshot.savedSettings?.[entry.id],
+            preferenceSources: snapshot.preferenceSources?.[entry.id],
+        }));
     }
     finally {
         remote.close();

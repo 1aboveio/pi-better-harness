@@ -81,11 +81,10 @@ import { assertThinkingLevel, parseModelThinking } from "./thinking.domain.mjs";
 import { absolutizeSkillPaths, configuredSkillExposure, describeSkillExposure, normalizeSkillExposure, resolveSkillExposure, skillLaunchArgs, } from "./skills.domain.mjs";
 import { createAgentOperations } from "./agent-operations.domain.mjs";
 import { createAgentSessionSettings } from "./agent-session-settings.domain.mjs";
-import { clarifyCatalogRequest, createLaunchEnricher, blankCatalogSelector, hasCatalogSelector, loadSharedLaunchSnapshot, noteCatalogHost, prepareCatalogJob, catalogDefaultNote, tiersForLaunch, } from "./catalog-runtime.domain.mjs";
+import { clarifyCatalogRequest, createLaunchEnricher, blankCatalogSelector, hasCatalogSelector, loadSharedLaunchSnapshot, readConsoleCatalog, noteCatalogHost, prepareCatalogJob, catalogDefaultNote, tiersForLaunch, } from "./catalog-runtime.domain.mjs";
 import { registerSubagentsGoalProvider } from "./goal-provider.domain.mjs";
 import { DEFAULT_WORKER_BRIDGE_TOOLS, PreSpawnResumeError, assertAssignmentPermissionScope, assertFinalResumeDispatch, releaseChild, cancelParkedWait, branchContains, captureWorkerPolicy, createOwnedAttemptStopper, childBridgeExtensionPath, childWriterLeaseEnv, createResumeOrchestration, createWorkerOperationsHost, finalizeWorkerParkAfterExit, manualResumeRefusal, ownerBindingFromContext, parkedWaitForRun, planWorkerBridgeTools, reconcileParkedWaits, resolveProductionSchemas, resumePrompt, settleResumedAttemptExit, } from "./worker-waits.domain.mjs";
 import { defaultUserRoot } from "./catalog-store.domain.mjs";
-import { inspectCatalog } from "./catalog-resolver.domain.mjs";
 import { restrictContextFilesToWorktree } from "./shared-worktree-context.domain.mjs";
 import { noteCatalogHostContext, closeCatalogHost } from "./catalog-host-admission.domain.mjs";
 const SUBAGENT_MODE_ACTIONS = [
@@ -4499,12 +4498,7 @@ export default function (pi, managed) {
             const host = catalogHostFrom(request.ctx);
             if (request.personal)
                 host.projectTrusted = false;
-            const snapshot = await loadSharedLaunchSnapshot(host);
-            return [...snapshot.roles.values(), ...snapshot.agents.values()].map(entry => ({
-                ...inspectCatalog(snapshot, entry.id), name: entry.id, source: entry.kind === "role" ? "Roles" : "Named Agents",
-                sessionSettings: snapshot.sessionSettings?.[entry.id], savedSettings: snapshot.savedSettings?.[entry.id],
-                preferenceSources: snapshot.preferenceSources?.[entry.id],
-            }));
+            return readConsoleCatalog(host);
         })());
     });
     const registerSettings = () => {
