@@ -122,9 +122,23 @@ async function overview(action = "console_status") {
   const data = await api(action);
   if (page === "server") {
     const hello = data.hello;
-    controls.append(node("h2",data.status),node("p",data.dir));
+    controls.append(node("h2",data.status),node("p",data.dir),node("p","Observed "+data.observedAt));
+    if (hello) sessionStorage.setItem("console-last-handshake",JSON.stringify({at:data.observedAt,instance:hello.instanceId}));
+    else {
+      const last = JSON.parse(sessionStorage.getItem("console-last-handshake") || "null");
+      if (last) controls.append(node("p","Last successful handshake (stale): "+last.instance+" · "+last.at));
+    }
     if (hello) controls.append(node("pre",JSON.stringify({instance:hello.instanceId,build:hello.build ?? "Unavailable",piSDK:hello.piVersion,protocol:hello.protocolVersion},null,2)),
-      node("p",data.upgradeError ? "Upgrade status unavailable · "+data.upgradeError : data.upgrade ? JSON.stringify(data.upgrade) : "No pending upgrade"));
+      node("p",data.upgradeError ? "Upgrade status unavailable · "+data.upgradeError : data.upgrade ? "Upgrade · "+data.upgrade.phase : "No recorded upgrade"));
+    if (data.upgrade) {
+      if (data.upgrade.reason) controls.append(node("p",data.upgrade.reason));
+      for (const blocker of data.upgrade.blockers ?? []) {
+        const p = node("p",JSON.stringify(blocker));
+        const row = data.sessions.find(r=>r.sessionId === blocker.sessionId || r.sessionId === blocker.id);
+        if (row) p.append(" ",link(row.name || row.sessionId,"/sessions/"+encodeURIComponent(row.sessionId)));
+        controls.append(p);
+      }
+    }
     if (data.status === "Stopped") controls.append(button("Start server",()=>overview("console_start")));
   }
   if (data.status !== "Running") { el("notice").textContent = data.reason || data.status; return; }

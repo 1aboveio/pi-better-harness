@@ -52,10 +52,11 @@ export async function consoleDaemon(dir,args) {
     if (["ENOENT","ECONNREFUSED"].includes(error.code)) {
       const {inspectDaemonOwner} = await serverModule(dir,"daemon-owner.ts");
       const owner = inspectDaemonOwner(serverDir);
-      if (["missing","dead"].includes(owner.status)) return {status:"Stopped",dir,serverDir};
+      if (["missing","dead"].includes(owner.status)) return {status:"Stopped",dir,serverDir,observedAt:new Date().toISOString()};
     }
-    return {status:error.name === "HandshakeError" ? "Incompatible" : "Unreachable",reason:error.message,dir,serverDir};
+    return {status:error.name === "HandshakeError" ? "Incompatible" : "Unreachable",reason:error.message,dir,serverDir,observedAt:new Date().toISOString()};
   }
+  const observedAt = new Date().toISOString();
   const timer = setTimeout(() => client.close(),5000);
   const call = async (type,fields) => (await client.call({type,...fields})).data;
   try {
@@ -64,6 +65,6 @@ export async function consoleDaemon(dir,args) {
     const {sessions} = await call("list_sessions");
     let upgrade,upgradeError;
     try { upgrade = await call("runtime_upgrade_status"); } catch (error) { upgradeError = error.message; }
-    return {dir,serverDir,status:"Running",hello:client.server,sessions,upgrade,upgradeError};
+    return {dir,serverDir,status:"Running",observedAt,hello:client.server,sessions,upgrade,upgradeError};
   } finally { clearTimeout(timer); client.close(); }
 }
