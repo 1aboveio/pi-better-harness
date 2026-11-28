@@ -15,9 +15,14 @@ async function listen(dispatch, ui = false) {
     res.setHeader("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
     if ("http://" + req.headers.host !== origin) { res.writeHead(403).end(); return; }
     const assets = { "/": ["prompt.html", "text/html"], "/manager.js": ["prompt-ui.mjs", "text/javascript"],
+      "/prompts/edit":["prompt.html","text/html"], "/prompts/replay":["prompt.html","text/html"],
+      "/console.js":["console-ui.mjs","text/javascript"],
+      "/prompt-layout.mjs":["prompt-layout.mjs","text/javascript"],
       "/prompt-report.mjs": ["prompt-report.mjs", "text/javascript"], "/manager.css": ["prompt.css", "text/css"] };
-    if (ui && req.method === "GET" && Object.hasOwn(assets, req.url)) {
-      const [file, type] = assets[req.url];
+    const pathname = req.url.split("?")[0];
+    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|catalog|mcp|skills|tools)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
+    if (ui && req.method === "GET" && page && Array.isArray(page)) {
+      const [file, type] = page;
       res.writeHead(200, { "content-type": type + "; charset=utf-8" }).end(readFileSync(new URL(file, import.meta.url)));
       return;
     }
@@ -67,6 +72,10 @@ function connections(dir) {
 }
 export async function startPromptWeb(dir) {
   return listen(async args => {
+    if (["console_status","console_start","console_frame","console_inventory"].includes(args.action)) {
+      const {consoleDaemon} = await import("./console-daemon.mjs");
+      return consoleDaemon(dir,args);
+    }
     const list = connections(dir);
     const selected = list.find(s => s.id === args.session);
     const send = async request => {
@@ -82,6 +91,7 @@ export async function startPromptWeb(dir) {
       return data.result;
     };
     let session = args.session ? { describe: () => send({ action: "describe" }), run: send } : null;
+    if (args.action === "catalog_read") return send({action:"catalog_read",personal:args.personal === true});
     if (args.action !== "state") return managerAction(dir, args, session);
     let problem;
     if (session) {
@@ -92,14 +102,18 @@ export async function startPromptWeb(dir) {
   }, true);
 }
 
-export async function launchPromptWeb(dir, stdout) {
-  const web = await startPromptWeb(dir);
-  stdout.write(web.url + "\n");
+export function openConsolePage(web, path, stdout) {
+  const url = new URL(path + "#" + web.token, web.url).href;
+  stdout.write(url + "\n");
   if (process.env.BROWSER !== "none") {
     const [cmd, ...args] = process.platform === "darwin" ? ["open"] : process.platform === "win32"
       ? ["rundll32", "url.dll,FileProtocolHandler"] : ["xdg-open"];
-    const child = spawn(cmd, [...args, web.url], { detached: true, stdio: "ignore" });
+    const child = spawn(cmd, [...args, url], { detached: true, stdio: "ignore" });
     child.on("error", () => {}); child.unref();
   }
+}
+
+export async function launchPromptWeb(dir, stdout, path = "/prompts/edit") {
+  openConsolePage(await startPromptWeb(dir),path,stdout);
   return 0;
 }

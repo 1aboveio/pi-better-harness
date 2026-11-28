@@ -170,6 +170,19 @@ export class HostedSession {
     finally { this.operations--; this.operationRecords.delete(record); }
   }
 
+  consoleProjection() {
+    const messages = [...this.session.messages, ...(this.activeMessage ? [this.activeMessage] : [])];
+    const lines = messages.flatMap(message => {
+      if (!message || typeof message !== "object" || !("content" in message)) return [];
+      const content = message.content;
+      const text = typeof content === "string" ? content : Array.isArray(content)
+        ? content.map(part => part.type === "text" ? part.text : part.type === "toolCall" ? "[" + part.name + "]" : "").join("") : "";
+      return ["role" in message ? String(message.role) : "Message",text,""];
+    });
+    lines.push(...this.needsInput.map(dialog => JSON.stringify(dialog)), this.turnActive ? "Working..." : "> ");
+    return {kind:"projection",screen:lines.join("\n"),cursor:null};
+  }
+
   private async readClientSnapshot(): Promise<Record<string, unknown>> {
     const session = this.session;
     const models = await session.modelRuntime.getAvailable();

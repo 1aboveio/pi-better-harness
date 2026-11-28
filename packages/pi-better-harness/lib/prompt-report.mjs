@@ -1,8 +1,26 @@
-export function comparisonReport(record) {
+export function replyComparison(record, source = "historical") {
+  const reference = record.reference;
+  const parts = Array.isArray(reference) ? reference : [];
+  const historical = typeof reference === "string" ? reference : parts.filter(p => p?.type === "text").map(p=>p.text).join("");
+  const calls = parts.filter(p=>p?.type === "toolCall").map(p=>({name:p.name,arguments:p.arguments}));
+  const observed = historical || (reference ? "Historical reply has no text." : "Historical reply unavailable.");
+  const before = source === "historical" ? historical : record.baselineOutput.text;
+  const after = record.candidateOutput.text;
+  const lines = text => text.split("\n");
+  const left = lines(before), right = lines(after);
+  let start = 0, suffix = 0;
+  while (start < Math.min(left.length,right.length) && left[start] === right[start]) start++;
+  while (suffix < Math.min(left.length,right.length)-start && left.at(-1-suffix) === right.at(-1-suffix)) suffix++;
+  const diff = [...left.slice(start,left.length-suffix).map(s=>"- "+s),...right.slice(start,right.length-suffix).map(s=>"+ "+s)].join("\n");
+  return {historical:observed,calls,baseline:record.baselineOutput.text,candidate:after,
+    difference:source === "historical" && !historical ? observed : diff || "Identical text."};
+}
+
+export function comparisonReport(record, source = "historical") {
   const lines = ["Baseline " + record.active, "Candidate " + record.candidate];
   if (record.compositions) {
     for (const [arm, comp] of Object.entries(record.compositions)) {
-      lines.push("", arm + " package " + comp.bundle, ...comp.bundled.map(r => r.id + " " + (r.enabled ? "On " : "Off ") + r.version),
+      lines.push("", arm + " package " + comp.bundle, ...comp.bundled.map(r => r.id + " " + (r.enabled ? "On " : "Off ") + (r.effectiveDigest ?? r.version) + (Object.hasOwn(r,"override") ? " local override" : "")),
         "Ordered user modules", ...comp.users.map(r => r.id + " " + r.version), "Upstream scope: " + (comp.packageEvidence?.scope ?? "No matching evidence."));
       if (comp.packageEvidence) lines.push(comp.packageEvidence.url);
     }
@@ -14,6 +32,7 @@ export function comparisonReport(record) {
       lines.push("", row.id + " / " + row.status, "Model: " + (row.config?.model ?? record.model ?? "unavailable"),
         "Required: " + row.rubric.required.join(", "), "Forbidden: " + row.rubric.forbidden.join(", "));
       if (row.expected) lines.push("Expected: " + row.expected);
+      if (row.input) lines.push("Input", JSON.stringify(row.input, null, 2));
       if (row.counterexample) lines.push("Counterexample: " + row.counterexample);
       if (row.error) lines.push(row.error);
       for (const [index, sample] of row.samples.entries()) {
@@ -25,12 +44,22 @@ export function comparisonReport(record) {
       }
     }
   } else if (record.baselineOutput && record.candidateOutput) {
+    const comparison = replyComparison(record,source);
     lines.push("Model: " + record.provider + "/" + record.model, "Samples per revision: 1",
-      "", "Baseline response", record.baselineOutput.text, "", "Candidate response", record.candidateOutput.text);
+      "Source session: " + (record.session ?? "Unavailable"),"Captured request: " + (record.caseId ?? "Unavailable"),
+      "Request", JSON.stringify(record.input, null, 2), "Historical reply",comparison.historical,
+      ...comparison.calls.map(call=>JSON.stringify(call)), "Baseline rerun",comparison.baseline,"Candidate rerun",comparison.candidate,
+      source === "historical" ? "Historical reply / Candidate rerun" : "Baseline rerun / Candidate rerun",comparison.difference);
     if (record.requiresTurnReplay) lines.push("Tool requested; response comparison incomplete.");
-    if (record.difference) lines.push("", "Difference", ...record.difference.removed.map(s => "- " + s), ...record.difference.added.map(s => "+ " + s));
   }
   if (record.rubric) lines.push("", "Rubric", record.rubric);
   if (record.judgment) lines.push("", "Judgment", record.judgment);
   return lines.join("\n");
+}
+export function caseOutcome(row, count) {
+  if (row.status === "unsupported") return "Unsupported";
+  if (row.status !== "scored" || row.samples.length !== count || row.samples.some(s =>
+    [s.baseline,s.candidate].some(a=>!["pass","fail"].includes(a?.status)))) return "Incomplete";
+  const change = row.samples.reduce((sum,s)=>sum + Number(s.candidate.status === "pass") - Number(s.baseline.status === "pass"),0);
+  return change > 0 ? "Improved" : change < 0 ? "Regressed" : "Tied";
 }

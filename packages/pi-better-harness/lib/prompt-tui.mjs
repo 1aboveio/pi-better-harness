@@ -6,7 +6,7 @@ async function choose(ui, title, items) {
   return items.find(i => i.label === label);
 }
 
-export async function openPromptManager(dir, ui, session, toggleShare, isShared) {
+export async function openPromptManager(dir, ui, session, toggleShare, isShared, openBrowser) {
   let candidate;
   const request = args => managerAction(dir, args, session);
   for (;;) {
@@ -21,7 +21,7 @@ export async function openPromptManager(dir, ui, session, toggleShare, isShared)
       const share = isShared() ? "Disconnect browser" : "Connect browser";
       const action = await ui.select(`Prompt manager | ${state.source} | Active ${state.active.slice(0, 10)} | Selected ${candidate.slice(0, 10)}\nInstalled ${state.installedRevision?.slice(0, 10) ?? state.source} | Loaded ${loaded}${reload}`, [
         "Choose revision", "Modules", "Preview", "Review changes", "Publish manually", "History and rollback",
-        "Replay a response", "Evaluate a case suite", "Evidence", share, "Close",
+        "Replay a response", "Evaluate a case suite", "Evidence", "Open in browser", share, "Close",
       ]);
       if (!action || action === "Close") return;
       if (action === "Choose revision") {
@@ -44,7 +44,12 @@ export async function openPromptManager(dir, ui, session, toggleShare, isShared)
           if (rows[i].origin === "bundled") {
             const bundle = state.attribution.bundled.find(r => r.id === item);
             const op = await ui.select(`${item} / ${rows[i].enabled ? "On" : "Off"} / ${bundle.version}`,
-              ["Read shipped text", rows[i].enabled ? "Turn off" : "Turn on", "Package validation"]);
+              ["Read shipped text", "Edit local override", "Reset to original", rows[i].enabled ? "Turn off" : "Turn on", "Package validation"]);
+            if (op === "Edit local override") {
+              const text = await ui.editor(item, rows[i].override ?? rows[i].text);
+              if (text !== undefined) rows[i].override = text;
+            }
+            if (op === "Reset to original") { delete rows[i].override; delete rows[i].overrideBase; }
             if (op === "Turn off" || op === "Turn on") rows[i].enabled = op === "Turn on";
             if (op === "Read shipped text") await ui.editor(item + " (read-only)", rows[i].text);
             if (op === "Package validation") await ui.editor("Package validation", state.attribution.packageEvidence
@@ -67,6 +72,8 @@ export async function openPromptManager(dir, ui, session, toggleShare, isShared)
         const entry = await choose(ui, action, state.history.map((h, i) => ({ ...h, label: `${i + 1}. ${h.action} ${h.from.slice(0, 10)} → ${h.to.slice(0, 10)}` })).reverse());
         if (entry && await ui.confirm("Rollback", "Restore " + entry.from + "?"))
           candidate = await request({ action: "rollback", base: state.active, candidate: entry.from, confirmed: true });
+      } else if (action === "Open in browser") {
+        await openBrowser();
       } else if (action === share) {
         ui.notify(await toggleShare(), "info");
       } else if (action === "Evidence") {
@@ -74,7 +81,8 @@ export async function openPromptManager(dir, ui, session, toggleShare, isShared)
           label: `${i + 1}. ${e.suite ?? e.model ?? "Comparison"} / ${e.judgment ?? "Awaiting judgment"}` })));
         if (!entry) continue;
         await ui.editor("Evidence", comparisonReport(entry));
-        const op = await ui.select("Evidence", ["Record judgment", ...(entry.judgment ? ["Promote evaluated revision"] : [])]);
+        const op = await ui.select("Evidence", [...(entry.baselineOutput ? ["Compare baseline rerun"] : []),"Record judgment", ...(entry.judgment ? ["Promote evaluated revision"] : [])]);
+        if (op === "Compare baseline rerun") { await ui.editor("Baseline rerun / Candidate rerun",comparisonReport(entry,"baseline")); continue; }
         if (op === "Record judgment") {
           const judgment = await ui.input("Judgment");
           if (judgment) await request({ action: "judge", base: entry.active, candidate, evidence: entry.evidenceId, judgment });

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { getAgentDir, type RpcCommand } from "@earendil-works/pi-coding-agent";
 import { CompanionManager, type CompanionManagerOptions } from "./companion.ts";
+import { readGitBranch } from "./git.ts";
 import { ConnectionControl } from "./control.ts";
 import { checkHello } from "./handshake.ts";
 import { defaultServerDir, ensureServerDir, socketPathFor } from "./paths.ts";
@@ -518,6 +519,26 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             const reason = registry.resumeError(sessionId);
             send(failure(id, type, reason ? `Session ${sessionId} failed to resume: ${reason}` : `Session not open: ${sessionId}`, sessionId));
             return;
+          }
+          if (type === "console_frame" || type === "console_inventory") {
+            if (!greeted) throw new Error("Console observation requires hello");
+            const session = hosted.session;
+            if (type === "console_inventory") {
+              const active = new Set(session.getActiveToolNames());
+              if (command.inventory === "tools") return reply({sessionId,data:session.getAllTools().map(tool => ({
+                name:tool.name,description:tool.description,source:tool.sourceInfo?.source,scope:tool.sourceInfo?.scope,
+                path:tool.sourceInfo?.path,status:active.has(tool.name) ? "Active" : "Registered",
+              }))});
+              if (command.inventory === "skills") return reply({sessionId,data:session.resourceLoader.getSkills().skills.map(skill => ({
+                name:skill.name,description:skill.description,path:skill.filePath,source:skill.sourceInfo.source,scope:skill.sourceInfo.scope,
+              }))});
+              throw new Error("MCP provider inventory is unavailable in this session.");
+            }
+            const manager = session.sessionManager;
+            const detail = {sessionId,cwd:manager.getCwd(),branch:readGitBranch(manager.getCwd()),leaf:manager.getLeafId(),name:session.sessionName,questions:hosted.needsInput};
+            const companion = await companions.frame(sessionId);
+            if (companion) return reply({sessionId,data:{...detail,...companion}});
+            return reply({sessionId,data:{...detail,...hosted.consoleProjection()}});
           }
           if (type === "client_reload") {
             if (!hosted.isController(control)) throw new Error("Acquire the session controller lease before reloading");

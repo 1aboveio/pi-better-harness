@@ -4490,6 +4490,22 @@ export default function (pi, managed) {
     };
     const contribution = { id: "subagents", label: "Subagents", command: "/subagents settings", open: openSettings };
     const agentsContribution = { id: "agents", label: "Agents", command: "/agents", open: agentOperations.openCatalog };
+    const unsubscribeConsoleCatalog = pi.events?.on?.("harness-console:read-catalog", (payload) => {
+        const request = payload;
+        if (!request?.ctx || typeof request.reply !== "function")
+            return;
+        request.reply((async () => {
+            const host = catalogHostFrom(request.ctx);
+            if (request.personal)
+                host.projectTrusted = false;
+            const snapshot = await loadSharedLaunchSnapshot(host);
+            return [...snapshot.roles.values(), ...snapshot.agents.values()].map(entry => ({
+                ...entry, name: entry.id, source: entry.kind === "role" ? "Roles" : "Named Agents",
+                sessionSettings: snapshot.sessionSettings?.[entry.id], savedSettings: snapshot.savedSettings?.[entry.id],
+                preferenceSources: snapshot.preferenceSources?.[entry.id],
+            }));
+        })());
+    });
     const registerSettings = () => {
         pi.events?.emit("harness-settings:register", contribution);
         pi.events?.emit("harness-settings:register", agentsContribution);
@@ -4822,6 +4838,7 @@ export default function (pi, managed) {
             unsubscribeOutcomeWorkflow();
         if (typeof unsubscribeToolLoading === "function")
             unsubscribeToolLoading();
+        unsubscribeConsoleCatalog?.();
         if (typeof unsubscribeSettingsRequest === "function")
             unsubscribeSettingsRequest();
         // #625: subagent children are detached process groups that outlive this

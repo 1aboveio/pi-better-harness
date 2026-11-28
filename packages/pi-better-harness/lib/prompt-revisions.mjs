@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promptParts } from "./prompt-layout.mjs";
+import { processStartToken } from "pi-better-subagents/process-identity.mjs";
 
 const sources = fileURLToPath(new URL("../extensions/harness-instructions/", import.meta.url));
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -112,12 +114,19 @@ function compose(parent, bundle, rows) {
   if (!Array.isArray(rows) || rows.length < expected.length) throw Error("Bundled modules must stay in package order.");
   const modules = Object.create(null);
   const enabled = [], users = [];
+  const overrides = {};
   for (const [index, row] of rows.entries()) {
     if (index < expected.length) {
       const shipped = expected[index];
       if (row.id !== shipped.id || row.origin !== shipped.origin || row.text !== shipped.text || typeof row.enabled !== "boolean")
         throw Error("Bundled text, order and origin are read-only. Toggle the module or create a user module.");
-      if (row.enabled) { enabled.push(row.id); modules[row.id] = row.text; }
+      if (Object.hasOwn(row, "override")) {
+        if (typeof row.override !== "string" || row.override.includes(begin) || row.override.includes(end)) throw Error("Invalid bundled override.");
+        const base = row.overrideBase ?? digest(shipped.text);
+        checkId(base);
+        overrides[row.id] = { text: row.override, base };
+      }
+      if (row.enabled) { enabled.push(row.id); modules[row.id] = row.override ?? row.text; }
     } else {
       if (row.origin !== "user" || !row.id.startsWith("user:") || !qualified.test(row.id.slice(5)) || Object.hasOwn(modules, row.id))
         throw Error("Use unique user module identities (user:name).");
@@ -130,15 +139,20 @@ function compose(parent, bundle, rows) {
     const slot = /^\{\{([a-z][a-z0-9-]*)\}\}$/.exec(line);
     return slot ? (enabled.includes("bundled:" + slot[1]) ? ["{{bundled:" + slot[1] + "}}"] : []) : [line];
   }).concat(users.map(row => "{{" + row.id + "}}")).join("\n").trim();
-  const rendered = template.split("\n").map(line => modules[/^\{\{((?:bundled|user):[a-z][a-z0-9-]*)\}\}$/.exec(line)?.[1]] ?? line).join("\n");
+  const rendered = promptParts(bundle.template, rows).map(part => part.text).join("\n");
   const composition = { bundle, enabled, users };
-  return { id:digest(JSON.stringify([parent, bundle.id, enabled, users])), parent, template, modules, rendered, digest:digest(rendered), composition };
+  const identity = [parent, bundle.id, enabled, users];
+  if (Object.keys(overrides).length) { composition.overrides = overrides; identity.push(overrides); }
+  return { id:digest(JSON.stringify(identity)), parent, template, modules, rendered, digest:digest(rendered), composition };
 }
 
 export function orderedModules(record, current = record.legacyBundle ?? bundledRevision()) {
   if (record.composition) {
     const {bundle, enabled, users} = record.composition;
-    return [...packageRows(bundle).map(row => ({ ...row, enabled:enabled.includes(row.id) })), ...users.map(row => ({...row}))];
+    return [...packageRows(bundle).map(row => {
+      const local = record.composition.overrides?.[row.id];
+      return { ...row, enabled:enabled.includes(row.id), ...(local && {override:local.text, overrideBase:local.base}) };
+    }), ...users.map(row => ({...row}))];
   }
   // Legacy revisions have no ownership metadata. Attribute only exact known package text.
   const bundled = packageRows(current).map(row => ({ ...row, enabled: record.modules[row.id.slice(8)] === row.text }));
@@ -152,7 +166,8 @@ export function attribution(record, shipped = record.legacyBundle ?? bundledRevi
   const rows = orderedModules(record, shipped);
   return { revision:record.id, renderedDigest:record.digest, bundle:bundle.id,
     packageEvidence:bundle.id === packageProof.bundle ? packageProof : null,
-    bundled:rows.filter(r => r.origin === "bundled").map(r => ({id:r.id, version:digest(r.text), enabled:r.enabled})),
+    bundled:rows.filter(r => r.origin === "bundled").map(r => ({id:r.id, version:digest(r.text), enabled:r.enabled,
+      effectiveDigest:digest(r.override ?? r.text), ...(Object.hasOwn(r,"override") && {override:r.override, overrideBase:r.overrideBase})})),
     users:rows.filter(r => r.origin === "user").map(r => ({id:r.id, version:digest(r.text)})) };
 }
 
@@ -162,6 +177,15 @@ export function editModules(dir, base, rows, preview = false) {
   const source = readRevision(dir, base);
   const shipped = bundledRevision();
   const bundle = source.composition?.bundle ?? source.legacyBundle ?? shipped;
+  const originals = new Map(orderedModules(source).map(row => [row.id, row]));
+  rows = rows.map(row => {
+    const prior = originals.get(row.id);
+    if (Object.hasOwn(row, "overrideBase") && (!Object.hasOwn(row, "override") || row.overrideBase !== prior?.overrideBase))
+      throw Error("Bundled override provenance is read-only.");
+    if (!Object.hasOwn(row, "override")) return row;
+    if (row.origin !== "bundled") throw Error("Only bundled modules can have overrides.");
+    return { ...row, overrideBase: prior?.override === row.override ? prior?.overrideBase : digest(row.text) };
+  });
   let next = compose(base, bundle, rows);
   if (bundle.id !== shipped.id) next = compose(base, shipped, upgradedRows(rows, shipped));
   if (preview) return next.rendered;
@@ -178,7 +202,12 @@ export function createCandidate(dir, active, base, module, text) {
   if (ancestor.id !== active) throw Error("Stale base. Read the active revision before editing.");
   const rows = orderedModules(source);
   const row = rows.find(r => r.id === module || r.id === "bundled:" + module);
-  if (row?.origin === "bundled") throw Error("Bundled text is read-only. Create a user:name module.");
+  if (row?.origin === "bundled") {
+    if (!module.startsWith("bundled:")) throw Error("Package text is read-only. Use bundled:name to set a local override.");
+    const before = row.override ?? row.text;
+    if (text === null) { delete row.override; delete row.overrideBase; } else row.override = text;
+    return {id:editModules(dir,base,rows), parent:base, module, before, after:row.override ?? row.text};
+  }
   if (!module.startsWith("user:") || !qualified.test(module.slice(5))) throw Error("Unknown module. Use user:name for local content.");
   const before = row?.text;
   if (row) row.text = text;
@@ -187,8 +216,12 @@ export function createCandidate(dir, active, base, module, text) {
 }
 
 function upgradedRows(rows, bundle) {
-  const toggles = new Map(rows.map(r => [r.id, r.enabled]));
-  return [...packageRows(bundle).map(r => ({ ...r, enabled:toggles.get(r.id) ?? true })), ...rows.filter(r => r.origin === "user")];
+  const prior = new Map(rows.map(r => [r.id, r]));
+  return [...packageRows(bundle).map(r => {
+    const old = prior.get(r.id);
+    return { ...r, enabled:old?.enabled ?? true, ...(old && Object.hasOwn(old,"override") &&
+      {override:old.override, overrideBase:old.overrideBase ?? digest(old.text)}) };
+  }), ...rows.filter(r => r.origin === "user")];
 }
 
 // Caller owns the APPEND_SYSTEM lock. Retain immutable pre-upgrade and rollback targets.
@@ -225,7 +258,28 @@ export function catalog(dir) {
     const id = f.slice(11, -5);
     return { ...evaluation(dir, id), evidenceId: id };
   });
+  for (const file of files.filter(name => /^suite-[a-f0-9-]{36}\.json$/.test(name))) {
+    const run = read(join(store(dir),file),null);
+    if (!run || evidence.some(e => e.runId === run.runId)) continue;
+    const alive = processStartToken(run.owner.pid);
+    const status = alive && alive === run.owner.started ? "running" : "interrupted";
+    evidence.push({...run,status,evidenceId:run.runId});
+  }
   return { active: active.id, records, history: history(dir), evidence };
+}
+
+export function beginSuite(dir, settings) {
+  const runId = randomUUID();
+  const record = { ...settings, runId, owner:{pid:process.pid,started:processStartToken(process.pid)},results:[],status:"running" };
+  const filename = "suite-" + runId + ".json";
+  const checkpoint = results => write(store(dir),filename,{...record,results});
+  checkpoint([]);
+  return {checkpoint, finish(result,status) {
+    const complete = {...settings,...result,runId,status};
+    recordEvaluation(dir,complete);
+    rmSync(join(store(dir),filename),{force:true});
+    return complete;
+  }};
 }
 
 export function recordEvaluation(dir, result) {
@@ -256,7 +310,7 @@ export function selectRevision(dir, transition) {
     throw Error("Review and save the candidate against the installed package before publication.");
   if (action === "promote") {
     const result = evaluation(dir, evidence);
-    if (result.active !== from || result.candidate !== to || !result.judgment?.trim() || result.requiresTurnReplay ||
+    if (result.active !== from || result.candidate !== to || !result.judgment?.trim() || result.requiresTurnReplay || (result.status && result.status !== "completed") ||
         result.results?.some(row => row.status !== "scored" || row.samples.some(s => [s.baseline, s.candidate].some(a => a.status === "inconclusive"))))
       throw Error("Promotion requires a completed comparison for these revisions");
   } else if (action === "manual") {

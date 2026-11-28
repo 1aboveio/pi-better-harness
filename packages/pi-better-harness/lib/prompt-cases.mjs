@@ -52,20 +52,20 @@ function score(text, rubric) {
   return { status: missing.length || unexpected.length ? "fail" : "pass", missing, unexpected };
 }
 
-export async function evaluateCases(cases, baseline, candidate, sampleCount, resolveModel, generate, signal) {
+export async function evaluateCases(cases, baseline, candidate, sampleCount, resolveModel, generate, signal, checkpoint) {
   const results = [];
   for (const c of cases) {
-    const row = { id: c.id, expected: c.expected, counterexample: c.counterexample, failure: c.failure, rubric: c.rubric, samples: [] };
+    const row = { id: c.id, input:c.payload, level:c.level, expected: c.expected, counterexample: c.counterexample, failure: c.failure, rubric: c.rubric, samples: [] };
     results.push(row);
-    if (c.level !== "response") { row.status = "unsupported"; continue; }
-    if (!c.payload?.messages?.some(m => m.role === "user")) { row.status = "missing_input"; continue; }
     try {
+      if (c.level !== "response") { row.status = "unsupported"; row.error = "Requires " + c.level + " replay"; continue; }
+      if (!c.payload?.messages?.some(m => m.role === "user")) { row.status = "missing_input"; row.error = "Missing original user input"; continue; }
       const model = resolveModel(c);
       if (model?.api !== "openai-completions" || c.payload.stream !== true || (c.payload.n ?? 1) !== 1) {
-        row.status = "unsupported"; continue;
+        row.status = "unsupported"; row.error = "Requires a supported model and single streamed response"; continue;
       }
       const template = c.payload.messages.filter(m => ["developer", "system"].includes(m.role) && typeof m.content === "string" && m.content.includes(portablePrompt));
-      if (template.length !== 1 || template[0].content.split(portablePrompt).length !== 2) { row.status = "missing_input"; continue; }
+      if (template.length !== 1 || template[0].content.split(portablePrompt).length !== 2) { row.status = "missing_input"; row.error = "Missing or ambiguous managed prompt slot"; continue; }
       const index = c.payload.messages.indexOf(template[0]);
       const { messages, ...settings } = c.payload;
       row.config = { ...settings, provider: model.provider, model: model.id };
@@ -80,10 +80,12 @@ export async function evaluateCases(cases, baseline, candidate, sampleCount, res
           const answer = await generate(body, model);
           sample[arm] = { text: answer.text, ...(answer.finish === "stop" && !answer.requiresTurnReplay
             ? score(answer.text, c.rubric) : { status: "inconclusive", finish: answer.finish }) };
+          checkpoint?.(results);
         }
       }
       row.status = "scored";
     } catch (error) { row.status = signal?.aborted ? "cancelled" : "error"; row.error = error.message; }
+    finally { checkpoint?.(results); }
   }
   return { active: baseline.id, candidate: candidate.id, sampleCount, results };
 }

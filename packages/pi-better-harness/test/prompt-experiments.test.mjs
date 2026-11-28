@@ -171,6 +171,18 @@ test("browser replays a named session capture and TUI evaluates the selected rev
   const [{id:caseId,label}] = connected.session.captures;
   assert.equal(label,"Did tests pass?");
   const baseState = await api({action:"state",session,candidate:f.active});
+  const localRows = structuredClone(baseState.modules);
+  localRows[0].override = "Console acceptance A";
+  const savedA = await api({action:"save",candidate:f.active,modules:localRows});
+  const draftB = (await api({action:"state",candidate:savedA})).modules;
+  draftB[1].override = "Console acceptance B";
+  const savedB = await api({action:"save",candidate:savedA,modules:draftB});
+  const savedRun = await api({action:"replay",session,base:savedA,candidate:savedB,caseId});
+  assert.deepEqual([savedRun.active,savedRun.candidate],[savedA,savedB]);
+  assert.equal(savedRun.input.messages.at(-1).content,"Did tests pass?");
+  assert.deepEqual(savedRun.baselineOutput.text,savedRun.candidateOutput.text);
+  await api({action:"judge",session,base:savedA,candidate:savedB,evidence:savedRun.evidenceId,judgment:"Tied on the captured request."});
+  t.diagnostic("Offline revisions " + savedA + " and " + savedB + " · tied · active " + f.active);
   const rows = baseState.modules.map(r => r.id === "bundled:communication" ? {...r,enabled:false} : r);
   const off = await api({action:"save",session,candidate:f.active,modules:rows});
   const toggle = await api({action:"replay",...pair,candidate:off,caseId});
@@ -243,7 +255,7 @@ test("reviewed case export, portable evaluation, repeated failures and explicit 
   const propose = { failures: ["unit-status", "format-status"], counterexample: "delivery-status", module: "user:communication", text: edited };
   await assert.rejects(f.call("propose", propose), /Enable/);
   await f.command("learning", "on");
-  await assert.rejects(f.call("propose",{...propose,module:"bundled:communication"}),/read-only/);
+  await assert.rejects(f.call("propose",{...propose,module:"communication"}),/read-only/);
   const regressing = await f.call("propose", { ...propose, text: edited + " Drop every qualification." });
   assert.deepEqual(regressing.after.results.map(r => r.samples[0].candidate.status), ["pass", "pass", "fail"]);
   const proposal = await f.call("propose", propose);
@@ -257,4 +269,21 @@ test("reviewed case export, portable evaluation, repeated failures and explicit 
   const { evaluation } = await f.call("judge_proposal", judgment);
   await f.call("promote", { from: f.active, to: proposal.id, evidence: evaluation });
   assert.equal(activeRevision(f.dir).id, proposal.id);
+});
+import { replyComparison } from "../lib/prompt-report.mjs";
+
+test("historical and regenerated comparisons retain independent sources and tolerate older evidence", () => {
+  const record = {
+    reference:[{type:"thinking",thinking:"private"},{type:"text",text:"Historical observation"}],
+    baselineOutput:{text:"Baseline generation"}, candidateOutput:{text:"Candidate generation"},
+  };
+  assert.equal(replyComparison(record).difference,"- Historical observation\n+ Candidate generation");
+  assert.equal(replyComparison(record,"baseline").difference,"- Baseline generation\n+ Candidate generation");
+  assert.ok(!JSON.stringify(replyComparison(record)).includes("private"));
+  const old = {...record,reference:undefined};
+  assert.equal(replyComparison(old).historical,"Historical reply unavailable.");
+  assert.equal(replyComparison(old,"baseline").difference,replyComparison(record,"baseline").difference);
+  const tool = {...record,reference:[{type:"toolCall",name:"read",arguments:{path:"notes"}}]};
+  assert.equal(replyComparison(tool).historical,"Historical reply has no text.");
+  assert.deepEqual(replyComparison(tool).calls,[{name:"read",arguments:{path:"notes"}}]);
 });

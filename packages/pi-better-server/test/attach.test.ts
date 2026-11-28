@@ -6,6 +6,7 @@ import { join, dirname } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { attachCommand } from "../src/remote/attach.ts";
+import { DaemonClient } from "../src/client.ts";
 import { Client, gate, llmCalls, makeEnv, spawnDaemon, waitFor, type Env } from "./helpers.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -137,6 +138,14 @@ describe("pi-remote attach (tmux companion on a real daemon)", { skip: haveTmux 
     type("ask favourite colour?");
     await waitFor("dialog in the pane", () => pane().includes("? favourite colour?"));
     assert.equal((await summary()).needsInput.length, 1);
+    const observer = await DaemonClient.connect(socketPath);
+    try {
+      const {data: frame} = await observer.call({type:"console_frame",sessionId});
+      assert.equal(frame.sessionId,sessionId);
+      assert.equal(frame.kind,"companion");
+      assert.match(frame.screen,/favourite colour/);
+      assert.equal(frame.questions.length,1);
+    } finally { observer.close(); }
     type("blue");
     await waitFor("answer to reach the tool", () => userTexts().length > 0 && llmCalls(env).some((c) => c.messages.some((m) => m.role === "toolResult" && m.text === "answer:blue")));
     await waitFor("dialog to clear", async () => (await summary()).needsInput.length === 0);

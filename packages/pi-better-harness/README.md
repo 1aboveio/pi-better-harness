@@ -335,13 +335,16 @@ precedence over automatic discovery.
 
 ### Try a prompt edit
 
-Open **Prompt manager** from `/harness-settings`, or run
-`pi-better-harness instructions web` for the browser interface. Both use
+Run `pi-better-harness web` to inspect the local server, sessions and inventories.
+Run `pi-better-harness instructions web` to open **Prompts → Edit** directly,
+or choose **Open in browser** in `/harness-settings → Prompt manager`. All use
 the current Pi agent directory (`PI_CODING_AGENT_DIR`). The CLI prints a
 private loopback URL and opens the browser. Set `BROWSER=none` to print
 the URL only. Stop the CLI to close the server.
 
-Bundled modules retain the package's text and order. Toggle each independently.
+Each bundled module retains its package original and position. Edit its local
+override, toggle inclusion, or use **Reset to original**. Turning a slot off
+retains its override for the next time it is enabled.
 User modules have separate names, text and order, including when a user module
 shares a name with a bundled module. Enabled bundled modules render first.
 Package updates retain the toggles and user text. Historical snapshots keep
@@ -358,7 +361,7 @@ a reviewed suite with `/prompt-import`. The TUI can use its current session
 directly. For the browser, choose **Connect browser** in the TUI and select
 the named Pi session on the page. The connection lasts until disconnect,
 reload or session shutdown. Select a captured request or a suite and model
-in **Experiments**. Results and judgments stay in the agent directory and
+in **Replay** and choose the two saved revisions. Results and judgments stay in the agent directory and
 can be reopened from either interface. Promotion requires a reviewed result
 for the displayed baseline and candidate.
 

@@ -18,6 +18,8 @@ function changes(from, to) {
   return [
     ...(order(before) === order(after) ? [] : ["Order", "- " + order(before), "+ " + order(after)]),
     ...after.filter(r => r.origin === "bundled" && r.enabled !== old[r.id]?.enabled).map(r => r.id + (r.enabled ? " On" : " Off")),
+    ...after.filter(r => r.origin === "bundled" && r.override !== old[r.id]?.override).flatMap(r => [r.id + (Object.hasOwn(r,"override") ? " local override" : " reset"),
+      "- " + (old[r.id]?.override ?? r.text), "+ " + (r.override ?? r.text)]),
     ...entries.flatMap(k => [k, ...(old[k]?.text.split("\n").map(line => "- " + line) ?? []),
       ...(next[k]?.text.split("\n").map(line => "+ " + line) ?? [])]),
   ].join("\n");
@@ -41,6 +43,7 @@ export async function managerAction(dir, args, session) {
       return { id: r.id, label: label + " / " + r.id.slice(0, 10) };
     });
     return { active: data.active, records: summaries, selected: selected.id, parent: selected.parent,
+      template: (selected.composition?.bundle ?? selected.legacyBundle ?? selected).template,
       modules: orderedModules(selected), attribution:attribution(selected), rendered: selected.rendered, diff: changes(byId.get(data.active), selected),
       parentDiff: selected.parent ? changes(byId.get(selected.parent), selected) : "",
       source: promptSource(dir), installed, installedRevision: identify(installed), session: description,
@@ -62,11 +65,12 @@ export async function managerAction(dir, args, session) {
   if (action === "judge") {
     const record = evaluation(dir, args.evidence);
     if (record.active !== base || record.candidate !== candidate || !args.judgment?.trim()) throw Error("Select matching evidence and enter a judgment.");
-    return recordEvaluation(dir, { ...record, judgment: args.judgment.trim(), reviewedEvidence: args.evidence });
+    return recordEvaluation(dir, { ...record, rubric:args.rubric ?? record.rubric, judgment: args.judgment.trim(), reviewedEvidence: args.evidence });
   }
   if (action === "replay" || action === "evaluate") {
     if (!session) throw Error("No Pi session connected. Enable the connection in Prompt manager in Pi.");
-    if (activeRevision(dir).id !== base) throw Error("The baseline changed. Refresh and review the pair.");
+    readRevision(dir, base);
+    readRevision(dir, candidate);
     const result = await session.run(args);
     if (result.active !== base || result.candidate !== candidate) throw Error("The selected revision pair changed.");
     const id = recordEvaluation(dir, result);
