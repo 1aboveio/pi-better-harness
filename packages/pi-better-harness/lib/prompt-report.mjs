@@ -30,8 +30,9 @@ export function comparisonReport(record, source = "historical") {
     lines.push(record.suite ?? "Case suite", "Samples per case: " + record.sampleCount);
     for (const row of record.results) {
       lines.push("", row.id + " / " + row.status, "Model: " + (row.config?.model ?? record.model ?? "unavailable"),
-        "Required: " + row.rubric.required.join(", "), "Forbidden: " + row.rubric.forbidden.join(", "));
-      if (row.expected) lines.push("Expected: " + row.expected);
+        ...(row.rubric ? ["Required: " + row.rubric.required.join(", "), "Forbidden: " + row.rubric.forbidden.join(", ")] : []));
+      if (row.source) lines.push("Session: " + row.session, "Expectation source: " + row.source);
+      if (row.expected) lines.push("Expected: " + (typeof row.expected === "string" ? row.expected : JSON.stringify(row.expected,null,2)));
       if (row.input) lines.push("Input", JSON.stringify(row.input, null, 2));
       if (row.counterexample) lines.push("Counterexample: " + row.counterexample);
       if (row.error) lines.push(row.error);
@@ -40,6 +41,7 @@ export function comparisonReport(record, source = "historical") {
         for (const arm of ["baseline", "candidate"]) {
           const result = sample[arm];
           lines.push(arm + " / " + (result?.status ?? "incomplete"), result?.text ?? "");
+          if (result?.checks) lines.push("File checks",JSON.stringify(result.checks,null,2),"Changes",JSON.stringify(result.diff,null,2));
         }
       }
     }

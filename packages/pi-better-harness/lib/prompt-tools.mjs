@@ -4,7 +4,7 @@ import { loadedBlock } from "./prompt-manager.mjs";
 import { openPromptManager } from "./prompt-tui.mjs";
 import { openConsolePage, shareSession, startPromptWeb } from "./prompt-web.mjs";
 import { readFile, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { evaluateCases, inspectSuite, moduleSlot, proposalCases, writingCases } from "./prompt-cases.mjs";
 import { defaultAgentDir } from "./install-settings.mjs";
@@ -13,6 +13,7 @@ import { recordedDispatch, recordedTools, replayTurn } from "./prompt-turn.mjs";
 import { checkpoint, taskArm } from "./prompt-task.mjs";
 import { beginSuite } from "./prompt-revisions.mjs";
 import { SessionForks } from "./prompt-history.mjs";
+import { changedPromptText, replyDigest, scoreSession, sessionPlan } from "./prompt-sessions.mjs";
 import { activeRevision, attribution, begin, createCandidate, end, history, orderedModules, readRevision, recordEvaluation } from "./prompt-revisions.mjs";
 
 function difference(before, after) {
@@ -88,10 +89,25 @@ export default function registerPromptTools(pi) {
           suites: suites().map(({ id, label }) => ({ id, label })), models: models().map(([key]) => key) };
       },
       async run(args) {
+        if (args.action === "session_plan" || args.action === "session_sample") {
+          const plan = sessionPlan(ctx.sessionManager?.getSessionId?.(),task,capture);
+          if (args.action === "session_plan") return plan;
+          if (!plan || plan.id !== args.id || plan.problem) throw Error("The frozen session is unavailable.");
+          const {snapshot} = task, {model,loaded} = capture;
+          const arm = async id => {
+            const body = swapModule(plan.firstRequest,{rendered:loaded},readRevision(dir,id));
+            const boundary = (turn,previous) => {
+              if (plan.independentTurns.includes(turn)) return true;
+              const text = previous.trace.findLast(step=>Object.hasOwn(step,"assistant"))?.assistant;
+              return typeof text === "string" && replyDigest(text) === plan.priorReplies[turn-2];
+            };
+            return scoreSession(await taskArm(snapshot,body,plan.inputs.slice(1),payload=>generate(payload,model,ctx),32,undefined,boundary));
+          };
+          return {baseline:await arm(args.base),candidate:await arm(args.candidate)};
+        }
         if (args.action === "recommend_fork" || args.action === "fork") {
           const baseline = readRevision(dir,args.base), candidate = readRevision(dir,args.candidate);
-          const changed = Object.keys(candidate.modules).filter(id=>baseline.modules[id] !== candidate.modules[id]);
-          const points = forks?.points(ctx,changed.map(id=>id + " " + candidate.modules[id]).join("\n")) ?? [];
+          const points = forks?.points(ctx,changedPromptText(baseline,candidate)) ?? [];
           if (args.action === "recommend_fork") return points.map(({reference,...point})=>point);
           const point = points.find(p=>p.id === args.entry && p.prefixDigest === args.prefixDigest);
           if (!point) throw Error("The historical prefix is unavailable. Refresh the recommended forks.");
@@ -209,23 +225,31 @@ export default function registerPromptTools(pi) {
   pi.registerCommand("prompt-task-capture", { description: "Checkpoint the current workspace before a task and capture its user turns.",
     handler: async (path, ctx) => {
       if (ctx.model?.api !== "openai-completions" || !path.trim()) throw Error("Choose an openai-completions model and a task manifest.");
-      const spec = JSON.parse(await readFile(resolve(ctx.cwd, path.trim()), "utf8"));
-      const snapshot = await checkpoint(ctx.cwd, spec);
+      const source = resolve(ctx.cwd, path.trim());
+      const spec = JSON.parse(await readFile(source, "utf8"));
+      if (spec.independentTurns !== undefined && (!Array.isArray(spec.independentTurns) ||
+          !spec.independentTurns.every(turn=>Number.isInteger(turn) && turn >= 2 && turn <= spec.turns)))
+        throw Error("independentTurns must identify subsequent user turns in the task manifest.");
+      const snapshot = await checkpoint(ctx.cwd, {...spec, omit:[...(spec.omit ?? []),relative(ctx.cwd,source)]});
       task?.snapshot.dispose();
-      task = { snapshot, inputs: [], next: true };
+      task = { snapshot, inputs: [], next: true,source,replyDigests:[],complete:false };
       capture = { id: randomUUID(), recording: true, records: [] };
       run = undefined;
       ctx.ui.notify(`Checkpointed ${snapshot.head} for ${spec.turns} user turns.`, "info");
     } });
   pi.on("before_provider_request", (event, ctx) => {
     if (forks) forks.observe(ctx,event.payload,loadedBlock(ctx));
-    if (task && task.inputs.length < task.snapshot.spec.turns) {
+    if (task && !task.complete) {
       const { messages, ...settings } = event.payload ?? {};
       if (!Array.isArray(messages)) { task.problem = "Missing task request messages"; return; }
       if (task.next) {
         const input = messages.at(-1);
         if (input?.role !== "user") task.problem = "Missing original user input";
-        else task.inputs.push(structuredClone(input));
+        else {
+          task.inputs.push(structuredClone(input));
+          if (task.inputs.length > 1 && typeof messages.at(-2)?.content === "string")
+            task.replyDigests[task.inputs.length-2] = replyDigest(messages.at(-2).content);
+        }
         if (task.previous && (messages.length !== task.previous.length + 2 || messages.at(-2).role !== "assistant" ||
           !isDeepStrictEqual(messages.slice(0, -2), task.previous))) task.problem = "Task history changed between user turns";
         task.next = false;
@@ -244,7 +268,10 @@ export default function registerPromptTools(pi) {
     capture.loaded = loadedBlock(ctx);
     capture.model = structuredClone(ctx.model);
   });
-  pi.on("agent_end", () => { if (capture) capture.recording = false; if (task) task.next = true; });
+  pi.on("agent_end", () => {
+    if (capture) capture.recording = false;
+    if (task) { task.next = true; task.complete = task.inputs.length === task.snapshot.spec.turns; }
+  });
   pi.on("message_end", event => {
     if (capture?.payload && !capture.reference && event.message.role === "assistant") {
       if (["error", "aborted"].includes(event.message.stopReason)) {

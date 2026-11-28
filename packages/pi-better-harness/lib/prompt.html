@@ -12,7 +12,8 @@
 <details><summary>Draft changes</summary><pre id="draftDiff"></pre></details><footer><button class="primary" id="save">Save revision</button><button id="compare">Replay saved revision</button></footer>
 <details><summary>Publication</summary><h2>Changes from parent</h2><pre id="parentDiff"></pre><h2>Changes from active</h2><pre id="diff"></pre><button id="publish">Publish manually</button><h2>Installed block</h2><pre id="installed"></pre></details></section>
 <section id="replay" hidden><div class="pair"><label>Baseline revision<select id="base"></select></label><label>Candidate revision<select id="target"></select></label></div><details><summary>Selected compositions</summary><pre id="compositions"></pre></details>
-<label>Replay mode<select id="mode"><option value="fork">Session fork</option><option value="single">Captured response only</option><option value="suite">Reviewed case suite</option></select></label>
+<label>Replay mode<select id="mode"><option value="fork">Session fork</option><option value="sessions">Evaluate sessions</option><option value="single">Captured response only</option><option value="suite">Reviewed case suite</option></select></label>
+<section id="sessions" hidden><h2>Complete sessions</h2><div id="sessionSet"></div><button id="runSessions">Evaluate selected sessions</button></section>
 <section id="fork"><label>Recommended fork<select id="forks"></select></label><pre id="forkDetails"></pre><button id="runFork">Run session fork</button></section>
 <section id="single" hidden><label>Captured request<select id="captures"></select></label><pre id="captureDetails"></pre><button id="runResponse">Replay a response</button></section>
 <section id="suite" hidden><label>Reviewed suite<select id="suites"></select></label><label>Model<select id="models"></select></label><label>Samples per case<input id="samples" type="number" min="1" max="16" value="1"></label><button id="evaluate">Evaluate case suite</button></section>

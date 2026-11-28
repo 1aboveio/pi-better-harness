@@ -356,7 +356,17 @@ the parent and active diffs before publishing. Manual publication and
 rollback appear in activation history. Reload Pi to load the installed
 revision. Off, saved-text and custom-file configurations retain their source.
 
-To compare a candidate, capture a response with `/prompt-capture` or load
+To evaluate a complete session, run `/prompt-task-capture <manifest.json>`
+before the task. The manifest specifies the number of user turns, required
+workspace files and expected final file contents. In **Replay → Evaluate
+sessions**, review the recommended tasks from connected sessions and their
+expectation sources. Each arm restores the starting Git checkout and working
+files. A later user turn runs when the preceding reply matches the historical
+one, or when the reviewed manifest explicitly lists that turn in
+`independentTurns`. The report includes each file check and the reason for
+any unscored session.
+
+To compare a candidate on one response, capture it with `/prompt-capture` or load
 a reviewed suite with `/prompt-import`. The TUI can use its current session
 directly. For the browser, choose **Connect browser** in the TUI and select
 the named Pi session on the page. The connection lasts until disconnect,

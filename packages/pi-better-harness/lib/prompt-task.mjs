@@ -41,7 +41,7 @@ export async function checkpoint(cwd, spec) {
   } catch (error) { rmSync(store, { recursive: true, force: true }); throw error; }
 }
 
-export async function taskArm(snapshot, body, laterInputs, generate, budget, signal) {
+export async function taskArm(snapshot, body, laterInputs, generate, budget, signal, acceptsNextTurn) {
   const { restoreTree, verifyTree } = await workspaceFiles();
   const root = mkdtempSync(join(tmpdir(), "harness-task-arm-"));
   const files = new Set(snapshot.entries.filter(e => e.type === "file").map(e => e.name));
@@ -70,6 +70,8 @@ export async function taskArm(snapshot, body, laterInputs, generate, budget, sig
       return { content: `Wrote ${Buffer.byteLength(args.content)} bytes to ${args.path}` };
     }
     for (const input of [null, ...laterInputs]) {
+      if (input && acceptsNextTurn && !acceptsNextTurn(turns.length+1,turns.at(-1)))
+        return {head,budget,turns,status:"incompatible",reason:"The next user turn depends on a different original reply.",checks:[],diff:[]};
       if (input) body.messages.push(structuredClone(input));
       const result = await replayTurn(body, { generate, dispatch, budget: remaining, signal });
       remaining -= result.trace.filter(item => Object.hasOwn(item, "assistant")).length;

@@ -7,6 +7,7 @@ history.replaceState(null, "", location.pathname);
 let state, rows, selected, connection = "", evidence;
 let focused, replayState;
 let recommendations = [], recommendationRequest = 0;
+let sessionRequest = 0;
 function node(tag, text) {
   const value = document.createElement(tag);
   if (text !== undefined) value.textContent = text;
@@ -175,6 +176,34 @@ function describeFork() {
     connection ? "No reproducible turn on this branch. Complete a turn while this Pi session is connected, or select a captured response explicitly." :
     "Connect the owning Pi session to inspect its historical turns.";
 }
+async function refreshSessions() {
+  const request = ++sessionRequest;
+  if (el("replay").hidden || el("mode").value !== "sessions") return;
+  const list = el("sessionSet"), run = el("runSessions");
+  list.replaceChildren(); run.disabled = true;
+  const args = {base:el("base").value,candidate:el("target").value};
+  const {sessions,unavailable} = await api("recommend_sessions",args);
+  if (request !== sessionRequest) return;
+  const selection = new Map();
+  for (const item of sessions) {
+    const label = node("label"), input = node("input");
+    input.type = "checkbox"; input.checked = item.recommended;
+    input.onchange = () => {
+      if (input.checked) selection.set(item.id,{owner:item.owner,id:item.id});
+      else selection.delete(item.id);
+      run.disabled = !selection.size;
+    };
+    input.onchange();
+    label.append(input," "+item.session);
+    list.append(label,node("p",item.reason),node("p",item.source),node("pre",JSON.stringify(item.expected,null,2)));
+  }
+  if (!sessions.length) list.append(node("p","No complete session with a recorded expectation. Use /prompt-task-capture with a reviewed file check, complete the task, and connect its Pi session."));
+  for (const problem of unavailable) list.append(node("p",problem));
+  run.onclick = handle(async () => {
+    const result = await api("evaluate_sessions",{...args,selection:[...selection.values()]});
+    await refresh(result.evidenceId);
+  });
+}
 async function refreshForks() {
   const id = ++recommendationRequest;
   const last = el("forks").value;
@@ -195,13 +224,14 @@ async function refreshPair(preferredEvidence) {
   options("evidence", replayState.evidence.filter(e => e.active === base).map(e => ({ id:e.evidenceId, label:(e.suite ?? e.model ?? "Comparison") + " / " + (e.judgment ?? "Awaiting judgment") + " / " + e.evidenceId.slice(0,8) })), preferredEvidence);
   showEvidence();
   await refreshForks();
+  await refreshSessions();
 }
 function tab(view) {
   history.replaceState(null,"","/prompts/" + view);
   for (const b of document.querySelectorAll("[data-view]")) {
     el(b.dataset.view).hidden = b.dataset.view !== view; b.setAttribute("aria-current", String(b.dataset.view === view));
   }
-  if (state && view === "replay") refreshForks().catch(e=>{el("notice").textContent=e.message;});
+  if (state && view === "replay") (el("mode").value === "sessions" ? refreshSessions() : refreshForks()).catch(e=>{el("notice").textContent=e.message;});
 }
 for (const b of document.querySelectorAll("[data-view]")) b.onclick = () => tab(b.dataset.view);
 el("revisions").onchange = handle(async () => { selected = el("revisions").value; await refresh(); });
@@ -215,7 +245,7 @@ el("evidence").onchange = showEvidence;
 el("captures").onchange = describeCapture;
 el("base").onchange = el("target").onchange = handle(refreshPair);
 el("forks").onchange = describeFork;
-el("mode").onchange = handle(async () => { for (const id of ["fork","single","suite"]) el(id).hidden = el("mode").value !== id; await refreshForks(); });
+el("mode").onchange = handle(async () => { for (const id of ["fork","sessions","single","suite"]) el(id).hidden = el("mode").value !== id; await refreshForks(); await refreshSessions(); });
 el("runFork").onclick = handle(async () => {
   const point = recommendations.find(p=>p.id === el("forks").value);
   const result = await api("fork",{entry:point.id,prefixDigest:point.prefixDigest,base:el("base").value,candidate:el("target").value});
