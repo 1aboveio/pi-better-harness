@@ -108,7 +108,7 @@ export default function registerPromptTools(pi) {
         if (args.action === "recommend_fork" || args.action === "fork") {
           const baseline = readRevision(dir,args.base), candidate = readRevision(dir,args.candidate);
           const points = forks?.points(ctx,changedPromptText(baseline,candidate)) ?? [];
-          if (args.action === "recommend_fork") return points.map(({reference,...point})=>point);
+          if (args.action === "recommend_fork") return points.map(({reference,request,...point})=>point);
           const point = points.find(p=>p.id === args.entry && p.prefixDigest === args.prefixDigest);
           if (!point) throw Error("The historical prefix is unavailable. Refresh the recommended forks.");
           return forks.run(point,baseline,candidate,swapModule,(body,request) => {
@@ -265,6 +265,9 @@ export default function registerPromptTools(pi) {
       return;
     }
     capture.payload = structuredClone(event.payload);
+    capture.session = ctx.sessionManager?.getSessionId?.();
+    const entry = ctx.sessionManager?.getLeafEntry?.();
+    if (entry?.type === "message" && entry.message.role === "user") capture.entry = entry.id;
     capture.loaded = loadedBlock(ctx);
     capture.model = structuredClone(ctx.model);
   });
@@ -375,7 +378,7 @@ export default function registerPromptTools(pi) {
       const baselineOutput = await generate(original, model, ctx, signal);
       const candidateOutput = await generate(changed, model, ctx, signal);
       const { messages, tools, ...settings } = payload;
-      run = { id: randomUUID(), caseId: selected.id, active: baseline.id, candidate: candidate.id, session: ctx.sessionManager?.getSessionId?.() ?? ctx.cwd,
+      run = { id: randomUUID(), caseId: selected.id, active: baseline.id, candidate: candidate.id, session:selected.session, sourceEntry:selected.entry,
         provider: model.provider, model: model.id, settings, inputDigest: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
         input: payload, reference: selected.reference, baselineOutput, candidateOutput,
         difference: difference(baselineOutput.text, candidateOutput.text),

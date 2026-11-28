@@ -44,7 +44,7 @@ function drawRows() {
       toggle.onchange = () => { row.enabled = toggle.checked; preview(); };
       const label = node("label"); label.append(toggle, " " + row.id);
       const entry = state.attribution.bundled.find(m => m.id === row.id);
-      const meta = node("details"); meta.append(node("summary","Shipped text and version"), node("pre",row.text + "\n\n" + entry.version));
+      const meta = node("details"); meta.append(node("summary","Shipped text and version"), node("pre",row.original),node("code",entry.version));
       const editor = node("textarea"); editor.value = row.override ?? row.text; editor.rows = 3;
       editor.setAttribute("aria-label", row.id + " Markdown");
       editor.oninput = () => { row.override = editor.value; reset.disabled = false; };
@@ -114,7 +114,8 @@ function showEvidence() {
       diff.textContent = view.difference;
     };
     mode.onchange();
-    result.append(node("p","Source session · " + (evidence.session ?? "Unavailable")),mode,pair,node("h3","Difference"),diff,original);
+    result.append(node("p",["Source session",evidence.session ?? "Unavailable",evidence.entry ?? evidence.caseId,
+      evidence.scope ?? "Captured response only"].filter(Boolean).join(" · ")),mode,pair,node("h3","Difference"),diff,original);
   } else if (evidence?.results) {
     const scored = evidence.results.filter(row => ["Improved","Regressed","Tied"].includes(caseOutcome(row,evidence.sampleCount)));
     result.append(node("p",(evidence.status ?? "completed") + " · " + scored.length + " scored / " + (evidence.inputs?.length ?? evidence.results.length) + " total"));
@@ -168,12 +169,15 @@ function describeCapture() {
   el("captureDetails").textContent = capture ? [capture.model,"1 sample per revision",JSON.stringify(capture.input,null,2)].join("\n") :
     state.session ? "No captured request. Use /prompt-capture in this session." : "Select a connected Pi session.";
 }
+function selectedFork() {
+  return recommendations[el("forks").selectedIndex];
+}
 function describeFork() {
-  const fork = recommendations.find(point=>point.id === el("forks").value);
+  const fork = selectedFork();
   el("runFork").disabled = !fork;
   el("forkDetails").textContent = fork ? [fork.session + " · Turn " + fork.turn + " · " + fork.id,
     fork.scope, fork.model, fork.input, fork.reason].join("\n") :
-    connection ? "No reproducible turn on this branch. Complete a turn while this Pi session is connected, or select a captured response explicitly." :
+    connection || state?.connections.length ? "No reproducible turn. Archived turns need a complete text prefix and the original supported model. For tool calls or compacted history, complete a turn while connected or select a captured response." :
     "Connect the owning Pi session to inspect its historical turns.";
 }
 async function refreshSessions() {
@@ -208,11 +212,11 @@ async function refreshForks() {
   const id = ++recommendationRequest;
   const last = el("forks").value;
   recommendations = []; options("forks",[]); describeFork();
-  if (!connection || el("replay").hidden || el("mode").value !== "fork") return;
+  if (el("replay").hidden || el("mode").value !== "fork") return;
   const points = await api("recommend_fork",{base:el("base").value,candidate:el("target").value});
   if (id !== recommendationRequest) return;
   recommendations = points;
-  options("forks",points.map(p=>({id:p.id,label:"Turn "+p.turn+" · "+p.input.slice(0,90)})),last);
+  options("forks",points.map(p=>({id:JSON.stringify([p.owner,p.session,p.id]),label:p.session+" · Turn "+p.turn+" · "+p.input.slice(0,90)})),last);
   describeFork();
 }
 async function refreshPair(preferredEvidence) {
@@ -227,11 +231,16 @@ async function refreshPair(preferredEvidence) {
   await refreshSessions();
 }
 function tab(view) {
+  const returning = view === "edit" && !el("replay").hidden;
   history.replaceState(null,"","/prompts/" + view);
   for (const b of document.querySelectorAll("[data-view]")) {
     el(b.dataset.view).hidden = b.dataset.view !== view; b.setAttribute("aria-current", String(b.dataset.view === view));
   }
   if (state && view === "replay") (el("mode").value === "sessions" ? refreshSessions() : refreshForks()).catch(e=>{el("notice").textContent=e.message;});
+  if (returning && focused) {
+    const section = el("rows").children[rows.indexOf(focused)];
+    section?.querySelector("textarea")?.focus({preventScroll:true});
+  }
 }
 for (const b of document.querySelectorAll("[data-view]")) b.onclick = () => tab(b.dataset.view);
 el("revisions").onchange = handle(async () => { selected = el("revisions").value; await refresh(); });
@@ -247,8 +256,8 @@ el("base").onchange = el("target").onchange = handle(refreshPair);
 el("forks").onchange = describeFork;
 el("mode").onchange = handle(async () => { for (const id of ["fork","sessions","single","suite"]) el(id).hidden = el("mode").value !== id; await refreshForks(); await refreshSessions(); });
 el("runFork").onclick = handle(async () => {
-  const point = recommendations.find(p=>p.id === el("forks").value);
-  const result = await api("fork",{entry:point.id,prefixDigest:point.prefixDigest,base:el("base").value,candidate:el("target").value});
+  const point = selectedFork();
+  const result = await api("fork",{session:point.owner ?? connection,entry:point.id,prefixDigest:point.prefixDigest,base:el("base").value,candidate:el("target").value});
   await refresh(result.evidenceId);
 });
 for (const [button,action] of [["evaluate","evaluate"],["runResponse","replay"]]) el(button).onclick = handle(async () => {

@@ -524,15 +524,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             if (!greeted) throw new Error("Console observation requires hello");
             const session = hosted.session;
             if (type === "console_inventory") {
-              const active = new Set(session.getActiveToolNames());
-              if (command.inventory === "tools") return reply({sessionId,data:session.getAllTools().map(tool => ({
+              if (command.inventory === "mcp") return reply({sessionId,data:hosted.observedMcpServers()});
+              if (command.inventory === "tools") {
+                const active = new Set(session.getActiveToolNames());
+                return reply({sessionId,data:session.getAllTools().map(tool => ({
                 name:tool.name,description:tool.description,source:tool.sourceInfo?.source,scope:tool.sourceInfo?.scope,
                 path:tool.sourceInfo?.path,status:active.has(tool.name) ? "Active" : "Registered",
-              }))});
+                }))});
+              }
               if (command.inventory === "skills") return reply({sessionId,data:session.resourceLoader.getSkills().skills.map(skill => ({
                 name:skill.name,description:skill.description,path:skill.filePath,source:skill.sourceInfo.source,scope:skill.sourceInfo.scope,
               }))});
-              throw new Error("MCP provider inventory is unavailable in this session.");
+              throw new Error("Unknown session inventory.");
             }
             const manager = session.sessionManager;
             const detail = {sessionId,cwd:manager.getCwd(),branch:readGitBranch(manager.getCwd()),leaf:manager.getLeafId(),name:session.sessionName,questions:hosted.needsInput};
@@ -573,8 +576,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           releaseSessionOperation?.();
           inFlight--;
           requests.delete(request);
-          if (registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
-          else zeroSince ??= now();
+          // A passive console poll (including its handshake) cannot change session ownership.
+          if (type !== "console_frame" && type !== "console_inventory" && type !== "hello") {
+            if (registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
+            else zeroSince ??= now();
+          }
         }
       };
 

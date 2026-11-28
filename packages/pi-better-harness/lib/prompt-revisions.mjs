@@ -26,16 +26,23 @@ export function render({ template, modules }) {
   return lines.join("\n");
 }
 
-function revision(parent, template, modules) {
+function revision(parent, template, modules, originals) {
   const rendered = render({ template, modules });
-  return { id: digest(JSON.stringify([parent, template, modules])), parent, template, modules, digest: digest(rendered), rendered };
+  const identity = [parent, template, modules];
+  if (originals) {
+    if (parent || Object.keys(originals).length !== Object.keys(modules).length ||
+        Object.entries(modules).some(([name,text]) => originals[name]?.trim() !== text)) throw Error("Invalid package originals");
+    identity.push(originals);
+  }
+  return { id:digest(JSON.stringify(identity)), parent, template, modules, ...(originals && {originals}), digest:digest(rendered), rendered };
 }
 
 export function bundledRevision(directory = sources) {
   const template = readFileSync(join(directory, "AGENTS.md"), "utf8");
-  const modules = Object.fromEntries([...template.matchAll(/^\{\{([a-z][a-z0-9-]*)\}\}\r?$/gm)].map(([, id]) =>
-    [id, readFileSync(join(directory, "modules", id + ".md"), "utf8").trim()]));
-  return revision(null, template, modules);
+  const originals = Object.fromEntries([...template.matchAll(/^\{\{([a-z][a-z0-9-]*)\}\}\r?$/gm)].map(([, id]) =>
+    [id, readFileSync(join(directory, "modules", id + ".md"), "utf8")]));
+  const modules = Object.fromEntries(Object.entries(originals).map(([id,text]) => [id,text.trim()]));
+  return revision(null, template, modules, originals);
 }
 
 function read(path, fallback) {
@@ -70,11 +77,11 @@ export function readRevision(dir, id) {
     let verified;
     if (record.composition) {
       const {bundle} = record.composition;
-      const checked = revision(null, bundle.template, bundle.modules);
+      const checked = revision(null, bundle.template, bundle.modules, bundle.originals);
       if (checked.id !== bundle.id) throw Error("Corrupt bundled snapshot");
       verified = compose(record.parent, checked, orderedModules(record, checked));
     } else {
-      verified = revision(record.parent, record.template, record.modules);
+      verified = revision(record.parent, record.template, record.modules, record.originals);
       let root = verified;
       const seen = new Set();
       while (root.parent) {
@@ -85,8 +92,10 @@ export function readRevision(dir, id) {
         if (!parent || parent.id !== root.parent) break;
         root = parent;
       }
-      if (!root.parent && root.id === packageProof.bundle && revision(null, root.template, root.modules).id === root.id)
-        Object.defineProperty(verified, "legacyBundle", { value:revision(null, root.template, root.modules) });
+      if (!root.parent) {
+        const pinned = revision(null, root.template, root.modules, root.originals);
+        if (pinned.id === root.id) Object.defineProperty(verified, "legacyBundle", {value:pinned});
+      }
     }
     if (verified.id !== id || verified.digest !== record.digest || verified.rendered !== record.rendered)
       throw Error(`Corrupt prompt revision ${id}`);
@@ -106,7 +115,7 @@ const packageProof = {
 
 function packageRows(bundle) {
   return [...bundle.template.matchAll(/^\{\{([a-z][a-z0-9-]*)\}\}\r?$/gm)].map(([, name]) =>
-    ({ id: "bundled:" + name, origin: "bundled", text: bundle.modules[name], enabled: true }));
+    ({ id:"bundled:" + name, origin:"bundled", text:bundle.modules[name], original:bundle.originals?.[name] ?? bundle.modules[name], enabled:true }));
 }
 
 function compose(parent, bundle, rows) {
@@ -118,11 +127,12 @@ function compose(parent, bundle, rows) {
   for (const [index, row] of rows.entries()) {
     if (index < expected.length) {
       const shipped = expected[index];
-      if (row.id !== shipped.id || row.origin !== shipped.origin || row.text !== shipped.text || typeof row.enabled !== "boolean")
+      if (row.id !== shipped.id || row.origin !== shipped.origin || row.text !== shipped.text ||
+          (Object.hasOwn(row,"original") && row.original !== shipped.original) || typeof row.enabled !== "boolean")
         throw Error("Bundled text, order and origin are read-only. Toggle the module or create a user module.");
       if (Object.hasOwn(row, "override")) {
         if (typeof row.override !== "string" || row.override.includes(begin) || row.override.includes(end)) throw Error("Invalid bundled override.");
-        const base = row.overrideBase ?? digest(shipped.text);
+        const base = row.overrideBase ?? digest(shipped.original);
         checkId(base);
         overrides[row.id] = { text: row.override, base };
       }
@@ -166,7 +176,7 @@ export function attribution(record, shipped = record.legacyBundle ?? bundledRevi
   const rows = orderedModules(record, shipped);
   return { revision:record.id, renderedDigest:record.digest, bundle:bundle.id,
     packageEvidence:bundle.id === packageProof.bundle ? packageProof : null,
-    bundled:rows.filter(r => r.origin === "bundled").map(r => ({id:r.id, version:digest(r.text), enabled:r.enabled,
+    bundled:rows.filter(r => r.origin === "bundled").map(r => ({id:r.id, version:digest(r.original), enabled:r.enabled,
       effectiveDigest:digest(r.override ?? r.text), ...(Object.hasOwn(r,"override") && {override:r.override, overrideBase:r.overrideBase})})),
     users:rows.filter(r => r.origin === "user").map(r => ({id:r.id, version:digest(r.text)})) };
 }
@@ -184,12 +194,11 @@ export function editModules(dir, base, rows, preview = false) {
       throw Error("Bundled override provenance is read-only.");
     if (!Object.hasOwn(row, "override")) return row;
     if (row.origin !== "bundled") throw Error("Only bundled modules can have overrides.");
-    return { ...row, overrideBase: prior?.override === row.override ? prior?.overrideBase : digest(row.text) };
+    return { ...row, overrideBase: prior?.override === row.override ? prior?.overrideBase : digest(prior?.original ?? row.text) };
   });
-  let next = compose(base, bundle, rows);
-  if (bundle.id !== shipped.id) next = compose(base, shipped, upgradedRows(rows, shipped));
+  const next = compose(base, bundle, rows);
   if (preview) return next.rendered;
-  if (source.composition && source.composition.bundle.id === shipped.id &&
+  if (source.composition &&
       JSON.stringify(orderedModules(next)) === JSON.stringify(orderedModules(source))) throw Error("Edit leaves the module unchanged");
   persist(dir, source); persist(dir, next);
   return next.id;
@@ -240,7 +249,7 @@ export function upgradeComposition(dir, bundle = bundledRevision()) {
   if ((last.packageAtActivation ?? source.composition?.bundle.id) === bundle.id) return;
   let root = source;
   while (root.parent && !root.composition) root = readRevision(dir, root.parent);
-  const oldBundle = source.composition?.bundle ?? (root.id === packageProof.bundle ? root : bundle);
+  const oldBundle = source.composition?.bundle ?? source.legacyBundle ?? (root.id === packageProof.bundle ? root : bundle);
   if (!source.composition && oldBundle.id === bundle.id) return;
   const rows = orderedModules(source, oldBundle);
   const next = compose(source.id, bundle, upgradedRows(rows, bundle));

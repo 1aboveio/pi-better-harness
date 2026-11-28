@@ -85,6 +85,7 @@ import { clarifyCatalogRequest, createLaunchEnricher, blankCatalogSelector, hasC
 import { registerSubagentsGoalProvider } from "./goal-provider.domain.mjs";
 import { DEFAULT_WORKER_BRIDGE_TOOLS, PreSpawnResumeError, assertAssignmentPermissionScope, assertFinalResumeDispatch, releaseChild, cancelParkedWait, branchContains, captureWorkerPolicy, createOwnedAttemptStopper, childBridgeExtensionPath, childWriterLeaseEnv, createResumeOrchestration, createWorkerOperationsHost, finalizeWorkerParkAfterExit, manualResumeRefusal, ownerBindingFromContext, parkedWaitForRun, planWorkerBridgeTools, reconcileParkedWaits, resolveProductionSchemas, resumePrompt, settleResumedAttemptExit, } from "./worker-waits.domain.mjs";
 import { defaultUserRoot } from "./catalog-store.domain.mjs";
+import { inspectCatalog } from "./catalog-resolver.domain.mjs";
 import { restrictContextFilesToWorktree } from "./shared-worktree-context.domain.mjs";
 import { noteCatalogHostContext, closeCatalogHost } from "./catalog-host-admission.domain.mjs";
 const SUBAGENT_MODE_ACTIONS = [
@@ -4500,7 +4501,7 @@ export default function (pi, managed) {
                 host.projectTrusted = false;
             const snapshot = await loadSharedLaunchSnapshot(host);
             return [...snapshot.roles.values(), ...snapshot.agents.values()].map(entry => ({
-                ...entry, name: entry.id, source: entry.kind === "role" ? "Roles" : "Named Agents",
+                ...inspectCatalog(snapshot, entry.id), name: entry.id, source: entry.kind === "role" ? "Roles" : "Named Agents",
                 sessionSettings: snapshot.sessionSettings?.[entry.id], savedSettings: snapshot.savedSettings?.[entry.id],
                 preferenceSources: snapshot.preferenceSources?.[entry.id],
             }));

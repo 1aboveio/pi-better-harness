@@ -44,6 +44,19 @@ test("ownership, exact package validation, legacy provenance and upgrade choices
     assert.throws(() => editModules(dir,base.id,bad), /Bundled|user module/);
   }
   assert.equal(currentInstructions(dir),base.rendered);
+  const original = rows[0].original;
+  assert.equal(original,await readFile(new URL("../extensions/harness-instructions/modules/"+rows[0].id.slice(8)+".md",import.meta.url),"utf8"));
+  const override = createCandidate(dir,base.id,base.id,rows[0].id,"");
+  assert.equal(createCandidate(dir,base.id,base.id,rows[0].id,"").id,override.id);
+  const offRows = orderedModules(readRevision(dir,override.id));
+  assert.equal(offRows[0].override,"");
+  offRows[0].enabled = false;
+  const offId = editModules(dir,override.id,offRows);
+  const reset = createCandidate(dir,base.id,offId,rows[0].id,null);
+  const resetRow = orderedModules(readRevision(dir,reset.id))[0];
+  assert.equal(resetRow.enabled,false);
+  assert.equal(Object.hasOwn(resetRow,"override"),false);
+  assert.equal(resetRow.original,original);
   rows[0].enabled = false;
   rows.push({id:"user:collaboration",origin:"user",text:"Local collaboration."});
   const draft = editModules(dir,base.id,rows);
@@ -65,9 +78,9 @@ test("ownership, exact package validation, legacy provenance and upgrade choices
   assert.equal(orderedModules(after)[0].enabled,false);
   assert.equal(attribution(after).packageEvidence,null);
   assert.deepEqual(attribution(readRevision(dir,draft)).packageEvidence,attribution(base).packageEvidence);
-  const original = JSON.parse(await readFile(new URL("./fixtures/original-bundled-revision.json",import.meta.url),"utf8"));
-  await writeFile(join(dir,"harness-prompt-revisions",original.id+".json"),JSON.stringify(original));
-  assert.equal(attribution(readRevision(dir,original.id)).packageEvidence.bundle,original.id);
+  const legacyPackage = JSON.parse(await readFile(new URL("./fixtures/original-bundled-revision.json",import.meta.url),"utf8"));
+  await writeFile(join(dir,"harness-prompt-revisions",legacyPackage.id+".json"),JSON.stringify(legacyPackage));
+  assert.equal(attribution(readRevision(dir,legacyPackage.id)).packageEvidence.bundle,legacyPackage.id);
   const currentProof = attribution(base).packageEvidence;
   if (currentProof) assert.equal(currentProof.bundle,base.id);
   assert.equal(readRevision(dir,draft).rendered,before);

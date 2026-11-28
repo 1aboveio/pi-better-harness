@@ -28,10 +28,14 @@ export function comparisonReport(record, source = "historical") {
   }
   if (record.results) {
     lines.push(record.suite ?? "Case suite", "Samples per case: " + record.sampleCount);
+    const scored = record.results.filter(row => ["Improved","Regressed","Tied"].includes(caseOutcome(row,record.sampleCount)));
+    lines.push(scored.length + " scored / " + (record.inputs?.length ?? record.results.length) + " total");
     for (const row of record.results) {
-      lines.push("", row.id + " / " + row.status, "Model: " + (row.config?.model ?? record.model ?? "unavailable"),
+      const frozen = record.scope === "complete sessions" ? record.inputs?.find(input => input.plan.id === row.id)?.plan : null;
+      lines.push("", row.id + " / " + caseOutcome(row,record.sampleCount), "Model: " + (row.config?.model ?? frozen?.model ?? record.model ?? "unavailable"),
         ...(row.rubric ? ["Required: " + row.rubric.required.join(", "), "Forbidden: " + row.rubric.forbidden.join(", ")] : []));
       if (row.source) lines.push("Session: " + row.session, "Expectation source: " + row.source);
+      if (frozen) lines.push("Starting checkpoint: "+frozen.start.head);
       if (row.expected) lines.push("Expected: " + (typeof row.expected === "string" ? row.expected : JSON.stringify(row.expected,null,2)));
       if (row.input) lines.push("Input", JSON.stringify(row.input, null, 2));
       if (row.counterexample) lines.push("Counterexample: " + row.counterexample);
@@ -47,6 +51,9 @@ export function comparisonReport(record, source = "historical") {
     }
   } else if (record.baselineOutput && record.candidateOutput) {
     const comparison = replyComparison(record,source);
+    if (record.entry) lines.push("Fork entry: "+record.entry+" · Turn "+record.turn);
+    else if (record.sourceEntry) lines.push("User entry: "+record.sourceEntry);
+    lines.push("Replay scope: "+(record.scope ?? "Captured response only"));
     lines.push("Model: " + record.provider + "/" + record.model, "Samples per revision: 1",
       "Source session: " + (record.session ?? "Unavailable"),"Captured request: " + (record.caseId ?? "Unavailable"),
       "Request", JSON.stringify(record.input, null, 2), "Historical reply",comparison.historical,

@@ -52,24 +52,32 @@ function detail() {
   controls.append(link("Back to sessions",back?.path || "/sessions"));
   const screen = node("pre"), meta = node("pre"); screen.className = "terminal";
   content.append(screen,meta);
-  let live = true, timer;
+  let generation = 0, timer, previous;
   const read = async () => {
+    const request = generation;
     try {
       const frame = await api("console_frame",{sessionId});
-      if (!live) return;
-      el("notice").textContent = frame.kind === "companion" ? "Companion terminal · Read only" : "Hosted session · Passive TUI";
-      if (frame.cursor) {
-        const lines = frame.screen.split("\n"), y = frame.cursor.y, x = frame.cursor.x;
-        const line = Array.from(lines[y] ?? "");
-        const cursor = node("mark",line[x] ?? " ");
-        screen.replaceChildren(lines.slice(0,y).map(l=>l+"\n").join("")+line.slice(0,x).join(""),cursor,line.slice(x+1).join("")+"\n"+lines.slice(y+1).join("\n"));
-      } else screen.textContent = frame.screen;
-      meta.textContent = [frame.name,frame.sessionId,frame.cwd,frame.branch,frame.leaf,...frame.questions.map(q=>JSON.stringify(q))].filter(Boolean).join("\n");
-    } catch (error) { screen.textContent = ""; meta.textContent = ""; report(error); }
-    if (live) timer = setTimeout(read,750);
+      if (request !== generation) return;
+      const encoded = JSON.stringify(frame);
+      if (encoded !== previous) {
+        el("notice").textContent = frame.kind === "companion" ? "Companion terminal · Read only" : "Hosted session · Passive TUI";
+        if (frame.cursor) {
+          const lines = frame.screen.split("\n"), y = frame.cursor.y, x = frame.cursor.x;
+          const line = Array.from(lines[y] ?? "");
+          const cursor = node("mark",line[x] ?? " ");
+          screen.replaceChildren(lines.slice(0,y).map(l=>l+"\n").join("")+line.slice(0,x).join(""),cursor,line.slice(x+1).join("")+"\n"+lines.slice(y+1).join("\n"));
+        } else screen.textContent = frame.screen;
+        meta.textContent = [frame.name,frame.sessionId,frame.cwd,frame.branch,frame.leaf,...frame.questions.map(q=>JSON.stringify(q))].filter(Boolean).join("\n");
+        previous = encoded;
+      }
+    } catch (error) {
+      if (request !== generation) return;
+      previous = undefined; screen.textContent = ""; meta.textContent = ""; report(error);
+    }
+    timer = setTimeout(read,750);
   };
-  addEventListener("pagehide",()=>{ live=false; clearTimeout(timer); });
-  addEventListener("pageshow",e=>{ if(e.persisted && !live){live=true; read();} });
+  addEventListener("pagehide",()=>{ generation++; clearTimeout(timer); });
+  addEventListener("pageshow",e=>{ if(e.persisted) read(); });
   read();
 }
 async function inventory(data) {
@@ -78,6 +86,7 @@ async function inventory(data) {
   const scope = select([["","Select session"],...choices]), query = node("input");
   query.type = "search"; controls.append(field("Session",scope),field("Search",query));
   const format = select([["Tree","Tree"],["Flat","Flat"]]), status = select([["","All"],["Active","Active"],["Registered","Registered"]]);
+  format.id = "tools-view";
   if (page === "tools") controls.append(field("View",format),field("Status",status));
   const access = select([["project","Host context"],["personal","Personal only"]]);
   if (catalog) controls.append(field("Scope",access));
@@ -119,6 +128,7 @@ async function overview(action = "console_status") {
   controls.replaceChildren(); content.replaceChildren(); el("notice").textContent = "";
   if (sessionId) return detail();
   controls.append(button("Refresh",()=>overview()));
+  if (page === "catalog") return inventory();
   const data = await api(action);
   if (page === "server") {
     const hello = data.hello;

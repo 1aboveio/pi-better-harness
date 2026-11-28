@@ -51,7 +51,7 @@ export async function openPromptManager(dir, ui, session, toggleShare, isShared,
             }
             if (op === "Reset to original") { delete rows[i].override; delete rows[i].overrideBase; }
             if (op === "Turn off" || op === "Turn on") rows[i].enabled = op === "Turn on";
-            if (op === "Read shipped text") await ui.editor(item + " (read-only)", rows[i].text);
+            if (op === "Read shipped text") await ui.editor(item + " (read-only)", rows[i].original);
             if (op === "Package validation") await ui.editor("Package validation", state.attribution.packageEvidence
               ? state.attribution.packageEvidence.scope + "\n" + state.attribution.packageEvidence.url : "No matching upstream evidence.");
             continue;

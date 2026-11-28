@@ -170,6 +170,11 @@ export class HostedSession {
     finally { this.operations--; this.operationRecords.delete(record); }
   }
 
+  observedMcpServers() {
+    if (!this.activity) throw new Error("MCP provider inventory is unavailable in this session.");
+    return this.activity.observedMcpServers();
+  }
+
   consoleProjection() {
     const messages = [...this.session.messages, ...(this.activeMessage ? [this.activeMessage] : [])];
     const lines = messages.flatMap(message => {

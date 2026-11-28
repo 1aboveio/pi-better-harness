@@ -92,6 +92,14 @@ export async function startPromptWeb(dir) {
       return data.result;
     };
     let session = args.session ? { describe: () => send({ action: "describe" }), run: send } : null;
+    if (args.action === "recommend_fork" && !args.session) {
+      const owners = await Promise.allSettled(list.map(async peer => {
+        const points = await send(args,peer);
+        return points.map(point => ({...point, owner:peer.id}));
+      }));
+      return owners.flatMap(owner => owner.status === "fulfilled" ? owner.value : [])
+        .sort((left,right) => right.score-left.score || right.turn-left.turn || left.session.localeCompare(right.session));
+    }
     if (args.action === "recommend_sessions") {
       const observed = await Promise.allSettled(list.map(async peer=>({owner:peer.id,plan:await send({action:"session_plan"},peer)})));
       return {sessions:sessionSelection(dir,args,observed.flatMap(result=>result.status === "fulfilled" && result.value.plan ? [result.value] : [])),

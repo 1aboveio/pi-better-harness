@@ -203,6 +203,12 @@ test("Web evaluates a recommended set of complete sessions against their predecl
       await browser("open",url.origin+"/prompts/edit"+url.hash);
       await browser("wait","--text","Package validation");
       await browser("fill",'[aria-label="bundled:communication Markdown"]',edited);
+      assert.equal(await browser("eval","document.activeElement.value === document.querySelector('#draft mark').textContent"),"true");
+      await browser("click",'[data-view="replay"]');
+      await browser("wait","#runFork:enabled");
+      await browser("click",'[data-view="edit"]');
+      assert.equal(await browser("get","value",'[aria-label="bundled:communication Markdown"]'),edited);
+      assert.equal(await browser("eval","document.activeElement.value === document.querySelector('#draft mark').textContent"),"true");
       await browser("click","#save");
       await browser("wait","--text","Untested");
       const saved = /Saved ([a-f0-9]{64})/.exec(await browser("get","text","#notice"))[1];
@@ -255,6 +261,25 @@ test("browser replays a named session capture and TUI evaluates the selected rev
   };
   f.ctx.ui.input = async () => "1";
   f.ctx.ui.editor = async (_, value) => { displays.push(value); };
+  const originalBrowser = process.env.BROWSER;
+  process.env.BROWSER = "none";
+  try {
+    let address;
+    const notify = f.ctx.ui.notify;
+    f.ctx.ui.notify = (message,level) => {
+      if (message.startsWith("http://")) address = new URL(message);
+      else notify(message,level);
+    };
+    queue = ["Open in browser","Close"];
+    await f.command("manager");
+    assert.equal(address.pathname,"/prompts/edit");
+    assert.equal((await fetch(address)).status,200);
+    assert.deepEqual((await api({action:"state"})).connections,[]);
+    f.ctx.ui.notify = notify;
+  } finally {
+    if (originalBrowser === undefined) delete process.env.BROWSER;
+    else process.env.BROWSER = originalBrowser;
+  }
   queue = ["Connect browser", "Close"];
   await f.command("manager");
   const session = (await api({ action:"state" })).connections[0].id;
@@ -316,6 +341,31 @@ test("browser replays a named session capture and TUI evaluates the selected rev
   assert.ok(f.calls.slice(count).every(body=>!JSON.stringify(body).includes("Released yesterday") && !JSON.stringify(body).includes("Actually, deployment failed")));
   assert.notEqual(fork.baselineOutput.text,fork.candidateOutput.text);
   assert.deepEqual(branch,sourceBefore);
+  // Resume a Pi branch which predates sharing or request capture.
+  const archivedReply = {role:"assistant", api:"openai-completions", provider:"fixture", model:"local",
+    stopReason:"stop", content:[{type:"text",text:"Historical release."}]};
+  branch.splice(0,branch.length,{type:"message",id:"archived",message:user("Check the release status.")},
+    {type:"message",id:"reply",message:archivedReply},
+    {type:"message",id:"later",message:user("Actually, it failed.")},
+    {type:"message",id:"later-reply",message:archivedReply},
+    {type:"compaction",summary:"Private future summary."},
+    {type:"message",id:"partial",message:user("Another check?")},{type:"message",id:"partial-reply",message:archivedReply});
+  const historicalCalls = f.calls.length;
+  const archive = await api({action:"recommend_fork",...pair,session:""});
+  assert.equal(historicalCalls,f.calls.length);
+  assert.deepEqual(archive.map(p=>p.id),["archived","later"]);
+  const decision = archive[0];
+  assert.equal(decision.owner,session);
+  assert.match(decision.scope,/Reconstructed text turn/);
+  const reconstructed = await api({action:"fork",...pair,session:decision.owner,entry:decision.id,prefixDigest:decision.prefixDigest});
+  assert.equal(reconstructed.reference[0].text,"Historical release.");
+  for (const body of f.calls.slice(historicalCalls)) {
+    assert.deepEqual(body.messages.slice(1),[branch[0].message]);
+    assert.equal(body.tools,undefined);
+  }
+  assert.equal(f.calls.length,historicalCalls+2);
+  branch[0].message.content += " Edited.";
+  await assert.rejects(api({action:"fork",...pair,entry:decision.id,prefixDigest:decision.prefixDigest}),/prefix is unavailable/);
   await assert.rejects(api({action:"fork",...pair,entry:points[1].id,prefixDigest:points[0].prefixDigest}),/prefix is unavailable/);
   await assert.rejects(api({action:"promote",...pair,evidence:toggledEvidence,confirmed:true}),/completed comparison/);
   await api({action:"judge", ...pair, evidence:replay.evidenceId, judgment:"Direct answer."});

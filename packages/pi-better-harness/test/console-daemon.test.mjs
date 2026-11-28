@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +14,17 @@ import { consoleDaemon } from "../lib/console-daemon.mjs";
 
 test("console launcher observes a stopped daemon, explicitly starts its owner and opens the filtered session", async t => {
   const env = makeEnv();
+  writeFileSync(join(env.agentDir,"extensions","mcp-observation.ts"),`
+    export default function (pi) {
+      pi.on("session_start", (_,ctx) => {
+        if (ctx.cwd !== ${JSON.stringify(env.cwd)}) return;
+        pi.events.emit("pi-mcp-adapter/status/v1",{version:1,servers:[
+          {name:"Docs",status:"connected",toolCount:2,env:{TOKEN:"fixture-secret"}},
+          {name:"Local",status:"not-connected",toolCount:0,headers:{authorization:"fixture-secret"}}
+        ]});
+      });
+    }
+  `);
   const socket = join(env.serverDir,"pi-server.sock");
   const cli = fileURLToPath(new URL("../bin/pi-better-harness.mjs",import.meta.url));
   const launcher = spawn(process.execPath,[cli,"web"],{env:{...process.env,...env.vars,BROWSER:"none"},stdio:["ignore","pipe","inherit"]});
@@ -70,6 +81,13 @@ test("console launcher observes a stopped daemon, explicitly starts its owner an
   assert.deepEqual((await api("console_status")).sessions,direct);
   assert.deepEqual(direct.filter(s=>s.needsInput.length).map(s=>s.sessionId),[pending]);
   for (const sessionId of [idle,pending]) assert.equal((await api("console_frame",{sessionId})).sessionId,sessionId);
+  assert.deepEqual(await api("console_inventory",{sessionId:pending,inventory:"mcp"}),[
+    {name:"Docs",status:"connected",source:"Configured providers",toolCount:2},
+    {name:"Local",status:"not-connected",source:"Configured providers",toolCount:0}]);
+  await assert.rejects(api("console_inventory",{sessionId:idle,inventory:"mcp"}),/unavailable/);
+  const tools = await api("console_inventory",{sessionId:pending,inventory:"tools"});
+  const skills = await api("console_inventory",{sessionId:pending,inventory:"skills"});
+  assert.ok(Array.isArray(skills));
   if (browserEnabled) {
     await browser("click",'a[href="/sessions"]'); await browser("wait","--text","Idle session");
     await browser("check",'input[type="checkbox"]');
@@ -79,6 +97,23 @@ test("console launcher observes a stopped daemon, explicitly starts its owner an
     await browser("wait","#session-"+pending);
     assert.equal(await browser("eval","document.activeElement.id"),'"session-'+pending+'"');
     assert.equal(await browser("eval","document.querySelector('input[type=checkbox]').checked"),"true");
+    await browser("set","viewport","390","844");
+    await browser("click",'a[href="/tools"]');
+    await browser("wait","--text","Built-in");
+    const tool = tools.find(t=>t.name === "read");
+    assert.ok(tool && tools.filter(t=>t.source === tool.source).length >= 2 && tools.some(t=>t.source !== tool.source));
+    await browser("fill",'input[type="search"]',"read");
+    await browser("find","role","button","click","--name","read","--exact");
+    await browser("select","#tools-view","Flat");
+    assert.equal(await browser("eval","document.querySelector('table') ? 'Flat' : document.querySelector('#tools-view').value + ' without table'"),'"Flat"');
+    assert.equal(await browser("eval","JSON.parse(document.querySelector('#content pre').textContent).name"),'"read"');
+    await browser("click",'a[href="/mcp"]');
+    await browser("wait","#controls select");
+    await browser("select","select",pending);
+    await browser("wait","--text","Docs");
+    await browser("select","select",idle);
+    await browser("wait","--text","unavailable");
+    assert.equal(await browser("eval","document.querySelector('#content').textContent.includes('Docs')"),"false");
   }
   assert.ok((await client.call({type:"list_sessions"})).data.sessions.every(s=>!s.hasController));
   t.diagnostic("Instance "+overview.hello.instanceId+"; SDK "+overview.hello.piVersion+"; protocol "+overview.hello.protocolVersion+"; pending session "+pending+"; observed "+overview.observedAt);
