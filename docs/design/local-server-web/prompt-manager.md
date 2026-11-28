@@ -28,6 +28,8 @@
 
 例如，用户修改了「有未完成的检查时写明负责人」这条规则。页面推荐 *Release readiness review* 第 8 轮，展示当时的提问与相关性。点击 **Run fork replay**，从该用户输入前的同一历史节点建立两个独立分支，以 baseline 和 candidate 分别续跑。后续真实答复、后续用户纠正及预期结果均不进入两个分支的起始输入。源会话保留原状。结果并排显示，可记录判断和理由。
 
+结果区默认可直接对照 **Historical reply** 与 **Candidate**，查看当时用户收到的回答和新回答。切换到 **Rerun baseline vs candidate** 可查看同条件重跑的两份回答。历史回答标注来源会话与回合，生成回答标注版本与运行记录。历史回答缺失时说明原因，仍可查看两次重跑的差异。两个比较都留在 Replay 页。[对照验收 #974](https://github.com/1aboveio/pi-better-harness/issues/974)
+
 **Change fork point** 用于更换推荐。只拿得到某次请求时，明确提供范围更窄的单条响应回放。如果缺少可用节点或访问权限，页面说明缺什么、如何恢复。
 
 ### Evaluate sessions

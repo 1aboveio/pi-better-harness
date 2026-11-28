@@ -30,6 +30,8 @@ server 按需启动；无客户端、托管保留或可推进后台工作时自�
 
 验收分别覆盖确认已停止后的显式启动、观测超时后的重试、会话 TUI 的只读直达与重连、目录作用域隔离、三个能力清单的只读查询，以及 daemon 离线时进入 Prompts。控制台页面和 Prompt Manager 各自验收；汇合点是共同导航与 agent 目录选择。真实运行时验收使用临时 agent 目录和本机 daemon；设计原型使用示例数据。
 
+Server 总览和 Sessions 列表共用所选 agent 目录的 daemon 数据。总览显示握手确认的实例、SDK 和协议，列表按工作目录分组，允许筛选待输入会话。打开列表中的会话时沿用其 session ID，返回后保留原筛选。入口、真实 daemon 读写和只读 TUI 可以分别验收，Epic 用同一真实会话串起三者。[统一入口 #970](https://github.com/1aboveio/pi-better-harness/issues/970) · [总览与会话列表 #973](https://github.com/1aboveio/pi-better-harness/issues/973) · [会话 TUI #967](https://github.com/1aboveio/pi-better-harness/issues/967) · [控制台 Epic #971](https://github.com/1aboveio/pi-better-harness/issues/971)
+
 ## 系统唤醒后的读取线程监测
 
 系统睡眠会同时暂停 server 主线程上的 watchdog 和读取线程（read worker）。2026-11-20 的一次合盖睡眠持续了 218 秒，watchdog 在唤醒后记录到约 216 秒的心跳空档。当时没有正在执行或排队的读取请求。仅凭睡眠前的心跳时间，无法判断读取线程在唤醒后能否响应。
