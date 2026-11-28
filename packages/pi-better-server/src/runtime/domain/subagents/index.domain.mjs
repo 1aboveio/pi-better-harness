@@ -81,7 +81,7 @@ import { assertThinkingLevel, parseModelThinking } from "./thinking.domain.mjs";
 import { absolutizeSkillPaths, configuredSkillExposure, describeSkillExposure, normalizeSkillExposure, resolveSkillExposure, skillLaunchArgs, } from "./skills.domain.mjs";
 import { createAgentOperations } from "./agent-operations.domain.mjs";
 import { createAgentSessionSettings } from "./agent-session-settings.domain.mjs";
-import { clarifyCatalogRequest, createLaunchEnricher, blankCatalogSelector, hasCatalogSelector, loadSharedLaunchSnapshot, noteCatalogHost, prepareCatalogJob, catalogDefaultNote, tiersForLaunch, } from "./catalog-runtime.domain.mjs";
+import { clarifyCatalogRequest, createLaunchEnricher, blankCatalogSelector, hasCatalogSelector, loadSharedLaunchSnapshot, readConsoleCatalog, noteCatalogHost, prepareCatalogJob, catalogDefaultNote, tiersForLaunch, } from "./catalog-runtime.domain.mjs";
 import { registerSubagentsGoalProvider } from "./goal-provider.domain.mjs";
 import { DEFAULT_WORKER_BRIDGE_TOOLS, PreSpawnResumeError, assertAssignmentPermissionScope, assertFinalResumeDispatch, releaseChild, cancelParkedWait, branchContains, captureWorkerPolicy, createOwnedAttemptStopper, childBridgeExtensionPath, childWriterLeaseEnv, createResumeOrchestration, createWorkerOperationsHost, finalizeWorkerParkAfterExit, manualResumeRefusal, ownerBindingFromContext, parkedWaitForRun, planWorkerBridgeTools, reconcileParkedWaits, resolveProductionSchemas, resumePrompt, settleResumedAttemptExit, } from "./worker-waits.domain.mjs";
 import { defaultUserRoot } from "./catalog-store.domain.mjs";
@@ -4490,6 +4490,17 @@ export default function (pi, managed) {
     };
     const contribution = { id: "subagents", label: "Subagents", command: "/subagents settings", open: openSettings };
     const agentsContribution = { id: "agents", label: "Agents", command: "/agents", open: agentOperations.openCatalog };
+    const unsubscribeConsoleCatalog = pi.events?.on?.("harness-console:read-catalog", (payload) => {
+        const request = payload;
+        if (!request?.ctx || typeof request.reply !== "function")
+            return;
+        request.reply((async () => {
+            const host = catalogHostFrom(request.ctx);
+            if (request.personal)
+                host.projectTrusted = false;
+            return readConsoleCatalog(host);
+        })());
+    });
     const registerSettings = () => {
         pi.events?.emit("harness-settings:register", contribution);
         pi.events?.emit("harness-settings:register", agentsContribution);
@@ -4822,6 +4833,8 @@ export default function (pi, managed) {
             unsubscribeOutcomeWorkflow();
         if (typeof unsubscribeToolLoading === "function")
             unsubscribeToolLoading();
+        if (typeof unsubscribeConsoleCatalog === "function")
+            unsubscribeConsoleCatalog();
         if (typeof unsubscribeSettingsRequest === "function")
             unsubscribeSettingsRequest();
         // #625: subagent children are detached process groups that outlive this

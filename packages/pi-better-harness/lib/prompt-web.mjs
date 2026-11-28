@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { managerAction } from "./prompt-manager.mjs";
+import { evaluateSessions, sessionSelection } from "./prompt-sessions.mjs";
 
 async function listen(dispatch, ui = false) {
   const token = randomBytes(32).toString("hex");
@@ -15,9 +16,14 @@ async function listen(dispatch, ui = false) {
     res.setHeader("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
     if ("http://" + req.headers.host !== origin) { res.writeHead(403).end(); return; }
     const assets = { "/": ["prompt.html", "text/html"], "/manager.js": ["prompt-ui.mjs", "text/javascript"],
+      "/prompts/edit":["prompt.html","text/html"], "/prompts/replay":["prompt.html","text/html"],
+      "/console.js":["console-ui.mjs","text/javascript"],
+      "/prompt-layout.mjs":["prompt-layout.mjs","text/javascript"],
       "/prompt-report.mjs": ["prompt-report.mjs", "text/javascript"], "/manager.css": ["prompt.css", "text/css"] };
-    if (ui && req.method === "GET" && Object.hasOwn(assets, req.url)) {
-      const [file, type] = assets[req.url];
+    const pathname = req.url.split("?")[0];
+    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|catalog|mcp|skills|tools)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
+    if (ui && req.method === "GET" && page && Array.isArray(page)) {
+      const [file, type] = page;
       res.writeHead(200, { "content-type": type + "; charset=utf-8" }).end(readFileSync(new URL(file, import.meta.url)));
       return;
     }
@@ -67,14 +73,18 @@ function connections(dir) {
 }
 export async function startPromptWeb(dir) {
   return listen(async args => {
+    if (["console_status","console_start","console_frame","console_inventory"].includes(args.action)) {
+      const {consoleDaemon} = await import("./console-daemon.mjs");
+      return consoleDaemon(dir,args);
+    }
     const list = connections(dir);
     const selected = list.find(s => s.id === args.session);
-    const send = async request => {
-      if (!selected) throw Error("Pi session disconnected. Reconnect from Prompt manager in Pi.");
-      const origin = "http://127.0.0.1:" + Number(selected.port);
+    const send = async (request, peer = selected) => {
+      if (!peer) throw Error("Pi session disconnected. Reconnect from Prompt manager in Pi.");
+      const origin = "http://127.0.0.1:" + Number(peer.port);
       let response;
       try { response = await fetch(origin + "/api", { method: "POST", redirect: "error",
-        headers: { "content-type": "application/json", origin, authorization: "Bearer " + selected.token }, body: JSON.stringify(request) }); }
+        headers: { "content-type": "application/json", origin, authorization: "Bearer " + peer.token }, body: JSON.stringify(request) }); }
       catch { throw Error("Pi session closed. Reconnect from Prompt manager in Pi."); }
       if (response.status === 403) throw Error("Pi session connection expired.");
       const data = await response.json();
@@ -82,6 +92,21 @@ export async function startPromptWeb(dir) {
       return data.result;
     };
     let session = args.session ? { describe: () => send({ action: "describe" }), run: send } : null;
+    if (args.action === "recommend_fork" && !args.session) {
+      const owners = await Promise.allSettled(list.map(async peer => {
+        const points = await send(args,peer);
+        return points.map(point => ({...point, owner:peer.id}));
+      }));
+      return owners.flatMap(owner => owner.status === "fulfilled" ? owner.value : [])
+        .sort((left,right) => right.score-left.score || right.turn-left.turn || left.session.localeCompare(right.session));
+    }
+    if (args.action === "recommend_sessions") {
+      const observed = await Promise.allSettled(list.map(async peer=>({owner:peer.id,plan:await send({action:"session_plan"},peer)})));
+      return {sessions:sessionSelection(dir,args,observed.flatMap(result=>result.status === "fulfilled" && result.value.plan ? [result.value] : [])),
+        unavailable:observed.flatMap((result,i)=>result.status === "rejected" ? [list[i].name + ": " + result.reason.message] : [])};
+    }
+    if (args.action === "evaluate_sessions") return evaluateSessions(dir,args,list,send);
+    if (args.action === "catalog_read") return send({action:"catalog_read",personal:args.personal === true});
     if (args.action !== "state") return managerAction(dir, args, session);
     let problem;
     if (session) {
@@ -92,14 +117,18 @@ export async function startPromptWeb(dir) {
   }, true);
 }
 
-export async function launchPromptWeb(dir, stdout) {
-  const web = await startPromptWeb(dir);
-  stdout.write(web.url + "\n");
+export function openConsolePage(web, path, stdout) {
+  const url = new URL(path + "#" + web.token, web.url).href;
+  stdout.write(url + "\n");
   if (process.env.BROWSER !== "none") {
     const [cmd, ...args] = process.platform === "darwin" ? ["open"] : process.platform === "win32"
       ? ["rundll32", "url.dll,FileProtocolHandler"] : ["xdg-open"];
-    const child = spawn(cmd, [...args, web.url], { detached: true, stdio: "ignore" });
+    const child = spawn(cmd, [...args, url], { detached: true, stdio: "ignore" });
     child.on("error", () => {}); child.unref();
   }
+}
+
+export async function launchPromptWeb(dir, stdout, path = "/prompts/edit") {
+  openConsolePage(await startPromptWeb(dir),path,stdout);
   return 0;
 }

@@ -6,6 +6,7 @@ import { join, dirname } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { attachCommand } from "../src/remote/attach.ts";
+import { DaemonClient } from "../src/client.ts";
 import { Client, gate, llmCalls, makeEnv, spawnDaemon, waitFor, type Env } from "./helpers.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -37,7 +38,7 @@ describe("pi-remote attach (tmux companion on a real daemon)", { skip: haveTmux 
 
   function runCli(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
     return new Promise((resolve) => {
-      const child = spawn(process.execPath, [cliPath, ...args], { env: { ...process.env, ...env.vars, PI_REMOTE_STATE_DIR: join(env.root, "state") }, stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn(process.execPath, [cliPath, ...args, "--socket", socketPath], { env: { ...process.env, ...env.vars, PI_REMOTE_STATE_DIR: join(env.root, "state") }, stdio: ["ignore", "pipe", "pipe"] });
       let stdout = "";
       let stderr = "";
       child.stdout!.on("data", (c: Buffer) => (stdout += c));
@@ -137,7 +138,29 @@ describe("pi-remote attach (tmux companion on a real daemon)", { skip: haveTmux 
     type("ask favourite colour?");
     await waitFor("dialog in the pane", () => pane().includes("? favourite colour?"));
     assert.equal((await summary()).needsInput.length, 1);
-    type("blue");
+    let observer = await DaemonClient.connect(socketPath);
+    try {
+      const {data: frame} = await observer.call({type:"console_frame",sessionId});
+      assert.equal(frame.sessionId,sessionId);
+      assert.equal(frame.kind,"companion");
+      assert.match(frame.screen,/favourite colour/);
+      assert.equal(frame.questions.length,1);
+      const target = "=pi-"+sessionId.slice(0,12)+":";
+      const geometry = () => tmux("display-message","-p","-t",target,"#{pane_width}x#{pane_height}");
+      const size = geometry();
+      tmux("send-keys","-t",target,"-l","blu");
+      await waitFor("controller edits visible to observer", async () => {
+        const next = (await observer.call({type:"console_frame",sessionId})).data;
+        return next.screen.includes("blu") && next.cursor?.x !== frame.cursor?.x;
+      });
+      observer.close();
+      tmux("send-keys","-t",target,"-l","e");
+      observer = await DaemonClient.connect(socketPath);
+      await waitFor("reconnected observer sees the edited answer", async () =>
+        (await observer.call({type:"console_frame",sessionId})).data.screen.includes("blue"));
+      assert.equal(geometry(),size);
+      tmux("send-keys","-t",target,"Enter");
+    } finally { observer.close(); }
     await waitFor("answer to reach the tool", () => userTexts().length > 0 && llmCalls(env).some((c) => c.messages.some((m) => m.role === "toolResult" && m.text === "answer:blue")));
     await waitFor("dialog to clear", async () => (await summary()).needsInput.length === 0);
   });

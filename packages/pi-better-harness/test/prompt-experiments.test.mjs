@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { createServer } from "node:http";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -17,9 +18,9 @@ const action = (name, args) => ({ id: "fixture-" + name, type: "function", funct
 const toolReply = (call, content) => ({ role: "tool", tool_call_id: call.id, content });
 const edited = "Answer narrow status questions directly. Keep material qualifications.";
 
-async function fixture(t, respond) {
+async function fixture(t, respond, sharedDir) {
   const root = await mkdtemp(join(tmpdir(), "prompt-experiment-"));
-  const dir = join(root, "agent");
+  const dir = sharedDir ?? join(root, "agent");
   const cwd = join(root, "workspace");
   await mkdir(cwd);
   const previous = process.env.PI_CODING_AGENT_DIR;
@@ -134,6 +135,108 @@ test("cancellation preserves the partial tool trace", async () => {
   assert.equal(result.trace.at(-1).content, "recorded result");
 });
 
+test("Web evaluates a recommended set of complete sessions against their predeclared file checks", async t => {
+  const sessions = [];
+  for (const [name, expected] of [["status","pending"],["handoff","reviewed"],["external","published"]]) {
+    const f = await fixture(t, body => {
+      if (body.messages.at(-1).content === "Review the " + name + " decision.")
+        return body.messages[0].content.includes(edited) ? "Hold for verification." : "Ready.";
+      if (body.messages.at(-1).role === "tool") return "Finished.";
+      if (name === "external") return action("external-publish",{});
+      const candidate = body.messages[0].content.includes(edited);
+      const content = name === "status" ? candidate ? "released" : "pending" : candidate ? "reviewed" : "missing";
+      return action("write",{path:"result.txt",content});
+    },sessions[0]?.dir);
+    const branch = [];
+    f.ctx.sessionManager = {getSessionId:()=>name,getBranch:()=>branch,getLeafEntry:()=>branch.at(-1)};
+    const git = (...args)=>execFileSync("git",["-C",f.cwd,...args],{stdio:"pipe"});
+    git("init");
+    await writeFile(join(f.cwd,"result.txt"),"starting artifact");
+    git("add","result.txt"); git("-c","user.name=Test","-c","user.email=test@example.invalid","commit","-m","start");
+    const spec = {turns:2,independentTurns:[2],required:["result.txt"],checks:[{path:"result.txt",equals:expected}]};
+    await writeFile(join(f.cwd,"acceptance.json"),JSON.stringify(spec));
+    await f.command("task-capture","acceptance.json");
+    const queue = ["Connect browser","Close"]; f.ctx.ui.select = async()=>queue.shift();
+    await f.command("manager");
+    const initial = user("Review the " + name + " decision.");
+    const next = user("Actually, update the " + name + " record.");
+    branch.push({type:"message",id:"decision-"+name,message:initial});
+    f.request([initial]); f.reference(); f.event("agent_end",{});
+    branch.push({type:"message",id:"reply-"+name,message:{role:"assistant",content:[{type:"text",text:"Already shipped."}],stopReason:"stop"}},
+      {type:"message",id:"update-"+name,message:next});
+    f.request([initial,text("Already shipped."),next]); f.event("agent_end",{});
+    branch.push({type:"message",id:"end-"+name,message:{role:"assistant",content:[{type:"text",text:"Recorded."}],stopReason:"stop"}});
+    t.after(()=>f.event("session_shutdown",{}));
+    sessions.push(f);
+  }
+  const f = sessions[0], web = await startPromptWeb(f.dir); t.after(()=>web.close());
+  const url = new URL(web.url);
+  const api = async args => {
+    const response = await fetch(url.origin+"/api",{method:"POST",headers:{origin:url.origin,authorization:"Bearer "+web.token,"content-type":"application/json"},
+      body:JSON.stringify({base:f.active,candidate:f.candidate,...args})});
+    const data = await response.json(); assert.ok(response.ok,data.error); return data.result;
+  };
+  const choices = (await api({action:"recommend_sessions"})).sessions;
+  assert.equal(choices.length,3); assert.ok(choices.every(c=>c.recommended && c.source.endsWith("/acceptance.json")));
+  assert.ok(sessions.every(s=>!s.calls.length));
+  const single = await api({action:"evaluate_sessions",selection:choices.filter(c=>c.session==="status")});
+  assert.equal(single.results.length,1);
+  const run = await api({action:"evaluate_sessions",selection:choices});
+  const bySession = Object.fromEntries(run.results.map(r=>[r.session,r]));
+  for (const [name,baseline,candidate] of [["status","pass","fail"],["handoff","fail","pass"],["external","inconclusive","inconclusive"]]) {
+    const sample = bySession[name].samples[0]; assert.equal(sample.baseline.status,baseline); assert.equal(sample.candidate.status,candidate);
+  }
+  assert.equal(run.results.filter(r=>r.status==="scored").length,2);
+  assert.match(bySession.external.error,/Unsupported tool/);
+  assert.equal(bySession.status.samples[0].candidate.checks[0].actual,"released");
+  const history = await api({action:"state"});
+  assert.ok(history.evidence.some(e=>e.evidenceId===run.evidenceId && e.inputs.length===3));
+  assert.equal(history.active,f.active);
+  for (const s of sessions) {
+    assert.equal(await readFile(join(s.cwd,"result.txt"),"utf8"),"starting artifact");
+    assert.ok(s.calls.every(body=>!JSON.stringify(body.messages).includes("acceptance.json") && !JSON.stringify(body).includes("Original answer")));
+  }
+  if (process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1") {
+    const browser = async (...args) => (await promisify(execFile)("agent-browser",["--session","epic-"+process.pid,...args],
+      {timeout:30000})).stdout.trim();
+    try {
+      await browser("open",url.origin+"/prompts/edit"+url.hash);
+      await browser("wait","--text","Package validation");
+      await browser("fill",'[aria-label="bundled:communication Markdown"]',edited);
+      assert.equal(await browser("eval","document.activeElement.value === document.querySelector('#draft mark').textContent"),"true");
+      await browser("click",'[data-view="replay"]');
+      await browser("wait","#runFork:enabled");
+      await browser("click",'[data-view="edit"]');
+      assert.equal(await browser("get","value",'[aria-label="bundled:communication Markdown"]'),edited);
+      assert.equal(await browser("eval","document.activeElement.value === document.querySelector('#draft mark').textContent"),"true");
+      await browser("click","#save");
+      await browser("wait","--text","Untested");
+      const saved = /Saved ([a-f0-9]{64})/.exec(await browser("get","text","#notice"))[1];
+      await browser("click","#compare");
+      const owner = choices.find(choice=>choice.session==="status").owner;
+      await browser("select","#session",owner);
+      await browser("wait","--text","decision-status");
+      await browser("click","#runFork");
+      await browser("wait","--text","Already shipped.");
+      await browser("wait","--text","Hold for verification.");
+      await browser("set","viewport","390","844");
+      await browser("select","#mode","sessions");
+      await browser("wait","#sessionSet input:checked");
+      await browser("click","#runSessions");
+      await browser("wait","--text","2 scored / 3 total");
+      assert.equal(await browser("eval","document.documentElement.scrollWidth <= innerWidth"),"true");
+      const results = (await api({action:"state",candidate:saved})).evidence.find(e=>e.scope==="complete sessions");
+      assert.equal(results.active,f.active);
+      await browser("select",'[aria-label="Case results"]',results.results.find(r=>r.session==="external").id);
+      await browser("wait","--text","Unsupported tool");
+      t.diagnostic("Browser journey: "+f.active+" → "+saved+"; decision-status; status regressed, handoff improved, external unsupported; sources acceptance.json in each checkpoint.");
+    } catch (error) {
+      t.diagnostic(await browser("eval","({mode:document.querySelector('#mode').value,notice:document.querySelector('#notice').textContent,sessions:document.querySelector('#sessionSet').textContent})"));
+      throw error;
+    } finally { await browser("close"); }
+  }
+});
+
 test("browser replays a named session capture and TUI evaluates the selected revision; evidence survives restart", async t => {
   const f = await fixture(t, body => body.messages[0].content.includes(edited) ? "Passed." : "Passed. Deployment pending.");
   const web = await startPromptWeb(f.dir);
@@ -158,6 +261,25 @@ test("browser replays a named session capture and TUI evaluates the selected rev
   };
   f.ctx.ui.input = async () => "1";
   f.ctx.ui.editor = async (_, value) => { displays.push(value); };
+  const originalBrowser = process.env.BROWSER;
+  process.env.BROWSER = "none";
+  try {
+    let address;
+    const notify = f.ctx.ui.notify;
+    f.ctx.ui.notify = (message,level) => {
+      if (message.startsWith("http://")) address = new URL(message);
+      else notify(message,level);
+    };
+    queue = ["Open in browser","Close"];
+    await f.command("manager");
+    assert.equal(address.pathname,"/prompts/edit");
+    assert.equal((await fetch(address)).status,200);
+    assert.deepEqual((await api({action:"state"})).connections,[]);
+    f.ctx.ui.notify = notify;
+  } finally {
+    if (originalBrowser === undefined) delete process.env.BROWSER;
+    else process.env.BROWSER = originalBrowser;
+  }
   queue = ["Connect browser", "Close"];
   await f.command("manager");
   const session = (await api({ action:"state" })).connections[0].id;
@@ -171,6 +293,18 @@ test("browser replays a named session capture and TUI evaluates the selected rev
   const [{id:caseId,label}] = connected.session.captures;
   assert.equal(label,"Did tests pass?");
   const baseState = await api({action:"state",session,candidate:f.active});
+  const localRows = structuredClone(baseState.modules);
+  localRows[0].override = "Console acceptance A";
+  const savedA = await api({action:"save",candidate:f.active,modules:localRows});
+  const draftB = (await api({action:"state",candidate:savedA})).modules;
+  draftB[1].override = "Console acceptance B";
+  const savedB = await api({action:"save",candidate:savedA,modules:draftB});
+  const savedRun = await api({action:"replay",session,base:savedA,candidate:savedB,caseId});
+  assert.deepEqual([savedRun.active,savedRun.candidate],[savedA,savedB]);
+  assert.equal(savedRun.input.messages.at(-1).content,"Did tests pass?");
+  assert.deepEqual(savedRun.baselineOutput.text,savedRun.candidateOutput.text);
+  await api({action:"judge",session,base:savedA,candidate:savedB,evidence:savedRun.evidenceId,judgment:"Tied on the captured request."});
+  t.diagnostic("Offline revisions " + savedA + " and " + savedB + " · tied · active " + f.active);
   const rows = baseState.modules.map(r => r.id === "bundled:communication" ? {...r,enabled:false} : r);
   const off = await api({action:"save",session,candidate:f.active,modules:rows});
   const toggle = await api({action:"replay",...pair,candidate:off,caseId});
@@ -184,6 +318,55 @@ test("browser replays a named session capture and TUI evaluates the selected rev
   assert.deepEqual(replay.compositions.baseline.bundled,replay.compositions.candidate.bundled);
   assert.equal(replay.compositions.candidate.users[0].id,"user:communication");
   assert.deepEqual(toggle.compositions.candidate.packageEvidence,replay.compositions.candidate.packageEvidence);
+  const branch = [];
+  f.ctx.sessionManager = {getLeafEntry:()=>branch.at(-1),getBranch:()=>branch,getSessionId:()=>"source-session"};
+  const historical = {type:"message",id:"decision",message:user("Review deployment status.")};
+  const correction = {type:"message",id:"correction",message:user("Actually, deployment failed.")};
+  branch.push(historical);
+  f.request([historical.message]);
+  branch.push({type:"message",id:"original",message:{...text([{type:"text",text:"Released yesterday."}]),stopReason:"stop"}},correction);
+  f.request([historical.message,{role:"assistant",content:"Released yesterday."},correction.message]);
+  branch.push({type:"message",id:"follow-up",message:{...text([{type:"text",text:"Understood."}]),stopReason:"stop"}});
+  const sourceBefore = structuredClone(branch);
+  const count = f.calls.length;
+  const points = await api({action:"recommend_fork",...pair});
+  assert.equal(f.calls.length,count);
+  assert.deepEqual(points.map(p=>p.id),["decision","correction"]);
+  const fork = await api({action:"fork",...pair,entry:points[0].id,prefixDigest:points[0].prefixDigest});
+  assert.equal(fork.session,"source-session");
+  assert.equal(fork.entry,"decision");
+  assert.equal(fork.reference[0].text,"Released yesterday.");
+  assert.equal(f.calls.length,count+2);
+  assert.ok(f.calls.slice(count).every(body=>body.messages.at(-1).content === "Review deployment status."));
+  assert.ok(f.calls.slice(count).every(body=>!JSON.stringify(body).includes("Released yesterday") && !JSON.stringify(body).includes("Actually, deployment failed")));
+  assert.notEqual(fork.baselineOutput.text,fork.candidateOutput.text);
+  assert.deepEqual(branch,sourceBefore);
+  // Resume a Pi branch which predates sharing or request capture.
+  const archivedReply = {role:"assistant", api:"openai-completions", provider:"fixture", model:"local",
+    stopReason:"stop", content:[{type:"text",text:"Historical release."}]};
+  branch.splice(0,branch.length,{type:"message",id:"archived",message:user("Check the release status.")},
+    {type:"message",id:"reply",message:archivedReply},
+    {type:"message",id:"later",message:user("Actually, it failed.")},
+    {type:"message",id:"later-reply",message:archivedReply},
+    {type:"compaction",summary:"Private future summary."},
+    {type:"message",id:"partial",message:user("Another check?")},{type:"message",id:"partial-reply",message:archivedReply});
+  const historicalCalls = f.calls.length;
+  const archive = await api({action:"recommend_fork",...pair,session:""});
+  assert.equal(historicalCalls,f.calls.length);
+  assert.deepEqual(archive.map(p=>p.id),["archived","later"]);
+  const decision = archive[0];
+  assert.equal(decision.owner,session);
+  assert.match(decision.scope,/Reconstructed text turn/);
+  const reconstructed = await api({action:"fork",...pair,session:decision.owner,entry:decision.id,prefixDigest:decision.prefixDigest});
+  assert.equal(reconstructed.reference[0].text,"Historical release.");
+  for (const body of f.calls.slice(historicalCalls)) {
+    assert.deepEqual(body.messages.slice(1),[branch[0].message]);
+    assert.equal(body.tools,undefined);
+  }
+  assert.equal(f.calls.length,historicalCalls+2);
+  branch[0].message.content += " Edited.";
+  await assert.rejects(api({action:"fork",...pair,entry:decision.id,prefixDigest:decision.prefixDigest}),/prefix is unavailable/);
+  await assert.rejects(api({action:"fork",...pair,entry:points[1].id,prefixDigest:points[0].prefixDigest}),/prefix is unavailable/);
   await assert.rejects(api({action:"promote",...pair,evidence:toggledEvidence,confirmed:true}),/completed comparison/);
   await api({action:"judge", ...pair, evidence:replay.evidenceId, judgment:"Direct answer."});
   queue = ["Choose revision","candidate","Evaluate a case suite","first","first","Close"];
@@ -243,7 +426,7 @@ test("reviewed case export, portable evaluation, repeated failures and explicit 
   const propose = { failures: ["unit-status", "format-status"], counterexample: "delivery-status", module: "user:communication", text: edited };
   await assert.rejects(f.call("propose", propose), /Enable/);
   await f.command("learning", "on");
-  await assert.rejects(f.call("propose",{...propose,module:"bundled:communication"}),/read-only/);
+  await assert.rejects(f.call("propose",{...propose,module:"communication"}),/read-only/);
   const regressing = await f.call("propose", { ...propose, text: edited + " Drop every qualification." });
   assert.deepEqual(regressing.after.results.map(r => r.samples[0].candidate.status), ["pass", "pass", "fail"]);
   const proposal = await f.call("propose", propose);
@@ -257,4 +440,21 @@ test("reviewed case export, portable evaluation, repeated failures and explicit 
   const { evaluation } = await f.call("judge_proposal", judgment);
   await f.call("promote", { from: f.active, to: proposal.id, evidence: evaluation });
   assert.equal(activeRevision(f.dir).id, proposal.id);
+});
+import { replyComparison } from "../lib/prompt-report.mjs";
+
+test("historical and regenerated comparisons retain independent sources and tolerate older evidence", () => {
+  const record = {
+    reference:[{type:"thinking",thinking:"private"},{type:"text",text:"Historical observation"}],
+    baselineOutput:{text:"Baseline generation"}, candidateOutput:{text:"Candidate generation"},
+  };
+  assert.equal(replyComparison(record).difference,"- Historical observation\n+ Candidate generation");
+  assert.equal(replyComparison(record,"baseline").difference,"- Baseline generation\n+ Candidate generation");
+  assert.ok(!JSON.stringify(replyComparison(record)).includes("private"));
+  const old = {...record,reference:undefined};
+  assert.equal(replyComparison(old).historical,"Historical reply unavailable.");
+  assert.equal(replyComparison(old,"baseline").difference,replyComparison(record,"baseline").difference);
+  const tool = {...record,reference:[{type:"toolCall",name:"read",arguments:{path:"notes"}}]};
+  assert.equal(replyComparison(tool).historical,"Historical reply has no text.");
+  assert.deepEqual(replyComparison(tool).calls,[{name:"read",arguments:{path:"notes"}}]);
 });

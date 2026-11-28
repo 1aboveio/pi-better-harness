@@ -214,6 +214,7 @@ import {
     blankCatalogSelector,
     hasCatalogSelector,
     loadSharedLaunchSnapshot,
+    readConsoleCatalog,
     noteCatalogHost,
     prepareCatalogJob,
     catalogDefaultNote,
@@ -4583,6 +4584,15 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
     };
     const contribution = { id: "subagents", label: "Subagents", command: "/subagents settings", open: openSettings };
     const agentsContribution = { id: "agents", label: "Agents", command: "/agents", open: agentOperations.openCatalog };
+    const unsubscribeConsoleCatalog = pi.events?.on?.("harness-console:read-catalog", (payload: unknown) => {
+        const request = payload as { ctx: ExtensionContext; personal: boolean; reply(value: Promise<unknown>): void };
+        if (!request?.ctx || typeof request.reply !== "function") return;
+        request.reply((async () => {
+            const host = catalogHostFrom(request.ctx);
+            if (request.personal) host.projectTrusted = false;
+            return readConsoleCatalog(host);
+        })());
+    });
     const registerSettings = () => {
         pi.events?.emit("harness-settings:register", contribution);
         pi.events?.emit("harness-settings:register", agentsContribution);
@@ -4889,6 +4899,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         closeOutcomeHost(outcomeHost);
         if (typeof unsubscribeOutcomeWorkflow === "function") unsubscribeOutcomeWorkflow();
         if (typeof unsubscribeToolLoading === "function") unsubscribeToolLoading();
+        if (typeof unsubscribeConsoleCatalog === "function") unsubscribeConsoleCatalog();
         if (typeof unsubscribeSettingsRequest === "function") unsubscribeSettingsRequest();
         // #625: subagent children are detached process groups that outlive this
         // foreground session. A controlled reload or quit must not destroy

@@ -2,15 +2,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { Type } from "@sinclair/typebox";
 import { loadedBlock } from "./prompt-manager.mjs";
 import { openPromptManager } from "./prompt-tui.mjs";
-import { shareSession } from "./prompt-web.mjs";
+import { openConsolePage, shareSession, startPromptWeb } from "./prompt-web.mjs";
 import { readFile, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { evaluateCases, inspectSuite, moduleSlot, proposalCases, writingCases } from "./prompt-cases.mjs";
 import { defaultAgentDir } from "./install-settings.mjs";
 import { activatePrompt, promptSource } from "./instructions.mjs";
 import { recordedDispatch, recordedTools, replayTurn } from "./prompt-turn.mjs";
 import { checkpoint, taskArm } from "./prompt-task.mjs";
+import { beginSuite } from "./prompt-revisions.mjs";
+import { SessionForks } from "./prompt-history.mjs";
+import { changedPromptText, replyDigest, scoreSession, sessionPlan } from "./prompt-sessions.mjs";
 import { activeRevision, attribution, begin, createCandidate, end, history, orderedModules, readRevision, recordEvaluation } from "./prompt-revisions.mjs";
 
 function difference(before, after) {
@@ -68,6 +71,8 @@ async function generate(payload, model, ctx, signal) {
 export default function registerPromptTools(pi) {
   const dir = defaultAgentDir();
   let shared;
+  let consoleWeb;
+  let forks;
   let suiteLabel = "Imported reviewed suite";
   const connection = ctx => {
     const name = [ctx.sessionManager?.getSessionName?.() ?? ctx.cwd, ctx.sessionManager?.getSessionId?.()].filter(Boolean).join(" / ");
@@ -80,11 +85,44 @@ export default function registerPromptTools(pi) {
         const lastUser = capture?.payload?.messages.findLast(m => m.role === "user");
         return { name, loaded: loadedBlock(ctx), captures: capture?.reference ? [{ id: capture.id,
           label: typeof lastUser?.content === "string" ? lastUser.content.slice(0, 100) : "Captured user request",
-          model: capture.model.provider + "/" + capture.model.id }] : [],
+          model: capture.model.provider + "/" + capture.model.id, input:lastUser?.content }] : [],
           suites: suites().map(({ id, label }) => ({ id, label })), models: models().map(([key]) => key) };
       },
       async run(args) {
-        if (active().id !== args.base) throw Error("Active revision changed; refresh the candidate.");
+        if (args.action === "session_plan" || args.action === "session_sample") {
+          const plan = sessionPlan(ctx.sessionManager?.getSessionId?.(),task,capture);
+          if (args.action === "session_plan") return plan;
+          if (!plan || plan.id !== args.id || plan.problem) throw Error("The frozen session is unavailable.");
+          const {snapshot} = task, {model,loaded} = capture;
+          const arm = async id => {
+            const body = swapModule(plan.firstRequest,{rendered:loaded},readRevision(dir,id));
+            const boundary = (turn,previous) => {
+              if (plan.independentTurns.includes(turn)) return true;
+              const text = previous.trace.findLast(step=>Object.hasOwn(step,"assistant"))?.assistant;
+              return typeof text === "string" && replyDigest(text) === plan.priorReplies[turn-2];
+            };
+            return scoreSession(await taskArm(snapshot,body,plan.inputs.slice(1),payload=>generate(payload,model,ctx),32,undefined,boundary));
+          };
+          return {baseline:await arm(args.base),candidate:await arm(args.candidate)};
+        }
+        if (args.action === "recommend_fork" || args.action === "fork") {
+          const baseline = readRevision(dir,args.base), candidate = readRevision(dir,args.candidate);
+          const points = forks?.points(ctx,changedPromptText(baseline,candidate)) ?? [];
+          if (args.action === "recommend_fork") return points.map(({reference,request,...point})=>point);
+          const point = points.find(p=>p.id === args.entry && p.prefixDigest === args.prefixDigest);
+          if (!point) throw Error("The historical prefix is unavailable. Refresh the recommended forks.");
+          return forks.run(point,baseline,candidate,swapModule,(body,request) => {
+            const model = ctx.modelRegistry.find(request.provider,request.model);
+            if (model?.api !== "openai-completions") throw Error("The original provider or model is unavailable.");
+            return generate(body,model,ctx);
+          });
+        }
+        if (args.action === "catalog_read") {
+          let result;
+          pi.events?.emit("harness-console:read-catalog",{ctx,personal:args.personal === true,reply:value => { result = value; }});
+          if (!result) throw Error("No catalog host is available in this session.");
+          return result;
+        }
         if (args.action === "replay") return replay(args, ctx, undefined);
         if (args.action !== "evaluate") throw Error("Unknown experiment.");
         const revision = readRevision(dir, args.candidate);
@@ -93,18 +131,26 @@ export default function registerPromptTools(pi) {
         if (!suite) throw Error("Suite changed or is unavailable. Refresh the selection.");
         if (!model || !Number.isInteger(args.samples) || args.samples < 1 || args.samples > 16)
           throw Error("Select a supported openai-completions model and 1 to 16 samples.");
-        return { ...await evaluateCases(suite.cases, active(), revision, args.samples, () => model,
-          body => generate(body, model, ctx), undefined), suite: suite.label, model: args.model, session: name };
+        const baseline = readRevision(dir,args.base);
+        const settings = {active:baseline.id,candidate:revision.id,sampleCount:args.samples,suite:suite.label,suiteId:suite.id,
+          inputs:suite.cases,model:args.model,session:name};
+        const progress = beginSuite(dir,settings);
+        const result = await evaluateCases(suite.cases,baseline,revision,args.samples,()=>model,body=>generate(body,model,ctx),undefined,progress.checkpoint);
+        return progress.finish(result,"completed");
       },
     };
   };
   const openManager = ctx => {
     const session = connection(ctx);
     return openPromptManager(dir, ctx.ui, session, async () => {
-      if (shared) { shared.close(); shared = undefined; return "Browser connection closed."; }
+      if (shared) { shared.close(); shared = undefined; forks = undefined; return "Browser connection closed."; }
       shared = await shareSession(dir, session.describe().name, session);
+      forks = new SessionForks();
       return "Session available in the browser connection selector.";
-    }, () => Boolean(shared));
+    }, () => Boolean(shared), async () => {
+      consoleWeb ??= await startPromptWeb(dir);
+      openConsolePage(consoleWeb,"/prompts/edit",{write:line=>ctx.ui.notify(line.trim(),"info")});
+    });
   };
   pi.events?.on("harness-settings:request", () => pi.events.emit("harness-settings:register",
     { id: "prompt-manager", label: "Prompt manager", command: "/prompt-manager", open: openManager }));
@@ -117,8 +163,11 @@ export default function registerPromptTools(pi) {
   let proposal;
   let task;
   pi.on("session_shutdown", () => {
+    consoleWeb?.close();
+    consoleWeb = undefined;
     shared?.close();
     shared = undefined;
+    forks = undefined;
     task?.snapshot.dispose();
     task = undefined;
     capture = undefined;
@@ -160,7 +209,7 @@ export default function registerPromptTools(pi) {
     if (!row) throw Error("Unknown module. Use prompt_list.");
     return { revision: source.id, ...row };
   });
-  tool("prompt_edit", "Create or edit a user:name module in a candidate. Bundled text is read-only.", { base: string, module: string, text: string },
+  tool("prompt_edit", "Edit user:name text or a bundled:name local override. Use null to reset a bundled override.", { base: string, module: string, text: Type.Union([Type.String(), Type.Null()]) },
     args => createCandidate(dir, active().id, args.base, args.module, args.text));
 
   pi.registerCommand("prompt-capture", { description: "Keep the next response input in memory for paired replay.",
@@ -176,22 +225,31 @@ export default function registerPromptTools(pi) {
   pi.registerCommand("prompt-task-capture", { description: "Checkpoint the current workspace before a task and capture its user turns.",
     handler: async (path, ctx) => {
       if (ctx.model?.api !== "openai-completions" || !path.trim()) throw Error("Choose an openai-completions model and a task manifest.");
-      const spec = JSON.parse(await readFile(resolve(ctx.cwd, path.trim()), "utf8"));
-      const snapshot = await checkpoint(ctx.cwd, spec);
+      const source = resolve(ctx.cwd, path.trim());
+      const spec = JSON.parse(await readFile(source, "utf8"));
+      if (spec.independentTurns !== undefined && (!Array.isArray(spec.independentTurns) ||
+          !spec.independentTurns.every(turn=>Number.isInteger(turn) && turn >= 2 && turn <= spec.turns)))
+        throw Error("independentTurns must identify subsequent user turns in the task manifest.");
+      const snapshot = await checkpoint(ctx.cwd, {...spec, omit:[...(spec.omit ?? []),relative(ctx.cwd,source)]});
       task?.snapshot.dispose();
-      task = { snapshot, inputs: [], next: true };
+      task = { snapshot, inputs: [], next: true,source,replyDigests:[],complete:false };
       capture = { id: randomUUID(), recording: true, records: [] };
       run = undefined;
       ctx.ui.notify(`Checkpointed ${snapshot.head} for ${spec.turns} user turns.`, "info");
     } });
   pi.on("before_provider_request", (event, ctx) => {
-    if (task && task.inputs.length < task.snapshot.spec.turns) {
+    if (forks) forks.observe(ctx,event.payload,loadedBlock(ctx));
+    if (task && !task.complete) {
       const { messages, ...settings } = event.payload ?? {};
       if (!Array.isArray(messages)) { task.problem = "Missing task request messages"; return; }
       if (task.next) {
         const input = messages.at(-1);
         if (input?.role !== "user") task.problem = "Missing original user input";
-        else task.inputs.push(structuredClone(input));
+        else {
+          task.inputs.push(structuredClone(input));
+          if (task.inputs.length > 1 && typeof messages.at(-2)?.content === "string")
+            task.replyDigests[task.inputs.length-2] = replyDigest(messages.at(-2).content);
+        }
         if (task.previous && (messages.length !== task.previous.length + 2 || messages.at(-2).role !== "assistant" ||
           !isDeepStrictEqual(messages.slice(0, -2), task.previous))) task.problem = "Task history changed between user turns";
         task.next = false;
@@ -207,9 +265,16 @@ export default function registerPromptTools(pi) {
       return;
     }
     capture.payload = structuredClone(event.payload);
+    capture.session = ctx.sessionManager?.getSessionId?.();
+    const entry = ctx.sessionManager?.getLeafEntry?.();
+    if (entry?.type === "message" && entry.message.role === "user") capture.entry = entry.id;
+    capture.loaded = loadedBlock(ctx);
     capture.model = structuredClone(ctx.model);
   });
-  pi.on("agent_end", () => { if (capture) capture.recording = false; if (task) task.next = true; });
+  pi.on("agent_end", () => {
+    if (capture) capture.recording = false;
+    if (task) { task.next = true; task.complete = task.inputs.length === task.snapshot.spec.turns; }
+  });
   pi.on("message_end", event => {
     if (capture?.payload && !capture.reference && event.message.role === "assistant") {
       if (["error", "aborted"].includes(event.message.stopReason)) {
@@ -237,7 +302,7 @@ export default function registerPromptTools(pi) {
     handler: async (path, ctx) => {
       if (!ctx.hasUI || !path.trim() || !capture || !run || run.caseId !== capture.id)
         throw Error("Replay the captured input first, then use /prompt-export <new-file.json> in the UI.");
-      const payload = swapModule(capture.payload, readRevision(dir, run.active), { rendered: moduleSlot });
+      const payload = swapModule(capture.payload, { rendered:capture.loaded }, { rendered: moduleSlot });
       const draft = { version: 1, cases: [{ id: capture.id, level: "response", provider: run.provider, model: run.model, payload,
         expected: "", counterexample: "", failure: "", rubric: { required: [], forbidden: [] } }] };
       const reviewed = await ctx.ui.editor("Review and redact captured input. Add expected behavior, counterexample and rubric.", JSON.stringify(draft, null, 2));
@@ -268,7 +333,7 @@ export default function registerPromptTools(pi) {
       ctx.ui.notify(`Case-based proposals ${learning ? "enabled" : "disabled"}. Pending proposal cleared.`, "info");
     } });
   tool("prompt_propose", "Propose one module edit for repeated observed failures and rerun those cases and a counterexample.",
-    { module: string, text: string, failures: Type.Array(string, { minItems: 2 }), counterexample: string },
+    { module: string, text: Type.Union([Type.String(),Type.Null()]), failures: Type.Array(string, { minItems: 2 }), counterexample: string },
     async (args, ctx, signal) => {
       if (!learning || !comparison || comparison.active !== active().id)
         throw Error("Enable /prompt-learning on and evaluate the current active revision.");
@@ -304,22 +369,24 @@ export default function registerPromptTools(pi) {
       const { payload, model } = selected;
       if (model?.api !== "openai-completions" || payload.stream !== true || (payload.n ?? 1) !== 1)
         throw Error("Replay requires a single streamed openai-completions response");
-      const baseline = active();
+      const baseline = args.base ? readRevision(dir,args.base) : active();
       const candidate = readRevision(dir, args.candidate);
-      const original = swapModule(payload, baseline, baseline);
-      const changed = swapModule(payload, baseline, candidate);
+      if (selected.loaded === null) throw Error("The captured managed prompt was shadowed.");
+      const captured = { rendered:selected.loaded };
+      const original = swapModule(payload, captured, baseline);
+      const changed = swapModule(payload, captured, candidate);
       const baselineOutput = await generate(original, model, ctx, signal);
       const candidateOutput = await generate(changed, model, ctx, signal);
       const { messages, tools, ...settings } = payload;
-      run = { id: randomUUID(), caseId: selected.id, active: baseline.id, candidate: candidate.id, session: ctx.sessionManager?.getSessionId?.() ?? ctx.cwd,
+      run = { id: randomUUID(), caseId: selected.id, active: baseline.id, candidate: candidate.id, session:selected.session, sourceEntry:selected.entry,
         provider: model.provider, model: model.id, settings, inputDigest: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
-        reference: selected.reference, baselineOutput, candidateOutput,
+        input: payload, reference: selected.reference, baselineOutput, candidateOutput,
         difference: difference(baselineOutput.text, candidateOutput.text),
         requiresTurnReplay: baselineOutput.requiresTurnReplay || candidateOutput.requiresTurnReplay };
       return run;
     }
   tool("prompt_replay", "Generate both arms from a captured writing input. No requested tools are executed.",
-    { caseId: string, candidate: string }, replay);
+    { caseId: string, candidate: string, base:Type.Optional(string) }, replay);
   tool("prompt_compare", "Record the rubric and judgment for a paired replay.",
     { runId: string, rubric: string, judgment: string }, args => {
       if (!run || run.id !== args.runId) throw Error("Unknown run. Use the ID returned by prompt_replay.");

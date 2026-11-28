@@ -5,7 +5,7 @@ import { connectWorkClient } from "./shared-work-client.mjs";
 import { catalogSnapshotFromWire, defaultUserRoot } from "./catalog-store.domain.mjs";
 import { catalogHostAuthority } from "./catalog-host-admission.domain.mjs";
 /** Short-lived catalog connection. No transcript or permission authority travels here. */
-export async function openSharedCatalog(cwd, userRoot = defaultUserRoot(), sessionId = "catalog", projectAccess, signal, hostAuthority = catalogHostAuthority) {
+export async function openSharedCatalog(cwd, userRoot = defaultUserRoot(), sessionId = "catalog", projectAccess, signal, hostAuthority = catalogHostAuthority, observeOnly = false) {
     signal?.throwIfAborted();
     const agentDir = realpathSync(userRoot);
     let registration;
@@ -15,12 +15,16 @@ export async function openSharedCatalog(cwd, userRoot = defaultUserRoot(), sessi
     catch (error) {
         if (error.code !== "ENOENT")
             throw error;
+        if (observeOnly)
+            throw new Error("Catalog unavailable. Start the server to inspect this host.");
         await waitForCatalogSetup(ensureCatalogRuntime(agentDir, undefined, undefined, signal), signal);
         registration = JSON.parse(readFileSync(join(agentDir, "server-registration-v1.json"), "utf8"));
     }
     if (registration.version !== 1 || registration.agentDir !== agentDir)
         throw new Error("Invalid canonical runtime registration");
-    const client = await connectCatalogClient(agentDir, registration.serverDir, undefined, signal);
+    const client = observeOnly
+        ? await connectWorkClient(join(registration.serverDir, "pi-server.sock"), agentDir, ["runtime-catalog-v1"], { timeoutMs: 2500, signal })
+        : await connectCatalogClient(agentDir, registration.serverDir, undefined, signal);
     const register = async (setupSignal) => {
         const authority = await hostAuthority(agentDir, cwd, join(registration.serverDir, "pi-server.sock"));
         setupSignal?.throwIfAborted();

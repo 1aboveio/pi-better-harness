@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 export interface CompanionInfo {
@@ -56,6 +57,17 @@ export class CompanionManager {
 
   private async exists(name: string): Promise<boolean> {
     return (await run("tmux", this.tmux("has-session", "-t", `=${name}`))).code === 0;
+  }
+
+  async frame(sessionId: string) {
+    if (!this.options.isReady(sessionId)) return null;
+    const target = "=" + CompanionManager.sessionName(sessionId) + ":";
+    const tmux = (...args: string[]) => promisify(execFile)("tmux", this.tmux(...args), { timeout: 1500 });
+    const {stdout: position} = await tmux("display-message", "-p", "-t", target, "#{pane_id} #{cursor_x} #{cursor_y} #{cursor_flag}");
+    const [pane, x, y, visible] = position.trim().split(" ");
+    if (!pane || !/^%\d+$/.test(pane)) throw new Error("Companion pane is unavailable");
+    const {stdout: screen} = await tmux("capture-pane", "-p", "-N", "-t", pane);
+    return { kind:"companion", screen, cursor:visible === "1" ? {x:Number(x), y:Number(y)} : null };
   }
 
   /** Start the companion for a session, or return the one already running. Calls for one session are serialized. */

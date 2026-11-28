@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { getAgentDir, type RpcCommand } from "@earendil-works/pi-coding-agent";
 import { CompanionManager, type CompanionManagerOptions } from "./companion.ts";
+import { readGitBranch } from "./git.ts";
 import { ConnectionControl } from "./control.ts";
 import { checkHello } from "./handshake.ts";
 import { defaultServerDir, ensureServerDir, socketPathFor } from "./paths.ts";
@@ -519,6 +520,29 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             send(failure(id, type, reason ? `Session ${sessionId} failed to resume: ${reason}` : `Session not open: ${sessionId}`, sessionId));
             return;
           }
+          if (type === "console_frame" || type === "console_inventory") {
+            if (!greeted) throw new Error("Console observation requires hello");
+            const session = hosted.session;
+            if (type === "console_inventory") {
+              if (command.inventory === "mcp") return reply({sessionId,data:hosted.observedMcpServers()});
+              if (command.inventory === "tools") {
+                const active = new Set(session.getActiveToolNames());
+                return reply({sessionId,data:session.getAllTools().map(tool => ({
+                name:tool.name,description:tool.description,source:tool.sourceInfo?.source,scope:tool.sourceInfo?.scope,
+                path:tool.sourceInfo?.path,status:active.has(tool.name) ? "Active" : "Registered",
+                }))});
+              }
+              if (command.inventory === "skills") return reply({sessionId,data:session.resourceLoader.getSkills().skills.map(skill => ({
+                name:skill.name,description:skill.description,path:skill.filePath,source:skill.sourceInfo.source,scope:skill.sourceInfo.scope,
+              }))});
+              throw new Error("Unknown session inventory.");
+            }
+            const manager = session.sessionManager;
+            const detail = {sessionId,cwd:manager.getCwd(),branch:readGitBranch(manager.getCwd()),leaf:manager.getLeafId(),name:session.sessionName,questions:hosted.needsInput};
+            const companion = await companions.frame(sessionId);
+            if (companion) return reply({sessionId,data:{...detail,...companion}});
+            return reply({sessionId,data:{...detail,...hosted.consoleProjection()}});
+          }
           if (type === "client_reload") {
             if (!hosted.isController(control)) throw new Error("Acquire the session controller lease before reloading");
             await nativeHost.reload(sessionId);
@@ -552,8 +576,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           releaseSessionOperation?.();
           inFlight--;
           requests.delete(request);
-          if (registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
-          else zeroSince ??= now();
+          // A passive console poll (including its handshake) cannot change session ownership.
+          if (type !== "console_frame" && type !== "console_inventory" && type !== "hello") {
+            if (registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
+            else zeroSince ??= now();
+          }
         }
       };
 
