@@ -12,6 +12,7 @@ import { activatePrompt, promptSource } from "./instructions.mjs";
 import { recordedDispatch, recordedTools, replayTurn } from "./prompt-turn.mjs";
 import { checkpoint, taskArm } from "./prompt-task.mjs";
 import { beginSuite } from "./prompt-revisions.mjs";
+import { SessionForks } from "./prompt-history.mjs";
 import { activeRevision, attribution, begin, createCandidate, end, history, orderedModules, readRevision, recordEvaluation } from "./prompt-revisions.mjs";
 
 function difference(before, after) {
@@ -70,6 +71,7 @@ export default function registerPromptTools(pi) {
   const dir = defaultAgentDir();
   let shared;
   let consoleWeb;
+  let forks;
   let suiteLabel = "Imported reviewed suite";
   const connection = ctx => {
     const name = [ctx.sessionManager?.getSessionName?.() ?? ctx.cwd, ctx.sessionManager?.getSessionId?.()].filter(Boolean).join(" / ");
@@ -86,6 +88,19 @@ export default function registerPromptTools(pi) {
           suites: suites().map(({ id, label }) => ({ id, label })), models: models().map(([key]) => key) };
       },
       async run(args) {
+        if (args.action === "recommend_fork" || args.action === "fork") {
+          const baseline = readRevision(dir,args.base), candidate = readRevision(dir,args.candidate);
+          const changed = Object.keys(candidate.modules).filter(id=>baseline.modules[id] !== candidate.modules[id]);
+          const points = forks?.points(ctx,changed.map(id=>id + " " + candidate.modules[id]).join("\n")) ?? [];
+          if (args.action === "recommend_fork") return points.map(({reference,...point})=>point);
+          const point = points.find(p=>p.id === args.entry && p.prefixDigest === args.prefixDigest);
+          if (!point) throw Error("The historical prefix is unavailable. Refresh the recommended forks.");
+          return forks.run(point,baseline,candidate,swapModule,(body,request) => {
+            const model = ctx.modelRegistry.find(request.provider,request.model);
+            if (model?.api !== "openai-completions") throw Error("The original provider or model is unavailable.");
+            return generate(body,model,ctx);
+          });
+        }
         if (args.action === "catalog_read") {
           let result;
           pi.events?.emit("harness-console:read-catalog",{ctx,personal:args.personal === true,reply:value => { result = value; }});
@@ -112,8 +127,9 @@ export default function registerPromptTools(pi) {
   const openManager = ctx => {
     const session = connection(ctx);
     return openPromptManager(dir, ctx.ui, session, async () => {
-      if (shared) { shared.close(); shared = undefined; return "Browser connection closed."; }
+      if (shared) { shared.close(); shared = undefined; forks = undefined; return "Browser connection closed."; }
       shared = await shareSession(dir, session.describe().name, session);
+      forks = new SessionForks();
       return "Session available in the browser connection selector.";
     }, () => Boolean(shared), async () => {
       consoleWeb ??= await startPromptWeb(dir);
@@ -135,6 +151,7 @@ export default function registerPromptTools(pi) {
     consoleWeb = undefined;
     shared?.close();
     shared = undefined;
+    forks = undefined;
     task?.snapshot.dispose();
     task = undefined;
     capture = undefined;
@@ -201,6 +218,7 @@ export default function registerPromptTools(pi) {
       ctx.ui.notify(`Checkpointed ${snapshot.head} for ${spec.turns} user turns.`, "info");
     } });
   pi.on("before_provider_request", (event, ctx) => {
+    if (forks) forks.observe(ctx,event.payload,loadedBlock(ctx));
     if (task && task.inputs.length < task.snapshot.spec.turns) {
       const { messages, ...settings } = event.payload ?? {};
       if (!Array.isArray(messages)) { task.problem = "Missing task request messages"; return; }

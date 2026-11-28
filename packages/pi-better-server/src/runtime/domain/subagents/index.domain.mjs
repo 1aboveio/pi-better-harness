@@ -4838,7 +4838,8 @@ export default function (pi, managed) {
             unsubscribeOutcomeWorkflow();
         if (typeof unsubscribeToolLoading === "function")
             unsubscribeToolLoading();
-        unsubscribeConsoleCatalog?.();
+        if (typeof unsubscribeConsoleCatalog === "function")
+            unsubscribeConsoleCatalog();
         if (typeof unsubscribeSettingsRequest === "function")
             unsubscribeSettingsRequest();
         // #625: subagent children are detached process groups that outlive this

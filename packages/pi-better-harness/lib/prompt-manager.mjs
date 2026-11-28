@@ -67,7 +67,8 @@ export async function managerAction(dir, args, session) {
     if (record.active !== base || record.candidate !== candidate || !args.judgment?.trim()) throw Error("Select matching evidence and enter a judgment.");
     return recordEvaluation(dir, { ...record, rubric:args.rubric ?? record.rubric, judgment: args.judgment.trim(), reviewedEvidence: args.evidence });
   }
-  if (action === "replay" || action === "evaluate") {
+  if (action === "recommend_fork") return session ? session.run(args) : [];
+  if (action === "replay" || action === "evaluate" || action === "fork") {
     if (!session) throw Error("No Pi session connected. Enable the connection in Prompt manager in Pi.");
     readRevision(dir, base);
     readRevision(dir, candidate);

@@ -4903,7 +4903,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         closeOutcomeHost(outcomeHost);
         if (typeof unsubscribeOutcomeWorkflow === "function") unsubscribeOutcomeWorkflow();
         if (typeof unsubscribeToolLoading === "function") unsubscribeToolLoading();
-        unsubscribeConsoleCatalog?.();
+        if (typeof unsubscribeConsoleCatalog === "function") unsubscribeConsoleCatalog();
         if (typeof unsubscribeSettingsRequest === "function") unsubscribeSettingsRequest();
         // #625: subagent children are detached process groups that outlive this
         // foreground session. A controlled reload or quit must not destroy

@@ -6,6 +6,7 @@ if (token) sessionStorage.setItem("prompt-token", token);
 history.replaceState(null, "", location.pathname);
 let state, rows, selected, connection = "", evidence;
 let focused, replayState;
+let recommendations = [], recommendationRequest = 0;
 function node(tag, text) {
   const value = document.createElement(tag);
   if (text !== undefined) value.textContent = text;
@@ -166,6 +167,25 @@ function describeCapture() {
   el("captureDetails").textContent = capture ? [capture.model,"1 sample per revision",JSON.stringify(capture.input,null,2)].join("\n") :
     state.session ? "No captured request. Use /prompt-capture in this session." : "Select a connected Pi session.";
 }
+function describeFork() {
+  const fork = recommendations.find(point=>point.id === el("forks").value);
+  el("runFork").disabled = !fork;
+  el("forkDetails").textContent = fork ? [fork.session + " · Turn " + fork.turn + " · " + fork.id,
+    fork.scope, fork.model, fork.input, fork.reason].join("\n") :
+    connection ? "No reproducible turn on this branch. Complete a turn while this Pi session is connected, or select a captured response explicitly." :
+    "Connect the owning Pi session to inspect its historical turns.";
+}
+async function refreshForks() {
+  const id = ++recommendationRequest;
+  const last = el("forks").value;
+  recommendations = []; options("forks",[]); describeFork();
+  if (!connection || el("replay").hidden || el("mode").value !== "fork") return;
+  const points = await api("recommend_fork",{base:el("base").value,candidate:el("target").value});
+  if (id !== recommendationRequest) return;
+  recommendations = points;
+  options("forks",points.map(p=>({id:p.id,label:"Turn "+p.turn+" · "+p.input.slice(0,90)})),last);
+  describeFork();
+}
 async function refreshPair(preferredEvidence) {
   const base = el("base").value, candidate = el("target").value;
   const revision = async id => id === selected ? state : api("state",{candidate:id, session:""});
@@ -174,12 +194,14 @@ async function refreshPair(preferredEvidence) {
   el("compositions").textContent = JSON.stringify({baseline:from.attribution,candidate:replayState.attribution},null,2);
   options("evidence", replayState.evidence.filter(e => e.active === base).map(e => ({ id:e.evidenceId, label:(e.suite ?? e.model ?? "Comparison") + " / " + (e.judgment ?? "Awaiting judgment") + " / " + e.evidenceId.slice(0,8) })), preferredEvidence);
   showEvidence();
+  await refreshForks();
 }
 function tab(view) {
   history.replaceState(null,"","/prompts/" + view);
   for (const b of document.querySelectorAll("[data-view]")) {
     el(b.dataset.view).hidden = b.dataset.view !== view; b.setAttribute("aria-current", String(b.dataset.view === view));
   }
+  if (state && view === "replay") refreshForks().catch(e=>{el("notice").textContent=e.message;});
 }
 for (const b of document.querySelectorAll("[data-view]")) b.onclick = () => tab(b.dataset.view);
 el("revisions").onchange = handle(async () => { selected = el("revisions").value; await refresh(); });
@@ -192,7 +214,13 @@ el("publish").onclick = handle(async () => { if (confirm("Publish " + state.acti
 el("evidence").onchange = showEvidence;
 el("captures").onchange = describeCapture;
 el("base").onchange = el("target").onchange = handle(refreshPair);
-el("mode").onchange = () => { for (const id of ["single","suite"]) el(id).hidden = el("mode").value !== id; };
+el("forks").onchange = describeFork;
+el("mode").onchange = handle(async () => { for (const id of ["fork","single","suite"]) el(id).hidden = el("mode").value !== id; await refreshForks(); });
+el("runFork").onclick = handle(async () => {
+  const point = recommendations.find(p=>p.id === el("forks").value);
+  const result = await api("fork",{entry:point.id,prefixDigest:point.prefixDigest,base:el("base").value,candidate:el("target").value});
+  await refresh(result.evidenceId);
+});
 for (const [button,action] of [["evaluate","evaluate"],["runResponse","replay"]]) el(button).onclick = handle(async () => {
   const result = await api(action, { base:el("base").value,candidate:el("target").value,caseId:el("captures").value, suite:el("suites").value, model:el("models").value, samples:Number(el("samples").value) });
   await refresh(result.evidenceId);
