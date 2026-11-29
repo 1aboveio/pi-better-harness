@@ -16,6 +16,8 @@ export type GoalPanelStartRequest =
 
 export interface OutcomeAcceptedEvent {
   sessionId: string;
+  /** The Goal extension fills this in synchronously for the update_todo reply. */
+  feedback?: string;
   reopenedGoalId?: string;
   outcome: {
     objective: string;

@@ -22,10 +22,9 @@ Use `pi-better-harness` when you want the full working set for Pi. It manages:
 
 The Goal records what the user wants to achieve. Its Todo lists the steps. The
 panel shows checklist progress on the left and Goal status on the right. A
-saved Goal has a **Start Goal** button. Click it or press **Alt+G** to start work
-with the existing checklist. Use `/goal pause` to interrupt
-foreground work and hold continuation. Both commands use the current Todo,
-including checklists saved before a Goal was attached.
+saved Goal has a **Resume** button, even without a checklist. Click it, press
+**Alt+G**, or enter `/goal resume` to start the saved work. The Goal keeps any
+existing checklist. Use `/goal pause` to interrupt foreground work and hold continuation.
 
 `/harness-settings` has one Goal setting, **Auto-start Goals** (default **Off**).
 Turn it on to start a newly saved Goal with acceptance criteria, restart explicitly

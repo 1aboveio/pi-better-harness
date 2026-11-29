@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.61.4] - 2026-11-29
+
+### Fixed
+
+- A saved Goal shows **Resume** in the Todo panel, even without a checklist. Click it or press Alt+G to start the Goal.
+- `update_todo` reports whether the Goal is saved or running. If auto-start needs completion criteria, the reply names `goal.doneWhen` and shows the manual start command.
+
+## [pi-better-goal@0.18.3] - 2026-11-29
+
+### Fixed
+
+- Report the execution state to Harness when it saves a Goal, including why an automatic start was skipped and how to start manually.
+
 ## [pi-better-harness@0.61.3] - 2026-11-29
 
 ### Fixed

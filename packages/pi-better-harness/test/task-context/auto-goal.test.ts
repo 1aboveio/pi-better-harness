@@ -135,11 +135,28 @@ for (const first of ["pause", "resume"] as const) {
   });
 }
 
+test("Resume starts a saved objective without a checklist or completion criteria", async t => {
+  const h = await fixture(t);
+  const objective = "Verify the two test accounts' effective permissions";
+  const result = await h.update({ goal: { objective } });
+  assert.match(result.content[0].text, /Goal saved.*goal\.doneWhen.*\/goal resume/);
+  assert.equal((await h.getGoal()).executionStatus, "saved");
+  assert.equal(h.messages.length, 0);
+  h.ctx.hasUI = true;
+  h.events.emit(GOAL_PANEL_START_EVENT, { action: "start", sessionId: h.ctx.sessionManager.getSessionId(), objective });
+  assert.equal((await h.getGoal()).executionStatus, "active");
+  assert.equal(h.goal()?.objective, objective);
+  assert.equal(h.messages.length, 1);
+});
+
 test("the panel starts only its current saved objective and ignores repeat clicks", async t => {
   const h = await fixture(t, { autoStart: false });
   h.ctx.hasUI = true;
   const sessionId = h.ctx.sessionManager.getSessionId();
-  await h.update({ goal: accepted, todo: [{ step: "Check payments", status: "pending" }] });
+  const result = await h.update({ goal: accepted, todo: [{ step: "Check payments", status: "pending" }] });
+  assert.match(result.content[0].text, /Goal saved.*\/goal resume/);
+  assert.doesNotMatch(result.content[0].text, /goal\.doneWhen/);
+  assert.equal((await h.getGoal()).executionStatus, "saved");
   const before = await h.getTodo();
   const click = { action: "start", sessionId, objective: accepted.objective };
   h.events.emit(GOAL_PANEL_START_EVENT, { ...click, sessionId: "another-session" });
@@ -409,8 +426,9 @@ test("auto-start defaults off, enabling does not replay existing state, and disa
   assert.equal(control.get(), "On");
   assert.equal(h.goal(), null);
   assert.equal(h.entries.length, before, "changing a preference does not start an existing outcome");
-  await h.update({ outcome: accepted });
-  assert.equal(h.goal()?.status, "active");
+  const result = await h.update({ outcome: accepted });
+  assert.equal(result.content[0].text, "Goal is running.");
+  assert.equal((await h.getGoal()).executionStatus, "active");
   await h.command("complete");
   await h.command("settings auto-start-from-outcome off");
   assert.equal(control.get(), "Off");
