@@ -335,9 +335,11 @@ precedence over automatic discovery.
 
 ### Try a prompt edit
 
-Run `pi-better-harness web` to inspect the local server, sessions and inventories.
-Run `pi-better-harness instructions web` to open **Prompts → Edit** directly,
-or choose **Open in browser** in `/harness-settings → Prompt manager`. All use
+The Web UI is off by default. Run `PI_HARNESS_WEB_UI=1 pi-better-harness web`
+to inspect the local server, sessions and inventories. To open **Prompts → Edit**
+directly, run `PI_HARNESS_WEB_UI=1 pi-better-harness instructions web`.
+To use the browser actions from Pi, start `PI_HARNESS_WEB_UI=1 pi` and
+choose **Open in browser** in `/harness-settings → Prompt manager`. All use
 the current Pi agent directory (`PI_CODING_AGENT_DIR`). The CLI prints a
 private loopback URL and opens the browser. Set `BROWSER=none` to print
 the URL only. Stop the CLI to close the server.

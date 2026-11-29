@@ -1,5 +1,6 @@
 import { managerAction } from "./prompt-manager.mjs";
 import { comparisonReport } from "./prompt-report.mjs";
+import { webUiEnabled } from "./web-ui-flag.mjs";
 
 async function choose(ui, title, items) {
   const label = await ui.select(title, items.map(i => i.label));
@@ -21,7 +22,8 @@ export async function openPromptManager(dir, ui, session, toggleShare, isShared,
       const share = isShared() ? "Disconnect browser" : "Connect browser";
       const action = await ui.select(`Prompt manager | ${state.source} | Active ${state.active.slice(0, 10)} | Selected ${candidate.slice(0, 10)}\nInstalled ${state.installedRevision?.slice(0, 10) ?? state.source} | Loaded ${loaded}${reload}`, [
         "Choose revision", "Modules", "Preview", "Review changes", "Publish manually", "History and rollback",
-        "Replay a response", "Evaluate a case suite", "Evidence", "Open in browser", share, "Close",
+        "Replay a response", "Evaluate a case suite", "Evidence",
+        ...(webUiEnabled() ? ["Open in browser", share] : []), "Close",
       ]);
       if (!action || action === "Close") return;
       if (action === "Choose revision") {

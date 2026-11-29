@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.61.0] - 2026-11-29
+
+### Added
+
+- Manage prompt revisions from the Pi Prompt manager. For local testing, run `PI_HARNESS_WEB_UI=1 pi-better-harness web` to inspect the daemon, view sessions and try prompt experiments in the browser. Web commands, browser actions and session sharing are disabled by default.
+
+## [pi-better-server@0.10.0] - 2026-11-29
+
+### Added
+
+- Support read-only session frames and inventory queries for the local Harness console.
+
+## [pi-better-subagents@0.41.0] - 2026-11-29
+
+### Added
+
+- Let the local Harness console inspect the agent catalog available to a connected session.
+
 ## [pi-better-harness@0.60.0] - 2026-11-28
 
 ### Changed

@@ -23,6 +23,25 @@ function output() {
 const pi = process.platform === "win32" ? "pi.cmd" : "pi";
 const noHarness = () => ({ harnessRegistered: false });
 
+test("the CLI exposes web commands only with explicit opt-in", t => {
+  const env = { ...process.env };
+  delete env.PI_HARNESS_WEB_UI;
+  t.mock.property(process, "env", env);
+  for (const value of [undefined, "", "0", "true", "1"]) {
+    if (value !== undefined) env.PI_HARNESS_WEB_UI = value;
+    const stdout = output();
+    assert.equal(run(["--help"], { stdout: stdout.stream }), 0);
+    assert.equal(stdout.read().includes("pi-better-harness web"), value === "1");
+    assert.equal(stdout.read().includes("|web>"), value === "1");
+    if (value === "1") continue;
+    for (const args of [["web"], ["instructions", "web"]]) {
+      const stderr = output();
+      assert.equal(run(args, { stderr: stderr.stream }), 1);
+      assert.match(stderr.read(), /PI_HARNESS_WEB_UI=1/);
+    }
+  }
+});
+
 test("install configures every component as a standalone Pi package", () => {
   const calls = [];
   const status = run(["install"], {
