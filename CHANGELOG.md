@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.62.0] - 2026-11-30
+
+### Added
+
+- Open Sessions in the opt-in Web UI to interact with a local Pi terminal at its original size. Both the terminal and browser share the same Work Navigator, keyboard input and conversation. Closing the last console tab releases the connection.
+- Browse host prompts, agents, skills, tools and MCP servers without selecting a session. Skills show their loading paths or packages, Tools groups start collapsed, and MCP servers that support OAuth can be authenticated from the console.
+- Preview prompt modules as separate Markdown sections while editing.
+
 ## [pi-better-harness@0.61.4] - 2026-11-29
 
 ### Fixed

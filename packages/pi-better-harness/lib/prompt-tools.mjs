@@ -7,6 +7,7 @@ import { relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { evaluateCases, inspectSuite, moduleSlot, proposalCases, writingCases } from "./prompt-cases.mjs";
 import { defaultAgentDir } from "./install-settings.mjs";
+import { registerLocalSessions } from "./local-session-terminal.mjs";
 import { activatePrompt, promptSource } from "./instructions.mjs";
 import { recordedDispatch, recordedTools, replayTurn } from "./prompt-turn.mjs";
 import { checkpoint, taskArm } from "./prompt-task.mjs";
@@ -69,6 +70,7 @@ async function generate(payload, model, ctx, signal) {
 
 export default function registerPromptTools(pi) {
   const dir = defaultAgentDir();
+  registerLocalSessions(pi, dir);
   let shared;
   let consoleWeb;
   let forks;

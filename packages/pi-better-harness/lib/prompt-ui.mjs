@@ -1,12 +1,13 @@
 import { caseOutcome, comparisonReport, replyComparison } from "./prompt-report.mjs";
 import { promptParts } from "/prompt-layout.mjs";
+import { Marked } from "/markdown.mjs";
 import { mountShell, agentDirectory } from "/console-shell.mjs";
 mountShell();
 const el = id => document.getElementById(id);
 const token = location.hash.slice(1) || sessionStorage.getItem("prompt-token");
 if (token) sessionStorage.setItem("prompt-token", token);
 history.replaceState(null, "", location.pathname);
-let state, rows, selected, connection = "", evidence;
+let state, rows, selected, evidence;
 let focused, replayState;
 let recommendations = [], recommendationRequest = 0;
 let sessionRequest = 0;
@@ -21,7 +22,7 @@ function options(id, items, value) {
 }
 async function api(action, args = {}) {
   const response = await fetch("/api", { method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-    body: JSON.stringify({ action, candidate: selected, base: state?.active, session: connection, ...args }) });
+    body: JSON.stringify({ action, candidate: selected, base: state?.active, ...args }) });
   if (response.status === 403) throw Error("Unauthorized. Open the URL printed by the launcher.");
   const data = await response.json();
   if (!response.ok) throw Error(data.error);
@@ -95,18 +96,60 @@ function drawRows() {
   }
   preview();
 }
+const markdown = new Marked({ renderer: {
+  html(token) { return token.text.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;"); }
+} });
+const previewTags = new Set("P BR HR STRONG EM DEL CODE PRE BLOCKQUOTE UL OL LI TABLE THEAD TBODY TR TH TD H1 H2 H3 H4 H5 H6 A".split(" "));
+function renderMarkdown(source) {
+  const template = document.createElement("template");
+  template.innerHTML = markdown.parse(source);
+  function copy(n) {
+    if (n.nodeType === Node.TEXT_NODE) return document.createTextNode(n.data);
+    if (n.tagName === "IMG") return document.createTextNode(n.getAttribute("alt") || "");
+    if (n.tagName === "INPUT" && n.type === "checkbox") {
+      const check = node("input"); check.type = "checkbox"; check.checked = n.checked; check.disabled = true; return check;
+    }
+    const out = previewTags.has(n.tagName) ? node(n.localName) : document.createDocumentFragment();
+    if (n.tagName === "A") {
+      const href = n.getAttribute("href") || "";
+      if (/^(https?:\/\/|mailto:|#)/i.test(href)) { out.href = href; out.target = "_blank"; out.rel = "noopener noreferrer"; }
+    }
+    if (n.tagName === "OL" && n.hasAttribute("start")) out.start = n.start;
+    out.append(...Array.from(n.childNodes,copy)); return out;
+  }
+  return copy(template.content);
+}
+const draftSections = new Map();
+let selectedPreview;
 function preview() {
   const parts = promptParts(state.template,rows);
   const box = el("draft");
-  const nodes = [], diff = [];
-  let mark;
+  const groups = [], diff = [];
   for (const part of parts) {
-    if (nodes.length) nodes.push("\n");
-    if (focused && part.id === focused.id) { mark = node("mark",part.text); nodes.push(mark); }
-    else nodes.push(part.text);
+    if (!part.id && groups.length && !groups.at(-1).id) groups.at(-1).text += "\n" + part.text;
+    else groups.push({...part});
   }
-  box.replaceChildren(...nodes);
-  if (mark) box.scrollTop += mark.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientHeight / 3;
+  const seen = new Set();
+  groups.forEach((part, i) => {
+    const key = part.id || "template-" + i;
+    seen.add(key);
+    let section = draftSections.get(key);
+    if (!section) {
+      const root = node("section"), body = node("div");
+      if (part.id) { root.dataset.module = part.id; root.append(node("h3",moduleName(part))); }
+      body.className = "markdown-body"; root.append(body);
+      section = {root,body}; draftSections.set(key,section);
+    }
+    if (section.text !== part.text) { section.body.replaceChildren(renderMarkdown(part.text)); section.text = part.text; }
+    section.root.classList.toggle("selected",Boolean(part.id && part.id === focused?.id));
+    if (box.children[i] !== section.root) box.insertBefore(section.root,box.children[i] || null);
+  });
+  for (const [key,s] of draftSections) if (!seen.has(key)) { s.root.remove(); draftSections.delete(key); }
+  if (selectedPreview !== focused?.id) {
+    selectedPreview = focused?.id;
+    const selected = draftSections.get(selectedPreview)?.root;
+    if (selected && box.scrollHeight > box.clientHeight) box.scrollTop += selected.getBoundingClientRect().top - box.getBoundingClientRect().top;
+  }
   el("omission").textContent = focused?.enabled === false ? focused.id + " is excluded." : "";
   const before = state.modules;
   if (before.map(r=>r.id).join() !== rows.map(r=>r.id).join()) diff.push("- " + before.map(r=>r.id).join(" → "), "+ " + rows.map(r=>r.id).join(" → "));
@@ -163,15 +206,14 @@ function showEvidence() {
 }
 async function refresh(preferredEvidence) {
   const previous = state?.selected;
-  state = await api("state"); selected = state.selected;
+  state = await api("host_prompt_state"); selected = state.selected;
   agentDirectory(state.agentDir);
   el("active-id").textContent = state.active?.slice(0,12) || state.source;
   el("active-id").title = state.active || "";
   if (previous !== selected) { rows = structuredClone(state.modules); focused = rows[0]; }
   options("revisions", state.records, selected);
-  options("session", [{ id: "", label: "Standalone" }, ...state.connections.map(c => ({ id: c.id, label: c.name }))], connection);
   const fields = { Source: state.source, Active: state.active, Selected: selected, Parent: state.parent ?? "Bundled",
-    Installed: state.installedRevision ?? state.source, Loaded: state.session ? state.loadedRevision ?? "No matching revision" : "Session unavailable" };
+    Installed: state.installedRevision ?? state.source };
   el("status").replaceChildren(...Object.entries(fields).flatMap(([k,v]) => [node("dt",k),node("dd",v)]));
   el("notice").textContent = state.problem ?? state.loadNotice;
   drawRows();
@@ -186,17 +228,35 @@ async function refresh(preferredEvidence) {
     b.onclick = handle(async () => { if (confirm(b.title + "?")) { selected = await api("rollback", { candidate: h.from, confirmed: true }); await refresh(); } });
     return b;
   }));
-  options("captures", state.session?.captures ?? []); options("suites", state.session?.suites ?? []);
-  options("models", (state.session?.models ?? []).map(id => ({ id, label:id })));
   options("base",state.records,el("base").value || state.active);
   options("target",state.records,previous === selected ? el("target").value || selected : selected);
-  describeCapture();
   await refreshPair(preferredEvidence);
 }
-function describeCapture() {
-  const capture = state.session?.captures.find(c => c.id === el("captures").value);
-  el("captureDetails").textContent = capture ? [capture.model,"1 sample per revision",JSON.stringify(capture.input,null,2)].join("\n") :
-    state.session ? "No captured request. Use /prompt-capture in this session." : "Select a connected Pi session.";
+let captures = [], suites = [], replayRequest = 0;
+function describeReplayInput() {
+  const capture = captures[el("captures").selectedIndex];
+  el("captureDetails").textContent = capture ? [capture.model,"1 sample per revision",JSON.stringify(capture.input,null,2)].join("\n") : "No captured requests available.";
+  el("runResponse").disabled = !capture;
+  const suite = suites[el("suites").selectedIndex];
+  options("models",(suite?.models || []).map(id => ({id,label:id})),el("models").value);
+  el("evaluate").disabled = !suite || !el("models").value;
+}
+async function refreshReplay() {
+  const request = ++replayRequest;
+  if (el("replay").hidden) return;
+  if (el("mode").value === "fork") return refreshForks();
+  if (el("mode").value === "sessions") return refreshSessions();
+  el("runResponse").disabled = el("evaluate").disabled = true;
+  const sources = await api("replay_sources");
+  if (request !== replayRequest) return;
+  const items = key => sources.flatMap(s => (s[key] || []).map(row => ({
+    ...row,owner:s.owner,models:s.models,label:row.label+" · "+s.name
+  })));
+  captures = items("captures"); suites = items("suites");
+  for (const [id,items] of [["captures",captures],["suites",suites]]) {
+    options(id,items.map(row => ({id:JSON.stringify([row.owner,row.id]),label:row.label})),el(id).value);
+  }
+  describeReplayInput();
 }
 function selectedFork() {
   return recommendations[el("forks").selectedIndex];
@@ -206,8 +266,7 @@ function describeFork() {
   el("runFork").disabled = !fork;
   el("forkDetails").textContent = fork ? [fork.session + " · Turn " + fork.turn + " · " + fork.id,
     fork.scope, fork.model, fork.input, fork.reason].join("\n") :
-    connection || state?.connections.length ? "No reproducible turn. Archived turns need a complete text prefix and the original supported model. For tool calls or compacted history, complete a turn while connected or select a captured response." :
-    "Connect the owning Pi session to inspect its historical turns.";
+    "No reproducible turns available.";
 }
 async function refreshSessions() {
   const request = ++sessionRequest;
@@ -250,14 +309,13 @@ async function refreshForks() {
 }
 async function refreshPair(preferredEvidence) {
   const base = el("base").value, candidate = el("target").value;
-  const revision = async id => id === selected ? state : api("state",{candidate:id, session:""});
+  const revision = async id => id === selected ? state : api("host_prompt_state",{candidate:id});
   const from = await revision(base);
   replayState = await revision(candidate);
   el("compositions").textContent = JSON.stringify({baseline:from.attribution,candidate:replayState.attribution},null,2);
   options("evidence", replayState.evidence.filter(e => e.active === base).map(e => ({ id:e.evidenceId, label:(e.suite ?? e.model ?? "Comparison") + " / " + (e.judgment ?? "Awaiting judgment") + " / " + e.evidenceId.slice(0,8) })), preferredEvidence);
   showEvidence();
-  await refreshForks();
-  await refreshSessions();
+  await refreshReplay();
 }
 function tab(view) {
   const returning = view === "edit" && !el("replay").hidden;
@@ -265,14 +323,13 @@ function tab(view) {
   for (const b of document.querySelectorAll("[data-view]")) {
     el(b.dataset.view).hidden = b.dataset.view !== view; b.setAttribute("aria-current", String(b.dataset.view === view));
   }
-  if (state && view === "replay") (el("mode").value === "sessions" ? refreshSessions() : refreshForks()).catch(e=>{el("notice").textContent=e.message;});
+  if (state && view === "replay") refreshReplay().catch(e=>{el("notice").textContent=e.message;});
   if (returning && focused) {
     el("editor").querySelector("textarea")?.focus({preventScroll:true});
   }
 }
 for (const b of document.querySelectorAll("[data-view]")) b.onclick = () => tab(b.dataset.view);
 el("revisions").onchange = handle(async () => { selected = el("revisions").value; await refresh(); });
-el("session").onchange = handle(async () => { connection = el("session").value; await refresh(); });
 el("refresh").onclick = handle(refresh);
 el("add").onclick = () => { focused = { id:"user:",origin:"user",text:"" }; rows.push(focused); drawRows(); el("editor").querySelector("input").focus(); };
 el("history-link").onclick = () => { el("revision-history").open = true; el("revision-history").scrollIntoView(); return false; };
@@ -280,17 +337,19 @@ el("compare").onclick = handle(async () => { el("target").value = selected; awai
 el("save").onclick = handle(async () => { selected = await api("save", { modules:rows }); await refresh(); el("notice").textContent = "Saved " + selected + " · Parent " + state.parent + (state.evidence.length ? " · Previously tested" : " · Untested"); });
 el("publish").onclick = handle(async () => { if (confirm("Publish " + state.active + " → " + selected + "?\n" + state.diff)) { await api("publish", { confirmed:true }); await refresh(); } });
 el("evidence").onchange = showEvidence;
-el("captures").onchange = describeCapture;
+el("captures").onchange = el("suites").onchange = describeReplayInput;
 el("base").onchange = el("target").onchange = handle(refreshPair);
 el("forks").onchange = describeFork;
-el("mode").onchange = handle(async () => { for (const id of ["fork","sessions","single","suite"]) el(id).hidden = el("mode").value !== id; await refreshForks(); await refreshSessions(); });
+el("mode").onchange = handle(async () => { for (const id of ["fork","sessions","single","suite"]) el(id).hidden = el("mode").value !== id; await refreshReplay(); });
 el("runFork").onclick = handle(async () => {
   const point = selectedFork();
-  const result = await api("fork",{session:point.owner ?? connection,entry:point.id,prefixDigest:point.prefixDigest,base:el("base").value,candidate:el("target").value});
+  const result = await api("fork",{session:point.owner,entry:point.id,prefixDigest:point.prefixDigest,base:el("base").value,candidate:el("target").value});
   await refresh(result.evidenceId);
 });
 for (const [button,action] of [["evaluate","evaluate"],["runResponse","replay"]]) el(button).onclick = handle(async () => {
-  const result = await api(action, { base:el("base").value,candidate:el("target").value,caseId:el("captures").value, suite:el("suites").value, model:el("models").value, samples:Number(el("samples").value) });
+  const item = action === "replay" ? captures[el("captures").selectedIndex] : suites[el("suites").selectedIndex];
+  if (!item) return;
+  const result = await api(action, { session:item.owner,base:el("base").value,candidate:el("target").value,caseId:action === "replay" ? item.id : undefined, suite:action === "evaluate" ? item.id : undefined, model:el("models").value, samples:Number(el("samples").value) });
   await refresh(result.evidenceId);
 });
 el("judge").onclick = handle(async () => { const id = await api("judge", { base:evidence.active,candidate:evidence.candidate,evidence:evidence.evidenceId,rubric:el("rubric").value, judgment:el("judgment").value }); await refresh(id); });

@@ -4,13 +4,13 @@
 <header class="crumb">Local <span>/</span> <strong></strong></header>
 <main class="prompts"><div class="page-head"><h1>Prompt manager</h1><a class="action" href="#revision-history" id="history-link">Revision history</a></div>
 <div class="revision-bar panel"><div><span class="caption">Active revision</span><strong id="active-id"></strong></div>
-<label>Editing from<select id="revisions"></select></label><label>Pi session<select id="session"></select></label><button id="refresh">Refresh</button></div>
+<label>Editing from<select id="revisions"></select></label><button id="refresh">Refresh</button></div>
 <p role="status" id="notice"></p><nav class="tabs" aria-label="Prompt workspace"><button data-view="edit">Edit</button><button data-view="replay">Replay</button></nav>
 <section id="edit"><div class="workspace">
 <section class="panel module-list"><h2>Modules</h2><div id="rows"></div><button id="add">+ Add module</button></section>
 <section class="panel module-edit"><span id="module-origin" class="caption"></span><h2 id="module-title">Module</h2><code id="module-id"></code><div id="editor"></div>
 <details><summary>Review changes</summary><pre id="draftDiff"></pre></details><footer><button class="primary" id="save">Save revision</button><button id="compare">Replay saved revision</button></footer></section>
-<section class="panel preview"><span class="caption">Working draft</span><h2>Full prompt preview</h2><p id="omission"></p><pre id="draft"></pre></section></div>
+<section class="panel preview"><span class="caption">Working draft</span><h2>Full prompt preview</h2><p id="omission"></p><div id="draft"></div></section></div>
 <details class="panel disclosure"><summary>Publication</summary><h2>Changes from parent</h2><pre id="parentDiff"></pre><h2>Changes from active</h2><pre id="diff"></pre><button id="publish">Publish manually</button><h2>Installed block</h2><pre id="installed"></pre></details></section>
 <section id="replay" hidden><div class="page-head"><h2>Replay</h2><label>Replay mode<select id="mode"><option value="fork">Session fork</option><option value="sessions">Evaluate sessions</option><option value="single">Captured response only</option><option value="suite">Reviewed case suite</option></select></label></div>
 <section class="panel replay-config"><div class="pair"><label>Baseline revision<select id="base"></select></label><label>Candidate revision<select id="target"></select></label></div><details><summary>Selected compositions</summary><pre id="compositions"></pre></details></section>

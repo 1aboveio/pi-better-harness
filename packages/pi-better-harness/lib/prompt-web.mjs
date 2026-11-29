@@ -3,11 +3,12 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { hostInventories, mcpAuthenticator } from "./console-inventory.mjs";
 import { managerAction } from "./prompt-manager.mjs";
 import { evaluateSessions, sessionSelection } from "./prompt-sessions.mjs";
 import { webUiDisabledMessage, webUiEnabled } from "./web-ui-flag.mjs";
 
-async function listen(dispatch, ui = false) {
+async function listen(dispatch, ui = false, agentDir) {
   if (!webUiEnabled()) throw Error(webUiDisabledMessage);
   const token = randomBytes(32).toString("hex");
   let origin;
@@ -15,17 +16,23 @@ async function listen(dispatch, ui = false) {
     res.setHeader("cache-control", "no-store");
     res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("x-content-type-options", "nosniff");
-    res.setHeader("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+    const terminalStyles = /^\/sessions\/[\w-]+(?:\?|$)/.test(req.url) ? " 'unsafe-inline'" : "";
+    res.setHeader("content-security-policy", `default-src 'none'; script-src 'self'; style-src 'self'${terminalStyles}; img-src 'self'; connect-src 'self' ws://127.0.0.1:${server.address().port}; frame-ancestors 'none'; base-uri 'none'`);
     if ("http://" + req.headers.host !== origin) { res.writeHead(403).end(); return; }
     const assets = { "/": ["prompt.html", "text/html"], "/manager.js": ["prompt-ui.mjs", "text/javascript"],
+      "/xterm.mjs":[new URL("xterm.mjs",import.meta.resolve("@xterm/xterm")).href,"text/javascript"],
+      "/xterm.css":[new URL("../css/xterm.css",import.meta.resolve("@xterm/xterm")).href,"text/css"],
+      "/terminal-view.mjs":["terminal-view.mjs","text/javascript"],
       "/prompts/edit":["prompt.html","text/html"], "/prompts/replay":["prompt.html","text/html"],
       "/console.js":["console-ui.mjs","text/javascript"],
       "/console-shell.mjs":["console-shell.mjs","text/javascript"],
+      "/local-session-ui.mjs":["local-session-ui.mjs","text/javascript"],
       "/console-logo.png":["console-logo.png","image/png"], "/console-icons.svg":["console-icons.svg","image/svg+xml"],
       "/prompt-layout.mjs":["prompt-layout.mjs","text/javascript"],
+      "/markdown.mjs":[import.meta.resolve("marked"),"text/javascript"],
       "/prompt-report.mjs": ["prompt-report.mjs", "text/javascript"], "/manager.css": ["prompt.css", "text/css"] };
     const pathname = req.url.split("?")[0];
-    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|catalog|mcp|skills|tools)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
+    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|catalog|skills|tools|mcp)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
     if (ui && req.method === "GET" && page && Array.isArray(page)) {
       const [file, type] = page;
       try {
@@ -48,7 +55,8 @@ async function listen(dispatch, ui = false) {
         if (size > 8 * 1024 * 1024) throw Error("Request exceeds 8 MiB");
         chunks.push(chunk);
       }
-      const result = await dispatch(JSON.parse(Buffer.concat(chunks)));
+      const args = JSON.parse(Buffer.concat(chunks));
+      const result = await dispatch(args);
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ result }));
     } catch (e) {
       res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: e.message }));
@@ -57,7 +65,8 @@ async function listen(dispatch, ui = false) {
   await new Promise((ok, fail) => server.once("error", fail).listen(0, "127.0.0.1", ok));
   const { port } = server.address();
   origin = "http://127.0.0.1:" + port;
-  return { port, token, url: origin + "/#" + token, close: () => { server.close(); server.closeAllConnections(); } };
+  const local = ui ? (await import("./local-session-console.mjs")).attachLocalConsole(server, agentDir, token) : undefined;
+  return { port, token, url: origin + "/#" + token, close: () => { local?.close(); server.close(); server.closeAllConnections(); } };
 }
 
 const sessions = dir => join(dir, "harness-prompt-revisions", "connections");
@@ -81,12 +90,18 @@ function connections(dir) {
   });
 }
 export async function startPromptWeb(dir) {
+  const inventory = hostInventories(dir);
+  const authenticate = mcpAuthenticator(dir);
   return listen(async args => {
+    if (args.action === "mcp_authenticate") return authenticate(args.server);
+    if (args.action === "host_inventory") return inventory(args.inventory);
+    if (args.action === "host_prompt_state") return {...await managerAction(dir,{...args,action:"state"},null),agentDir:dir};
     if (["console_status","console_start","console_frame","console_inventory"].includes(args.action)) {
       const {consoleDaemon} = await import("./console-daemon.mjs");
       return consoleDaemon(dir,args);
     }
-    const list = connections(dir);
+    const needsPeer = args.session || ["state","replay_sources","recommend_fork","recommend_sessions","evaluate_sessions"].includes(args.action);
+    const list = needsPeer ? connections(dir) : [];
     const selected = list.find(s => s.id === args.session);
     const send = async (request, peer = selected) => {
       if (!peer) throw Error("Pi session disconnected. Reconnect from Prompt manager in Pi.");
@@ -100,6 +115,13 @@ export async function startPromptWeb(dir) {
       if (!response.ok) throw Error(data.error);
       return data.result;
     };
+    if (args.action === "replay_sources") {
+      const sources = await Promise.allSettled(list.map(async peer => {
+        const {captures,suites,models} = await send({action:"describe"},peer);
+        return {owner:peer.id,name:peer.name,captures,suites,models};
+      }));
+      return sources.filter(source => source.status === "fulfilled").map(source => source.value);
+    }
     let session = args.session ? { describe: () => send({ action: "describe" }), run: send } : null;
     if (args.action === "recommend_fork" && !args.session) {
       const owners = await Promise.allSettled(list.map(async peer => {
@@ -123,7 +145,7 @@ export async function startPromptWeb(dir) {
       catch (e) { problem = e.message; session = null; }
     }
     return { ...await managerAction(dir, args, session), agentDir: dir, problem, connections: list.map(({ id, name }) => ({ id, name })) };
-  }, true);
+  }, true, dir);
 }
 
 export function openConsolePage(web, path, stdout) {

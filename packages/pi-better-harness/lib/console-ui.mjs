@@ -1,19 +1,20 @@
 import { agentDirectory, icon, mountShell } from "/console-shell.mjs";
+import { sessionDetail } from "/local-session-ui.mjs";
 const el = id => document.getElementById(id);
 const token = location.hash.slice(1) || sessionStorage.getItem("prompt-token");
 if (token) sessionStorage.setItem("prompt-token",token);
 history.replaceState(null,"",location.pathname + location.search);
 const [,page,sessionId] = location.pathname.split("/");
-mountShell();
 const pages = {
-  server: ["Server overview", "Local daemon and hosted sessions"],
-  sessions: ["Sessions", "Hosted sessions by workspace"],
+  server: ["Server overview", "Local runtime and sessions"],
+  sessions: ["Sessions", "Sessions by workspace"],
   catalog: ["Agent Catalog", "Roles and named agents"],
-  mcp: ["MCP", "Configured servers and connection status"],
-  skills: ["Skills", "Discovered skills in the selected session"],
-  tools: ["Tools", "Registered tools and the active session tool set"]
+  mcp: ["MCP", "Servers configured on this host"],
+  skills: ["Skills", "Skills installed on this host"],
+  tools: ["Tools", "Tools available on this host"]
 };
-const [title, subtitle] = sessionId ? ["Session TUI", "Read-only terminal"] : pages[page];
+const [title, subtitle] = sessionId?.startsWith("local-") ? ["Session", "Connected terminal"] :
+  sessionId ? ["Session TUI", "Read-only terminal"] : pages[page];
 el("title").textContent = title;
 el("subtitle").textContent = subtitle;
 function node(tag,text) {
@@ -43,17 +44,23 @@ function clock(value) {
   const time = new Date(value);
   return Number.isFinite(time.getTime()) ? time.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}) : "Unavailable";
 }
-function sessions(data) {
-  const panel = box("section","panel sessions-panel");
-  const head = box("div","panel-head");
-  head.append(node("h2","Hosted sessions"),box("span","count",data.sessions.length));
-  if (page === "server") head.append(link("View all →","/sessions"));
-  const filters = box("div","filters"), table = node("table"), tbody = table.createTBody();
+function sessions() {
+  const panel = box("section","panel sessions-panel"), head = box("div","panel-head");
+  const count = box("span","count");
+  if (page === "server") head.append(node("h2","Sessions"),count,link("View all →","/sessions"));
+  else head.append(count);
+  const filters = box("div","filters"), table = node("table");
+  table.setAttribute("aria-label","Sessions");
   const header = table.createTHead().insertRow();
   for (const text of ["Session","Workspace","Status","Updated"]) header.append(node("th",text));
-  const foot = box("div","panel-foot"), updated = node("span","Last check  " + clock(data.observedAt)), total = node("span");
+  const empty = table.createTBody(), cell = empty.insertRow().insertCell(), message = node("p");
+  cell.colSpan = 4; cell.className = "empty"; cell.append(icon("panels-top-left"),message);
+  const foot = box("div","panel-foot"), updated = node("span"), total = node("span");
   foot.append(updated,total);
   panel.append(head,filters,table,foot); content.append(panel);
+  const records = new Map(), peerIds = new Map(), visible = new Map(), groups = new Map();
+  let daemonIds = new Set();
+  let back = JSON.parse(sessionStorage.getItem("console-back") || "null");
   const params = new URLSearchParams(location.search);
   let selected = params.has("needsInput") ? "Needs input" : params.get("status") || "All";
   function setFilter(value) {
@@ -62,7 +69,7 @@ function sessions(data) {
     url.searchParams.delete("needsInput"); url.searchParams.delete("status");
     if (value === "Needs input") url.searchParams.set("needsInput","");
     else if (value !== "All") url.searchParams.set("status",value);
-    history.replaceState(null,"",url); draw();
+    history.replaceState(null,"",url); filterRows();
   }
   const states = ["All","Needs input","Running","Idle"];
   const chips = states.map(label => {
@@ -73,42 +80,99 @@ function sessions(data) {
     const b = button(label,() => setFilter(label)); filters.append(b); return b;
   });
   const statusOf = row => row.needsInput?.length ? "Needs input" : row.displayStatus || row.status || "Unknown";
-  function draw() {
+  function record(id) {
+    if (!records.has(id)) records.set(id, { terminals: new Map() });
+    return records.get(id);
+  }
+  function counts() {
+    const size = records.size;
+    count.textContent = page === "server" ? size : size + (size === 1 ? " session" : " sessions");
+    total.textContent = visible.size + " of " + size + " sessions";
+    empty.hidden = visible.size > 0;
+    if (!empty.hidden) message.textContent = size ? "No matching sessions." : "No sessions.";
+  }
+  function render(id) {
+    const entry = records.get(id);
+    const local = entry?.terminals.values().next().value, remote = entry?.daemon;
+    if (!remote && !local) records.delete(id);
+    const status = remote?.needsInput?.length ? "Needs input" : local ? (local.running ? "Running" : "Idle") : remote ? statusOf(remote) : "";
+    const show = status && (selected === "All" || status.toLowerCase() === selected.toLowerCase());
+    const cwd = local?.cwd || remote?.cwd || "";
+    const groupKey = page === "sessions" ? cwd : "";
+    let view = visible.get(id);
+    if (view && (!show || view.key !== groupKey)) {
+      view.tr.remove(); visible.delete(id);
+      const old = groups.get(view.key);
+      if (--old.size === 0) { old.body.remove(); groups.delete(view.key); }
+      view = undefined;
+    }
+    if (!show) return;
+    if (!view) {
+      let group = groups.get(groupKey);
+      if (!group) {
+        const body = table.createTBody();
+        if (groupKey) {
+          const cell = body.insertRow().insertCell(); cell.colSpan = 4; cell.className = "group"; cell.textContent = cwd;
+        }
+        group = { body, size: 0 }; groups.set(groupKey,group);
+      }
+      const tr = group.body.insertRow(), a = node("a"), name = document.createTextNode("");
+      group.size++;
+      a.id = "session-" + id; a.append(icon("square-terminal"),name);
+      a.onclick = () => sessionStorage.setItem("console-back",JSON.stringify({path:location.pathname+location.search,id:a.id}));
+      tr.insertCell().append(a);
+      const folder = tr.insertCell(), pill = box("span","pill");
+      tr.insertCell().append(pill);
+      view = { key:groupKey,tr,a,name,folder,pill,time:tr.insertCell() };
+      visible.set(id,view);
+    }
+    const route = local ? "local-" + local.id : id;
+    view.a.href = "/sessions/" + encodeURIComponent(route);
+    view.name.data = (local?.name !== id && local?.name) || remote?.name || local?.name || id;
+    view.folder.textContent = cwd.split("/").filter(Boolean).at(-1) || cwd; view.folder.title = cwd;
+    view.pill.textContent = status; view.pill.classList.toggle("attention",status === "Needs input");
+    view.time.textContent = clock(local?.updatedAt || remote?.lastActivityAt || remote?.updatedAt || remote?.createdAt);
+    if (back?.id === view.a.id && back.path === location.pathname + location.search) { view.a.focus(); back = undefined; }
+  }
+  function filterRows() {
     chips.forEach((control,i) => {
       if (control.tagName === "LABEL") control.querySelector("input").checked = selected === states[i];
-      else control.setAttribute("aria-pressed",String(selected === states[i]));
+      else control.setAttribute("aria-pressed", String(selected === states[i]));
     });
-    const rows = data.sessions.filter(row => selected === "All" || statusOf(row).toLowerCase() === selected.toLowerCase());
-    tbody.replaceChildren();
-    const groups = page === "sessions" ? Object.entries(Object.groupBy(rows,r=>r.cwd)) : [["",rows]];
-    for (const [cwd,items] of groups) {
-      if (cwd) { const group = tbody.insertRow().insertCell(); group.colSpan = 4; group.className = "group"; group.textContent = cwd; }
-      for (const row of items) {
-        const tr = tbody.insertRow(), a = link(row.name || row.sessionId,"/sessions/"+encodeURIComponent(row.sessionId));
-        a.id = "session-"+row.sessionId; a.prepend(icon("square-terminal"));
-        a.onclick = () => sessionStorage.setItem("console-back",JSON.stringify({path:location.pathname+location.search,id:a.id}));
-        tr.insertCell().append(a);
-        const folder = tr.insertCell(); folder.textContent = row.cwd?.split("/").filter(Boolean).at(-1) || row.cwd; folder.title = row.cwd;
-        const status = statusOf(row); tr.insertCell().append(box("span","pill "+(status==="Needs input" ? "attention" : ""),status));
-        tr.insertCell().textContent = clock(row.lastActivityAt || row.updatedAt || row.createdAt);
-      }
-    }
-    if (!rows.length) {
-      const empty = tbody.insertRow().insertCell(); empty.colSpan = 4; empty.className = "empty";
-      empty.append(icon("panels-top-left"),node("p",data.sessions.length ? "No matching sessions." : "No hosted sessions."));
-    }
-    total.textContent = rows.length+" of "+data.sessions.length+" sessions";
+    for (const id of records.keys()) render(id);
+    counts();
   }
-  draw();
-  const back = JSON.parse(sessionStorage.getItem("console-back") || "null");
-  if (back?.path === location.pathname+location.search) el(back.id)?.focus();
+  function removeLocal(peerId) {
+    const id = peerIds.get(peerId);
+    if (id === undefined) return;
+    peerIds.delete(peerId); records.get(id)?.terminals.delete(peerId);
+    render(id); counts();
+  }
+  filterRows();
+  return {
+    updateDaemon(data) {
+      const next = new Set();
+      for (const row of data.sessions || []) {
+        next.add(row.sessionId); record(row.sessionId).daemon = row; render(row.sessionId);
+      }
+      for (const id of daemonIds) if (!next.has(id)) { delete records.get(id).daemon; render(id); }
+      daemonIds = next;
+      updated.textContent = data.observedAt ? "Last check  " + clock(data.observedAt) : "";
+      counts();
+    },
+    updateLocal(row) {
+      // Earlier terminals reported the session UUID as their name when the session was unnamed.
+      const id = row.sessionId || (/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(row.name) ? row.name : "local-" + row.id);
+      if (peerIds.has(row.id) && peerIds.get(row.id) !== id) removeLocal(row.id);
+      peerIds.set(row.id,id); record(id).terminals.set(row.id,row);
+      render(id); counts();
+    },
+    removeLocal,
+    clearLocal() { for (const peerId of peerIds.keys()) removeLocal(peerId); }
+  };
 }
 function detail() {
-  const back = JSON.parse(sessionStorage.getItem("console-back") || "null");
-  controls.append(link("Back to sessions",back?.path || "/sessions"));
-  const screen = box("pre","terminal"), meta = box("dl","metadata"), info = box("aside","panel inspector");
-  const layout = box("div","terminal-grid");
-  info.append(node("h2","Session details"),meta); layout.append(screen,info); content.append(layout);
+  const {screen,meta,status,describe} = sessionDetail(false);
   let generation = 0, timer, previous;
   const read = async () => {
     const request = generation;
@@ -117,18 +181,14 @@ function detail() {
       if (request !== generation) return;
       const encoded = JSON.stringify(frame);
       if (encoded !== previous) {
-        el("notice").textContent = frame.kind === "companion" ? "Companion terminal · Read only" : "Hosted session · Passive TUI";
+        status.textContent = frame.kind === "companion" ? "Live terminal · View only" : "Session output · View only";
+        describe(frame);
         if (frame.cursor) {
           const lines = frame.screen.split("\n"), y = frame.cursor.y, x = frame.cursor.x;
           const line = Array.from(lines[y] ?? "");
           const cursor = node("mark",line[x] ?? " ");
           screen.replaceChildren(lines.slice(0,y).map(l=>l+"\n").join("")+line.slice(0,x).join(""),cursor,line.slice(x+1).join("")+"\n"+lines.slice(y+1).join("\n"));
         } else screen.textContent = frame.screen;
-        meta.replaceChildren();
-        for (const [name,value] of Object.entries({Name:frame.name,Workspace:frame.cwd,Branch:frame.branch,Session:frame.sessionId,Leaf:frame.leaf})) {
-          if (value) meta.append(node("dt",name),node("dd",value));
-        }
-        for (const q of frame.questions) meta.append(node("dt","Needs input"),node("dd",q.question || q.title || JSON.stringify(q)));
         previous = encoded;
       }
     } catch (error) {
@@ -141,28 +201,49 @@ function detail() {
   addEventListener("pageshow",e=>{ if(e.persisted) read(); });
   read();
 }
-async function inventory(data) {
-  const catalog = page === "catalog";
-  const catalogState = catalog ? await api("state") : null;
-  if (catalogState) agentDirectory(catalogState.agentDir);
-  const choices = catalog ? catalogState.connections.map(r=>[r.id,r.name]) : data.sessions.filter(r=>r.live).map(r=>[r.sessionId,r.name || r.sessionId]);
-  const scope = select([["","Select session"],...choices]), query = node("input");
-  query.type = "search"; controls.append(field("Session",scope),field("Search",query));
-  const format = select([["Tree","Tree"],["Flat","Flat"]]), status = select([["","All"],["Active","Active"],["Registered","Registered"]]);
+async function inventory() {
+  const version = observation;
+  el("notice").textContent = "Loading…";
+  const {dir, rows} = await api("host_inventory",{inventory:page});
+  if (version !== observation) return;
+  el("notice").textContent = "";
+  agentDirectory(dir);
+  if (page === "mcp") {
+    if (!rows.length) return content.append(node("p","No MCP servers configured."));
+    const table = node("table"), head = node("tr"); head.append(...["Server","Status","Authentication"].map(label=>node("th",label))); table.append(head);
+    for (const server of rows) {
+      const row = node("tr"), state = node("td",server.status), action = node("td");
+      if (server.canAuthenticate) {
+        const login = button("Authenticate",async () => {
+          login.disabled = true; state.textContent = "Waiting for sign-in…";
+          try { await api("mcp_authenticate",{server:server.name}); state.textContent = "Authenticated"; }
+          catch (error) { state.textContent = error.message; }
+          finally { login.disabled = false; }
+        });
+        action.append(login);
+      }
+      row.append(node("td",server.name),state,action); table.append(row);
+    }
+    return content.append(table);
+  }
+  const query = node("input"); query.type = "search"; controls.append(field("Search",query));
+  const format = select([["Tree","Tree"],["Flat","Flat"]]);
   format.id = "tools-view";
-  if (page === "tools") controls.append(field("View",format),field("Status",status));
-  const access = select([["project","Host context"],["personal","Personal only"]]);
-  if (catalog) controls.append(field("Scope",access));
-  let rows = [], selected, generation = 0;
+  if (page === "tools") controls.append(field("View",format));
+  const expandedTools = new Set();
+  let selected;
   const draw = () => {
     content.replaceChildren();
-    const list = rows.filter(r=>(!status.value || r.status === status.value) && [r.name,r.description,r.source].join(" ").toLowerCase().includes(query.value.toLowerCase()));
+    const search = query.value.trim().toLowerCase();
+    const list = rows.filter(r=>[r.name,r.description,r.source,r.provider,r.path].join(" ").toLowerCase().includes(search));
+    const toolTree = page === "tools" && format.value === "Tree";
     const layout = box("div","inventory-grid"), results = box("section","panel inventory-list"), inspector = box("aside","panel inspector");
     layout.append(results,inspector); content.append(layout);
     const pick = row => {
+      inspector.hidden = false;
       selected = row; inspector.replaceChildren(box("span","caption","Details"),node("h2",row.name),node("p",row.description || ""));
       const facts = box("dl","metadata");
-      for (const [title,value] of Object.entries({Source:row.source,Status:row.status})) {
+      for (const [title,value] of Object.entries({Source:row.source,Provider:row.provider,Path:row.path,Status:row.status})) {
         if (value) facts.append(node("dt",title),node("dd",value));
       }
       const raw = node("details"); raw.append(node("summary","Full record"),node("pre",JSON.stringify(row,null,2)));
@@ -171,31 +252,27 @@ async function inventory(data) {
     };
     const entry = row => { const item = button(row.name,()=>pick(row)); item.dataset.name = row.name; return item; };
     if (page === "tools" && format.value === "Flat") {
-      const table = node("table"), head = node("tr"); head.append(...["Tool","Source","Session status","Description"].map(s=>node("th",s))); table.append(head);
+      const table = node("table"), head = node("tr"); head.append(...["Tool","Source","Status","Description"].map(s=>node("th",s))); table.append(head);
       for (const row of list) { const tr = node("tr"), name = node("td"); name.append(entry(row)); tr.append(name,...[row.source,row.status,row.description].map(s=>node("td",s))); table.append(tr); }
       results.append(table);
+    } else if (page === "catalog") {
+      for (const row of list) results.append(entry(row));
     } else for (const [source,items] of Object.entries(Object.groupBy(list,r=>r.source || "Unknown source"))) {
-      const group = node("details"); group.open = true; group.append(node("summary",source));
+      const group = node("details"); group.open = !toolTree || !!search || expandedTools.has(source);
+      if (toolTree && !search) group.ontoggle = () => {
+        if (!group.isConnected) return;
+        if (group.open) expandedTools.add(source); else expandedTools.delete(source);
+      };
+      group.append(node("summary",source));
       for (const row of items) group.append(entry(row)); results.append(group);
     }
-    if (list.length) pick(list.includes(selected) ? selected : list[0]);
-    else { inspector.hidden = true; results.append(node("p","No matching entries.")); }
+    inspector.hidden = true;
+    if (list.includes(selected)) pick(selected);
+    else if (list.length && (!toolTree || search)) pick(list[0]);
+    if (!list.length) results.append(node("p",rows.length ? "No matching entries." : ({skills:"No skills installed.",tools:"No tools registered.",catalog:"No catalog entries."})[page]));
   };
-  const load = async () => {
-    const request = ++generation;
-    rows = []; selected = null; content.replaceChildren(); el("notice").textContent = "";
-    if (!scope.value) return;
-    try {
-      const next = catalog ? await api("catalog_read",{session:scope.value,personal:access.value==="personal"}) :
-        await api("console_inventory",{sessionId:scope.value,inventory:page});
-      if (request !== generation) return;
-      rows = next.map(row=>({...row,source:row.source === "builtin" ? "Built-in" : row.source || "Unknown source"})); draw();
-    } catch (error) { if (request === generation) report(error); }
-  };
-  scope.onchange = access.onchange = load;
-  query.oninput = format.onchange = status.onchange = draw;
-  if (choices.length) { scope.value = choices[0][0]; await load(); }
-  else el("notice").textContent = catalog ? "Connect a Pi session with a catalog host." : "No live session available.";
+  query.oninput = format.onchange = draw;
+  draw();
 }
 function runtimeCards(data) {
   const cards = box("div","runtime-cards"), runtime = box("section","runtime"), upgrade = box("section","upgrade panel");
@@ -237,20 +314,24 @@ function runtimeCards(data) {
   }
   details.append(list); el("connection").replaceChildren(details);
 }
+const sessionList = !sessionId && ["sessions","server"].includes(page) ? sessions() : undefined;
+const inspect = ["catalog","mcp","skills","tools"].includes(page);
+mountShell(sessionList);
 let observation = 0;
 async function overview(action = "console_status") {
   const request = ++observation;
-  controls.replaceChildren(); content.replaceChildren(); el("notice").textContent = "";
+  if (sessionId?.startsWith("local-")) return;
+  controls.replaceChildren(); if (!sessionList) content.replaceChildren(); el("notice").textContent = "";
   el("connection").replaceChildren();
   if (sessionId) return detail();
-  const refresh = button("Refresh",()=>overview()); refresh.prepend(icon("refresh-cw"));
+  const refresh = button("Refresh",()=>overview().catch(report)); refresh.prepend(icon("refresh-cw"));
   el("actions").replaceChildren(refresh);
-  if (page === "catalog") return inventory();
+  if (inspect) return inventory();
   const data = await api(action);
   if (request !== observation) return;
   agentDirectory(data.dir);
   if (page === "server") runtimeCards(data);
-  if (data.status !== "Running") { el("notice").textContent = data.reason || data.status; return; }
-  if (["server","sessions"].includes(page)) sessions(data); else await inventory(data);
+  sessionList?.updateDaemon(data);
+  if (data.status !== "Running" && !inspect) { el("notice").textContent = data.reason || data.status; return; }
 }
 overview().catch(report);
