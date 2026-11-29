@@ -1059,19 +1059,19 @@ export class WorkReadModel {
         }));
         for (const [index, [path, entry]] of group.entries()) {
           const observation = observations[index]!;
-          if (!observation.info) throw observation.error;
           const info = observation.info;
-          if (`${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}` !== entry.signature) {
+          if (!info && (observation.error as NodeJS.ErrnoException).code !== "ENOENT") throw observation.error;
+          if (!info || `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}` !== entry.signature) {
             sourceConflict = true;
             this.dirty = true;
             // Verification includes related files outside the current watcher batch.
             if (!this.hints.has(path)) this.hints.set(path, Date.now());
-            const verifiedArchiveRace = path.startsWith(this.archives + sep) && !globallyUnverified && !failedPaths.size
+            const verifiedArchiveRace = info && path.startsWith(this.archives + sep) && !globallyUnverified && !failedPaths.size
               && (this.state === "ready" || this.reason === String(archiveConflict))
               && [...this.sourceErrors.values()].every(reason => reason === String(archiveConflict));
             if (verifiedArchiveRace) throw archiveConflict;
             const error = new Error("Source changed during observation; retaining the previous snapshot while reconciling.");
-            if (!globallyUnverified && (this.state === "ready" || this.sourceRace && this.reason === this.sourceRace.reason)
+            if (info && !globallyUnverified && (this.state === "ready" || this.sourceRace && this.reason === this.sourceRace.reason)
                 && path.startsWith(this.runs + sep) && info.size <= 1024n * 1024n && !failedPaths.size && [...this.sourceErrors].every(([path, reason]) =>
               this.sourceRace?.paths.has(path) && reason === this.sourceRace.reason)) {
               // Recheck only for error routing: a concurrent move can affect a
