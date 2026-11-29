@@ -103,7 +103,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     let backgroundTools: Awaited<ReturnType<typeof createBackgroundTools>> | undefined;
     const initializeBackground = () => backgroundInitialization ??= (() => {
       options.rpcEvidence?.event('background', 0, 'init-pending');
-      return createBackgroundTools(realpathSync(getAgentDir()), instanceId!, () => Boolean(pendingUpgrade), scope => work().snapshot(scope), config.runtimeIdleMs,
+      return createBackgroundTools(realpathSync(getAgentDir()), instanceId!, () => upgradeFenced, scope => work().snapshot(scope), config.runtimeIdleMs,
         options.rpcEvidence ? (slot, phase) => options.rpcEvidence!.event('adapter', slot, phase) : undefined, catalog.sources)
         .then(host => { options.rpcEvidence?.event('background', 0, 'init-returned'); return backgroundTools = host; })
         .catch(error => { options.rpcEvidence?.event('background', 0, 'init-failed'); backgroundInitialization = undefined; throw error; });
@@ -196,9 +196,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     let pendingUpgrade: UpgradeRequest | undefined;
     if(controlStore.store.backgroundRequests().hasPending()) void initializeBackground().catch(error => log(`Background request recovery unavailable: ${String(error)}`));
     const reconnectControllers = new Map<ConnectionControl, boolean>();
+    let upgradeFenced = false;
     const setUpgradeFence = (epoch: string | null) => {
       const lease = acquireMutationStore(realpathSync(getAgentDir()));
       try { lease.store.setUpgradeFence(epoch); } finally { lease.release(); }
+      upgradeFenced = epoch !== null;
     };
     // Startup ownership has proved the preceding manager exited.
     setUpgradeFence(null);
@@ -269,7 +271,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           send(failure(id, type || "unknown", "Daemon is shutting down; reconnect to start it again"));
           return;
         }
-        if (pendingUpgrade && type === "runtime_launch_subagent") {
+        if (upgradeFenced && type === "runtime_launch_subagent") {
           send(failure(id, type, "runtime-draining: new execution is deferred while a fixed-build upgrade is pending"));
           return;
         }
@@ -449,7 +451,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               || journal.previousOwner?.token !== instanceId || journal.phase !== "prepared") throw new Error("Upgrade request does not match this daemon's activation journal");
             if (!compatibleUpgrade(build, runtime.build)) throw new Error("Unsafe SDK downgrade or incompatible protocol");
             if (pendingUpgrade && pendingUpgrade.operationId !== command.operationId) throw new Error("activation-conflict: another upgrade is pending");
-            setUpgradeFence(instanceId!);
             pendingUpgrade = { runtime, operationId: command.operationId, serverDir, agentDir: command.agentDir as string };
             setImmediate(() => { void daemon.sweepIdle().catch(error => log(`upgrade maintenance failed: ${String(error)}`)); });
             return reply({ data: { status: "deferred", operationId: command.operationId, reason: "Waiting for accepted runtime work and idle sessions" } });
@@ -677,7 +678,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                   if (upgradeBlockers.length) throw new Error(`Waiting for runtime work: ${JSON.stringify(upgradeBlockers)}`);
                   if (launches?.cleaningRegistry) throw new Error("Waiting for subagent registry cleanup");
                   if (inFlight > 0 || resultSupervision?.busy || cancellations?.busy) throw new Error("Waiting for in-flight runtime admission");
-                  commitActivationStop(request, lease, () => { draining = true; upgradeCommitted = true; });
+                  // A separate process can admit work during the first read. Fence writers
+                  // for the final authoritative check, releasing them on every busy pass.
+                  setUpgradeFence(instanceId!);
+                  try {
+                    upgradeBlockers = await work().upgradeObligations();
+                    if (upgradeBlockers.length || inFlight > 0 || launches?.busy || backgroundTools?.busy
+                      || resultSupervision?.busy || cancellations?.busy || cleanupBlocksShutdown() || hasQueuedCleanup()) {
+                      throw new Error("Waiting for work admitted during the upgrade check");
+                    }
+                    commitActivationStop(request, lease, () => { draining = true; upgradeCommitted = true; });
+                  } finally { if (!upgradeCommitted) setUpgradeFence(null); }
                   for (const hosted of live) {
                     (hosted as HostedSession & { publishRuntimeEvent(event: unknown): void }).publishRuntimeEvent({
                       type: "runtime_upgrade", phase: "restarting", operationId: request.operationId, buildId: request.runtime.build.contentId,
