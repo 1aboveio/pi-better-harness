@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.61.1] - 2026-11-29
+
+### Fixed
+
+- Reopening a completed Goal restores the workflow plan bound after its most recent handback and resume. Bundles Goal 0.18.2.
+
+### Changed
+
+- Carry the workflow's acceptance criteria into worker assignments.
+
+## [pi-better-goal@0.18.2] - 2026-11-29
+
+### Fixed
+
+- Restore the resumed workflow run when reopening a Goal after handback.
+
 ## [pi-better-harness@0.61.0] - 2026-11-29
 
 ### Added

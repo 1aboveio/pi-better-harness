@@ -83,6 +83,7 @@ async function fixture(t: TestContext, options: { autoStart?: boolean; ledger?: 
     update: (input: unknown) => tools.get("update_todo").execute("update", input, undefined, undefined, ctx),
     getGoal: async () => (await tools.get("get_goal").execute("get", {}, undefined, undefined, ctx)).details,
     getTodo: async () => (await tools.get("get_todo").execute("get", {}, undefined, undefined, ctx)).details,
+    releaseWorkflow: async () => (await tools.get("release_workflow").execute("release", {}, undefined, undefined, ctx)).details,
     complete: (evidence?: { criterion: string; result: string }[]) => tools.get("update_goal").execute("complete", { status: "complete", evidence }, undefined, undefined, ctx),
     command: (args: string) => commands.get("goal").handler(args, ctx),
   };
@@ -289,6 +290,27 @@ for (const legacy of [true, false]) test(`reopening restores the original coordi
   assert.deepEqual(h.goal()?.workflowBinding, original.workflowBinding);
   assert.deepEqual(workflowBinding(h.entries), plan);
   assert.equal(h.goal()?.status, "active");
+});
+
+test("reopening a Goal restores the run bound after its handback and resume", async t => {
+  const h = await fixture(t, { workflow: "available" });
+  await h.update({ outcome: accepted });
+  const goalId = h.goal()!.goalId;
+  const bind = (runId: string) => {
+    const plan = { owner: "rush-issues", runId, path: join(h.ctx.cwd, runId, "task-plan.json") };
+    h.entries.push({ type: "custom", customType: WORKFLOW_PLAN_ENTRY, data: { version: 1, kind: "set", ...plan } });
+    return plan;
+  };
+  bind("original");
+  assert.equal((await h.releaseWorkflow()).goalPaused, true);
+  await h.command("resume");
+  assert.equal(h.goal()?.goalId, goalId);
+  const resumed = bind("resumed");
+  await h.command("complete");
+  assert.equal(h.goal()?.status, "complete");
+  await h.update({ outcome: { ...accepted, status: "active" } });
+  assert.equal(h.goal()?.status, "active");
+  assert.deepEqual(workflowBinding(h.entries), resumed);
 });
 
 test("a failed workflow reopen keeps its binding across edits and reload", async t => {
