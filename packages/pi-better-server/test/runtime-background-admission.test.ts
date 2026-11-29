@@ -208,6 +208,15 @@ for (const unrelated of [1, 16]) test('one task publication with ' + unrelated +
             } });
             await t.waitFor(() => assert.ok(warm, String(rpcError ?? "Expected initial UI notification for " + sessionId)), { timeout: 5000, interval: 5 });
         }
+        // Advance the global sequence without sending the owner a frame.
+        const previousFrames = queryEncodingMetrics.frames;
+        counts.notifications = 0;
+        lease.store.registerOperation({ operationId: 'other', taskId: 'bgs_ffffffffffffffffffff', launchToken: 'other',
+            owner: { ...owner, sessionId: 'quiet-1' }, observer: { kind: 'local-supervisor', version: '1' },
+            supervision: { hostId: 'fixture' } });
+        await model.reconcile();
+        await t.waitFor(() => assert.equal(counts.notifications, 1), { timeout: 5000, interval: 5 });
+        assert.equal(queryEncodingMetrics.frames - previousFrames, 1);
         const frames = queryEncodingMetrics.frames, reconciles = service.metrics().reconciles;
         counts.snapshots = counts.polls = counts.notifications = 0;
         lease.store.recordTerminalOutcome({ operationId: id, eventId: 'task-exit', owner, outcome: 'succeeded',

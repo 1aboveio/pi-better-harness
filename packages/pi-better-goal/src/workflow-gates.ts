@@ -73,15 +73,37 @@ export function boundPlanEntry(entries: Iterable<EntryLike>, owner: WorkflowOwne
   let plan: { version: 1; kind: "set"; owner: string; path: string; runId?: string } | undefined;
   let ownsRun = false;
   let foundGoal = false;
+  let handback: "paused" | "released" | "rebound" | undefined;
   for (const entry of entries) {
+    // resumeGoal records the owner and then activates the same Goal. A separate
+    // invocation can bind the same skill, but cannot supply that Goal transition.
+    if (handback === "rebound" && entry.type === "message") handback = "released";
     if (entry.type !== "custom" || !isRecord(entry.data)) continue;
     const data = entry.data;
     if (goalId && entry.customType === EXTENSION_NAME && data.kind === "set" && isRecord(data.goal)) {
       if (foundGoal && (data.goal.goalId !== goalId || data.goal.status === "complete")) break;
       if (data.goal.goalId === goalId) foundGoal = true;
+      if (handback === "released") {
+        if (data.goal.status === "paused" && data.goal.pauseReason === "handback") continue;
+        break;
+      }
+      if (handback === "rebound") {
+        if (data.goal.status !== "active") break;
+        plan = undefined;
+      }
+      handback = foundGoal && data.goal.status === "paused" && data.goal.pauseReason === "handback" ? "paused" : undefined;
     }
     if (data.version !== 1) continue;
     if (entry.customType === WORKFLOW_ENTRY) {
+      if (handback === "paused" && ownsRun && data.kind === "clear") {
+        handback = "released";
+        continue;
+      }
+      if (handback === "released" || handback === "rebound") {
+        handback = data.kind === "set" && isRecord(data.owner) && data.owner.name === owner.name && data.owner.path === owner.path
+          ? "rebound" : "released";
+        continue;
+      }
       // A later invocation, even of the same skill, starts a different run.
       if (foundGoal && ownsRun && (data.kind === "set" || data.kind === "clear")) break;
       if (data.kind === "clear") ownsRun = false;
@@ -91,6 +113,8 @@ export function boundPlanEntry(entries: Iterable<EntryLike>, owner: WorkflowOwne
       }
     }
     if (entry.customType !== WORKFLOW_PLAN_ENTRY) continue;
+    if (handback === "released") continue;
+    if (handback === "rebound") { handback = "released"; continue; }
     if (data.kind === "clear") plan = undefined;
     else if (data.kind === "set" && data.owner === owner.name && typeof data.path === "string") {
       plan = { version: 1, kind: "set", owner: owner.name, path: data.path,
