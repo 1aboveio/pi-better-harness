@@ -1,3 +1,5 @@
+import { mountLocalSessions } from "/local-session-ui.mjs";
+
 const sections = [
   ["server", "Server", "server"], ["sessions", "Sessions", "panels-top-left"],
   ["prompts/edit", "Prompts", "sliders-horizontal"], ["catalog", "Agent Catalog", "layout-grid"],
@@ -15,7 +17,7 @@ export function icon(name) {
   return svg;
 }
 
-export function mountShell() {
+export function mountShell(sessionList) {
   const root = document.querySelector(".rail nav");
   const section = location.pathname.split("/")[1] || "prompts";
   for (const [path, label, glyph] of sections) {
@@ -30,6 +32,7 @@ export function mountShell() {
     root.append(a);
   }
   document.querySelector(".crumb").prepend(icon("monitor"));
+  mountLocalSessions(sessionList);
 }
 
 export function agentDirectory(path) {

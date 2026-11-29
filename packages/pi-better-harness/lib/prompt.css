@@ -7,6 +7,34 @@
   font: 14px/1.5 var(--sans); color: var(--ink); background: var(--bg);
 }
 * { box-sizing: border-box }
+.detail-back { display: inline-block; margin-bottom: 12px; font-weight: 600 }
+.detail-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(205px, 23%); gap: 14px; align-items: start }
+.detail-grid.expanded { grid-template-columns: minmax(0,1fr) }
+.detail-grid.expanded .detail-info { display: none }
+.detail-terminal { min-width: 0; color: #e4efee; background: #111e22; border-radius: 8px; overflow: hidden }
+.detail-terminal header,.detail-footer { display: flex; align-items: center; gap: 8px; padding: 10px 15px; background: #1b3031; color: #c7dbd7; font-size: 12px }
+.detail-terminal header b { margin-right: auto }
+.detail-terminal header button { background: #253d3f; color: #edf6f4; border-color: #476060; min-height: 28px }
+.detail-terminal .detail-screen { display: block !important; height: clamp(270px,44vh,540px); margin: 0; padding: 19px 16px; overflow: auto; font: 13px/1.55 var(--mono); color: inherit; background: transparent }
+.detail-grid.expanded .detail-screen { height: 67vh }
+/* Anchor an overflowing Pi screen at the editor and footer, with earlier rows scrollable above. */
+.detail-terminal .detail-screen.pi-viewport { display: flex !important; flex-direction: column-reverse; height: auto; max-height: max(40dvh, calc(100dvh - 29rem)); padding: 0; overflow: auto; background: #101719 }
+.pi-viewport > div { flex: none; width: max-content; margin-inline: auto; margin-bottom: auto }
+.detail-grid.expanded:has(.pi-viewport) { position: fixed; inset: 0; z-index: 5; display: block; background: #101719 }
+.detail-grid.expanded .detail-terminal:has(.pi-viewport) { display: grid; grid-template-rows: auto minmax(0,1fr) auto auto; height: 100%; border-radius: 0 }
+.detail-grid.expanded .detail-screen.pi-viewport { height: 100%; max-height: none; min-height: 0; min-width: 0 }
+.detail-screen article + article { margin-top: 1.2em }
+.detail-screen article b { color: #a8dec9 }
+.detail-screen article p { white-space: pre-wrap; overflow-wrap: anywhere }
+.detail-composer { display: flex; align-items: end; gap: 8px; padding: 10px 14px; border-top: 1px solid #344a4c }
+.detail-composer textarea { flex: 1; min-width: 0; resize: vertical; background: #17292c; color: #eff6f3; border-color: #465d60 }
+.detail-composer textarea::placeholder { color: #abc0bc }
+.detail-composer button { background: #c7e9d6; color: #173d2a }
+.detail-info { padding: 16px; min-width: 0 }
+.detail-info h2 { font-size: 16px; margin: 0 0 12px }
+.detail-info dt { margin-top: 12px; font-size: 12px; color: var(--muted) }
+.detail-info dd { margin-top: 3px; overflow-wrap: anywhere; font: 13px/1.45 var(--mono) }
+@media(max-width: 760px) { .detail-grid { grid-template-columns: minmax(0,1fr) } }
 [hidden], pre:empty, #notice:empty, .toolbar:empty { display: none !important }
 body { margin: 0; display: grid; grid-template: 60px 1fr / 218px minmax(0,1fr); min-height: 100vh }
 h1,h2,h3,p,dl,dd,pre { margin: 0 }
@@ -77,14 +105,16 @@ td { border-bottom: 1px solid #e5eae4 } td a { display: inline-flex; gap: 8px; a
 #content details > button { display: block; margin: 4px 12px }
 .inventory-grid,.terminal-grid { display: grid; grid-template-columns: minmax(0,1.75fr) minmax(0,.9fr); gap: 16px }
 .inventory-list,.inspector { padding: 16px; align-self: start }
+.inventory-grid:has(.inspector[hidden]) { grid-template-columns: minmax(0,1fr) }
+.inventory-list > button { display: block; width: 100% }
+.inventory-list summary,.inspector dd { overflow-wrap: anywhere }
 .inventory-list details { border-bottom: 1px solid var(--line); padding: 8px 0 }
 .inventory-list button { border: 0; background: transparent; text-align: left }
 .inventory-list button:hover,.inventory-list button[aria-pressed=true] { background: var(--mint) }
 .inspector h2 { overflow-wrap: anywhere; margin: 7px 0 } .inspector > p { color: var(--muted) }
 .inspector pre,.disclosure pre,#replay pre { margin: 8px 0; background: #f5f7f2; padding: 12px; max-height: 420px; overflow: auto }
-.terminal { background: #18231d; color: #f3f7f4; padding: 16px; border-radius: 8px; white-space: pre; overflow: auto; min-height: 17rem; max-height: 70vh }
-.terminal:empty { display: block !important } mark { background: #d3eecf; color: var(--ink) }
-.revision-bar { display: grid; grid-template-columns: 1fr 1.3fr 1fr auto; align-items: center; padding: 14px 18px; gap: 18px }
+mark { background: #d3eecf; color: var(--ink) }
+.revision-bar { display: grid; grid-template-columns: 1fr 2fr auto; align-items: center; padding: 14px 18px; gap: 18px }
 .revision-bar > label { border-left: 1px solid var(--line); padding-left: 16px } .revision-bar select { min-width: 0; width: 100%; padding: 3px 4px }
 .revision-bar .caption,.revision-bar label,.module-list h3,.workspace .caption { text-transform: uppercase }
 .revision-bar strong { font: 14px var(--mono) } .tabs { margin: 14px 0 18px; border-bottom: 1px solid var(--line) }
@@ -97,7 +127,20 @@ td { border-bottom: 1px solid #e5eae4 } td a { display: inline-flex; gap: 8px; a
 .module-option [aria-pressed=true] { background: var(--mint); color: var(--green); font-weight: 650 }
 #editor { margin: 18px 0 } #editor label { font-weight: 650 } #editor textarea { background: #fafbf7; font-size: 13px; margin-bottom: 8px }
 #editor details { margin: 8px 0 } .toolbar,footer { flex-wrap: wrap; margin-top: 12px }
-.preview pre { padding-top: 14px; max-height: 66vh; overflow: auto; border-top: 1px solid var(--line) } #omission { color: var(--muted) }
+#draft { max-height: 66vh; overflow: auto; border-top: 1px solid var(--line); overflow-wrap: anywhere }
+#draft > section { padding: 13px 12px; border-bottom: 1px solid var(--line) }
+#draft > section.selected { background: #f0f6ef; box-shadow: inset 3px 0 var(--green) }
+#draft h3 { margin: 0 0 8px; font-size: 16px }
+.markdown-body { font: 14px/1.6 var(--sans) }
+.markdown-body :is(h1,h2,h3,h4,h5,h6) { font-size: 1.05em; line-height: 1.35; margin: 1em 0 .4em }
+.markdown-body > :first-child { margin-top: 0 }
+.markdown-body p + p { margin-top: .6em }
+.markdown-body :is(ul,ol) { padding-left: 1.5em; margin: .55em 0 }
+.markdown-body blockquote { border-left: 3px solid var(--line); padding-left: .85em; margin: .65em 0; color: var(--muted) }
+.markdown-body pre { padding: 10px; overflow-x: auto; background: #edf1ed; white-space: pre; border-radius: 4px }
+.markdown-body :not(pre) > code { background: #e8eee7; padding: .05em .25em; border-radius: 3px }
+.markdown-body a { text-decoration: underline }
+#omission { color: var(--muted) }
 #replay > section { padding: 16px 20px; margin: 12px 0; border: 1px solid var(--line); border-radius: 8px; background: white }
 #replay > .page-head { margin-bottom: 10px }
 #replay > .page-head h2 { font-size: 26px }

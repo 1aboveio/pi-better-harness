@@ -343,6 +343,21 @@ the current Pi agent directory (`PI_CODING_AGENT_DIR`). The CLI prints a
 private loopback URL and opens the browser. Set `BROWSER=none` to print
 the URL only. Stop the CLI to close the server.
 
+**Prompts**, **Agent Catalog**, **MCP**, **Skills** and **Tools** use the host agent
+directory. You can open them with no Pi sessions running. Skills are grouped by
+directory or package. Tools groups registered definitions by source and cached MCP
+tools by server. MCP lists configured servers. **Authenticate** opens Pi's OAuth
+sign-in for an eligible HTTP server and reports the result after Pi reconnects.
+
+Opening the session list automatically connects running interactive Pi terminals in
+this agent directory. After upgrading, run `/reload`
+once in already-open terminals to load the extension. Select a terminal to see
+its live Pi screen at the terminal's current dimensions. Browser and terminal
+input share the same editor, menus and dialogs. A daemon session with no attached
+interactive Pi terminal shows its read-only output.
+Closing the last console tab releases the web connections. The terminals and
+their current work continue.
+
 Each bundled module retains its package original and position. Edit its local
 override, toggle inclusion, or use **Reset to original**. Turning a slot off
 retains its override for the next time it is enabled.
@@ -369,9 +384,9 @@ any unscored session.
 
 To compare a candidate on one response, capture it with `/prompt-capture` or load
 a reviewed suite with `/prompt-import`. The TUI can use its current session
-directly. For the browser, choose **Connect browser** in the TUI and select
-the named Pi session on the page. The connection lasts until disconnect,
-reload or session shutdown. Select a captured request or a suite and model
+directly. For browser replay, choose **Connect browser** in the TUI that owns
+the capture or suite. The connection lasts until disconnect, reload or session
+shutdown. Select a captured request or a suite and model
 in **Replay** and choose the two saved revisions. Results and judgments stay in the agent directory and
 can be reopened from either interface. Promotion requires a reviewed result
 for the displayed baseline and candidate.
