@@ -7,6 +7,7 @@ Use it to manage the tools used most often in Pi:
 - `pi-better-sandbox` for an opt-in write sandbox around Pi's foreground tools
 - `pi-better-subagents` for detached subagent runs and completion callbacks
 - `pi-better-background-tasks` for durable shell tasks and command watchers
+- `pi-better-server` provides the shared task runtime and opt-in remote session commands.
 - `pi-better-ssh` for safe synchronous remote commands over reusable SSH connections
 - `pi-better-goal` for explicit triggers and background-aware continuation
 - Harness Goal & Todo for persistent Goals, optional checklists, and context reminders
@@ -30,6 +31,8 @@ npx pi-better-harness install --local
 The installer keeps component identities, loads only Harness-owned extensions from
 its bundle, and removes a retired Plan registration in the selected scope.
 Alternatively, load the complete bundle with `pi install npm:pi-better-harness`.
+
+Both Harness install methods include the shared server for subagents and background tasks. Remote session commands are off by default. Set `PI_BETTER_SERVER_ENABLE_REMOTE=1` before starting Pi to enable `/remote` and `/detach`. The same variable enables the `pi-remote` CLI.
 
 Normal bundle installs and updates mask a separately installed `pi-better-plan`
 whenever Harness is loaded. Its tools, `/plan`,
@@ -237,6 +240,7 @@ pi install npm:pi-better-sandbox
 pi install npm:pi-better-subagents
 pi install npm:pi-better-background-tasks
 pi install npm:pi-better-ssh
+pi install npm:pi-better-server
 pi install npm:pi-better-goal
 ```
 

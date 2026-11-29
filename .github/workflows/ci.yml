@@ -512,6 +512,9 @@ jobs:
             extensions/subagents/index.ts \
             extensions/background-tasks/index.ts \
             extensions/ssh/index.ts \
+            extensions/server/remote.ts \
+            extensions/server/detach.ts \
+            bin/pi-remote.mjs \
             extensions/goal/index.ts \
             extensions/execution-policy.ts \
             extensions/minimal-output/index.ts \

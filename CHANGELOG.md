@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.63.0] - 2026-11-30
+
+### Changed
+
+- Include the shared server in both Harness install modes. Set `PI_BETTER_SERVER_ENABLE_REMOTE=1` before starting Pi to enable `/remote`, `/detach` and `pi-remote`.
+
+## [pi-better-server@0.11.0] - 2026-11-30
+
+### Changed
+
+- Ship one verified task runtime archive per supported platform for both standalone task packages. Remote session commands now require `PI_BETTER_SERVER_ENABLE_REMOTE=1`. Previously transferred local transcripts retain their ownership protection.
+
+## [pi-better-subagents@0.41.2] - 2026-11-30
+
+### Changed
+
+- Load the runtime archive from the pinned shared server package and verify it against the Subagents manifest.
+
+## [pi-better-background-tasks@0.21.9] - 2026-11-30
+
+### Changed
+
+- Load the runtime archive from the pinned shared server package and verify it against the Background Tasks manifest.
+
 ## [pi-better-harness@0.62.0] - 2026-11-30
 
 ### Added

@@ -164,6 +164,11 @@ jobs:
               check_pack_file /tmp/package-pack.json node_modules/pi-ollama-cloud/index.ts
               ;;
             pi-better-server)
+              for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+                check_pack_file /tmp/package-pack.json "runtime-artifacts/$platform.gz"
+              done
+              check_pack_file /tmp/package-pack.json bin/pi-remote.mjs
+              check_pack_file /tmp/package-pack.json bin/pi-sdk-loader.mjs
               check_pack_file /tmp/package-pack.json src/index.ts
               check_pack_file /tmp/package-pack.json src/cli.ts
               check_pack_file /tmp/package-pack.json src/remote-cli.ts
@@ -185,6 +190,9 @@ jobs:
                 extensions/subagents/index.ts \
                 extensions/background-tasks/index.ts \
                 extensions/ssh/index.ts \
+                extensions/server/remote.ts \
+                extensions/server/detach.ts \
+                bin/pi-remote.mjs \
                 extensions/goal/index.ts \
                 extensions/task-context/index.ts \
                 extensions/project-context/index.ts \

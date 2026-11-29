@@ -13,6 +13,7 @@ Use `pi-better-background-tasks` when a command should keep running while the fo
 Run `pi-background-runtime-status` to ensure the manifest-pinned local server and
 print its canonical agent root, build, Node version, instance and capabilities as JSON.
 This command does not create a hosted Pi session or require Harness.
+The package pins its `pi-better-server` dependency and verifies the shared runtime archive against its own manifest.
 The first use installs a verified private Node 24 and locked server dependencies.
 Set `PI_OFFLINE=1` to require the cached runtime without downloads.
 `PI_CODING_AGENT_DIR` selects the agent root; `PI_SERVER_DIR` selects the initial
