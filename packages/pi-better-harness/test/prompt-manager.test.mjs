@@ -14,7 +14,7 @@ import { activeRevision, attribution, bundledRevision, createCandidate, editModu
 
 async function browser(t) {
   const child = spawn(process.execPath, [fileURLToPath(new URL("../bin/pi-better-harness.mjs", import.meta.url)), "instructions", "web"],
-    { env: { ...process.env, BROWSER: "none" }, stdio: ["ignore", "pipe", "inherit"] });
+    { env: { ...process.env, PI_HARNESS_WEB_UI: "1", BROWSER: "none" }, stdio: ["ignore", "pipe", "inherit"] });
   const closed = once(child, "exit");
   t.after(async () => { child.kill(); await closed; });
   const [line] = await Promise.race([once(child.stdout, "data"), closed.then(() => { throw Error("Web CLI exited"); })]);

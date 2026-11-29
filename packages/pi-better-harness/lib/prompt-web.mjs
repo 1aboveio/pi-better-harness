@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { managerAction } from "./prompt-manager.mjs";
 import { evaluateSessions, sessionSelection } from "./prompt-sessions.mjs";
+import { webUiDisabledMessage, webUiEnabled } from "./web-ui-flag.mjs";
 
 async function listen(dispatch, ui = false) {
+  if (!webUiEnabled()) throw Error(webUiDisabledMessage);
   const token = randomBytes(32).toString("hex");
   let origin;
   const server = createServer(async (req, res) => {

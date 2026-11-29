@@ -27,7 +27,7 @@ test("console launcher observes a stopped daemon, explicitly starts its owner an
   `);
   const socket = join(env.serverDir,"pi-server.sock");
   const cli = fileURLToPath(new URL("../bin/pi-better-harness.mjs",import.meta.url));
-  const launcher = spawn(process.execPath,[cli,"web"],{env:{...process.env,...env.vars,BROWSER:"none"},stdio:["ignore","pipe","inherit"]});
+  const launcher = spawn(process.execPath,[cli,"web"],{env:{...process.env,...env.vars,PI_HARNESS_WEB_UI:"1",BROWSER:"none"},stdio:["ignore","pipe","inherit"]});
   const exit = once(launcher,"exit");
   t.after(async()=>{ launcher.kill(); await exit; });
   const [line] = await Promise.race([once(launcher.stdout,"data"),exit.then(()=>{throw Error("Console launcher exited");})]);

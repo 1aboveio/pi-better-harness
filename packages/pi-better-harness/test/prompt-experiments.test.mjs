@@ -10,7 +10,7 @@ import register from "../lib/prompt-tools.mjs";
 import { manageInstructions, currentInstructions } from "../lib/instructions.mjs";
 import { activeRevision, begin, end } from "../lib/prompt-revisions.mjs";
 import { replayTurn } from "../lib/prompt-turn.mjs";
-import { startPromptWeb } from "../lib/prompt-web.mjs";
+import { shareSession, startPromptWeb } from "../lib/prompt-web.mjs";
 
 const text = content => ({ role: "assistant", content });
 const user = content => ({ role: "user", content });
@@ -135,7 +135,22 @@ test("cancellation preserves the partial tool trace", async () => {
   assert.equal(result.trace.at(-1).content, "recorded result");
 });
 
+test("the default Prompt manager hides browser actions and neither web listener can start", async t => {
+  const env = { ...process.env };
+  delete env.PI_HARNESS_WEB_UI;
+  t.mock.property(process, "env", env);
+  const f = await fixture(t, () => "unused");
+  let actions;
+  f.ctx.ui.select = async (_, items) => { actions = items; return "Close"; };
+  await f.command("manager");
+  assert.ok(actions.includes("Modules"));
+  assert.ok(!actions.some(action => action.includes("browser")));
+  await assert.rejects(startPromptWeb(f.dir), /PI_HARNESS_WEB_UI=1/);
+  await assert.rejects(shareSession(f.dir, "fixture", {}), /PI_HARNESS_WEB_UI=1/);
+});
+
 test("Web evaluates a recommended set of complete sessions against their predeclared file checks", async t => {
+  t.mock.property(process, "env", { ...process.env, PI_HARNESS_WEB_UI: "1" });
   const sessions = [];
   for (const [name, expected] of [["status","pending"],["handoff","reviewed"],["external","published"]]) {
     const f = await fixture(t, body => {
@@ -238,6 +253,7 @@ test("Web evaluates a recommended set of complete sessions against their predecl
 });
 
 test("browser replays a named session capture and TUI evaluates the selected revision; evidence survives restart", async t => {
+  t.mock.property(process, "env", { ...process.env, PI_HARNESS_WEB_UI: "1" });
   const f = await fixture(t, body => body.messages[0].content.includes(edited) ? "Passed." : "Passed. Deployment pending.");
   const web = await startPromptWeb(f.dir);
   t.after(() => web.close());
@@ -257,6 +273,7 @@ test("browser replays a named session capture and TUI evaluates the selected rev
     const next = queue.shift();
     if (next === "candidate") return choices.find(v => v.includes(f.candidate.slice(0,10)));
     if (next === "first") return choices[0];
+    if (next?.includes("browser")) assert.ok(choices.includes(next));
     return next;
   };
   f.ctx.ui.input = async () => "1";

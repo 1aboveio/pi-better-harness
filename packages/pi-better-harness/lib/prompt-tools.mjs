@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { Type } from "@sinclair/typebox";
 import { loadedBlock } from "./prompt-manager.mjs";
 import { openPromptManager } from "./prompt-tui.mjs";
-import { openConsolePage, shareSession, startPromptWeb } from "./prompt-web.mjs";
 import { readFile, writeFile } from "node:fs/promises";
 import { relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -144,10 +143,12 @@ export default function registerPromptTools(pi) {
     const session = connection(ctx);
     return openPromptManager(dir, ctx.ui, session, async () => {
       if (shared) { shared.close(); shared = undefined; forks = undefined; return "Browser connection closed."; }
+      const { shareSession } = await import("./prompt-web.mjs");
       shared = await shareSession(dir, session.describe().name, session);
       forks = new SessionForks();
       return "Session available in the browser connection selector.";
     }, () => Boolean(shared), async () => {
+      const { openConsolePage, startPromptWeb } = await import("./prompt-web.mjs");
       consoleWeb ??= await startPromptWeb(dir);
       openConsolePage(consoleWeb,"/prompts/edit",{write:line=>ctx.ui.notify(line.trim(),"info")});
     });
