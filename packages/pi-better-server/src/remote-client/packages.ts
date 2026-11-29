@@ -29,9 +29,7 @@ export interface PackageSyncPlan {
   conflicts?: PackageSyncConflict[];
 }
 
-const piEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
-const piRequire = createRequire(piEntry);
-const semver = piRequire("semver") as {
+const semver = createRequire(import.meta.url)("semver") as {
   valid(value: string): string | null;
   validRange(value: string): string | null;
 };
@@ -239,7 +237,7 @@ export function planPackageSync(local: PackageSpec[], remote: PackageSpec[]): Pa
 }
 
 function piCliPath(): string {
-  let root = dirname(piEntry);
+  let root = dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")));
   for (;;) {
     const manifest = readObject(join(root, "package.json"));
     if (manifest.name === "@earendil-works/pi-coding-agent") {

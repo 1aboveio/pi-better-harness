@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -201,8 +201,12 @@ test("the bundled tarball loads the default extensions and shares one verified s
       }
     }
 
-    // The tarball supplies the real entrypoints. Provide only its external dependencies from the workspace.
-    symlinkSync(join(repoRoot, "node_modules"), join(workDir, "node_modules"), "junction");
+    // Pi installs packages without their host-provided SDK peers.
+    const serverManifest = readJson("packages/pi-better-server/package.json");
+    for (const dependency of Object.keys(serverManifest.dependencies)) {
+      symlinkSync(join(repoRoot, "node_modules", dependency), join(modulesDir, dependency), "junction");
+    }
+    const cliPath = join(repoRoot, "node_modules", ".bin") + delimiter + process.env.PATH;
     const serverEntries = packedManifest.pi.extensions.filter(entry => entry.startsWith("extensions/server/"));
     assert.equal(serverEntries.length, 2);
     const agentDir = join(workDir, "agent");
@@ -212,7 +216,7 @@ test("the bundled tarball loads the default extensions and shares one verified s
       if (previousFlag === undefined) delete process.env.PI_BETTER_SERVER_ENABLE_REMOTE;
       else process.env.PI_BETTER_SERVER_ENABLE_REMOTE = previousFlag;
     });
-    const standaloneEntries = readJson("packages/pi-better-server/package.json").pi.extensions.map(entry => join(serverDir, entry));
+    const standaloneEntries = serverManifest.pi.extensions.map(entry => join(serverDir, entry));
     const bundledEntries = serverEntries.map(entry => join(unpackedDir, entry));
     for (const flag of [undefined, "0", "1"]) {
       if (flag === undefined) delete process.env.PI_BETTER_SERVER_ENABLE_REMOTE;
@@ -227,7 +231,7 @@ test("the bundled tarball loads the default extensions and shares one verified s
         assert.equal(extensions.filter(extension => extension.handlers.has("tool_call")).length, 1, "one ownership guard per session");
       }
 
-      const result = spawnSync(process.execPath, [join(unpackedDir, packedManifest.bin["pi-remote"]), "--help"], { encoding: "utf8" });
+      const result = spawnSync(process.execPath, [join(unpackedDir, packedManifest.bin["pi-remote"]), "--help"], { encoding: "utf8", env: { ...process.env, PATH: cliPath } });
       assert.equal(result.status, enabled ? 0 : 2, result.stderr);
       assert.match(enabled ? result.stdout : result.stderr, enabled ? /pi-remote attach/ : /PI_BETTER_SERVER_ENABLE_REMOTE=1/);
     }

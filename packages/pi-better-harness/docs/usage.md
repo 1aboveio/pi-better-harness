@@ -246,6 +246,8 @@ pi install npm:pi-better-goal
 
 ## Update Or Remove
 
+For an installer-managed setup, run `npx pi-better-harness@latest install` to update Harness, Server and both task clients together. Add `--local` for a project install. For a direct bundle install, run `pi update npm:pi-better-harness`.
+
 ```sh
 npx pi-better-harness uninstall
 npx pi-better-harness uninstall --local
