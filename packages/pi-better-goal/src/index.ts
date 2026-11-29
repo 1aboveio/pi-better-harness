@@ -516,7 +516,10 @@ export default function (pi: ExtensionAPI): void {
     }
     if (goal.command?.source === "skill") {
       try {
-        goalWorkflowOwner(goal);
+        const restored = goalWorkflowOwner(goal);
+        if (!restoredWorkflowMatches(goal, ctx.sessionManager.getBranch(), restored)) {
+          return "Reinvoke the original workflow to continue its Todo.";
+        }
       } catch (error) {
         return `Cannot resume: ${error instanceof Error ? error.message : String(error)} Reinvoke /${goal.command.name}.`;
       }
@@ -1048,9 +1051,6 @@ export default function (pi: ExtensionAPI): void {
     const command = previous ? previous.command : owner ? resolveGoalCommand(pi, `/skill:${owner.name}`) : null;
     const goal = createGoalSnapshot(objective, null, undefined, command ?? undefined);
     const restoredOwner = previous?.command ? goalWorkflowOwner(goal) : null;
-    if (previous?.command?.source === "skill" && !restoredWorkflowMatches(previous, ctx.sessionManager.getBranch(), restoredOwner)) {
-      return "Reinvoke the original workflow to continue its Todo.";
-    }
     if (handoffOwner && restoredOwner?.name !== handoffOwner) return "Reinvoke the original workflow to continue its Todo.";
     if (command?.source === "skill") {
       const binding = previous ? restoredOwner : owner;

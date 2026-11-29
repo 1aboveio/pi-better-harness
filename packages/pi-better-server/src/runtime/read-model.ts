@@ -27,11 +27,12 @@ import { readFailureStateReadOnly, pendingFailureAttention } from "./domain/suba
 import { readHealthConfig } from "./health-config.ts";
 
 export interface WorkScope { processId?: number; backgroundAll?: boolean; background?: boolean; backgroundHistory?: boolean; cwd?: string; sessionId?: string; id?: string; statuses?: string[]; active?: boolean; pendingRecipient?: boolean; endedAfter?: number; detail?: boolean; limit?: number; cursor?: string }
+type WorkDetail = { parsed: ReturnType<typeof parseRun>; transcript: ReturnType<typeof readRunTranscript> };
 export interface WorkSnapshot {
   instanceId: string; runtimeEpoch: string; scopeRevision: string; seq: number;
   observedRevisionVector: { inventory: number; coordinator: string; healthConfig: string };
   status: "ready" | "rebuilding" | "degraded"; reason?: string;
-  rows: Array<{ meta: any; assignment: any; sourceRevision: string; recipientPending?: boolean }>;
+  rows: Array<{ meta: any; assignment: any; sourceRevision: string; recipientPending?: boolean; detail?: WorkDetail }>;
   nextCursor?: string; activity: { active: number }; nextDeadline: number | null;
   totalMatching: number;
   backgroundIndex?: any;
@@ -95,7 +96,7 @@ export class WorkReadModel {
     assignmentChanges?: Map<string, string>; assignmentGeneration: string;
   };
   private healthRevision = "";
-  private details = new Map<string, { revision: string; value: any }>();
+  private details = new Map<string, { revision: string; value: WorkDetail }>();
   private watchers = new Map<string, FSWatcher>();
   private rootParents = new Map<string, { path: string; identity: string; watcher: FSWatcher }>();
   private rootWatchIdentities = new Map<string, string>();
@@ -538,7 +539,7 @@ export class WorkReadModel {
           || (meta.status === "lost" && meta.lostCallbackSentAt === undefined && meta.lostCallbackSuppressedAt === undefined)
           || (meta.callback !== false && (meta.assignment ? outcome && !outcome.deliveryReceipt && !outcome.disposition
             : meta.completionCallbackPendingAt !== undefined && meta.completionCallbackSentAt === undefined && meta.completionCallbackSuppressedAt === undefined)));
-        updated.push({ ...row, assignment, recipientPending, sourceRevision: hash([meta, assignment.revision, row.display, row.health, recipientPending, row.failurePending, this.failureJournals.get(meta.id)]) });
+        updated.push({ ...row, assignment, recipientPending, sourceRevision: hash([meta, assignment.revision, row.display, row.health, recipientPending, row.failurePending, this.failureJournals.get(meta.id), this.logs.get(meta.id)]) });
       }
       let changed = false;
       const changedRows: WorkReadModel["changedRows"] = [];
@@ -958,7 +959,7 @@ export class WorkReadModel {
           if (deadlineChanged) this.invalidations.healthDeadline++;
           this.counters.healthRecomputations++;
           const health = healthWithThresholds(row.health, healthConfig.config, meta);
-          row = { ...row, health, sourceRevision: hash([meta, row.assignment.revision, row.display, health, row.recipientPending, row.failurePending, failureJournals.get(meta.id)]) };
+          row = { ...row, health, sourceRevision: hash([meta, row.assignment.revision, row.display, health, row.recipientPending, row.failurePending, failureJournals.get(meta.id), logs.get(meta.id)]) };
         } else if (assignmentChanged || logChanged || failureChanged) {
           if (!row) this.invalidations.initial++;
           else {
@@ -1024,7 +1025,7 @@ export class WorkReadModel {
             || (meta.status === "lost" && meta.lostCallbackSentAt === undefined && meta.lostCallbackSuppressedAt === undefined)
             || (meta.callback !== false && (meta.assignment ? outcome && !outcome.deliveryReceipt && !outcome.disposition
               : meta.completionCallbackPendingAt !== undefined && meta.completionCallbackSentAt === undefined && meta.completionCallbackSuppressedAt === undefined)));
-          row = { meta, assignment, display, health, recipientPending, failurePending, sourceRevision: hash([meta, assignment.revision, display, health, recipientPending, failurePending, failureJournals.get(meta.id)]) };
+          row = { meta, assignment, display, health, recipientPending, failurePending, sourceRevision: hash([meta, assignment.revision, display, health, recipientPending, failurePending, failureJournals.get(meta.id), logs.get(meta.id)]) };
         }
         rows.push(row!);
         if (++batch % 256 === 0 || performance.now() - sliceStarted >= 8) {
@@ -1193,6 +1194,24 @@ export class WorkReadModel {
     for (const entry of batch) acknowledge.run(entry.revision, ++this.foldQueueSequence, entry.id);
   }
 
+  private indexedDetail(id: string) {
+    const expectedLog = this.logs.get(id) ?? "missing";
+    const cached = this.details.get(id);
+    if (cached?.revision === expectedLog) return cached.value;
+    const logPath = join(this.runs, id, "output.log");
+    const signature = () => {
+      try { const info = statSync(logPath, { bigint: true }); return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`; }
+      catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unverified"; }
+    };
+    if (signature() !== expectedLog) return undefined;
+    const value = { parsed: parseRun(id, { logPath }), transcript: readRunTranscript(id, { logPath }) };
+    if (signature() !== expectedLog) return undefined;
+    if (Buffer.byteLength(JSON.stringify(value)) > 3 * 1024 * 1024) throw new Error("state-degraded: detail exceeds the bounded snapshot allowance");
+    this.details.set(id, { revision: expectedLog, value });
+    if (this.details.size > 16) this.details.delete(this.details.keys().next().value!);
+    return value;
+  }
+
   snapshot(scope: WorkScope = {}, published = false): WorkSnapshot {
     if (!this.observationInitialized && !this.closed) return { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([scope, this.state, this.reason]), seq: this.revision,
       observedRevisionVector: { inventory: this.inventory, coordinator: this.coordinator, healthConfig: this.healthRevision }, status: this.state, reason: this.reason,
@@ -1253,33 +1272,22 @@ export class WorkReadModel {
       return row;
     });
     const deadlines = rows.map((row: any) => row.health?.nextDeadline).filter((deadline: any) => typeof deadline === "number");
-    return { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([key, entry.token, entry.revision]), seq: this.revision,
+    const snapshot: WorkSnapshot = { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([key, entry.token, entry.revision]), seq: this.revision,
       observedRevisionVector: { inventory: this.inventory, coordinator: this.coordinator, healthConfig: this.healthRevision }, ...this.scopeStatus(scope),
       totalMatching,
-      rows: page.map((record: any, index: number) => {
-        const row = rows[index];
-        if (scope.detail && scope.id) {
-          let cached = this.details.get(row.meta.id);
-          if (!cached || cached.revision !== row.sourceRevision) {
-            const logPath = join(this.runs, row.meta.id, "output.log");
-            const expectedLog = this.logs.get(row.meta.id) ?? "missing";
-            const signature = () => {
-              try { const info = statSync(logPath, { bigint: true }); return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`; }
-              catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unverified"; }
-            };
-            if (signature() !== expectedLog) throw new Error("state-degraded: log changed since the indexed observation; resync required");
-            const value = { parsed: parseRun(row.meta.id, { logPath }), transcript: readRunTranscript(row.meta.id, { logPath }) };
-            if (signature() !== expectedLog) throw new Error("state-degraded: log changed during detail observation; resync required");
-            if (Buffer.byteLength(JSON.stringify(value)) > 3 * 1024 * 1024) throw new Error("state-degraded: detail exceeds the bounded snapshot allowance");
-            cached = { revision: row.sourceRevision, value }; this.details.set(row.meta.id, cached);
-            if (this.details.size > 16) this.details.delete(this.details.keys().next().value!);
-          }
-          row.detail = cached.value;
-        }
-        return { ...row, cursor: Buffer.from(JSON.stringify([key, this.instanceId, `${entry.token}:${entry.revision}`, record.started, record.id])).toString("base64url") };
-      }),
+      rows: page.map((record: any, index: number) => ({ ...rows[index], cursor: Buffer.from(JSON.stringify([key, this.instanceId, `${entry.token}:${entry.revision}`, record.started, record.id])).toString("base64url") })),
       ...(records.length > limit ? { nextCursor: Buffer.from(JSON.stringify([key, this.instanceId, `${entry.token}:${entry.revision}`, last.started, last.id])).toString("base64url") } : {}),
       activity: { active }, nextDeadline: deadlines.length ? Math.min(...deadlines) : null };
+    if (scope.detail && scope.id && snapshot.rows.length) {
+      const detail = this.indexedDetail(scope.id);
+      if (detail === undefined) {
+        // The shared log watcher advances this run's revision. Exact-ID reads
+        // already retry an empty rebuilding snapshot and subscriptions stay attached.
+        return { ...snapshot, rows: [], status: "rebuilding", reason: "The task log changed. Waiting for its transcript to be indexed." };
+      }
+      snapshot.rows[0]!.detail = detail;
+    }
+    return snapshot;
   }
 
   async close() {

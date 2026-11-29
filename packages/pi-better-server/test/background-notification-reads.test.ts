@@ -1,3 +1,4 @@
+import { symlinkSync, realpathSync } from "node:fs";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -91,6 +92,37 @@ test("an exact read sees a repaired dismissal before its watcher runs", async ()
   }
 });
 
+test("a symlinked session receives durable updates and retains its legacy origin", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "background-symlink-")));
+  const alias = join(root, "alias"), workspace = join(root, "workspace");
+  mkdirSync(workspace); symlinkSync(workspace, alias, "junction");
+  const store = openStore({ path: join(root, "operation-coordinator.sqlite") });
+  const model = new WorkReadModel(root, "linked", { baseDir: join(root, "raw"), durableDir: join(root, "archive"),
+    supervisorDirectory: join(root, "supervisor"), intervalMs: 60000 });
+  const frames: SnapshotFrame[] = [], query = frameCollector(model, frames);
+  const owner = { kind: "parent-session", workspace, sessionId: "parent" };
+  const scope = { background: true, cwd: alias, sessionId: owner.sessionId };
+  const local = legacyTask(alias, owner.sessionId);
+  try {
+    legacyRegistry.writeMeta(local);
+    await model.reconcile();
+    const initial = query.handle({ type: "runtime_subscribe", scope }) as WorkSnapshot;
+    assert.ok(initial.rows.some(row => row.meta.id === local.id));
+    store.registerOperation({ operationId: "linked", taskId: taskId(1), launchToken: "linked", owner, observer });
+    await model.reconcile(false);
+    assert.ok(frames.at(-1)?.snapshot.rows.some(row => row.meta.operationId === "linked"));
+    store.recordTerminalOutcome({ operationId: "linked", eventId: "done", owner, outcome: "succeeded",
+      evidence: [{ kind: "terminal-record", ref: "result.json" }] });
+    await model.reconcile(false);
+    assert.ok(frames.at(-1)?.snapshot.rows.some(row => row.meta.operationId === "linked" && row.meta.terminal));
+    const detail = query.handle({ type: "runtime_get_snapshot", scope: { ...scope, id: taskId(1) } }) as WorkSnapshot;
+    assert.equal(detail.rows[0]?.meta.operationId, "linked");
+  } finally {
+    query.close(); await model.close(); store.close(); legacyRegistry.removeMeta(local);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 for (const unrelatedSessions of [1, 16]) for (const hasLegacyTasks of [false, true]) test(
   `publishing with ${unrelatedSessions} unrelated sessions (legacy tasks: ${hasLegacyTasks})`, async t => {
   const root = mkdtempSync(join(tmpdir(), "background-notifications-"));
@@ -172,6 +204,7 @@ for (const unrelatedSessions of [1, 16]) for (const hasLegacyTasks of [false, tr
       signatures: signatures.mock.callCount(), snapshots: snapshots.mock.callCount() };
     const indexRevisionChecks = background.registryMetrics.indexRevisionChecks - initialStampChecks;
     t.diagnostic(JSON.stringify({ unrelatedSessions, hasLegacyTasks, terminalPublication: work, indexRevisionChecks, pollChecks }));
+    assert.equal(background.metrics.dependencyQueries - before.dependencyQueries, 1, "only the changed task reads waits");
     assert.equal(background.metrics.inputStats - before.inputStats, 8, "only the completed task's runner paths");
     assert.equal(background.metrics.exactOperationQueries - before.exactOperationQueries, 1);
     assert.equal(background.metrics.repairEntries, before.repairEntries);

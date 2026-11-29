@@ -495,7 +495,9 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
     if (!currentPlan || !outcome?.goalId) return null;
     const entries = ctx.sessionManager.getBranch();
     const goal = reconstructGoalSnapshot(entries);
-    if (goal?.goalId !== outcome.goalId || goal.status !== "active" || goal.command?.source !== "skill") return null;
+    if (goal?.goalId !== outcome.goalId || goal.status !== "active") return null;
+    if (!goal.command) return currentPlan;
+    if (goal.command.source !== "skill") return null;
     const owner = currentWorkflowOwner(entries);
     const binding = goal.workflowBinding === undefined ? currentWorkflowOwner(entries, goal.goalId) : goal.workflowBinding;
     return owner && binding?.name === owner.name && binding.path === owner.path ? currentPlan : null;

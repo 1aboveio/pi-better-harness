@@ -1,6 +1,6 @@
 import { processMatchesStart } from "../daemon-owner.ts";
 import { createRequire } from "node:module";
-import { readFileSync, statSync, mkdirSync, watch, type FSWatcher } from "node:fs";
+import { readFileSync, realpathSync, statSync, mkdirSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 // @ts-expect-error Generated canonical passive runner observation.
@@ -17,7 +17,8 @@ import { isSqliteLockContention } from "./log-checkpoints.ts";
 import { AssignmentInbox } from "./domain/assignment-inbox.mjs";
 
 type LegacyActivity = { rows: any[]; deadline: number | null; signature: string; index: string };
-type BackgroundScope = { origin: { cwd: string; sessionId?: string }; rows: any[]; references: number;
+type BackgroundOrigin = { cwd: string; sessionId?: string };
+type BackgroundScope = { origin: BackgroundOrigin; durableWorkspace: string; durableKey: string; rows: any[]; references: number;
   version: number; signature: string; local?: LegacyActivity; workspace?: LegacyActivity; legacyDeadline: number | null; recentDeadline?: number; recentDirty?: boolean; legacyDirty?: boolean;
   pending: any[]; pendingRevision?: number; recent: any[]; recentRevision?: number };
 const DISCOVERY_PAGE_SIZE = 256;
@@ -69,6 +70,7 @@ export class BackgroundObservation {
   private allRequested = false;
   private history?: BackgroundHistory;
   private legacy = new Map<string, BackgroundScope>();
+  private retainedParentKeys?: Set<string>;
   private legacyIndexState?: { roots: string; missing: Set<string> };
   private recentRevision?: number;
   private recent: any[] = [];
@@ -350,7 +352,10 @@ export class BackgroundObservation {
         }
         if (op.observer_kind !== "local-supervisor" || !this.legacy.size) continue;
         const direct = op.owner_kind === "parent-session" && JSON.stringify([op.owner_workspace, op.owner_session_id]);
-        if (direct && !this.legacy.has(direct) && !prior) continue;
+        if (direct && !this.legacy.has(direct) && !prior) {
+          this.retainedParentKeys ??= new Set(Array.from(this.legacy.values(), entry => entry.durableKey));
+          if (!this.retainedParentKeys.has(direct)) continue;
+        }
         if (!projected.has(id)) projected.set(id, this.project([op])[0]);
         const row = projected.get(id);
         if (prior !== row || this.dirtyOperations.has(id)) {
@@ -364,7 +369,7 @@ export class BackgroundObservation {
       const origins = new Map<string, LegacyActivity>();
       let changed = changedParents.size > 0 || this.status !== "ready";
       for (const [key, entry] of this.legacy) {
-        const scopedRevision = this.hasInputVersions ? this.scopeVersions.get(key) ?? 0 : revision;
+        const scopedRevision = this.hasInputVersions ? Math.max(this.scopeVersions.get(key) ?? 0, this.scopeVersions.get(entry.durableKey) ?? 0) : revision;
         const expired = entry.legacyDeadline !== null && entry.legacyDeadline <= now;
         let local = entry.local, workspace = entry.workspace;
         if (scan || expired || !local) {
@@ -372,11 +377,12 @@ export class BackgroundObservation {
           if (entry.origin.sessionId) workspace = this.observeOrigin({ cwd: entry.origin.cwd }, workspace, origins, scan?.revision);
         }
         const legacyChanged = entry.legacyDirty || local !== entry.local || workspace !== entry.workspace;
-        const recentChanged = this.db && (entry.recentDirty || entry.recentRevision !== scopedRevision || recentParents.has(key)
+        const recentChanged = this.db && (entry.recentDirty || entry.recentRevision !== scopedRevision || recentParents.has(key) || recentParents.has(entry.durableKey)
           || (entry.recentDeadline ?? Infinity) <= now
           || (unknownPreviousParents.size > 0 && entry.recent.some(row => unknownPreviousParents.has(row.operationId))));
         const pendingChanged = hasPendingIndex && entry.origin.sessionId && entry.pendingRevision !== scopedRevision;
-        if (!pendingChanged && !recentChanged && !legacyChanged && !changedParents.has(key)) continue;
+        let scopeChanged = changedParents.has(key) || changedParents.has(entry.durableKey);
+        if (!pendingChanged && !recentChanged && !legacyChanged && !scopeChanged) continue;
         saveScope(key, entry);
         if (pendingChanged) this.refreshPending(entry, scopedRevision);
         if (recentChanged) {
@@ -387,7 +393,6 @@ export class BackgroundObservation {
           this.setLegacy(entry, local!, workspace);
           entry.legacyDirty = false;
         }
-        let scopeChanged = changedParents.has(key);
         if (recentChanged || pendingChanged || legacyChanged) {
           const signature = this.scopeSignature(entry);
           scopeChanged ||= signature !== entry.signature;
@@ -557,30 +562,29 @@ export class BackgroundObservation {
     entry.pending = this.db.prepare(`SELECT o.operation_id,o.task_id,o.owner_kind,o.owner_workspace,o.owner_session_id,o.owner_branch_id,
         o.terminal_outcome,o.terminal_at,o.created_at FROM background_parent_callbacks c
       JOIN operations o ON o.operation_id=c.operation_id
-      WHERE c.owner_kind='parent-session' AND c.owner_workspace=? AND c.owner_session_id=? AND o.terminal_revision>0
-      ORDER BY c.operation_id LIMIT ?`).all(entry.origin.cwd, entry.origin.sessionId, DISCOVERY_PAGE_SIZE)
+      WHERE c.owner_kind='parent-session' AND c.owner_workspace IN (?, ?) AND c.owner_session_id=? AND o.terminal_revision>0
+      ORDER BY c.operation_id LIMIT ?`).all(entry.origin.cwd, entry.durableWorkspace, entry.origin.sessionId, DISCOVERY_PAGE_SIZE)
       .map((op: any) => ({ durable: true, id: op.task_id, operationId: op.operation_id, callbackPending: true,
         owner: { kind: op.owner_kind, workspace: op.owner_workspace, sessionId: op.owner_session_id, branchId: op.owner_branch_id ?? null },
         status: op.terminal_outcome, terminal: true, active: false, startedAt: op.created_at, endedAt: op.terminal_at }));
     entry.pendingRevision = revision;
   }
-  private belongsToDurableOrigin(row: any, origin: { cwd?: string; sessionId?: string }): boolean {
-    return row.owner.kind === "parent-session"
-      ? row.owner.workspace === origin.cwd && row.owner.sessionId === origin.sessionId
-      : row.parentRecipient?.workspace === origin.cwd && row.parentRecipient?.sessionId === origin.sessionId;
+  private belongsToDurableOrigin(row: any, origin: { cwd?: string; sessionId?: string }, workspace: string): boolean {
+    const parent = row.owner.kind === "parent-session" ? row.owner : row.parentRecipient;
+    return !!parent && parent.sessionId === origin.sessionId && (parent.workspace === origin.cwd || parent.workspace === workspace);
   }
   private refreshRecent(entry: BackgroundScope, revision: number, projected = new Map<string, any>(), verifyRetained = true): void {
     if (!this.db) return;
     if (entry.recentRevision === undefined || !this.hasInputVersions && entry.recentRevision !== revision) {
       const operations = this.db.prepare(`SELECT * FROM operations o WHERE observer_kind='local-supervisor' AND (
-          (owner_kind='parent-session' AND owner_workspace=?1 AND owner_session_id=?2) OR
+          (owner_kind='parent-session' AND owner_workspace IN (?1, ?5) AND owner_session_id=?2) OR
           ${this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_bindings'").get() ? `(owner_kind='worker-conversation' AND EXISTS (SELECT 1 FROM assignment_bindings b
             WHERE json_extract(b.owner_json,'$.sessionId')=o.owner_session_id
               AND json_extract(b.owner_json,'$.workspace')=o.owner_workspace
-              AND json_extract(b.recipient_json,'$.workspace')=?1 AND json_extract(b.recipient_json,'$.sessionId')=?2))` : '0'})
+              AND json_extract(b.recipient_json,'$.workspace') IN (?1, ?5) AND json_extract(b.recipient_json,'$.sessionId')=?2))` : '0'})
         AND terminal_revision>0 AND terminal_at>=?3 ORDER BY terminal_at DESC,operation_id DESC LIMIT ?4`)
-        .all(entry.origin.cwd, entry.origin.sessionId ?? "", Date.now() - 30000, DISCOVERY_PAGE_SIZE);
-      entry.recent = this.project(operations).filter(row => this.belongsToDurableOrigin(row, entry.origin));
+        .all(entry.origin.cwd, entry.origin.sessionId ?? "", Date.now() - 30000, DISCOVERY_PAGE_SIZE, entry.durableWorkspace);
+      entry.recent = this.project(operations).filter(row => this.belongsToDurableOrigin(row, entry.origin, entry.durableWorkspace));
       entry.recentRevision = revision;
     } else {
       const rows = new Map(entry.recent.filter(row => Date.now() - row.endedAt < 30000).map(row => [row.operationId, row]));
@@ -590,16 +594,16 @@ export class BackgroundObservation {
         let op = this.terminalProjections.get(id)?.operation;
         if (!op) { this.metrics.exactOperationQueries++; op = this.db.prepare("SELECT * FROM operations WHERE operation_id=?").get(id); }
         const row = op && this.project([op])[0];
-        if (row && this.belongsToDurableOrigin(row, entry.origin)) rows.set(id, row);
+        if (row && this.belongsToDurableOrigin(row, entry.origin, entry.durableWorkspace)) rows.set(id, row);
         else rows.delete(id);
       }
       for (const [id, op] of this.changedOperations) {
-        const direct = op?.owner_kind === "parent-session" && op.owner_workspace === entry.origin.cwd && op.owner_session_id === (entry.origin.sessionId ?? "");
+        const direct = op?.owner_kind === "parent-session" && (op.owner_workspace === entry.origin.cwd || op.owner_workspace === entry.durableWorkspace) && op.owner_session_id === (entry.origin.sessionId ?? "");
         const recent = (direct || op?.owner_kind === "worker-conversation") && op.observer_kind === "local-supervisor"
           && op.terminal_revision > 0 && Date.now() - op.terminal_at < 30000;
         if (recent && !projected.has(id)) projected.set(id, this.project([op])[0]);
         const row = recent && projected.get(id);
-        if (row && this.belongsToDurableOrigin(row, entry.origin)) rows.set(id, row);
+        if (row && this.belongsToDurableOrigin(row, entry.origin, entry.durableWorkspace)) rows.set(id, row);
         else rows.delete(id);
       }
       entry.recent = [...rows.values()].sort((a, b) => b.endedAt - a.endedAt || b.operationId.localeCompare(a.operationId)).slice(0, DISCOVERY_PAGE_SIZE);
@@ -635,21 +639,31 @@ export class BackgroundObservation {
     const deadline = Math.min(local.deadline ?? Infinity, workspace?.deadline ?? Infinity);
     entry.legacyDeadline = Number.isFinite(deadline) ? deadline : null;
   }
+  // Legacy registry keys retain the session's spelling. Managed owners use the physical workspace.
+  private durableWorkspace(cwd: string): string {
+    try { return realpathSync(cwd); }
+    catch (error) {
+      if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return cwd;
+      throw error;
+    }
+  }
   private legacyScope(scope: { cwd?: string; sessionId?: string }) {
     if (!scope.cwd) throw new Error("Background activity requires an exact workspace");
     const key = JSON.stringify([scope.cwd, scope.sessionId]);
     let entry = this.legacy.get(key);
     if (!entry) {
+      this.retainedParentKeys = undefined;
       if (this.legacy.size >= 128) {
         const oldest = [...this.legacy].find(([, value]) => value.references === 0);
         if (!oldest) throw new Error("runtime-overloaded: Background scope capacity reached; retry later");
         this.legacy.delete(oldest[0]);
       }
       const origin = { cwd: scope.cwd, sessionId: scope.sessionId };
-      entry = { origin, rows: [], references: 0, pending: [], recent: [], version: ++this.nextScopeVersion,
+      const durableWorkspace = this.durableWorkspace(origin.cwd);
+      entry = { origin, durableWorkspace, durableKey: JSON.stringify([durableWorkspace, origin.sessionId]), rows: [], references: 0, pending: [], recent: [], version: ++this.nextScopeVersion,
         signature: "", legacyDeadline: null };
       if (this.ready) this.setLegacy(entry, this.observeOrigin(origin), origin.sessionId ? this.observeOrigin({ cwd: origin.cwd }) : undefined);
-      const revision = !this.ready || this.status === "degraded" ? 0 : this.hasInputVersions ? this.scopeVersions.get(key) ?? 0
+      const revision = !this.ready || this.status === "degraded" ? 0 : this.hasInputVersions ? Math.max(this.scopeVersions.get(key) ?? 0, this.scopeVersions.get(entry.durableKey) ?? 0)
         : Number(this.db?.prepare("SELECT value FROM coordinator_state WHERE key='change_revision'").get()?.value ?? 0);
       if (this.ready && this.status !== "degraded" && this.db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='background_parent_callbacks'").get())
         this.refreshPending(entry, revision);
@@ -686,7 +700,8 @@ export class BackgroundObservation {
     if (scope.id && this.status !== "degraded") {
       if (!/^[A-Za-z0-9_-]+$/.test(scope.id)) throw new Error("Invalid Background task ID");
       const operations = this.db?.prepare("SELECT * FROM operations WHERE task_id=? AND observer_kind='local-supervisor'").all(scope.id) ?? [];
-      const durable = this.project(operations).filter(row => this.belongsToDurableOrigin(row, scope) && row.dismissedAt === undefined && (!scope.active || row.active));
+      const workspacePath = this.legacy.get(JSON.stringify([scope.cwd, scope.sessionId]))?.durableWorkspace ?? this.durableWorkspace(scope.cwd!);
+      const durable = this.project(operations).filter(row => this.belongsToDurableOrigin(row, scope, workspacePath) && row.dismissedAt === undefined && (!scope.active || row.active));
       const local = observeOriginActivity(scope, [], scope.id);
       const workspace = scope.sessionId ? observeOriginActivity({ cwd: scope.cwd }, [], scope.id) : undefined;
       const visible = [...local.rows.filter((row: any) => !row.callbackOrigin || scope.sessionId || row.spawnPid === scope.processId),
@@ -714,7 +729,7 @@ export class BackgroundObservation {
     }
     const rows = [...new Map([...this.pendingRows(legacy), ...this.rows, ...(scope.backgroundAll ? [] : legacy.recent)].map(row => [row.id, row])).values()];
     const visible = [...rows.filter(row => (!scope.id || row.id === scope.id) && row.dismissedAt === undefined
-      && (scope.backgroundAll ? row.owner.kind === "parent-session" : this.belongsToDurableOrigin(row, scope)) && (!scope.active || row.active)),
+      && (scope.backgroundAll ? row.owner.kind === "parent-session" : this.belongsToDurableOrigin(row, legacy.origin, legacy.durableWorkspace)) && (!scope.active || row.active)),
       ...legacy.rows.filter((row: any) => (!scope.id || row.id === scope.id) && (scope.backgroundAll || !row.callbackOrigin || belongsToOrigin(row, legacy.origin)
         && (scope.sessionId || row.spawnPid === scope.processId)) && (!scope.active || row.status === "running"))];
     return { rows: visible, nextDeadline: legacy.legacyDeadline };
@@ -734,6 +749,7 @@ export class BackgroundObservation {
     if (!this.ready) throw new Error("Background inbox coverage is unverified");
     this.enable(scope);
     if (!this.history) throw new Error("Background history requires the shared root index");
-    return this.history.read(scope, published);
+    const workspace = this.legacy.get(JSON.stringify([scope.cwd, scope.sessionId]))?.durableWorkspace ?? this.durableWorkspace(scope.cwd!);
+    return this.history.read(scope, published, workspace);
   }
 }
