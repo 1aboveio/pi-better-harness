@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.63.2] - 2026-11-30
+
+### Fixed
+
+- Update the shared server, Subagents, and Background Tasks together. Extension updates can complete while a previous server upgrade waits for active work.
+
+## [pi-better-server@0.11.2] - 2026-11-30
+
+### Fixed
+
+- Let npm finish when another server upgrade is waiting for active work. The latest queued local install activates after the earlier upgrade releases the daemon.
+
+## [pi-better-subagents@0.41.4] - 2026-11-30
+
+### Fixed
+
+- Pin Server 0.11.2 so standalone Subagents installations use the queued local update.
+
+## [pi-better-background-tasks@0.21.11] - 2026-11-30
+
+### Fixed
+
+- Pin Server 0.11.2 so standalone Background Tasks installations use the queued local update.
+
 ## [pi-better-harness@0.63.1] - 2026-11-30
 
 ### Fixed
