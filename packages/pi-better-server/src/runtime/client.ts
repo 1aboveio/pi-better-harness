@@ -57,7 +57,7 @@ export async function runtimeStatus(socketPath: string, agentDir: string, artifa
   });
 }
 
-const runLocal: RunRemote = (command, input, timeoutMs) => new Promise((resolve, reject) => {
+export const runLocal: RunRemote = (command, input, timeoutMs) => new Promise((resolve, reject) => {
   const child = spawn("/bin/sh", ["-c", command], { stdio: "pipe", timeout: timeoutMs });
   let stdout = "", stderr = "";
   child.stdout.on("data", chunk => { stdout += chunk; });

@@ -144,6 +144,23 @@ test("managed CLI retires a stale legacy activation after owner exit and preserv
   assert.equal(reservations(env).length, 0);
 });
 
+test("installed candidate supersedes an unreserved cancelled preparation on a verified live daemon", { timeout: 45_000 }, async t => {
+  const env = fixture(t);
+  const serving = staged(env, "serving"), cancelled = staged(env, "cancelled"), installed = staged(env, "installed");
+  const initial = await activate(env, serving, "initial");
+  const previous = inspectDaemonOwner(env.serverDir);
+  assert.ok(previous.status === "live");
+  const path = join(env.serverDir, "activation.json");
+  writeFileSync(path, JSON.stringify({ version: 1, phase: "prepared", operationId: "cancelled", serverDir: env.serverDir,
+    agentDir: env.agentDir, previousOwner: previous.owner, previousBuild: serving.build, previousRuntime: serving,
+    runtime: cancelled, desiredBuild: cancelled.build, emptyNamespace: false, reason: "Activation cancelled before stop commitment" }));
+  const outcome = await activate(env, installed, "replace-cancelled");
+  assert.notEqual(outcome.code, "activation-conflict");
+  const next = await successor(t, env, installed);
+  assert.equal(next.client.server!.build!.contentId, installed.build.contentId);
+  assert.notEqual(next.client.server!.instanceId, initial.readiness.hello.instanceId);
+});
+
 test("ready activation updates registration atomically while preserving registered directories", { timeout: 30_000 }, async t => {
   const env = fixture(t);
   const runtime = staged(env, "registered-default");
@@ -191,9 +208,11 @@ test("busy daemon keeps both views usable, then sends restarting events and resu
   const { openStore } = await import(new URL("../../operation-coordinator/index.ts", import.meta.url).href);
   const foreground = openStore({ path: join(env.agentDir, "operation-coordinator.sqlite") });
   try {
-    assert.throws(() => foreground.registerOperation({ operationId: "new-during-upgrade", taskId: "new-task",
+    foreground.registerOperation({ operationId: "new-during-upgrade", taskId: "new-task",
       launchToken: "new-launch", owner: { kind: "parent-session", sessionId, workspace: env.cwd },
-      observer: { kind: "local-supervisor", version: "1" } }), /runtime-draining/);
+      observer: { kind: "local-supervisor", version: "1" } });
+    foreground.recordTerminalOutcome({ operationId: "new-during-upgrade", eventId: "done", outcome: "succeeded",
+      owner: { kind: "parent-session", sessionId, workspace: env.cwd }, reason: "fixture work finished" });
   } finally { foreground.close(); }
 
   assert.equal(hasActivationReservations(readActivationJournal(env.serverDir)!), true, "a deferred caller leaves its request reserved");

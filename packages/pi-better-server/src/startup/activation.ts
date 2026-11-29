@@ -15,6 +15,8 @@ import { absolutePath, registeredRuntime, shellQuote } from "./runtime.ts";
 export type ActivationPhase = "staged" | "prepared" | "stopping" | "starting" | "adopted" | "ready" | "recovery-required";
 export interface ActivationJournal extends UpgradeRequest {
   version: 1;
+  reservationVersion?: 2;
+  cancelledBeforeStop?: boolean;
   phase: ActivationPhase;
   desiredBuild: ServerBuild;
   previousBuild?: ServerBuild;
@@ -55,7 +57,7 @@ export type ActivationProbe =
 /** Process and transport boundaries. No session execution implementation lives here. */
 export interface ActivationPorts {
   probe(serverDir: string): Promise<ActivationProbe>;
-  schedule(request: UpgradeRequest): Promise<void>;
+  schedule(request: UpgradeRequest, hello: Readiness["hello"]): Promise<void | "retry">;
   launch(request: UpgradeRequest, options?: { adopt: boolean; rollbackPermitToken?: string }): Promise<{ exited(): boolean }>;
   pause(): Promise<void>;
   ready?(journal: ActivationJournal): Promise<void>;
@@ -71,6 +73,7 @@ const JOURNAL = "activation.json";
 const POINTER = "active-runtime.json";
 const LOCK = "activation-owner";
 const RESERVATIONS = "activation-reservations";
+const cancelledReason = "Activation cancelled before stop commitment";
 const committed = (phase: ActivationPhase) => ["stopping", "starting", "adopted", "ready", "recovery-required"].includes(phase);
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -112,7 +115,9 @@ function reserve(options: UpgradeRequest): () => void {
   // Every observer has its own reservation, including callers reusing an operation id.
   const path = reservationPath(options.serverDir, `${options.operationId}:${randomUUID()}`);
   const journal = readActivationJournal(options.serverDir);
-  atomicJson(path, { buildId: options.runtime.build.contentId, operationId: options.operationId, baseOperationId: journal?.operationId ?? null,
+  const joinLegacy = journal?.desiredBuild.contentId === options.runtime.build.contentId && !journal.reservationVersion
+    && !committed(journal.phase) && !cancelledPreparation(journal);
+  atomicJson(path, { [joinLegacy ? "buildId" : "targetBuildId"]: options.runtime.build.contentId, operationId: options.operationId, baseOperationId: journal?.operationId ?? null,
     // Only a caller arriving after successful rollback can authorize another attempt.
     rollbackToken: journal?.phase === "staged" ? journal.rollbackPermit?.token : undefined });
   return () => { try { unlinkSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } };
@@ -121,7 +126,10 @@ export function hasActivationReservations(journal: Pick<ActivationJournal, "serv
   try {
     return readdirSync(join(journal.serverDir, RESERVATIONS)).some(name => {
       if (!/^[a-f0-9]{64}$/.test(name)) return false;
-      try { return JSON.parse(readFileSync(join(journal.serverDir, RESERVATIONS, name), "utf8")).buildId === journal.desiredBuild.contentId; }
+      try {
+        const r = JSON.parse(readFileSync(join(journal.serverDir, RESERVATIONS, name), "utf8"));
+        return !r.legacyOffer && (r.targetBuildId ?? r.buildId) === journal.desiredBuild.contentId;
+      }
       catch { return false; }
     });
   } catch { return false; }
@@ -131,7 +139,7 @@ function reservedAgainst(request: UpgradeRequest, operationId: string, rollbackT
     if (!/^[a-f0-9]{64}$/.test(name)) return false;
     try {
       const reservation = JSON.parse(readFileSync(join(request.serverDir, RESERVATIONS, name), "utf8"));
-      return reservation.operationId === request.operationId && reservation.buildId === request.runtime.build.contentId && reservation.baseOperationId === operationId
+      return reservation.operationId === request.operationId && (reservation.targetBuildId ?? reservation.buildId) === request.runtime.build.contentId && reservation.baseOperationId === operationId
         && (rollbackToken === undefined || reservation.rollbackToken === rollbackToken);
     } catch { return false; }
   });
@@ -143,7 +151,7 @@ function clearReservations(journal: ActivationJournal): void {
     const path = join(journal.serverDir, RESERVATIONS, name);
     try {
       const reservation = JSON.parse(readFileSync(path, "utf8"));
-      if (reservation.buildId === journal.desiredBuild.contentId
+      if ((reservation.targetBuildId ?? reservation.buildId) === journal.desiredBuild.contentId
         && !(journal.rollbackPermit && reservation.rollbackToken === journal.rollbackPermit.token && reservation.operationId !== journal.operationId)) unlinkSync(path);
     } catch { /* observer already detached */ }
   }
@@ -168,6 +176,11 @@ function conflict(journal: ActivationJournal): Extract<ActivationResult, { statu
   return { status: "deferred", code: "activation-conflict", pendingBuildId: journal.desiredBuild.contentId, operationId: journal.operationId, reason: `activation-conflict: ${journal.desiredBuild.contentId} is already pending for this state directory` };
 }
 function checkAbort(signal?: AbortSignal): void { if (signal?.aborted) throw new DOMException("The operation was aborted", "AbortError"); }
+
+function cancelledPreparation(journal: ActivationJournal): boolean {
+  return journal.phase === "prepared" && !journal.candidateOwner && !journal.rollbackPermit
+    && (journal.cancelledBeforeStop === true || journal.reason === cancelledReason);
+}
 
 /** Stage verification is the caller's prerequisite. This never imports agent extensions. */
 export async function activateStagedRuntime(options: ActivateOptions): Promise<ActivationResult> {
@@ -199,7 +212,7 @@ export async function activateStagedRuntime(options: ActivateOptions): Promise<A
       checkAbort(options.signal);
       if (matches(probe, existing)) { unreserve(); return result(existing); }
     }
-    if (existing && !["ready", "staged"].includes(existing.phase) && existing.desiredBuild.contentId !== options.runtime.build.contentId) {
+    if (existing && !["ready", "staged"].includes(existing.phase) && !cancelledPreparation(existing) && existing.desiredBuild.contentId !== options.runtime.build.contentId) {
       unreserve();
       return conflict(existing);
     }
@@ -215,7 +228,7 @@ export async function activateStagedRuntime(options: ActivateOptions): Promise<A
         if (journal.desiredBuild.contentId !== options.runtime.build.contentId) {
           // The detached worker may still be replacing a ready journal or retiring
           // a stale staged activation. Keep its caller reservation until it decides.
-          const awaitingWorker = journal.phase === "staged" && worker.exitCode === null && worker.signalCode === null;
+          const awaitingWorker = (journal.phase === "staged" || cancelledPreparation(journal)) && worker.exitCode === null && worker.signalCode === null;
           if ((journal.phase !== "ready" && !awaitingWorker) || !reservedAgainst(request, journal.operationId)) { unreserve(); return conflict(journal); }
         } else if (journal.phase === "ready") {
           const probe = await defaultActivationPorts.probe(serverDir);
@@ -266,11 +279,41 @@ export async function probeActivationDaemon(serverDir: string): Promise<Activati
 
 export const defaultActivationPorts: ActivationPorts = {
   probe: probeActivationDaemon,
-  async schedule(request) {
+  async schedule(request, hello) {
+    const legacy = !hello.capabilities?.includes("idle-upgrade-admission-v1");
+    // An older daemon fences all new work for as long as it sees a v1 reservation.
+    // Keep installer intent separate from the brief offer it can commit.
+    const offer = reservationPath(request.serverDir, `legacy-offer:${request.operationId}`);
+    if (legacy) {
+      const { createAssignmentReader } = await import("../runtime/domain/assignment-observation.mjs");
+      const reader = createAssignmentReader(join(request.agentDir, "operation-coordinator.sqlite"));
+      let busy: boolean;
+      try { busy = reader.upgradeObligations().length > 0; } finally { reader.close(); }
+      if (busy) { await delay(5_000); return "retry"; }
+    }
     const client = await DaemonClient.connect(socketPathFor(request.serverDir), { signal: AbortSignal.timeout(1_000), hello: { piVersion: undefined } });
     const timer = setTimeout(() => client.close(), 2_000);
-    try { await client.call({ type: "runtime_upgrade", ...request }); }
-    finally { clearTimeout(timer); client.close(); }
+    try {
+      if (client.server?.instanceId !== hello.instanceId) return "retry";
+      if (legacy) atomicJson(offer, { legacyOffer: true, buildId: request.runtime.build.contentId });
+      await client.call({ type: "runtime_upgrade", ...request });
+      if (legacy) {
+        const deadline = Date.now() + 2_000;
+        while (Date.now() < deadline) {
+          const journal = readActivationJournal(request.serverDir);
+          if (!journal || committed(journal.phase)) return;
+          if (!hasActivationReservations(journal)) break;
+          await delay(100);
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+      client.close();
+      if (legacy) {
+        try { unlinkSync(offer); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      }
+    }
+    if (legacy) { await delay(5_000); return "retry"; }
   },
   async launch(request, options = { adopt: true }) {
     // Server owner release precedes its process exit and the guardian's release.
@@ -317,7 +360,7 @@ export async function runActivationWorker(request: UpgradeRequest, ports: Activa
       const journal = readActivationJournal(serverDir);
       // A staged journal can still name the abandoned build while the coordinator
       // awaits stale-owner proof. Keep this worker alive so its caller keeps waiting.
-      if (journal?.phase === "staged" && journal.desiredBuild.contentId !== request.runtime.build.contentId
+      if (journal && (journal.phase === "staged" || cancelledPreparation(journal)) && journal.desiredBuild.contentId !== request.runtime.build.contentId
         && journal.rollbackPermit === undefined && reservedAgainst(request, journal.operationId)
         && inspectDaemonOwner(serverDir, LOCK).status === "live" && attempt < 300) {
         await ports.pause();
@@ -342,6 +385,23 @@ export async function runActivationWorker(request: UpgradeRequest, ports: Activa
       save(journal);
     }
     if ((!journal || !committed(journal.phase)) && !hasActivationReservations({ serverDir, desiredBuild: request.runtime.build })) return { status: "deferred", operationId: request.operationId, reason: "Activation caller reservation is no longer present" };
+    if (journal?.phase === "prepared" && journal.desiredBuild.contentId !== request.runtime.build.contentId) {
+      if (!cancelledPreparation(journal) || hasActivationReservations(journal) || journal.agentDir !== request.agentDir
+        || !reservedAgainst(request, journal.operationId)) return conflict(journal);
+      const probe = await ports.probe(serverDir);
+      const owner = inspectDaemonOwner(serverDir);
+      journal = readActivationJournal(serverDir)!;
+      const previous = journal.previousBuild;
+      const knownOwner = probe.kind === "ready" && owner.status === "live" && sameOwner(owner.owner, journal.previousOwner)
+        && probe.readiness.hello.instanceId === owner.owner.token && previous && probe.readiness.hello.build && sameBuild(probe.readiness.hello.build, previous);
+      const exited = probe.kind === "absent" && journal.previousOwner && !ownerIsAlive(journal.previousOwner)
+        && (owner.status === "missing" || (owner.status === "dead" && sameOwner(owner.owner, journal.previousOwner)));
+      if (!cancelledPreparation(journal) || hasActivationReservations(journal) || !reservedAgainst(request, journal.operationId)
+        || !previous || !compatibleUpgrade(previous, request.runtime.build) || !(knownOwner || exited)) return conflict(journal);
+      journal = { ...request, serverDir, version: 1, phase: "staged", desiredBuild: request.runtime.build,
+        previousBuild: previous, previousOwner: journal.previousOwner, previousRuntime: journal.previousRuntime, emptyNamespace: false };
+      save(journal);
+    }
     if (journal && journal.desiredBuild.contentId !== request.runtime.build.contentId && journal.phase === "ready" && !reservedAgainst(request, journal.operationId)) return conflict(journal);
     if (journal?.phase === "ready" && journal.desiredBuild.contentId === request.runtime.build.contentId) {
       const probe = await ports.probe(serverDir);
@@ -400,12 +460,16 @@ export async function runActivationWorker(request: UpgradeRequest, ports: Activa
       save(journal);
     }
     const coordinator = inspectDaemonOwner(serverDir, LOCK);
+    journal.reservationVersion = 2;
+    delete journal.cancelledBeforeStop;
+    if (journal.reason === cancelledReason) delete journal.reason;
     if (coordinator.status === "live") journal.coordinator = coordinator.owner;
     save(journal);
     let scheduled = false;
     while (!committed(journal.phase)) {
       if (!hasActivationReservations(journal)) {
-        journal.reason = "Activation cancelled before stop commitment";
+        journal.cancelledBeforeStop = true;
+        journal.reason = cancelledReason;
         save(journal);
         return result(journal);
       }
@@ -441,7 +505,7 @@ export async function runActivationWorker(request: UpgradeRequest, ports: Activa
         }
         // Once prepared, the daemon owns the stop transition. Re-publishing our
         // snapshot could overwrite its stopping commitment while this probe ran.
-        if (!scheduled) { await ports.schedule(journal); scheduled = true; }
+        if (!scheduled) scheduled = await ports.schedule(journal, probe.readiness.hello) !== "retry";
         await ports.pause();
         journal = readActivationJournal(serverDir)!;
         continue;
