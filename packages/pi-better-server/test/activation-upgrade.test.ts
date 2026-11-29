@@ -161,6 +161,51 @@ test("installed candidate supersedes an unreserved cancelled preparation on a ve
   assert.notEqual(next.client.server!.instanceId, initial.readiness.hello.instanceId);
 });
 
+test("local package installs queue behind a busy legacy activation and only the latest queued build activates", { timeout: 60_000 }, async t => {
+  const env = fixture(t);
+  const serving = staged(env, "serving");
+  const pending = staged(env, "pending");
+  const skipped = staged(env, "skipped");
+  const latest = staged(env, "latest");
+  const initial = await run(env, serving, [...activationArgs(serving, env.agentDir, env.serverDir, "initial"), "--installed"]).result;
+  const client = await connected(t, env, initial.readiness);
+  const { sessionId } = await client.call({ type: "create_session", cwd: env.cwd, model: { provider: "fake", modelId: "fake-1" } });
+  await client.call({ type: "acquire_control", sessionId });
+  const prompt = client.call({ type: "prompt", sessionId, message: "tool gated" });
+  await waitFor("active tool", gate(env, "gated").started);
+  assert.equal((await activate(env, pending, "legacy-upgrade")).status, "deferred");
+  for (const [runtime, id] of [[skipped, "earlier-install"], [latest, "latest-install"]] as const) {
+    const queued = await run(env, runtime, [...activationArgs(runtime, env.agentDir, env.serverDir, id), "--installed"]).result;
+    assert.equal(queued.status, "deferred");
+    assert.equal(queued.operationId, id);
+    assert.match(queued.reason, /queued/i);
+    assert.equal(readActivationJournal(env.serverDir)?.operationId, "legacy-upgrade");
+    assert.equal((await client.call({ type: "client_snapshot", sessionId })).success, true);
+  }
+  gate(env, "gated").release();
+  await prompt;
+  const next = await successor(t, env, latest);
+  assert.equal(next.journal.previousBuild?.contentId, pending.build.contentId);
+  assert.equal(next.journal.operationId, "latest-install");
+  assert.equal(reservations(env).length, 0);
+});
+
+test("local install reports an abandoned conflict or recovery requirement without claiming it queued", { timeout: 30_000 }, async t => {
+  const env = fixture(t);
+  const serving = staged(env, "attention");
+  const installed = staged(env, "requested");
+  await activate(env, serving, "initial");
+  const journal = readActivationJournal(env.serverDir)!;
+  for (const phase of ["prepared", "recovery-required"] as const) {
+    writeFileSync(join(env.serverDir, "activation.json"), JSON.stringify({ ...journal, phase, reason: "existing operation needs attention" }));
+    const result = await run(env, installed, [...activationArgs(installed, env.agentDir, env.serverDir, "install"), "--installed"]).result;
+    if (phase === "prepared") assert.equal(result.code, "activation-conflict");
+    else assert.equal(result.status, "recovery-required");
+    assert.equal(readActivationJournal(env.serverDir)?.desiredBuild.contentId, serving.build.contentId);
+    assert.equal(reservations(env).length, 0);
+  }
+});
+
 test("ready activation updates registration atomically while preserving registered directories", { timeout: 30_000 }, async t => {
   const env = fixture(t);
   const runtime = staged(env, "registered-default");

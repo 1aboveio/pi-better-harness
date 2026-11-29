@@ -48,7 +48,9 @@ async function main(): Promise<void> {
           operationId: values["operation-id"] ?? randomUUID(), signal: controller.signal,
           timeoutMs: values["timeout-ms"] === undefined ? undefined : Number(values["timeout-ms"]),
         };
-        const outcome = argv[0] === "activation-worker" ? await runActivationWorker(request) : await activateStagedRuntime(request);
+        const outcome = argv[0] === "activation-worker"
+          ? await runActivationWorker(request, undefined, values["install-reservation"])
+          : await activateStagedRuntime({ ...request, installed: argv[0] === "activate" && values.installed });
         process.stdout.write(`${JSON.stringify(argv[0] === "ensure" && outcome.status === "ready" ? outcome.readiness : outcome)}\n`);
         return;
       }

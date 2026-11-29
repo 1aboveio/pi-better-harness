@@ -15,7 +15,7 @@ Start or restart Pi to load the commands.
 
 `pi install npm:pi-better-server` and `pi update npm:pi-better-server` stage the package's pinned runtime in the local Pi agent directory when npm runs install scripts. To run the same installer explicitly, use `~/.pi/agent/npm/node_modules/.bin/pi-better-server-install` (adjust the prefix for a custom agent directory).
 
-The installer returns `ready` after verifying the live socket, or `deferred` while the activation worker waits for work to finish. An installed package version can therefore be newer than the serving version. The active build and upgrade phase are recorded in `server/active-runtime.json` and `server/activation.json` under the selected agent directory.
+The installer returns `ready` after verifying the live socket, or `deferred` while the activation worker waits for work to finish. If another upgrade is already running, the local installer queues the installed build and lets npm finish. When that upgrade releases the daemon, the latest queued install proceeds automatically. An installed package version can therefore be newer than the serving version. The active build and upgrade phase are recorded in `server/active-runtime.json` and `server/activation.json` under the selected agent directory.
 
 ```sh
 node src/cli.ts        # Node >= 22.18 runs the .ts directly
