@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { configureHarnessResources, defaultAgentDir, preflightHarnessInstall } from "./install-settings.mjs";
+import { configureHarnessResources, defaultAgentDir, preflightHarnessInstall, registeredHarnessPackages } from "./install-settings.mjs";
 import { activeRevision } from "./prompt-revisions.mjs";
 import { manageInstructions } from "./instructions.mjs";
 import { webUiDisabledMessage, webUiEnabled } from "./web-ui-flag.mjs";
@@ -24,7 +24,8 @@ export const componentPackages = [
 ];
 
 // Pi saves the install spec. Resolve the server and its clients as a tested set.
-const runtimeVersions = {
+const installVersions = {
+  "pi-better-goal": dependencies["pi-better-goal"],
   [HARNESS_PACKAGE]: version,
   "pi-better-server": dependencies["pi-better-server"],
   "pi-better-subagents": dependencies["pi-better-subagents"],
@@ -115,8 +116,17 @@ export function run(argv, options = {}) {
 
   const piCommand = process.platform === "win32" ? "pi.cmd" : "pi";
   const piAction = command === "install" ? "install" : "remove";
-  for (const packageName of [...componentPackages, HARNESS_PACKAGE]) {
-    const pin = runtimeVersions[packageName];
+  let packages = [...componentPackages, HARNESS_PACKAGE];
+  if (command === "uninstall") {
+    try {
+      packages = registeredHarnessPackages(local, packages, options.settings);
+    } catch (error) {
+      stderr.write(`Could not read the selected Pi registrations: ${error.message}\n`);
+      return 1;
+    }
+  }
+  for (const packageName of packages) {
+    const pin = installVersions[packageName];
     const source = command === "install" && pin ? `npm:${packageName}@${pin}` : `npm:${packageName}`;
     const args = [piAction, source, ...scopeArgs(local)];
     const result = spawn(piCommand, args, { stdio: "inherit" });

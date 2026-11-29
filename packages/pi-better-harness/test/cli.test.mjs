@@ -56,7 +56,7 @@ test("install configures every component as a standalone Pi package", () => {
   assert.equal(status, 0);
   const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const expected = componentPackages.map((name) => {
-    const pinned = ["pi-better-server", "pi-better-subagents", "pi-better-background-tasks"].includes(name);
+    const pinned = ["pi-better-server", "pi-better-subagents", "pi-better-background-tasks", "pi-better-goal"].includes(name);
     return ["install", pinned ? `npm:${name}@${manifest.dependencies[name]}` : `npm:${name}`];
   });
   assert.ok(componentPackages.includes("pi-better-server"));
@@ -89,9 +89,13 @@ test("install leaves consent prompts and scope selection to Pi", () => {
   }
 });
 
-test("uninstall removes every component with project-local scope", () => {
+for (const includeServer of [false, true]) test(`uninstall removes registered components with project-local scope (server: ${includeServer})`, () => {
+  const packages = [...componentPackages, "pi-better-harness"].filter(name => includeServer || name !== "pi-better-server");
+  const path = join(agentDir, "local-settings.json");
+  writeFileSync(path, JSON.stringify({ packages: packages.map(name => ({ source: `npm:${name}@1.0.0` })) }));
   const calls = [];
   const status = run(["uninstall", "--local"], {
+    settings: { path },
     spawn: (_command, args) => {
       calls.push(args);
       return { status: 0 };
@@ -99,7 +103,7 @@ test("uninstall removes every component with project-local scope", () => {
   });
 
   assert.equal(status, 0);
-  assert.deepEqual(calls, [...componentPackages, "pi-better-harness"].map((name) => ["remove", `npm:${name}`, "--local"]));
+  assert.deepEqual(calls, packages.map((name) => ["remove", `npm:${name}`, "--local"]));
 });
 
 test("stops at the first failed Pi command and returns its status", () => {
@@ -119,7 +123,8 @@ test("stops at the first failed Pi command and returns its status", () => {
 
 test("reports process launch errors", () => {
   const stderr = output();
-  const status = run(["uninstall"], {
+  const status = run(["install"], {
+    preflight: noHarness,
     spawn: () => ({ error: new Error("pi not found"), status: null }),
     stderr: stderr.stream,
   });

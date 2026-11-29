@@ -126,6 +126,11 @@ export function acquire(path) {
   throw new Error(`Cannot lock Pi settings at ${path}`);
 }
 
+export function registeredHarnessPackages(local, names, options = {}) {
+  const packages = readSettings(settingsPath(local, options), { allowMissing: true })?.packages ?? [];
+  return names.filter(name => packages.some(entry => matchesPackage(entry, name)));
+}
+
 // Read-only validation used before the installer asks Pi to touch settings.
 // Returns whether the selected scope already has a Harness registration so the
 // caller knows whether a failed filter write introduced an unfiltered one.

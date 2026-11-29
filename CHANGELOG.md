@@ -4,6 +4,39 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.63.1] - 2026-11-30
+
+### Fixed
+
+- Install Goal 0.18.4 in both install modes. A plain Goal can inspect and finish its existing checklist while another workflow owns planning.
+- Uninstall removes the components registered in the selected scope, including on older installations that predate the shared Server package.
+
+## [pi-better-goal@0.18.4] - 2026-11-30
+
+### Fixed
+
+- Keep a Goal paused when its skill alias points to a different coordinator. Restoring the original binding makes it resumable.
+
+## [pi-better-server@0.11.1] - 2026-11-30
+
+### Fixed
+
+- Forward the remote-session opt-in to the tmux companion on attach.
+- Deliver durable background updates to sessions opened through workspace symlinks and retain access to their legacy tasks.
+- Retry a transcript read when the run log changes during indexing and refresh cached transcripts after log replacement.
+
+## [pi-better-subagents@0.41.3] - 2026-11-30
+
+### Fixed
+
+- Use Server 0.11.1 for live transcript reads and log replacement.
+
+## [pi-better-background-tasks@0.21.10] - 2026-11-30
+
+### Fixed
+
+- Use Server 0.11.1 for background notifications in symlinked workspaces.
+
 ## [pi-better-harness@0.63.0] - 2026-11-30
 
 ### Changed

@@ -506,8 +506,8 @@ export default function (pi: ExtensionAPI): void {
     escapeAbortSuppression.turn === turnGeneration &&
     escapeAbortSuppression.execution === executionGeneration;
 
-  /** Why a paused goal cannot become active again, or null when it can. */
-  const resumeBlocker = (goal: GoalSnapshot, ctx: ExtensionContext): string | null => {
+  /** Resolve and verify the saved coordinator once before recording it on resume. */
+  const resolveResumeOwner = (goal: GoalSnapshot, ctx: ExtensionContext): ReturnType<typeof currentWorkflowOwner> | string => {
     if (!goal.command && skillCommandName(goal.objective)) {
       return "Invoke the skill directly; this legacy slash-command goal cannot resume as plain text.";
     }
@@ -516,7 +516,11 @@ export default function (pi: ExtensionAPI): void {
     }
     if (goal.command?.source === "skill") {
       try {
-        goalWorkflowOwner(goal);
+        const restored = goalWorkflowOwner(goal);
+        if (!restoredWorkflowMatches(goal, ctx.sessionManager.getBranch(), restored)) {
+          return "Reinvoke the original workflow to continue its Todo.";
+        }
+        return restored;
       } catch (error) {
         return `Cannot resume: ${error instanceof Error ? error.message : String(error)} Reinvoke /${goal.command.name}.`;
       }
@@ -560,14 +564,11 @@ export default function (pi: ExtensionAPI): void {
     if (source === "tool" && currentContinuationState(ctx, current.goalId)?.blocked) {
       return { ok: false, message: "Only /goal resume or alt+g can reopen a no-progress hold." };
     }
-    const blocker = resumeBlocker(current, ctx);
-    if (blocker) {
-      return { ok: false, message: blocker };
-    }
+    const owner = resolveResumeOwner(current, ctx);
+    if (typeof owner === "string") return { ok: false, message: owner };
     const goal = held ? current : goalWithStatus(current, "active");
     // Resuming a skill-bound goal is explicit re-entry into its workflow: rebind the owner the
     // goal was created with (released by a handback) before the continuation runs.
-    const owner = goalWorkflowOwner(current);
     const activeOwner = getWorkflow(ctx);
     if (owner && (activeOwner?.name !== owner.name || activeOwner.path !== owner.path)) recordWorkflow(owner);
     setGoal(goal, ctx, source);
@@ -1038,19 +1039,13 @@ export default function (pi: ExtensionAPI): void {
     if (invalid) return invalid;
     const owner = getWorkflow(ctx);
     if (!previous && owner && !workflowAvailable(owner)) return `Restore /skill:${owner.name} before continuing its Todo.`;
-    if (previous) {
-      const blocker = resumeBlocker(previous, ctx);
-      if (blocker) return blocker;
-    }
+    const restoredOwner = previous ? resolveResumeOwner(previous, ctx) : null;
+    if (typeof restoredOwner === "string") return restoredOwner;
     if (objective.startsWith("/") && (!previous?.command || previous.objective.trim() !== objective)) {
       return "Reinvoke the original command to continue this Goal.";
     }
     const command = previous ? previous.command : owner ? resolveGoalCommand(pi, `/skill:${owner.name}`) : null;
     const goal = createGoalSnapshot(objective, null, undefined, command ?? undefined);
-    const restoredOwner = previous?.command ? goalWorkflowOwner(goal) : null;
-    if (previous?.command?.source === "skill" && !restoredWorkflowMatches(previous, ctx.sessionManager.getBranch(), restoredOwner)) {
-      return "Reinvoke the original workflow to continue its Todo.";
-    }
     if (handoffOwner && restoredOwner?.name !== handoffOwner) return "Reinvoke the original workflow to continue its Todo.";
     if (command?.source === "skill") {
       const binding = previous ? restoredOwner : owner;

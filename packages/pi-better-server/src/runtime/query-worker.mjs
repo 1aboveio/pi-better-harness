@@ -123,7 +123,7 @@ model.snapshot = (scope, published = false) => observeExecution("snapshot", () =
   encoded.set(value, json);
   queryCount++; durations.push(performance.now() - started);
   if (durations.length > 128) durations.shift();
-  if (cacheable && bytes <= 4 * 1024 * 1024) {
+  if (cacheable && !(scope.detail && value.status === "rebuilding") && bytes <= 4 * 1024 * 1024) {
     while (cache.size && (cache.size >= 32 || cacheBytes + bytes > 16 * 1024 * 1024)) {
       const oldest = cache.keys().next().value;
       cacheBytes -= cache.get(oldest).bytes; cache.delete(oldest);

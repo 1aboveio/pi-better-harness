@@ -85,7 +85,7 @@ export class CompanionManager {
     if (await this.exists(name)) return { tmuxSession: name, attach, created: false };
 
     const command = this.options.command?.(sessionId, this.options.socketPath) ?? [process.execPath, REMOTE_CLI, "console", sessionId, "--companion", "--socket", this.options.socketPath];
-    const made = await run("tmux", this.tmux("new-session", "-d", "-s", name, "-x", "200", "-y", "50", "-c", cwd, "--", ...command));
+    const made = await run("tmux", this.tmux("new-session", "-d", "-e", "PI_BETTER_SERVER_ENABLE_REMOTE=1", "-s", name, "-x", "200", "-y", "50", "-c", cwd, "--", ...command));
     if (made.code !== 0) {
       throw new Error(made.code === 127 ? "tmux is not installed on this host; attach needs it" : `tmux could not start the companion: ${made.stderr.trim() || `exit ${made.code}`}`);
     }

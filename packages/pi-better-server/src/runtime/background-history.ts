@@ -185,13 +185,20 @@ export class BackgroundHistory {
     }
   }
 
-  read(scope: WorkScope, published = false) {
+  read(scope: WorkScope, published = false, durableWorkspace = scope.cwd) {
     if (!published || !this.activated) this.prepareRead();
     const resource = `list:${sessionScopeKey({ all: scope.backgroundAll, origin: { cwd: scope.cwd, sessionId: scope.sessionId }, processId: scope.processId })}:${[...(scope.statuses ?? [])].sort().join(",")}`;
     const ownerClauses: string[] = [], ownerArgs: any[] = [];
     if (!scope.backgroundAll) {
-      ownerClauses.push("workspace = ? AND session = ?");
-      ownerArgs.push(scope.cwd, scope.sessionId ?? "");
+      if (durableWorkspace === scope.cwd) {
+        ownerClauses.push("workspace = ?");
+        ownerArgs.push(scope.cwd);
+      } else {
+        ownerClauses.push("(workspace = ? OR (workspace = ? AND key LIKE 'd:%'))");
+        ownerArgs.push(scope.cwd, durableWorkspace);
+      }
+      ownerClauses.push("session = ?");
+      ownerArgs.push(scope.sessionId ?? "");
       if (!scope.sessionId) { ownerClauses.push("spawn_pid = ?"); ownerArgs.push(scope.processId ?? -1); }
     }
     const ownerWhere = ownerClauses.join(" AND ");
@@ -222,8 +229,8 @@ export class BackgroundHistory {
       indexed: { total: Number(aggregate.n), before }, keyOf: (meta: any) => ({ time: meta.startedAt, id: meta.id }), render: () => "" });
     const revisionStates = scope.statuses?.length ? [...new Set([...scope.statuses, ...(scope.statuses.includes("running") ? ["starting"] : [])])] : ["*"];
     const revisions = this.db.prepare(`SELECT sum(content) AS content, sum(failure) AS failure FROM background_history_revisions
-      WHERE workspace = ? AND session = ? AND state IN (${revisionStates.map(() => "?").join(",")})`)
-      .get(scope.backgroundAll ? "" : scope.cwd, scope.backgroundAll ? "" : scope.sessionId || `process:${scope.processId ?? -1}`, ...revisionStates);
+      WHERE workspace IN (?, ?) AND session = ? AND state IN (${revisionStates.map(() => "?").join(",")})`)
+      .get(scope.backgroundAll ? "" : scope.cwd, scope.backgroundAll ? "" : durableWorkspace, scope.backgroundAll ? "" : scope.sessionId || `process:${scope.processId ?? -1}`, ...revisionStates);
     const diagnosticScope = ownerWhere ? ` AND (known = 0 OR (${ownerWhere}))` : "";
     const diagnostics = this.db.prepare(`SELECT sum(unreadable) AS unreadable, sum(known = 0 AND unreadable = 0) AS unknown
       FROM background_history WHERE dismissed = 0${diagnosticScope}`).get(...ownerArgs);

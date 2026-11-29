@@ -510,8 +510,15 @@ test("a separate coordinator cannot bypass a plain Goal's unfinished Todo or be 
       assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
       const result = await h.complete([{ criterion: accepted.doneWhen[0]!, result: "Checkout test passed" }]);
       assert.equal(result.details.ok, status === "completed");
-      if (status === "pending") assert.deepEqual(result.details.openSteps, ["Check receipts"]);
-      assert.equal(h.goal()?.status, status === "pending" ? "active" : "complete");
+      if (status === "pending") {
+        assert.deepEqual(result.details.openSteps, ["Check receipts"]);
+        const checklist = (await h.getTodo()).inheritedTodo;
+        assert.equal(checklist.steps[0].step, "Check receipts");
+        await assert.rejects(h.update({ todo: [{ step: "Different step", status: "completed" }] }), /owns the task plan/);
+        await h.update({ todo: [{ step: "Check receipts", status: "completed" }] });
+        assert.equal((await h.complete([{ criterion: accepted.doneWhen[0]!, result: "Checkout test passed" }])).details.ok, true);
+      }
+      assert.equal(h.goal()?.status, "complete");
       assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
     });
   }

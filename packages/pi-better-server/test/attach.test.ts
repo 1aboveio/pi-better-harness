@@ -55,6 +55,10 @@ describe("pi-remote attach (tmux companion on a real daemon)", { skip: haveTmux 
   before(async () => {
     env = makeEnv();
     env.vars.PI_SERVER_TMUX_SOCKET = tmuxSocket;
+    // An already running host tmux can predate the attaching shell's opt-in.
+    execFileSync("tmux", ["-L", tmuxSocket, "new-session", "-d", "-s", "preexisting"], {
+      env: { ...process.env, ...env.vars, PI_BETTER_SERVER_ENABLE_REMOTE: "0" },
+    });
     mkdirSync(join(env.root, "state"));
     repo = env.cwd;
     ({ child: daemon, socketPath } = await spawnDaemon(env));
@@ -75,6 +79,7 @@ describe("pi-remote attach (tmux companion on a real daemon)", { skip: haveTmux 
     assert.equal(out.code, 0, out.stderr);
     const info = JSON.parse(out.stdout);
     assert.equal(info.created, true);
+    tmux("kill-session", "-t", "=preexisting");
     assert.equal(info.tmuxSession, `pi-${sessionId.slice(0, 12)}`);
     assert.deepEqual(info.command, ["tmux", "-L", tmuxSocket, "attach", "-t", `=${info.tmuxSession}`]);
     assert.match(tmux("list-sessions", "-F", "#{session_name}"), new RegExp(`^${info.tmuxSession}$`, "m"));
