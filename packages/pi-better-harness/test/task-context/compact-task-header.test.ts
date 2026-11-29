@@ -25,6 +25,18 @@ test("the task header groups its subtitle with progress and runtime without chan
   assert.match(stripVTControlCharacters(lines[1]!), /\.\.\.$/);
 });
 
+test("the saved Goal button's click target fits the visible Resume label", () => {
+  for (const [width, label] of [[80, "[Resume · Alt+G]"], [10, "[Resume]"], [9, ""]] as const) {
+    let hit: number[] | undefined;
+    const lines = renderCompactTaskHeader(undefined, width, theme, {
+      subtitle: "Check access", runtime: { status: "saved" },
+      onStartButton: (row, left, right) => { hit = [row, left, right]; },
+    });
+    assert.equal(lines[2]!.trim(), label);
+    assert.deepEqual(hit, label ? [2, 2, 2 + label.length] : undefined);
+  }
+});
+
 test("the existing Todo header adds one bounded ledger count line without a second widget", () => {
   const ledger = "ledger 1/3 complete · 2 open · 1 blocked · next: Ship API";
   for (const width of [1, 12, 40, 80]) {

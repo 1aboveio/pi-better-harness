@@ -1060,21 +1060,38 @@ export default function (pi: ExtensionAPI): void {
     return { goal, restore: restoredOwner, plan };
   };
 
-  const unsubscribeOutcomeAccepted = pi.events.on(OUTCOME_ACCEPTED_EVENT, (value: unknown) => {
-    const ctx = currentCtx;
-    const event = value as Partial<OutcomeAcceptedEvent> | null;
-    if (!preferences.autoStartFromOutcome || !ctx || !event ||
-        typeof event.sessionId !== "string" || event.sessionId !== ctx.sessionManager.getSessionId()) return;
+  const acceptOutcome = (ctx: ExtensionContext, event: OutcomeAcceptedEvent): string => {
+    const saved = event.outcome;
     const current = getGoal(ctx);
-    if (current && current.status !== "complete") return;
+    if (current && current.goalId === saved.goalId) {
+      if (current.status === "active") return "Goal is running.";
+      if (current.status === "budgetLimited") return "Goal reached its token budget.";
+      return `Goal ${current.status}.`;
+    }
+    if (saved.status !== "active") return `Goal ${saved.status}.`;
+    if (current && current.status !== "complete") return "Goal saved. Another Goal owns execution. Inspect it with /goal.";
     const reopenedGoal = current?.status === "complete" && current.goalId === event.reopenedGoalId ? current : undefined;
-    if (event.reopenedGoalId && !reopenedGoal) return;
-    if (!canStartGoalFromOutcome(event.outcome, reopenedGoal)) return;
-    const prepared = prepareSavedGoal(ctx, event.outcome.objective.trim(), reopenedGoal);
-    if (typeof prepared === "string") return;
+    if (saved.goalId || (event.reopenedGoalId && !reopenedGoal)) return "Goal saved. Reinvoke its original Goal or workflow to continue.";
+    const objective = saved.objective.trim();
+    if (!canStartGoalFromOutcome(saved, reopenedGoal)) {
+      if (objective.startsWith("/")) return "Goal saved. Reinvoke the original command to continue.";
+      if (preferences.autoStartFromOutcome) return "Goal saved. Auto-start requires completion criteria in goal.doneWhen. Use /goal resume to start it manually.";
+    }
+    if (!preferences.autoStartFromOutcome) return "Goal saved. Use /goal resume to start it.";
+    const prepared = prepareSavedGoal(ctx, objective, reopenedGoal);
+    if (typeof prepared === "string") return `Goal saved. ${prepared}`;
     if (prepared.restore) recordWorkflow(prepared.restore, prepared.plan);
     setGoal(prepared.goal, ctx, "runtime", "bind");
     resetContinuationState(prepared.goal);
+    return "Goal is running.";
+  };
+
+  const unsubscribeOutcomeAccepted = pi.events.on(OUTCOME_ACCEPTED_EVENT, (value: unknown) => {
+    const ctx = currentCtx;
+    const event = value as OutcomeAcceptedEvent | null;
+    if (!ctx || typeof event?.outcome?.objective !== "string" ||
+        typeof event.sessionId !== "string" || event.sessionId !== ctx.sessionManager.getSessionId()) return;
+    event.feedback = acceptOutcome(ctx, event);
   });
 
   const inspectGoal = (ctx: ExtensionContext) => {
