@@ -15,18 +15,25 @@ async function listen(dispatch, ui = false) {
     res.setHeader("cache-control", "no-store");
     res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("x-content-type-options", "nosniff");
-    res.setHeader("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+    res.setHeader("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
     if ("http://" + req.headers.host !== origin) { res.writeHead(403).end(); return; }
     const assets = { "/": ["prompt.html", "text/html"], "/manager.js": ["prompt-ui.mjs", "text/javascript"],
       "/prompts/edit":["prompt.html","text/html"], "/prompts/replay":["prompt.html","text/html"],
       "/console.js":["console-ui.mjs","text/javascript"],
+      "/console-shell.mjs":["console-shell.mjs","text/javascript"],
+      "/console-logo.png":["console-logo.png","image/png"], "/console-icons.svg":["console-icons.svg","image/svg+xml"],
       "/prompt-layout.mjs":["prompt-layout.mjs","text/javascript"],
       "/prompt-report.mjs": ["prompt-report.mjs", "text/javascript"], "/manager.css": ["prompt.css", "text/css"] };
     const pathname = req.url.split("?")[0];
     const page = /^\/(?:server|sessions(?:\/[\w-]+)?|catalog|mcp|skills|tools)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
     if (ui && req.method === "GET" && page && Array.isArray(page)) {
       const [file, type] = page;
-      res.writeHead(200, { "content-type": type + "; charset=utf-8" }).end(readFileSync(new URL(file, import.meta.url)));
+      try {
+        const body = readFileSync(new URL(file, import.meta.url));
+        res.writeHead(200, { "content-type": type.startsWith("text/") ? type + "; charset=utf-8" : type }).end(body);
+      } catch (error) {
+        res.writeHead(error.code === "ENOENT" ? 404 : 500).end();
+      }
       return;
     }
     if (req.method !== "POST" || req.url !== "/api" || req.headers.authorization !== "Bearer " + token ||
@@ -115,7 +122,7 @@ export async function startPromptWeb(dir) {
       try { const description = await session.describe(); session = { describe: () => description, run: send }; }
       catch (e) { problem = e.message; session = null; }
     }
-    return { ...await managerAction(dir, args, session), problem, connections: list.map(({ id, name }) => ({ id, name })) };
+    return { ...await managerAction(dir, args, session), agentDir: dir, problem, connections: list.map(({ id, name }) => ({ id, name })) };
   }, true);
 }
 
