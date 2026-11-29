@@ -1,7 +1,18 @@
 #!/usr/bin/env node
-import { parseArgs } from "node:util";
+import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import { resolveAgent } from "./cli-args.ts";
-import { GLOBAL_OPTIONS, createContext, type Subcommand } from "./remote/context.ts";
+import { remoteSessionsEnabled } from "./remote-feature.ts";
+import type { Subcommand } from "./remote/context.ts";
+
+/** Options every `pi-remote` subcommand accepts. */
+const GLOBAL_OPTIONS = {
+  agent: { type: "string" },
+  host: { type: "string" },
+  socket: { type: "string" },
+  "remote-dir": { type: "string" },
+  json: { type: "boolean" },
+  help: { type: "boolean", short: "h" },
+} as const satisfies ParseArgsOptionsConfig;
 
 /** One module per subcommand; add a line here to register another (move, return, attach). */
 const SUBCOMMANDS: Record<string, () => Promise<{ command: Subcommand }>> = {
@@ -30,6 +41,10 @@ export function findCommandName(argv: string[]): string | undefined {
 }
 
 export async function main(argv: string[]): Promise<number> {
+  if (!remoteSessionsEnabled()) {
+    process.stderr.write("pi-remote is disabled. Set PI_BETTER_SERVER_ENABLE_REMOTE=1 to enable remote sessions.\n");
+    return 2;
+  }
   const name = findCommandName(argv);
   if (!name || argv.includes("--help") || argv.includes("-h")) {
     process.stdout.write(await usage());
@@ -50,6 +65,7 @@ export async function main(argv: string[]): Promise<number> {
   const stop = (): void => abort.abort();
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+  const { createContext } = await import("./remote/context.ts");
   const context = createContext({
     agent,
     host: values.host as string | undefined,

@@ -3,6 +3,14 @@
 A daemon that hosts several Pi `AgentSession`s behind one local Unix socket, so
 sessions keep running when no client is attached and come back after a crash.
 
+Harness installs this server automatically. Local task management works with the default settings. To enable `/remote`, `/detach` and `pi-remote` in this shell, run:
+
+```sh
+export PI_BETTER_SERVER_ENABLE_REMOTE=1
+```
+
+Start or restart Pi to load the commands.
+
 ## Run
 
 `pi install npm:pi-better-server` and `pi update npm:pi-better-server` stage the package's pinned runtime in the local Pi agent directory when npm runs install scripts. To run the same installer explicitly, use `~/.pi/agent/npm/node_modules/.bin/pi-better-server-install` (adjust the prefix for a custom agent directory).

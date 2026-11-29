@@ -11,6 +11,7 @@ core extensions:
 | `pi-better-sandbox` | Confine writes from Pi's built-in `bash`, `write`, and `edit` tools, `!` commands, local background tasks, and subagents to the launch directory. |
 | `pi-better-subagents` | Launch detached `pi -p` subagents, inspect their output, and receive completion callbacks. |
 | `pi-better-background-tasks` | Run durable shell tasks and command watchers without blocking the current turn. |
+| `pi-better-server` | Share a local task runtime and enable remote sessions with `PI_BETTER_SERVER_ENABLE_REMOTE=1`. |
 | `pi-better-ssh` | Run short synchronous remote commands over reusable SSH connections. |
 | `pi-better-goal` | Track the current objective and keep Pi aware of active background work. |
 | Harness Goal & Todo | Display saved session context and checklist progress by default; hooks are opt-in in `/harness-settings`. |
@@ -45,6 +46,7 @@ pi install npm:pi-better-sandbox
 pi install npm:pi-better-subagents
 pi install npm:pi-better-background-tasks
 pi install npm:pi-better-ssh
+pi install npm:pi-better-server
 pi install npm:pi-better-goal
 pi install npm:pi-better-model-router
 ```
@@ -69,14 +71,14 @@ The package workspaces are:
 | `packages/pi-better-ssh` | `pi-better-ssh` | yes | yes |
 | `packages/pi-better-goal` | `pi-better-goal` | yes | yes |
 | `packages/pi-better-plan` | retired private archive | no | no |
-| `packages/pi-better-server` | `pi-better-server` | yes | no |
+| `packages/pi-better-server` | `pi-better-server` | yes | yes |
 | `packages/pi-better-read-aloud` | not configured for publishing | no | no |
 | `packages/pi-better-model-router` | `pi-better-model-router` | yes | no |
 | `packages/navigator` | internal workspace | no | no |
 | `packages/sandbox-core` | internal workspace, vendored into consumers | no | no |
 | `packages/sandbox-diagnostics` | internal workspace, vendored into sandbox consumers | no | no |
 
-All publish-configured packages carry the `pi-package` npm keyword. Use `npx pi-better-harness install` to register all five Harness components separately and load the Harness-owned extensions. You can also install the bundle directly. The installer removes an old Plan registration only in the selected scope.
+All publish-configured packages carry the `pi-package` npm keyword. Use `npx pi-better-harness install` to register all six Harness components separately and load the Harness-owned extensions. You can also install the bundle directly. The installer removes an old Plan registration only in the selected scope.
 
 ## Development
 
@@ -348,6 +350,8 @@ pi install ./packages/pi-better-model-router
 ```
 
 ## Release Checklist
+
+When updating the shared runtime, publish `pi-better-server` first, then the pinned Subagents and Background Tasks packages, and finally Harness.
 
 Packages are versioned and published independently. A release changes only the
 manifest for the package being released. When a component package changes, bump

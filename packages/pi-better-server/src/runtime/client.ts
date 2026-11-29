@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { closeSync, openSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -77,7 +78,8 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   let artifact: ServerArtifact;
   try {
     const manifest = JSON.parse(readFileSync(join(directory, `${platform}.json`), "utf8"));
-    artifact = { ...manifest, bytes: readFileSync(join(directory, `${platform}.gz`)) };
+    const archive = createRequire(import.meta.url).resolve(`pi-better-server/runtime-artifacts/${platform}.gz`);
+    artifact = { ...manifest, bytes: readFileSync(archive) };
   } catch (error) { throw new Error(`runtime-unavailable: cannot read pinned artifact for ${platform}; reinstall the standalone package. ${String(error)}`); }
   const { decodeServerArtifact } = await import("../startup/artifact.ts");
   decodeServerArtifact(artifact);

@@ -54,7 +54,13 @@ test("install configures every component as a standalone Pi package", () => {
   });
 
   assert.equal(status, 0);
-  assert.deepEqual(calls.map((call) => call.args), [...componentPackages, "pi-better-harness"].map((name) => ["install", `npm:${name}`]));
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const expected = componentPackages.map((name) => {
+    const pinned = ["pi-better-server", "pi-better-subagents", "pi-better-background-tasks"].includes(name);
+    return ["install", pinned ? `npm:${name}@${manifest.dependencies[name]}` : `npm:${name}`];
+  });
+  assert.ok(componentPackages.includes("pi-better-server"));
+  assert.deepEqual(calls.map((call) => call.args), [...expected, ["install", `npm:pi-better-harness@${manifest.version}`]]);
   assert.ok(calls.every((call) => call.command === pi));
   assert.ok(calls.every((call) => call.options.stdio === "inherit"));
 });

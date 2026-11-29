@@ -1,6 +1,6 @@
 {
   "name": "pi-better-harness",
-  "version": "0.62.0",
+  "version": "0.63.0",
   "description": "Pi extension bundle for a write sandbox, subagents, background tasks, SSH, Goals, and Todo lists.",
   "license": "MIT",
   "type": "module",
@@ -22,6 +22,8 @@
       "extensions/subagents/index.ts",
       "extensions/background-tasks/index.ts",
       "extensions/ssh/index.ts",
+      "extensions/server/detach.ts",
+      "extensions/server/remote.ts",
       "extensions/goal/index.ts",
       "extensions/task-context/index.ts",
       "extensions/project-context/index.ts",
@@ -45,7 +47,8 @@
   "homepage": "https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-harness#readme",
   "bin": {
     "pi-better-harness": "bin/pi-better-harness.mjs",
-    "pi-agent-catalog": "bin/pi-agent-catalog.mjs"
+    "pi-agent-catalog": "bin/pi-agent-catalog.mjs",
+    "pi-remote": "bin/pi-remote.mjs"
   },
   "files": [
     "README.md",
@@ -71,11 +74,12 @@
     "@xterm/xterm": "6.0.0",
     "marked": "18.0.5",
     "openai": "6.26.0",
-    "pi-better-background-tasks": "0.21.8",
+    "pi-better-background-tasks": "0.21.9",
     "pi-better-goal": "0.18.3",
     "pi-better-sandbox": "0.15.2",
+    "pi-better-server": "0.11.0",
     "pi-better-ssh": "0.1.7",
-    "pi-better-subagents": "0.41.1",
+    "pi-better-subagents": "0.41.2",
     "proper-lockfile": "^4.1.2",
     "shell-quote": "1.12.0",
     "smol-toml": "1.9.0",

@@ -2,16 +2,6 @@ import type { ParseArgsOptionsConfig } from "node:util";
 import { DaemonClient } from "../client.ts";
 import { resolveTarget, type Target, type TargetOptions } from "./target.ts";
 
-/** Options every `pi-remote` subcommand accepts. */
-export const GLOBAL_OPTIONS = {
-  agent: { type: "string" },
-  host: { type: "string" },
-  socket: { type: "string" },
-  "remote-dir": { type: "string" },
-  json: { type: "boolean" },
-  help: { type: "boolean", short: "h" },
-} as const satisfies ParseArgsOptionsConfig;
-
 export interface ParsedArgs {
   values: Record<string, string | boolean | undefined>;
   positionals: string[];

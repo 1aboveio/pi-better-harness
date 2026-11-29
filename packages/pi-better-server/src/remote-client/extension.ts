@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { registerOnce, remoteSessionsEnabled } from "../remote-feature.ts";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { DaemonClient } from "../client.ts";
@@ -407,4 +408,7 @@ export async function syncPackages(
   return true;
 }
 
-export default function remoteClientExtension(pi: ExtensionAPI): void { registerRemoteClient(pi); }
+export default function remoteClientExtension(pi: ExtensionAPI): void {
+  if (remoteSessionsEnabled()) registerOnce(pi, "remote", () => registerRemoteClient(pi));
+  else registerLocalOwnershipGuard(pi);
+}

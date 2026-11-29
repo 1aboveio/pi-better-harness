@@ -8,7 +8,7 @@ import { manageInstructions } from "./instructions.mjs";
 import { webUiDisabledMessage, webUiEnabled } from "./web-ui-flag.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const { version } = JSON.parse(readFileSync(resolve(packageRoot, "package.json"), "utf8"));
+const { version, dependencies } = JSON.parse(readFileSync(resolve(packageRoot, "package.json"), "utf8"));
 
 const HARNESS_PACKAGE = "pi-better-harness";
 
@@ -19,8 +19,17 @@ export const componentPackages = [
   "pi-better-subagents",
   "pi-better-background-tasks",
   "pi-better-ssh",
+  "pi-better-server",
   "pi-better-goal",
 ];
+
+// Pi saves the install spec. Resolve the server and its clients as a tested set.
+const runtimeVersions = {
+  [HARNESS_PACKAGE]: version,
+  "pi-better-server": dependencies["pi-better-server"],
+  "pi-better-subagents": dependencies["pi-better-subagents"],
+  "pi-better-background-tasks": dependencies["pi-better-background-tasks"],
+};
 
 function usage() {
   const web = webUiEnabled();
@@ -107,7 +116,9 @@ export function run(argv, options = {}) {
   const piCommand = process.platform === "win32" ? "pi.cmd" : "pi";
   const piAction = command === "install" ? "install" : "remove";
   for (const packageName of [...componentPackages, HARNESS_PACKAGE]) {
-    const args = [piAction, `npm:${packageName}`, ...scopeArgs(local)];
+    const pin = runtimeVersions[packageName];
+    const source = command === "install" && pin ? `npm:${packageName}@${pin}` : `npm:${packageName}`;
+    const args = [piAction, source, ...scopeArgs(local)];
     const result = spawn(piCommand, args, { stdio: "inherit" });
     if (result.error) {
       stderr.write(`Failed to run Pi for ${packageName}: ${result.error.message}\n`);
