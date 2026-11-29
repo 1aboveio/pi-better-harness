@@ -154,8 +154,13 @@ export function registerDynamicWorkflow(pi: ExtensionAPI, owner: (ctx: Extension
       needs.add(reviewer.review.revision);
     }
     const prior = current.history.filter(h => needs.has(h.step)).map(h => h.step + ": " + h.result);
+    const callerPrompt = typeof input.prompt === "string" ? input.prompt : "";
+    const criteria = current.criteria.filter(criterion => !callerPrompt.includes(criterion));
     const prompt = [input.prompt, "Objective: " + current.objective, "Assignment: " + s.title,
-      "Required output: " + s.output, ...prior].join("\n");
+      "Required output: " + s.output,
+      ...(criteria.length ? ["Workflow acceptance criteria (overall objective; apply within this assignment):",
+        ...criteria.map(criterion => "- " + criterion)] : []),
+      ...prior].join("\n");
     request.admission = { prompt, settled(receipt) {
       // Re-read the selected branch after asynchronous admission. A fork or a
       // simultaneous independent launch may have changed the latest snapshot.

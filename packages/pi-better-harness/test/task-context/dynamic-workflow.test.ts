@@ -308,6 +308,68 @@ test("catalog assignments use ordinary launch, record failures, and require veri
   assert.equal(states(done)[3], "ready");
 });
 
+test("workflow-only acceptance reaches admitted implement, review and revision workers after restore and retry", async t => {
+  const h = await harness(t);
+  await h.start();
+  const redirect = "Opening a protected page with an expired session redirects to sign-in.";
+  const notes = "Release notes describe the session change.";
+  h.entries.push({ type: "message", message: { role: "toolResult", toolName: "agents_catalog",
+    details: { view: { id: "role.worker", found: true, definitionValid: true, catalogLaunchable: true } } } });
+  const steps = [
+    { id: "draft", title: "Update session handling", output: "Candidate behavior" },
+    { id: "notes", title: "Write release notes", output: "Release note" },
+    { id: "review", title: "Review session behavior", output: "Observation", dependsOn: ["draft"], review: { artifact: "draft", revision: "fix" } },
+    { id: "fix", title: "Revise session handling", output: "Revised behavior" },
+  ];
+  const run = await h.run({ action: "define", definition: { objective: "Ship session changes", criteria: [redirect, notes],
+    steps: steps.map(s => ({ ...s, catalog: "role.worker" })) } });
+  const advance = async (input: DynamicInput) => h.run({ runId: run.id, revision: (await h.todo()).revision, ...input });
+  let attempt = 0;
+  async function dispatch(step: string, caller: string, worker: (prompt: string) => string) {
+    const id = "attempt-" + ++attempt;
+    let result = "";
+    await launchWorkflowAssignment(h.pi, captureLaunchContext(h.ctx), id,
+      { role: "worker", prompt: caller, workflow: { runId: run.id, step } }, async input => {
+        result = worker(input.prompt);
+        return { details: { launched: true, runId: id }, content: [] };
+      });
+    h.hooks.get("tool_result")({ toolName: "subagent_result", input: { id },
+      details: { hasFinalAnswer: true, assignment: { attemptId: id, state: "completed", verified: true } },
+      content: [{ type: "text", text: result }] }, h.ctx);
+    return result;
+  }
+  const draft = await dispatch("draft", "Implement the candidate.", prompt => {
+    assert.ok(prompt.includes(redirect));
+    return "Candidate shows an expired-session error.";
+  });
+  await advance({ action: "submit", step: "draft", result: draft });
+  await dispatch("notes", notes, prompt => {
+    assert.equal(prompt.split(notes).length, 2);
+    assert.match(prompt, /Required output: Release note\n/);
+    assert.ok(!prompt.includes(draft));
+    return "Release note written.";
+  });
+  const review = (prompt: string) => {
+    if (!prompt.includes(redirect)) return "Missing review source.";
+    return prompt.includes("fix: Redirected to sign-in.") ? "Redirect observed." : "Redirect missing in candidate.";
+  };
+  const first = await dispatch("review", "Inspect the candidate.", review);
+  assert.equal(first, "Redirect missing in candidate.");
+  await advance({ action: "submit", step: "review", verdict: "changes_requested", artifactVersion: 1, result: first });
+  await assert.rejects(dispatch("fix", "Revise.", () => { throw new Error("Launch interrupted"); }), /Launch interrupted/);
+  await h.hooks.get("session_start")({}, h.ctx);
+  await advance({ action: "retry", step: "fix" });
+  const fix = await dispatch("fix", "Revise.", prompt => {
+    assert.ok(prompt.includes(redirect) && prompt.includes(first));
+    return "Redirected to sign-in.";
+  });
+  await advance({ action: "submit", step: "fix", artifactVersion: 1, result: fix });
+  const second = await dispatch("review", "Inspect the revision.", review);
+  assert.equal(second, "Redirect observed.");
+  const done = await advance({ action: "submit", step: "review", verdict: "passed", artifactVersion: 2, result: second });
+  assert.equal(done.history.at(-1)?.worker?.result, second);
+});
+
 test("Goal audit restores its bound run, requires objective evidence, and ignores standalone runs", async t => {
   const h = await harness(t);
   const goal = createGoalSnapshot("Deliver notes", null);
