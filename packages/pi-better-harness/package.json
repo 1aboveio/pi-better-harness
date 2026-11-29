@@ -1,6 +1,6 @@
 {
   "name": "pi-better-harness",
-  "version": "0.61.1",
+  "version": "0.61.2",
   "description": "Pi extension bundle for a write sandbox, subagents, background tasks, SSH, Goals, and Todo lists.",
   "license": "MIT",
   "type": "module",
@@ -55,6 +55,8 @@
     "lib/prompt.html",
     "lib/console.html",
     "lib/prompt.css",
+    "lib/console-logo.png",
+    "lib/console-icons.svg",
     "lib/instructions.d.mts",
     "lib/prompt-tools.d.mts",
     "extensions/**/*.ts",

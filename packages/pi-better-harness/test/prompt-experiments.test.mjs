@@ -217,6 +217,7 @@ test("Web evaluates a recommended set of complete sessions against their predecl
     try {
       await browser("open",url.origin+"/prompts/edit"+url.hash);
       await browser("wait","--text","Package validation");
+      await browser("find","role","button","click","--name","Communication","--exact");
       await browser("fill",'[aria-label="bundled:communication Markdown"]',edited);
       assert.equal(await browser("eval","document.activeElement.value === document.querySelector('#draft mark').textContent"),"true");
       await browser("click",'[data-view="replay"]');

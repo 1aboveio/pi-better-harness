@@ -1,5 +1,7 @@
 import { caseOutcome, comparisonReport, replyComparison } from "./prompt-report.mjs";
 import { promptParts } from "/prompt-layout.mjs";
+import { mountShell, agentDirectory } from "/console-shell.mjs";
+mountShell();
 const el = id => document.getElementById(id);
 const token = location.hash.slice(1) || sessionStorage.getItem("prompt-token");
 if (token) sessionStorage.setItem("prompt-token", token);
@@ -33,40 +35,64 @@ function handle(fn) {
     finally { document.querySelector("main").inert = false; }
   };
 }
+function moduleName(row) {
+  const name = row.id.replace(/^(?:bundled|user):/,"").replaceAll("-"," ");
+  return name ? name[0].toUpperCase()+name.slice(1) : "New module";
+}
 function drawRows() {
-  el("rows").replaceChildren(...rows.map((row, i) => {
-    const section = node("div"); section.className = "module";
-    section.addEventListener("focusin", () => { focused = row; preview(); });
-    section.oninput = () => preview();
-    if (i === 0 || rows[i-1].origin !== row.origin) section.append(node("h3",row.origin === "bundled" ? "Bundled" : "User"));
+  if (!rows.includes(focused)) focused = rows[0];
+  const list = el("rows");
+  list.replaceChildren();
+  let lastOrigin;
+  for (const row of rows) {
+    if (lastOrigin !== row.origin) list.append(node("h3",row.origin === "bundled" ? "Bundled" : "User"));
+    lastOrigin = row.origin;
+    const line = node("div"); line.className = "module-option";
+    const select = node("button",moduleName(row));
+    select.setAttribute("aria-pressed",String(row === focused));
+    select.onclick = () => { focused = row; drawRows(); el("editor").querySelector("textarea").focus({preventScroll:true}); };
+    line.append(select);
     if (row.origin === "bundled") {
       const toggle = node("input"); toggle.type = "checkbox"; toggle.checked = row.enabled;
+      toggle.setAttribute("aria-label","Enable "+row.id);
       toggle.onchange = () => { row.enabled = toggle.checked; preview(); };
-      const label = node("label"); label.append(toggle, " " + row.id);
-      const entry = state.attribution.bundled.find(m => m.id === row.id);
-      const meta = node("details"); meta.append(node("summary","Shipped text and version"), node("pre",row.original),node("code",entry.version));
-      const editor = node("textarea"); editor.value = row.override ?? row.text; editor.rows = 3;
-      editor.setAttribute("aria-label", row.id + " Markdown");
-      editor.oninput = () => { row.override = editor.value; reset.disabled = false; };
-      const reset = node("button","Reset to original"); reset.disabled = !Object.hasOwn(row,"override");
-      reset.onclick = () => { delete row.override; delete row.overrideBase; editor.value = row.text; reset.disabled = true; editor.focus(); preview(); };
-      if (row.overrideBase && row.overrideBase !== entry.version) meta.append(node("p","Package original changed since this override."));
-      section.append(label, editor, reset, meta); return section;
+      line.append(toggle);
     }
-    const bar = node("div"); bar.className = "toolbar";
-    const name = node("input"); name.value = row.id.slice(5); name.setAttribute("aria-label", "User module name");
-    name.oninput = () => { row.id = "user:" + name.value; };
-    bar.append(name);
-    for (const [symbol, title, offset] of [["↑","Move up",-1],["↓","Move down",1],["×","Remove",0]]) {
-      const b = node("button", symbol); b.title = title; b.setAttribute("aria-label", title + " " + row.id);
-      b.disabled = rows[i + offset]?.origin !== "user";
-      b.onclick = () => { rows.splice(i, 1); if (offset) rows.splice(i + offset, 0, row); drawRows(); };
-      bar.append(b);
+    list.append(line);
+  }
+  const row = focused, i = rows.indexOf(row), editor = el("editor");
+  editor.replaceChildren();
+  el("module-title").textContent = moduleName(row);
+  el("module-origin").textContent = row.origin === "bundled" ? "Bundled module" : "User module";
+  el("module-id").textContent = row.id;
+  const body = node("textarea"); body.rows = 9; body.value = row.override ?? row.text;
+  body.setAttribute("aria-label",row.id+" Markdown");
+  const label = node("label","Markdown"); label.append(body);
+  if (row.origin === "bundled") {
+    const entry = state.attribution.bundled.find(m=>m.id === row.id);
+    const original = node("details"); original.append(node("summary","Package original"),node("pre",row.original),node("code",entry.version));
+    if (row.overrideBase && row.overrideBase !== entry.version) original.append(node("p","Package original changed since this override."));
+    const reset = node("button","Reset to original"); reset.disabled = !Object.hasOwn(row,"override");
+    reset.onclick = () => { delete row.override; delete row.overrideBase; body.value = row.text; reset.disabled = true; body.focus(); preview(); };
+    body.oninput = () => { row.override = body.value; reset.disabled = false; preview(); };
+    editor.append(label,original,reset);
+  } else {
+    const name = node("input"); name.value = row.id.slice(5); name.setAttribute("aria-label","User module name");
+    name.oninput = () => {
+      row.id = "user:"+name.value;
+      list.querySelector('[aria-pressed="true"]').textContent = moduleName(row);
+      el("module-title").textContent = moduleName(row); el("module-id").textContent = row.id;
+      body.setAttribute("aria-label",row.id+" Markdown"); preview();
+    };
+    const tools = node("div"); tools.className = "toolbar";
+    for (const [text,offset] of [["Move up",-1],["Move down",1],["Remove",0]]) {
+      const b = node("button",text); b.disabled = offset !== 0 && rows[i+offset]?.origin !== "user";
+      b.onclick = () => { rows.splice(i,1); if (offset) rows.splice(i+offset,0,row); drawRows(); };
+      tools.append(b);
     }
-    const body = node("textarea"); body.rows = 3; body.value = row.text; body.setAttribute("aria-label", row.id + " Markdown");
-    body.oninput = () => { row.text = body.value; };
-    section.append(bar, body); return section;
-  }));
+    body.oninput = () => { row.text = body.value; preview(); };
+    editor.append(name,label,tools);
+  }
   preview();
 }
 function preview() {
@@ -138,6 +164,9 @@ function showEvidence() {
 async function refresh(preferredEvidence) {
   const previous = state?.selected;
   state = await api("state"); selected = state.selected;
+  agentDirectory(state.agentDir);
+  el("active-id").textContent = state.active?.slice(0,12) || state.source;
+  el("active-id").title = state.active || "";
   if (previous !== selected) { rows = structuredClone(state.modules); focused = rows[0]; }
   options("revisions", state.records, selected);
   options("session", [{ id: "", label: "Standalone" }, ...state.connections.map(c => ({ id: c.id, label: c.name }))], connection);
@@ -238,15 +267,15 @@ function tab(view) {
   }
   if (state && view === "replay") (el("mode").value === "sessions" ? refreshSessions() : refreshForks()).catch(e=>{el("notice").textContent=e.message;});
   if (returning && focused) {
-    const section = el("rows").children[rows.indexOf(focused)];
-    section?.querySelector("textarea")?.focus({preventScroll:true});
+    el("editor").querySelector("textarea")?.focus({preventScroll:true});
   }
 }
 for (const b of document.querySelectorAll("[data-view]")) b.onclick = () => tab(b.dataset.view);
 el("revisions").onchange = handle(async () => { selected = el("revisions").value; await refresh(); });
 el("session").onchange = handle(async () => { connection = el("session").value; await refresh(); });
 el("refresh").onclick = handle(refresh);
-el("add").onclick = () => { rows.push({ id:"user:",origin:"user",text:"" }); drawRows(); el("rows").lastChild.querySelector("input").focus(); };
+el("add").onclick = () => { focused = { id:"user:",origin:"user",text:"" }; rows.push(focused); drawRows(); el("editor").querySelector("input").focus(); };
+el("history-link").onclick = () => { el("revision-history").open = true; el("revision-history").scrollIntoView(); return false; };
 el("compare").onclick = handle(async () => { el("target").value = selected; await refreshPair(); tab("replay"); });
 el("save").onclick = handle(async () => { selected = await api("save", { modules:rows }); await refresh(); el("notice").textContent = "Saved " + selected + " · Parent " + state.parent + (state.evidence.length ? " · Previously tested" : " · Untested"); });
 el("publish").onclick = handle(async () => { if (confirm("Publish " + state.active + " → " + selected + "?\n" + state.diff)) { await api("publish", { confirmed:true }); await refresh(); } });
