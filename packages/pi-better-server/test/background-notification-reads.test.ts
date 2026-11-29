@@ -117,6 +117,17 @@ test("a symlinked session receives durable updates and retains its legacy origin
     assert.ok(frames.at(-1)?.snapshot.rows.some(row => row.meta.operationId === "linked" && row.meta.terminal));
     const detail = query.handle({ type: "runtime_get_snapshot", scope: { ...scope, id: taskId(1) } }) as WorkSnapshot;
     assert.equal(detail.rows[0]?.meta.operationId, "linked");
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      const history = query.handle({ type: "runtime_get_snapshot", scope: { ...scope, backgroundHistory: true } }) as WorkSnapshot;
+      if (history.status === "ready") {
+        assert.ok(history.rows.some(row => row.meta.operationId === "linked"));
+        assert.ok(history.rows.some(row => row.meta.id === local.id));
+        break;
+      }
+      assert.ok(Date.now() < deadline, history.reason);
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
   } finally {
     query.close(); await model.close(); store.close(); legacyRegistry.removeMeta(local);
     rmSync(root, { recursive: true, force: true });
