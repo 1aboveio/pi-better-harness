@@ -2486,7 +2486,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         const skills = activeSkills();
         const value = skills.mode === "inherit" ? undefined : [...skills.paths];
         const error = skills.error ?? (skills.mode === "explicit" && skills.paths.length === 0
-            ? "Selected skills has no paths. Add at least one skill path or choose No skill catalog."
+            ? "Selected skills has no paths. Add at least one skill path or choose Load no skills."
             : undefined);
         return { value, source: skills.source, ...(error ? { error } : {}) };
     };
@@ -2503,7 +2503,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
     const sessionSkillChoice = (): { value?: unknown } | undefined => {
         if (!skillsOverride) return undefined;
         if (skillsOverride.mode === "explicit" && skillsOverride.paths.length === 0) {
-            throw new Error("Selected skills has no paths. Add at least one skill path or choose No skill catalog before launching.");
+            throw new Error("Selected skills has no paths. Add at least one skill path or choose Load no skills before launching.");
         }
         if (skillsOverride.mode === "inherit") return {};
         return { value: skillsOverride.mode === "none" ? [] : [...skillsOverride.paths] };
@@ -2655,7 +2655,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
                 };
             }
             if (skills.mode === "explicit" && skills.paths.length === 0) {
-                return { ok: false, message: "Add at least one skill path, or choose No skill catalog to load none." };
+                return { ok: false, message: "Add at least one skill path, or choose Load no skills." };
             }
             // Saving mode and cap must not write a skill key into a config that
             // never had one. Discovery only replaces a saved choice when a saved
@@ -4664,7 +4664,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
                 if (tokens.length === 1 && tokens[0] === "save") {
                     const skills = activeSkills();
                     if (skills.mode === "explicit" && skills.paths.length === 0) {
-                        ctx.ui.notify("Add at least one skill path, or choose No skill catalog to load none.", "warning");
+                        ctx.ui.notify("Add at least one skill path, or choose Load no skills.", "warning");
                         return;
                     }
                     const skillChoice = skills.mode === "inherit" ? "skill discovery"

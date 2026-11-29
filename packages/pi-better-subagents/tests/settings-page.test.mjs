@@ -54,7 +54,7 @@ function harness({ openAgents = true, skills, height, discovered = [] } = {}) {
         save() {
             if (saveFailure) return { ok: false, message: "Read-only config." };
             if (current.skillsMode === "explicit" && current.skillsPaths.length === 0) {
-                return { ok: false, message: "Add at least one skill path, or choose No skill catalog to load none." };
+                return { ok: false, message: "Add at least one skill path, or choose Load no skills." };
             }
             saved++;
             savedMaxMinutes = current.maxMinutes;
@@ -167,7 +167,7 @@ function enterCap(page, value) {
 }
 
 function pickerOpen(page) {
-    return /Apply selection|0 checked applies No skill catalog/.test(stripAnsi(page.render(160).join("\n")));
+    return /Apply selection|Applying an empty selection loads no skills/.test(stripAnsi(page.render(160).join("\n")));
 }
 
 function selectPickerEntry(page, text) {
@@ -203,15 +203,11 @@ function chooseSkillPath(page, path) {
     applySkillPicker(page);
 }
 
-function selectSkillMode(page, mode) {
+function selectSkillMode(page, label) {
     selectLabel(page, "Skill exposure");
-    for (let attempt = 0; attempt < 3; attempt++) {
-        const text = selectedText(page) ?? "";
-        if (mode === "inherit" && text.includes("Discover automatically")) return;
-        if (mode === "none" && text.includes("No skill catalog")) return;
-        page.handleInput("\r");
-    }
-    throw new Error(`could not select skill mode ${mode}`);
+    page.handleInput("\r");
+    selectLabel(page, label);
+    page.handleInput("\r");
 }
 
 test("settings page changes session mode and numeric cap, saves both, and resets", (t) => {
@@ -234,8 +230,7 @@ test("settings page changes session mode and numeric cap, saves both, and resets
     assert.deepEqual(h.settings().skillsPaths, [skill.path]);
     selectLabel(h.page, "Concurrent subagents");
     enterCap(h.page, "2");
-    selectLabel(h.page, "Skill exposure");
-    h.page.handleInput("\r");
+    selectSkillMode(h.page, "Load all skills");
     selectLabel(h.page, "Reset to defaults");
     h.page.handleInput("\r");
     assert.equal(h.settings().maxConcurrent, 7);
@@ -379,23 +374,37 @@ test("a short terminal keeps the active input and its validation visible", () =>
     assert.equal(h.settings().maxMinutes, 60);
 });
 
-test("Skill exposure cycles discovery and none, and an empty picker applies No skill catalog", () => {
+test("Skill exposure offers all three modes and waits for confirmation", () => {
     const h = harness();
     selectLabel(h.page, "Skill exposure");
-    assert.match(h.page.render(100).join("\n"), /Discover automatically/);
-    assert.match(h.page.render(100).join("\n"), /Source: discovery default/);
+    assert.match(selectedText(h.page), /Load all skills/);
+    h.page.handleInput(" ");
+    assert.deepEqual(h.page.render(100).map(line => line.trim()).filter(line => /^(> )?Load /.test(line)), [
+        "> Load all skills", "Load no skills", "Load selected skills only",
+    ]);
+    const before = h.settings();
+    const reads = h.reads();
+    selectLabel(h.page, "Load selected skills only");
+    assert.equal(h.reads(), reads, "browsing and redrawing modes uses the cached settings");
     h.page.handleInput("\r");
-    assert.equal(h.settings().skillsMode, "none");
-    assert.match(h.page.render(100).join("\n"), /No skill catalog/);
-    h.page.handleInput("\r");
-    assert.equal(h.settings().skillsMode, "inherit");
-    openSkillPicker(h.page);
+    assert.ok(pickerOpen(h.page));
+    h.page.handleInput("\x1b");
+    assert.equal(selectedText(h.page), "Load selected skills only");
+    h.page.handleInput("\x1b");
+    assert.equal(h.settings(), before, "cancelling both menus leaves the session untouched");
+    assert.match(selectedText(h.page), /^Skill exposure\s+Load all skills/);
+
+    selectSkillMode(h.page, "Load selected skills only");
     applySkillPicker(h.page);
-    assert.equal(h.settings().skillsMode, "none", "zero checked is the explicit none choice");
+    assert.equal(h.settings().skillsMode, "none");
     assert.deepEqual(h.settings().skillsPaths, []);
-    assert.match(h.page.render(100).join("\n"), /No skills checked.*No skill catalog/);
-    h.page.handleInput("\x13");
-    assert.equal(h.saved(), 1);
+    assert.match(selectedText(h.page), /^Skill exposure\s+Load no skills/);
+    h.page.handleInput(" ");
+    assert.equal(selectedText(h.page), "Load no skills");
+    selectLabel(h.page, "Load all skills");
+    h.page.handleInput(" ");
+    assert.equal(h.settings().skillsMode, "inherit");
+    assert.equal(h.saved(), 0);
 });
 
 test("Add a skill path opens an input and Escape cancels without adding", () => {
@@ -509,11 +518,12 @@ test("switching away from Selected skills and back keeps the draft list", (t) =>
     t.after(skill.cleanup);
     const h = harness();
     chooseSkillPath(h.page, skill.path);
-    selectSkillMode(h.page, "none");
+    selectSkillMode(h.page, "Load no skills");
     assert.deepEqual(h.settings().skillsPaths, []);
-    openSkillPicker(h.page);
+    selectSkillMode(h.page, "Load selected skills only");
     applySkillPicker(h.page);
     assert.deepEqual(h.settings().skillsPaths, [skill.path]);
+    assert.match(selectedText(h.page), /^Skill exposure\s+Load selected skills only/);
 });
 
 test("saving a non-explicit choice forgets an abandoned path draft", (t) => {
@@ -521,7 +531,7 @@ test("saving a non-explicit choice forgets an abandoned path draft", (t) => {
     t.after(skill.cleanup);
     const h = harness();
     chooseSkillPath(h.page, skill.path);
-    selectSkillMode(h.page, "none");
+    selectSkillMode(h.page, "Load no skills");
     h.page.handleInput("\x13");
     assert.equal(h.saved(), 1);
     openSkillPicker(h.page);
@@ -535,7 +545,7 @@ test("reset restores the saved skill default together with mode and cap", (t) =>
     const h = harness();
     chooseSkillPath(h.page, skill.path);
     h.page.handleInput("\x13");
-    selectSkillMode(h.page, "none");
+    selectSkillMode(h.page, "Load no skills");
     assert.equal(h.settings().skillsMode, "none");
     selectLabel(h.page, "Reset to defaults");
     h.page.handleInput("\r");
