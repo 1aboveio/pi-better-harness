@@ -99,12 +99,13 @@ The user config sets `delegationMode` to `manual`, `adaptive` (default), or
 for delegation mode, the concurrent-subagent cap (default 6), and Git workspace
 (Clone or Worktree). Run timeout supports a duration or **24 hours**. The
 tool-wait alert (default 5 minutes) and no-progress alert (default 10 minutes)
-have separate intervals. Enter `0` to turn an alert off. Skill exposure cycles between Discover automatically and No skill
-catalog. The Selected skills row opens the same searchable checkbox picker used
-by `/agents`: it lists loaded skills by name and description, Space toggles one,
+have separate intervals. Enter `0` to turn an alert off. Open **Skill exposure** to choose
+**Load all skills**, **Load no skills**, or **Load selected skills only**. The
+last option opens the same picker as the **Selected skills** row and `/agents`.
+It lists loaded skills by name and description. Space toggles one,
 Enter applies, and typing filters without dropping checked items. Saved paths
-missing from discovery stay visible as unavailable and survive apply. Zero
-checked applies No skill catalog, not discovery. Manual Add skill path remains
+missing from discovery stay visible as unavailable and survive apply. Applying an empty selection
+switches to **Load no skills**. Manual Add skill path remains
 available. The Skill exposure row shows where the current skill setting comes from. The session choice controls the next launch before Ctrl+S, and
 edits persist across reloads. Ctrl+S saves delegation, workspace, timing, and skill
 settings as defaults, and Reset to defaults clears session overrides, including

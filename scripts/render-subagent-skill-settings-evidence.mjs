@@ -92,10 +92,10 @@ function selectedRow(page) {
 
 for (const width of [100, 60, 40, 20]) {
     const discovery = harness({ skillsMode: "inherit", skillsPaths: [], skillsSource: "default" });
-    write(`discovery-${width}.txt`, "Discover automatically · no saved default", width, discovery.page.render(width));
+    write(`discovery-${width}.txt`, "Load all skills · no saved default", width, discovery.page.render(width));
 
     const none = harness({ skillsMode: "none", skillsPaths: [] });
-    write(`none-${width}.txt`, "No skill catalog · saved config", width, none.page.render(width));
+    write(`none-${width}.txt`, "Load no skills · saved config", width, none.page.render(width));
 
     const selected = harness({ skillsMode: "explicit", skillsPaths: paths });
     write(`selected-${width}.txt`, "Selected skills · saved config", width, selected.page.render(width));
@@ -122,7 +122,7 @@ for (const width of [100, 60, 40, 20]) {
     const zero = harness({ skillsMode: "inherit", skillsPaths: [] });
     openPicker(zero);
     zero.page.handleInput("\r");
-    write(`skill-zero-${width}.txt`, "Zero checked applies No skill catalog and returns to the settings page", width, zero.page.render(width));
+    write(`skill-zero-${width}.txt`, "Zero checked applies Load no skills and returns to the settings page", width, zero.page.render(width));
 }
 
 writeFileSync(join(output, "TRANSCRIPT.md"), `# Subagent skill settings evidence
@@ -141,14 +141,13 @@ proof lives in \`packages/pi-better-subagents/tests/skill-settings-tui.test.mjs\
 ## Keyboard script
 
 1. \`Up/Down\` moves between rows.
-2. \`Space\` or \`Enter\` on Skill exposure cycles Discover automatically and
-   No skill catalog. Selected skills is a separate row that opens the shared
-   checkbox picker.
+2. \`Space\` or \`Enter\` on Skill exposure opens the three modes. Load selected skills only
+   opens the same checkbox picker as the Selected skills row.
 3. In the picker, \`Up/Down\` moves, \`Space\` toggles a skill, typing filters,
    \`Enter\` applies, and \`Esc\` cancels without changing the list.
 4. \`Enter\` on Add skill path opens the manual path input. An empty, relative,
    duplicate, or missing path stays in the editor with a message.
-5. Zero checked applies No skill catalog. It never means discovery and never
+5. Zero checked applies Load no skills. It never means discovery and never
    leaves an invalid empty Selected skills draft.
 6. \`Ctrl+S\` saves mode, cap, and skill exposure together.
 7. Reset to defaults restores the saved mode, cap, and skill exposure.

@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.61.3] - 2026-11-29
+
+### Fixed
+
+- Open **Skill exposure** in Subagent settings to choose all skills, no skills, or only selected skills. Choosing selected skills opens the checkbox list.
+
+## [pi-better-subagents@0.41.1] - 2026-11-29
+
+### Fixed
+
+- Choose any of the three skill loading modes from the **Skill exposure** row. The choice applies to new subagents in the current session. Press Ctrl+S to save it as the default.
+
+## [pi-better-server@0.10.2] - 2026-11-29
+
+### Changed
+
+- Include the three skill loading options in the managed Subagent settings page.
+
+## [pi-better-background-tasks@0.21.8] - 2026-11-29
+
+### Changed
+
+- Bundle the same managed runtime as Subagents 0.41.1 and Server 0.10.2.
+
 ## [pi-better-harness@0.61.2] - 2026-11-29
 
 ### Changed

@@ -24,14 +24,13 @@ followed by skills, the Agents catalog, and Reset to defaults. As in
 `/harness-settings`, the cursor marks the active row and its help appears
 below the list. On Run timeout, Space selects **24 hours** and Enter edits
 the duration. Each alert has a separate interval in minutes. Enter `0`
-to turn that alert off. Skill exposure cycles between
-Discover automatically and No skill catalog. The Selected skills row opens the
-shared searchable checkbox picker, which lists loaded skills by name and
-description, uses Space to toggle, Enter to apply, and Esc to cancel. Typing
+to turn that alert off. Open **Skill exposure** and choose **Load all skills**, **Load no skills**,
+or **Load selected skills only**. The last option opens the same picker as the
+**Selected skills** row. It lists loaded skills by name and description.
+Press Space to toggle a skill, Enter to apply, or Esc to cancel. Typing
 filters the list without losing checked items. A saved path missing from current
-discovery stays visible as unavailable and survives apply. Zero checked applies
-No skill catalog, never discovery and never an invalid empty Selected skills
-draft. Manual Add skill path remains available inside the picker; a path must be
+discovery stays visible as unavailable and survives apply. Applying an empty selection
+switches to **Load no skills**. Manual Add skill path remains available inside the picker; a path must be
 absolute and exist. Invalid input stays in the editor with an explanation rather
 than being dropped.
 Edits automatically persist for this session, including across reloads; Escape
@@ -708,7 +707,7 @@ The effective config also sets:
 - `defaultSkills` — skill exposure when neither the launch nor a catalog role or
   agent chooses one. Omit it (or set `null`) for discovery, `[]` for no skills,
   or absolute paths for exactly those skills. `/subagents settings` writes
-  `null` when Discover automatically is saved, so it overrides an older path
+  `null` when **Load all skills** is saved, so it overrides an older path
   list. See [skill exposure](#skill-exposure).
 - `delegationMode` — foreground policy (`manual`, `adaptive`, or `coordinator`;
   default `adaptive`). `/subagents mode ...` changes only the current session.
