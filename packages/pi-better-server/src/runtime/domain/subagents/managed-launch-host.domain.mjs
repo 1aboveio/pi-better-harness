@@ -31,7 +31,7 @@ export class ManagedSubagentHost {
     enterControl;
     foldRevocation = new Int32Array(new SharedArrayBuffer(4));
     failureWorker;
-    failureWorkerError;
+    failureWorkerExit;
     failureResponse;
     current;
     api;
@@ -198,7 +198,7 @@ export class ManagedSubagentHost {
     capacityFor = createOwnerCapacityGates(({ pid, start }) => listActiveMetasForParent(pid).filter(meta => meta.spawnPidStartTime === start && effectiveStatus(meta) === "running").length
         + this.journal.unresolvedAttempts().filter((attempt) => attempt.capacityOwner?.pid === pid && attempt.capacityOwner?.start === start && !readMeta(attempt.id)).length);
     get cleaningRegistry() { return this.registryCleanup !== undefined; }
-    get busy() { return this.pending > 0 || Boolean(this.failureResponse) || this.cleaningRegistry; }
+    get busy() { return this.pending > 0 || Boolean(this.failureResponse || this.failureWorkerExit) || this.cleaningRegistry; }
     status() {
         return { owner: "server", instanceId: this.instance, runtimeEpoch: this.epoch,
             lifecycle: { ...this.lifecycleMetrics, activeDeadlines: this.healthDue.size },
@@ -557,62 +557,74 @@ export class ManagedSubagentHost {
         let release;
         let physicalExit;
         const result = this.tail.catch(() => undefined).then(async () => {
+            if (this.failureWorkerExit)
+                await this.failureWorkerExit;
             release = this.enterControl?.();
             if (this.enterControl && !release)
                 throw new Error("runtime-overloaded: failure fold source capacity");
             this.journal.current(this.epoch);
             if (Atomics.load(this.foldRevocation, 0))
                 throw new Error("failure-fold-owner-revoked");
-            if (this.failureWorkerError)
-                throw this.failureWorkerError;
             if (ids.length > 128)
                 throw new Error("failure-fold-batch-overflow");
             if (!this.failureWorker) {
                 const worker = this.failureWorker = new Worker(new URL("./managed-failure-worker.mjs", import.meta.url), {
-                    execArgv: [], workerData: { root: this.root, epoch: this.epoch, revocation: this.foldRevocation.buffer },
+                    execArgv: [], workerData: { root: this.root, epoch: this.epoch, revocation: this.foldRevocation.buffer,
+                        progressIntervalMs: Math.max(1, Math.floor(this.verificationMs / 4)) },
                 });
-                const fail = (error) => {
-                    this.failureWorkerError = error;
-                    this.failureResponse?.reject(error);
-                    this.failureResponse = undefined;
-                };
+                let failure;
+                worker.on("error", error => { failure = error; });
+                worker.on("exit", code => {
+                    if (this.failureWorker !== worker)
+                        return;
+                    this.failureWorker = undefined;
+                    this.failureResponse?.reject(failure ?? new Error(`failure-fold-worker-exited: ${code}`));
+                });
                 worker.on("message", message => {
-                    const response = this.failureResponse;
-                    this.failureResponse = undefined;
-                    if (message.error)
-                        response?.reject(new Error(message.error));
-                    else
-                        response?.resolve();
+                    if (message.progress)
+                        this.failureResponse?.progress();
+                    else if (message.error)
+                        this.failureResponse?.reject(new Error(message.error));
+                    else if (message.complete)
+                        this.failureResponse?.resolve();
                 });
-                worker.on("error", fail);
-                worker.on("exit", code => fail(new Error(`failure-fold-worker-exited: ${code}`)));
                 worker.unref();
             }
+            const worker = this.failureWorker;
+            const cancelled = new Int32Array(new SharedArrayBuffer(4));
+            const now = Date.now();
+            const record = this.foldRecord = { kind: 'failure-fold', ids: [...ids], lastProgressAt: now, nextDeadline: now + this.verificationMs,
+                recovery: 'revoke-unacknowledged-fold-generation-at-existing-verification-deadline' };
             let timer;
             try {
                 await new Promise((resolve, reject) => {
-                    this.failureResponse = { resolve, reject };
-                    this.foldRecord = { kind: 'failure-fold', ids: [...ids], lastProgressAt: Date.now(), nextDeadline: Date.now() + this.verificationMs,
-                        recovery: 'revoke-unacknowledged-fold-generation-at-existing-verification-deadline' };
-                    timer = setTimeout(() => {
-                        const error = new Error("failure-fold-verification-deadline: source worker did not acknowledge");
-                        Atomics.store(this.foldRevocation, 0, 1);
-                        this.failureWorkerError = error;
+                    const onStall = () => {
+                        // This batch lost its worker. The journal owner can retry after it exits.
+                        Atomics.store(cancelled, 0, 1);
+                        physicalExit = this.failureWorkerExit = worker.terminate();
                         this.failureResponse = undefined;
-                        physicalExit = this.failureWorker?.terminate();
-                        reject(error);
-                    }, this.verificationMs);
-                    this.failureWorker.postMessage({ ids });
+                        reject(new Error("failure-fold-verification-deadline: source worker did not acknowledge"));
+                    };
+                    timer = setTimeout(onStall, this.verificationMs);
+                    this.failureResponse = { resolve, reject, progress: () => {
+                            record.lastProgressAt = Date.now();
+                            record.nextDeadline = record.lastProgressAt + this.verificationMs;
+                            clearTimeout(timer);
+                            timer = setTimeout(onStall, this.verificationMs);
+                        } };
+                    worker.postMessage({ ids, cancelled });
                 });
             }
             finally {
+                this.failureResponse = undefined;
                 this.foldRecord = undefined;
                 if (timer)
                     clearTimeout(timer);
             }
         }).finally(() => {
-            if (physicalExit)
-                void physicalExit.then(() => release?.(), () => undefined);
+            if (physicalExit) {
+                void physicalExit.then(() => { this.failureWorkerExit = undefined; release?.(); }, () => undefined);
+            }
             else
                 release?.();
         });

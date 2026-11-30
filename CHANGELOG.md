@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.63.3] - 2026-11-30
+
+### Fixed
+
+- Update the shared Server and task packages so a slow terminal log can finish processing and a stalled log worker can recover.
+
+## [pi-better-server@0.11.3] - 2026-11-30
+
+### Fixed
+
+- Recover the terminal log worker after a timeout. A long scan that keeps making progress can finish without repeatedly restarting the task inventory.
+
+## [pi-better-subagents@0.41.5] - 2026-11-30
+
+### Fixed
+
+- Keep the manager's authority to process terminal logs after a stalled worker exits. Renew the verification deadline when a scan advances.
+
+## [pi-better-background-tasks@0.21.12] - 2026-11-30
+
+### Fixed
+
+- Use Server 0.11.3 for shared task status and upgrade checks.
+
 ## [pi-better-harness@0.63.2] - 2026-11-30
 
 ### Fixed
