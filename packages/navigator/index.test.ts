@@ -10,6 +10,7 @@ import {
   isNavigatorUiAvailable,
   refreshBackgroundWorkNavigator,
   registerBackgroundWorkProvider,
+  renderRegisteredWorkDetail,
   getNavigatorView,
   setNavigatorView,
   wrapLogText,
@@ -49,6 +50,23 @@ function provider(id: string, label: string, priority: number, startedAt: number
     },
   };
 }
+
+it("shows the complete path of a status diagnostic without expanding the detail", () => {
+  const sample = provider("diagnostic", "Status sync", 10, 1, () => {});
+  const path = "/private/var/folders/" + "a".repeat(64) + "/T/pi-better-subagents/runs/sa_example/meta.json";
+  const error = "Error: ENOENT: no such file or directory, stat '" + path + "'";
+  const unregister = registerBackgroundWorkProvider({
+    ...sample,
+    detail: id => ({ providerId: sample.id, id, title: "Status sync", status: "degraded",
+      statusTone: "warning", metadata: [], evidence: { label: "Full diagnostic", text: error, format: "diagnostic" } }),
+  });
+  try {
+    const { lines } = renderRegisteredWorkDetail(sample.id, "diagnostic-1", 50);
+    assert.doesNotMatch(lines.join("\n"), /folded|Enter expand/);
+    assert.ok(lines.map(line => line.trim()).join("").includes(path));
+    for (const line of lines) assert.ok(visibleWidth(line) <= 50);
+  } finally { unregister(); }
+});
 
 function renderWidget(value: unknown, width: number, theme: unknown = { fg: (_color: string, value: string) => value }): string[] {
   if (Array.isArray(value)) return value;
