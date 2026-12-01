@@ -62,7 +62,7 @@ export type BackgroundWorkDetail = {
   subtitle?: string;
   metadata: Array<{ label: string; value: string }>;
   foldedSections?: Array<{ id: string; label: string; text: string; collapsedText?: string; expandedByDefault?: boolean }>;
-  evidence: { label: string; text: string };
+  evidence: { label: string; text: string; format?: "diagnostic" };
   transcript?: Array<
     | { type: "assistant"; content: Array<{ type: string; text?: string; thinking?: string }>; streaming: boolean }
     | { type: "tool"; id?: string; name: string; args?: unknown; result?: unknown; isError: boolean; state: "running" | "completed" }
@@ -1693,7 +1693,7 @@ function buildDetailLines(
     const tailEvidence = isTailEvidence(detail);
     const evidenceLabel = tailEvidence ? `${detail.evidence.label} · latest ${tailRows} rows` : detail.evidence.label;
     lines.push(dim(section(evidenceLabel, width), fg));
-    const wrapped = /log/i.test(detail.evidence.label)
+    const wrapped = detail.evidence.format === "diagnostic" || /log/i.test(detail.evidence.label)
       ? wrapLogText(body, width - 6)
       : wrapEvidenceText(body, width - 6);
     let shown = tailEvidence ? wrapped.slice(-tailRows) : wrapped;
@@ -1732,7 +1732,7 @@ function applyDefaultExpandedSections(detail: BackgroundWorkDetail | null, expan
 }
 
 function isFoldableEvidence(detail: BackgroundWorkDetail): boolean {
-  return !isTailEvidence(detail);
+  return detail.evidence.format !== "diagnostic" && !isTailEvidence(detail);
 }
 
 function isTailEvidence(detail: BackgroundWorkDetail): boolean {

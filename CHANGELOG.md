@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.63.4] - 2026-12-01
+
+### Fixed
+
+- Update the shared Server and task extensions to recover archived task status after temporary metadata disappears and show complete status diagnostics.
+
+## [pi-better-server@0.11.4] - 2026-12-01
+
+### Fixed
+
+- Recheck a task whose temporary metadata disappears during snapshot verification. When its durable archive is available, publish the verified archived result.
+
+## [pi-better-subagents@0.41.6] - 2026-12-01
+
+### Fixed
+
+- Show the full status diagnostic in task details and wrap long file paths across lines.
+
+## [pi-better-background-tasks@0.21.13] - 2026-12-01
+
+### Fixed
+
+- Include the shared Navigator update and use Server 0.11.4 for task status.
+
 ## [pi-better-harness@0.63.3] - 2026-11-30
 
 ### Fixed

@@ -1845,11 +1845,11 @@ function subagentWorkDetail(id: string, now: number, options?: { logTailLines?: 
         providerId: "subagents", id, title: "Subagent status sync", status: workObservation()?.status ?? "rebuilding", statusTone: "warning",
         subtitle: "Shared status service · task status unconfirmed",
         metadata: [{ label: "scope", value: "Subagent status reads; not an individual task" }],
-        evidence: { label: "Full diagnostic", text: workObservationFailure() },
+        evidence: { label: "Full diagnostic", text: workObservationFailure(), format: "diagnostic" },
         footerActions: [],
     };
     const row = requestWorkDetail(id);
-    if (!row?.detail) return { providerId: "subagents", id, title: id, status: row?.observationError ? "degraded" : "rebuilding", statusTone: "warning", metadata: [], evidence: { label: "observation", text: row?.observationError ?? workObservationFailure() } };
+    if (!row?.detail) return { providerId: "subagents", id, title: id, status: row?.observationError ? "degraded" : "rebuilding", statusTone: "warning", metadata: [], evidence: { label: "observation", text: row?.observationError ?? workObservationFailure(), format: "diagnostic" } };
     const health = row.health ? observeRunHealth({ ...row.health, status: row.assignment.processStatus === "exited" ? row.meta.status : row.assignment.processStatus, now, startedAt: row.meta.startedAt }) : undefined;
     const detail = withAssignmentObservations([row], () => buildNavigatorDetail(id, {
         readMeta: () => row.meta, effectiveStatus: () => row.assignment.processStatus, parseRun: () => row.detail.parsed,

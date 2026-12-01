@@ -85,6 +85,32 @@ test("verification retries a changed archive when only the live run was hinted",
   } finally { await model.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test("verification retries a removed run when only its updated archive was hinted", async () => {
+  const root = mkdtempSync(join(tmpdir(), "removed-run-"));
+  const durableDir = join(root, "durable");
+  const id = "sa_removed", live = join(root, "runs", id, "meta.json");
+  const archive = join(durableDir, "attempts", id + ".json");
+  const archived = { id, cwd: root, sessionId: id, status: "completed", startedAt: 1,
+    recipe: { version: 1, sessionId: id, cwd: root, sessionDir: join(durableDir, "sessions") } };
+  mkdirSync(join(root, "runs", id), { recursive: true });
+  mkdirSync(join(durableDir, "attempts"), { recursive: true });
+  writeFileSync(live, JSON.stringify({ ...archived, name: "original" }));
+  writeFileSync(archive, JSON.stringify({ version: 1, meta: archived }));
+  const model = new WorkReadModel(root, "removed-run", { baseDir: root, durableDir, intervalMs: 60000 });
+  try {
+    await model.reconcile();
+    for (const watcher of (model as any).watchers.values()) watcher.close();
+    for (const entry of (model as any).rootParents.values()) entry.watcher.close();
+    writeFileSync(archive, JSON.stringify({ version: 1, meta: { ...archived, name: "archived" } }));
+    rmSync(live);
+    await (model as any).scan([archive]);
+    assert.equal(model.snapshot({ id }).rows[0]!.meta.name, "original");
+    await model.reconcile(false);
+    assert.equal(model.snapshot({ id }).status, "ready");
+    assert.equal(model.snapshot({ id }).rows[0]!.meta.name, "archived");
+  } finally { await model.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("a held partial A write degrades A but sends no unrelated B frames", async () => {
   const root = mkdtempSync(join(tmpdir(), "scope-malformed-"));
   const put = (id: string, cwd: string) => {
