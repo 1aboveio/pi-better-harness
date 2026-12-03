@@ -8,6 +8,8 @@ import { delimiter, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import './child-preflight.mjs';
 try {
+    if (process.platform === "win32")
+        (await import("./shared-windows-native.mjs")).ownWindowsWorkerTree();
     const [binary, ...args] = process.argv.slice(2);
     const launcherArgs = ['--extension', fileURLToPath(new URL('./child-preflight.mjs', import.meta.url)), ...args];
     if (process.platform !== 'win32' && typeof process.execve === 'function') {

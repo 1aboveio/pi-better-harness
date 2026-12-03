@@ -74,7 +74,7 @@ export function spawnDetached(args) {
     }
     const pid = proc.pid;
     proc.unref();
-    return { pid, exit };
+    return { pid, exit, ...(process.platform === "win32" ? { stopOwnedChild: () => { proc.kill("SIGKILL"); } } : {}) };
 }
 /** Kill an entire process group via negative-PID signal; fall back to the PID. */
 export function killProcessTree(pid, signal = "SIGTERM") {

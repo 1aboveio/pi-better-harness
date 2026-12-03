@@ -70,6 +70,7 @@
     "node": ">=22.0.0"
   },
   "optionalDependencies": {
+    "@koromix/koffi-win32-x64": "3.4.0",
     "fsevents": "~2.3.3"
   },
   "dependencies": {

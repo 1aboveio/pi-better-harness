@@ -4,7 +4,10 @@ import { killProcessTree } from "./spawn.domain.mjs";
 /** A signal request is not writer-exit proof. Retain ownership until close. */
 export async function abortUncommittedLaunch(id, options) {
     if (options.child) {
-        killProcessTree(options.child.pid, "SIGKILL");
+        if (options.child.stopOwnedChild)
+            options.child.stopOwnedChild();
+        else
+            killProcessTree(options.child.pid, "SIGKILL");
         // If exit cannot be established, neither the lease nor its evidence is removed.
         await options.child.exit;
     }

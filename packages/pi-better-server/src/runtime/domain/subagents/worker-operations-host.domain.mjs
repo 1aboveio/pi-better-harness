@@ -13,12 +13,13 @@
  * Background profile. Passing a token proves only that this is the registered
  * child; it does not grant the right to launch or observe anything.
  */
+import { listenPrivateWindowsPipe } from "./shared-windows-native.mjs";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { OPERATION_BRIDGE_ENV_KEYS, OPERATION_BRIDGE_VERSION, OperationBridgeError, canonicalJson, cloneJson, createBridgeDescriptor, descriptorsForCapabilities, extractResultTaskIds, extractTaskIds, findAuthorityField, findBridgeEnvironmentKey, findSecretField, generateOperationBridgeToken, hashOperationBridgeToken, isInsideWorkspace, isLaunchTool, isValidTaskId, normalizeToolDescriptors, normalizeWaitForOperationsResult, requiresParkCheckpoint, operationBridgeErrorBody, redactSecret, validateCheckpointParams, validateHandshakeParams, validateJsonSchema, validateJsonSchemaSupport, validateParkFailedParams, validateRequestEnvelope, } from "./operation-bridge-types.domain.mjs";
+import { OPERATION_BRIDGE_ENV_KEYS, OPERATION_BRIDGE_VERSION, OperationBridgeError, canonicalJson, cloneJson, createBridgeDescriptor, descriptorsForCapabilities, extractResultTaskIds, extractTaskIds, findAuthorityField, findBridgeEnvironmentKey, findSecretField, generateOperationBridgeToken, hashOperationBridgeToken, isInsideWorkspace, isLaunchTool, isValidTaskId, normalizeToolDescriptors, normalizeWaitForOperationsResult, requiresParkCheckpoint, operationBridgeErrorBody, redactSecret, validateCheckpointParams, validateHandshakeParams, validateJsonSchema, validateJsonSchemaSupport, validateParkFailedParams, validateRequestEnvelope, windowsOperationPipe, } from "./operation-bridge-types.domain.mjs";
 const DEFAULT_MAX_REQUEST_BYTES = 256 * 1024;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -28,7 +29,7 @@ const DEFAULT_MAX_INFLIGHT_PER_RUN = 8;
 const DEFAULT_MAX_IDEMPOTENCY_ENTRIES = 512;
 const UNIX_PATH_LIMIT = 100;
 export async function createOperationBridgeHost(options = {}) {
-    const transport = options.transport ?? (process.platform === "win32" ? "tcp" : "unix");
+    const transport = options.pipeName ? "pipe" : options.transport ?? (process.platform === "win32" ? "tcp" : "unix");
     const limits = Object.freeze({
         maxRequestBytes: positiveInteger(options.maxRequestBytes, DEFAULT_MAX_REQUEST_BYTES, "maxRequestBytes"),
         maxResponseBytes: positiveInteger(options.maxResponseBytes, DEFAULT_MAX_RESPONSE_BYTES, "maxResponseBytes"),
@@ -50,7 +51,11 @@ export async function createOperationBridgeHost(options = {}) {
     let ownsSocketDir = false;
     let socketPath;
     let endpoint;
-    if (transport === "unix") {
+    if (transport === "pipe") {
+        socketPath = windowsOperationPipe(options.pipeName);
+        endpoint = `pipe://${options.pipeName}`;
+    }
+    else if (transport === "unix") {
         if (options.socketPath) {
             socketPath = options.socketPath;
         }
@@ -89,8 +94,13 @@ export async function createOperationBridgeHost(options = {}) {
         socket.unref?.();
         handleConnection(socket);
     });
+    let closePipe;
     try {
-        await listen(server, transport, socketPath);
+        if (transport === "pipe") {
+            closePipe = listenPrivateWindowsPipe(socketPath, socket => server.emit("connection", socket), error => server.emit("error", error));
+        }
+        else
+            await listen(server, transport, socketPath);
     }
     catch (error) {
         if (ownsSocketDir && socketDir) {
@@ -861,9 +871,12 @@ export async function createOperationBridgeHost(options = {}) {
             run.sockets.clear();
         }
         closePromise = new Promise((resolveClose) => {
-            server.close(() => resolveClose());
+            if (closePipe)
+                void closePipe().then(resolveClose);
+            else
+                server.close(() => resolveClose());
         }).then(() => {
-            if (socketPath) {
+            if (transport === "unix" && socketPath) {
                 try {
                     if (existsSync(socketPath))
                         unlinkSync(socketPath);

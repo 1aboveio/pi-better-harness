@@ -1,4 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-subagents/health.ts. Do not edit directly.
+import { windowsProcessStart } from "./shared-windows-native.mjs";
 /**
  * Subagent health reconciliation (issue #63) — durable supervision statuses.
  *
@@ -233,8 +234,10 @@ function psNumber(args) {
 export { CHILD_EVENT_FACT_TYPES, DEFAULT_HEALTH_THRESHOLDS, extractChildEventFacts, extractChildEventFactsFromLog, loadHealthThresholdsFromConfig, mayAffectChildEventFacts, observeRunHealth, resetChildEventLogCursor, resolveHealthThresholds, } from "./health-observation.domain.mjs";
 export const realProcessProbe = {
     pidExists: (pid) => processExists(pid),
-    startToken: (pid) => linuxStartToken(pid) ?? psStartToken(pid),
+    startToken: (pid) => process.platform === "win32" ? windowsProcessStart(pid) : linuxStartToken(pid) ?? psStartToken(pid),
     groupId: (pid) => {
+        if (process.platform === "win32")
+            return undefined;
         try {
             if (typeof process.getpgid === "function")
                 return process.getpgid(pid);

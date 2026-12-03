@@ -9,9 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { defaultSandboxPermissions } from "../../pi-better-sandbox/permissions.ts";
 import { connect } from "node:net";
 import { WorkClient } from "../src/runtime/work-client.mjs";
-import { runLocal } from "../src/runtime/client.ts";
 import { createServerArtifact } from "../src/startup/artifact.ts";
-import { stageRuntime } from "../src/startup/install.ts";
+import { stageLocalRuntime } from "../src/startup/stage-local.ts";
 import type { RuntimePlatform } from "../src/startup/managed-types.ts";
 import { inspectDaemonOwner, ownerIdentityVerified, ownerIsAlive, processMatchesStart, type DaemonOwnerIdentity } from "../src/daemon-owner.ts";
 import { onlyStatusProbeRemains } from "./support/runtime-status.ts";
@@ -40,7 +39,7 @@ export function testContinuationRecovery(scenario: RecoveryScenario): void {
       // The SDK must launch the successor itself. Prepare only its verified files
       // so downloading Node and installing dependencies cannot consume the reconnect deadline.
       const platform = `${process.platform}-${process.arch}` as RuntimePlatform;
-      await stageRuntime({ artifact: createServerArtifact({ platform }), run: runLocal,
+      await stageLocalRuntime({ artifact: createServerArtifact({ platform }),
         installRoot: join(root, "agent", "managed-runtime"), signal: t.signal });
     }, { timeout: 300_000 });
     test("starts the installed successor and releases its idle owners", { timeout: 90000 }, async t => {

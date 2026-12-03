@@ -50,6 +50,7 @@
     "src/**/*.ts",
     "src/shared-operation-coordinator/assignment-observation.mjs",
     "src/shared-work-client.mjs",
+    "src/shared-windows-native.mjs",
     "src/supervisor/**/*.mjs",
     "src/supervisor/**/*.js",
     "!src/**/*.test.ts",

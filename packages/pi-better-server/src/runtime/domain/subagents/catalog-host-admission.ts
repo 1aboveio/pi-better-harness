@@ -1,3 +1,4 @@
+import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -47,7 +48,7 @@ export function createCatalogHostAdapter() {
         const root = join(realpathSync(agentDir), "catalog-host-admission");
         mkdirSync(root, { mode: 0o700, recursive: true });
         const stat = lstatSync(root);
-        if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) throw new Error("Unsafe catalog host admission directory");
+        if (!stat.isDirectory() || !isPrivateRuntimePath(root, stat)) throw new Error("Unsafe catalog host admission directory");
         const id = randomUUID(), secret = randomBytes(32).toString("hex"), generation = randomUUID();
         const path = join(root, `${id}.json`), staging = join(root, `.${id}`);
         const authority = { id, secret, generation, cwd: scope.cwd, sessionId: scope.sessionId, branchId: scope.branchId };

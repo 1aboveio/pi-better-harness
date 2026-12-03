@@ -1113,13 +1113,23 @@ export function deepFreezeCopy<T>(value: T): T {
     return deepFreeze(cloneJson(value));
 }
 
-export function endpointKind(endpoint: string): "unix" | "tcp" {
-    if (endpoint.startsWith("unix://")) return "unix";
-    if (endpoint.startsWith("tcp://")) return "tcp";
-    throw new OperationBridgeError("invalid-request", "endpoint must be unix:// or tcp://");
+export function windowsOperationPipe(name: string): string {
+    if (process.platform !== "win32" || !/^pi-better-operations-[0-9a-f]{64}$/.test(name)) throw new OperationBridgeError("invalid-request", "invalid local Windows pipe");
+    return String.raw`\\.\pipe` + "\\" + name;
 }
 
-export function parseBridgeEndpoint(endpoint: string): { kind: "unix"; path: string } | { kind: "tcp"; host: string; port: number } {
+export function endpointKind(endpoint: string): "unix" | "tcp" | "pipe" {
+    if (endpoint.startsWith("pipe://")) return "pipe";
+    if (endpoint.startsWith("unix://")) return "unix";
+    if (endpoint.startsWith("tcp://")) return "tcp";
+    throw new OperationBridgeError("invalid-request", "endpoint must be unix://, pipe:// or tcp://");
+}
+
+export function parseBridgeEndpoint(endpoint: string): { kind: "unix" | "pipe"; path: string } | { kind: "tcp"; host: string; port: number } {
+    if (endpoint.startsWith("pipe://")) {
+        const name = endpoint.slice("pipe://".length);
+        return { kind: "pipe", path: windowsOperationPipe(name) };
+    }
     if (endpoint.startsWith("unix://")) {
         const path = endpoint.slice("unix://".length);
         if (!path.startsWith("/") || path.length > 4_096 || path.includes("\0")) {
@@ -1135,7 +1145,7 @@ export function parseBridgeEndpoint(endpoint: string): { kind: "unix"; path: str
         }
         return { kind: "tcp", host: url.hostname, port };
     }
-    throw new OperationBridgeError("invalid-request", "endpoint must be unix:// or tcp://");
+    throw new OperationBridgeError("invalid-request", "endpoint must be unix://, pipe:// or tcp://");
 }
 
 /** Redacts a known token or token-shaped assignment from a model-facing error string. */

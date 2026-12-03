@@ -110,7 +110,7 @@ export async function ensureDaemon(options: EnsureOptions): Promise<Readiness> {
       delete (childEnv as NodeJS.ProcessEnv).PI_SERVER_ROLLBACK_OPERATION_ID;
       delete (childEnv as NodeJS.ProcessEnv).PI_SERVER_ROLLBACK_PERMIT;
       const child = spawn(selected?.node ?? process.execPath, [selected?.entrypoint ?? fileURLToPath(new URL("../cli.ts", import.meta.url)), "--agent", "pi"], {
-        detached: true,
+        detached: true, windowsHide: true,
         cwd: serverDir,
         stdio: ["ignore", fd, fd],
         env: childEnv,

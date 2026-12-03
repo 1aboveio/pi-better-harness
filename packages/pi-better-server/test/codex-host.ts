@@ -18,7 +18,11 @@ export const CODEX_BIN = process.env.PI_CODEX_BIN ?? "codex";
 export const cleanups: Array<() => Promise<void> | void> = [];
 
 export async function runCleanups(): Promise<void> {
-  for (const cleanup of cleanups.splice(0).reverse()) await Promise.resolve(cleanup()).catch(() => undefined);
+  const errors: unknown[] = [];
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    try { await cleanup(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length) throw new AggregateError(errors, "Codex host fixture cleanup failed", { cause: errors[0] });
 }
 
 export function git(cwd: string, ...args: string[]): string {
@@ -28,7 +32,7 @@ export function git(cwd: string, ...args: string[]): string {
 /** A short path: unix socket paths are capped near 104 bytes. */
 export function shortDir(prefix: string): string {
   const dir = realpathSync(mkdtempSync(join(existsSync("/tmp") ? "/tmp" : tmpdir(), prefix)));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
   return dir;
 }
 

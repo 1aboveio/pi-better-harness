@@ -1,8 +1,11 @@
 // Generated fixed launch domain from packages/pi-better-subagents/process-identity.mjs. Do not edit directly.
+import { windowsProcessStart } from "./shared-windows-native.mjs";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 /** Best-effort process start identity. Unavailable does not prove the pid is dead. */
 export function processStartToken(pid) {
+    if (process.platform === "win32")
+        return windowsProcessStart(pid);
     if (process.platform === "linux") {
         try {
             const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");

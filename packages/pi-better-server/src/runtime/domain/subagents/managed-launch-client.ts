@@ -1,3 +1,4 @@
+import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import { nativeBackgroundCapability } from './managed-background-capability.ts';
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -6,7 +7,7 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { currentSandboxPermissions } from "./permission-policy.ts";
 import { ownerBindingFromContext, getWorkerOperationService, resolveProductionSchemas, DEFAULT_WORKER_BRIDGE_TOOLS } from "./worker-waits.ts";
 import { processStartToken } from "./registry.ts";
-import { connectWorkClient } from "./shared-work-client.mjs";
+import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
 import { catalogHostAuthority } from "./catalog-host-admission.ts";
 import { openSharedCatalog, waitForCatalogSetup } from "./shared-catalog.ts";
 import { SANDBOX_POLICY_CHANNEL } from "./permission-policy.ts";
@@ -28,8 +29,8 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
     const directory = join(root, "subagent-launch-admission");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const stat = lstatSync(directory);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new Error("Unsafe launch admission directory");
-    const client = await connectWorkClient(join(registration.serverDir, "pi-server.sock"), root, ["runtime-subagent-launch-v1"], { signal });
+    if (!stat.isDirectory() || !isPrivateRuntimePath(directory, stat)) throw new Error("Unsafe launch admission directory");
+    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-subagent-launch-v1"], { signal });
     const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(directory, `${id}.json`);
     let unsubscribe: unknown;
     let dispatched = false;
@@ -42,7 +43,7 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
     try {
         signal?.throwIfAborted();
         const hello = await client.ready;
-        const catalogAuthority = await waitForCatalogSetup(catalogHostAuthority(root, ctx.cwd, join(registration.serverDir, "pi-server.sock")), signal);
+        const catalogAuthority = await waitForCatalogSetup(catalogHostAuthority(root, ctx.cwd, socketPathFor(registration.serverDir)), signal);
         signal?.throwIfAborted();
         const owner = ownerBindingFromContext(ctx);
         if (!owner.sessionId) throw new Error("Launch requires a registered parent session");

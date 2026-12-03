@@ -1,8 +1,21 @@
 import { existsSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { connect } from "node:net";
+import { connectRuntimeSocket } from "./shared-windows-native.mjs";
+import { posix, resolve } from "node:path";
+import { userInfo } from "node:os";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
+
+export function socketPathFor(serverDir, platform = process.platform) {
+    if (platform === "win32") {
+        const hash = createHash("sha256").update(userInfo().homedir.toLowerCase()).update("\0").update(resolve(serverDir).toLowerCase()).digest("hex");
+        return `\\\\.\\pipe\\pi-better-server-${hash}`;
+    }
+    const path = posix.join(serverDir, "pi-server.sock");
+    if (Buffer.byteLength(path) > 103) throw new Error(`Socket path is too long for a unix socket (${Buffer.byteLength(path)} > 103 bytes): ${path}. Set PI_SERVER_DIR to a shorter directory.`);
+    return path;
+}
 
 /** A persisted session can own work even when its selected branch is empty. */
 export function shouldRestoreWorkObservation(event, session) {
@@ -38,7 +51,8 @@ export class WorkClient {
     snapshotGeneration = 0;
 
     constructor(socketPath, agentDir, requiredCapabilities = []) {
-        this.socket = typeof socketPath === "string" ? connect(socketPath) : socketPath;
+        const openSocket = process.platform === "win32" ? connectRuntimeSocket : connect;
+        this.socket = typeof socketPath === "string" ? openSocket(socketPath) : socketPath;
         this.socket.setEncoding("utf8");
         this.socket.on("data", chunk => {
             this.buffer += chunk;

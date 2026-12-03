@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isAbsolute, posix } from "node:path";
+import { isAbsolute, posix, win32 } from "node:path";
 import type { RuntimePlatform, ServerBuild, StagedRuntime } from "../../src/startup/managed-types.ts";
 
 export const PINNED_NODE_VERSION = "24.14.1";
@@ -38,6 +38,8 @@ export function nodeDistribution(platform: RuntimePlatform) {
     directory,
     url: `https://nodejs.org/dist/v${PINNED_NODE_VERSION}/${filename}`,
     executable: `${directory}/${windows ? "node.exe" : "bin/node"}`,
+    nodePath: windows ? "node/node.exe" : "node/bin/node",
+    npmPath: windows ? "node/node_modules/npm/bin/npm-cli.js" : "node/lib/node_modules/npm/bin/npm-cli.js",
   };
 }
 
@@ -58,24 +60,26 @@ export function validateBuild(value: any): ServerBuild {
 }
 export interface ArtifactPayload { format: 1; build: ServerBuild; files: { path: string; data: string }[] }
 export function safeSourcePath(path: unknown): path is string {
-  return typeof path === "string" && path.length <= 512 && !path.includes("\\") && !/[\0-\x1f\x7f]/.test(path)
-    && !isAbsolute(path) && path === posix.normalize(path) && !path.split("/").some((p) => !p || p === ".." || p === "." || p === "node_modules" || p === ".git" || p === "test-support" || p.startsWith(".env") || p === "auth.json" || p === "settings.json")
+  return typeof path === "string" && path.length <= 512 && !/[<>:"|?*\\]/.test(path) && !/[\0-\x1f\x7f]/.test(path)
+    && !isAbsolute(path) && path === posix.normalize(path) && !path.split("/").some((p) => !p || /[ .]$/.test(p) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p) || p === ".." || p === "." || p === "node_modules" || p === ".git" || p === "test-support" || p.startsWith(".env") || p === "auth.json" || p === "settings.json")
     && (path.startsWith("src/") || ["package.json", "scripts/private-runtime/format.ts", "scripts/private-runtime/installer.ts", "scripts/private-runtime/package.json", "scripts/private-runtime/package-lock.json"].includes(path));
 }
 export function validatePayload(value: any): ArtifactPayload {
   if (!value || value.format !== 1 || !Array.isArray(value.files) || value.files.length > 10000) throw new Error("Artifact: invalid file table");
   validateBuild(value.build);
   const paths = new Set<string>();
+  const keys = new Set<string>();
   let size = 0;
   for (const file of value.files) {
-    if (!file || Object.keys(file).sort().join(",") !== "data,path" || !safeSourcePath(file.path) || paths.has(file.path)) throw new Error("Artifact: unsafe or duplicate path");
+    if (!file || Object.keys(file).sort().join(",") !== "data,path" || !safeSourcePath(file.path) || keys.has(file.path.toLowerCase())) throw new Error("Artifact: unsafe or duplicate path");
     if (typeof file.data !== "string" || file.data.length > 16 * 1024 * 1024 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(file.data)) throw new Error("Artifact: invalid or oversized file");
     size += Buffer.byteLength(file.data, "base64");
     if (size > 48 * 1024 * 1024) throw new Error("Artifact: decoded size limit");
     paths.add(file.path);
+    keys.add(file.path.toLowerCase());
   }
   for (const path of paths) {
-    for (let parent = posix.dirname(path); parent !== "."; parent = posix.dirname(parent)) if (paths.has(parent)) throw new Error("Artifact: file/directory path collision");
+    for (let parent = posix.dirname(path); parent !== "."; parent = posix.dirname(parent)) if (keys.has(parent.toLowerCase())) throw new Error("Artifact: file/directory path collision");
   }
   for (const required of ["src/cli.ts", "src/server.ts", "package.json", "scripts/private-runtime/format.ts", "scripts/private-runtime/installer.ts", "scripts/private-runtime/package-lock.json", "scripts/private-runtime/package.json"]) if (!paths.has(required)) throw new Error(`Artifact: missing ${required}`);
   if (digest(stable(value.files)) !== value.build.sourceDigest) throw new Error("Artifact: source integrity mismatch");
@@ -91,8 +95,14 @@ export function validatePayload(value: any): ArtifactPayload {
 export function validateStaged(value: any): StagedRuntime {
   if (!value || value.format !== 1) throw new Error("Staging: invalid runtime manifest");
   validateBuild(value.build);
-  for (const key of ["root", "node", "entrypoint", "manifestPath", "installRoot"]) if (typeof value[key] !== "string" || !isAbsolute(value[key]) || /[\0\r\n]/.test(value[key]) || posix.normalize(value[key]) !== value[key]) throw new Error(`Staging: invalid ${key}`);
-  if (value.root !== `${value.installRoot}/releases/${value.build.contentId}` || value.root.split("/").includes("node_modules")
-    || value.node !== `${value.root}/node/bin/node` || value.entrypoint !== `${value.root}/src/cli.ts` || value.manifestPath !== `${value.root}/runtime.json`) throw new Error("Staging: runtime path identity mismatch");
+  const paths = value.build.platform === "win32-x64" ? win32 : posix;
+  for (const key of ["root", "node", "entrypoint", "manifestPath", "installRoot"]) {
+    const path = value[key];
+    if (typeof path !== "string" || !paths.isAbsolute(path) || /[\0\r\n]/.test(path) || paths.normalize(path) !== path) throw new Error(`Staging: invalid ${key}`);
+  }
+  if (value.root !== paths.join(value.installRoot, "releases", value.build.contentId)
+    || value.root.toLowerCase().split(paths.sep).includes("node_modules")
+    || value.node !== paths.join(value.root, nodeDistribution(value.build.platform).nodePath)
+    || value.entrypoint !== paths.join(value.root, "src/cli.ts") || value.manifestPath !== paths.join(value.root, "runtime.json")) throw new Error("Staging: runtime path identity mismatch");
   return value;
 }

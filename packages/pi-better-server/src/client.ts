@@ -1,4 +1,5 @@
-import { connect, type Socket } from "node:net";
+import type { Socket } from "node:net";
+import { connectRuntimeSocket as connect } from "./runtime/windows-native.ts";
 import { SERVER_EXTENSION_VERSIONS } from "./version.ts";
 import { encodeLine, LineDecoder, PROTOCOL_VERSION, type HelloData } from "./protocol.ts";
 
