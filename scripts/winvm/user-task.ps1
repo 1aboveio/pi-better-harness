@@ -18,14 +18,15 @@ try {
     $user = Get-LocalUser -Name PiWinTest
     icacls.exe $output /grant ("*{0}:(W)" -f $user.SID.Value) | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not grant the test user access to command output.' }
-    $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\PiWinTest" -LogonType S4U -RunLevel Limited
+    $protected = Get-Content -LiteralPath 'C:\Program Files\PiWinVM\service\batch.xml' | ConvertTo-SecureString
+    $credential = New-Object PSCredential("$env:COMPUTERNAME\PiWinTest", $protected)
     $powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
     $argsLine = '/d /s /c ""{0}" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}" >> "{2}" 2>&1"' -f $powershell, $script, $output
     $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument $argsLine -WorkingDirectory '__CWD__'
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds $seconds)
-    Register-ScheduledTask -TaskName $name -Principal $principal -Action $action -Settings $settings | Out-Null
+    Register-ScheduledTask -TaskName $name -User $credential.UserName -Password $credential.GetNetworkCredential().Password -RunLevel Limited -Action $action -Settings $settings -ErrorAction Stop | Out-Null
     $registered = $true
-    Start-ScheduledTask -TaskName $name
+    Start-ScheduledTask -TaskName $name -ErrorAction Stop
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Milliseconds 300

@@ -36,3 +36,21 @@ if (-not (Get-LocalGroupMember $users | Where-Object SID -eq $user.SID)) {
 New-Item -ItemType Directory -Path 'C:\winvm-work\source' -Force | Out-Null
 icacls.exe 'C:\winvm-work' /grant ("*{0}:(OI)(CI)M" -f $user.SID.Value) | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Could not grant workspace access.' }
+
+# The public image grants batch logon only to built-in operator groups.
+$policy = Join-Path $tools 'rights.inf'
+$db = Join-Path $tools 'rights.sdb'
+secedit.exe /export /cfg $policy /areas USER_RIGHTS /quiet
+if ($LASTEXITCODE -ne 0) { throw 'Could not read local batch logon policy.' }
+$line = Get-Content -LiteralPath $policy | Where-Object { $_ -match '^SeBatchLogonRight\s*=' }
+$members = @($line -replace '^SeBatchLogonRight\s*=\s*' -split ',' | Where-Object { $_ })
+$members += '*' + $user.SID.Value
+@('[Unicode]','Unicode=yes','[Version]','signature="$CHICAGO$"','Revision=1','[Privilege Rights]',('SeBatchLogonRight = ' + ($members -join ','))) | Set-Content -LiteralPath $policy -Encoding Unicode
+secedit.exe /configure /db $db /cfg $policy /areas USER_RIGHTS /quiet
+if ($LASTEXITCODE -ne 0) { throw 'Could not grant batch logon to the test user.' }
+Remove-Item -LiteralPath $policy, $db -Force
+$private = Join-Path $tools 'service'
+New-Item -ItemType Directory -Path $private | Out-Null
+icacls.exe $private /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Could not protect the local test credential.' }
+ConvertFrom-SecureString $password | Set-Content -LiteralPath (Join-Path $private 'batch.xml')

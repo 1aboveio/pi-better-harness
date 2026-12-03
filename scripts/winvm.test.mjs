@@ -142,7 +142,8 @@ test("TAT polls one invocation at a time with a normal user, preserves actual ex
       assert.deepEqual(req.InstanceIds, [s.instance]); assert.equal(req.Timeout, 60);
       assert.equal(req.CommandType, "POWERSHELL");
       const launcher = Buffer.from(req.Content, "base64").toString();
-      assert.match(launcher, /PiWinTest" -LogonType S4U -RunLevel Limited/);
+      assert.match(launcher, /PSCredential\("\$env:COMPUTERNAME\\PiWinTest"/);
+      assert.match(launcher, /Register-ScheduledTask .* -RunLevel Limited /);
       assert.match(launcher, /C:\\Program Files\\PiWinVM/);
       const encoded = launcher.match(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/)[1];
       assert.match(Buffer.from(encoded, "base64").toString(), /S-1-5-32-544/);
