@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants, closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { constants, closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -46,8 +46,22 @@ export function sourceFiles(root) {
   return files;
 }
 
-export function snapshot(root) {
-  const files = sourceFiles(root);
+function candidateFiles(directory) {
+  const names = readdirSync(directory).filter(name => name.endsWith(".tgz"));
+  const packages = /^pi-better-(background-tasks|harness|server|subagents)-\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\.tgz$/;
+  const identities = names.map(name => packages.exec(name)?.[1]);
+  if (names.length !== 4 || identities.includes(undefined) || new Set(identities).size !== 4) {
+    throw new Error("Expected one npm tarball each for Harness, server, subagents and background-tasks.");
+  }
+  return names.map(name => ({ from: join(directory, name), to: "runtime-packs/" + name }));
+}
+
+export function snapshot(root, packs) {
+  const files = sourceFiles(root).map(name => ({ from: join(root, name), to: name }));
+  if (packs) {
+    if (files.some(({ to }) => /^runtime-packs(?:\/|$)/i.test(to))) throw new Error("runtime-packs is reserved for the candidate tarballs.");
+    files.push(...candidateFiles(packs));
+  }
   const credentials = ["TENCENTCLOUD_SECRET_ID", "TENCENTCLOUD_SECRET_KEY", "TENCENTCLOUD_SESSION_TOKEN"]
     .map(key => process.env[key]).filter(Boolean);
   const temp = mkdtempSync(join(tmpdir(), "pi-winvm-"));
@@ -55,8 +69,8 @@ export function snapshot(root) {
   mkdirSync(stage);
   try {
     let size = 0;
-    for (const file of files) {
-      const fd = openSync(join(root, file), constants.O_RDONLY | constants.O_NOFOLLOW);
+    for (const { from, to } of files) {
+      const fd = openSync(from, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       let bytes;
       try {
         const stat = fstatSync(fd);
@@ -64,8 +78,8 @@ export function snapshot(root) {
         if (!stat.isFile() || size > 128 * 1024 * 1024) throw new Error("Source exceeds the 128 MiB snapshot limit.");
         bytes = readFileSync(fd);
       } finally { closeSync(fd); }
-      if (credentials.some(value => bytes.includes(value)) || secretContent.test(bytes.toString("latin1"))) throw new Error(`Possible credential in ${file}. Remove it before syncing.`);
-      const dest = join(stage, file);
+      if (credentials.some(value => bytes.includes(value)) || secretContent.test(bytes.toString("latin1"))) throw new Error(`Possible credential in ${to}. Remove it before syncing.`);
+      const dest = join(stage, to);
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, bytes);
     }

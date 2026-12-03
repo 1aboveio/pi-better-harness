@@ -1335,6 +1335,11 @@ function reconcileHealth(ids) {
         catch { /* timing is best-effort per tick; supervision below still runs */ }
         if (meta.status === "running" || meta.status === "orphaned") {
             const result = interruptedReconciliation ?? reconcileRun(meta, realProcessProbe, now);
+            // The OS can retire a PID before Node dispatches its close event.
+            // Publishing lost here would seal the assignment outcome ahead of
+            // the exit observer that still owns this attempt.
+            if (result.status === "lost" && meta.assignment && directlySupervisedRunIds.has(meta.id))
+                continue;
             if (result.changed) {
                 Object.assign(meta, result.patch, { status: result.status });
                 writeMeta(meta);

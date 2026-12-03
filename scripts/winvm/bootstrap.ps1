@@ -13,7 +13,14 @@ function Install-Zip($uri, $sha, $dest) {
     Remove-Item -LiteralPath $zip
 }
 Install-Zip 'https://nodejs.org/dist/v22.23.5/node-v22.23.5-win-x64.zip' '4a191082e9706866830379d577d2cc8a50c776fcd9436a8d061b063ed0d9a0e3' $tools
-Install-Zip 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip' 'e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28' (Join-Path $tools 'git')
+# PortableGit includes the same bin/bash.exe that headless Git Bash users launch.
+$archive = Join-Path $tools 'PortableGit.7z.exe'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/PortableGit-2.56.1.2-64-bit.7z.exe' -OutFile $archive
+if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391') { throw 'Git for Windows checksum mismatch.' }
+$git = Join-Path $tools 'git'
+$extract = Start-Process -FilePath $archive -ArgumentList '-y', ('-o"' + $git + '"') -PassThru -Wait
+if ($extract.ExitCode -ne 0 -or !(Test-Path "$git/bin/bash.exe")) { throw 'Could not install Git Bash.' }
+Remove-Item -LiteralPath $archive
 
 $password = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'aA1!') -AsPlainText -Force
 $user = New-LocalUser -Name PiWinTest -Password $password -Description 'Disposable harness verification'

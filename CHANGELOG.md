@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.65.1] - 2026-12-04
+
+### Fixed
+
+- Preserve a successful detached assignment when Windows reports that its worker exited before the managed service receives the exit callback (#917).
+
+## [pi-better-server@0.11.9] - 2026-12-04
+
+### Fixed
+
+- Let the worker's exit observer commit its assignment outcome when a health check sees the process disappear first (#1007).
+
+## [pi-better-subagents@0.41.11] - 2026-12-04
+
+### Fixed
+
+- Keep the retained result of a successful assignment available after the foreground exits (#1007).
+
+## [pi-better-background-tasks@0.21.18] - 2026-12-04
+
+### Changed
+
+- Use Server 0.11.9 alongside Subagents and Harness.
+
 ## [pi-better-harness@0.65.0] - 2026-12-04
 
 ### Added

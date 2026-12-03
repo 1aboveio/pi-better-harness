@@ -23,8 +23,10 @@ const sdk = join(install, "node_modules/@earendil-works/pi-coding-agent");
 const cli = join(sdk, JSON.parse(readFileSync(join(sdk, "package.json"))).bin.pi);
 const hash = text => createHash("sha256").update(text).digest("hex");
 const control = (prompt, value) => writeFileSync(join(workspace, "control-" + hash(prompt) + ".json"), JSON.stringify(value));
-const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_RUNTIME_IDLE_MS: "2000", PI_SERVER_DAEMON_IDLE_MS: "2000",
+const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DAEMON_IDLE_MS: "2000",
   PI_SKIP_VERSION_CHECK: "1", PATH: [join(install, "node_modules/.bin"), dirname(process.execPath), process.env.PATH].join(delimiter) };
+// The production runtime idle deadline also bounds worker startup acknowledgments.
+delete env.PI_SERVER_RUNTIME_IDLE_MS;
 if (recovering) env.PI_OFFLINE = "1";
 else delete env.PI_OFFLINE;
 async function call(name, args, gitBash = false) {
@@ -34,7 +36,12 @@ async function call(name, args, gitBash = false) {
     ...["sandbox", "background-tasks", "subagents"].flatMap(extension => ["--extension", join(harness, "extensions", extension, "index.ts")]),
     "--tools", "read," + name, "--model", "test/model", "--mode", "json", "-p", message];
   const bash = gitBash && process.platform === "win32";
-  const binary = bash ? join(process.env.ProgramFiles, "Git/bin/bash.exe") : process.execPath;
+  let binary = process.execPath;
+  if (bash) {
+    binary = process.env.PI_TEST_GIT_BASH || ["Git", "PiWinVM/git"]
+      .map(dir => join(process.env.ProgramFiles, dir, "bin/bash.exe")).find(existsSync);
+    assert.ok(binary && existsSync(binary), "Git Bash is required for the headless pi invocation.");
+  }
   const argsForCli = bash ? ["--noprofile", "--norc", "-c", 'exec pi "$@"', "pi", ...argv] : [cli, ...argv];
   const child = execute(binary, argsForCli, {
     env, cwd: workspace, windowsHide: true, timeout: gitBash ? 420000 : 120000, maxBuffer: 8 * 1024 * 1024,
@@ -105,10 +112,13 @@ try {
         return String(JSON.parse(readFileSync(join(lock, records[0]))).pid);
       };
       const { stdout } = await execute(join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe"),
-        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(install, "subagent-console.ps1"), ownerPid("guardian"), ownerPid("daemon")],
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(install, "subagent-console.ps1"), ownerPid("guardian"), ownerPid("daemon"),
+          ...(process.argv.includes("--batch-session") ? ["-BatchSession"] : [])],
         { env, windowsHide: true, timeout: 15000 });
       const desktop = JSON.parse(stdout);
-      assert.ok(desktop.inputDesktop && desktop.control.visible && !desktop.bootstrap.visible && !desktop.cli.visible);
+      assert.ok(!desktop.bootstrap.visible && !desktop.cli.visible);
+      if (desktop.inputDesktop) assert.ok(desktop.control.visible);
+      else assert.ok(process.argv.includes("--batch-session") && desktop.session === 0);
       console.log("Managed guardian and daemon window observation", desktop);
     }
     const stopped = await call("subagent_stop", { id: second.result.details.runId });

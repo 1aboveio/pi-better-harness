@@ -197,11 +197,20 @@ test("two worktree snapshots mirror local changes and deletions, preserve depend
   assert.equal(readFileSync(join(dest, "tracked.ts"), "utf8"), "edited");
   mkdirSync(join(dest, "node_modules")); writeFileSync(join(dest, "node_modules", "dep"), "installed");
   renameSync(dest, join(work, "previous")); // interruption between the two Windows renames
-  rmSync(join(root, "deleted.ts")); write("new.ts", "two"); archive = snapshot(root);
+  rmSync(join(root, "deleted.ts")); write("new.ts", "two");
+  const packs = join(temp, "release candidate");
+  mkdirSync(packs);
+  for (const name of ["server", "subagents", "background-tasks", "harness"]) {
+    writeFileSync(join(packs, `pi-better-${name}-1.0.0-rc.1.tgz`), name);
+  }
+  archive = snapshot(root, packs);
+  writeFileSync(join(packs, "unrelated.tgz"), "extra");
+  assert.throws(() => snapshot(root, packs), /one npm tarball each/);
   await sync();
   assert.equal(readFileSync(join(dest, "node_modules", "dep"), "utf8"), "installed");
   assert.equal(existsSync(join(dest, "deleted.ts")), false);
   assert.equal(readFileSync(join(dest, "new.ts"), "utf8"), "two");
+  assert.equal(readFileSync(join(dest, "runtime-packs", "pi-better-server-1.0.0-rc.1.tgz"), "utf8"), "server");
   const hash = await transfer(work, { operation: "pull", url, file: "new.ts" });
   assert.equal(result.toString(), "two"); assert.equal(hash, createHash("sha256").update(result).digest("hex"));
   await assert.rejects(transfer(work, { operation: "pull", url, file: "../../repo/.env.local" }), /inside/);

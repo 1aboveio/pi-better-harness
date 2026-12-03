@@ -1,4 +1,4 @@
-param([int]$BootstrapId, [int]$CliId)
+param([int]$BootstrapId, [int]$CliId, [switch]$BatchSession)
 $ErrorActionPreference = 'Stop'
 Add-Type @'
 using System;
@@ -23,6 +23,13 @@ function Read-Console([int]$Target) {
     return [ordered]@{pid=$Target; attached=$false; visible=$false}
 }
 $session = (Get-Process -Id $PID).SessionId
+if ($BatchSession -and $session -eq 0) {
+    $outer = Read-Console $BootstrapId
+    $inner = Read-Console $CliId
+    [ordered]@{session=$session; inputDesktop=$false; bootstrap=$outer; cli=$inner} | ConvertTo-Json -Compress
+    if ($outer.visible -or $inner.visible) { throw "Visible service console in the batch session" }
+    return
+}
 $desktop = [ConsoleProbe]::OpenInputDesktop(0, $false, 1)
 if ($desktop -eq [IntPtr]::Zero -or $session -eq 0) { throw "No interactive input desktop in session $session" }
 [void][ConsoleProbe]::CloseDesktop($desktop)

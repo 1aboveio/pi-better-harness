@@ -539,7 +539,7 @@ Use the installer when you want every core extension with standalone package ide
 |-------------|---------|
 | Pi | Required |
 | Recommended install | `npx pi-better-harness install` |
-| Managed Subagents and Background Tasks | macOS and Linux on x64 or arm64. The Windows x64 release candidate supports tasks that can run without kernel sandboxing. The published Harness 0.63.6 package predates Windows support. [Windows release status (#917)](https://github.com/1aboveio/pi-better-harness/issues/917) |
+| Managed Subagents and Background Tasks | macOS and Linux on x64 or arm64. Windows x64 support starts with Harness 0.64.0 for tasks that can run without kernel sandboxing. [Windows Server 2022 acceptance (#917)](https://github.com/1aboveio/pi-better-harness/issues/917) |
 | Write sandbox on macOS | Seatbelt (`sandbox-exec`), ships with the OS |
 | Write sandbox on Linux | Bubblewrap — install `bubblewrap` |
 | Linked-worktree project context | A Pi host that applies `systemPromptOptions` after `before_agent_start` (Pi 1.x); older hosts keep the loaded prompt |
