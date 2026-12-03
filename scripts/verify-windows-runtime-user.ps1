@@ -1,8 +1,8 @@
-param([Parameter(Mandatory)][string] $Packs)
+param([Parameter(Mandatory)][string] $Packs, [switch] $Product)
 $ErrorActionPreference = 'Stop'
 # Provision the disposable account on the hosted CI machine. Run every installation
 # assertion with that account's profile, Windows token and file permissions.
-$name = 'Pi Runtime Test'
+$name = if ($Product) { 'Pi Product Test' } else { 'Pi Runtime Test' }
 $password = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'z9A!') -AsPlainText -Force
 $user = New-LocalUser -Name $name -Password $password
 try {
@@ -18,6 +18,17 @@ try {
     icacls.exe $exchange.FullName /grant ("*{0}:(OI)(CI)M" -f $user.SID.Value) | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the test rendezvous.' }
     $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
+    if ($Product) {
+        Copy-Item "$PSScriptRoot/verify-windows-product.mjs" $scripts.FullName
+        Copy-Item "$PSScriptRoot/fixtures/windows-public-tools.mjs" $scripts.FullName
+        Copy-Item "$PSScriptRoot/../packages/pi-better-server/test/support/subagent-offline-model.ts" $scripts.FullName
+        $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
+        Copy-Item $npm "$root/npm" -Recurse
+        $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
+            -ArgumentList 'scripts/verify-windows-product.mjs','packs' -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+        if ($child.ExitCode -ne 0) { throw "Installed Windows public tools exited $($child.ExitCode)." }
+        return
+    }
     $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -PassThru `
         -ArgumentList 'scripts/verify-windows-managed-artifact.mjs','packs' -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
     $deadline = (Get-Date).AddMinutes(7)

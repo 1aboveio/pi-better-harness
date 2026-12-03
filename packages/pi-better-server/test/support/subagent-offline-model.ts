@@ -29,14 +29,15 @@ export async function startContinuationModel(artifacts: string) {
     const key = createHash("sha256").update(prompt).digest("hex");
     writeFileSync(join(artifacts, `request-${key}.json`), JSON.stringify({ model: body.model, prompt }));
     const path = join(artifacts, `control-${key}.json`);
-    const pause = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")).sleepMs : 0;
+    const control = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+    const pause = control.sleepMs;
     if (pause) await new Promise<void>(resolve => { const timer = setTimeout(() => { timers.delete(timer); resolve(); }, pause); timers.add(timer); });
     const followup = body.messages?.some((message: any) => message.role === "assistant");
-    const answer = followup ? `FOLLOWUP:${prompt}` : "INITIAL ANSWER";
+    const answer = control.answer ?? (followup ? `FOLLOWUP:${prompt}` : "INITIAL ANSWER");
     response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
     const send = (delta: unknown, finish_reason: string | null = null) => response.write(`data: ${JSON.stringify({ id: "offline-continuation", object: "chat.completion.chunk", model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
     const toolRequest = join(artifacts, `tool-call-${key}.json`);
-    if (!followup && existsSync(toolRequest)) {
+    if ((!followup || body.messages.at(-1)?.role === "user") && existsSync(toolRequest)) {
       const call = JSON.parse(readFileSync(toolRequest, "utf8"));
       send({ role: "assistant", tool_calls: [{ index: 0, id: "fixture-tool-call", type: "function",
         function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] });
