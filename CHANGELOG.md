@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.65.0] - 2026-12-04
+
+### Added
+
+- Load the official Codex instructions for a matching OpenAI model and keep the release pinned across compaction, resume, and forks (#1012).
+- Browse the original template text by release and model in **Prompts → Model templates**, or inspect the last template loaded by a connected session (#1013).
+
+## [pi-better-server@0.11.8] - 2026-12-04
+
+### Added
+
+- Load the installed Harness model prompt in isolated subagents started by the managed runtime (#1012).
+
+## [pi-better-subagents@0.41.10] - 2026-12-04
+
+### Added
+
+- Load the Harness model prompt in new isolated workers and retain the extension list of existing continuations (#1012).
+
+## [pi-better-background-tasks@0.21.17] - 2026-12-04
+
+### Changed
+
+- Use the same Server 0.11.8 runtime as Harness and Subagents.
+
 ## [pi-better-harness@0.64.0] - 2026-12-04
 
 ### Changed

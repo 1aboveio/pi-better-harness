@@ -10,6 +10,11 @@ import { AREA_NAMES, selectAreas } from "./ci-changed-areas.mjs";
 
 const selected = (files) => AREA_NAMES.filter((name) => selectAreas(files)[name]);
 
+test("official model prompt Markdown is executable input", () => {
+  assert.ok(selectAreas(["packages/pi-better-harness/lib/codex-models/texts/digest.md"]).workspace);
+  assert.ok(selectAreas(["packages/pi-better-harness/lib/codex-models/texts/digest.md"]).extensions);
+});
+
 test("prose and local state select no lane", () => {
   assert.deepEqual(selected(["README.md", "docs/adr/0001-example.md", ".pi/settings.json"]), []);
 });

@@ -20,6 +20,15 @@ Skills remain a fast way to try uncertain wording, and continue to own domain kn
 
 ## Selecting and validating bundled principles
 
+Official Codex base instructions are a separate, model-selected Pi prompt
+section. The global modular addendum above still uses the same revision across
+models. Root and worker sessions select the exact OpenAI model ID from the
+packaged stable release of `openai/codex`; the installer and runtime never read
+a local Codex catalog. Session history pins the release for resume and fork.
+The sync keeps prior release mappings and exact text by SHA-256. A new session
+or explicit reload adopts the newly packaged release. A matched session reads
+its template on demand; other live sessions receive no update or notification.
+
 The first bundle draws on the 2026-11-27 Prompt Engineering gap analysis. Each shipped module pairs its source finding with an example where the rule should change the agent's action and a control where a different action is appropriate. Keep these cases alongside the module sources so maintainers can inspect what justified including each rule. Only the six module texts enter the global addendum. [First import #972](https://github.com/1aboveio/pi-better-harness/pull/972) · [Source findings, examples and controls](../../packages/pi-better-harness/extensions/harness-instructions/examples.md)
 
 | Module ID | Behavior to check |
@@ -85,7 +94,7 @@ The local Web console and Pi TUI use the same selected agent directory (`PI_CODI
 | Terminal, managing the server | `pi-better-harness web` | Opens **Server** in the same console. Select **Prompts** to reach **Edit**. |
 | Active Pi TUI | `/harness-settings → Prompt manager → Open in browser` | Opens **Prompts → Edit** using the TUI’s agent directory. The existing TUI manager remains accessible from the same menu. |
 
-Opening the page is independent of granting access to session captures. Use **Connect browser** when access to the owning Pi session is needed. Recommendations may use sessions or reviewed imports already authorized for this workspace. Entering a view never starts a model request. The prompt workflow is **Edit → Save → optional Replay**, with only **Edit** and **Replay** in the workspace navigation.
+Opening the page is independent of granting access to session captures. Use **Connect browser** when access to the owning Pi session is needed. Recommendations may use sessions or reviewed imports already authorized for this workspace. Entering a view never starts a model request. The prompt workflow is **Edit → Save → optional Replay**. The read-only **Model templates** tab displays the packaged official Codex templates and the template last loaded by a selected connected session.
 
 | Local user action | Product behavior in both interfaces |
 | --- | --- |

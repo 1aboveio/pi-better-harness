@@ -18,7 +18,9 @@ export async function openPromptManager(dir, ui, session, toggleShare, isShared,
       candidate = state.selected;
       const pair = { base: state.active, candidate };
       const loaded = state.session.loaded === null ? "no managed block" : state.loadedRevision?.slice(0, 10) ?? "override or unknown";
-      const reload = state.loadNotice ? "\n" + state.loadNotice : "";
+      const modelPrompt = state.session.codexModelPrompt;
+      const reload = (state.loadNotice ? "\n" + state.loadNotice : "") + (modelPrompt
+        ? `\n${modelPrompt.model} | openai/codex ${modelPrompt.tag} | SHA-256 ${modelPrompt.sha256}` : "");
       const share = isShared() ? "Disconnect browser" : "Connect browser";
       const action = await ui.select(`Prompt manager | ${state.source} | Active ${state.active.slice(0, 10)} | Selected ${candidate.slice(0, 10)}\nInstalled ${state.installedRevision?.slice(0, 10) ?? state.source} | Loaded ${loaded}${reload}`, [
         "Choose revision", "Modules", "Preview", "Review changes", "Publish manually", "History and rollback",

@@ -69,7 +69,10 @@ async function generate(payload, model, ctx, signal) {
   return { text, calls, finish, requiresTurnReplay: requiresTurnReplay || ["tool_calls", "function_call"].includes(finish) };
 }
 
+import registerCodexModelPrompt from "./codex-model-prompt.mjs";
+
 export default function registerPromptTools(pi) {
+  const codexModelPrompt = registerCodexModelPrompt(pi);
   const dir = defaultAgentDir();
   registerLocalSessions(pi, dir);
   let shared;
@@ -98,12 +101,13 @@ export default function registerPromptTools(pi) {
     return {
       describe() {
         const lastUser = capture?.payload?.messages.findLast(m => m.role === "user");
-        return { name, loaded: loadedBlock(ctx), captures: capture?.reference ? [{ id: capture.id,
+        return { name, loaded: loadedBlock(ctx), codexModelPrompt: codexModelPrompt(), captures: capture?.reference ? [{ id: capture.id,
           label: typeof lastUser?.content === "string" ? lastUser.content.slice(0, 100) : "Captured user request",
           model: capture.model.provider + "/" + capture.model.id, input:lastUser?.content }] : [],
           suites: suites().map(({ id, label }) => ({ id, label })), models: models().map(([key]) => key) };
       },
       async run(args) {
+        if (args.action === "codex_session_template") return codexModelPrompt({ includeText: true });
         if (args.action === "session_plan" || args.action === "session_sample") {
           const plan = sessionPlan(ctx.sessionManager?.getSessionId?.(),task,capture);
           if (args.action === "session_plan") return plan;
@@ -223,6 +227,7 @@ export default function registerPromptTools(pi) {
     const modules = orderedModules(current);
     return { source: promptSource(dir), active: current.id, modules, bundled:modules.filter(r => r.origin === "bundled"),
       user:modules.filter(r => r.origin === "user"), composition:attribution(current),
+      codexModelPrompt: codexModelPrompt(),
       loadedDigest: loaded === undefined ? undefined : createHash("sha256").update(loaded).digest("hex"),
       activeLoaded: loaded === current.rendered,
       history: history(dir), captured: capture?.reference ? capture.id : undefined };
