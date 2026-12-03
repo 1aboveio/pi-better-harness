@@ -10,12 +10,12 @@ import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpat
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import test from "node:test";
-import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 
-import { createServerArtifact } from "../packages/pi-better-server/src/startup/artifact.ts";
+import { NODE_DISTRIBUTIONS } from "../packages/pi-better-server/scripts/private-runtime/format.ts";
+import { createServerArtifact, decodeServerArtifact } from "../packages/pi-better-server/src/startup/artifact.ts";
 import { componentPackages } from "../packages/pi-better-harness/lib/cli.mjs";
 import {
   selectPackedResult,
@@ -186,18 +186,20 @@ test("the bundled tarball loads the default extensions and shares one verified s
     const serverDir = join(modulesDir, "pi-better-server");
     mkdirSync(serverDir);
     execFileSync("tar", ["-xzf", join(workDir, server.filename), "--strip-components=1", "-C", serverDir]);
-    for (const platform of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]) {
+    assert.equal(server.version, packedManifest.dependencies["pi-better-server"]);
+    for (const platform of Object.keys(NODE_DISTRIBUTIONS)) {
       const archive = join(serverDir, "runtime-artifacts", `${platform}.gz`);
-      const sha256 = createHash("sha256").update(readFileSync(archive)).digest("hex");
+      const bytes = readFileSync(archive);
       if (platform === "linux-x64") {
         const remote = createServerArtifact({ platform, packageDir: serverDir });
-        assert.equal(remote.sha256, sha256, "remote setup builds the same artifact from the published server sources");
+        assert.ok(remote.bytes.equals(bytes), "remote setup builds the same artifact from the published server sources");
       }
       for (const consumer of ["pi-better-subagents", "pi-better-background-tasks"]) {
         const client = join(unpackedDir, "node_modules", consumer, "runtime-client");
         const manifest = JSON.parse(readFileSync(join(client, "artifacts", `${platform}.json`), "utf8"));
-        assert.equal(sha256, manifest.sha256);
-        assert.equal(manifest.build.serverVersion, packedManifest.dependencies["pi-better-server"]);
+        const { build } = decodeServerArtifact({ ...manifest, bytes });
+        assert.equal(build.platform, platform);
+        assert.equal(build.serverVersion, packedManifest.dependencies["pi-better-server"]);
         assert.equal(createRequire(join(client, "src/runtime/client.mjs")).resolve(`pi-better-server/runtime-artifacts/${platform}.gz`), realpathSync(archive));
       }
     }
@@ -324,17 +326,16 @@ test("the bundled tarball loads the default extensions and shares one verified s
         assert.ok(error.includes("https://github.com/1aboveio/pi-better-harness/issues/917"));
         assert.doesNotMatch(error, /reinstall/i);
       }
-      checkUnsupportedWindows("pi-better-subagents");
-
-      // Even if a future package includes files for #918, execution still needs release acceptance.
-      const archives = join(serverDir, "runtime-artifacts");
-      const backgroundManifests = join(consumers, "pi-better-background-tasks/runtime-client/artifacts");
-      copyFileSync(join(archives, "linux-x64.gz"), join(archives, "win32-x64.gz"));
-      copyFileSync(join(backgroundManifests, "linux-x64.json"), join(backgroundManifests, "win32-x64.json"));
+      // #918 ships a Windows artifact. Managed execution still needs release acceptance.
       checkUnsupportedWindows("pi-better-background-tasks");
 
       const consumer = "pi-better-subagents";
       const manifests = join(consumers, consumer, "runtime-client/artifacts");
+      const archives = join(serverDir, "runtime-artifacts");
+      rmSync(join(manifests, "win32-x64.json"));
+      rmSync(join(archives, "win32-x64.gz"));
+      checkUnsupportedWindows(consumer);
+
       const manifest = join(manifests, "linux-x64.json");
       const archive = join(archives, "linux-x64.gz");
       function checkBrokenInstallation(reason) {
