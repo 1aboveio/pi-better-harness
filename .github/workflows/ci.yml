@@ -193,10 +193,7 @@ jobs:
           & "$env:WINDIR\System32\OpenSSH\ssh.exe" -V
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # Scoped on purpose: the root suite still assumes POSIX shells in places
-      # (e.g. /bin/sh shebangs), so this lane proves what Windows must prove —
-      # strict types, SSH contracts, shell resolution, and log redirection —
-      # instead of failing on pre-existing POSIX-only expectations.
+      # Run the package tests that exercise native Windows contracts.
       - name: Typecheck the background-task package
         if: env.AFFECTED == 'true'
         run: npm run typecheck -w pi-better-background-tasks
@@ -217,6 +214,22 @@ jobs:
         if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
         run: npx vitest run src/process-windows.test.ts src/process-windows.integration.test.ts src/runtime-windows.test.ts src/windows-paths.test.ts
         working-directory: packages/pi-better-background-tasks
+
+      - name: Durable local background launch from a Windows workspace
+        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: packages/pi-better-background-tasks
+        run: |
+          node ../../scripts/sync-operation-coordinator.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx vitest run src/observed-waits.test.ts -t "routes spawn, status, log, wait and acknowledge through the durable host" --reporter=verbose
+
+      - name: Subagent sandbox policy and Windows launch diagnostics
+        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: packages/pi-better-subagents
+        run: |
+          node --import tsx --import ./tests/isolate-registry.mjs --test tests/permission-policy.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --import tsx --import ./tests/isolate-registry.mjs --test --test-name-pattern="refuses required confinement|launcher spawn errors|standalone client reports the missing runtime artifact" tests/launch_debris_extension.test.mjs tests/child-runtime.test.mjs tests/native-bootstrap-installed.test.mjs
 
   # Not a required check: runs the pi-better-server suite against Pi 1.x, which the workspace's Pi 0.82 cannot exercise.
   pi-1x-compat:

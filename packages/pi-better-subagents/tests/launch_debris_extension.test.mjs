@@ -21,6 +21,7 @@
  */
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { register } from "node:module";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,9 +38,9 @@ const { managedDomainPort } = await import("./managed-domain-port.mjs");
 const { default: betterSubagents } = await import("../index.ts");
 const { baseDir, listRunRecords } = await import("../registry.ts");
 
-function makeHarness() {
+function makeHarness(events) {
     const tools = new Map();
-    const pi = { registerTool: (def) => tools.set(def.name, def), on: () => {} };
+    const pi = { events, registerTool: (def) => tools.set(def.name, def), on: () => {} };
     const ctx = {
         cwd: RUNTIME,
         isIdle: () => true,
@@ -60,6 +61,25 @@ function runDirs() {
         return [];
     }
 }
+
+it("refuses required confinement before creating a run on Windows", { skip: process.platform !== "win32" }, async () => {
+    const events = new EventEmitter();
+    const profile = { enabled: true, projectFiles: "read", outsideProject: "off",
+        storedCredentials: "off", commands: true, network: false };
+    events.on("pi-better-sandbox:policy-request", () => events.emit("pi-better-sandbox:policy", {
+        state: "enabled", subagentPermissions: profile,
+    }));
+    for (const [bus, request, expected] of [
+        [undefined, { sandbox: true }, /unsupported on win32.*Pass sandbox:false/],
+        [events, {}, /unsupported on win32.*Subagents sandbox in \/sandbox settings/],
+    ]) {
+        const { tools, ctx } = makeHarness(bus);
+        await assert.rejects(tools.get("subagent_spawn").execute("confined", {
+            prompt: "check confinement", ...request,
+        }, undefined, undefined, ctx), expected);
+        assert.deepEqual(runDirs(), []);
+    }
+});
 
 describe("launch debris end to end (#623)", () => {
     it("a launch that fails after the prompt was written leaves no unreadable record", async () => {
