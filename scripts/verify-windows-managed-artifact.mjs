@@ -88,6 +88,9 @@ try {
   symlinkSync(installRoot, linked, "junction");
   await assert.rejects(stageLocalRuntime({ ...cached, installRoot: linked }), /unsafe directory/);
   assert.equal(execFileSync(runtime.node, ["--version"], { encoding: "utf8" }).trim(), version);
+  execFileSync(runtime.node, ["--input-type=module", "-e", `import {verifyWindowsService} from "./scripts/verify-windows-runtime-service.mjs";
+    await verifyWindowsService(${JSON.stringify(runtime)}, ${JSON.stringify(staging)}, ${JSON.stringify(resolve("exchange"))});`],
+    { stdio: "inherit", windowsHide: true, timeout: 100000 });
   const archive = join(runtime.root, "artifact.gz");
   chmodSync(archive, 0o600);
   writeFileSync(archive, "damaged");

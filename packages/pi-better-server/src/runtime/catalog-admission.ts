@@ -1,3 +1,4 @@
+import { isPrivateRuntimePath } from "./windows-native.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -14,8 +15,8 @@ export class CatalogAdmission {
     if (!authority || typeof authority.id !== "string" || !/^[a-f0-9-]{36}$/.test(authority.id)
       || typeof authority.secret !== "string" || !/^[a-f0-9]{64}$/.test(authority.secret)) throw new Error("catalog-authority-refused");
     const root = lstatSync(this.root), path = join(this.root, `${authority.id}.json`), file = lstatSync(path);
-    if (!root.isDirectory() || root.isSymbolicLink() || (root.mode & 0o077) !== 0 || root.uid !== process.getuid?.()
-      || !file.isFile() || file.isSymbolicLink() || (file.mode & 0o077) !== 0 || file.uid !== root.uid || file.size > 8192) throw new Error("catalog-authority-refused");
+    if (!root.isDirectory() || !isPrivateRuntimePath(this.root, root)
+      || !file.isFile() || !isPrivateRuntimePath(path, file) || file.size > 8192) throw new Error("catalog-authority-refused");
     const record = JSON.parse(readFileSync(path, "utf8"));
     const digest = createHash("sha256").update(authority.secret).digest("hex");
     if (record.version !== 1 || record.serverInstance !== this.instanceId || record.id !== authority.id || record.generation !== authority.generation

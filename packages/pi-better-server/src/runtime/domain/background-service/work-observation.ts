@@ -1,3 +1,4 @@
+import { socketPathFor } from "./shared-work-client.mjs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
@@ -111,7 +112,7 @@ function observationClient(pi: ExtensionAPI, scope: { background: boolean; cwd: 
       const { connectWorkClient } = await import(module);
       const connect = async () => {
         checkOpen();
-        const client = await connectWorkClient(join(registration.serverDir, "pi-server.sock"), root, ["runtime-background-state-v1"], {
+        const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-background-state-v1"], {
           signal: controller.signal, recover: ({ timeoutMs, signal }: { timeoutMs: number; signal: AbortSignal }) => ensure(timeoutMs, signal),
         });
         let subscribed = false;

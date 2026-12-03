@@ -2,7 +2,7 @@
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { connectWorkClient } from "./shared-work-client.mjs";
+import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
 export const TERMINAL_NAVIGATOR_RETENTION_MS = 30_000;
 let client;
 let snapshot;
@@ -182,7 +182,7 @@ async function connectObservation(current) {
     if (registration.version !== 1 || registration.agentDir !== saved.agentDir)
         throw new Error("Invalid canonical runtime registration");
     client?.close();
-    const candidate = await connectWorkClient(join(registration.serverDir, "pi-server.sock"), saved.agentDir, [], {
+    const candidate = await connectWorkClient(socketPathFor(registration.serverDir), saved.agentDir, [], {
         signal,
         recover: async ({ timeoutMs, signal }) => {
             const path = "./runtime-client/src/runtime/client.mjs";

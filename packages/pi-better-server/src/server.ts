@@ -1,5 +1,6 @@
 import { createBackgroundTools } from "./runtime/background-tools.ts";
 import { createLocalWorkClient } from "./runtime/local-client.ts";
+import { listenPrivateWindowsPipe } from "./runtime/windows-native.ts";
 import { chmodSync, existsSync, realpathSync, unlinkSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { connect, createServer, type Server, type Socket } from "node:net";
@@ -88,7 +89,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
   const releaseOwner = claimDaemonOwner(serverDir);
   let cleanupStartup = async (): Promise<void> => undefined;
   try {
-    if (existsSync(socketPath)) {
+    if (process.platform !== "win32" && existsSync(socketPath)) {
       if (await socketIsLive(socketPath)) throw new Error(`A pi-better-server is already listening on ${socketPath}`);
       unlinkSync(socketPath); // left behind by a daemon that died without cleaning up
     }
@@ -615,6 +616,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       });
     });
 
+    let closePipe: (() => Promise<void>) | undefined;
     cleanupStartup = async () => {
       await cancellations?.close();
       await (await launchInitialization?.catch(() => undefined))?.close();
@@ -624,18 +626,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       if (resultPorts.get(resultRoot) === resultPort) resultPorts.delete(resultRoot);
       await workModel?.close();
       for (const socket of sockets) socket.destroy();
-      server.close();
+      if (closePipe) await closePipe();
+      else server.close();
       await registry.shutdown();
     };
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      // Unix socket only: there is deliberately no TCP listener.
-      server.listen(socketPath, () => {
-        server.off("error", reject);
-        resolve();
-      });
+      const ready = () => { server.off("error", reject); resolve(); };
+      if (process.platform === "win32") {
+        closePipe = listenPrivateWindowsPipe(socketPath, socket => server.emit("connection", socket), error => server.emit("error", error));
+        ready();
+      } else server.listen(socketPath, ready);
     });
-    chmodSync(socketPath, 0o600);
+    if (process.platform !== "win32") chmodSync(socketPath, 0o600);
     log(`listening on ${socketPath}`);
 
     let stopped: Promise<void> | undefined;
@@ -775,7 +778,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               socket.write("", () => { clearTimeout(timeout); resolve(); });
             })));
           }
-          const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+          const closed = closePipe ? closePipe() : new Promise<void>((resolve) => server.close(() => resolve()));
           for (const socket of sockets) socket.destroy();
           await closed;
           await cancellations?.close();
@@ -787,7 +790,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           await workModel?.close();
           await registry.shutdown();
           await Promise.allSettled([...dispatches]);
-          if (existsSync(socketPath)) unlinkSync(socketPath);
+          if (process.platform !== "win32" && existsSync(socketPath)) unlinkSync(socketPath);
           const checkpoint = join(serverDir, `clean-stop-${instanceId}.tmp`);
           writeFileSync(checkpoint, JSON.stringify({ pid: process.pid, token: instanceId, reason: "clean-stop", observation: observationUnavailable ? "unavailable" : "verified", idleEvidence }), { mode: 0o600 });
           renameSync(checkpoint, join(serverDir, "clean-stop.json"));

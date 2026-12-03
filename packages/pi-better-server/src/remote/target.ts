@@ -203,7 +203,7 @@ export async function resolveTarget(options: TargetOptions): Promise<Target> {
       const result = await runner.runOnce(mux.withMux(ensure.commandSpec), undefined, 30_000);
       checkAbort();
       if (result.exitCode !== 0) throw new Error(`Server ensure on ${options.host} at ${remoteDir}: ${result.stderr.trim() || (result.timedOut ? "SSH readiness command timed out" : "launcher failed")}. ${INSTALL_GUIDANCE}`);
-      try { remoteSocket = parseReadiness(result.stdout, remoteDir).socketPath; }
+      try { remoteSocket = parseReadiness(result.stdout, remoteDir, "linux").socketPath; }
       catch (error) { throw new Error(`Server readiness on ${options.host} at ${remoteDir}: ${String(error)}`); }
     } else {
       const upgradeProgress = (stage: string, detail?: string) => {
@@ -241,7 +241,7 @@ export async function resolveTarget(options: TargetOptions): Promise<Target> {
       const outcome = parseActivationResult(activated.stdout);
       if (outcome.status === "recovery-required") throw new Error(`Runtime activation on ${options.host} at ${remoteDir} requires recovery: ${outcome.reason}`);
       if (outcome.status === "ready") {
-        const readiness = parseReadiness(JSON.stringify(outcome.readiness), remoteDir);
+        const readiness = parseReadiness(JSON.stringify(outcome.readiness), remoteDir, "linux");
         if (readiness.hello.build?.contentId !== desiredBuild.contentId) throw new Error(`Runtime activation on ${options.host}: ready daemon does not match the desired build`);
         remoteSocket = readiness.socketPath;
         upgradeProgress("ready");
@@ -252,7 +252,7 @@ export async function resolveTarget(options: TargetOptions): Promise<Target> {
         checkAbort();
         try {
           if (existing.exitCode !== 0 || existing.timedOut) throw new Error(existing.stderr.trim() || "no ready daemon");
-          remoteSocket = parseReadiness(existing.stdout, remoteDir).socketPath;
+          remoteSocket = parseReadiness(existing.stdout, remoteDir, "linux").socketPath;
         } catch (error) {
           throw new Error(`Runtime activation deferred on ${options.host} at ${remoteDir}: ${outcome.reason}. Existing daemon readiness: ${String(error)}`);
         }
@@ -269,7 +269,7 @@ export async function resolveTarget(options: TargetOptions): Promise<Target> {
       }
     }
     if (!remoteDir.startsWith("/")) throw new Error(`--remote-dir must be an absolute path on ${options.host}: ${remoteDir}`);
-    remoteSocket = socketPathFor(remoteDir);
+    remoteSocket = socketPathFor(remoteDir, "linux");
   }
 
   progress("forward");

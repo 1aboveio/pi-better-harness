@@ -6,7 +6,17 @@ import ts from "typescript";
 const root = fileURLToPath(new URL("../", import.meta.url));
 // Refresh client sources before embedding them in the fixed launch domain.
 for (const destination of ["packages/pi-better-subagents/shared-work-client.mjs", "packages/pi-better-background-tasks/src/shared-work-client.mjs"]) {
-  writeFileSync(join(root, destination), readFileSync(join(root, "packages/pi-better-server/src/runtime/work-client.mjs")));
+  writeFileSync(join(root, destination), readFileSync(join(root, "packages/pi-better-server/src/runtime/work-client.mjs"), "utf8").replace("./windows-native.ts", "./shared-windows-native.mjs"));
+}
+const windowsSource = readFileSync(join(root, "packages/pi-better-server/src/runtime/windows-native.ts"), "utf8");
+const windowsModule = ts.transpileModule(windowsSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+}).outputText;
+for (const dir of ["packages/pi-better-subagents", "packages/pi-better-background-tasks/src"]) {
+  writeFileSync(join(root, dir, "shared-windows-native.mjs"), windowsModule);
+  writeFileSync(join(root, dir, "shared-windows-native.d.mts"), ts.transpileDeclaration(windowsSource, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  }).outputText);
 }
 const target = join(root, "packages/pi-better-server/src/runtime/domain");
 mkdirSync(target, { recursive: true });
@@ -47,8 +57,6 @@ function copyLaunchDomain(source, destination) {
       `// Generated fixed launch domain from ${from.slice(root.length)}. Do not edit directly.\n${output}`);
   }
 }
-writeFileSync(join(root, "packages/pi-better-subagents/shared-work-client.mjs"), readFileSync(join(root, "packages/pi-better-server/src/runtime/work-client.mjs")));
-writeFileSync(join(root, "packages/pi-better-background-tasks/src/shared-work-client.mjs"), readFileSync(join(root, "packages/pi-better-server/src/runtime/work-client.mjs")));
 copyLaunchDomain(join(root, "packages/pi-better-subagents"), subagents);
 const scopeSource = readFileSync(join(subagents,"workspace-scope.ts"),"utf8");
 writeFileSync(join(subagents,"workspace-scope.domain.d.mts"), ts.transpileDeclaration(scopeSource, {
@@ -70,6 +78,7 @@ for (const name of ["catalog-store", "catalog-schema", "catalog-preferences", "c
 }
 const background = join(target, "background");
 mkdirSync(join(background, "supervisor"), { recursive: true });
+writeFileSync(join(background, "shared-windows-native.mjs"), windowsModule);
 mkdirSync(join(background, "shared-operation-coordinator/src"), { recursive: true });
 for (const name of ["shared-operation-coordinator/src/task-lifetime.ts", "conditions.ts", "registry.ts", "types.ts", "process.ts", "process-identity.ts", "supervisor/store.ts", "supervisor/types.ts", "supervisor/supervisor.ts", "supervisor/identity.ts", "supervisor/invocation.ts"]) {
   const source = readFileSync(join(root, "packages/pi-better-background-tasks/src", name), "utf8");
