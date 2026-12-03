@@ -94,7 +94,7 @@ Choose a new result directory for each attempt. From the operator checkout start
 npm run winvm -- exec --timeout 900 '& .\scripts\verify-windows-runtime-user.ps1 -ObservePipeIn "$env:PUBLIC\Pi VM acceptance\candidate-1\exchange"'
 ```
 
-In PowerShell on the signed-in Windows desktop run the following command.
+On the signed-in Windows desktop, open **Windows PowerShell** (5.1) from Start and run the following command. This loads the built-in Windows modules used to hash the four tarballs.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\winvm-work\source\scripts\verify-windows-vm.ps1 -Results "$env:PUBLIC\Pi VM acceptance\candidate-1"
