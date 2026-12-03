@@ -8,6 +8,7 @@ $script = Join-Path $job 'user.ps1'
 $output = Join-Path $job 'output.log'
 $registered = $false
 $stream = $null
+$seconds = [int]'__SECONDS__'
 $exitCode = 1
 New-Item -ItemType Directory -Path $job | Out-Null
 try {
@@ -21,7 +22,7 @@ try {
     $powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
     $argsLine = '/d /s /c ""{0}" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}" >> "{2}" 2>&1"' -f $powershell, $script, $output
     $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument $argsLine -WorkingDirectory '__CWD__'
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds __SECONDS__)
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds $seconds)
     Register-ScheduledTask -TaskName $name -Principal $principal -Action $action -Settings $settings | Out-Null
     $registered = $true
     Start-ScheduledTask -TaskName $name
@@ -31,7 +32,7 @@ try {
         $task = Get-ScheduledTask -TaskName $name
         $info = $task | Get-ScheduledTaskInfo
         if ($info.LastRunTime.Year -gt 2000 -and $task.State -eq 'Ready') { break }
-        if ($watch.Elapsed.TotalSeconds -ge __SECONDS__) { throw 'Windows command timed out.' }
+        if ($watch.Elapsed.TotalSeconds -ge $seconds) { throw 'Windows command timed out.' }
     } while ($true)
     if ($stream.Length -gt 65536) { throw 'Command output exceeds 64 KiB. Redirect it to a workspace file and pull it.' }
     $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)
