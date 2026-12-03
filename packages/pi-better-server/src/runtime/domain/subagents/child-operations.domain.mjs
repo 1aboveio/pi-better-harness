@@ -230,7 +230,7 @@ export function createOperationBridgeClient(config, options = {}) {
         if (connectPromise)
             return connectPromise;
         connectPromise = new Promise((resolveConnect, rejectConnect) => {
-            const next = endpoint.kind === "unix"
+            const next = endpoint.kind !== "tcp"
                 ? connect({ path: endpoint.path })
                 : connect({ host: endpoint.host, port: endpoint.port });
             let settled = false;

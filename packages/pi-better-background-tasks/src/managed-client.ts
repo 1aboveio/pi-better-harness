@@ -1,3 +1,4 @@
+import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import { socketPathFor } from "./shared-work-client.mjs";
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -32,7 +33,7 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     const directory = join(root, 'background-tool-admission');
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const stat = lstatSync(directory);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077))
+    if (!stat.isDirectory() || !isPrivateRuntimePath(directory, stat))
         throw new Error('Unsafe Background admission directory');
     const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ['runtime-background-execution-v1'], { signal });
     const id = randomUUID(), secret = randomBytes(32).toString('hex'), path = join(directory, `${id}.json`);

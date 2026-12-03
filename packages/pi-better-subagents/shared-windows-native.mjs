@@ -1,3 +1,5 @@
+import { closeSync } from "node:fs";
+import { Socket } from "node:net";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 // Private, x64-only bindings. Library resolution and DLL loading are lazy so POSIX
@@ -26,16 +28,20 @@ function loadWindowsApi() {
         close: kernel.func("int CloseHandle(void *handle)"),
         processTimes: kernel.func("int GetProcessTimes(void *process, void *created, void *exited, void *kernel, void *user)"),
         lastError: kernel.func("uint32_t GetLastError()"),
-        thread: kernel.func("void *GetCurrentThread()"),
+        makePipe: kernel.func("void *CreateNamedPipeW(str16 name, uint32_t access, uint32_t mode, uint32_t instances, uint32_t outSize, uint32_t inSize, uint32_t timeout, void *attributes)"),
+        connectPipe: kernel.func("int ConnectNamedPipe(void *pipe, void *overlapped)"),
+        event: kernel.func("void *CreateEventW(void *attributes, int manual, int initial, void *name)"),
+        wait: kernel.func("uint32_t WaitForSingleObject(void *event, uint32_t timeout)"),
+        overlappedResult: kernel.func("int GetOverlappedResult(void *pipe, void *overlapped, void *transferred, int wait)"),
+        cancel: kernel.func("int CancelIoEx(void *pipe, void *overlapped)"),
+        fileDescriptor: ffi.load(process.execPath).func("int uv_open_osfhandle(void *handle)"),
         free: kernel.func("void *LocalFree(void *block)"),
-        impersonateSelf: security.func("int ImpersonateSelf(int level)"),
-        revert: security.func("int RevertToSelf()"),
-        openToken: security.func("int OpenThreadToken(void *thread, uint32_t access, int asSelf, void *token)"),
         tokenInformation: security.func("int GetTokenInformation(void *token, int kind, void *data, uint32_t size, void *needed)"),
-        setTokenInformation: security.func("int SetTokenInformation(void *token, int kind, void *data, uint32_t size)"),
+        openProcessToken: security.func("int OpenProcessToken(void *process, uint32_t access, void *token)"),
+        fileSecurity: security.func("uint32_t GetNamedSecurityInfoW(str16 name, int kind, uint32_t info, void *owner, void *group, void *acl, void *sacl, void *descriptor)"),
+        getAce: security.func("int GetAce(void *acl, uint32_t index, void *entry)"),
         sidString: security.func("int ConvertSidToStringSidW(void *sid, void *text)"),
         descriptor: security.func("int ConvertStringSecurityDescriptorToSecurityDescriptorW(str16 text, uint32_t revision, void *descriptor, void *size)"),
-        dacl: security.func("int GetSecurityDescriptorDacl(void *descriptor, void *present, void *acl, void *defaulted)"),
         decode: ffi.decode,
     };
 }
@@ -105,40 +111,183 @@ export function ownWindowsWorkerTree() {
             os.close(job);
     }
 }
-/**
- * libuv passes null SECURITY_ATTRIBUTES when it binds the first named pipe instance.
- * Supply an owner-only default DACL for that synchronous bind. The thread uses a
- * copy of its own identity, and the dedicated token ends before returning to JS.
- */
-export function bindPrivateWindowsPipe(bind) {
+function sidString(pointer) {
+    const text = Buffer.alloc(8);
     const os = api();
-    const check = (ok, operation) => {
-        if (!ok)
-            throw new Error(`Cannot secure Windows managed pipe: ${operation} (Win32 ${os.lastError()})`);
-    };
-    const token = Buffer.alloc(8), sidText = Buffer.alloc(8), descriptor = Buffer.alloc(8);
-    check(os.impersonateSelf(2 /* SecurityImpersonation */), "ImpersonateSelf");
+    if (!pointer || !os.sidString(pointer, text))
+        throw new Error("Cannot read Windows security identifier");
     try {
-        check(os.openToken(os.thread(), 0x88 /* TOKEN_QUERY | TOKEN_ADJUST_DEFAULT */, 1, token), "OpenThreadToken");
-        const user = Buffer.alloc(256);
-        check(os.tokenInformation(token.readBigUInt64LE(), 1 /* TokenUser */, user, user.length, Buffer.alloc(4)), "GetTokenInformation");
-        check(os.sidString(user.readBigUInt64LE(), sidText), "ConvertSidToStringSid");
-        const sid = os.decode(sidText.readBigUInt64LE(), "char16_t", -1);
-        if (typeof sid !== "string" || !/^S-1-(?:\d+-)+\d+$/.test(sid))
-            throw new Error("Cannot identify current Windows user");
-        check(os.descriptor(`D:P(A;;GA;;;${sid})`, 1, descriptor, null), "ConvertStringSecurityDescriptor");
-        const acl = Buffer.alloc(8), present = Buffer.alloc(4);
-        check(os.dacl(descriptor.readBigUInt64LE(), present, acl, Buffer.alloc(4)) && present.readUInt32LE() && acl.readBigUInt64LE(), "GetSecurityDescriptorDacl");
-        check(os.setTokenInformation(token.readBigUInt64LE(), 6 /* TokenDefaultDacl */, acl, acl.length), "SetTokenInformation");
-        bind();
+        return os.decode.string16(text.readBigUInt64LE());
     }
     finally {
-        if (descriptor.readBigUInt64LE())
-            os.free(descriptor.readBigUInt64LE());
-        if (sidText.readBigUInt64LE())
-            os.free(sidText.readBigUInt64LE());
-        if (token.readBigUInt64LE())
-            os.close(token.readBigUInt64LE());
-        check(os.revert(), "RevertToSelf");
+        os.free(text.readBigUInt64LE());
     }
+}
+let currentUserSid;
+function userSid() {
+    if (currentUserSid)
+        return currentUserSid;
+    const os = api(), token = Buffer.alloc(8), user = Buffer.alloc(256);
+    if (!os.openProcessToken(os.self(), 8 /* TOKEN_QUERY */, token))
+        throw new Error("Cannot read Windows process token");
+    try {
+        if (!os.tokenInformation(token.readBigUInt64LE(), 1 /* TokenUser */, user, user.length, Buffer.alloc(4))) {
+            throw new Error("Cannot read Windows process user");
+        }
+        return currentUserSid = sidString(user.readBigUInt64LE());
+    }
+    finally {
+        os.close(token.readBigUInt64LE());
+    }
+}
+/** Admission records contain bearer secrets. Reject unrecognized ACEs and any
+ * grant outside the current user, SYSTEM or the machine administrators.
+ */
+export function isPrivateRuntimePath(path, stat) {
+    if (stat.isSymbolicLink())
+        return false;
+    if (process.platform !== "win32")
+        return stat.uid === process.getuid?.() && !(stat.mode & 0o077);
+    const os = api(), user = userSid();
+    const owner = Buffer.alloc(8), dacl = Buffer.alloc(8), descriptor = Buffer.alloc(8);
+    const trusted = (sid) => sid === user || sid === "S-1-5-18" || sid === "S-1-5-32-544";
+    // SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+    if (os.fileSecurity(path, 1, 5, owner, null, dacl, null, descriptor))
+        return false;
+    try {
+        const acl = dacl.readBigUInt64LE();
+        if (!acl || !trusted(sidString(owner.readBigUInt64LE())))
+            return false;
+        const count = os.decode.uint16(acl + 4n);
+        const entry = Buffer.alloc(8);
+        for (let index = 0; index < count; index++) {
+            if (!os.getAce(acl, index, entry))
+                return false;
+            const ace = entry.readBigUInt64LE(), type = os.decode.uint8(ace);
+            if (type === 1 /* ACCESS_DENIED_ACE */)
+                continue;
+            if (type !== 0 /* ACCESS_ALLOWED_ACE */)
+                return false;
+            const sid = sidString(ace + 8n);
+            if (sid === "S-1-3-0" && (os.decode.uint8(ace + 1n) & 8) /* inherit-only CREATOR OWNER */)
+                continue;
+            if (!trusted(sid))
+                return false;
+        }
+        return true;
+    }
+    finally {
+        os.free(descriptor.readBigUInt64LE());
+    }
+}
+/** Create each server instance with an explicit security descriptor before its
+ * name is visible. A completed connection is an ordinary Node duplex Socket.
+ */
+export function listenPrivateWindowsPipe(path, accept, onError) {
+    const os = api();
+    const descriptor = Buffer.alloc(8);
+    if (!os.descriptor(`D:P(A;;GA;;;${userSid()})`, 1, descriptor, null))
+        throw new Error("Cannot create private Windows pipe permissions");
+    const attributes = Buffer.alloc(24); // x64 SECURITY_ATTRIBUTES, non-inheritable
+    attributes.writeUInt32LE(attributes.length);
+    attributes.writeBigUInt64LE(descriptor.readBigUInt64LE(), 8);
+    let stopping = false;
+    let pending;
+    let finish;
+    const closed = new Promise(resolve => { finish = resolve; });
+    const failure = (name) => new Error(`Windows pipe ${name} failed (Win32 ${os.lastError()})`);
+    const release = () => {
+        os.free(descriptor.readBigUInt64LE());
+        finish();
+    };
+    function listen(first) {
+        // FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX and an exclusive first bind.
+        const pipe = os.makePipe(path, 0x40000003 | (first ? 0x80000 : 0), 8 /* PIPE_REJECT_REMOTE_CLIENTS */, 255, 65536, 65536, 0, attributes);
+        if (!pipe || BigInt.asIntN(64, pipe) === -1n)
+            throw failure("creation");
+        const event = os.event(null, 1, 0, null);
+        if (!event) {
+            os.close(pipe);
+            throw failure("event creation");
+        }
+        // Keep this storage alive until the kernel completes or cancels the accept.
+        const operation = Buffer.alloc(32);
+        operation.writeBigUInt64LE(event, 24);
+        pending = pipe;
+        const complete = (error) => {
+            os.close(event);
+            pending = undefined;
+            let owned = true;
+            try {
+                if (stopping) {
+                    release();
+                    return;
+                }
+                if (error)
+                    throw error;
+                // Always own a listening instance before handing off the connected one.
+                listen(false);
+                const fd = os.fileDescriptor(pipe);
+                if (fd < 0)
+                    throw failure("file descriptor adoption");
+                owned = false;
+                let socket;
+                try {
+                    socket = new Socket({ fd, readable: true, writable: true });
+                }
+                catch (cause) {
+                    closeSync(fd);
+                    throw cause;
+                }
+                accept(socket);
+            }
+            catch (cause) {
+                if (!pending) {
+                    stopping = true;
+                    release();
+                }
+                onError(cause);
+            }
+            finally {
+                if (owned)
+                    os.close(pipe);
+            }
+        };
+        if (os.connectPipe(pipe, operation)) {
+            queueMicrotask(complete);
+            return;
+        }
+        const code = os.lastError();
+        if (code === 535 /* ERROR_PIPE_CONNECTED */) {
+            queueMicrotask(complete);
+            return;
+        }
+        if (code !== 997 /* ERROR_IO_PENDING */) {
+            pending = undefined;
+            os.close(event);
+            os.close(pipe);
+            throw new Error(`Windows pipe accept failed (Win32 ${code})`);
+        }
+        os.wait.async(event, 0xffffffff, (error, result) => {
+            if (!error && result === 0 && os.overlappedResult(pipe, operation, Buffer.alloc(4), 0))
+                complete();
+            else
+                complete(error ?? failure("connection"));
+        });
+    }
+    try {
+        listen(true);
+    }
+    catch (cause) {
+        release();
+        throw cause;
+    }
+    return () => {
+        if (!stopping) {
+            stopping = true;
+            if (pending)
+                os.cancel(pending, null);
+        }
+        return closed;
+    };
 }

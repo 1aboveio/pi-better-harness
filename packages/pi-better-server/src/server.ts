@@ -1,6 +1,6 @@
 import { createBackgroundTools } from "./runtime/background-tools.ts";
 import { createLocalWorkClient } from "./runtime/local-client.ts";
-import { bindPrivateWindowsPipe } from "./runtime/windows-native.ts";
+import { listenPrivateWindowsPipe } from "./runtime/windows-native.ts";
 import { chmodSync, existsSync, realpathSync, unlinkSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { connect, createServer, type Server, type Socket } from "node:net";
@@ -616,6 +616,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       });
     });
 
+    let closePipe: (() => Promise<void>) | undefined;
     cleanupStartup = async () => {
       await cancellations?.close();
       await (await launchInitialization?.catch(() => undefined))?.close();
@@ -625,17 +626,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       if (resultPorts.get(resultRoot) === resultPort) resultPorts.delete(resultRoot);
       await workModel?.close();
       for (const socket of sockets) socket.destroy();
-      server.close();
+      if (closePipe) await closePipe();
+      else server.close();
       await registry.shutdown();
     };
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      const bind = () => server.listen(socketPath, () => {
-        server.off("error", reject);
-        resolve();
-      });
-      if (process.platform === "win32") bindPrivateWindowsPipe(bind);
-      else bind();
+      const ready = () => { server.off("error", reject); resolve(); };
+      if (process.platform === "win32") {
+        closePipe = listenPrivateWindowsPipe(socketPath, socket => server.emit("connection", socket), error => server.emit("error", error));
+        ready();
+      } else server.listen(socketPath, ready);
     });
     if (process.platform !== "win32") chmodSync(socketPath, 0o600);
     log(`listening on ${socketPath}`);
@@ -777,7 +778,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               socket.write("", () => { clearTimeout(timeout); resolve(); });
             })));
           }
-          const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+          const closed = closePipe ? closePipe() : new Promise<void>((resolve) => server.close(() => resolve()));
           for (const socket of sockets) socket.destroy();
           await closed;
           await cancellations?.close();
