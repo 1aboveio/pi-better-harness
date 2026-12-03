@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
@@ -27,6 +27,24 @@ function installed(t) {
     });
     return { root, pkg, run };
 }
+
+test("standalone client reports the missing runtime artifact and recovery action", t => {
+    const root = mkdtempSync(join(tmpdir(), "missing runtime "));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    // Exercise the generated client shipped with Subagents, with its manifest absent.
+    const client = join(root, "runtime-client");
+    cpSync(fileURLToPath(new URL("../runtime-client/", import.meta.url)), client, {
+        recursive: true, filter: path => basename(path) !== "artifacts",
+    });
+    const result = spawnSync(process.execPath, [join(client, "src/runtime/status-cli.mjs")], {
+        encoding: "utf8", env: { ...process.env, PI_CODING_AGENT_DIR: root, PI_OFFLINE: "1" },
+    });
+    const platform = `${process.platform}-${process.arch}`;
+    assert.equal(result.status, 1, result.stderr);
+    assert.ok(result.stderr.includes(`cannot read pinned artifact for ${platform}`), result.stderr);
+    assert.ok(result.stderr.includes(join(client, "artifacts", `${platform}.json`)), result.stderr);
+    assert.match(result.stderr, /reinstall the standalone package/);
+});
 
 test("installed native bootstrap loads without a TypeScript loader, including unmanaged launches", t => {
     const { run } = installed(t);

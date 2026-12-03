@@ -73,9 +73,6 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   options.signal?.throwIfAborted();
   const timeoutMs = options.timeoutMs ?? 15000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) throw new Error("Runtime timeout must be from 1 to 120000 ms");
-  if (process.platform === "win32") {
-    throw new Error("runtime-unavailable: native Windows managed-service installation is not available yet. Run Pi on a supported Linux or macOS host.");
-  }
   const platform = `${process.platform}-${process.arch}`;
   const directory = fileURLToPath(new URL("../../artifacts/", import.meta.url));
   let artifact: ServerArtifact;
@@ -86,6 +83,9 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   } catch (error) { throw new Error(`runtime-unavailable: cannot read pinned artifact for ${platform}; reinstall the standalone package. ${String(error)}`); }
   const { decodeServerArtifact } = await import("../startup/artifact.ts");
   decodeServerArtifact(artifact);
+  if (process.platform === "win32") {
+    throw new Error("runtime-unavailable: native Windows managed-service installation is not available yet. Run Pi on a supported Linux or macOS host.");
+  }
   const root = runtimeRoot(options.agentDir, options.serverDir ?? join(options.agentDir, "server"));
   const socketPath = socketPathFor(root.serverDir);
   const query = () => runtimeStatus(socketPath, root.agentDir, artifact, Math.min(timeoutMs, 2000));
