@@ -30,6 +30,19 @@ export async function startContinuationModel(artifacts: string) {
     writeFileSync(join(artifacts, `request-${key}.json`), JSON.stringify({ model: body.model, prompt }));
     const path = join(artifacts, `control-${key}.json`);
     const control = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+    if (control.holdForForegroundExit) {
+      const released = join(artifacts, `release-${key}`);
+      await new Promise<void>((resolve, reject) => {
+        const watcher = watch(artifacts, () => { if (existsSync(released)) done(); });
+        const timeout = setTimeout(() => done(new Error("Foreground never released the child")), 60000);
+        function done(error?: Error) {
+          watcher.close(); clearTimeout(timeout); response.off("close", done);
+          if (error) reject(error); else resolve();
+        }
+        response.once("close", done);
+        if (existsSync(released)) done();
+      });
+    }
     const pause = control.sleepMs;
     if (pause) await new Promise<void>(resolve => { const timer = setTimeout(() => { timers.delete(timer); resolve(); }, pause); timers.add(timer); });
     const followup = body.messages?.some((message: any) => message.role === "assistant");

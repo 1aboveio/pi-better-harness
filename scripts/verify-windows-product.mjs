@@ -22,12 +22,12 @@ const env = { ...process.env, USERPROFILE: homedir, LOCALAPPDATA: local, APPDATA
   TEMP: temp, TMP: temp, npm_config_cache: join(local, "npm-cache") };
 const sdk = ["@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"];
 function npmRun(directory, args) {
-  execFileSync(process.execPath, [npm, ...args, "--prefer-offline", "--no-audit", "--no-fund"], {
+  execFileSync(process.execPath, [npm, ...args, "--save-exact", "--prefer-offline", "--no-audit", "--no-fund"], {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
   });
 }
 function verify(directory, recover = false) {
-  for (const name of ["windows-public-tools.mjs", "subagent-offline-model.ts"]) {
+  for (const name of ["windows-public-tools.mjs", "subagent-offline-model.ts", "subagent-console.ps1"]) {
     copyFileSync(fileURLToPath(new URL(name, import.meta.url)), join(directory, name.replace(/\.ts$/, ".mts")));
   }
   execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...(recover ? ["--recover"] : [])], {
@@ -44,8 +44,10 @@ try {
     assert.equal(metadata(name).version, harness.dependencies[name]);
   }
   verify(install);
-  npmRun(install, ["ci"]);
-  verify(install, true);
+  const reinstall = join(root, "clean reinstall");
+  mkdirSync(reinstall);
+  npmRun(reinstall, ["install", ...tarballs, ...sdk]);
+  verify(reinstall, true);
 
   const upgrade = join(root, "registry upgrade");
   mkdirSync(upgrade);

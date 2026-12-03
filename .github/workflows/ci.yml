@@ -189,7 +189,7 @@ jobs:
     # output means "prove everything".
     if: always()
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     permissions:
       contents: read
     env:
@@ -221,7 +221,7 @@ jobs:
 
       - name: Run installed public managed tools under a fresh Windows user
         if: env.AFFECTED == 'true'
-        timeout-minutes: 15
+        timeout-minutes: 22
         run: ./scripts/verify-windows-runtime-user.ps1 "$env:RUNNER_TEMP/runtime-packs" -Product
 
       - name: Launch the npm-installed subagent bootstrap on Windows

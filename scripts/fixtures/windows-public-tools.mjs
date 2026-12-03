@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -69,18 +69,39 @@ try {
     const id = randomUUID(), prompt = "Return " + id, result = "Recovered " + id;
     const evidence = `result-${id}.txt`;
     writeFileSync(join(workspace, evidence), result);
-    control(prompt, { answer: result, sleepMs: 3500 });
+    control(prompt, { answer: result, holdForForegroundExit: true });
     writeFileSync(join(workspace, "tool-call-" + hash(prompt) + ".json"), JSON.stringify({
       id: randomUUID(), name: "report_assignment_result",
       arguments: { status: "complete", reason: result, evidence: [{ path: evidence, explanation: result }] },
     }));
     const started = await call("subagent_spawn", { prompt, model: "test/model", tools: "read", callback: false }, true);
     assert.ok(!started.isError && started.result.details?.runId, output(started));
+    // call() has observed the foreground process exit. Only now may its child complete.
+    writeFileSync(join(workspace, "release-" + hash(prompt)), "");
     await recover("subagent_result", { id: started.result.details.runId, all: true }, result);
     const slow = "Wait " + randomUUID();
     control(slow, { sleepMs: 90000 });
     const second = await call("subagent_spawn", { prompt: slow, model: "test/model", tools: "read", callback: false });
     assert.ok(!second.isError && second.result.details?.runId, output(second));
+    const deadline = Date.now() + 45000;
+    while (!existsSync(join(workspace, "request-" + hash(slow) + ".json"))) {
+      assert.ok(Date.now() < deadline, "second worker never reached the model");
+      await delay(100);
+    }
+    if (process.platform === "win32") {
+      const ownerPid = kind => {
+        const lock = join(agent, "server", kind + "-owner");
+        const records = readdirSync(lock);
+        assert.equal(records.length, 1);
+        return String(JSON.parse(readFileSync(join(lock, records[0]))).pid);
+      };
+      const { stdout } = await execute(join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe"),
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(install, "subagent-console.ps1"), ownerPid("guardian"), ownerPid("daemon")],
+        { env, windowsHide: true, timeout: 15000 });
+      const desktop = JSON.parse(stdout);
+      assert.ok(desktop.inputDesktop && desktop.control.visible && !desktop.bootstrap.visible && !desktop.cli.visible);
+      console.log("Managed guardian and daemon window observation", desktop);
+    }
     const stopped = await call("subagent_stop", { id: second.result.details.runId });
     assert.ok(!stopped.isError && /stop|cancel/i.test(output(stopped)), output(stopped));
     const bg = await call("bg_task_spawn", { shell: false, argv: [process.execPath, "-e", `console.log(${JSON.stringify(result)})`] });

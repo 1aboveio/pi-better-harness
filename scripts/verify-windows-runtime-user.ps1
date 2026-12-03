@@ -21,6 +21,7 @@ try {
     if ($Product) {
         Copy-Item "$PSScriptRoot/verify-windows-product.mjs" $scripts.FullName
         Copy-Item "$PSScriptRoot/fixtures/windows-public-tools.mjs" $scripts.FullName
+        Copy-Item "$PSScriptRoot/fixtures/subagent-console.ps1" $scripts.FullName
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/test/support/subagent-offline-model.ts" $scripts.FullName
         $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
         Copy-Item $npm "$root/npm" -Recurse
