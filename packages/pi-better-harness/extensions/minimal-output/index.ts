@@ -18,7 +18,7 @@ export default function minimalOutputExtension(pi: ExtensionAPI): void {
     if (value !== undefined && (value?.version !== 1 || typeof value.enabled !== "boolean")) {
       throw new Error("Invalid tool-output default in global settings.json.");
     }
-    return initialDefault = value?.enabled === true;
+    return initialDefault = value?.enabled !== false;
   }
 
   function collapseTools(ctx: ExtensionContext): void {

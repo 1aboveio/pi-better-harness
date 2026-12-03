@@ -10,20 +10,13 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/todo-harness-poster.webp">
-    <img src="docs/images/package-gallery/todo-harness.webp" width="560" alt="Pi takes a prompt, tracks two steps in a live Todo, runs the tests, and folds eight tool calls when it finishes.">
-  </picture>
+  <a href="docs/native-pi-comparison.md#standalone-todo-demo">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/todo-harness-poster.webp">
+      <img src="docs/images/package-gallery/todo-harness.webp" width="560" alt="Watch the Todo demo. Pi takes a prompt, tracks two steps, runs the tests, and folds eight tool calls.">
+    </picture>
+  </a>
 </p>
-
-<details>
-<summary>Play with controls · 12s at 1.5×</summary>
-
-https://github.com/user-attachments/assets/3fa7f73e-262c-4e1e-95af-4fb507dbae96
-
-[Open the Todo demo as an MP4](docs/images/package-gallery/todo-harness.mp4)
-
-</details>
 
 <a name="watch-native-pi-and-harness-side-by-side"></a>
 
@@ -33,7 +26,7 @@ Each recording uses the same CSV exporter project. **Native Pi** is on the left 
 
 ### Todo and tool call folding
 
-Watch the checklist go from **0/2 to 2/2** as Pi inspects the exporter and runs its tests. With `/tool-output minimal`, eight tool calls fold into one line when Pi finishes.
+Watch the checklist go from **0/2 to 2/2** as Pi inspects the exporter and runs its tests. When Pi finishes, Harness folds the eight tool calls into one line by default.
 
 https://github.com/user-attachments/assets/daf84108-38c7-4402-81f2-7a563221036f
 

@@ -10,7 +10,7 @@
 
 ## Packages and tools by task
 
-- [Fold and expand tool calls](packages/pi-better-harness/README.md#minimal-tool-output) — enable Minimal Tool Output with `/tool-output minimal`. Consecutive calls fold into a count at the end of a turn. Press Ctrl+O to inspect the original output. [Todo and tool call folding comparison](docs/native-pi-comparison.md#todo-and-tool-call-folding)
+- [Fold and expand tool calls](packages/pi-better-harness/README.md#minimal-tool-output) — consecutive tool calls fold into one row by default in interactive Pi. Choose **Normal** under **Tool output** in `/harness-settings` for full output. Press Ctrl+O to inspect the original output. [Todo and tool call folding comparison](docs/native-pi-comparison.md#todo-and-tool-call-folding)
 - [Visualize Todo progress and track acceptance criteria](packages/pi-better-harness/README.md#outcome--todo) — Harness owns Outcome & Todo. The widget shows completed, active, and pending steps. The session keeps the checklist across compaction and reload. Enable its hooks in `/harness-settings` to expose `get_todo` and `update_todo`.
 - [Run or watch a shell command](packages/pi-better-background-tasks/docs/usage.md#tools) — pi-better-background-tasks. Use `bg_task_spawn` for a long-running process or `bg_task_watch` to check a condition. Inspect status and logs after a reload with `bg_task_status` and `bg_task_log`.
 - [Continue an objective after background work finishes](packages/pi-better-goal/README.md) — pi-better-goal. Start with `/goal <objective>`, pause or resume with `/goal pause` and `/goal resume`. The agent can inspect and complete the goal with `get_goal` and `update_goal`.

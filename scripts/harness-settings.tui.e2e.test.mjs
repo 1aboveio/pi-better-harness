@@ -119,7 +119,9 @@ export default function(pi){
     wait(pane => /^> Navigator layout\s+Flat list/m.test(pane) && /Tree nests tasks under their\s+agent/.test(pane));
     tmux("resize-window", "-t", "test", "-x", "100", "-y", "32");
     select("Tool output");
-    wait(pane => /^> Tool output\s+Normal/m.test(pane));
+    wait(pane => /^> Tool output\s+Compact/m.test(pane));
+    key("Space");
+    wait(pane => /Tool output\s+Normal/.test(pane) && pane.includes("Setting saved"));
     key("Space");
     wait(pane => /Tool output\s+Compact/.test(pane) && pane.includes("Setting saved"));
     select("Tool progress animation");

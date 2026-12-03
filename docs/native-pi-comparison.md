@@ -1,6 +1,6 @@
 # Native Pi vs. Pi Better Harness
 
-Each video shows native Pi on the left and Pi Better Harness on the right. Both received the same prompt and worked on copies of the same CSV exporter.
+Each side-by-side comparison shows native Pi on the left and Pi Better Harness on the right. Both received the same prompt and worked on copies of the same CSV exporter.
 
 <a name="todo"></a><a name="tool-call-folding"></a>
 
@@ -10,7 +10,7 @@ Each video shows native Pi on the left and Pi Better Harness on the right. Both 
 
 | Native Pi | Pi Better Harness |
 | --- | --- |
-| Pi tracked the two steps in numbered chat messages. The file reads and `npm test` output stayed in separate blocks above the final answer. | The checklist advanced from 0/2 to 1/2 to 2/2. With `/tool-output minimal` enabled, the eight calls folded into one `▸ 8 tool calls` row when Pi finished. The completed checklist stayed visible. |
+| Pi tracked the two steps in numbered chat messages. The file reads and `npm test` output stayed in separate blocks above the final answer. | The checklist advanced from 0/2 to 1/2 to 2/2. The eight calls folded into one `▸ 8 tool calls` row when Pi finished. The completed checklist stayed visible. |
 
 [<img src="images/package-gallery/compare/todo-preview.png" width="600" alt="A live Todo marks the exporter tests as active.">](../README.md#todo-and-tool-call-folding)
 
@@ -53,3 +53,11 @@ All six interactive sessions used Pi 1.7.0 and the same parent model, `openai/gp
 The three 1080p60 comparisons replay the captured terminal screens in Pi’s built-in dark theme, including Pi’s own `Working` spinner. We shortened waits to line up the actions. In the background scenario, each of the three test cases waited 12 seconds so there was time to ask a question.
 
 [Read excerpts from all six sessions](images/package-gallery/compare/session-excerpts.txt) · [Native Pi CLI](https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/packages/coding-agent/README.md) · [Todo setup](../packages/pi-better-harness/docs/usage.md#outcome--todo) · [Tool output settings](../packages/pi-better-harness/README.md#minimal-tool-output) · [Subagent tools](../packages/pi-better-subagents/docs/usage.md#tools) · [Background completion](../packages/pi-better-background-tasks/docs/usage.md#completion-callbacks)
+
+## Standalone Todo demo
+
+The opening demo shows the Harness side of the Todo recording at 1.5× speed.
+
+https://github.com/user-attachments/assets/3fa7f73e-262c-4e1e-95af-4fb507dbae96
+
+[MP4 · 12s](images/package-gallery/todo-harness.mp4)
