@@ -40,15 +40,36 @@ test("a background-task edit adds sandbox, windows and extensions", () => {
   ]);
 });
 
-test("Windows exercises installed subagent launchers when their source, packaging or fixture changes", () => {
+test("Windows checks follow their packages, shared sources and generation scripts", () => {
   for (const path of [
-    "packages/pi-better-subagents/index.ts", "packages/pi-better-subagents/spawn.ts",
-    "packages/pi-better-subagents/child-runtime.mjs", "packages/pi-better-harness/extensions/subagents/index.ts",
+    "packages/ssh-core/src/index.ts",
+    "packages/pi-better-ssh/src/native-windows.test.ts",
+    "packages/operation-coordinator/src/validate.ts",
+    "packages/pi-better-subagents/index.ts",
+    "packages/pi-better-subagents/spawn.ts",
+    "packages/pi-better-subagents/child-runtime.mjs",
+    "packages/pi-better-harness/extensions/subagents/index.ts",
     "packages/pi-better-server/src/runtime/domain/subagents/spawn.domain.mjs",
-    "packages/pi-better-server/test/support/subagent-offline-model.ts", "scripts/smoke-subagent-bootstrap.mjs",
-    "scripts/fixtures/subagent-console.ps1", "scripts/fixtures/subagent-console.mjs",
-    "scripts/stage-harness-dependencies.mjs", "scripts/sync-runtime-domain.mjs", "scripts/sync-runtime-client.mjs",
+    "packages/pi-better-server/test/support/subagent-offline-model.ts",
+    "scripts/smoke-subagent-bootstrap.mjs",
+    "scripts/fixtures/subagent-console.ps1",
+    "scripts/fixtures/subagent-console.mjs",
+    "scripts/stage-harness-dependencies.mjs",
+    "scripts/sync-runtime-domain.mjs",
+    "packages/sandbox-core/index.ts",
+    "packages/task-sandbox/exec.ts",
+    "packages/pi-better-server/src/runtime/client.ts",
+    "packages/pi-better-server/src/runtime/status-cli.ts",
+    "scripts/sync-operation-coordinator.mjs",
+    "scripts/sync-runtime-client.mjs",
+    "scripts/sync-shared-sandbox-core.mjs",
+    "scripts/sync-task-sandbox.mjs",
+    "scripts/sync-shared-ssh-core.mjs",
   ]) assert.equal(selectAreas([path]).windows, true, path);
+
+  for (const path of ["packages/pi-better-server/src/remote/context.ts", "CONTRIBUTING.md"]) {
+    assert.equal(selectAreas([path]).windows, false, path);
+  }
 });
 
 test("resource measurements follow their runtime, fixtures and packaging inputs", () => {
