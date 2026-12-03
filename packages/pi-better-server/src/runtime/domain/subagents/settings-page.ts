@@ -44,7 +44,7 @@ export interface SubagentSettingsHandlers {
     discoverSkills?(): readonly DiscoveredSkill[];
     save(): { ok: boolean; message: string };
     reset(): void;
-    /** Opens the same catalog as `/agents`. The caller closes this page first. */
+    /** Opens the same catalog as `/harness-settings agents`. The caller closes this page first. */
     openAgents?(): void;
     settingsChanged?(): void;
 }
@@ -125,7 +125,7 @@ function description(kind: Row["kind"], s: SubagentSettingsSnapshot): string {
         case "none": return "Start new subagents with no skills.";
         case "explicit": return "Choose the skills new subagents will load.";
         case "choose": return "Choose the skills to load for new subagents.";
-        case "agents": return "Browse agent roles and edit their profiles in /agents.";
+        case "agents": return "Browse agent roles and edit their profiles in /harness-settings agents.";
         case "reset": return "Restore saved defaults for this session, including its workspace, limits, and skills.";
     }
 }

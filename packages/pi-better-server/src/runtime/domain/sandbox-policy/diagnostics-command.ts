@@ -19,7 +19,7 @@ export async function handleDiagnosticsCommand(argument: string, ctx: ExtensionC
         } else if (action === "export") {
             ctx.ui.notify(`Redacted sandbox diagnostics exported to ${exportDiagnostics()}. Nothing was uploaded.`, "info");
         } else {
-            ctx.ui.notify("Usage: /sandbox diagnostics [status|on|off|summary|export]", "error");
+            ctx.ui.notify("Usage: /harness-settings sandbox diagnostics [status|on|off|summary|export]", "error");
         }
     } catch {
         ctx.ui.notify("Sandbox diagnostics could not be read or saved. Collection may have a gap; enforcement is unchanged.", "error");

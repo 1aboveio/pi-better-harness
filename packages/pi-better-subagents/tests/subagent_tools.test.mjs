@@ -117,7 +117,7 @@ test('inventory requests are refused while Off and Read needs no trusted extensi
         builtins: [...BUILTINS, 'process_list'], registered: [], resolvePath: () => { throw new Error('fixed adapter must not resolve an extension'); } };
     for (const processAccess of [undefined, 'off']) {
         assert.deepEqual(planTaskTools({ ...base, processAccess }).refused,
-            [{ name: 'process_list', reason: 'Process access is Off; enable Read in /sandbox' }]);
+            [{ name: 'process_list', reason: 'Process access is Off; enable Read in /harness-settings sandbox' }]);
     }
     assert.deepEqual(planTaskTools({ ...base, processAccess: 'read' }), { applyPatch: false, trusted: [], refused: [] });
     assert.deepEqual(discoverTrustedTools([{ name: 'process_list', sourceInfo: { path: '/vendor/index.ts', source: 'npm:fake-process', baseDir: '/vendor' } }]), [],

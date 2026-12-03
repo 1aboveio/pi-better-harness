@@ -205,7 +205,7 @@ async function harness(t: TestContext) {
   await hooks.get("session_start")({}, ctx);
   t.after(() => hooks.get("session_shutdown")({}, ctx));
   const call = (n: string, input: any) => tools.get(n).execute("call", input, undefined, undefined, ctx);
-  const start = () => commands.get("dynamic-workflow").handler("", ctx);
+  const start = () => commands.get("harness-settings").handler("dynamic-workflow", ctx);
   const run = async (input: DynamicInput) => (await call("dynamic_workflow", input)).details.run as WorkflowRun;
   return { pi, ctx, hooks, entries, messages, settings, active: () => active, start, run, call, todo: async () => (await call("get_todo", {})).details.plan as WorkflowRun };
 }

@@ -83,6 +83,16 @@ const renderSchedulerContent = `// Generated from packages/render-scheduler/inde
 const stallDetectorContent = `// Generated from packages/stall-detector/index.ts. Do not edit directly.\n${readFileSync(stallDetectorSource, "utf8")}`;
 const callbackBatcherContent = `// Generated from packages/callback-batcher/index.ts. Do not edit directly.\n${readFileSync(callbackBatcherSource, "utf8")}`;
 
+// Standalone Pi packages expose the same menu without depending on the Harness bundle.
+for (const directory of ["pi-better-background-tasks/src", "pi-better-subagents", "pi-better-sandbox", "pi-better-goal/src", "pi-better-server/src", "pi-better-read-aloud/src"]) {
+  for (const name of ["commands", "menu", "registry", "page", "copy"]) {
+    const source = `packages/pi-better-harness/extensions/settings/${name}.ts`;
+    const code = readFileSync(resolve(root, source), "utf8")
+      .replace(/"\.\/(menu|registry|page|copy)\.ts"/g, '"./shared-harness-$1.ts"');
+    writeFileAtomically(resolve(root, "packages", directory, `shared-harness-${name}.ts`), `// Generated from ${source}. Do not edit directly.\n${code}`);
+  }
+}
+
 for (const target of executionPolicyTargets) {
   writeFileAtomically(resolve(root, target), `// Generated from packages/pi-better-harness/extensions/execution-policy.ts. Do not edit directly.\n${readFileSync(executionPolicySource, "utf8")}`);
 }

@@ -117,6 +117,10 @@ test("a symlinked session receives durable updates and retains its legacy origin
     assert.ok(frames.at(-1)?.snapshot.rows.some(row => row.meta.operationId === "linked" && row.meta.terminal));
     const detail = query.handle({ type: "runtime_get_snapshot", scope: { ...scope, id: taskId(1) } }) as WorkSnapshot;
     assert.equal(detail.rows[0]?.meta.operationId, "linked");
+    const other = join(root, "second");
+    mkdirSync(other);
+    store.registerOperation({ operationId: "second-workspace", taskId: taskId(2), launchToken: "second",
+      owner: { ...owner, workspace: other }, observer });
     const deadline = Date.now() + 5000;
     for (;;) {
       const history = query.handle({ type: "runtime_get_snapshot", scope: { ...scope, backgroundHistory: true } }) as WorkSnapshot;
@@ -127,6 +131,26 @@ test("a symlinked session receives durable updates and retains its legacy origin
       }
       assert.ok(Date.now() < deadline, history.reason);
       await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    const historyScope = {...scope, backgroundHistory:true, limit:1};
+    const first = model.snapshot(historyScope);
+    assert.ok(first.nextCursor);
+    rmSync(alias); symlinkSync(other, alias, "junction");
+    const next = model.snapshot({...historyScope, cursor:first.nextCursor});
+    assert.notEqual(next.backgroundIndex.page.resource, first.backgroundIndex.page.resource);
+    assert.equal(next.backgroundIndex.page.before, 0);
+    assert.deepEqual(next.rows.map(row => row.meta.operationId), ["second-workspace"]);
+    if (process.platform !== "win32") {
+      rmSync(alias); symlinkSync(alias, alias);
+      await model.reconcile();
+      assert.equal(model.snapshot(scope).status, "degraded");
+      assert.deepEqual(model.snapshot(scope).rows, []);
+      const valid = model.snapshot({...scope, cwd:workspace, id:taskId(1)});
+      assert.equal(valid.status, "ready");
+      assert.equal(valid.rows[0]?.meta.operationId, "linked");
+      rmSync(alias); symlinkSync(workspace, alias);
+      await model.reconcile();
+      assert.equal(model.snapshot(scope).status, "ready");
     }
   } finally {
     query.close(); await model.close(); store.close(); legacyRegistry.removeMeta(local);

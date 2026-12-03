@@ -102,7 +102,7 @@ function policyKey(policy: SandboxWritePolicy): string {
 /**
  * Build the guard the file operations run before every mutation.
  *
- * The launch decision is taken per mutation, so `/sandbox on` and `/sandbox off`
+ * The launch decision is taken per mutation, so `/harness-settings sandbox on` and `/harness-settings sandbox off`
  * take effect for mutations attempted after the toggle. The policy behind it is
  * compiled once and reused until the policy itself changes.
  *

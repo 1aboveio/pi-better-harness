@@ -1,3 +1,4 @@
+import { withHarnessCommands } from "../settings/commands.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { installMinimalOutputHook, loadToolPrototype, loadCompactionPrototype, loadCustomMessagePrototype, type MinimalOutputHook } from "./hook.ts";
 import type { SettingsControl } from "../settings/registry.ts";
@@ -5,7 +6,7 @@ import { readHarnessSetting, updateHarnessSetting } from "../shared-harness-sett
 
 const ENTRY = "pi-better-harness-tool-output";
 
-export default function minimalOutputExtension(pi: ExtensionAPI): void {
+function minimalOutputExtension(pi: ExtensionAPI): void {
   let hook: MinimalOutputHook | undefined;
   let enabled = false;
   let running = false;
@@ -151,7 +152,7 @@ export default function minimalOutputExtension(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       const mode = args.trim().toLowerCase();
       if (mode && mode !== "minimal" && mode !== "normal") {
-        ctx.ui.notify("Usage: /tool-output [minimal|normal]", "warning");
+        ctx.ui.notify("Usage: /harness-settings tool-output [minimal|normal]", "warning");
         return;
       }
       try { await change((mode ? mode === "minimal" : !enabled) ? "Minimal" : "Normal", ctx); }
@@ -162,3 +163,5 @@ export default function minimalOutputExtension(pi: ExtensionAPI): void {
     },
   });
 }
+
+export default withHarnessCommands(minimalOutputExtension);

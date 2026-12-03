@@ -91,7 +91,7 @@ pi -e npm:pi-better-subagents
 
 Sandboxing starts Off for fresh settings, including standalone subagents without published settings. Explicit saved profiles and session choices remain unchanged. Set `sandbox:true` for a confined launch; `sandbox:false` cannot bypass a human-enabled Subagents profile.
 
-Linux confinement requires a usable `bubblewrap` backend and Pi SDK 0.82.1 or newer. `/sandbox` controls the independent Subagents profile, which each launch freezes. Pi handles its own startup, authentication, and provider connection; task tools obey the selected file, command, and network permissions. Outside project defaults to Write: tasks write across home and temp but can remove files outside the workspace only in temp, hidden home directories, and worktree folders (Linux keeps ordinary home folders read-only instead). Confined children admit `read`, `write`, `edit`, and policy-permitted `bash` or guarded `run_application`, the guarded `apply_patch` (Codex patches that follow the file rules), and the selected extension tools with verified providers (defaults include `web_fetch` and `web_search`), which run outside the file rules. Other requested tools are reported as unavailable, with the reason. For direct applications without shell scripts, set Subagents → Sandbox On, Run applications On, Shell scripts Off, and Command time limit to 10 min in `/sandbox`, then press Ctrl+S. This is an explicit choice, not the default. New launches capture the policy; running children keep theirs. See [usage notes](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#write-sandbox) for the runtime boundary and supported configurations.
+Linux confinement requires a usable `bubblewrap` backend and Pi SDK 0.82.1 or newer. `/harness-settings sandbox` controls the independent Subagents profile, which each launch freezes. Pi handles its own startup, authentication, and provider connection; task tools obey the selected file, command, and network permissions. Outside project defaults to Write: tasks write across home and temp but can remove files outside the workspace only in temp, hidden home directories, and worktree folders (Linux keeps ordinary home folders read-only instead). Confined children admit `read`, `write`, `edit`, and policy-permitted `bash` or guarded `run_application`, the guarded `apply_patch` (Codex patches that follow the file rules), and the selected extension tools with verified providers (defaults include `web_fetch` and `web_search`), which run outside the file rules. Other requested tools are reported as unavailable, with the reason. For direct applications without shell scripts, set Subagents → Sandbox On, Run applications On, Shell scripts Off, and Command time limit to 10 min in `/harness-settings sandbox`, then press Ctrl+S. This is an explicit choice, not the default. New launches capture the policy; running children keep theirs. See [usage notes](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#write-sandbox) for the runtime boundary and supported configurations.
 
 ## Delegation Modes
 
@@ -102,7 +102,7 @@ for delegation mode, the concurrent-subagent cap (default 6), and Git workspace
 tool-wait alert (default 5 minutes) and no-progress alert (default 10 minutes)
 have separate intervals. Enter `0` to turn an alert off. Open **Skill exposure** to choose
 **Load all skills**, **Load no skills**, or **Load selected skills only**. The
-last option opens the same picker as the **Selected skills** row and `/agents`.
+last option opens the same picker as the **Selected skills** row and `/harness-settings agents`.
 It lists loaded skills by name and description. Space toggles one,
 Enter applies, and typing filters without dropping checked items. Saved paths
 missing from discovery stay visible as unavailable and survive apply. Applying an empty selection
@@ -110,7 +110,7 @@ switches to **Load no skills**. Manual Add skill path remains
 available. The Skill exposure row shows where the current skill setting comes from. The session choice controls the next launch before Ctrl+S, and
 edits persist across reloads. Ctrl+S saves delegation, workspace, timing, and skill
 settings as defaults, and Reset to defaults clears session overrides, including
-the skill list. Agents opens the same catalog as `/agents`; a definition that inherits
+the skill list. Agents opens the same catalog as `/harness-settings agents`; a definition that inherits
 skill exposure shows whether the live value comes from this session, saved
 config, or discovery, and an invalid draft is marked invalid rather than shown
 as discovery. `/subagents mode manual|adaptive|coordinator`,

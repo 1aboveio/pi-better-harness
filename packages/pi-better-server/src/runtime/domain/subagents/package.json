@@ -43,7 +43,7 @@
   },
   "scripts": {
     "pretest": "node ../../scripts/sync-shared-log-utils.mjs && node ../../scripts/sync-shared-sandbox-core.mjs && node ../../scripts/sync-task-sandbox.mjs",
-    "prepack": "node ../../scripts/sync-shared-log-utils.mjs && node ../../scripts/sync-shared-sandbox-core.mjs && node ../../scripts/sync-task-sandbox.mjs && node ../../scripts/sync-runtime-client.mjs",
+    "prepack": "node ../../scripts/sync-shared-log-utils.mjs && node ../../scripts/sync-shared-sandbox-core.mjs && node ../../scripts/sync-task-sandbox.mjs && node ../../scripts/sync-runtime-client.mjs pi-better-subagents",
     "typecheck": "tsc -p tsconfig.task-runtime.json",
     "test": "node --import tsx --import ./tests/isolate-registry.mjs --test tests/*.test.mjs",
     "pretest:shard": "npm run pretest",

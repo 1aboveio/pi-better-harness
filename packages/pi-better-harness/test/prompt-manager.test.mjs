@@ -155,7 +155,7 @@ test("settings TUI saves a module without a provider, standalone Web publishes, 
   await session.reload();
   assert.ok(session.extensionRunner.createContext().getSystemPrompt().includes("State the pending check first."));
   queue.push("History and rollback", "latest", "Close");
-  await session.prompt("/prompt-manager");
+  await session.prompt("/harness-settings prompt-manager");
   assert.deepEqual(queue, []);
   assert.deepEqual(errors, []);
   assert.deepEqual(await readFile(join(dir,"APPEND_SYSTEM.md")), original);

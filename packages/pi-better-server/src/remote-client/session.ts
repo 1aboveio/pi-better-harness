@@ -1,6 +1,7 @@
 import { posix, win32 } from "node:path";
 import { buildContextEntries, buildSessionContext, SettingsManager, type RpcSessionState } from "@earendil-works/pi-coding-agent";
 import type { DaemonClient } from "../client.ts";
+import { settingsNames } from "../shared-harness-commands.ts";
 import { remoteArgumentCompletions } from "./menu.ts";
 
 // Wire metadata and native UI objects differ between Pi 0.82 (repo types) and 1.2.
@@ -661,7 +662,7 @@ export class RemoteClientSession {
   }
 
   async prompt(text: string, options: Presentation = {}): Promise<any> {
-    if (this.reconnecting && !this.failed && !this.detached && !/^\/remote(?:\s+(?:disconnect|sessions))?\s*$/i.test(text)) throw new Error("Remote server upgrade is reconnecting; commands are paused and will not be replayed");
+    if (this.reconnecting && !this.failed && !this.detached && !/^\/(?:better-)?harness-settings(?:\s+remote(?:\s+(?:disconnect|sessions))?)?\s*$/i.test(text)) throw new Error("Remote server upgrade is reconnecting; commands are paused and will not be replayed");
     if (await this.options.onLocalCommand?.(text)) return "handled";
     this.assertConnected();
     if (options.tools || options.systemPrompt) return unsupported("Per-prompt local tools/system prompt");
@@ -806,16 +807,28 @@ export class RemoteClientSession {
   }
 
   private commands(): any[] {
-    const commands: any[] = this.cache.snapshot.commands.filter((command) => !this.options.onLocalCommand || (command.invocationName ?? command.name) !== "remote").map((command) => ({ ...copy(command), invocationName: command.invocationName ?? command.name,
-      filePath: command.sourceInfo?.path ?? `remote:/commands/${command.name}`,
-      sourceInfo: command.sourceInfo ?? { path: "remote", source: "remote", scope: "project", origin: "top-level" },
-      handler: (args: string) => this.prompt(`/${command.invocationName ?? command.name}${args ? ` ${args}` : ""}`) }));
-    if (this.options.onLocalCommand) commands.unshift({
-      name: "remote", invocationName: "remote", description: "Open remote connection options",
-      filePath: "client:/remote", sourceInfo: { path: "client", source: "client", scope: "user", origin: "top-level" },
-      getArgumentCompletions: (prefix: string) => this.options.localCommandCompletions?.(prefix) ?? remoteArgumentCompletions(prefix, true),
-      handler: (args: string) => this.prompt(`/remote${args ? ` ${args}` : ""}`),
-    });
+    const commands: any[] = this.cache.snapshot.commands
+      .filter(command => {
+        const name = command.invocationName ?? command.name;
+        return !this.options.onLocalCommand || (name !== "remote" && !settingsNames.some(alias => alias === name));
+      })
+      .map(command => ({ ...copy(command), invocationName: command.invocationName ?? command.name,
+        filePath: command.sourceInfo?.path ?? `remote:/commands/${command.name}`,
+        sourceInfo: command.sourceInfo ?? { path: "remote", source: "remote", scope: "project", origin: "top-level" },
+        handler: (args: string) => this.prompt(`/${command.invocationName ?? command.name}${args ? ` ${args}` : ""}`) }));
+    if (this.options.onLocalCommand) {
+      for (const name of settingsNames) commands.push({
+        name, invocationName: name, description: "Open Harness settings and remote sessions",
+        filePath: "client:/" + name, sourceInfo: { path: "client", source: "client", scope: "user", origin: "top-level" },
+        getArgumentCompletions: async (prefix: string) => {
+          if (!/^remote\s/.test(prefix)) return prefix !== "remote" && "remote".startsWith(prefix) ? [{ value: "remote", label: "remote" }] : null;
+          const rest = prefix.slice(7);
+          const items = await (this.options.localCommandCompletions?.(rest) ?? remoteArgumentCompletions(rest, true));
+          return items?.map(item => ({ ...item, value: "remote " + item.value })) ?? null;
+        },
+        handler: (args: string) => this.prompt(`/${name}${args ? ` ${args}` : ""}`),
+      });
+    }
     return commands;
   }
   private assertConnected(): void {

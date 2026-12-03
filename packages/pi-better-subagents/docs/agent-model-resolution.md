@@ -82,4 +82,4 @@ Persist `modelSelection` and `effortSelection` (`requested`, `actual`, `source`,
 
 `assessSelection` and `assessCatalog` attach default-launch availability to a snapshot. They do not apply invocation overrides. `schemaLaunchable` false stays `availability: "catalog-blocked"` and does not fall back to a model. A schema-valid role whose preferred model is missing can still be `launchable` when a candidate or the foreground model resolves. `capabilities` is the catalog object, not a new grant.
 
-`/agents` and `agents_catalog` can show `launchable`, `availability`, `preferredModelAvailable`, and the decision's requested/actual/source/reason beside the existing inherited-versus-override fields.
+`/harness-settings agents` and `agents_catalog` can show `launchable`, `availability`, `preferredModelAvailable`, and the decision's requested/actual/source/reason beside the existing inherited-versus-override fields.

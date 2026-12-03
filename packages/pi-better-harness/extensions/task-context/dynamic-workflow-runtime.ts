@@ -93,7 +93,7 @@ export function registerDynamicWorkflow(pi: ExtensionAPI, owner: (ctx: Extension
       let next: WorkflowRun;
       if (input.action === "define") {
         if (current && !current.evidence) throw new Error("A workflow is already active.");
-        if (mode === "off" && !pending()) throw new Error("Automatic workflows are off. Use /dynamic-workflow for this task.");
+        if (mode === "off" && !pending()) throw new Error("Automatic workflows are off. Use /harness-settings dynamic-workflow for this task.");
         if (!input.definition) throw new Error("Supply a workflow definition.");
         const goal = reconstructGoalSnapshot(ctx.sessionManager.getBranch());
         const goalId = input.definition.goalId ?? (goal?.status === "active" && goal.objective === input.definition.objective ? goal.goalId : undefined);

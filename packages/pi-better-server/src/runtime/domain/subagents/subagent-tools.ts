@@ -35,7 +35,7 @@ export function planTaskTools(options: {
     const registered = discoverTrustedTools(options.registered);
     for (const name of options.requested) {
         if (name === "process_list" && options.processAccess !== "read") {
-            plan.refused.push({ name, reason: "Process access is Off; enable Read in /sandbox" });
+            plan.refused.push({ name, reason: "Process access is Off; enable Read in /harness-settings sandbox" });
             continue;
         }
         if (options.builtins.includes(name)) continue;

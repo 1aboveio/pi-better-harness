@@ -1,5 +1,5 @@
 /**
- * The `/sandbox` slash command.
+ * The `/harness-settings sandbox` slash command.
  *
  * Sandbox state is human-only by construction: this is a slash command, and the
  * package registers no tool that can read or change it, so the model has no way
@@ -32,26 +32,26 @@ export const SANDBOX_COMMAND_DESCRIPTION =
 
 const USAGE = [
     "Usage:",
-    "  /sandbox",
-    "  /sandbox status",
-    "  /sandbox on",
-    "  /sandbox off",
-    "  /sandbox default on",
-    "  /sandbox default off",
-    "  /sandbox deny list",
-    "  /sandbox deny add <path>",
-    "  /sandbox deny remove <path>",
-    "  /sandbox deny reset",
-    "  /sandbox rules",
-    "  /sandbox diagnostics [status|on|off|summary|export]",
+    "  /harness-settings sandbox",
+    "  /harness-settings sandbox status",
+    "  /harness-settings sandbox on",
+    "  /harness-settings sandbox off",
+    "  /harness-settings sandbox default on",
+    "  /harness-settings sandbox default off",
+    "  /harness-settings sandbox deny list",
+    "  /harness-settings sandbox deny add <path>",
+    "  /harness-settings sandbox deny remove <path>",
+    "  /harness-settings sandbox deny reset",
+    "  /harness-settings sandbox rules",
+    "  /harness-settings sandbox diagnostics [status|on|off|summary|export]",
 ].join("\n");
 
 const DENY_USAGE = [
     "Usage:",
-    "  /sandbox deny list",
-    "  /sandbox deny add <path>",
-    "  /sandbox deny remove <path>",
-    "  /sandbox deny reset",
+    "  /harness-settings sandbox deny list",
+    "  /harness-settings sandbox deny add <path>",
+    "  /harness-settings sandbox deny remove <path>",
+    "  /harness-settings sandbox deny reset",
 ].join("\n");
 
 const DISABLE_TITLE = "Disable the foreground write sandbox?";
@@ -63,13 +63,13 @@ const DISABLE_MESSAGE = [
 ].join("\n");
 
 const NO_UI_REJECTION =
-    "/sandbox off needs an interactive confirmation and there is no interactive UI here, so the sandbox state is unchanged.";
+    "/harness-settings sandbox off needs an interactive confirmation and there is no interactive UI here, so the sandbox state is unchanged.";
 
 const DEFAULT_OFF_TITLE = "Keep the foreground write sandbox off by default?";
 
 const DEFAULT_OFF_MESSAGE = [
     "This session and future sessions will run foreground tools with normal host",
-    "write access until you run /sandbox on or change the persistent default.",
+    "write access until you run /harness-settings sandbox on or change the persistent default.",
     "Subagents and Background tasks keep their independent settings.",
 ].join("\n");
 
@@ -89,7 +89,7 @@ export type SandboxCommandDeps = {
     openPermissions?: (ctx: ExtensionCommandContext) => Promise<void>;
 };
 
-/** Build the `/sandbox` handler. Exported so its behaviour is directly testable. */
+/** Build the `/harness-settings sandbox` handler. Exported so its behaviour is directly testable. */
 export function createSandboxCommandHandler({
     controller,
     denyRules,
@@ -145,7 +145,7 @@ export function createSandboxCommandHandler({
         if (subcommand === "off") {
             if (controller.status().state === "inactive") {
                 ctx.ui.notify(
-                    "Foreground sandbox is already inactive by default. Use /sandbox default on to opt in persistently.",
+                    "Foreground sandbox is already inactive by default. Use /harness-settings sandbox default on to opt in persistently.",
                     "info",
                 );
                 return;
@@ -176,13 +176,13 @@ export function createSandboxCommandHandler({
         if (subcommand === "default") {
             const mode = tail[0]?.toLowerCase();
             if (mode !== "on" && mode !== "off") {
-                ctx.ui.notify("/sandbox default needs on or off.\n\n" + USAGE, "error");
+                ctx.ui.notify("/harness-settings sandbox default needs on or off.\n\n" + USAGE, "error");
                 return;
             }
             if (mode === "off") {
                 if (!ctx.hasUI) {
                     ctx.ui.notify(
-                        "/sandbox default off needs an interactive confirmation and there is no interactive UI here.",
+                        "/harness-settings sandbox default off needs an interactive confirmation and there is no interactive UI here.",
                         "error",
                     );
                     return;
@@ -221,7 +221,7 @@ export function createSandboxCommandHandler({
             return;
         }
 
-        ctx.ui.notify(`Unknown /sandbox subcommand: ${subcommand}\n\n${USAGE}`, "error");
+        ctx.ui.notify(`Unknown /harness-settings sandbox subcommand: ${subcommand}\n\n${USAGE}`, "error");
     };
 }
 
@@ -242,7 +242,7 @@ async function handleDeny(
 
     if (action === "add" || action === "remove") {
         if (argument === "") {
-            ctx.ui.notify(`/sandbox deny ${action} needs a path.\n\n${DENY_USAGE}`, "error");
+            ctx.ui.notify(`/harness-settings sandbox deny ${action} needs a path.\n\n${DENY_USAGE}`, "error");
             return;
         }
         announce(ctx, () =>
@@ -268,7 +268,7 @@ async function handleDeny(
         return;
     }
 
-    ctx.ui.notify(`Unknown /sandbox deny action: ${action}\n\n${DENY_USAGE}`, "error");
+    ctx.ui.notify(`Unknown /harness-settings sandbox deny action: ${action}\n\n${DENY_USAGE}`, "error");
 }
 
 /** Run one rule change and show either the new rule set or why it was refused. */
@@ -303,7 +303,7 @@ const COMPLETION_DESCRIPTIONS: Readonly<Record<string, string>> = {
     diagnostics: "Collect and analyze local redacted permission observations",
 };
 
-/** Argument completions for `/sandbox`, including the `deny` actions. */
+/** Argument completions for `/harness-settings sandbox`, including the `deny` actions. */
 export function sandboxArgumentCompletions(argumentPrefix: string): AutocompleteItem[] {
     const prefix = argumentPrefix.trimStart().toLowerCase();
     const denyPrefix = /^deny(\s|$)/.test(prefix) ? prefix.replace(/^deny\s*/, "") : undefined;

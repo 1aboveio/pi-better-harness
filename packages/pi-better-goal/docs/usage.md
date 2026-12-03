@@ -13,7 +13,7 @@ It ships one extension that:
 - publishes a typed activity snapshot on `pi.events`
 - adds goal-aware prompt context while background work is active, so foreground idleness is not confused with goal completion
 - sends a hidden follow-up when active background work drains to zero, including `callback:false` subagent runs
-- provides a `/better-activity` command and `get_background_activity` tool for inspection
+- provides a `/harness-settings better-activity` command and `get_background_activity` tool for inspection
 
 Goal state is stored as `pi-better-goal` custom entries in the Pi session. Existing `pi-codex-goal` entries are read for compatibility, but new state is written by this package.
 
@@ -47,7 +47,7 @@ start execution. A workflow-owned Goal keeps its coordinator and completion gate
 /goal settings conversational-resume on|off
 /goal settings pause-on-escape on|off
 /goal settings auto-run on|off
-/better-activity
+/harness-settings better-activity
 ```
 
 Model-callable tools:

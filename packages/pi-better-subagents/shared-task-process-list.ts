@@ -9,7 +9,7 @@ import { maybeBuildSandboxCommand, type SandboxWritePolicy } from "./shared-sand
 import type { TaskFileController } from "./shared-task-files.ts";
 
 export const PROCESS_LIST_TOOL = "process_list";
-export const PROCESS_ACCESS_OFF = "Sandbox: Process access is Off. Enable Read in /sandbox.";
+export const PROCESS_ACCESS_OFF = "Sandbox: Process access is Off. Enable Read in /harness-settings sandbox.";
 
 const EXECUTABLE = "/usr/bin/pgrep";
 const MAX_STDOUT = 1024 * 1024;

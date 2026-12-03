@@ -1,20 +1,46 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import ts from "typescript";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { createServerArtifact } from "../packages/pi-better-server/src/startup/artifact.ts";
-import { NODE_DISTRIBUTIONS } from "../packages/pi-better-server/scripts/private-runtime/format.ts";
-import "./sync-runtime-domain.mjs";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { tsImport } from "tsx/esm/api";
+
+const { createServerArtifact, decodeServerArchive } = await tsImport("../packages/pi-better-server/src/startup/artifact.ts", import.meta.url);
+const { NODE_DISTRIBUTIONS, digest } = await tsImport("../packages/pi-better-server/scripts/private-runtime/format.ts", import.meta.url);
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const source = join(root, "packages/pi-better-server");
-const artifacts = Object.keys(NODE_DISTRIBUTIONS).map(platform => createServerArtifact({ platform }));
-const archiveDir = join(source, "runtime-artifacts");
-mkdirSync(archiveDir, { recursive: true });
-for (const { build, bytes } of artifacts) {
-  writeFileSync(join(archiveDir, `${build.platform}.gz`), bytes);
+const localServer = join(root, "packages/pi-better-server");
+const clients = ["pi-better-subagents", "pi-better-background-tasks"];
+const selected = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url ? process.argv[2] : undefined;
+if (selected && ![...clients, "pi-better-server"].includes(selected)) throw Error("Unknown runtime package: " + selected);
+const platforms = Object.keys(NODE_DISTRIBUTIONS);
+async function buildWorkspaceArchives() {
+  await import("./sync-runtime-domain.mjs");
+  const archiveDir = join(localServer, "runtime-artifacts");
+  mkdirSync(archiveDir, {recursive:true});
+  for (const platform of platforms) {
+    writeFileSync(join(archiveDir, platform + ".gz"), createServerArtifact({platform}).bytes);
+  }
 }
-for (const name of ["pi-better-subagents", "pi-better-background-tasks"]) {
+if (!selected || selected === "pi-better-server") await buildWorkspaceArchives();
+for (const name of clients) {
+  if (selected && name !== selected) continue;
+  const client = join(root, "packages", name, "package.json");
+  const pinned = JSON.parse(readFileSync(client, "utf8")).dependencies["pi-better-server"];
+  const source = selected ? process.env.PI_RUNTIME_SERVER_PACKAGE_DIR ?? dirname(createRequire(client).resolve("pi-better-server/package.json")) : localServer;
+  const manifest = JSON.parse(readFileSync(join(source, "package.json"), "utf8"));
+  if (manifest.name !== "pi-better-server" || manifest.version !== pinned) throw Error(name + " requires pi-better-server@" + pinned);
+  // A fresh workspace has no generated archives. A supplied published package must be complete.
+  if (selected && !process.env.PI_RUNTIME_SERVER_PACKAGE_DIR && source === localServer &&
+      platforms.some(platform => !existsSync(join(source, "runtime-artifacts", platform + ".gz")))) {
+    await buildWorkspaceArchives();
+  }
+  const artifacts = platforms.map(platform => {
+    const bytes = readFileSync(join(source, "runtime-artifacts", platform + ".gz"));
+    const {build} = decodeServerArchive(bytes);
+    if (build.platform !== platform || build.serverVersion !== pinned) throw Error("Unexpected pinned Server archive for " + platform);
+    return {build, sha256:digest(bytes)};
+  });
   const target = join(root, "packages", name, "runtime-client");
   rmSync(target, { recursive: true, force: true });
   for (const path of ["src/runtime/client.ts", "src/runtime/root.ts", "src/runtime/socket.ts", "src/runtime/windows-native.ts", "src/runtime/status-cli.ts", "src/daemon-owner.ts",

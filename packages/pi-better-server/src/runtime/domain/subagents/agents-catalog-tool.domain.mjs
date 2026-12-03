@@ -1,7 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-subagents/agents-catalog-tool.ts. Do not edit directly.
 /**
  * Read-only `agents_catalog` tool. List and inspect are the only actions.
- * Creation, import, and reload stay on `/agents`, where confirmation can be
+ * Creation, import, and reload stay on `/harness-settings agents`, where confirmation can be
  * collected. This module does not write files.
  */
 import { presentCatalog, presentCatalogEntry } from "./agent-inspection.domain.mjs";
@@ -20,7 +20,7 @@ export function agentsCatalogTool(Type, deps = {}) {
             "Roles are listed by short name. Pass that name as role (role: \"developer\"). Pass a named agent by its full id (agent: \"agent.payments\").",
             "Do not treat a valid definition as launchable. definitionValid and catalogLaunchable do not select a model or start a child.",
             "A role name or instruction that says read-only is not enforcement. Unsupported execution restrictions stay blocking.",
-            "Ask the user to run /agents create or /agents import-codex for writes. Those commands confirm role, scope, and import replacement.",
+            "Ask the user to run /harness-settings agents create or /harness-settings agents import-codex for writes. Those commands confirm role, scope, and import replacement.",
             "Launch with the existing subagent_spawn or batch tool. Pass one agent or one role, not both. Two roles for one run need the user to choose one or split the work.",
             "Put an authoritative model or effort on the structured invocation. Do not rely on copying a model name into the child prompt. Explicit invocation and workflow choices override definition defaults.",
             "Each entry shows its default model@effort when set. Omit model and thinking on the spawn to use it; name one only for a stated reason.",

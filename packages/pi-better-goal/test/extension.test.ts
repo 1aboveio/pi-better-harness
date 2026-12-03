@@ -2163,8 +2163,8 @@ test("non-conversational commands leave an active goal and its continuation unto
 
   // Pi runs its built-ins (/settings, /model, /session) without an input event
   // or agent turn; extension commands likewise bypass input handlers.
-  await commands.get("better-activity")?.handler("", ctx);
-  await commands.get("workflow")?.handler("", ctx);
+  await commands.get("harness-settings")?.handler("better-activity", ctx);
+  await commands.get("harness-settings")?.handler("workflow", ctx);
   await commands.get("goal")?.handler("", ctx);
   assert.equal(latestGoal(entries)?.status, "active");
 
@@ -2347,9 +2347,9 @@ test("automatic continuation off cancels pending idle and drain wakes but preser
       assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 1);
       if (kind === "drain") {
         active = true;
-        await h.commands.get("better-activity")?.handler("", h.ctx);
+        await h.commands.get("harness-settings")?.handler("better-activity", h.ctx);
         active = false;
-        await h.commands.get("better-activity")?.handler("", h.ctx);
+        await h.commands.get("harness-settings")?.handler("better-activity", h.ctx);
         assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 0);
       }
       const before = h.messages.length;
@@ -2362,9 +2362,9 @@ test("automatic continuation off cancels pending idle and drain wakes but preser
       await settleNetworkFailure(h);
       await settleNetworkFailure(h);
       active = true;
-      await h.commands.get("better-activity")?.handler("", h.ctx);
+      await h.commands.get("harness-settings")?.handler("better-activity", h.ctx);
       active = false;
-      await h.commands.get("better-activity")?.handler("", h.ctx);
+      await h.commands.get("harness-settings")?.handler("better-activity", h.ctx);
       assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 0, "disabled wakes still observe background progress");
       subtest.mock.timers.tick(120_000);
       await flushPromises();

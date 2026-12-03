@@ -92,11 +92,19 @@ function connections(dir, id) {
     catch (e) { if (e.code !== "ENOENT") throw e; return []; }
   });
 }
-export async function startPromptWeb(dir) {
+export async function startPromptWeb(dir, catalogContext) {
   const inventory = hostInventories(dir);
   const authenticate = mcpAuthenticator(dir);
   return listen(async args => {
     if (args.action === "mcp_authenticate") return authenticate(args.server);
+    if (args.action === "save_personal_defaults" || (args.action === "host_inventory" && args.inventory === "catalog")) {
+      const ctx = catalogContext?.();
+      if (ctx) {
+        const { personalCatalogEditor, savePersonalDefaults } = await import("./console-catalog.mjs");
+        return args.action === "save_personal_defaults" ? savePersonalDefaults(dir, ctx, args) : personalCatalogEditor(dir, ctx);
+      }
+      if (args.action === "save_personal_defaults") throw Error("Open the agent editor from the Agents tab in Pi.");
+    }
     if (args.action === "host_inventory") return inventory(args.inventory);
     if (args.action === "codex_template_catalog") return { ...codexTemplateCatalog(), sessions: connections(dir).map(({id, name}) => ({id, name})) };
     if (args.action === "host_prompt_state") return {...await managerAction(dir,{...args,action:"state"},null),agentDir:dir};
