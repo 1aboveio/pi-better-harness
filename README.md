@@ -1,16 +1,35 @@
 # Pi Better Harness
 
-Give [Pi](https://pi.dev) a live checklist and keep coding while it reviews a change or runs your tests. The results come back to the same conversation.
+See what [Pi](https://pi.dev) is working on and keep using the prompt while tests run or a second Pi reviews your code.
 
-[Quick start](#try-it) · [Compare Pi extensions](docs/extension-comparison.md) · [Feature index for agents](llms.txt)
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/todo-harness-poster.webp">
+    <img src="docs/images/package-gallery/todo-harness.webp" width="560" alt="Pi takes a prompt, tracks two steps in a live Todo, runs the tests, and folds eight tool calls when it finishes.">
+  </picture>
+</p>
 
-## Watch native Pi and Harness side by side
+<details>
+<summary>Play the Todo demo with controls · 18s</summary>
 
-Each preview plays the same recording as the 1080p player below it, from prompt to result. Native Pi is on the left and Harness is on the right.
+https://github.com/user-attachments/assets/3a6efa3d-4918-4e32-8cff-597bcff6fb7e
+
+[MP4 file](docs/images/package-gallery/todo-harness.mp4)
+
+</details>
+
+<a name="watch-native-pi-and-harness-side-by-side"></a>
+
+## Core features
+
+The three recordings below follow the same CSV exporter project. In each, native Pi is on the left and Pi Better Harness is on the right.
 
 ### Todo and tool call folding
 
-Native Pi lists the two steps in chat. Harness checks them off as they finish, then folds eight tool calls into a single line.
+A live checklist shows which step Pi is on. Watch it advance from 0/2 to 2/2 as Pi inspects the exporter and runs its tests. With `/tool-output minimal`, the eight tool calls fold into one line when Pi finishes.
+
+<details>
+<summary>Compare with native Pi · 18s</summary>
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/compare/todo-poster.webp">
@@ -18,7 +37,7 @@ Native Pi lists the two steps in chat. Harness checks them off as they finish, t
 </picture>
 
 <details>
-<summary>Play the Todo comparison in 1080p · 18s</summary>
+<summary>Play in 1080p with controls</summary>
 
 https://github.com/user-attachments/assets/daf84108-38c7-4402-81f2-7a563221036f
 
@@ -26,9 +45,14 @@ https://github.com/user-attachments/assets/daf84108-38c7-4402-81f2-7a563221036f
 
 </details>
 
+</details>
+
 ### Subagents
 
-The native session waits for a second Pi to finish a code review. With Harness, the prompt is ready while `reviewer-1` works. Its findings arrive in the same chat.
+Send a code review to a second Pi. The main session returns to the prompt while the reviewer checks how the exporter handles commas. Its findings come back to the same conversation.
+
+<details>
+<summary>Compare with native Pi · 21s</summary>
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/compare/subagent-poster.webp">
@@ -36,7 +60,7 @@ The native session waits for a second Pi to finish a code review. With Harness, 
 </picture>
 
 <details>
-<summary>Play the subagent comparison in 1080p · 21s</summary>
+<summary>Play in 1080p with controls</summary>
 
 https://github.com/user-attachments/assets/c00b4ac0-9070-4831-b3de-b22c1b626bba
 
@@ -44,9 +68,14 @@ https://github.com/user-attachments/assets/c00b4ac0-9070-4831-b3de-b22c1b626bba
 
 </details>
 
+</details>
+
 ### Background tasks
 
-Both sessions answer a question while `npm test` runs. Harness also shows the job’s elapsed time and reports that all three tests passed without a follow-up prompt.
+Ask Pi a question while `npm test` runs. The task row shows how long the tests have been running, and Pi reports all three passed when they finish. An active Goal can use that result to check its acceptance criteria.
+
+<details>
+<summary>Compare with native Pi · 37s</summary>
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/compare/background-task-poster.webp">
@@ -54,7 +83,7 @@ Both sessions answer a question while `npm test` runs. Harness also shows the jo
 </picture>
 
 <details>
-<summary>Play the background task comparison in 1080p · 37s</summary>
+<summary>Play in 1080p with controls</summary>
 
 https://github.com/user-attachments/assets/44f54db3-6573-4859-8c30-ee8573c3d6a8
 
@@ -62,23 +91,32 @@ https://github.com/user-attachments/assets/44f54db3-6573-4859-8c30-ee8573c3d6a8
 
 </details>
 
-[Recording setup and session excerpts](docs/native-pi-comparison.md)
+</details>
 
-## Try it
+<a name="try-it"></a>
 
-With Pi installed, run these commands in your terminal.
+## Installation
+
+With Pi installed, run these commands in your project.
 
 ```sh
 npx pi-better-harness install
 pi
 ```
 
-Enable **Outcome & Todo hooks** in `/harness-settings` so Pi can update the checklist. In a project with tests, give it a Goal that can check the results when the job finishes.
+In a project with tests, try this prompt.
 
 ```text
-/goal Check this change. Track the steps in a Todo, run the tests in the background, and report any failures.
+Run npm test in the background. Tell me when it starts so I can ask a question.
 ```
 
-[Installation options](packages/pi-better-harness/docs/usage.md#install) · [Development](docs/development-and-release.md#development) · [Architecture decisions](docs/adr/README.md) · [License](LICENSE)
+[Installation options](packages/pi-better-harness/docs/usage.md#install) · [Todo setup](packages/pi-better-harness/docs/usage.md#outcome--todo)
+
+## Resources
+
+- [Compare Pi extensions](docs/extension-comparison.md) by task tracking, background jobs, goal continuation, and code review.
+- [Feature index for agents](llms.txt) lists the packages, tools, and slash commands for each task.
+- [Recording notes and session excerpts](docs/native-pi-comparison.md) explain how we ran each comparison.
+- [Development](docs/development-and-release.md#development) · [Architecture decisions](docs/adr/README.md) · [License](LICENSE)
 
 <!-- Document new features in the owning package and link them from llms.txt so this page stays a quick first run. -->
