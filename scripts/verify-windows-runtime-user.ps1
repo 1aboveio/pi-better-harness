@@ -13,9 +13,28 @@ try {
     Copy-Item "$PSScriptRoot/../packages/pi-better-harness/package.json" "$root/packages/pi-better-harness"
     Copy-Item $Packs "$root/packs" -Recurse
     Copy-Item (Get-Command node.exe).Source "$root/node.exe"
+    Copy-Item "$PSScriptRoot/verify-windows-runtime-service.mjs" $scripts.FullName
+    $exchange = New-Item -ItemType Directory -Path "$root/exchange"
+    icacls.exe $exchange.FullName /grant ("*{0}:(OI)(CI)M" -f $user.SID.Value) | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not create the test rendezvous.' }
     $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
-    $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
+    $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -PassThru `
         -ArgumentList 'scripts/verify-windows-managed-artifact.mjs','packs' -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+    $deadline = (Get-Date).AddMinutes(7)
+    while (!$child.HasExited -and !(Test-Path "$exchange/pipe.txt") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    if (Test-Path "$exchange/pipe.txt") {
+        $endpoint = [IO.File]::ReadAllText("$exchange/pipe.txt")
+        if ($endpoint -notmatch '^\\\\\.\\pipe\\pi-better-server-[a-f0-9]{64}$') { throw 'Unexpected pipe path.' }
+        $pipeName = $endpoint.Substring(9)
+        foreach ($direction in @('InOut','In')) {
+            $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, $direction)
+            try { $pipe.Connect(3000); throw "Cross-user $direction pipe access was granted." }
+            catch [UnauthorizedAccessException] { Write-Host "Windows denied $direction pipe access from the runner account." }
+            finally { $pipe.Dispose() }
+        }
+        New-Item -ItemType File -Path "$exchange/denied" | Out-Null
+    }
+    if (!$child.WaitForExit(90000)) { throw 'Windows service verification timed out.' }
     Get-Content "$root/out.log"
     Get-Content "$root/err.log"
     if ($child.ExitCode -ne 0) { throw "Ordinary-user Windows runtime test exited $($child.ExitCode)." }

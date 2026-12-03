@@ -7,7 +7,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { currentSandboxPermissions } from "./permission-policy.domain.mjs";
 import { ownerBindingFromContext, getWorkerOperationService, resolveProductionSchemas, DEFAULT_WORKER_BRIDGE_TOOLS } from "./worker-waits.domain.mjs";
 import { processStartToken } from "./registry.domain.mjs";
-import { connectWorkClient } from "./shared-work-client.mjs";
+import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
 import { catalogHostAuthority } from "./catalog-host-admission.domain.mjs";
 import { openSharedCatalog, waitForCatalogSetup } from "./shared-catalog.domain.mjs";
 import { SANDBOX_POLICY_CHANNEL } from "./permission-policy.domain.mjs";
@@ -31,7 +31,7 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal) {
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077))
         throw new Error("Unsafe launch admission directory");
-    const client = await connectWorkClient(join(registration.serverDir, "pi-server.sock"), root, ["runtime-subagent-launch-v1"], { signal });
+    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-subagent-launch-v1"], { signal });
     const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(directory, `${id}.json`);
     let unsubscribe;
     let dispatched = false;
@@ -49,7 +49,7 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal) {
     try {
         signal?.throwIfAborted();
         const hello = await client.ready;
-        const catalogAuthority = await waitForCatalogSetup(catalogHostAuthority(root, ctx.cwd, join(registration.serverDir, "pi-server.sock")), signal);
+        const catalogAuthority = await waitForCatalogSetup(catalogHostAuthority(root, ctx.cwd, socketPathFor(registration.serverDir)), signal);
         signal?.throwIfAborted();
         const owner = ownerBindingFromContext(ctx);
         if (!owner.sessionId)

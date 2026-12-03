@@ -269,7 +269,7 @@ export async function resolveTarget(options: TargetOptions): Promise<Target> {
       }
     }
     if (!remoteDir.startsWith("/")) throw new Error(`--remote-dir must be an absolute path on ${options.host}: ${remoteDir}`);
-    remoteSocket = socketPathFor(remoteDir);
+    remoteSocket = socketPathFor(remoteDir, "linux");
   }
 
   progress("forward");

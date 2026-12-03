@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 
+import { windowsProcessStart } from "./runtime/windows-native.ts";
+
 export interface DaemonOwnerIdentity {
   pid: number;
   token: string;
@@ -91,6 +93,7 @@ function validateOwner(previous: Owner, name: string, lock: string): void {
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
 function processIdentity(pid: number): Pick<Owner, "boot" | "start"> & { state?: string } {
+  if (process.platform === "win32") return { start: windowsProcessStart(pid) };
   if (process.platform === "darwin") {
     try {
       const start = execFileSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" }, timeout: 1000 }).trim();
@@ -120,6 +123,7 @@ function alive(owner: Owner): boolean {
 export function claimDaemonOwner(serverDir: string, lockName = "daemon-owner", stagingDir = serverDir): () => void {
   const token = randomUUID();
   const owner = currentOwnerIdentity(token);
+  if (process.platform === "win32" && !owner.start) throw new Error("Cannot verify Windows daemon creation time");
   const lock = join(serverDir, lockName);
   const candidate = join(stagingDir, `.${lockName}-${token}`);
   const name = `owner-${token}.json`;
@@ -142,7 +146,8 @@ export function claimDaemonOwner(serverDir: string, lockName = "daemon-owner", s
           released = true;
         };
       } catch (error) {
-        if (!["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "EEXIST" && code !== "ENOTEMPTY" && !(process.platform === "win32" && code === "EPERM")) throw error;
       }
       let names: string[];
       try { names = readdirSync(lock); }

@@ -1,4 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/work-observation.ts. Do not edit directly.
+import { socketPathFor } from "./shared-work-client.mjs";
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -131,7 +132,7 @@ function observationClient(pi, scope) {
             const { connectWorkClient } = await import(module);
             const connect = async () => {
                 checkOpen();
-                const client = await connectWorkClient(join(registration.serverDir, "pi-server.sock"), root, ["runtime-background-state-v1"], {
+                const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-background-state-v1"], {
                     signal: controller.signal, recover: ({ timeoutMs, signal }) => ensure(timeoutMs, signal),
                 });
                 let subscribed = false;

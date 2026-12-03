@@ -1,3 +1,4 @@
+import { socketPathFor } from "./shared-work-client.mjs";
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.ts";
 import { getObservedWaitHost, registerObservedWaitClient } from "./observed-wait-client.js";
 export { getObservedWaitHost, registerObservedWaitClient } from "./observed-wait-client.js";
@@ -1725,7 +1726,7 @@ export class ObservedWaitHost {
     if (registration.agentDir !== root || registration.version !== 1) throw new Error("not_accepted: invalid canonical runtime registration");
     const module = "./shared-work-client.mjs";
     const { WorkClient } = await import(module);
-    const client = new WorkClient(join(registration.serverDir, "pi-server.sock"), root, ["runtime-cancellation-v1"]);
+    const client = new WorkClient(socketPathFor(registration.serverDir), root, ["runtime-cancellation-v1"]);
     let submitted = false;
     try {
       await client.ready;
@@ -2282,7 +2283,7 @@ export class ObservedWaitHost {
     const connect = async () => {
       const registration = JSON.parse(readFileSync(join(root, "server-registration-v1.json"), "utf8"));
       if (registration.version !== 1 || registration.agentDir !== root) throw new Error("Invalid canonical runtime registration");
-      const connection = new WorkClient(join(registration.serverDir, "pi-server.sock"), root, ["runtime-result-supervision-v1"]);
+      const connection = new WorkClient(socketPathFor(registration.serverDir), root, ["runtime-result-supervision-v1"]);
       try { await connection.ready; return connection; }
       catch (error) { connection.close(); throw error; }
     };

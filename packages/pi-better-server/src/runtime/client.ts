@@ -100,7 +100,7 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   try {
     const env = { ...process.env, PI_SERVER_DIR: root.serverDir, PI_CODING_AGENT_DIR: root.agentDir, PI_SERVER_AGENT: "pi" };
     for (const key of ["NODE_OPTIONS", "PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT"]) delete (env as NodeJS.ProcessEnv)[key];
-    const child = spawn(runtime.node, [runtime.entrypoint, "--agent", "pi"], { cwd: root.serverDir, env, detached: true, stdio: ["ignore", fd, fd] });
+    const child = spawn(runtime.node, [runtime.entrypoint, "--agent", "pi"], { cwd: root.serverDir, env, detached: true, windowsHide: true, stdio: ["ignore", fd, fd] });
     child.on("error", () => undefined); child.unref();
   } finally { closeSync(fd); }
   const deadline = Date.now() + timeoutMs;
