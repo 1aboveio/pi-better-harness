@@ -72,7 +72,7 @@ test("artifact rejects symlink source and corrupt compressed data", (t) => {
 test("artifact rejects traversal, duplicate paths, exclusions, collisions, and oversized decoded tables", (t) => {
   const packageDir = fixture(t);
   const artifact = createServerArtifact({ platform: "linux-x64", packageDir });
-  for (const path of ["../escape", "/absolute", "src/../../escape", "src/node_modules/x", "src/.env.local", "src/settings.json", "src\\escape", "src/cli.ts", "src"]) {
+  for (const path of ["../escape", "/absolute", "src/../../escape", "src/node_modules/x", "src/.env.local", "src/settings.json", "src\\escape", "src/cli.ts", "src/CLI.ts", "src/a:b", "src/NUL.txt", "src/file.", "src"]) {
     const payload = decodeServerArtifact(artifact);
     payload.files.push({ path, data: "eA==" });
     const bytes = gzipSync(JSON.stringify(payload));

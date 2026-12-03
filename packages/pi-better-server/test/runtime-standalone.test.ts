@@ -34,10 +34,16 @@ test("packed standalone packages use one pinned socket runtime, including cached
   delete env.PI_SERVER_COMMAND; delete env.PI_SERVER_LAUNCHER;
   const downloadTrace = join(evidence, "node-downloads");
   if (env.PI_TEST_NODE_ARCHIVE) {
-    const tools = join(evidence, "tools"); mkdirSync(tools);
-    // Only the external download is substituted; the installer authenticates the official archive.
-    writeFileSync(join(tools, "curl"), `#!/bin/sh\nprintf 'download\\n' >> "$PI_TEST_DOWNLOAD_TRACE"\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = -o ]; then shift; cp "$PI_TEST_NODE_ARCHIVE" "$1"; exit $?; fi\n  shift\ndone\nexit 1\n`, { mode: 0o700 });
-    env.PATH = `${tools}:${env.PATH}`; env.PI_TEST_DOWNLOAD_TRACE = downloadTrace;
+    const preload = join(evidence, "pinned-download.mjs");
+    writeFileSync(preload, `
+      import { appendFileSync, readFileSync } from "node:fs";
+      const fetch = globalThis.fetch;
+      globalThis.fetch = (url, options) => {
+        if (!String(url).startsWith("https://nodejs.org/dist/")) return fetch(url, options);
+        appendFileSync(${JSON.stringify(downloadTrace)}, "download\\n");
+        return Promise.resolve(new Response(readFileSync(process.env.PI_TEST_NODE_ARCHIVE)));
+      };`);
+    env.NODE_OPTIONS = [env.NODE_OPTIONS, "--import", pathToFileURL(preload).href].filter(Boolean).join(" ");
   }
   const stop = async () => {
     const owner = inspectDaemonOwner(serverDir);

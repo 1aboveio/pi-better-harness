@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, chmodSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { gunzipSync } from "node:zlib";
 import { setTimeout as delay } from "node:timers/promises";
-import { digest, stable, validatePayload, validateStaged } from "./format.ts";
+import { digest, nodeDistribution, stable, validatePayload, validateStaged } from "./format.ts";
 
 const [work, installRoot, expectedSha, mode, expectedBuildId] = process.argv.slice(2) as [string, string, string, string, string | undefined];
 let lock: string | undefined;
@@ -27,7 +27,8 @@ function inventory(root: string): Record<string, string> {
       const stat = lstatSync(full);
       if (stat.isSymbolicLink()) {
         const target = realpathSync(full);
-        if (!target.startsWith(`${realpathSync(root)}/`)) throw new Error(`corrupt cache: symlink escape ${rel}`);
+        const relTarget = relative(realpathSync(root), target);
+        if (relTarget === ".." || relTarget.startsWith(`..${sep}`) || isAbsolute(relTarget)) throw new Error(`corrupt cache: symlink escape ${rel}`);
         result[rel] = `link:${readlinkSync(full)}`;
       } else if (stat.isDirectory()) visit(rel);
       else if (stat.isFile()) result[rel] = `${stat.mode & 0o111}:${digest(readFileSync(full))}`;
@@ -91,7 +92,8 @@ try {
     }
   }
   writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, work }), { flag: "wx", mode: 0o600 });
-  const runtime = validateStaged({ format: 1, build: payload.build, root: finalRoot, node: join(finalRoot, "node/bin/node"), entrypoint: join(finalRoot, "src/cli.ts"), manifestPath: join(finalRoot, "runtime.json"), installRoot });
+  const distribution = nodeDistribution(payload.build.platform);
+  const runtime = validateStaged({ format: 1, build: payload.build, root: finalRoot, node: join(finalRoot, distribution.nodePath), entrypoint: join(finalRoot, "src/cli.ts"), manifestPath: join(finalRoot, "runtime.json"), installRoot });
   const release = lstatSync(finalRoot, { throwIfNoEntry: false });
   if (release) {
     if (release.isSymbolicLink()) throw new Error("corrupt cache: release symlink");
@@ -121,13 +123,14 @@ try {
     for (const file of ["package.json", "package-lock.json"]) cpSync(join(candidate, "scripts/private-runtime", file), join(deps, file));
     const home = join(work, "home");
     plainDirectory(home); plainDirectory(join(home, "agent"));
-    const env = { HOME: home, PATH: `${join(candidate, "node/bin") }:/usr/bin:/bin`, PI_CODING_AGENT_DIR: join(home, "agent"), PI_SERVER_DIR: join(home, "server"), npm_config_userconfig: join(home, "npmrc"), npm_config_globalconfig: join(home, "global-npmrc"), npm_config_cache: join(work, "npm-cache"), npm_config_registry: "https://registry.npmjs.org", npm_config_update_notifier: "false" };
+    const node = join(candidate, distribution.nodePath);
+    const npm = join(candidate, distribution.npmPath);
+    const system = process.platform === "win32" ? { SystemRoot: process.env.SystemRoot, USERPROFILE: home, TEMP: home, TMP: home } : {};
+    const env = { ...system, HOME: home, PATH: [dirname(node), ...(process.platform === "win32" ? [] : ["/usr/bin", "/bin"])].join(delimiter), PI_CODING_AGENT_DIR: join(home, "agent"), PI_SERVER_DIR: join(home, "server"), npm_config_userconfig: join(home, "npmrc"), npm_config_globalconfig: join(home, "global-npmrc"), npm_config_cache: join(work, "npm-cache"), npm_config_registry: "https://registry.npmjs.org", npm_config_update_notifier: "false" };
     writeFileSync(env.npm_config_userconfig, ""); writeFileSync(env.npm_config_globalconfig, "");
-    const node = join(candidate, "node/bin/node");
-    const npm = join(candidate, "node/lib/node_modules/npm/bin/npm-cli.js");
     function npmRun(args: string[]) {
       cancelled();
-      const child = spawnSync(node, [npm, ...args, "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: deps, env, encoding: "utf8", timeout: 240_000, maxBuffer: 4 * 1024 * 1024 });
+      const child = spawnSync(node, [npm, ...args, "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: deps, env, windowsHide: true, encoding: "utf8", timeout: 240_000, maxBuffer: 4 * 1024 * 1024 });
       cancelled();
       return child;
     }
@@ -147,7 +150,7 @@ try {
       renameSync(join(deps, "node_modules"), join(candidate, "node_modules"));
       writeFileSync(join(candidate, "managed-build.json"), stable(payload.build));
       writeFileSync(join(candidate, "runtime.json"), stable(runtime));
-      const check = spawnSync(node, ["--input-type=module", "-e", `const sdk = await import('@earendil-works/pi-coding-agent'); if (sdk.VERSION !== ${JSON.stringify(payload.build.piSdkVersion)}) throw new Error('SDK version mismatch'); await import('./src/server.ts');`], { cwd: candidate, env, encoding: "utf8", timeout: 60_000, maxBuffer: 1024 * 1024 });
+      const check = spawnSync(node, ["--input-type=module", "-e", `const sdk = await import('@earendil-works/pi-coding-agent'); if (sdk.VERSION !== ${JSON.stringify(payload.build.piSdkVersion)}) throw new Error('SDK version mismatch'); await import('./src/server.ts');`], { cwd: candidate, env, windowsHide: true, encoding: "utf8", timeout: 60_000, maxBuffer: 1024 * 1024 });
       if (check.status !== 0) throw new Error(`isolated import/version check: ${check.error ?? check.stderr}`);
       cancelled();
       seal(candidate);
@@ -170,6 +173,6 @@ try {
   if (acquired && lock) rmSync(lock, { recursive: true, force: true });
   if (ownsWork) {
     rmSync(join(work, "installer.pid"), { force: true });
-    if (existsSync(join(work, "cancel"))) removeOwned(work);
+    if (existsSync(join(work, "cancel")) && process.argv[7] !== "--caller-cleans") removeOwned(work);
   }
 }
