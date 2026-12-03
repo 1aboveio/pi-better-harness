@@ -306,14 +306,14 @@ test("the bundled tarball loads the default extensions and shares one verified s
     await t.test("managed runtime clients distinguish an unsupported host from a broken installation before startup", () => {
       const agentDir = join(workDir, "runtime-agent");
       const consumers = join(unpackedDir, "node_modules");
-      function startupError(consumer, os) {
+      function startupError(consumer, os, arch = "x64") {
         const cli = join(consumers, consumer, "runtime-client/src/runtime/status-cli.mjs");
         const probe = `
           Object.defineProperty(process, "platform", { value: process.argv[1] });
-          Object.defineProperty(process, "arch", { value: "x64" });
+          Object.defineProperty(process, "arch", { value: process.argv[3] });
           await import(process.argv[2]);
         `;
-        const result = spawnSync(process.execPath, ["--input-type=module", "-e", probe, os, pathToFileURL(cli).href], {
+        const result = spawnSync(process.execPath, ["--input-type=module", "-e", probe, os, pathToFileURL(cli).href, arch], {
           encoding: "utf8", env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" },
         });
         assert.equal(result.status, 1, result.stderr);
@@ -321,12 +321,12 @@ test("the bundled tarball loads the default extensions and shares one verified s
         return result.stderr;
       }
       function checkUnsupportedWindows(consumer) {
-        const error = startupError(consumer, "win32");
-        assert.match(error, /managed Subagents and Background Tasks on win32-x64/);
+        const error = startupError(consumer, "win32", "arm64");
+        assert.match(error, /managed Subagents and Background Tasks on win32-arm64/);
         assert.ok(error.includes("https://github.com/1aboveio/pi-better-harness/issues/917"));
         assert.doesNotMatch(error, /reinstall/i);
       }
-      // #918 ships a Windows artifact. Managed execution still needs release acceptance.
+      // Windows ARM64 remains unsupported, irrespective of the installed x64 artifact.
       checkUnsupportedWindows("pi-better-background-tasks");
 
       const consumer = "pi-better-subagents";
@@ -334,6 +334,7 @@ test("the bundled tarball loads the default extensions and shares one verified s
       const archives = join(serverDir, "runtime-artifacts");
       rmSync(join(manifests, "win32-x64.json"));
       rmSync(join(archives, "win32-x64.gz"));
+      assert.match(startupError(consumer, "win32"), /invalid managed runtime installation for win32-x64/i);
       checkUnsupportedWindows(consumer);
 
       const manifest = join(manifests, "linux-x64.json");

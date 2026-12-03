@@ -14,7 +14,7 @@ import { socketPathFor } from "./socket.ts";
 export { WorkClient } from "./work-client.mjs";
 
 // End-to-end release support. Building an artifact for a new target does not enable it here.
-const releasedManagedPlatforms: readonly string[] = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"] satisfies RuntimePlatform[];
+const releasedManagedPlatforms: readonly string[] = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"] satisfies RuntimePlatform[];
 
 export interface RuntimeOptions {
   agentDir: string;
