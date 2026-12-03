@@ -113,7 +113,15 @@ npm run winvm -- down
 npm run winvm -- status
 ```
 
-Record the candidate commit, four hashes, Windows version, desktop observations, test outcomes and verified cleanup in the PR or release issue. After publishing, run the normal registry installation against the published version. A tarball upgrade exercises the prepublication candidate.
+Record the candidate commit, four hashes, Windows version, desktop observations, test outcomes and verified cleanup in the PR or release issue. After publishing, use the same desktop to test the normal registry installation. Set `$version` to the published Harness version and use the Node that winvm installed.
+
+```powershell
+Set-Location C:\winvm-work\source
+$env:Path = "C:\Program Files\PiWinVM\node-v22.23.5-win-x64;C:\Program Files\PiWinVM\git\cmd;$env:Path"
+node scripts/verify-windows-product.mjs --registry $version
+```
+
+The registry run installs Harness by version alongside its host SDK. npm resolves the product dependencies. Capture its output and exit status before destroying the VM.
 
 ## Recover and clean up
 

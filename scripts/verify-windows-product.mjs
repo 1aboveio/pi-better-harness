@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { release, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,9 +10,16 @@ assert.equal(process.platform + "-" + process.arch, "win32-x64");
 const { homedir, username } = userInfo();
 assert.ok(["pi product test", "piwintest"].includes(username.toLowerCase()), "Expected a disposable ordinary test account");
 assert.doesNotMatch(execFileSync("whoami.exe", ["/groups", "/fo", "csv"], { encoding: "utf8" }), /S-1-5-32-544/);
-const packs = resolve(process.argv[2]);
-const tarballs = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-assert.equal(tarballs.length, 4);
+const registry = process.argv[2] === "--registry";
+let candidates;
+if (registry) {
+  assert.match(process.argv[3] ?? "", /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "Expected a published Harness version");
+  candidates = ["pi-better-harness@" + process.argv[3]];
+} else {
+  const packs = resolve(process.argv[2]);
+  candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
+  assert.equal(candidates.length, 4);
+}
 const root = mkdtempSync(join(homedir, "Windows managed tools "));
 const install = join(root, "npm install");
 mkdirSync(install);
@@ -58,25 +66,28 @@ function verify(directory, recover = false) {
   });
 }
 try {
-  npmRun(install, ["install", ...tarballs, ...sdk]);
-  const metadata = name => JSON.parse(readFileSync(join(install, "node_modules", name, "package.json")));
-  console.log("Installed as", username, homedir, "on", release(),
-    tarballs.map(name => name.slice(packs.length + 1)));
-  const harness = metadata("pi-better-harness");
+  npmRun(install, ["install", ...candidates, ...sdk]);
+  const manifest = join(install, "node_modules/pi-better-harness/package.json");
+  const harness = JSON.parse(readFileSync(manifest));
+  const installed = createRequire(manifest);
+  if (registry) assert.equal(harness.version, process.argv[3]);
+  console.log("Installed Harness", harness.version, "as", username, homedir, "on", release(), "from", candidates);
   for (const name of ["pi-better-subagents", "pi-better-background-tasks", "pi-better-server"]) {
-    assert.equal(metadata(name).version, harness.dependencies[name]);
+    const dependency = JSON.parse(readFileSync(installed.resolve(name + "/package.json")));
+    assert.equal(dependency.version, harness.dependencies[name]);
+    console.log(name, dependency.version);
   }
   if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
   verify(install);
   const reinstall = join(root, "clean reinstall");
   mkdirSync(reinstall);
-  npmRun(reinstall, ["install", ...tarballs, ...sdk]);
+  npmRun(reinstall, ["install", ...candidates, ...sdk]);
   verify(reinstall, true);
 
   const upgrade = join(root, "registry upgrade");
   mkdirSync(upgrade);
   npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
-  npmRun(upgrade, ["install", ...tarballs]);
+  npmRun(upgrade, ["install", ...candidates]);
   verify(upgrade, true);
 } catch (error) {
   console.error("Installed-package acceptance failed", error);
