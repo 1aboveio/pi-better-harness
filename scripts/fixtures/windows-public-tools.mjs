@@ -12,10 +12,11 @@ const execute = promisify(execFile);
 const root = process.argv[2], install = process.cwd();
 const harness = join(install, "node_modules/pi-better-harness");
 const agent = join(root, "agent"), workspace = join(root, "project"), session = join(root, "foreground.jsonl");
-mkdirSync(agent); mkdirSync(workspace);
+const recovering = process.argv.includes("--recover");
+mkdirSync(agent, { recursive: true }); mkdirSync(workspace, { recursive: true });
 const { defaultSandboxPermissions } = await import(pathToFileURL(join(harness, "node_modules/pi-better-sandbox/permissions.ts")));
 const permissions = defaultSandboxPermissions();
-writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { sandboxPermissions: { version: 1, permissions } } }));
+if (!recovering) writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { sandboxPermissions: { version: 1, permissions } } }));
 const model = await startContinuationModel(workspace);
 writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(model.baseUrl)));
 const sdk = join(install, "node_modules/@earendil-works/pi-coding-agent");
@@ -24,7 +25,8 @@ const hash = text => createHash("sha256").update(text).digest("hex");
 const control = (prompt, value) => writeFileSync(join(workspace, "control-" + hash(prompt) + ".json"), JSON.stringify(value));
 const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_RUNTIME_IDLE_MS: "2000", PI_SERVER_DAEMON_IDLE_MS: "2000",
   PI_SKIP_VERSION_CHECK: "1", PATH: [join(install, "node_modules/.bin"), process.env.PATH].join(delimiter) };
-delete env.PI_OFFLINE;
+if (recovering) env.PI_OFFLINE = "1";
+else delete env.PI_OFFLINE;
 async function call(name, args) {
   const message = name + " " + randomUUID();
   writeFileSync(join(workspace, "tool-call-" + hash(message) + ".json"), JSON.stringify({ name, arguments: args }));
@@ -51,24 +53,31 @@ async function recover(name, args, text) {
   throw new Error(name + " did not return " + text);
 }
 try {
-  const id = randomUUID(), prompt = "Return " + id, result = "Recovered " + id;
-  control(prompt, { answer: result, sleepMs: 3500 });
-  const started = await call("subagent_spawn", { prompt, model: "test/model", callback: false });
-  assert.ok(!started.isError && started.result.details?.runId, output(started));
-  await recover("subagent_result", { id: started.result.details.runId, all: true }, result);
-  const slow = "Wait " + randomUUID();
-  control(slow, { sleepMs: 90000 });
-  const second = await call("subagent_spawn", { prompt: slow, model: "test/model", callback: false });
-  assert.ok(!second.isError && second.result.details?.runId, output(second));
-  const stopped = await call("subagent_stop", { id: second.result.details.runId });
-  assert.ok(!stopped.isError && /stop|cancel/i.test(output(stopped)), output(stopped));
-  const bg = await call("bg_task_spawn", { shell: false, argv: [process.execPath, "-e", `console.log(${JSON.stringify(result)})`] });
-  const task = JSON.stringify(bg.result).match(/\bbg_[a-z0-9_]+/i)?.[0];
-  assert.ok(!bg.isError && task, output(bg));
-  await recover("bg_task_log", { id: task }, result);
-  const refused = await call("subagent_spawn", { prompt: "Check required confinement", sandbox: true, callback: false });
-  assert.ok(!refused.result.details?.runId && /sandbox|confinement/i.test(output(refused)), output(refused));
-  console.log("Fresh foreground processes recovered", result, "and stopped", second.result.details.runId);
+  if (recovering) {
+    const { runId, result } = JSON.parse(readFileSync(join(root, "receipt.json"), "utf8"));
+    await recover("subagent_result", { id: runId, all: true }, result);
+    console.log("Recovered", runId, "after npm installation using the offline runtime.");
+  } else {
+    const id = randomUUID(), prompt = "Return " + id, result = "Recovered " + id;
+    control(prompt, { answer: result, sleepMs: 3500 });
+    const started = await call("subagent_spawn", { prompt, model: "test/model", callback: false });
+    assert.ok(!started.isError && started.result.details?.runId, output(started));
+    await recover("subagent_result", { id: started.result.details.runId, all: true }, result);
+    const slow = "Wait " + randomUUID();
+    control(slow, { sleepMs: 90000 });
+    const second = await call("subagent_spawn", { prompt: slow, model: "test/model", callback: false });
+    assert.ok(!second.isError && second.result.details?.runId, output(second));
+    const stopped = await call("subagent_stop", { id: second.result.details.runId });
+    assert.ok(!stopped.isError && /stop|cancel/i.test(output(stopped)), output(stopped));
+    const bg = await call("bg_task_spawn", { shell: false, argv: [process.execPath, "-e", `console.log(${JSON.stringify(result)})`] });
+    const task = JSON.stringify(bg.result).match(/\bbg_[a-z0-9_]+/i)?.[0];
+    assert.ok(!bg.isError && task, output(bg));
+    await recover("bg_task_log", { id: task }, result);
+    const refused = await call("subagent_spawn", { prompt: "Check required confinement", sandbox: true, callback: false });
+    assert.ok(!refused.result.details?.runId && /sandbox|confinement/i.test(output(refused)), output(refused));
+    writeFileSync(join(root, "receipt.json"), JSON.stringify({ runId: started.result.details.runId, result }));
+    console.log("Fresh foreground processes recovered", result, "and stopped", second.result.details.runId);
+  }
 } finally {
   await model.close();
   const deadline = Date.now() + 60000;

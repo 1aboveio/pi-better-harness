@@ -16,13 +16,22 @@ const root = mkdtempSync(join(homedir, "Windows managed tools "));
 const install = join(root, "npm install");
 mkdirSync(install);
 const npm = resolve("npm/bin/npm-cli.js");
-for (const name of ["windows-public-tools.mjs", "subagent-offline-model.ts"]) {
-  copyFileSync(fileURLToPath(new URL(name, import.meta.url)), join(install, name));
+const sdk = ["@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"];
+function npmRun(directory, args) {
+  execFileSync(process.execPath, [npm, ...args, "--no-audit", "--no-fund"], {
+    cwd: directory, stdio: "inherit", windowsHide: true, timeout: 180000,
+  });
+}
+function verify(directory, recover = false) {
+  for (const name of ["windows-public-tools.mjs", "subagent-offline-model.ts"]) {
+    copyFileSync(fileURLToPath(new URL(name, import.meta.url)), join(directory, name));
+  }
+  execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...(recover ? ["--recover"] : [])], {
+    cwd: directory, stdio: "inherit", windowsHide: true, timeout: 480000,
+  });
 }
 try {
-  execFileSync(process.execPath, [npm, "install", "--no-audit", "--no-fund", ...tarballs,
-    "@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"],
-    { cwd: install, stdio: "inherit", windowsHide: true });
+  npmRun(install, ["install", ...tarballs, ...sdk]);
   const metadata = name => JSON.parse(readFileSync(join(install, "node_modules", name, "package.json")));
   console.log("Installed as", username, homedir, "on", release(),
     tarballs.map(name => name.slice(packs.length + 1)));
@@ -30,9 +39,15 @@ try {
   for (const name of ["pi-better-subagents", "pi-better-background-tasks", "pi-better-server"]) {
     assert.equal(metadata(name).version, harness.dependencies[name]);
   }
-  execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root], {
-    cwd: install, stdio: "inherit", windowsHide: true, timeout: 480000,
-  });
+  verify(install);
+  npmRun(install, ["ci"]);
+  verify(install, true);
+
+  const upgrade = join(root, "registry upgrade");
+  mkdirSync(upgrade);
+  npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
+  npmRun(upgrade, ["install", ...tarballs]);
+  verify(upgrade, true);
 } finally {
   // The service releases its logs and SQLite handles after the idle timeout.
   rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 });
