@@ -20,6 +20,24 @@ Both Harness install methods include the shared server for subagents and backgro
 
 `pi-better-read-aloud` is intentionally not included yet.
 
+## Official Codex model prompts
+
+For a matching model on `openai` or `openai-codex`, Harness loads OpenAI's exact
+`model_messages.instructions_template` alongside Pi's own instructions. Both
+foreground and isolated worker sessions use the packaged catalog. No local
+Codex installation, network request or Codex model cache is required.
+The Prompt Manager shows the selected model, official release and SHA-256.
+Sessions pin the release on first use and retain it across resume and fork.
+Use `/reload` after upgrading Harness to adopt a newer packaged release.
+
+The daily synchronization workflow resolves the latest stable release of
+`openai/codex` to its commit and proposes a snapshot update. A repository can
+provide a scoped `CODEX_PROMPT_SYNC_TOKEN` with contents and pull requests write
+access when its default Actions token cannot open PRs. Run
+`node scripts/sync-codex-model-prompts.mjs` to reproduce the update.
+The separate opt-in `node scripts/codex-model-prompt.eval.mjs 2` uses the
+configured OpenAI provider for paired first-action probes with inert tools.
+
 <a id="outcome--todo"></a>
 ## Goal & Todo
 

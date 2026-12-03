@@ -214,6 +214,8 @@ async function refresh(preferredEvidence) {
   options("revisions", state.records, selected);
   const fields = { Source: state.source, Active: state.active, Selected: selected, Parent: state.parent ?? "Bundled",
     Installed: state.installedRevision ?? state.source };
+  const modelPrompt = state.session?.codexModelPrompt;
+  if (modelPrompt) fields["Model instructions"] = `${modelPrompt.model} | openai/codex ${modelPrompt.tag} | SHA-256 ${modelPrompt.sha256}`;
   el("status").replaceChildren(...Object.entries(fields).flatMap(([k,v]) => [node("dt",k),node("dd",v)]));
   el("notice").textContent = state.problem ?? state.loadNotice;
   drawRows();
