@@ -65,6 +65,13 @@ const AREA_PATTERNS = {
     "docs/tests/sandbox-compatibility.smoke.manifest.json",
   ],
   windows: [
+    "packages/pi-better-harness/extensions/subagents/**",
+    "packages/pi-better-server/src/runtime/domain/subagents/**",
+    "packages/pi-better-server/test/support/subagent-offline-model.ts",
+    "scripts/smoke-subagent-bootstrap.mjs",
+    "scripts/fixtures/subagent-console.*",
+    "scripts/stage-harness-dependencies.mjs",
+    "scripts/sync-runtime-domain.mjs",
     "packages/pi-better-background-tasks/**",
     "packages/operation-coordinator/**",
     "packages/pi-better-subagents/**",

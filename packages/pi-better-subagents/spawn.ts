@@ -7,9 +7,36 @@
  * from the foreground pi turn. Progress is read back later by tailing the file.
  */
 
-import { spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, unlinkSync } from "node:fs";
-import { dirname } from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+
+let posixPi: string | undefined;
+
+/** The active SDK owns its Windows npm bin. POSIX launchers keep their own interpreter. */
+export function childRuntimeCommand(directory: string, args: string[], getPackageDir: () => string) {
+    let launcher: string;
+    if (process.platform === "win32") {
+        const root = realpathSync(getPackageDir());
+        const manifest = join(root, "package.json");
+        const { bin } = JSON.parse(readFileSync(manifest, "utf8"));
+        const entry = typeof bin === "string" ? bin : bin?.pi;
+        if (typeof entry !== "string" || !entry.trim()) throw new Error(`Missing Pi CLI bin in ${manifest}`);
+        launcher = realpathSync(resolve(root, entry));
+        const local = relative(root, launcher);
+        if (local === ".." || local.startsWith(`..${sep}`) || isAbsolute(local)
+            || !/^(?:\.[cm]?js|\.exe)$/i.test(extname(launcher)) || !statSync(launcher).isFile()) {
+            throw new Error(`Invalid Pi CLI bin ${entry} in ${manifest}: expected a JavaScript file or executable inside the package`);
+        }
+    } else {
+        if (posixPi === undefined) {
+            try { posixPi = execFileSync("which", ["pi"], { encoding: "utf8", timeout: 3000 }).trim(); }
+            catch { posixPi = "pi"; }
+        }
+        launcher = posixPi;
+    }
+    return { file: process.execPath, fileArgs: [join(directory, "child-runtime.mjs"), launcher, ...args] };
+}
 
 export interface SpawnResult {
     pid: number;
@@ -35,6 +62,7 @@ export function spawnDetached(args: {
             stdio: ["ignore", outFd, outFd],
             cwd: args.cwd,
             detached: true,
+            windowsHide: true,
             env: { ...process.env, ...(args.env ?? {}) },
         });
     } finally {

@@ -21,7 +21,6 @@ import { registerAssignmentAttempt, commitAssignmentTerminal, readOutcome, recei
 import { currentSandboxPermissions } from "./permission-policy.ts";
 import { assertWaitToolDependencies, createToolDescriptor } from "./operation-bridge-types.ts";
 import { requestResumeAdmission } from "./worker-waits.ts";
-import { execSync } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { writeFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -46,7 +45,7 @@ import {
     type BackgroundWorkProvider,
     type BackgroundWorkRow,
 } from "./shared-navigator.ts";
-import { spawnDetached, killProcessTree, type SpawnResult } from "./spawn.ts";
+import { childRuntimeCommand, spawnDetached, killProcessTree, type SpawnResult } from "./spawn.ts";
 import { parseRun, parseRunForLifecycle, readRunTranscript, resetParseRunCursor, type Usage } from "./parse.ts";
 import { finalizeRun as finalizeRunCore, reconcileInterruptedRun } from "./finalization.ts";
 import { completeOwnedExit } from "./owned-exit.ts";
@@ -2064,18 +2063,6 @@ function ensureNavigator(ctx: ExtensionContext, owner?: symbol): void {
     } catch { /* ignore */ }
 }
 
-/** Resolve the pi binary once per session. */
-let cachedPi: string | undefined;
-function resolvePiBinary(): string {
-    if (cachedPi !== undefined) return cachedPi;
-    try {
-        cachedPi = execSync("which pi", { encoding: "utf-8", timeout: 3000 }).trim();
-    } catch {
-        cachedPi = "pi";
-    }
-    return cachedPi;
-}
-
 function forgetRunCaches(id: string): void {
     spendCache.delete(id);
     healthLogCache.delete(id);
@@ -3474,7 +3461,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             }
             const currentCommand = taskRuntime ? { file: taskRuntime.file, fileArgs: [...taskRuntime.fileArgs, ...args] }
                 : managed ? managed.workerCommand(args)
-                : { file: process.execPath, fileArgs: [join(selfDir(), "child-runtime.mjs"), resolvePiBinary(), ...args] };
+                : childRuntimeCommand(selfDir(), args, PiCodingAgent.getPackageDir);
             const cmd = continuationRuntime?.command(currentCommand) ?? currentCommand;
             const sandboxDir = taskRuntime ? requestedSandboxDir : undefined;
 
