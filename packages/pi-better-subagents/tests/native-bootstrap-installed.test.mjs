@@ -41,7 +41,7 @@ test("standalone client reports the missing runtime artifact or unsupported host
     });
     const platform = `${process.platform}-${process.arch}`;
     assert.equal(result.status, 1, result.stderr);
-    if (["darwin-x64", "darwin-arm64", "linux-x64", "linux-arm64"].includes(platform)) {
+    if (["darwin-x64", "darwin-arm64", "linux-x64", "linux-arm64", "win32-x64"].includes(platform)) {
         assert.ok(result.stderr.includes(`invalid managed runtime installation for ${platform}`), result.stderr);
         assert.ok(result.stderr.includes(join(client, "artifacts", `${platform}.json`)), result.stderr);
         assert.match(result.stderr, /reinstall.*pi-better-server/i);

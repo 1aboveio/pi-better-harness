@@ -27,10 +27,11 @@ test("an ordinary package edit selects only the workspace lane", () => {
   assert.deepEqual(selected(["packages/pi-better-read-aloud/src/index.ts"]), ["workspace"]);
 });
 
-test("a sandbox edit adds the sandbox lane", () => {
+test("a sandbox edit exercises sandbox and installed Windows policy checks", () => {
   assert.deepEqual(selected(["packages/pi-better-sandbox/src/index.ts"]).sort(), [
     "resources",
     "sandbox",
+    "windows",
     "workspace",
   ]);
 });
@@ -57,6 +58,10 @@ test("Windows checks follow their packages, shared sources and generation script
     "packages/pi-better-server/src/runtime/domain/subagents/spawn.domain.mjs",
     "packages/pi-better-server/test/support/subagent-offline-model.ts",
     "scripts/smoke-subagent-bootstrap.mjs",
+    "scripts/fixtures/windows-public-tools.mjs",
+    "scripts/verify-windows-product.mjs",
+    "packages/pi-better-server/src/runtime/guardian.ts",
+    "packages/pi-better-harness/extensions/background-tasks/index.ts",
     "scripts/fixtures/subagent-console.ps1",
     "scripts/fixtures/subagent-console.mjs",
     "scripts/stage-harness-dependencies.mjs",
