@@ -9,7 +9,7 @@ Install Git, tar, Node.js 22.19+ and the optional local cloud SDKs with `npm ci 
 Have the test account administrator prepare these resources in Hong Kong or Singapore.
 
 - A dedicated non-default VPC and subnet. Tag both `managed-by=pi-harness-winvm`. Reserve IPv4 address **subnet base + 6** for the VM. All clients in a scope request this same primary address, so competing allocations cannot take two different addresses. Keep production workloads and peering out of this VPC.
-- A security group with empty ingress or explicit drop rules for all ingress. The CLI requests zero public bandwidth and no public address. Allow DNS and outbound HTTPS through the test subnet's NAT to TAT, the regional COS endpoint, nodejs.org, GitHub release assets and the npm registry. The subnet route table accepts local and NAT routes. Check the separate cost of running a NAT gateway before setting up a new test network.
+- A security group with empty ingress or explicit drop rules for all ingress. The default `private` egress requests zero public bandwidth and no public address. For an isolated subnet without NAT, set `"egress": "instance"` to use a CVM-bound ordinary IPv4 address with fixed 2 Mbps hourly bandwidth and the same deny-all ingress. The instance and bandwidth are both quoted before launch. Allow DNS and outbound HTTPS through the selected egress to TAT, the regional COS endpoint, nodejs.org, GitHub release assets and the npm registry. The subnet route table accepts local and NAT routes. Allow the TAT notification channel on TCP 8186 and instance metadata over HTTP. Check the separate cost of running a NAT gateway before setting up a new test network.
 - A private standard COS bucket in the same region. Keep versioning off, leave the bucket policy unset, and grant the operator access through CAM. Add an enabled lifecycle rule with prefix `winvm/` and expiration after **one day**. Each transfer uses a unique object and a signed GET or PUT URL valid for at most five minutes. Successful transfers delete their objects. Lifecycle expiry bounds retention after an interruption, subject to COS lifecycle processing.
 - A dedicated CAM sub-user or temporary STS role. Inject its credentials through the local credential manager using `TENCENTCLOUD_SECRET_ID`, `TENCENTCLOUD_SECRET_KEY`, and `TENCENTCLOUD_SESSION_TOKEN` for temporary credentials. The CLI verifies the caller's account and rejects root. Keep credentials out of the worktree, command arguments and Windows guest.
 
@@ -18,10 +18,10 @@ Grant the following actions within the verification account. Scope resource-leve
 | Service | Actions |
 | --- | --- |
 | STS | `GetCallerIdentity` |
-| VPC | `DescribeVpcs`, `DescribeSubnets`, `DescribeRouteTables`, `DescribeSecurityGroupPolicies` |
-| CVM | `DescribeImages`, `InquiryPriceRunInstances`, `RunInstances` with tags at launch, `DescribeInstances`, `DescribeInstancesActionTimer`, `TerminateInstances` |
+| VPC | `DescribeVpcs`, `DescribeSubnets`, `DescribeRouteTables`, `DescribeSecurityGroupPolicies`, and `DescribeAddresses` for instance-bound egress. The security-group query may require the legacy CAM action `cvm:DescribeSecurityGroupPolicys`. |
+| CVM | `DescribeImages`, `InquiryPriceRunInstances`, `RunInstances` with tags at launch and CAM payment permission `finance:trade`, `DescribeInstances`, `DescribeInstancesActionTimer`, `TerminateInstances` |
 | TAT | `DescribeAutomationAgentStatus`, `RunCommand`, `DescribeInvocationTasks` |
-| CBS | `DescribeDisks` |
+| CBS | `DescribeDisks` uses the CAM action `cvm:DescribeDisks`. |
 | COS | Read the bucket ACL, policy, versioning and lifecycle. Allow listing restricted to `winvm/` and GetObject, PutObject and DeleteObject under that prefix. |
 
 Create `.winvm/config.json` at the worktree root. Replace the example identifiers with the approved account UIN and test resources.
@@ -39,7 +39,7 @@ Create `.winvm/config.json` at the worktree root. Replace the example identifier
 }
 ```
 
-The CLI checks the selected regional image at each new allocation. The default is the English Windows Server 2022 x64 public image. Another official Windows Server 2022 or 2025 x64 image can be selected. Both allowed instance types, `SA5.LARGE8` and `S5.LARGE8`, have 4 vCPU and 8 GB RAM. The system disk is fixed at 80 GB. The TTL defaults to two hours and accepts 30 through 120 minutes inclusive.
+The CLI checks the selected regional image at each new allocation. The default is the English Windows Server 2022 x64 public image. Another official Windows Server 2022 or 2025 x64 image can be selected. Both allowed instance types, `SA5.LARGE8` and `S5.LARGE8`, have 4 vCPU and 8 GB RAM. The system disk is fixed at 80 GB (balanced SSD, `CLOUD_BSSD`). The TTL defaults to two hours and accepts 30 through 120 minutes inclusive.
 
 ## Run a debugging session
 
@@ -54,7 +54,7 @@ npm run winvm -- exec --timeout 900 'npm ci'
 npm run winvm -- exec 'whoami; (Get-CimInstance Win32_OperatingSystem).Caption; node -p "process.arch"; node --version; .\node_modules\.bin\pi.cmd --version'
 ```
 
-The first `up` prints the CVM quote. The approved invocation requests a fresh quote and rejects an estimate above the supplied ceiling. The amount covers the quoted CVM configuration for the requested TTL. COS requests, storage and NAT traffic have separate charges. An existing session keeps its original deadline when reused.
+The first `up` prints the CVM quote. The approved invocation requests a fresh quote and rejects an estimate above the supplied ceiling. The amount covers the quoted CVM configuration and any instance-bound hourly bandwidth for the requested TTL. COS requests, storage and NAT traffic have separate charges. An existing session keeps its original deadline when reused.
 
 CVM receives a scheduled termination in the original creation request. The CLI reads back the exact instance, action, UTC expiry and pending status before bootstrap. Windows setup installs checksum-pinned Node 22/npm and MinGit. Product commands run through TAT under the local non-administrator `PiWinTest` account. The reported versions come from that account.
 
@@ -81,7 +81,7 @@ TAT combines stdout and stderr. `exec` defaults to 300 seconds and accepts 1 thr
 `.winvm/session.json` contains the account, region, test resources, instance ID, session UUID and expiry. Keep the journal after an interrupted command. Reuse the same worktree for recovery. A local lock rejects overlapping invocations. After a killed CLI its lock can take one minute to clear.
 
 - Run `status` to see the instance state and its provider-side timer. If bootstrap stopped partway, run `down` before starting another session. A VM that has expired can still need local reconciliation.
-- Run `down` again if CVM or CBS is still releasing resources. It verifies ownership, waits for the exact VM and system disk to disappear, and checks the session's COS prefix is empty. A lost create response is recovered by UUID tag. While its outcome is ambiguous the CLI retains the journal. The CLI creates no independent data disk, EIP, NAT gateway or bucket.
+- Run `down` again if CVM or CBS is still releasing resources. It verifies ownership, waits for the exact VM, system disk and any recorded ordinary public address to disappear, and checks the session's COS prefix is empty. A lost create response is recovered by UUID tag. While its outcome is ambiguous the CLI retains the journal. The CLI creates no independent data disk, EIP, NAT gateway or bucket.
 - For emergency cleanup, open CVM in the journal's account and region. Match the instance ID, subnet and both `managed-by=pi-harness-winvm` and `winvm-session=<UUID>` tags before terminating that instance. Verify its recorded disk in CBS and check the bucket's `winvm/<UUID>/` prefix. Preserve pulled evidence. If the local journal was lost, reconcile these identifiers against the creation activity before removing anything.
 - For a PR, record versions and identity from the normal user, both sync hashes, test and intentional failure exits, pulled result hashes, the termination timer and verified cleanup. Redact account, resource IDs and signed URLs. Record the blocker if live verification could not run.
 

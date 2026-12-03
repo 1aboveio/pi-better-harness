@@ -46,7 +46,7 @@ export function provider({ cvm, vpc, cbs, tat }, cos, c) {
         cvm.DescribeImages({ ImageIds: [c.image], InstanceType: c.instanceType }),
         cos.getBucketAcl(bucket), cos.getBucketVersioning(bucket), cos.getBucketLifecycle(bucket),
         cos.getBucketPolicy(bucket).catch(error => {
-          if (error.statusCode === 404 && ["NoSuchPolicy", "NoSuchPolicyVersion"].includes(error.error?.Code)) return null;
+          if (error.statusCode === 404 && (error.ErrorStatus === "Policy Not Found" || ["NoSuchPolicy", "NoSuchPolicyVersion"].includes(error.error?.Code))) return null;
           throw error;
         }),
       ]);
@@ -79,7 +79,14 @@ export function provider({ cvm, vpc, cbs, tat }, cos, c) {
       const { Price } = await cvm.InquiryPriceRunInstances({ Placement, InstanceChargeType, InstanceType, InstanceCount, ImageId, SystemDisk, InternetAccessible, VirtualPrivateCloud });
       const item = Price?.InstancePrice;
       const hourly = item?.UnitPriceDiscount ?? item?.UnitPrice;
-      if (item?.ChargeUnit !== "HOUR" || !Number.isFinite(hourly) || hourly <= 0 || (Price.BandwidthPrice?.UnitPrice || 0) !== 0) throw new Error("Missing or unexpected hourly CVM quote.");
+      if (item?.ChargeUnit !== "HOUR" || !Number.isFinite(hourly) || hourly <= 0) throw new Error("Missing or unexpected hourly CVM quote.");
+      const network = Price.BandwidthPrice;
+      if (InternetAccessible.PublicIpAssigned) {
+        const cost = network?.UnitPriceDiscount ?? network?.UnitPrice;
+        if (network?.ChargeUnit !== "HOUR" || !Number.isFinite(cost) || cost <= 0) throw new Error("Missing hourly public bandwidth quote.");
+        return hourly + cost;
+      }
+      if (network?.UnitPrice) throw new Error("Unexpected bandwidth charge for private egress.");
       return hourly;
     },
     async create(request) {
@@ -111,6 +118,17 @@ export function provider({ cvm, vpc, cbs, tat }, cos, c) {
     },
     run: (s, script, options) => run(tat, s, script, options),
     terminate: id => cvm.TerminateInstances({ InstanceIds: [id] }),
+    async ordinaryAddress(vm) {
+      if (vm.PublicIpAddresses?.length !== 1) return false;
+      const { AddressSet } = await vpc.DescribeAddresses({ Filters: [
+        filter("address-type", "WanIP"), filter("address-ip", vm.PublicIpAddresses[0]),
+      ] });
+      return AddressSet?.find(a => a.AddressType?.toLowerCase() === "wanip" && a.InstanceId === vm.InstanceId)?.AddressId;
+    },
+    async addressGone(id) {
+      const { AddressSet } = await vpc.DescribeAddresses({ Filters: [filter("address-type", "WanIP"), filter("address-id", id)] });
+      return Array.isArray(AddressSet) && AddressSet.length === 0;
+    },
     async disksGone(s) {
       const Filters = [s.disk ? filter("disk-id", s.disk) : filter("tag:" + sessionTag, s.id)];
       const { DiskSet } = await cbs.DescribeDisks({ Filters });

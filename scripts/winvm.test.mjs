@@ -46,7 +46,7 @@ test("region, TTL, approval and fixed per-subnet IP bound the allocation across 
   for (const invalid of [{ region: "ap-beijing" }, { instanceType: "GPU.LARGE" }, { account: 123 }]) assert.throws(() => config({ ...c, ...invalid }));
   const requests = ["first", "second"].map(id => instanceRequest(c, subnet, { id, expires: "expiry" }));
   for (const r of requests) {
-    assert.deepEqual(r.SystemDisk, { DiskType: "CLOUD_PREMIUM", DiskSize: 80 });
+    assert.deepEqual(r.SystemDisk, { DiskType: "CLOUD_BSSD", DiskSize: 80 });
     assert.equal(r.InstanceCount, 1);
     assert.deepEqual(r.VirtualPrivateCloud.PrivateIpAddresses, ["10.5.0.22"]);
     assert.equal(r.InternetAccessible.PublicIpAssigned, false);
@@ -257,4 +257,28 @@ test("the TAT PowerShell command form returns the original script exit and Unico
     assert.equal(result.status, code, result.stderr);
     if (code !== 1) assert.match(result.stdout, /完成/);
   }
+});
+
+test("optional instance egress quotes hourly bandwidth and verifies the attached ordinary IP by ID", async () => {
+  const direct = config({ ...c, egress: "instance" });
+  const request = instanceRequest(direct, subnet, { id: "session", expires: "expiry" });
+  assert.deepEqual(request.InternetAccessible, { PublicIpAssigned: true, InternetMaxBandwidthOut: 2, InternetChargeType: "BANDWIDTH_POSTPAID_BY_HOUR" });
+  const price = { InstancePrice: { ChargeUnit: "HOUR", UnitPriceDiscount: 1.48 }, BandwidthPrice: { ChargeUnit: "HOUR", UnitPriceDiscount: 0.16 } };
+  const vm = { InstanceId: "ins-owned", PublicIpAddresses: ["192.0.2.1"] };
+  const address = { InstanceId: vm.InstanceId, AddressType: "WanIP", AddressId: "eip-owned" };
+  const vpc = { DescribeAddresses: async ({ Filters }) => {
+    assert.deepEqual(Filters[0], { Name: "address-type", Values: ["WanIP"] });
+    const f = Filters[1];
+    if (f.Name === "address-ip") { assert.equal(f.Values[0], vm.PublicIpAddresses[0]); return { AddressSet: [address] }; }
+    assert.deepEqual(f, { Name: "address-id", Values: [address.AddressId] });
+    return { AddressSet: [] };
+  } };
+  const cloud = provider({ cvm: { InquiryPriceRunInstances: async () => ({ Price: price }) }, vpc }, {}, direct);
+  assert.equal(await cloud.quote(request), 1.64);
+  price.BandwidthPrice.ChargeUnit = "GB";
+  await assert.rejects(cloud.quote(request), /hourly public bandwidth/);
+  assert.equal(await cloud.ordinaryAddress(vm), address.AddressId);
+  address.AddressType = "EIP";
+  assert.equal(await cloud.ordinaryAddress(vm), undefined);
+  assert.equal(await cloud.addressGone(address.AddressId), true);
 });
