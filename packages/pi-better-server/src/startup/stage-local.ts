@@ -41,7 +41,7 @@ $trusted = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Valu
 $path = $env:PI_INSTALL_ROOT
 while ($true) {
   if ([IO.Directory]::Exists($path)) {
-    $acl = Get-Acl -LiteralPath $path
+    $acl = [IO.Directory]::GetAccessControl($path)
     if ($trusted -notcontains $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value) { throw "untrusted owner at $path" }
     foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
       if ($rule.AccessControlType -eq 'Allow' -and ($rule.FileSystemRights.value__ -band 0xD0156) -and
@@ -50,12 +50,18 @@ while ($true) {
   }
   if ($path -eq $env:PI_INSTALL_PROFILE) { break }
   $path = [IO.Path]::GetDirectoryName($path)
+  if (-not $path) { throw "installation path left the user profile" }
 }`;
   const systemRoot = process.env.SystemRoot!;
-  await execute(join(systemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe"),
-    ["-NoProfile", "-NonInteractive", "-Command", script], {
-      env: { SystemRoot: systemRoot, PI_INSTALL_ROOT: root, PI_INSTALL_PROFILE: profile }, signal, windowsHide: true, timeout: 15_000,
+  const check = execute(join(systemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe"),
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+      env: { SystemRoot: systemRoot, USERPROFILE: profile, TEMP: join(profile, "AppData/Local/Temp"), PI_INSTALL_ROOT: root, PI_INSTALL_PROFILE: profile },
+      signal, windowsHide: true, timeout: 45_000,
     });
+  check.child.stdin?.end();
+  await check.catch(cause => {
+    throw new Error(`permission: could not verify Windows runtime directory ownership: ${cause.stderr || cause.signal || cause.code}`, { cause });
+  });
 }
 
 export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & { installRoot: string }): Promise<StagedRuntime> {
