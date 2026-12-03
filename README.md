@@ -6,21 +6,21 @@ Pi Better Harness adds a live checklist, delegated reviews, and background jobs 
 
 Each recording starts with the same prompt in native Pi on the left and Pi Better Harness on the right.
 
-### Todo and tool call folding · 18s
+### Todo and tool call folding
 
-The checklist advances from 0/2 to 2/2. When Pi finishes, eight tool calls fold into one line. [MP4](docs/images/package-gallery/compare/todo.mp4)
+The checklist advances from 0/2 to 2/2. When Pi finishes, eight tool calls fold into one line. [MP4 · 18s](docs/images/package-gallery/compare/todo.mp4)
 
 https://github.com/user-attachments/assets/daf84108-38c7-4402-81f2-7a563221036f
 
-### Subagents · 21s
+### Subagents
 
-The main session returns to the prompt while a second Pi reviews the code. Its findings arrive in the same conversation. [MP4](docs/images/package-gallery/compare/subagent.mp4)
+The main session returns to the prompt while a second Pi reviews the code. Its findings arrive in the same conversation. [MP4 · 21s](docs/images/package-gallery/compare/subagent.mp4)
 
 https://github.com/user-attachments/assets/c00b4ac0-9070-4831-b3de-b22c1b626bba
 
-### Background tasks · 37s
+### Background tasks
 
-Ask Pi a question while tests run. The task row shows elapsed time, and Pi reports the result when the job finishes. [MP4](docs/images/package-gallery/compare/background-task.mp4)
+Ask Pi a question while tests run. The task row shows elapsed time, and Pi reports the result when the job finishes. [MP4 · 37s](docs/images/package-gallery/compare/background-task.mp4)
 
 https://github.com/user-attachments/assets/44f54db3-6573-4859-8c30-ee8573c3d6a8
 

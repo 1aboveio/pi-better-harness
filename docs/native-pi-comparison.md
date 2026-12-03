@@ -12,9 +12,9 @@ Each video shows native Pi on the left and Pi Better Harness on the right. Both 
 | --- | --- |
 | Pi tracked the two steps in numbered chat messages. The file reads and `npm test` output stayed in separate blocks above the final answer. | The checklist advanced from 0/2 to 1/2 to 2/2. With `/tool-output minimal` enabled, the eight calls folded into one `▸ 8 tool calls` row when Pi finished. The completed checklist stayed visible. |
 
-[<img src="images/package-gallery/compare/todo-preview.png" width="600" alt="A live Todo marks the exporter tests as active.">](https://github.com/user-attachments/assets/daf84108-38c7-4402-81f2-7a563221036f)
+[<img src="images/package-gallery/compare/todo-preview.png" width="600" alt="A live Todo marks the exporter tests as active.">](../README.md#todo-and-tool-call-folding)
 
-[▶ Watch Todo and tool call folding (18s)](https://github.com/user-attachments/assets/daf84108-38c7-4402-81f2-7a563221036f) · [MP4](images/package-gallery/compare/todo.mp4)
+[▶ Watch Todo and tool call folding (18s)](../README.md#todo-and-tool-call-folding) · [MP4](images/package-gallery/compare/todo.mp4)
 
 ## Subagent
 
@@ -26,9 +26,9 @@ Each video shows native Pi on the left and Pi Better Harness on the right. Both 
 
 Both reviewers found that the helper quotes fields containing commas. The native child did a static review. The Harness reviewer also ran the three existing tests and five extra checks. The Harness parent’s first lookup failed, then succeeded when it retried with the worker ID.
 
-[<img src="images/package-gallery/compare/subagent-preview.png" width="600" alt="The main session is idle while reviewer-1 works.">](https://github.com/user-attachments/assets/c00b4ac0-9070-4831-b3de-b22c1b626bba)
+[<img src="images/package-gallery/compare/subagent-preview.png" width="600" alt="The main session is idle while reviewer-1 works.">](../README.md#subagents)
 
-[▶ Watch the subagent comparison (21s)](https://github.com/user-attachments/assets/c00b4ac0-9070-4831-b3de-b22c1b626bba) · [MP4](images/package-gallery/compare/subagent.mp4)
+[▶ Watch the subagent comparison (21s)](../README.md#subagents) · [MP4](images/package-gallery/compare/subagent.mp4)
 
 ## Background task
 
@@ -42,9 +42,9 @@ We asked **“Which command is running?”** while the tests were running. Both 
 
 The middle of the comparison plays at **2×** on both sides. The Harness counter held at 28s while the foreground was idle, then showed 36s when the job finished. That change is visible in the terminal capture.
 
-[<img src="images/package-gallery/compare/background-task-preview.png" width="600" alt="The npm test process is running in the task navigator.">](https://github.com/user-attachments/assets/44f54db3-6573-4859-8c30-ee8573c3d6a8)
+[<img src="images/package-gallery/compare/background-task-preview.png" width="600" alt="The npm test process is running in the task navigator.">](../README.md#background-tasks)
 
-[▶ Watch the background task comparison (37s)](https://github.com/user-attachments/assets/44f54db3-6573-4859-8c30-ee8573c3d6a8) · [MP4](images/package-gallery/compare/background-task.mp4)
+[▶ Watch the background task comparison (37s)](../README.md#background-tasks) · [MP4](images/package-gallery/compare/background-task.mp4)
 
 ## How we recorded it
 
