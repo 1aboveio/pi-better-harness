@@ -28,7 +28,7 @@ function installed(t) {
     return { root, pkg, run };
 }
 
-test("standalone client reports the missing runtime artifact and recovery action", t => {
+test("standalone client reports the missing runtime artifact or unsupported host with the appropriate recovery action", t => {
     const root = mkdtempSync(join(tmpdir(), "missing runtime "));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     // Exercise the generated client shipped with Subagents, with its manifest absent.
@@ -41,9 +41,15 @@ test("standalone client reports the missing runtime artifact and recovery action
     });
     const platform = `${process.platform}-${process.arch}`;
     assert.equal(result.status, 1, result.stderr);
-    assert.ok(result.stderr.includes(`cannot read pinned artifact for ${platform}`), result.stderr);
-    assert.ok(result.stderr.includes(join(client, "artifacts", `${platform}.json`)), result.stderr);
-    assert.match(result.stderr, /reinstall the standalone package/);
+    if (["darwin-x64", "darwin-arm64", "linux-x64", "linux-arm64"].includes(platform)) {
+        assert.ok(result.stderr.includes(`invalid managed runtime installation for ${platform}`), result.stderr);
+        assert.ok(result.stderr.includes(join(client, "artifacts", `${platform}.json`)), result.stderr);
+        assert.match(result.stderr, /reinstall.*pi-better-server/i);
+    } else {
+        assert.ok(result.stderr.includes(`does not support managed Subagents and Background Tasks on ${platform}`), result.stderr);
+        assert.doesNotMatch(result.stderr, /reinstall/i);
+        if (process.platform === "win32") assert.ok(result.stderr.includes("https://github.com/1aboveio/pi-better-harness/issues/917"));
+    }
 });
 
 test("installed native bootstrap loads without a TypeScript loader, including unmanaged launches", t => {

@@ -141,7 +141,10 @@ prevent all descendant shells or guarantee an application finishes.
 
 Direct execution requires Node.js with `process.execve` (22.15+ or 24+) so an
 unsupported executable cannot fall back to a shell. Older runtimes refuse the
-launch rather than weaken the restriction.
+launch rather than weaken the restriction. Standalone Pi looks for Node in
+`/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, and `/bin`, in that order.
+For a custom installation, set `PI_BETTER_SANDBOX_NODE` to the absolute path
+of the Node executable before starting Pi.
 
 Command time limit is a hard maximum for each command: a model cannot raise it
 or bypass it by omitting a timeout, and a smaller requested timeout wins. Cleanup

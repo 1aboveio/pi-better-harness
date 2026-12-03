@@ -158,9 +158,33 @@ jobs:
         working-directory: packages/pi-better-server
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-*.test.ts
 
+  pack-runtime-artifacts:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.windows != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.1
+          cache: npm
+      - run: npm install --global npm@11.19.0
+      - run: npm ci --allow-remote=all --no-audit --no-fund
+      - name: Pack the server and both standalone runtime clients
+        run: |
+          mkdir "$RUNNER_TEMP/runtime-packs"
+          npm pack --silent --pack-destination "$RUNNER_TEMP/runtime-packs" -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-packs
+          path: ${{ runner.temp }}/runtime-packs/*.tgz
+          if-no-files-found: error
+          compression-level: 0
+
   windows-verify:
     name: windows-verify
-    needs: changes
+    needs: [changes, pack-runtime-artifacts]
     # Always runs so this required name keeps reporting; an empty selector
     # output means "prove everything".
     if: always()
@@ -185,6 +209,16 @@ jobs:
         id: install
         run: npm ci
 
+      - uses: actions/download-artifact@v4
+        if: env.AFFECTED == 'true'
+        with:
+          name: runtime-packs
+          path: ${{ runner.temp }}/runtime-packs
+
+      - name: Verify the packaged Windows runtime and execute its pinned Node
+        if: env.AFFECTED == 'true'
+        run: node scripts/verify-windows-managed-artifact.mjs "$env:RUNNER_TEMP/runtime-packs"
+
       - name: Launch the npm-installed subagent bootstrap on Windows
         if: env.AFFECTED == 'true'
         timeout-minutes: 6
@@ -194,7 +228,8 @@ jobs:
           npm pack -w pi-better-harness --pack-destination "$install" --silent
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tarball = (Get-Item "$install/pi-better-harness-*.tgz").FullName
-          npm install --prefix "$install" --no-audit --no-fund "$tarball" '@earendil-works/pi-coding-agent@1.7.0' '@earendil-works/pi-ai@1.7.0' '@earendil-works/pi-tui@1.7.0'
+          $server = (Get-Item "$env:RUNNER_TEMP/runtime-packs/pi-better-server-*.tgz").FullName
+          npm install --prefix "$install" --no-audit --no-fund "$server" "$tarball" '@earendil-works/pi-coding-agent@1.7.0' '@earendil-works/pi-ai@1.7.0' '@earendil-works/pi-tui@1.7.0'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --import tsx scripts/smoke-subagent-bootstrap.mjs "$install" --check-windows
 

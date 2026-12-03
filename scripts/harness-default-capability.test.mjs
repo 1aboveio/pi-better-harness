@@ -6,15 +6,16 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import test from "node:test";
-import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 
-import { createServerArtifact } from "../packages/pi-better-server/src/startup/artifact.ts";
+import { NODE_DISTRIBUTIONS } from "../packages/pi-better-server/scripts/private-runtime/format.ts";
+import { createServerArtifact, decodeServerArtifact } from "../packages/pi-better-server/src/startup/artifact.ts";
 import { componentPackages } from "../packages/pi-better-harness/lib/cli.mjs";
 import {
   selectPackedResult,
@@ -185,18 +186,20 @@ test("the bundled tarball loads the default extensions and shares one verified s
     const serverDir = join(modulesDir, "pi-better-server");
     mkdirSync(serverDir);
     execFileSync("tar", ["-xzf", join(workDir, server.filename), "--strip-components=1", "-C", serverDir]);
-    for (const platform of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]) {
+    assert.equal(server.version, packedManifest.dependencies["pi-better-server"]);
+    for (const platform of Object.keys(NODE_DISTRIBUTIONS)) {
       const archive = join(serverDir, "runtime-artifacts", `${platform}.gz`);
-      const sha256 = createHash("sha256").update(readFileSync(archive)).digest("hex");
+      const bytes = readFileSync(archive);
       if (platform === "linux-x64") {
         const remote = createServerArtifact({ platform, packageDir: serverDir });
-        assert.equal(remote.sha256, sha256, "remote setup builds the same artifact from the published server sources");
+        assert.ok(remote.bytes.equals(bytes), "remote setup builds the same artifact from the published server sources");
       }
       for (const consumer of ["pi-better-subagents", "pi-better-background-tasks"]) {
         const client = join(unpackedDir, "node_modules", consumer, "runtime-client");
         const manifest = JSON.parse(readFileSync(join(client, "artifacts", `${platform}.json`), "utf8"));
-        assert.equal(sha256, manifest.sha256);
-        assert.equal(manifest.build.serverVersion, packedManifest.dependencies["pi-better-server"]);
+        const { build } = decodeServerArtifact({ ...manifest, bytes });
+        assert.equal(build.platform, platform);
+        assert.equal(build.serverVersion, packedManifest.dependencies["pi-better-server"]);
         assert.equal(createRequire(join(client, "src/runtime/client.mjs")).resolve(`pi-better-server/runtime-artifacts/${platform}.gz`), realpathSync(archive));
       }
     }
@@ -299,6 +302,58 @@ test("the bundled tarball loads the default extensions and shares one verified s
       !packed.some((path) => path.startsWith("node_modules/pi-better-sandbox/bin/")),
       "the bundled sandbox must ship no launcher executable",
     );
+
+    await t.test("managed runtime clients distinguish an unsupported host from a broken installation before startup", () => {
+      const agentDir = join(workDir, "runtime-agent");
+      const consumers = join(unpackedDir, "node_modules");
+      function startupError(consumer, os) {
+        const cli = join(consumers, consumer, "runtime-client/src/runtime/status-cli.mjs");
+        const probe = `
+          Object.defineProperty(process, "platform", { value: process.argv[1] });
+          Object.defineProperty(process, "arch", { value: "x64" });
+          await import(process.argv[2]);
+        `;
+        const result = spawnSync(process.execPath, ["--input-type=module", "-e", probe, os, pathToFileURL(cli).href], {
+          encoding: "utf8", env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" },
+        });
+        assert.equal(result.status, 1, result.stderr);
+        assert.equal(existsSync(agentDir), false, "failure must precede runtime registration");
+        return result.stderr;
+      }
+      function checkUnsupportedWindows(consumer) {
+        const error = startupError(consumer, "win32");
+        assert.match(error, /managed Subagents and Background Tasks on win32-x64/);
+        assert.ok(error.includes("https://github.com/1aboveio/pi-better-harness/issues/917"));
+        assert.doesNotMatch(error, /reinstall/i);
+      }
+      // #918 ships a Windows artifact. Managed execution still needs release acceptance.
+      checkUnsupportedWindows("pi-better-background-tasks");
+
+      const consumer = "pi-better-subagents";
+      const manifests = join(consumers, consumer, "runtime-client/artifacts");
+      const archives = join(serverDir, "runtime-artifacts");
+      rmSync(join(manifests, "win32-x64.json"));
+      rmSync(join(archives, "win32-x64.gz"));
+      checkUnsupportedWindows(consumer);
+
+      const manifest = join(manifests, "linux-x64.json");
+      const archive = join(archives, "linux-x64.gz");
+      function checkBrokenInstallation(reason) {
+        const error = startupError(consumer, "linux");
+        assert.match(error, /invalid managed runtime installation for linux-x64/i);
+        assert.match(error, /reinstall.*pi-better-server/i);
+        assert.match(error, reason);
+      }
+      rmSync(archive);
+      checkBrokenInstallation(/linux-x64\.gz/);
+      writeFileSync(archive, "damaged archive");
+      checkBrokenInstallation(/compressed integrity mismatch/);
+      copyFileSync(join(archives, "linux-arm64.gz"), archive);
+      copyFileSync(join(manifests, "linux-arm64.json"), manifest);
+      checkBrokenInstallation(/targets linux-arm64, expected linux-x64/);
+      rmSync(manifest);
+      checkBrokenInstallation(/linux-x64\.json/);
+    });
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
