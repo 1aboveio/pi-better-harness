@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { connectRuntimeSocket as connect } from "./windows-native.ts";
+import { connect } from "node:net";
+import { connectRuntimeSocket } from "./windows-native.ts";
 import { posix, resolve } from "node:path";
 import { userInfo } from "node:os";
 import { performance } from "node:perf_hooks";
@@ -50,7 +51,8 @@ export class WorkClient {
     snapshotGeneration = 0;
 
     constructor(socketPath, agentDir, requiredCapabilities = []) {
-        this.socket = typeof socketPath === "string" ? connect(socketPath) : socketPath;
+        const openSocket = process.platform === "win32" ? connectRuntimeSocket : connect;
+        this.socket = typeof socketPath === "string" ? openSocket(socketPath) : socketPath;
         this.socket.setEncoding("utf8");
         this.socket.on("data", chunk => {
             this.buffer += chunk;

@@ -38,6 +38,7 @@ export function ownerIdentityVerified(owner: DaemonOwnerIdentity): boolean {
 export function processMatchesStart(pid: number, start: unknown): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0 || typeof start !== "string") return false;
   if (!/^\d+$/.test(start)) {
+    if (process.platform === "win32") return false;
     // Background runner claims use ps lstart on both supported platforms;
     // Subagent Linux records use /proc ticks. Compare in the recorded format.
     try {
