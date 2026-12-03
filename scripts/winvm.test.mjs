@@ -139,8 +139,13 @@ test("TAT polls one invocation at a time with a normal user, preserves actual ex
   const task = { InstanceId: s.instance, InvocationId: "inv-a", TaskStatus: "SUCCESS", TaskResult: { Output: Buffer.from("ok").toString("base64"), ExitCode: 0, Dropped: 0 } };
   const tat = {
     RunCommand: async req => {
-      assert.deepEqual(req.InstanceIds, [s.instance]); assert.equal(req.Username, "PiWinTest"); assert.equal(req.Timeout, 60);
-      assert.match(Buffer.from(req.Content, "base64").toString(), /S-1-5-32-544/);
+      assert.deepEqual(req.InstanceIds, [s.instance]); assert.equal(req.Timeout, 60);
+      assert.equal(req.CommandType, "POWERSHELL");
+      const launcher = Buffer.from(req.Content, "base64").toString();
+      assert.match(launcher, /PiWinTest" -LogonType S4U -RunLevel Limited/);
+      assert.match(launcher, /C:\\Program Files\\PiWinVM/);
+      const encoded = launcher.match(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/)[1];
+      assert.match(Buffer.from(encoded, "base64").toString(), /S-1-5-32-544/);
       return { InvocationId: "inv-a" };
     },
     DescribeInvocationTasks: async req => {

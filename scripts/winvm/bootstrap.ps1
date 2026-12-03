@@ -17,7 +17,7 @@ Install-Zip 'https://github.com/git-for-windows/git/releases/download/v2.56.1.wi
 
 $password = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'aA1!') -AsPlainText -Force
 $user = New-LocalUser -Name PiWinTest -Password $password -Description 'Disposable harness verification'
-# A TAT service logon can precede the user's first interactive logon.
+# Initialize the profile before the test user's first batch logon.
 Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
 using System.Text;

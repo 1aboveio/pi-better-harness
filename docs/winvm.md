@@ -18,9 +18,9 @@ Grant the following actions within the verification account. Scope resource-leve
 | Service | Actions |
 | --- | --- |
 | STS | `GetCallerIdentity` |
-| VPC | `DescribeVpcs`, `DescribeSubnets`, `DescribeRouteTables`, `DescribeSecurityGroupPolicies`, and `DescribeAddresses` for instance-bound egress. The security-group query may require the legacy CAM action `cvm:DescribeSecurityGroupPolicys`. |
+| VPC | `DescribeVpcs`, `DescribeSubnets`, `DescribeRouteTables`, `DescribeSecurityGroupPolicies`, and `DescribeAddresses` for instance-bound egress. The regional APIs can require the legacy CAM actions `cvm:DescribeSecurityGroupPolicys` and `cvm:DescribeAddresses`. |
 | CVM | `DescribeImages`, `InquiryPriceRunInstances`, `RunInstances` with tags at launch and CAM payment permission `finance:trade`, `DescribeInstances`, `DescribeInstancesActionTimer`, `TerminateInstances` |
-| TAT | `DescribeAutomationAgentStatus`, `RunCommand`, `DescribeInvocationTasks` |
+| TAT | Grant `DescribeAutomationAgentStatus` and `RunCommand` on the tagged CVMs. Polling also needs `DescribeInvocationTasks` on the regional TAT `command/*` resource. |
 | CBS | `DescribeDisks` uses the CAM action `cvm:DescribeDisks`. |
 | COS | Read the bucket ACL, policy, versioning and lifecycle. Allow listing restricted to `winvm/` and GetObject, PutObject and DeleteObject under that prefix. |
 
@@ -56,7 +56,7 @@ npm run winvm -- exec 'whoami; (Get-CimInstance Win32_OperatingSystem).Caption; 
 
 The first `up` prints the CVM quote. The approved invocation requests a fresh quote and rejects an estimate above the supplied ceiling. The amount covers the quoted CVM configuration and any instance-bound hourly bandwidth for the requested TTL. COS requests, storage and NAT traffic have separate charges. An existing session keeps its original deadline when reused.
 
-CVM receives a scheduled termination in the original creation request. The CLI reads back the exact instance, action, UTC expiry and pending status before bootstrap. Windows setup installs checksum-pinned Node 22/npm and MinGit. Product commands run through TAT under the local non-administrator `PiWinTest` account. The reported versions come from that account.
+CVM receives a scheduled termination in the original creation request. The CLI reads back the exact instance, action, UTC expiry and pending status before bootstrap. Windows setup installs checksum-pinned Node 22/npm and MinGit. TAT invokes a fixed launcher. Windows Task Scheduler starts each product command under the local `PiWinTest` account with a limited token. The launcher keeps its script in Program Files, grants the user write access to the output file, and removes the task when it finishes. The command verifies its own identity before accessing the workspace.
 
 To exercise two edits, modify a tracked file and create an untracked source file in the worktree. Sync before each run. This example runs a Windows contract from the existing Windows CI lane and saves its output.
 
