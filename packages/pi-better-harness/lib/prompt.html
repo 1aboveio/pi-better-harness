@@ -5,7 +5,13 @@
 <main class="prompts"><div class="page-head"><h1>Prompt manager</h1><a class="action" href="#revision-history" id="history-link">Revision history</a></div>
 <div class="revision-bar panel"><div><span class="caption">Active revision</span><strong id="active-id"></strong></div>
 <label>Editing from<select id="revisions"></select></label><button id="refresh">Refresh</button></div>
-<p role="status" id="notice"></p><nav class="tabs" aria-label="Prompt workspace"><button data-view="edit">Edit</button><button data-view="replay">Replay</button></nav>
+<p role="status" id="notice"></p><nav class="tabs" aria-label="Prompt workspace"><button data-view="edit">Edit</button><button data-view="replay">Replay</button><button data-view="templates">Model templates</button></nav>
+<section id="templates" hidden>
+<div class="page-head"><h2>Official Codex templates</h2><button id="template-refresh">Refresh</button></div>
+<div class="template-selectors"><label>Source<select id="template-source"></select></label><label id="template-model-label">Model<select id="template-model"></select></label></div>
+<p id="template-message" role="status"></p>
+<article id="template-result" hidden><h3 id="template-title"></h3><dl class="metadata"><dt>Release</dt><dd><a id="template-upstream"></a></dd><dt>SHA-256</dt><dd><code id="template-digest"></code></dd></dl><pre id="template-text" tabindex="0" aria-label="Original template text"></pre></article>
+</section>
 <section id="edit"><div class="workspace">
 <section class="panel module-list"><h2>Modules</h2><div id="rows"></div><button id="add">+ Add module</button></section>
 <section class="panel module-edit"><span id="module-origin" class="caption"></span><h2 id="module-title">Module</h2><code id="module-id"></code><div id="editor"></div>

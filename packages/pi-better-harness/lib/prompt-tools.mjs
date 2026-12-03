@@ -93,6 +93,7 @@ export default function registerPromptTools(pi) {
           suites: suites().map(({ id, label }) => ({ id, label })), models: models().map(([key]) => key) };
       },
       async run(args) {
+        if (args.action === "codex_session_template") return codexModelPrompt({ includeText: true });
         if (args.action === "session_plan" || args.action === "session_sample") {
           const plan = sessionPlan(ctx.sessionManager?.getSessionId?.(),task,capture);
           if (args.action === "session_plan") return plan;

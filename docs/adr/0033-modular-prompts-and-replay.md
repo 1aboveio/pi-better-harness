@@ -94,7 +94,7 @@ The local Web console and Pi TUI use the same selected agent directory (`PI_CODI
 | Terminal, managing the server | `pi-better-harness web` | Opens **Server** in the same console. Select **Prompts** to reach **Edit**. |
 | Active Pi TUI | `/harness-settings → Prompt manager → Open in browser` | Opens **Prompts → Edit** using the TUI’s agent directory. The existing TUI manager remains accessible from the same menu. |
 
-Opening the page is independent of granting access to session captures. Use **Connect browser** when access to the owning Pi session is needed. Recommendations may use sessions or reviewed imports already authorized for this workspace. Entering a view never starts a model request. The prompt workflow is **Edit → Save → optional Replay**, with only **Edit** and **Replay** in the workspace navigation.
+Opening the page is independent of granting access to session captures. Use **Connect browser** when access to the owning Pi session is needed. Recommendations may use sessions or reviewed imports already authorized for this workspace. Entering a view never starts a model request. The prompt workflow is **Edit → Save → optional Replay**. The read-only **Model templates** tab displays the packaged official Codex templates and the template last loaded by a selected connected session.
 
 | Local user action | Product behavior in both interfaces |
 | --- | --- |

@@ -120,6 +120,11 @@ mark { background: #d3eecf; color: var(--ink) }
 .revision-bar strong { font: 14px var(--mono) } .tabs { margin: 14px 0 18px; border-bottom: 1px solid var(--line) }
 .tabs button { border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; padding: 8px 12px }
 .tabs [aria-current=true] { border-color: var(--green); color: var(--green) }
+.template-selectors { display: flex; flex-wrap: wrap; gap: 14px }
+.template-selectors label { display: grid; gap: 5px; max-width: 100% }
+.template-selectors select { max-width: 100% }
+#templates .metadata { overflow-wrap: anywhere }
+#template-text { white-space: pre-wrap; overflow-wrap: anywhere; padding: 16px; background: white; border: 1px solid var(--line); border-radius: 6px; line-height: 1.55 }
 .workspace { display: grid; grid-template-columns: minmax(150px,.72fr) minmax(230px,1.08fr) minmax(260px,1.4fr); gap: 14px; align-items: start }
 .workspace > section { padding: 17px; min-width: 0 } .workspace h2 { margin: 5px 0 8px } .module-list h3 { margin: 14px 0 5px }
 .module-list > button { margin-top: 12px } .module-option { display: flex; align-items: center; gap: 3px }

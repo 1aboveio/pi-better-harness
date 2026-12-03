@@ -319,13 +319,60 @@ async function refreshPair(preferredEvidence) {
   showEvidence();
   await refreshReplay();
 }
+let templateCatalog, templateRequest = 0;
+async function showTemplate(reloadCatalog = false) {
+  const request = ++templateRequest;
+  const message = el("template-message"), source = el("template-source"), model = el("template-model");
+  el("template-result").hidden = true;
+  el("template-text").textContent = "";
+  message.textContent = "Loading template…";
+  try {
+    if (reloadCatalog || !templateCatalog) {
+      const catalog = await api("codex_template_catalog");
+      if (request !== templateRequest) return;
+      templateCatalog = catalog;
+      const previous = source.value;
+      const releases = node("optgroup"); releases.label = "Packaged releases";
+      for (const release of catalog.releases) releases.append(new Option(release.tag, release.tag));
+      source.replaceChildren(releases);
+      if (catalog.sessions.length) {
+        const sessions = node("optgroup"); sessions.label = "Connected sessions";
+        for (const session of catalog.sessions) sessions.append(new Option(session.name, session.id));
+        source.append(sessions);
+      }
+      source.value = previous && [...source.options].some(o => o.value === previous) ? previous : catalog.active;
+    }
+    const release = templateCatalog.releases.find(r => r.tag === source.value);
+    el("template-model-label").hidden = !release;
+    if (release) options("template-model", release.models.map(id => ({ id, label:id })), model.value);
+    const result = await api("codex_template", release ? { tag:release.tag, model:model.value } : { session:source.value });
+    if (request !== templateRequest) return;
+    if (!result) { message.textContent = "This session has no active Codex model template."; return; }
+    el("template-title").textContent = result.model;
+    el("template-digest").textContent = result.sha256;
+    el("template-upstream").textContent = result.tag + " · " + result.commit.slice(0, 10);
+    el("template-upstream").href = "https://github.com/openai/codex/blob/" + encodeURIComponent(result.commit) + "/codex-rs/models-manager/models.json";
+    el("template-text").textContent = result.text;
+    message.textContent = ""; el("template-result").hidden = false;
+  } catch (e) {
+    if (request === templateRequest) message.textContent = e.message;
+  }
+}
+el("template-source").onchange = el("template-model").onchange = () => showTemplate();
+el("template-refresh").onclick = () => showTemplate(true);
 function tab(view) {
-  const returning = view === "edit" && !el("replay").hidden;
+  const returning = view === "edit" && el("edit").hidden;
   history.replaceState(null,"","/prompts/" + view);
   for (const b of document.querySelectorAll("[data-view]")) {
     el(b.dataset.view).hidden = b.dataset.view !== view; b.setAttribute("aria-current", String(b.dataset.view === view));
   }
-  if (state && view === "replay") refreshReplay().catch(e=>{el("notice").textContent=e.message;});
+  for (const item of [document.querySelector(".revision-bar"),el("history-link"),el("revision-history"),el("packageProof")]) {
+    item.hidden = view === "templates";
+  }
+  if (view === "templates") { el("notice").textContent = ""; return showTemplate(true); }
+  ++templateRequest;
+  if (!state) return handle(refresh)();
+  if (view === "replay") refreshReplay().catch(e=>{el("notice").textContent=e.message;});
   if (returning && focused) {
     el("editor").querySelector("textarea")?.focus({preventScroll:true});
   }
@@ -356,4 +403,4 @@ for (const [button,action] of [["evaluate","evaluate"],["runResponse","replay"]]
 });
 el("judge").onclick = handle(async () => { const id = await api("judge", { base:evidence.active,candidate:evidence.candidate,evidence:evidence.evidenceId,rubric:el("rubric").value, judgment:el("judgment").value }); await refresh(id); });
 el("promote").onclick = handle(async () => { if (confirm("Promote " + evidence.active + " → " + evidence.candidate + "?")) { await api("promote",{ base:evidence.active,candidate:evidence.candidate,evidence:evidence.evidenceId, confirmed:true }); await refresh(); } });
-tab(location.pathname.endsWith("/replay") ? "replay" : "edit"); await handle(refresh)();
+await tab(location.pathname.endsWith("/templates") ? "templates" : location.pathname.endsWith("/replay") ? "replay" : "edit");

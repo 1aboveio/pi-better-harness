@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import test from "node:test";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { installCatalog } from "../../../scripts/sync-codex-model-prompts.mjs";
 import register from "../lib/codex-model-prompt.mjs";
+import { shareSession, startPromptWeb } from "../lib/prompt-web.mjs";
 
 const assets = fileURLToPath(new URL("../lib/codex-models/", import.meta.url));
 const snapshot = JSON.parse(readFileSync(join(assets, "catalog.json")));
@@ -18,6 +21,77 @@ const idA = Object.keys(models)[0];
 const idB = Object.keys(models).find(id => models[id] !== models[idA]);
 const body = id => readFileSync(join(assets, "texts", models[id] + ".md"), "utf8");
 const sha = text => createHash("sha256").update(text).digest("hex");
+
+test("Web viewer reads the selected official bytes and contacts only the selected shared session", async t => {
+  const dir = temp(t);
+  const previous = process.env.PI_HARNESS_WEB_UI;
+  process.env.PI_HARNESS_WEB_UI = "1";
+  t.after(() => { if (previous === undefined) delete process.env.PI_HARNESS_WEB_UI; else process.env.PI_HARNESS_WEB_UI = previous; });
+  const web = await startPromptWeb(dir);
+  t.after(() => web.close());
+  const origin = new URL(web.url).origin;
+  const api = async args => {
+    const res = await fetch(origin + "/api", {
+      method: "POST",
+      headers: { origin, authorization: "Bearer " + web.token, "content-type": "application/json" },
+      body: JSON.stringify(args),
+    });
+    const data = await res.json();
+    if (!res.ok) throw Error(data.error);
+    return data.result;
+  };
+  const expected = { tag:snapshot.active, model:idB, commit:snapshot.releases[snapshot.active].commit, sha256:models[idB], text:body(idB) };
+  const calls = [];
+  const peer = await shareSession(dir, "Pinned session", { run: args => {
+    calls.push(args.action);
+    assert.equal(args.action, "codex_session_template");
+    return { ...expected, model:"openai/" + idB };
+  } });
+  t.after(() => peer.close());
+  const idle = await shareSession(dir, "Idle session", { run: ({action}) => {
+    calls.push("idle:" + action);
+    return null;
+  } });
+  t.after(() => idle.close());
+  const catalog = await api({ action:"codex_template_catalog" });
+  const pinnedId = catalog.sessions.find(s => s.name === "Pinned session").id;
+  const idleId = catalog.sessions.find(s => s.name === "Idle session").id;
+  assert.ok(catalog.releases.some(r => r.tag === snapshot.active && r.models.includes(idB)));
+  assert.deepEqual(await api({action:"codex_template", tag:snapshot.active, model:idB}), expected);
+  for (const [tag, model] of [["__proto__", idA],[snapshot.active,"constructor"],[snapshot.active,"../LICENSE"]]) {
+    await assert.rejects(api({action:"codex_template", tag, model}), /Unknown Codex/);
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await api({action:"codex_template", session:pinnedId}), { ...expected, model:"openai/" + idB });
+  assert.deepEqual(calls, ["codex_session_template"]);
+  assert.equal(await api({action:"codex_template", session:idleId}), null);
+  await assert.rejects(api({action:"codex_template", session:"../other"}), /disconnected/);
+  if (process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1") return;
+  const config = join(dir, "browser.json");
+  writeFileSync(config, "{}");
+  const browser = async (...args) => (await promisify(execFile)("agent-browser", ["--config",config,"--session","codex-view-" + process.pid,...args], {timeout:30000})).stdout.trim();
+  try {
+    await browser("open", origin + "/prompts/templates#" + web.token);
+    await browser("wait", "--fn", "!document.querySelector('#template-result').hidden");
+    await browser("select", "#template-model", idB);
+    await browser("wait", "--text", models[idB]);
+    assert.equal(sha(JSON.parse(await browser("eval", "document.querySelector('#template-text').textContent"))), models[idB]);
+    await browser("select", "#template-source", pinnedId);
+    await browser("wait", "--text", "openai/" + idB);
+    assert.equal(await browser("eval", "document.querySelector('#template-model-label').hidden"), "true");
+    await browser("select", "#template-source", idleId);
+    await browser("wait", "--text", "This session has no active Codex model template.");
+    assert.equal(await browser("eval", "document.querySelector('#template-text').textContent.length"), "0");
+    await browser("select", "#template-source", snapshot.active);
+    await browser("click",'[data-view="edit"]');
+    await browser("wait","#editor textarea");
+    await browser("fill","#editor textarea","Keep this unsaved draft");
+    await browser("click",'[data-view="templates"]');
+    await browser("wait", "--fn", "!document.querySelector('#template-result').hidden");
+    await browser("click",'[data-view="edit"]');
+    assert.equal(await browser("get","value","#editor textarea"), "Keep this unsaved draft");
+  } finally { await browser("close"); }
+});
 
 function temp(t) {
   const dir = mkdtempSync(join(tmpdir(), "official-codex-test-"));
@@ -57,9 +131,13 @@ test("named section keeps unrelated sections and chooses the exact provider and 
   }
   assert.equal(select("openai", idA), body(idA));
   assert.equal(inspect().sha256, models[idA]);
+  assert.ok(!Object.hasOwn(inspect(), "text"));
+  assert.equal(inspect({ includeText: true }).text, body(idA));
   assert.equal(select("openai-codex", idB), body(idB));
+  assert.equal(inspect({ includeText: true }).model, "openai-codex/" + idB);
   assert.equal(select("unrelated", idA), undefined);
   assert.equal(inspect(), null);
+  assert.equal(inspect({ includeText: true }), null);
 });
 
 test("recorded Pi requests use the official text through switch, compact, resume and fork", async t => {

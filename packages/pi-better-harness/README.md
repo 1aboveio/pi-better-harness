@@ -26,7 +26,9 @@ For a matching model on `openai` or `openai-codex`, Harness loads OpenAI's exact
 `model_messages.instructions_template` alongside Pi's own instructions. Both
 foreground and isolated worker sessions use the packaged catalog. No local
 Codex installation, network request or Codex model cache is required.
-The Prompt Manager shows the selected model, official release and SHA-256.
+In the Web console, open **Prompts → Model templates** to read the original
+template by release and model. Select a connected session under **Source** to
+read its loaded version. The viewer includes the upstream commit and SHA-256.
 Sessions pin the release on first use and retain it across resume and fork.
 Use `/reload` after upgrading Harness to adopt a newer packaged release.
 

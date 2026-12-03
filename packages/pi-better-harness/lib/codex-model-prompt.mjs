@@ -19,6 +19,22 @@ function template(sha) {
   return text;
 }
 
+export function codexTemplateCatalog() {
+  const { active, releases } = index();
+  return { active, releases: Object.entries(releases).reverse().map(([tag, release]) => ({
+    tag, models: Object.keys(release.models),
+  })) };
+}
+
+export function readCodexTemplate(tag, model) {
+  const { releases } = index();
+  if (typeof tag !== "string" || !Object.hasOwn(releases, tag)) throw Error("Unknown Codex release");
+  const release = releases[tag];
+  if (typeof model !== "string" || !Object.hasOwn(release.models, model)) throw Error("Unknown Codex model");
+  const sha256 = release.models[model];
+  return { tag, model, commit: release.commit, sha256, text: template(sha256) };
+}
+
 // One registration per session. The release pin survives reloads of the package
 // on disk, compaction and forks; an explicit Pi resource reload adopts updates.
 export default function registerCodexModelPrompt(pi) {
@@ -65,5 +81,7 @@ export default function registerCodexModelPrompt(pi) {
       return { systemPrompt: event.systemPrompt + "\n\n<" + section + ">\n" + text + "\n</" + section + ">" };
     }
   });
-  return () => loaded;
+  return ({ includeText = false } = {}) => includeText && loaded
+    ? { ...loaded, text: template(loaded.sha256) }
+    : loaded;
 }

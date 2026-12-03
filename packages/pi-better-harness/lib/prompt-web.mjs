@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { hostInventories, mcpAuthenticator } from "./console-inventory.mjs";
 import { managerAction } from "./prompt-manager.mjs";
+import { codexTemplateCatalog, readCodexTemplate } from "./codex-model-prompt.mjs";
 import { evaluateSessions, sessionSelection } from "./prompt-sessions.mjs";
 import { webUiDisabledMessage, webUiEnabled } from "./web-ui-flag.mjs";
 
@@ -24,6 +25,7 @@ async function listen(dispatch, ui = false, agentDir) {
       "/xterm.css":[new URL("../css/xterm.css",import.meta.resolve("@xterm/xterm")).href,"text/css"],
       "/terminal-view.mjs":["terminal-view.mjs","text/javascript"],
       "/prompts/edit":["prompt.html","text/html"], "/prompts/replay":["prompt.html","text/html"],
+      "/prompts/templates":["prompt.html","text/html"],
       "/console.js":["console-ui.mjs","text/javascript"],
       "/console-shell.mjs":["console-shell.mjs","text/javascript"],
       "/local-session-ui.mjs":["local-session-ui.mjs","text/javascript"],
@@ -81,9 +83,10 @@ export async function shareSession(dir, name, session) {
   return { close() { endpoint.close(); rmSync(path, { force: true }); } };
 }
 
-function connections(dir) {
+function connections(dir, id) {
   let files;
-  try { files = readdirSync(sessions(dir)); } catch (e) { if (e.code !== "ENOENT") throw e; return []; }
+  try { files = id === undefined ? readdirSync(sessions(dir)) : [id + ".json"]; }
+  catch (e) { if (e.code !== "ENOENT") throw e; return []; }
   return files.filter(f => /^[0-9a-f-]{36}\.json$/.test(f)).flatMap(file => {
     try { return [{ id: file.slice(0, -5), ...JSON.parse(readFileSync(join(sessions(dir), file), "utf8")) }]; }
     catch (e) { if (e.code !== "ENOENT") throw e; return []; }
@@ -95,13 +98,14 @@ export async function startPromptWeb(dir) {
   return listen(async args => {
     if (args.action === "mcp_authenticate") return authenticate(args.server);
     if (args.action === "host_inventory") return inventory(args.inventory);
+    if (args.action === "codex_template_catalog") return { ...codexTemplateCatalog(), sessions: connections(dir).map(({id, name}) => ({id, name})) };
     if (args.action === "host_prompt_state") return {...await managerAction(dir,{...args,action:"state"},null),agentDir:dir};
     if (["console_status","console_start","console_frame","console_inventory"].includes(args.action)) {
       const {consoleDaemon} = await import("./console-daemon.mjs");
       return consoleDaemon(dir,args);
     }
     const needsPeer = args.session || ["state","replay_sources","recommend_fork","recommend_sessions","evaluate_sessions"].includes(args.action);
-    const list = needsPeer ? connections(dir) : [];
+    const list = needsPeer ? connections(dir, args.action === "codex_template" ? args.session : undefined) : [];
     const selected = list.find(s => s.id === args.session);
     const send = async (request, peer = selected) => {
       if (!peer) throw Error("Pi session disconnected. Reconnect from Prompt manager in Pi.");
@@ -115,6 +119,7 @@ export async function startPromptWeb(dir) {
       if (!response.ok) throw Error(data.error);
       return data.result;
     };
+    if (args.action === "codex_template") return args.session ? send({action:"codex_session_template"}) : readCodexTemplate(args.tag, args.model);
     if (args.action === "replay_sources") {
       const sources = await Promise.allSettled(list.map(async peer => {
         const {captures,suites,models} = await send({action:"describe"},peer);
