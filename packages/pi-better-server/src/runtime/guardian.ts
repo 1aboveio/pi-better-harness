@@ -59,7 +59,7 @@ export function maintainGuardian(serverDir: string, server: DaemonOwnerIdentity)
     writeFileSync(temporary, JSON.stringify(attempts), { mode: 0o600 }); renameSync(temporary, path);
     launching = true;
     const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(new URL("../cli.ts", import.meta.url)), "--agent", "pi"], {
-      windowsHide: true, env: { ...process.env, PI_SERVER_GUARDED_CHILD: "", PI_SERVER_GUARDIAN_REBIND: JSON.stringify(server) },
+      env: { ...process.env, PI_SERVER_GUARDED_CHILD: "", PI_SERVER_GUARDIAN_REBIND: JSON.stringify(server) },
       detached: true, windowsHide: true, stdio: ["ignore", "inherit", "inherit"],
     });
     child.once("error", () => { launching = false; }); child.once("exit", () => { launching = false; }); child.unref();

@@ -4,12 +4,24 @@ import { join } from "node:path";
 // Private, x64-only bindings. Library resolution and DLL loading are lazy so POSIX
 // clients and hosts that only inspect the package never load a native module.
 function loadWindowsApi() {
-  const ffi = createRequire(import.meta.url)("@koromix/koffi-win32-x64");
+  const require = createRequire(import.meta.url);
+  let binding: string;
+  try { binding = require.resolve("@koromix/koffi-win32-x64"); }
+  catch {
+    // A package manager may have installed the Server dependency below its own package.
+    binding = createRequire(require.resolve("pi-better-server/package.json")).resolve("@koromix/koffi-win32-x64");
+  }
+  const ffi = require(binding);
   const system = join(process.env.SystemRoot!, "System32");
   const kernel = ffi.load(join(system, "kernel32.dll"));
   const security = ffi.load(join(system, "advapi32.dll"));
   return {
     openProcess: kernel.func("void *OpenProcess(uint32_t access, int inherit, uint32_t pid)"),
+    terminate: kernel.func("int TerminateProcess(void *process, uint32_t code)"),
+    createJob: kernel.func("void *CreateJobObjectW(void *attributes, void *name)"),
+    setJob: kernel.func("int SetInformationJobObject(void *job, int kind, void *limits, uint32_t size)"),
+    assignJob: kernel.func("int AssignProcessToJobObject(void *job, void *process)"),
+    self: kernel.func("void *GetCurrentProcess()"),
     close: kernel.func("int CloseHandle(void *handle)"),
     processTimes: kernel.func("int GetProcessTimes(void *process, void *created, void *exited, void *kernel, void *user)"),
     lastError: kernel.func("uint32_t GetLastError()"),
@@ -30,17 +42,52 @@ function loadWindowsApi() {
 let windows: ReturnType<typeof loadWindowsApi> | undefined;
 function api() { return windows ??= loadWindowsApi(); }
 
+function creationTime(handle: bigint): string | undefined {
+  const created = Buffer.alloc(8);
+  if (!api().processTimes(handle, created, Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8))) return undefined;
+  return created.readBigUInt64LE().toString();
+}
+
 /** FILETIME is a 64-bit count of 100 ns ticks. Keep every bit of the creation time. */
 export function windowsProcessStart(pid: number): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return undefined;
   const os = api();
-  const process = os.openProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);
-  if (!process) return undefined;
+  const handle = os.openProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);
+  if (!handle) return undefined;
+  try { return creationTime(handle); }
+  finally { os.close(handle); }
+}
+
+/** The process handle checked here is the handle used for termination. */
+export function stopWindowsProcess(pid: number, expectedStart: string | undefined): void {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !expectedStart) throw new Error("Cannot verify Windows worker identity");
+  const os = api();
+  const handle = os.openProcess(0x1001 /* QUERY_LIMITED_INFORMATION | TERMINATE */, 0, pid);
+  if (!handle) throw new Error("Cannot open the recorded Windows worker");
   try {
-    const created = Buffer.alloc(8);
-    if (!os.processTimes(process, created, Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8))) return undefined;
-    return created.readBigUInt64LE().toString();
-  } finally { os.close(process); }
+    if (creationTime(handle) !== expectedStart) throw new Error("Windows worker creation time differs");
+    if (!os.terminate(handle, 1)) throw new Error("Cannot stop the verified Windows worker");
+  } finally { os.close(handle); }
+}
+
+let workerJob: bigint | undefined;
+/** Before starting any descendants, place this worker into its own unnamed job.
+ * The OS closes its sole non-inheritable handle if the worker exits or is stopped.
+ */
+export function ownWindowsWorkerTree(): void {
+  if (workerJob) return;
+  const os = api();
+  const job = os.createJob(null, null);
+  if (!job) throw new Error("Cannot create Windows worker job");
+  try {
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION on Windows x64.
+    const limits = Buffer.alloc(144);
+    limits.writeUInt32LE(0x2000 /* JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE */, 16);
+    if (!os.setJob(job, 9, limits, limits.length) || !os.assignJob(job, os.self())) {
+      throw new Error("Cannot contain the Windows worker process tree");
+    }
+    workerJob = job;
+  } finally { if (!workerJob) os.close(job); }
 }
 
 /**

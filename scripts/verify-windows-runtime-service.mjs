@@ -5,7 +5,43 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
+async function verifyWorkerTree(runtime, staging) {
+  const { windowsProcessStart, stopWindowsProcess } = await import(pathToFileURL(join(runtime.root, "src/runtime/windows-native.ts")));
+  const marker = join(staging, "worker-pids.json"), launcher = join(staging, "test-cli.mjs");
+  writeFileSync(launcher, `
+    import { spawn } from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    const leaf = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", windowsHide: true });
+    writeFileSync(${JSON.stringify(marker)}, JSON.stringify([process.pid, leaf.pid]));
+    setTimeout(() => {}, 60000);
+  `);
+  const options = { cwd: staging, windowsHide: true, stdio: "ignore" };
+  const other = spawn(runtime.node, ["-e", "setTimeout(() => {}, 60000)"], options);
+  const worker = spawn(runtime.node, [join(runtime.root, "src/runtime/domain/subagents/child-runtime.mjs"), launcher], options);
+  const deadline = Date.now() + 10000;
+  try {
+    while (!existsSync(marker)) {
+      assert.equal(worker.exitCode, null, "worker bootstrap exited before publishing its child PIDs");
+      assert.ok(Date.now() < deadline, "worker startup timed out");
+      await delay(50);
+    }
+    const descendants = JSON.parse(readFileSync(marker, "utf8"));
+    const start = windowsProcessStart(worker.pid), otherStart = windowsProcessStart(other.pid);
+    assert.ok(start && otherStart && descendants.every(pid => windowsProcessStart(pid)));
+    assert.throws(() => stopWindowsProcess(worker.pid, "1"), /creation time differs/);
+    assert.throws(() => stopWindowsProcess(other.pid, undefined), /verify/);
+    stopWindowsProcess(worker.pid, start);
+    while (descendants.some(pid => { try { process.kill(pid, 0); return true; } catch { return false; } })) {
+      assert.ok(Date.now() < deadline, "worker descendants survived termination");
+      await delay(50);
+    }
+    assert.equal(windowsProcessStart(other.pid), otherStart);
+    console.log(`Stopped worker ${worker.pid} and descendants ${descendants.join(", ")}; unrelated process ${other.pid} retained its identity.`);
+  } finally { worker.kill(); other.kill(); }
+}
+
 export async function verifyWindowsService(runtime, staging, exchange) {
+  await verifyWorkerTree(runtime, staging);
   const agent = join(staging, "agent profile"), server = join(agent, "server");
   mkdirSync(server, { recursive: true });
   const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: server,
@@ -45,7 +81,7 @@ export async function verifyWindowsService(runtime, staging, exchange) {
     assert.equal(ownerIdentityVerified({ ...owner.owner, start: "1" }), false);
     writeFileSync(join(exchange, "pipe.txt"), pipe, { flag: "wx" });
     while (!existsSync(join(exchange, "denied"))) {
-      if (Date.now() > deadline) throw new Error("Timed out waiting for cross-user denial");
+      if (existsSync(join(exchange, "failed")) || Date.now() > deadline) throw new Error("Cross-user denial check failed or timed out");
       await delay(100);
     }
     assert.equal(freshClient().instanceId, first.instanceId);

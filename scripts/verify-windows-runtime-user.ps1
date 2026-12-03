@@ -35,10 +35,20 @@ try {
         New-Item -ItemType File -Path "$exchange/denied" | Out-Null
     }
     if (!$child.WaitForExit(90000)) { throw 'Windows service verification timed out.' }
-    Get-Content "$root/out.log"
-    Get-Content "$root/err.log"
     if ($child.ExitCode -ne 0) { throw "Ordinary-user Windows runtime test exited $($child.ExitCode)." }
+} catch {
+    Write-Host ("Windows acceptance failed: " + $_.Exception.Message)
+    throw
 } finally {
+    if ($child) {
+        if (!$child.HasExited) {
+            New-Item -ItemType File -Path "$exchange/failed" -Force | Out-Null
+            if (!$child.WaitForExit(60000)) { $child.Kill($true); $child.WaitForExit() }
+        }
+        $child.Dispose()
+    }
+    if (Test-Path "$root/out.log") { Get-Content "$root/out.log" }
+    if (Test-Path "$root/err.log") { Get-Content "$root/err.log" }
     Remove-LocalUser -SID $user.SID
-    if ($root -and (Test-Path $root)) { Remove-Item -LiteralPath $root -Recurse -Force }
+    if ($root -and (Test-Path $root)) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Continue }
 }
