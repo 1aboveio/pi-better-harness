@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -9,7 +9,7 @@ import test from "node:test";
 import { provider, storagePolicy } from "./winvm/cloud.mjs";
 import { config, down, instanceRequest, tool, ttlMinutes, up } from "./winvm/session.mjs";
 import { safePath, snapshot, sourceFiles } from "./winvm/source.mjs";
-import { run } from "./winvm/tat.mjs";
+import { commandScript, run } from "./winvm/tat.mjs";
 import { transfer } from "./winvm/transfer.mjs";
 
 const c = config({ account: "123", region: "ap-hongkong", vpc: "vpc-test", subnet: "subnet-test", securityGroup: "sg-test", bucket: "test-123" });
@@ -236,4 +236,18 @@ test("cleanup deletes only generated objects inside the exact session prefix", a
   assert.deepEqual([...objects], [other]);
   objects.add(`winvm/${id}/manual-file`);
   await assert.rejects(cloud.cleanStorage({ id }), /Unexpected COS object/);
+});
+
+test("the TAT PowerShell command form returns the original script exit and Unicode output", t => {
+  const shell = process.platform === "win32" ? "powershell.exe" : "pwsh";
+  if (spawnSync(shell, ["-NoProfile", "-Command", "exit 0"]).error?.code === "ENOENT") return t.skip("PowerShell is unavailable");
+  const temp = mkdtempSync(join(tmpdir(), "winvm-shell-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const file = join(temp, "outer.ps1");
+  for (const [input, code] of [["Write-Output '完成'; exit 37", 37], ["Write-Output '完成'", 0], ["throw 'failure'", 1]]) {
+    writeFileSync(file, "$ErrorActionPreference = 'Stop'\n" + commandScript(input));
+    const result = spawnSync(shell, ["-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; & '" + file.replaceAll("'", "''") + "'"], { encoding: "utf8" });
+    assert.equal(result.status, code, result.stderr);
+    if (code !== 1) assert.match(result.stdout, /完成/);
+  }
 });

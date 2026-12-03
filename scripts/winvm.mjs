@@ -8,7 +8,7 @@ import { writeFileAtomically } from "./atomic-write.mjs";
 import { connect } from "./winvm/cloud.mjs";
 import { assertOwned, config, down, ttlMinutes, up } from "./winvm/session.mjs";
 import { safePath, snapshot, sourceFiles } from "./winvm/source.mjs";
-import { psString } from "./winvm/tat.mjs";
+import { commandScript, psString } from "./winvm/tat.mjs";
 
 const usage = `npm run winvm -- up [--ttl 2h] [--approve-cost AMOUNT]
 npm run winvm -- status | files | sync | down
@@ -83,7 +83,7 @@ async function main([command, ...args]) {
     if (command === "exec") {
       const seconds = Number(values.timeout ?? 300);
       if (!Number.isInteger(seconds) || seconds < 1 || seconds > 1800) throw new Error("Timeout must be 1 through 1800 seconds.");
-      const output = await cloud.run(s, positionals[0] + "\nexit $LASTEXITCODE", { seconds });
+      const output = await cloud.run(s, commandScript(positionals[0]), { seconds });
       process.stdout.write(redact(output));
     } else if (command === "sync") {
       const { body, count, sha256 } = snapshot(root);

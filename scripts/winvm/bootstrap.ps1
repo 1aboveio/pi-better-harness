@@ -17,6 +17,18 @@ Install-Zip 'https://github.com/git-for-windows/git/releases/download/v2.56.1.wi
 
 $password = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'aA1!') -AsPlainText -Force
 $user = New-LocalUser -Name PiWinTest -Password $password -Description 'Disposable harness verification'
+# A TAT service logon can precede the user's first interactive logon.
+Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+using System.Text;
+public static class WinVmProfile {
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+    public static extern int CreateProfile(string sid, string name, StringBuilder path, uint size);
+}
+'@
+$profilePath = New-Object Text.StringBuilder 260
+$result = [WinVmProfile]::CreateProfile($user.SID.Value, $user.Name, $profilePath, 260)
+if ($result -ne 0) { throw "Could not initialize the test user's profile ($result)." }
 $users = Get-LocalGroup -SID 'S-1-5-32-545'
 if (-not (Get-LocalGroupMember $users | Where-Object SID -eq $user.SID)) {
     Add-LocalGroupMember -Group $users -Member $user

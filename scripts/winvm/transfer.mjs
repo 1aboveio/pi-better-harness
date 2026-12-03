@@ -53,6 +53,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     db.exec("BEGIN IMMEDIATE");
     console.log(await transfer(process.cwd(), args));
   }
-  catch (error) { console.error(error.message.replace(/https?:\/\/\S+/gi, "[URL]")); process.exitCode = 1; }
+  catch (error) { console.error("winvm transfer: " + error.message.replace(/https?:\/\/\S+/gi, "[URL]")); process.exitCode = 1; }
   finally { db.close(); }
 }
