@@ -22,6 +22,7 @@ const env = { ...process.env, USERPROFILE: homedir, LOCALAPPDATA: local, APPDATA
   TEMP: temp, TMP: temp, npm_config_cache: join(local, "npm-cache") };
 const sdk = ["@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"];
 function npmRun(directory, args) {
+  console.log("Running npm", args[0], "in", directory);
   execFileSync(process.execPath, [npm, ...args, "--save-exact", "--prefer-offline", "--no-audit", "--no-fund"], {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
   });
@@ -54,6 +55,9 @@ try {
   npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
   npmRun(upgrade, ["install", ...tarballs]);
   verify(upgrade, true);
+} catch (error) {
+  console.error("Installed-package acceptance failed", error);
+  throw error;
 } finally {
   // The service releases its logs and SQLite handles after the idle timeout.
   rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 });

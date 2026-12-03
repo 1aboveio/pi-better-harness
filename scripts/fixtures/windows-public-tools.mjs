@@ -110,7 +110,9 @@ try {
     await recover("bg_task_log", { id: task }, result);
     if (process.platform === "win32") {
       const refused = await call("subagent_spawn", { prompt: "Check required confinement", tools: "read", sandbox: true, callback: false });
-      assert.ok(!refused.result.details?.runId && /sandbox|confinement/i.test(output(refused)), output(refused));
+      assert.equal(refused.result.details?.runId, undefined);
+      assert.match(output(refused), /sandbox (?:is )?(?:unavailable|unsupported)/i);
+      assert.match(output(refused), /win32|windows/i);
     }
     writeFileSync(join(root, "receipt.json"), JSON.stringify({ runId: started.result.details.runId, result }));
     console.log("Fresh foreground processes recovered", result, "and stopped", second.result.details.runId);
