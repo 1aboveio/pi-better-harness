@@ -166,6 +166,51 @@ export function directShellInterpreter(
     return undefined;
 }
 
+// The standalone SDK embeds its child-process utilities in the binary. Keep one
+// exit hook for live groups and drain output until inherited pipes go quiet.
+const standaloneGroups = new Set<number>();
+function killStandaloneGroups(): void {
+    for (const pid of standaloneGroups) {
+        try { process.kill(-pid, "SIGKILL"); } catch { /* The group already exited. */ }
+    }
+}
+const standaloneChildren = {
+    trackDetachedChildPid(pid: number) {
+        if (!standaloneGroups.size) process.on("exit", killStandaloneGroups);
+        standaloneGroups.add(pid);
+    },
+    untrackDetachedChildPid(pid: number) {
+        standaloneGroups.delete(pid);
+        if (!standaloneGroups.size) process.off("exit", killStandaloneGroups);
+    },
+    waitForChildProcess(child: ReturnType<typeof spawn>): Promise<number | null> {
+        return new Promise((resolve, reject) => {
+            let idle: NodeJS.Timeout | undefined;
+            const refresh = () => idle?.refresh();
+            child.stdout?.on("data", refresh);
+            child.stderr?.on("data", refresh);
+            child.once("exit", () => {
+                idle = setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy(); }, 100);
+            });
+            child.once("error", reject);
+            child.once("close", code => {
+                clearTimeout(idle);
+                child.stdout?.off("data", refresh);
+                child.stderr?.off("data", refresh);
+                resolve(code);
+            });
+        });
+    },
+};
+
+async function childProcessLifecycle() {
+    if (process.versions.bun) return standaloneChildren;
+    const sdkUtils = join(PiCodingAgent.getPackageDir(), "dist", "utils");
+    const { waitForChildProcess } = await import(pathToFileURL(join(sdkUtils, "child-process.js")).href);
+    const { trackDetachedChildPid, untrackDetachedChildPid } = await import(pathToFileURL(join(sdkUtils, "shell.js")).href);
+    return { waitForChildProcess, trackDetachedChildPid, untrackDetachedChildPid };
+}
+
 /** Spawn one process group, drain both pipes, and stop the group on cancel or timeout. */
 async function spawnTracked(file: string, fileArgs: readonly string[], options: {
     cwd: string;
@@ -175,9 +220,7 @@ async function spawnTracked(file: string, fileArgs: readonly string[], options: 
     timeout?: number | undefined;
     reportSignal?: boolean;
 }): Promise<{ exitCode: number | null }> {
-    const sdkUtils = join(PiCodingAgent.getPackageDir(), "dist", "utils");
-    const { waitForChildProcess } = await import(pathToFileURL(join(sdkUtils, "child-process.js")).href);
-    const { trackDetachedChildPid, untrackDetachedChildPid } = await import(pathToFileURL(join(sdkUtils, "shell.js")).href);
+    const { waitForChildProcess, trackDetachedChildPid, untrackDetachedChildPid } = await childProcessLifecycle();
     if (options.signal?.aborted) throw new Error("aborted");
     return await new Promise<{ exitCode: number | null }>((resolvePromise, reject) => {
         const child = spawn(file, [...fileArgs], { cwd: options.cwd, detached: true, shell: false,
