@@ -6,19 +6,19 @@ Give [Pi](https://pi.dev) a live checklist and keep coding while it reviews a ch
 
 ## Watch native Pi and Harness side by side
 
-Each preview shows the Harness controls. Open the full recording to see the same prompt in native Pi on the left and Harness on the right.
+Each preview plays the same recording as the 1080p player below it, from prompt to result. Native Pi is on the left and Harness is on the right.
 
 ### Todo and tool call folding
 
 Native Pi lists the two steps in chat. Harness checks them off as they finish, then folds eight tool calls into a single line.
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/compare/todo-preview.png">
-  <img src="docs/images/package-gallery/compare/todo-preview.gif" width="720" alt="The Todo advances from 0/2 to 2/2 as Pi inspects the CSV exporter and runs its tests.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/compare/todo-poster.webp">
+  <img src="docs/images/package-gallery/compare/todo-preview.webp" width="1280" alt="Native Pi tracks two steps in chat. Harness checks off both steps and folds the eight tool calls.">
 </picture>
 
 <details>
-<summary>Watch the full Todo comparison · 18s</summary>
+<summary>Play the Todo comparison in 1080p · 18s</summary>
 
 https://github.com/user-attachments/assets/daf84108-38c7-4402-81f2-7a563221036f
 
@@ -31,12 +31,12 @@ https://github.com/user-attachments/assets/daf84108-38c7-4402-81f2-7a563221036f
 The native session waits for a second Pi to finish a code review. With Harness, the prompt is ready while `reviewer-1` works. Its findings arrive in the same chat.
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/compare/subagent-preview.png">
-  <img src="docs/images/package-gallery/compare/subagent-preview.gif" width="720" alt="The main session is idle while reviewer-1 works, then the reviewer is marked complete.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/compare/subagent-poster.webp">
+  <img src="docs/images/package-gallery/compare/subagent-preview.webp" width="1280" alt="Native Pi waits for its reviewer. The Harness prompt is available while reviewer-1 works, then the review arrives.">
 </picture>
 
 <details>
-<summary>Watch the full subagent comparison · 21s</summary>
+<summary>Play the subagent comparison in 1080p · 21s</summary>
 
 https://github.com/user-attachments/assets/c00b4ac0-9070-4831-b3de-b22c1b626bba
 
@@ -49,12 +49,12 @@ https://github.com/user-attachments/assets/c00b4ac0-9070-4831-b3de-b22c1b626bba
 Both sessions answer a question while `npm test` runs. Harness also shows the job’s elapsed time and reports that all three tests passed without a follow-up prompt.
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/compare/background-task-preview.png">
-  <img src="docs/images/package-gallery/compare/background-task-preview.gif" width="720" alt="The npm test background job stays running as its elapsed time ticks up from zero.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/compare/background-task-poster.webp">
+  <img src="docs/images/package-gallery/compare/background-task-preview.webp" width="1280" alt="Both sessions answer a question during npm test. Harness shows the job timer and delivers the test result.">
 </picture>
 
 <details>
-<summary>Watch the full background task comparison · 37s</summary>
+<summary>Play the background task comparison in 1080p · 37s</summary>
 
 https://github.com/user-attachments/assets/44f54db3-6573-4859-8c30-ee8573c3d6a8
 
