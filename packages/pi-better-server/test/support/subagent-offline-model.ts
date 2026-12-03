@@ -39,7 +39,7 @@ export async function startContinuationModel(artifacts: string) {
     const toolRequest = join(artifacts, `tool-call-${key}.json`);
     if ((!followup || body.messages.at(-1)?.role === "user") && existsSync(toolRequest)) {
       const call = JSON.parse(readFileSync(toolRequest, "utf8"));
-      send({ role: "assistant", tool_calls: [{ index: 0, id: "fixture-tool-call", type: "function",
+      send({ role: "assistant", tool_calls: [{ index: 0, id: call.id ?? "fixture-tool-call", type: "function",
         function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] });
       send({}, "tool_calls");
     } else {

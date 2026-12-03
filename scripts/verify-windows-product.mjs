@@ -16,18 +16,22 @@ const root = mkdtempSync(join(homedir, "Windows managed tools "));
 const install = join(root, "npm install");
 mkdirSync(install);
 const npm = resolve("npm/bin/npm-cli.js");
+const local = join(homedir, "AppData/Local"), temp = join(local, "Temp");
+mkdirSync(temp, { recursive: true });
+const env = { ...process.env, USERPROFILE: homedir, LOCALAPPDATA: local, APPDATA: join(homedir, "AppData/Roaming"),
+  TEMP: temp, TMP: temp, npm_config_cache: join(local, "npm-cache") };
 const sdk = ["@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"];
 function npmRun(directory, args) {
-  execFileSync(process.execPath, [npm, ...args, "--no-audit", "--no-fund"], {
-    cwd: directory, stdio: "inherit", windowsHide: true, timeout: 180000,
+  execFileSync(process.execPath, [npm, ...args, "--prefer-offline", "--no-audit", "--no-fund"], {
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
   });
 }
 function verify(directory, recover = false) {
   for (const name of ["windows-public-tools.mjs", "subagent-offline-model.ts"]) {
-    copyFileSync(fileURLToPath(new URL(name, import.meta.url)), join(directory, name));
+    copyFileSync(fileURLToPath(new URL(name, import.meta.url)), join(directory, name.replace(/\.ts$/, ".mts")));
   }
   execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...(recover ? ["--recover"] : [])], {
-    cwd: directory, stdio: "inherit", windowsHide: true, timeout: 480000,
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 480000,
   });
 }
 try {
