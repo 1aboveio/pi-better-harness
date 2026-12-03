@@ -36,7 +36,7 @@ The backward-compatible bundled installation remains available:
 pi install npm:pi-better-harness
 ```
 
-Open `/harness-settings` or `/better-harness-settings` for the same tabbed menu. Use ←/→ to switch tabs, ↑/↓ to choose a row, Enter to open it and Esc to go back. `/goal` and `/subagents` also have direct entries. [See all settings tabs](packages/pi-better-harness/README.md#harness-settings).
+Open `/harness-settings` or `/better-harness-settings` for the same tabbed menu. Use ←/→ to switch tabs, ↑/↓ to choose a row, Enter to open it and Esc to go back. Start Pi with `PI_HARNESS_WEB_UI=1 pi` to open the browser editor from the first row of **Agents** or **Prompts**. `/goal` and `/subagents` also have direct entries. [See all settings tabs](packages/pi-better-harness/README.md#harness-settings).
 
 Both Harness install methods include the shared server for subagents and background tasks. Remote session commands are off by default. Set `PI_BETTER_SERVER_ENABLE_REMOTE=1` before starting Pi to enable `/harness-settings remote` and `/harness-settings detach`. The same variable enables the `pi-remote` CLI.
 

@@ -11,11 +11,11 @@ const callbackDescription = (source) => [
 ].join("\n");
 const groups = [
     { title: "Goals", ids: ["setting:goal-auto-start", "setting:dynamic-workflow", "setting:outcome-todo", "setting:outcome-todo-ledger", "link:goal"] },
-    { title: "Agents", ids: ["link:subagents", "link:agents", "link:sandbox"] },
+    { title: "Agents", ids: ["link:catalog-web", "link:subagents", "link:agents", "link:sandbox"] },
     { title: "Background", ids: ["setting:tool-call-guard", "setting:background-review-interval", CALLBACK_SETTING_ID] },
     { title: "Display", ids: ["setting:navigator-view", "setting:navigator-sticky", "setting:outcome-todo-display", "setting:tool-output", "setting:tool-animation"] },
     { title: "Supervision", ids: ["setting:supervisor-mode", "supervisor:scenarios"] },
-    { title: "Prompts", ids: ["setting:session-recap", "link:recap-prompt", "instructions:toggle", "link:prompt-manager", "instructions:edit", "setting:native-compaction"] },
+    { title: "Prompts", ids: ["link:prompts-web", "setting:session-recap", "link:recap-prompt", "instructions:toggle", "link:prompt-manager", "instructions:edit", "setting:native-compaction"] },
 ];
 function groupSettings(items) {
     const remaining = new Map(items.map(item => [item.id, item]));
@@ -59,7 +59,8 @@ function presentLink(link) {
         id: `link:${link.id}`,
         label: copy?.label ?? link.label,
         kind: link.id === "recap-prompt" ? "editor" : "page",
-        description: [(typeof link.description === "string" && link.description.trim()) || copy?.description, `You can also run ${link.command}.`].filter(Boolean).join("\n"),
+        ...(link.target === "browser" && { value: "Browser" }),
+        description: [(typeof link.description === "string" && link.description.trim()) || copy?.description, link.command && `You can also run ${link.command}.`].filter(Boolean).join("\n"),
     };
 }
 export async function chooseHarnessSetting(ctx, links, selected, callbacks, controls = [], navigatorView, actions = []) {

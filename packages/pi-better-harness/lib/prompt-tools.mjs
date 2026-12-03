@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Type } from "@sinclair/typebox";
 import { loadedBlock } from "./prompt-manager.mjs";
 import { openPromptManager } from "./prompt-tui.mjs";
+import { webUiEnabled } from "./web-ui-flag.mjs";
 import { readFile, writeFile } from "node:fs/promises";
 import { relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -73,6 +74,19 @@ export default function registerPromptTools(pi) {
   registerLocalSessions(pi, dir);
   let shared;
   let consoleWeb;
+  let catalogContext;
+  async function openWeb(ctx, path) {
+    if (path === "/catalog") catalogContext = ctx;
+    const module = import("./prompt-web.mjs");
+    const opening = consoleWeb ??= module.then(({startPromptWeb}) => startPromptWeb(dir, () => catalogContext));
+    try {
+      const [{openConsolePage}, web] = await Promise.all([module, opening]);
+      if (consoleWeb === opening) openConsolePage(web, path, { write: line => ctx.ui.notify(line.trim(), "info") });
+    } catch (error) {
+      if (consoleWeb === opening) consoleWeb = undefined;
+      throw error;
+    }
+  }
   let forks;
   let suiteLabel = "Imported reviewed suite";
   const connection = ctx => {
@@ -149,14 +163,19 @@ export default function registerPromptTools(pi) {
       shared = await shareSession(dir, session.describe().name, session);
       forks = new SessionForks();
       return "Session available in the browser connection selector.";
-    }, () => Boolean(shared), async () => {
-      const { openConsolePage, startPromptWeb } = await import("./prompt-web.mjs");
-      consoleWeb ??= await startPromptWeb(dir);
-      openConsolePage(consoleWeb,"/prompts/edit",{write:line=>ctx.ui.notify(line.trim(),"info")});
-    });
+    }, () => Boolean(shared), () => openWeb(ctx, "/prompts/edit"));
   };
-  pi.events?.on("harness-settings:request", () => pi.events.emit("harness-settings:register",
-    { id: "prompt-manager", label: "Prompt manager", command: "/harness-settings prompt-manager", open: openManager }));
+  const browserLinks = [
+    { id: "catalog-web", label: "Edit agent defaults", target: "browser",
+      description: "Choose a model and reasoning effort for personal roles and named agents.", open: ctx => openWeb(ctx, "/catalog") },
+    { id: "prompts-web", label: "Edit prompt modules", target: "browser",
+      description: "Edit Harness prompt modules, preview a draft and publish a revision.", open: ctx => openWeb(ctx, "/prompts/edit") },
+  ];
+  pi.events?.on("harness-settings:request", () => {
+    pi.events.emit("harness-settings:register",
+      { id: "prompt-manager", label: "Prompt manager", command: "/harness-settings prompt-manager", open: openManager });
+    if (webUiEnabled()) for (const link of browserLinks) pi.events.emit("harness-settings:register", link);
+  });
   pi.registerCommand("prompt-manager", { description: "Manage Harness prompt revisions", handler: (_, ctx) => openManager(ctx) });
   let capture;
   let run;
@@ -165,9 +184,10 @@ export default function registerPromptTools(pi) {
   let learning = false;
   let proposal;
   let task;
-  pi.on("session_shutdown", () => {
-    consoleWeb?.close();
+  pi.on("session_shutdown", async () => {
+    const opening = consoleWeb;
     consoleWeb = undefined;
+    catalogContext = undefined;
     shared?.close();
     shared = undefined;
     forks = undefined;
@@ -179,6 +199,7 @@ export default function registerPromptTools(pi) {
     comparison = undefined;
     learning = false;
     proposal = undefined;
+    (await opening?.catch(() => undefined))?.close();
   });
   if (promptSource(dir) !== "modular") return;
   const string = Type.String({ minLength: 1 });

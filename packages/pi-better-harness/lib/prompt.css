@@ -105,6 +105,12 @@ td { border-bottom: 1px solid #e5eae4 } td a { display: inline-flex; gap: 8px; a
 #content details > button { display: block; margin: 4px 12px }
 .inventory-grid,.terminal-grid { display: grid; grid-template-columns: minmax(0,1.75fr) minmax(0,.9fr); gap: 16px }
 .inventory-list,.inspector { padding: 16px; align-self: start }
+.catalog-defaults { display: grid; gap: 12px; margin: 18px 0; padding: 14px; min-width: 0; border: 1px solid var(--line); border-radius: 8px }
+@media (min-width: 761px) { .inventory-grid:has(.catalog-defaults) { grid-template-columns: minmax(0,2fr) minmax(0,3fr) } }
+.catalog-defaults legend { font-weight: 600 }
+.catalog-defaults label { display: grid; gap: 4px }
+.catalog-defaults button { justify-self: start }
+.catalog-defaults p:empty { display: none }
 .inventory-grid:has(.inspector[hidden]) { grid-template-columns: minmax(0,1fr) }
 .inventory-list > button { display: block; width: 100% }
 .inventory-list summary,.inspector dd { overflow-wrap: anywhere }

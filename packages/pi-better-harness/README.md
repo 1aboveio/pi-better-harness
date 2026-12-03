@@ -350,9 +350,14 @@ precedence over automatic discovery.
 The Web UI is off by default. Run `PI_HARNESS_WEB_UI=1 pi-better-harness web`
 to inspect the local server, sessions and inventories. To open **Prompts → Edit**
 directly, run `PI_HARNESS_WEB_UI=1 pi-better-harness instructions web`.
-To use the browser actions from Pi, start `PI_HARNESS_WEB_UI=1 pi` and
-choose **Open in browser** in `/harness-settings → Prompt manager`. All use
-the current Pi agent directory (`PI_CODING_AGENT_DIR`). The CLI prints a
+To open either editor from Pi, start `PI_HARNESS_WEB_UI=1 pi`, run
+`/harness-settings` or `/better-harness-settings`, and press Enter on the
+first row of **Agents** or **Prompts**. **Edit agent defaults** saves the
+model and reasoning effort for a personal role or named agent. It uses
+the models available to the current Pi session. **Edit prompt modules**
+opens the prompt revision editor. The standalone web console opens the
+catalog in view-only mode. All use the current Pi agent directory
+(`PI_CODING_AGENT_DIR`). The CLI prints a
 private loopback URL and opens the browser. Set `BROWSER=none` to print
 the URL only. Stop the CLI to close the server.
 

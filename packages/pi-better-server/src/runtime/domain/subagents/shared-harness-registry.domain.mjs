@@ -9,7 +9,8 @@ export function createSettingsRegistry(pi) {
             return;
         const control = Array.isArray(link.values) && link.values.length > 1 && link.values.every(value => typeof value === "string")
             && typeof link.get === "function" && typeof link.change === "function";
-        if (!control && (typeof link.command !== "string" || !link.command.startsWith("/") || typeof link.open !== "function"))
+        const destination = link.target === "browser" || (typeof link.command === "string" && link.command.startsWith("/"));
+        if (!control && (!destination || typeof link.open !== "function"))
             return;
         if (conflicts.has(link.id))
             return;
