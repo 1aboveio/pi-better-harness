@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { connect } from "node:net";
+import { connectRuntimeSocket as connect } from "./windows-native.ts";
 import { posix, resolve } from "node:path";
 import { userInfo } from "node:os";
 import { performance } from "node:perf_hooks";

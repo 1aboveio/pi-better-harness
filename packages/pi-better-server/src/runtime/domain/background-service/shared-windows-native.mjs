@@ -1,6 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-windows-native.mjs. Do not edit directly.
 import { closeSync } from "node:fs";
-import { Socket } from "node:net";
+import { connect, Socket } from "node:net";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 // Private, x64-only bindings. Library resolution and DLL loading are lazy so POSIX
@@ -30,6 +30,8 @@ function loadWindowsApi() {
         processTimes: kernel.func("int GetProcessTimes(void *process, void *created, void *exited, void *kernel, void *user)"),
         lastError: kernel.func("uint32_t GetLastError()"),
         makePipe: kernel.func("void *CreateNamedPipeW(str16 name, uint32_t access, uint32_t mode, uint32_t instances, uint32_t outSize, uint32_t inSize, uint32_t timeout, void *attributes)"),
+        openPipe: kernel.func("void *CreateFileW(str16 path, uint32_t access, uint32_t share, void *security, uint32_t disposition, uint32_t flags, void *templateFile)"),
+        handleSecurity: security.func("uint32_t GetSecurityInfo(void *handle, int kind, uint32_t info, void *owner, void *group, void *dacl, void *sacl, void *descriptor)"),
         connectPipe: kernel.func("int ConnectNamedPipe(void *pipe, void *overlapped)"),
         event: kernel.func("void *CreateEventW(void *attributes, int manual, int initial, void *name)"),
         wait: kernel.func("uint32_t WaitForSingleObject(void *event, uint32_t timeout)"),
@@ -181,13 +183,70 @@ export function isPrivateRuntimePath(path, stat) {
         os.free(descriptor.readBigUInt64LE());
     }
 }
+/** Verify the owner of the very pipe handle passed to Node before writing a
+ * protocol message or worker token. Keep ordinary sockets on their Node path.
+ */
+export function connectRuntimeSocket(path) {
+    if (process.platform !== "win32" || !path.startsWith(String.raw `\\.\pipe` + "\\pi-better-"))
+        return connect(path);
+    const os = api();
+    try {
+        // READ_CONTROL, GENERIC_READ | GENERIC_WRITE, OVERLAPPED and identification-only SQOS.
+        const handle = os.openPipe(path, 0xc0020000, 3, null, 3, 0x40110000, null);
+        if (!handle || BigInt.asIntN(64, handle) === -1n) {
+            const code = os.lastError();
+            const socketCode = code === 2 ? "ENOENT" : code === 231 ? "ECONNREFUSED" : code === 5 ? "EACCES" : "EIO";
+            throw Object.assign(new Error(`Windows managed connection failed (Win32 ${code})`), { code: socketCode });
+        }
+        let owned = true;
+        try {
+            const owner = Buffer.alloc(8), descriptor = Buffer.alloc(8);
+            if (os.handleSecurity(handle, 6 /* SE_KERNEL_OBJECT */, 1 /* OWNER_SECURITY_INFORMATION */, owner, null, null, null, descriptor)) {
+                throw new Error("Cannot verify the Windows pipe owner");
+            }
+            try {
+                if (sidString(owner.readBigUInt64LE()) !== userSid())
+                    throw new Error("Windows pipe belongs to a different user");
+            }
+            finally {
+                os.free(descriptor.readBigUInt64LE());
+            }
+            const fd = os.fileDescriptor(handle);
+            if (fd < 0)
+                throw new Error("Cannot adopt Windows pipe handle");
+            owned = false;
+            let socket;
+            try {
+                socket = new Socket({ fd, readable: true, writable: true });
+            }
+            catch (error) {
+                closeSync(fd);
+                throw error;
+            }
+            process.nextTick(() => {
+                if (!socket.destroyed)
+                    socket.emit("connect");
+            });
+            return socket;
+        }
+        finally {
+            if (owned)
+                os.close(handle);
+        }
+    }
+    catch (error) {
+        const socket = new Socket();
+        socket.destroy(error);
+        return socket;
+    }
+}
 /** Create each server instance with an explicit security descriptor before its
  * name is visible. A completed connection is an ordinary Node duplex Socket.
  */
 export function listenPrivateWindowsPipe(path, accept, onError) {
     const os = api();
     const descriptor = Buffer.alloc(8);
-    if (!os.descriptor(`D:P(A;;GA;;;${userSid()})`, 1, descriptor, null))
+    if (!os.descriptor(`O:${userSid()}D:P(A;;GA;;;${userSid()})`, 1, descriptor, null))
         throw new Error("Cannot create private Windows pipe permissions");
     const attributes = Buffer.alloc(24); // x64 SECURITY_ATTRIBUTES, non-inheritable
     attributes.writeUInt32LE(attributes.length);

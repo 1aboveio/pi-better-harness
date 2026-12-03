@@ -6,7 +6,7 @@ import ts from "typescript";
 const root = fileURLToPath(new URL("../", import.meta.url));
 // Refresh client sources before embedding them in the fixed launch domain.
 for (const destination of ["packages/pi-better-subagents/shared-work-client.mjs", "packages/pi-better-background-tasks/src/shared-work-client.mjs"]) {
-  writeFileSync(join(root, destination), readFileSync(join(root, "packages/pi-better-server/src/runtime/work-client.mjs")));
+  writeFileSync(join(root, destination), readFileSync(join(root, "packages/pi-better-server/src/runtime/work-client.mjs"), "utf8").replace("./windows-native.ts", "./shared-windows-native.mjs"));
 }
 const windowsSource = readFileSync(join(root, "packages/pi-better-server/src/runtime/windows-native.ts"), "utf8");
 const windowsModule = ts.transpileModule(windowsSource, {
@@ -57,8 +57,6 @@ function copyLaunchDomain(source, destination) {
       `// Generated fixed launch domain from ${from.slice(root.length)}. Do not edit directly.\n${output}`);
   }
 }
-writeFileSync(join(root, "packages/pi-better-subagents/shared-work-client.mjs"), readFileSync(join(root, "packages/pi-better-server/src/runtime/work-client.mjs")));
-writeFileSync(join(root, "packages/pi-better-background-tasks/src/shared-work-client.mjs"), readFileSync(join(root, "packages/pi-better-server/src/runtime/work-client.mjs")));
 copyLaunchDomain(join(root, "packages/pi-better-subagents"), subagents);
 const scopeSource = readFileSync(join(subagents,"workspace-scope.ts"),"utf8");
 writeFileSync(join(subagents,"workspace-scope.domain.d.mts"), ts.transpileDeclaration(scopeSource, {

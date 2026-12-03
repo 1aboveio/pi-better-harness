@@ -17,6 +17,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
+import { connectRuntimeSocket } from "./shared-windows-native.mjs";
 import { connect } from "node:net";
 import * as piSdk from "@earendil-works/pi-coding-agent";
 import { captureParkCheckpoint } from "./park-checkpoint.domain.mjs";
@@ -231,7 +232,7 @@ export function createOperationBridgeClient(config, options = {}) {
             return connectPromise;
         connectPromise = new Promise((resolveConnect, rejectConnect) => {
             const next = endpoint.kind !== "tcp"
-                ? connect({ path: endpoint.path })
+                ? connectRuntimeSocket(endpoint.path)
                 : connect({ host: endpoint.host, port: endpoint.port });
             let settled = false;
             const fail = (message) => {

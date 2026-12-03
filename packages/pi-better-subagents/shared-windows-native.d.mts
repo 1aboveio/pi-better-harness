@@ -12,6 +12,10 @@ export declare function ownWindowsWorkerTree(): void;
  * grant outside the current user, SYSTEM or the machine administrators.
  */
 export declare function isPrivateRuntimePath(path: string, stat: Stats): boolean;
+/** Verify the owner of the very pipe handle passed to Node before writing a
+ * protocol message or worker token. Keep ordinary sockets on their Node path.
+ */
+export declare function connectRuntimeSocket(path: string): Socket;
 /** Create each server instance with an explicit security descriptor before its
  * name is visible. A completed connection is an ordinary Node duplex Socket.
  */

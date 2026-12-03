@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -40,7 +40,34 @@ async function verifyWorkerTree(runtime, staging) {
   } finally { worker.kill(); other.kill(); }
 }
 
+async function verifyOwnerLock(runtime, staging) {
+  const module = pathToFileURL(join(runtime.root, "src/daemon-owner.ts")).href;
+  const { claimDaemonOwner, currentOwnerIdentity, inspectDaemonOwner } = await import(module);
+  const directory = join(staging, "owner fixture");
+  mkdirSync(directory);
+  const release = claimDaemonOwner(directory);
+  const tryClaim = `import { claimDaemonOwner } from ${JSON.stringify(module)};
+    try { claimDaemonOwner(${JSON.stringify(directory)})(); process.exitCode=1; }
+    catch (error) { if (!String(error).includes("already running")) throw error; }`;
+  try { execFileSync(runtime.node, ["--input-type=module", "-e", tryClaim], { windowsHide: true }); }
+  finally { release(); }
+  const lock = join(directory, "daemon-owner");
+  const owner = currentOwnerIdentity();
+  const record = join(lock, `owner-${owner.token}.json`);
+  mkdirSync(lock);
+  writeFileSync(record, JSON.stringify({ ...owner, start: undefined }));
+  assert.equal(inspectDaemonOwner(directory).status, "ambiguous");
+  assert.throws(() => claimDaemonOwner(directory), /already running/);
+  writeFileSync(record, JSON.stringify({ ...owner, start: "1" }));
+  assert.equal(inspectDaemonOwner(directory).status, "dead");
+  claimDaemonOwner(directory)();
+  assert.equal(inspectDaemonOwner(directory).status, "missing");
+  rmSync(directory, { recursive: true });
+  console.log("Concurrent claimant refused, ambiguous live owner preserved and stale creation time safely reclaimed.");
+}
+
 export async function verifyWindowsService(runtime, staging, exchange) {
+  await verifyOwnerLock(runtime, staging);
   await verifyWorkerTree(runtime, staging);
   const agent = join(staging, "agent profile"), server = join(agent, "server");
   mkdirSync(server, { recursive: true });

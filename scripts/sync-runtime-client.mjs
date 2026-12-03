@@ -26,7 +26,7 @@ for (const name of ["pi-better-subagents", "pi-better-background-tasks"]) {
     writeFileSync(join(target, path.replace(/\.ts$/, ".mjs")), output);
   }
   mkdirSync(join(target, "artifacts"), { recursive: true });
-  writeFileSync(join(target, "src/runtime/work-client.mjs"), readFileSync(join(source, "src/runtime/work-client.mjs")));
+  writeFileSync(join(target, "src/runtime/work-client.mjs"), readFileSync(join(source, "src/runtime/work-client.mjs"), "utf8").replace("./windows-native.ts", "./windows-native.mjs"));
   for (const { build, sha256 } of artifacts) {
     writeFileSync(join(target, "artifacts", `${build.platform}.json`), JSON.stringify({ build, sha256 }));
   }
