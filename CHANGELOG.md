@@ -4,6 +4,44 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.64.0] - 2026-12-04
+
+### Changed
+
+- Open the tabbed settings menu with `/harness-settings` or `/better-harness-settings`. The direct `/goal` and `/subagents` commands remain available. Other extension actions are under settings.
+- With Web UI enabled, open the personal agent defaults editor or prompt editor from the first row of Agents or Prompts.
+
+## [pi-better-goal@0.18.5] - 2026-12-04
+
+### Fixed
+
+- Keep a Goal active when its workflow binds a different plan or run while the scheduler checks completion. Goal settings are available in the shared tabbed menu.
+
+## [pi-better-server@0.11.7] - 2026-12-04
+
+### Fixed
+
+- Refresh background workspace aliases independently, report a failed resolution only to the affected scope, and restart history pagination when the physical directory changes.
+- Open remote session actions from the Remote settings tab.
+
+## [pi-better-subagents@0.41.9] - 2026-12-04
+
+### Changed
+
+- Group agent configuration in Harness settings, retain the direct subagents command and ship the client for Server 0.11.7.
+
+## [pi-better-background-tasks@0.21.16] - 2026-12-04
+
+### Changed
+
+- Move background task actions to the tabbed settings menu and ship the client for Server 0.11.7.
+
+## [pi-better-sandbox@0.15.4] - 2026-12-04
+
+### Changed
+
+- Open sandbox policies, activation and diagnostics through the Agents settings tab.
+
 ## [pi-better-harness@0.63.6] - 2026-12-03
 
 ### Fixed

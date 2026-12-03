@@ -97,6 +97,18 @@ jobs:
             echo "tag=$TAG"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Read the published Server archives pinned by the client
+        if: contains(fromJSON('["pi-better-subagents","pi-better-background-tasks","pi-better-harness"]'), inputs.package)
+        env:
+          WORKSPACE: ${{ steps.package.outputs.workspace }}
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./$WORKSPACE/package.json').dependencies['pi-better-server']")
+          package_dir=$(mktemp -d)
+          npm pack "pi-better-server@$version" --ignore-scripts --registry=https://registry.npmjs.org/ --pack-destination "$package_dir"
+          tar -xzf "$package_dir/pi-better-server-$version.tgz" -C "$package_dir"
+          echo "PI_RUNTIME_SERVER_PACKAGE_DIR=$package_dir/package" >> "$GITHUB_ENV"
+
       - name: Pack dry run
         env:
           PACKAGE: ${{ steps.package.outputs.name }}

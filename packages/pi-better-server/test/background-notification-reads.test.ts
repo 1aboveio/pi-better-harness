@@ -128,6 +128,28 @@ test("a symlinked session receives durable updates and retains its legacy origin
       assert.ok(Date.now() < deadline, history.reason);
       await new Promise(resolve => setTimeout(resolve, 15));
     }
+    const historyScope = {...scope, backgroundHistory:true, limit:1};
+    const first = model.snapshot(historyScope);
+    assert.ok(first.nextCursor);
+    const other = join(root, "second");
+    mkdirSync(other);
+    rmSync(alias); symlinkSync(other, alias, "junction");
+    const next = model.snapshot({...historyScope, cursor:first.nextCursor});
+    assert.notEqual(next.backgroundIndex.page.resource, first.backgroundIndex.page.resource);
+    assert.equal(next.backgroundIndex.page.before, 0);
+    assert.ok(!next.rows.some(row => row.meta.operationId === "linked"));
+    if (process.platform !== "win32") {
+      rmSync(alias); symlinkSync(alias, alias);
+      await model.reconcile();
+      assert.equal(model.snapshot(scope).status, "degraded");
+      assert.deepEqual(model.snapshot(scope).rows, []);
+      const valid = model.snapshot({...scope, cwd:workspace, id:taskId(1)});
+      assert.equal(valid.status, "ready");
+      assert.equal(valid.rows[0]?.meta.operationId, "linked");
+      rmSync(alias); symlinkSync(workspace, alias);
+      await model.reconcile();
+      assert.equal(model.snapshot(scope).status, "ready");
+    }
   } finally {
     query.close(); await model.close(); store.close(); legacyRegistry.removeMeta(local);
     rmSync(root, { recursive: true, force: true });

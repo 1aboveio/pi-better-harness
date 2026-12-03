@@ -1332,7 +1332,9 @@ function installGoal(pi: ExtensionAPI): void {
       }
       const releaseOwner = boundWorkflow(current, ctx);
       const gated = current.status === "active" ? releaseOwner : null;
-      const verdict = gated ? await completionGate(ctx.sessionManager.getBranch(), gated) : null;
+      const branch = ctx.sessionManager.getBranch();
+      const checkedPlan = gated ? boundPlanEntry(branch, gated) : undefined;
+      const verdict = gated ? await completionGate(branch, gated) : null;
       if (verdict && !verdict.allow) {
         return {
           content: [{ type: "text", text: verdict.message }],
@@ -1346,6 +1348,11 @@ function installGoal(pi: ExtensionAPI): void {
       const activeOwner = boundWorkflow(latest, ctx);
       if (releaseOwner?.name !== activeOwner?.name || releaseOwner?.path !== activeOwner?.path) {
         return { content: [{ type: "text", text: "Workflow changed during the completion check. Read the current Goal." }], details: { ok: false, goal: latest } };
+      }
+      const activePlan = gated && activeOwner ? boundPlanEntry(ctx.sessionManager.getBranch(), activeOwner) : undefined;
+      if (checkedPlan?.path !== activePlan?.path || checkedPlan?.runId !== activePlan?.runId) {
+        return { content: [{ type: "text", text: "The bound workflow run changed during the completion check. Check the current run before completing the Goal." }],
+          details: { ok: false, goal: latest } };
       }
       const audit = requestTaskContext(pi, "audit", current);
       if (audit.enabled && !audit.auditHandled) {
