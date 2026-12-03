@@ -46,6 +46,7 @@ test("Windows exercises installed subagent launchers when their source, packagin
     "packages/pi-better-subagents/child-runtime.mjs", "packages/pi-better-harness/extensions/subagents/index.ts",
     "packages/pi-better-server/src/runtime/domain/subagents/spawn.domain.mjs",
     "packages/pi-better-server/test/support/subagent-offline-model.ts", "scripts/smoke-subagent-bootstrap.mjs",
+    "scripts/fixtures/subagent-console.ps1", "scripts/fixtures/subagent-console.mjs",
     "scripts/stage-harness-dependencies.mjs", "scripts/sync-runtime-domain.mjs", "scripts/sync-runtime-client.mjs",
   ]) assert.equal(selectAreas([path]).windows, true, path);
 });

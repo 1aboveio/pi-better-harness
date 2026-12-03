@@ -70,6 +70,7 @@ const AREA_PATTERNS = {
     "packages/pi-better-server/src/runtime/domain/subagents/**",
     "packages/pi-better-server/test/support/subagent-offline-model.ts",
     "scripts/smoke-subagent-bootstrap.mjs",
+    "scripts/fixtures/subagent-console.*",
     "scripts/stage-harness-dependencies.mjs",
     "scripts/sync-runtime-domain.mjs",
     "scripts/sync-runtime-client.mjs",

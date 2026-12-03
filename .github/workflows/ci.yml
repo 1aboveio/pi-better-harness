@@ -196,7 +196,7 @@ jobs:
           $tarball = (Get-Item "$install/pi-better-harness-*.tgz").FullName
           npm install --prefix "$install" --no-audit --no-fund "$tarball" '@earendil-works/pi-coding-agent@1.7.0' '@earendil-works/pi-ai@1.7.0' '@earendil-works/pi-tui@1.7.0'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --import tsx scripts/smoke-subagent-bootstrap.mjs "$install"
+          node --import tsx scripts/smoke-subagent-bootstrap.mjs "$install" --check-windows
 
       # Existing SSH fixtures use /tmp; native Windows resolves it on this drive.
       - name: Prepare SSH fixtures and report native OpenSSH
