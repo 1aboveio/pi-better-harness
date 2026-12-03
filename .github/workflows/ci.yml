@@ -37,3 +37,20 @@ jobs:
           if (!$source) { git fetch --depth=1 origin 98315756c7c693f131f5c1640ed2bb1f9e5557b9; $source = git show FETCH_HEAD:packages/pi-better-subagents/child-runtime.mjs }
           $source | Set-Content -Path "$install/node_modules/pi-better-harness/node_modules/pi-better-subagents/baseline-runtime.mjs"
           node -e "const cp=require('node:child_process'); let bin; try { bin=cp.execSync('which pi',{encoding:'utf8'}).trim() } catch { bin='pi' }; console.log({selected:bin}); const r=cp.spawnSync(process.execPath,[process.argv[1],bin,'--version'],{encoding:'utf8'}); console.log(r.status,r.stderr); if (!r.status) process.exit(1)" "$install/node_modules/pi-better-harness/node_modules/pi-better-subagents/baseline-runtime.mjs"
+      - name: Reproduce the bare pi fallback with only npm shims on PATH
+        if: always()
+        run: |
+          $install = Join-Path $env:RUNNER_TEMP 'Pi bootstrap install'
+          $node = (Get-Command node).Source
+          $env:PATH = "$install/node_modules/.bin"
+          & $node -e "const cp=require('node:child_process'); let bin; try {bin=cp.execSync('which pi',{encoding:'utf8'}).trim()} catch {bin='pi'}; const r=cp.spawnSync(process.execPath,[process.argv[1],bin,'--version'],{encoding:'utf8'}); console.log({bin,status:r.status,stderr:r.stderr}); if (bin!=='pi' || r.status!==1 || !r.stderr.includes('spawn pi ENOENT')) process.exit(1)" "$install/node_modules/pi-better-harness/node_modules/pi-better-subagents/baseline-runtime.mjs"
+      - name: Observe the same processes with windowsHide disabled
+        if: always()
+        run: |
+          $install = Join-Path $env:RUNNER_TEMP 'Pi bootstrap install'
+          $package = "$install/node_modules/pi-better-harness/node_modules/pi-better-subagents"
+          foreach ($name in 'spawn.ts','child-runtime.mjs') {
+            $path = Join-Path $package $name
+            (Get-Content -Raw $path).Replace('windowsHide: true', 'windowsHide: false') | Set-Content $path
+          }
+          node --import tsx scripts/smoke-subagent-bootstrap.mjs "$install"
