@@ -144,6 +144,8 @@ test(
     send("/harness-settings");
     key("Enter");
     await wait((p) => p.includes("Harness settings"));
+    key("Left"); // Prompts is the last tab in this two-extension fixture.
+    await wait((pane) => pane.includes("Recap prompt"));
     await select("Session recap");
     key("Enter");
     await wait((p) => /Session recap\s+On/.test(p));

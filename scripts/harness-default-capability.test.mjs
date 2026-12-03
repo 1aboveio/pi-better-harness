@@ -230,7 +230,7 @@ test("the bundled tarball loads the default extensions and shares one verified s
         await loader.reload();
         const { errors, extensions } = loader.getExtensions();
         assert.deepEqual(errors, []);
-        assert.deepEqual(extensions.flatMap(extension => [...extension.commands.keys()]).sort(), enabled ? ["detach", "remote"] : []);
+        assert.deepEqual(extensions.flatMap(extension => [...extension.commands.keys()]).sort(), enabled ? ["better-harness-settings", "harness-settings"] : []);
         assert.equal(extensions.filter(extension => extension.handlers.has("tool_call")).length, 1, "one ownership guard per session");
       }
 

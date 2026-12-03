@@ -3,8 +3,10 @@ import ts from "typescript";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createServerArtifact, decodeServerArchive } from "../packages/pi-better-server/src/startup/artifact.ts";
-import { NODE_DISTRIBUTIONS, digest } from "../packages/pi-better-server/scripts/private-runtime/format.ts";
+import { tsImport } from "tsx/esm/api";
+
+const { createServerArtifact, decodeServerArchive } = await tsImport("../packages/pi-better-server/src/startup/artifact.ts", import.meta.url);
+const { NODE_DISTRIBUTIONS, digest } = await tsImport("../packages/pi-better-server/scripts/private-runtime/format.ts", import.meta.url);
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const localServer = join(root, "packages/pi-better-server");
