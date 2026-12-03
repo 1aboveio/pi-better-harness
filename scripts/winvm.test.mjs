@@ -27,7 +27,7 @@ function fixture() {
       assert.equal(req.TagSpecification[0].Tags[1].Value, journal.id);
       assert.equal(req.ActionTimer.ActionTime, journal.expires);
       creates++;
-      vm = { InstanceId: "ins-owned", VirtualPrivateCloud: req.VirtualPrivateCloud, Tags: req.TagSpecification[0].Tags, SystemDisk: { DiskId: "disk-test" } };
+      vm = { InstanceId: "ins-owned", InstanceState: "RUNNING", VirtualPrivateCloud: req.VirtualPrivateCloud, Tags: req.TagSpecification[0].Tags, SystemDisk: { DiskId: "disk-test" } };
       return vm.InstanceId;
     },
     find: async () => vm, timer: async () => true, online: async () => true, bootstrap: async () => {},
@@ -61,6 +61,8 @@ test("region, TTL, approval and fixed per-subnet IP bound the allocation across 
 test("reuse keeps the original expiry and explicit teardown is idempotent", async () => {
   const f = fixture(), first = await f.up(), second = await f.up();
   assert.deepEqual(second, first);
+  f.vm.InstanceState = "STOPPED";
+  await assert.rejects(f.up(), /not running/);
   await f.down(); await f.down();
   assert.deepEqual(f.counts(), [1, 1, 1]);
   assert.equal(f.journal, null);
@@ -81,6 +83,11 @@ test("lost create response recovers by session tag, ambiguous create retains the
   f.cloud.create = async req => { await create(req); throw new Error("lost response"); };
   await assert.rejects(f.up(), /lost response/);
   assert.deepEqual(f.counts(), [1, 1, 1]);
+
+  const rejected = fixture();
+  rejected.cloud.create = async () => { throw Object.assign(new Error("no quota"), { requestId: "request", code: "LimitExceeded.InstanceQuota" }); };
+  await assert.rejects(rejected.up(), /no quota/);
+  assert.equal(rejected.journal, null);
 
   const g = fixture();
   g.cloud.create = async () => { throw new Error("connection interrupted"); };

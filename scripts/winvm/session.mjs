@@ -85,8 +85,8 @@ export async function up(cloud, c, existing, { minutes, budget }, save, report, 
   if (existing) {
     const vm = await cloud.find(existing);
     if (vm) assertOwned(vm, existing);
-    if (!vm || !existing.ready || Date.parse(existing.expires) <= Date.now()) {
-      throw new Error("Previous session expired or provisioning was interrupted. Run winvm down to reconcile it first.");
+    if (vm?.InstanceState !== "RUNNING" || !existing.ready || Date.parse(existing.expires) <= Date.now()) {
+      throw new Error("Previous session is not running, expired or provisioning was interrupted. Run winvm down to reconcile it first.");
     }
     if (!await cloud.timer(existing)) throw new Error("Termination timer is missing or changed. Run winvm down.");
     return existing;
@@ -115,6 +115,11 @@ export async function up(cloud, c, existing, { minutes, budget }, save, report, 
     save(s);
     return s;
   } catch (error) {
+    // A service rejection with a request ID is distinct from a lost HTTP response.
+    if (!s.instance && error.requestId && /^(InvalidParameter(?:Value)?|UnauthorizedOperation|LimitExceeded|ResourceInsufficient)(\.|$)/.test(error.code)) {
+      save(null);
+      throw error;
+    }
     try { await down(cloud, s, save, wait); }
     catch (cleanup) { throw new Error(`${error.message} Cleanup pending: ${cleanup.message} Retry winvm down.`); }
     throw error;

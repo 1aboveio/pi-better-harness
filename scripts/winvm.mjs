@@ -75,11 +75,11 @@ async function main([command, ...args]) {
     const timer = vm && await cloud.timer(s);
     if (command === "status") {
       console.log(JSON.stringify({ session: s.id, account: c.account, region: c.region, instance: vm?.InstanceId ?? s.instance,
-        state: vm?.InstanceState ?? "absent", ready: Boolean(s.ready && vm && timer), expires: s.expires,
+        state: vm?.InstanceState ?? "absent", ready: Boolean(s.ready && vm?.InstanceState === "RUNNING" && timer && Date.parse(s.expires) > Date.now()), expires: s.expires,
         timer: timer ? { id: timer.ActionTimerId, action: timer.TimerAction, at: timer.ActionTime, status: timer.Status } : null }, null, 2));
       return;
     }
-    if (!vm || !timer || !s.ready || Date.parse(s.expires) <= Date.now()) throw new Error("Session is unavailable or lacks its verified expiry. Inspect status and run down.");
+    if (vm?.InstanceState !== "RUNNING" || !timer || !s.ready || Date.parse(s.expires) <= Date.now()) throw new Error("Session is unavailable or lacks its verified expiry. Inspect status and run down.");
     if (command === "exec") {
       const seconds = Number(values.timeout ?? 300);
       if (!Number.isInteger(seconds) || seconds < 1 || seconds > 1800) throw new Error("Timeout must be 1 through 1800 seconds.");
