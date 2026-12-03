@@ -39,6 +39,17 @@ try {
             name: "subagent_spawn", arguments: { prompt: "Report your run ID", callback: false },
         }));
     }
+    if (!publicTool) {
+        const observer = join(workspace, "console-observer.mjs");
+        const ps = resolve("scripts/observe-bootstrap-windows.ps1");
+        writeFileSync(observer, `import { execFileSync } from "node:child_process";
+            import { writeFileSync } from "node:fs";
+            export default pi => pi.on("session_start", () => {
+                const output = execFileSync("powershell.exe", ["-NoProfile","-ExecutionPolicy","Bypass","-File",${JSON.stringify(ps)},String(process.ppid),String(process.pid)], {windowsHide:true, encoding:"utf8"});
+                writeFileSync(${JSON.stringify(join(workspace, "desktop.json"))},output);
+            });`);
+        args.push("--extension", observer);
+    }
     args.push(prompt);
     writeFileSync(planPath, JSON.stringify(plan));
     const command = publicTool ? { file: process.execPath, fileArgs: [cli, ...args] }
@@ -55,6 +66,7 @@ try {
         const result = events.find(event => event.type === "tool_execution_end" && event.toolName === "subagent_spawn");
         assert.ok(result && !result.isError && result.result?.details?.runId, JSON.stringify(result) ?? output);
     } else {
+        console.log("Win32 desktop observation:", readFileSync(join(workspace, "desktop.json"), "utf8"));
         const request = JSON.parse(readFileSync(join(workspace, `request-${key}.json`), "utf8"));
         assert.deepEqual(request, { model: "escalated", prompt });
         const assistant = events.find(event => event.type === "message_end" && event.message.role === "assistant");
