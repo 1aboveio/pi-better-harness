@@ -1,4 +1,4 @@
-<h1 align="center"><picture><source media="(prefers-color-scheme: light)" srcset="docs/images/brand/logo-on-charcoal.webp"><img src="docs/images/brand/logo.png" alt="" width="48" height="48" align="absmiddle"></picture>&nbsp; Pi Better Harness</h1>
+<h1 align="center"><picture><source media="(prefers-color-scheme: light)" srcset="docs/images/brand/logo-on-charcoal.webp"><img src="docs/images/brand/logo.png" alt="" width="34" height="34" align="absmiddle"></picture> Pi Better Harness</h1>
 
 <p align="center">Track each step in <a href="https://pi.dev">Pi</a> and keep using the prompt while tests run or a second Pi reviews your code.</p>
 
@@ -6,7 +6,7 @@
   <a href="#core-features">Features</a> ·
   <strong><a href="#installation">Install</a></strong> ·
   <a href="docs/extension-comparison.md" title="Compare Pi extensions">Compare</a> ·
-  <a href="llms.txt">Agent&nbsp;index</a>
+  <a href="llms.txt" title="Feature index for agents">For agents</a>
 </p>
 
 <p align="center">
