@@ -107,10 +107,8 @@ After the desktop command exits, copy its four logs into the synced workspace an
 ```sh
 npm run winvm -- exec 'Copy-Item "$env:PUBLIC\Pi VM acceptance\candidate-1\*.log","$env:PUBLIC\Pi VM acceptance\candidate-1\result.txt" -Destination .'
 for file in environment.log service.log product.log result.txt; do
-  npm run winvm -- pull "$file" || break
+  npm run winvm -- pull "$file" || exit 1
 done
-npm run winvm -- down
-npm run winvm -- status
 ```
 
 Record the candidate commit, four hashes, Windows version, desktop observations, test outcomes and verified cleanup in the PR or release issue. After publishing, use the same desktop to test the normal registry installation. Set `$version` to the published Harness version and use the Node that winvm installed.
@@ -121,7 +119,12 @@ $env:Path = "C:\Program Files\PiWinVM\node-v22.23.5-win-x64;C:\Program Files\PiW
 node scripts/verify-windows-product.mjs --registry $version
 ```
 
-The registry run installs Harness by version alongside its host SDK. npm resolves the product dependencies. Capture its output and exit status before destroying the VM.
+The registry run installs Harness by version alongside its host SDK. npm resolves the product dependencies. Save and pull the registry output when the package is available. After each acceptance session, run the following commands from the operator checkout and verify the reported cleanup.
+
+```sh
+npm run winvm -- down
+npm run winvm -- status
+```
 
 ## Recover and clean up
 
