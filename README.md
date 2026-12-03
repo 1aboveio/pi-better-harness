@@ -1,5 +1,7 @@
 # Pi Better Harness
 
+<img src="docs/images/brand/logo.png" alt="Pi Better Harness logo" width="128" height="128" />
+
 See what [Pi](https://pi.dev) is working on and keep using the prompt while tests run or a second Pi reviews your code.
 
 <p align="center">
@@ -10,9 +12,9 @@ See what [Pi](https://pi.dev) is working on and keep using the prompt while test
 </p>
 
 <details>
-<summary>Play the Todo demo with controls · 18s</summary>
+<summary>Play the Todo demo with controls · 12s at 1.5×</summary>
 
-https://github.com/user-attachments/assets/3a6efa3d-4918-4e32-8cff-597bcff6fb7e
+https://github.com/user-attachments/assets/3fa7f73e-262c-4e1e-95af-4fb507dbae96
 
 [MP4 file](docs/images/package-gallery/todo-harness.mp4)
 
@@ -28,70 +30,25 @@ The three recordings below follow the same CSV exporter project. In each, native
 
 A live checklist shows which step Pi is on. Watch it advance from 0/2 to 2/2 as Pi inspects the exporter and runs its tests. With `/tool-output minimal`, the eight tool calls fold into one line when Pi finishes.
 
-<details>
-<summary>Compare with native Pi · 18s</summary>
-
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/compare/todo-poster.webp">
-  <img src="docs/images/package-gallery/compare/todo-preview.webp" width="1280" alt="Native Pi tracks two steps in chat. Harness checks off both steps and folds the eight tool calls.">
-</picture>
-
-<details>
-<summary>Play in 1080p with controls</summary>
-
 https://github.com/user-attachments/assets/daf84108-38c7-4402-81f2-7a563221036f
 
-[MP4 file](docs/images/package-gallery/compare/todo.mp4)
-
-</details>
-
-</details>
+[MP4 · 18s](docs/images/package-gallery/compare/todo.mp4)
 
 ### Subagents
 
 Send a code review to a second Pi. The main session returns to the prompt while the reviewer checks how the exporter handles commas. Its findings come back to the same conversation.
 
-<details>
-<summary>Compare with native Pi · 21s</summary>
-
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/compare/subagent-poster.webp">
-  <img src="docs/images/package-gallery/compare/subagent-preview.webp" width="1280" alt="Native Pi waits for its reviewer. The Harness prompt is available while reviewer-1 works, then the review arrives.">
-</picture>
-
-<details>
-<summary>Play in 1080p with controls</summary>
-
 https://github.com/user-attachments/assets/c00b4ac0-9070-4831-b3de-b22c1b626bba
 
-[MP4 file](docs/images/package-gallery/compare/subagent.mp4)
-
-</details>
-
-</details>
+[MP4 · 21s](docs/images/package-gallery/compare/subagent.mp4)
 
 ### Background tasks
 
 Ask Pi a question while `npm test` runs. The task row shows how long the tests have been running, and Pi reports all three passed when they finish. An active Goal can use that result to check its acceptance criteria.
 
-<details>
-<summary>Compare with native Pi · 37s</summary>
-
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/compare/background-task-poster.webp">
-  <img src="docs/images/package-gallery/compare/background-task-preview.webp" width="1280" alt="Both sessions answer a question during npm test. Harness shows the job timer and delivers the test result.">
-</picture>
-
-<details>
-<summary>Play in 1080p with controls</summary>
-
 https://github.com/user-attachments/assets/44f54db3-6573-4859-8c30-ee8573c3d6a8
 
-[MP4 file](docs/images/package-gallery/compare/background-task.mp4)
-
-</details>
-
-</details>
+[MP4 · 37s](docs/images/package-gallery/compare/background-task.mp4)
 
 <a name="try-it"></a>
 
