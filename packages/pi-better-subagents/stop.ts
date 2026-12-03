@@ -39,6 +39,7 @@ import {
     writeMeta,
     type RunMeta,
 } from "./registry.ts";
+import { stopWindowsProcess } from "./shared-windows-native.mjs";
 import { killProcessTree } from "./spawn.ts";
 
 export type StopOutcome =
@@ -74,7 +75,11 @@ export function isStoppableStatus(status: string): boolean {
 }
 
 /** SIGTERM the run's related process group. Returns whether a group target existed. */
-function terminateRelatedWork(meta: Pick<RunMeta, "pid" | "pgid">): number | undefined {
+function terminateRelatedWork(meta: Pick<RunMeta, "pid" | "pgid" | "pidStartTime">): number | undefined {
+    if (process.platform === "win32") {
+        stopWindowsProcess(meta.pid, meta.pidStartTime);
+        return meta.pid;
+    }
     const pgid = relatedProcessGroupId(meta);
     if (pgid === undefined) return undefined;
     killProcessTree(pgid, "SIGTERM");
@@ -209,7 +214,7 @@ export function stopRun(id: string, deps: StopDeps = {}): StopOutcome {
         // Prefer recorded pgid so running and orphaned share one target rule.
         terminateRelatedWork(meta);
         const { pid, pidStartTime } = meta;
-        if (meta.management && Number.isSafeInteger(pid) && pid > 0 && pidStartTime) {
+        if (process.platform !== "win32" && meta.management && Number.isSafeInteger(pid) && pid > 0 && pidStartTime) {
             // Pi 1.6 waits for providers to finish on SIGTERM. A second SIGTERM
             // exits during disposal. Only signal the same surviving CLI leader.
             setTimeout(() => {

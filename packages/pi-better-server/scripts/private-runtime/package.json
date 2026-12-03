@@ -21,6 +21,7 @@
     "@earendil-works/pi-telemetry": "1.7.0"
   },
   "optionalDependencies": {
+    "@koromix/koffi-win32-x64": "3.4.0",
     "fsevents": "2.3.3"
   }
 }

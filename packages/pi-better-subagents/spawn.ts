@@ -40,6 +40,7 @@ export function childRuntimeCommand(directory: string, args: string[], getPackag
 
 export interface SpawnResult {
     pid: number;
+    stopOwnedChild?: () => void;
     /** Resolves with the child's exit code (null on signal exit). Never rejects. */
     exit: Promise<number | null>;
 }
@@ -83,7 +84,7 @@ export function spawnDetached(args: {
     }
     const pid = proc.pid;
     proc.unref();
-    return { pid, exit };
+    return { pid, exit, ...(process.platform === "win32" ? { stopOwnedChild: () => { proc.kill("SIGKILL"); } } : {}) };
 }
 
 /** Kill an entire process group via negative-PID signal; fall back to the PID. */

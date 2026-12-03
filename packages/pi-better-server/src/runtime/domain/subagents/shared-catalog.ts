@@ -1,6 +1,6 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { WorkClient, connectWorkClient } from "./shared-work-client.mjs";
+import { socketPathFor, WorkClient, connectWorkClient } from "./shared-work-client.mjs";
 import { catalogSnapshotFromWire, defaultUserRoot, type CatalogSnapshot } from "./catalog-store.ts";
 import type { AgentSessionOverrides } from "./agent-session-settings.ts";
 import { catalogHostAuthority } from "./catalog-host-admission.ts";
@@ -19,10 +19,10 @@ export async function openSharedCatalog(cwd: string, userRoot = defaultUserRoot(
     }
     if (registration.version !== 1 || registration.agentDir !== agentDir) throw new Error("Invalid canonical runtime registration");
     const client = observeOnly
-        ? await connectWorkClient(join(registration.serverDir,"pi-server.sock"), agentDir, ["runtime-catalog-v1"], {timeoutMs:2500,signal})
+        ? await connectWorkClient(socketPathFor(registration.serverDir), agentDir, ["runtime-catalog-v1"], {timeoutMs:2500,signal})
         : await connectCatalogClient(agentDir, registration.serverDir, undefined, signal);
     const register = async (setupSignal?: AbortSignal) => {
-        const authority = await hostAuthority(agentDir, cwd, join(registration.serverDir, "pi-server.sock"));
+        const authority = await hostAuthority(agentDir, cwd, socketPathFor(registration.serverDir));
         setupSignal?.throwIfAborted();
         await client.request("runtime_register_catalog", { cwd, sessionId: authority?.sessionId ?? sessionId, authority, projectAccess: projectAccess === false ? "deny" : undefined });
     };
@@ -65,7 +65,7 @@ export async function openSharedCatalog(cwd: string, userRoot = defaultUserRoot(
 
 /** Retry connection establishment only; never replay a Catalog edit or authorization failure. */
 export async function connectCatalogClient(agentDir: string, serverDir: string, ensure = ensureCatalogRuntime, signal?: AbortSignal): Promise<WorkClient> {
-    return connectWorkClient(join(serverDir, "pi-server.sock"), agentDir, ["runtime-catalog-v1"], {
+    return connectWorkClient(socketPathFor(serverDir), agentDir, ["runtime-catalog-v1"], {
         signal,
         recover: ({ timeoutMs, signal }) => ensure(agentDir, serverDir, timeoutMs, signal),
     });

@@ -1,4 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-subagents/managed-worker-bridge.ts. Do not edit directly.
+import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -8,14 +9,14 @@ import { readConversationLease } from "./continuation.domain.mjs";
 /** Bearer capabilities are private runtime records, never metadata or transcript fields. */
 export function managedWorkerBridge(root) {
     const directory = join(root, "worker-bridge-admission");
-    const socketDirectory = `/tmp/pi-wb-${process.getuid?.() ?? "user"}-${createHash("sha256").update(root).digest("hex").slice(0, 20)}`;
+    const socketDirectory = process.platform === "win32" ? undefined : `/tmp/pi-wb-${process.getuid?.() ?? "user"}-${createHash("sha256").update(root).digest("hex").slice(0, 20)}`;
     const check = (path, directory) => {
         const stat = lstatSync(path);
-        if (stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || (directory ? !stat.isDirectory() : !stat.isFile()))
+        if (!isPrivateRuntimePath(path, stat) || (directory ? !stat.isDirectory() : !stat.isFile()))
             throw new Error("Worker bridge admission storage is not private");
         return stat;
     };
-    for (const path of [directory, socketDirectory]) {
+    for (const path of socketDirectory ? [directory, socketDirectory] : [directory]) {
         mkdirSync(path, { recursive: true, mode: 0o700 });
         check(path, true);
     }
@@ -25,7 +26,8 @@ export function managedWorkerBridge(root) {
         return join(directory, `${id}.json`);
     };
     return {
-        socketPath: join(socketDirectory, "operations.sock"),
+        socketPath: socketDirectory ? join(socketDirectory, "operations.sock") : undefined,
+        pipeName: socketDirectory ? undefined : `pi-better-operations-${createHash("sha256").update(root.toLowerCase()).digest("hex")}`,
         save(registration, token) {
             const path = pathFor(registration.runId), pending = `${path}.${process.pid}.tmp`;
             writeFileSync(pending, JSON.stringify({ registration, token }), { mode: 0o600, flag: "wx" });

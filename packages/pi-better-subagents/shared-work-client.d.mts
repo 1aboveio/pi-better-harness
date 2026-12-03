@@ -1,3 +1,4 @@
+export function socketPathFor(serverDir: string): string;
 export class WorkClient {
     constructor(socketPath: string, agentDir: string, requiredCapabilities?: string[]);
     ready: Promise<any>;

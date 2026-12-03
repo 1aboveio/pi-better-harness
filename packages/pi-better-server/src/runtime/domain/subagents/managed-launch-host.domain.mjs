@@ -1,4 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-subagents/managed-launch-host.ts. Do not edit directly.
+import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, watch } from "node:fs";
 import { join } from "node:path";
@@ -318,8 +319,8 @@ export class ManagedSubagentHost {
             throw new Error("launch-authority-refused");
         const directory = join(this.root, "subagent-launch-admission"), path = join(directory, `${authority.id}.json`);
         const dir = lstatSync(directory), stat = lstatSync(path);
-        if (!dir.isDirectory() || dir.isSymbolicLink() || dir.uid !== process.getuid?.() || (dir.mode & 0o077)
-            || !stat.isFile() || stat.isSymbolicLink() || stat.uid !== dir.uid || (stat.mode & 0o077) || stat.size > 1024 * 1024)
+        if (!dir.isDirectory() || !isPrivateRuntimePath(directory, dir)
+            || !stat.isFile() || !isPrivateRuntimePath(path, stat) || stat.size > 1024 * 1024)
             throw new Error("launch-authority-refused");
         const record = JSON.parse(readFileSync(path, "utf8"));
         const digest = createHash("sha256").update(authority.secret).digest("hex");

@@ -330,7 +330,7 @@ export async function activateStagedRuntime(options: ActivateOptions): Promise<A
 function spawnDetached(node: string, args: string[], serverDir: string, env: NodeJS.ProcessEnv = process.env): ReturnType<typeof spawn> {
   const fd = openSync(join(serverDir, "activation.log"), "a", 0o600);
   try {
-    const child = spawn(node, args, { detached: true, cwd: serverDir, env, stdio: ["ignore", fd, fd] });
+    const child = spawn(node, args, { detached: true, windowsHide: true, cwd: serverDir, env, stdio: ["ignore", fd, fd] });
     child.on("error", () => {}); // Callers attach their own rejection handler; never emit an unhandled event.
     child.unref();
     return child;
