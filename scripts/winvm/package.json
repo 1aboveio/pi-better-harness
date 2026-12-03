@@ -1,0 +1,14 @@
+{
+  "name": "pi-harness-local-winvm",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "cos-nodejs-sdk-v5": "3.0.0",
+    "proper-lockfile": "4.1.2",
+    "tencentcloud-sdk-nodejs-cbs": "4.1.313",
+    "tencentcloud-sdk-nodejs-cvm": "4.1.346",
+    "tencentcloud-sdk-nodejs-sts": "4.1.100",
+    "tencentcloud-sdk-nodejs-tat": "4.1.241",
+    "tencentcloud-sdk-nodejs-vpc": "4.1.357"
+  }
+}
