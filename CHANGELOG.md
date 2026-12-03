@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.63.5] - 2026-12-03
+
+### Fixed
+
+- Bundle the fix for requests that Basalt and llama.cpp rejected when the background watch tools were available (#991).
+
+## [pi-better-server@0.11.5] - 2026-12-03
+
+### Fixed
+
+- Accept the updated watch schemas while preserving the schema digest used by older Background Tasks clients (#991).
+
+## [pi-better-subagents@0.41.7] - 2026-12-03
+
+### Changed
+
+- Use Server 0.11.5 so Subagents and Background Tasks share the same runtime.
+
+## [pi-better-background-tasks@0.21.14] - 2026-12-03
+
+### Fixed
+
+- Use a grammar-compatible JSON path pattern in `bg_task_watch` and `bg_task` so grammar-constrained backends can accept requests that include these tools (#991).
+
 ## [pi-better-harness@0.63.4] - 2026-12-01
 
 ### Fixed

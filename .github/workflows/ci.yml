@@ -158,9 +158,33 @@ jobs:
         working-directory: packages/pi-better-server
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-*.test.ts
 
+  pack-runtime-artifacts:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.windows != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.1
+          cache: npm
+      - run: npm install --global npm@11.19.0
+      - run: npm ci --allow-remote=all --no-audit --no-fund
+      - name: Pack the server and both standalone runtime clients
+        run: |
+          mkdir "$RUNNER_TEMP/runtime-packs"
+          npm pack --silent --pack-destination "$RUNNER_TEMP/runtime-packs" -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-packs
+          path: ${{ runner.temp }}/runtime-packs/*.tgz
+          if-no-files-found: error
+          compression-level: 0
+
   windows-verify:
     name: windows-verify
-    needs: changes
+    needs: [changes, pack-runtime-artifacts]
     # Always runs so this required name keeps reporting; an empty selector
     # output means "prove everything".
     if: always()
@@ -185,6 +209,16 @@ jobs:
         id: install
         run: npm ci
 
+      - uses: actions/download-artifact@v4
+        if: env.AFFECTED == 'true'
+        with:
+          name: runtime-packs
+          path: ${{ runner.temp }}/runtime-packs
+
+      - name: Verify the packaged Windows runtime and execute its pinned Node
+        if: env.AFFECTED == 'true'
+        run: node scripts/verify-windows-managed-artifact.mjs "$env:RUNNER_TEMP/runtime-packs"
+
       # Existing SSH fixtures use /tmp; native Windows resolves it on this drive.
       - name: Prepare SSH fixtures and report native OpenSSH
         if: env.AFFECTED == 'true'
@@ -193,10 +227,7 @@ jobs:
           & "$env:WINDIR\System32\OpenSSH\ssh.exe" -V
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # Scoped on purpose: the root suite still assumes POSIX shells in places
-      # (e.g. /bin/sh shebangs), so this lane proves what Windows must prove —
-      # strict types, SSH contracts, shell resolution, and log redirection —
-      # instead of failing on pre-existing POSIX-only expectations.
+      # Run the package tests that exercise native Windows contracts.
       - name: Typecheck the background-task package
         if: env.AFFECTED == 'true'
         run: npm run typecheck -w pi-better-background-tasks
@@ -217,6 +248,26 @@ jobs:
         if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
         run: npx vitest run src/process-windows.test.ts src/process-windows.integration.test.ts src/runtime-windows.test.ts src/windows-paths.test.ts
         working-directory: packages/pi-better-background-tasks
+
+      - name: Refresh shared launch and policy sources
+        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          node scripts/sync-operation-coordinator.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/sync-task-sandbox.mjs
+
+      - name: Durable local background launch from a Windows workspace
+        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: packages/pi-better-background-tasks
+        run: npx vitest run src/observed-waits.test.ts -t "routes spawn, status, log, wait and acknowledge through the durable host" --reporter=verbose
+
+      - name: Subagent sandbox policy and Windows launch diagnostics
+        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: packages/pi-better-subagents
+        run: |
+          node --import tsx --import ./tests/isolate-registry.mjs --test tests/permission-policy.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --import tsx --import ./tests/isolate-registry.mjs --test --test-name-pattern="required task confinement|launcher spawn errors|standalone client reports the missing runtime artifact" tests/task_runtime.test.mjs tests/child-runtime.test.mjs tests/native-bootstrap-installed.test.mjs
 
   # Not a required check: runs the pi-better-server suite against Pi 1.x, which the workspace's Pi 0.82 cannot exercise.
   pi-1x-compat:

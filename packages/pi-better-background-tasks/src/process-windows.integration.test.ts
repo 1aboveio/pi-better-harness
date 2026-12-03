@@ -1,3 +1,5 @@
+import type { ChildProcess } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -34,10 +36,17 @@ windowsDescribe("Windows process integration", () => {
     if (source === "legacy settings file") {
       writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ shellPath: configured }));
     }
+    // The runner also has a standard Git Bash. A successful command alone
+    // cannot distinguish that fallback from the session's configured shell.
+    const children: ChildProcess[] = [];
+    const onChild = (message: unknown) => children.push((message as { process: ChildProcess }).process);
+    const spawns = channel("child_process");
+    spawns.subscribe(onChild);
     try {
       const task = spawnTask(host, { command: "uname -s", callback: false }, process.cwd());
       taskIds.push(task.id);
       expect(await waitForMeta(task.id, value => value?.status === "succeeded", 25_000)).toMatchObject({ lastExitCode: 0 });
+      expect(children.find(child => child.pid === task.pid)?.spawnfile).toBe(configured);
       expect(readFileSync(task.logPath, "utf8")).toMatch(/MINGW|MSYS/i);
 
       const watch = startWatchTask(host, {
@@ -48,6 +57,7 @@ windowsDescribe("Windows process integration", () => {
       expect(watch.launchArgv).toEqual([configured, "-lc", "uname -s; echo configured-watch"]);
       expect(await waitForMeta(watch.id, value => value?.status === "succeeded", 25_000)).toMatchObject({ lastExitCode: 0 });
     } finally {
+      spawns.unsubscribe(onChild);
       rmSync(agentDir, { recursive: true, force: true });
     }
   }, 55_000);

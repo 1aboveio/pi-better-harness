@@ -2,20 +2,45 @@ import { createHash } from "node:crypto";
 import { isAbsolute, posix } from "node:path";
 import type { RuntimePlatform, ServerBuild, StagedRuntime } from "../../src/startup/managed-types.ts";
 
-export const NODE_CHECKSUMS: Record<RuntimePlatform, string> = {
-  "linux-x64": "ace9fa104992ed0829642629c46ca7bd7fd6e76278cb96c958c4b387d29658ea",
-  "linux-arm64": "734ff04fa7f8ed2e8a78d40cacf5ac3fc4515dac2858757cbab313eb483ba8a2",
-  "darwin-x64": "2526230ad7d922be82d4fdb1e7ee1e84303e133e3b4b0ec4c2897ab31de0253d",
-  "darwin-arm64": "25495ff85bd89e2d8a24d88566d7e2f827c6b0d3d872b2cebf75371f93fcb1fe",
+export const PINNED_NODE_VERSION = "24.14.1";
+// Artifact targets include distributions whose managed installer is still in development.
+// Archive hashes come from nodejs.org/dist/v24.14.1/SHASUMS256.txt. Executable hashes
+// identify the node binary extracted from each verified archive.
+export const NODE_DISTRIBUTIONS = {
+  "darwin-arm64": {
+    archiveSha256: "25495ff85bd89e2d8a24d88566d7e2f827c6b0d3d872b2cebf75371f93fcb1fe",
+    executableSha256: "35d4bc736bbe4161f0c074aa140ddb74586e46969bc2ad63d32c838bec4463ff",
+  },
+  "darwin-x64": {
+    archiveSha256: "2526230ad7d922be82d4fdb1e7ee1e84303e133e3b4b0ec4c2897ab31de0253d",
+    executableSha256: "9ab4f6249a8de4671c3205ef58621dfb19d120a9c59fd96ed206571bafb0319c",
+  },
+  "linux-arm64": {
+    archiveSha256: "734ff04fa7f8ed2e8a78d40cacf5ac3fc4515dac2858757cbab313eb483ba8a2",
+    executableSha256: "7fac13c04c19207c3e904a7721f8c045e6b99493471e2df85444f764cdd21934",
+  },
+  "linux-x64": {
+    archiveSha256: "ace9fa104992ed0829642629c46ca7bd7fd6e76278cb96c958c4b387d29658ea",
+    executableSha256: "bf9112eb83a827dc9f9c8d19bb7bddcbf00f7b2fedae18fdcaee05406981f20a",
+  },
+  "win32-x64": {
+    archiveSha256: "6e50ce5498c0cebc20fd39ab3ff5df836ed2f8a31aa093cecad8497cff126d70",
+    executableSha256: "58e74bf02fc5bbacc41dcb8bef089961cd5bddd37830b87784e4fc624d145d1f",
+  },
 };
-// Extracted bin/node hashes from the archives authenticated by NODE_CHECKSUMS.
-// Source: https://nodejs.org/dist/v24.14.1/SHASUMS256.txt
-export const NODE_EXECUTABLE_CHECKSUMS: Record<RuntimePlatform, string> = {
-  "linux-x64": "bf9112eb83a827dc9f9c8d19bb7bddcbf00f7b2fedae18fdcaee05406981f20a",
-  "linux-arm64": "7fac13c04c19207c3e904a7721f8c045e6b99493471e2df85444f764cdd21934",
-  "darwin-x64": "9ab4f6249a8de4671c3205ef58621dfb19d120a9c59fd96ed206571bafb0319c",
-  "darwin-arm64": "35d4bc736bbe4161f0c074aa140ddb74586e46969bc2ad63d32c838bec4463ff",
-};
+
+export function nodeDistribution(platform: RuntimePlatform) {
+  const windows = platform === "win32-x64";
+  const directory = `node-v${PINNED_NODE_VERSION}-${windows ? "win-x64" : platform}`;
+  const filename = directory + (windows ? ".zip" : ".tar.gz");
+  return {
+    ...NODE_DISTRIBUTIONS[platform],
+    directory,
+    url: `https://nodejs.org/dist/v${PINNED_NODE_VERSION}/${filename}`,
+    executable: `${directory}/${windows ? "node.exe" : "bin/node"}`,
+  };
+}
+
 export function digest(value: string | Buffer): string { return createHash("sha256").update(value).digest("hex"); }
 export function stable(value: any): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
@@ -23,7 +48,7 @@ export function stable(value: any): string {
   return JSON.stringify(value);
 }
 export function validateBuild(value: any): ServerBuild {
-  if (!value || value.format !== 1 || !Object.hasOwn(NODE_CHECKSUMS, value.platform) || value.nodeVersion !== "24.14.1"
+  if (!value || value.format !== 1 || !Object.hasOwn(NODE_DISTRIBUTIONS, value.platform) || value.nodeVersion !== PINNED_NODE_VERSION
     || !/^\d+\.\d+\.\d+$/.test(value.piSdkVersion) || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(value.serverVersion)
     || !Number.isSafeInteger(value.protocolVersion) || value.protocolVersion < 1
     || ![value.contentId, value.sourceDigest, value.dependencyLockDigest].every((v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v))) throw new Error("Artifact: invalid build metadata or unsupported platform");

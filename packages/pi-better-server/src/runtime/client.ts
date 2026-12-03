@@ -83,6 +83,9 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   } catch (error) { throw new Error(`runtime-unavailable: cannot read pinned artifact for ${platform}; reinstall the standalone package. ${String(error)}`); }
   const { decodeServerArtifact } = await import("../startup/artifact.ts");
   decodeServerArtifact(artifact);
+  if (process.platform === "win32") {
+    throw new Error("runtime-unavailable: native Windows managed-service installation is not available yet. Run Pi on a supported Linux or macOS host.");
+  }
   const root = runtimeRoot(options.agentDir, options.serverDir ?? join(options.agentDir, "server"));
   const socketPath = socketPathFor(root.serverDir);
   const query = () => runtimeStatus(socketPath, root.agentDir, artifact, Math.min(timeoutMs, 2000));

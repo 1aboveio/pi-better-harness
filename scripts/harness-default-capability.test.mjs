@@ -10,11 +10,11 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import test from "node:test";
-import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 
-import { createServerArtifact } from "../packages/pi-better-server/src/startup/artifact.ts";
+import { NODE_DISTRIBUTIONS } from "../packages/pi-better-server/scripts/private-runtime/format.ts";
+import { createServerArtifact, decodeServerArtifact } from "../packages/pi-better-server/src/startup/artifact.ts";
 import { componentPackages } from "../packages/pi-better-harness/lib/cli.mjs";
 import {
   selectPackedResult,
@@ -185,18 +185,20 @@ test("the bundled tarball loads the default extensions and shares one verified s
     const serverDir = join(modulesDir, "pi-better-server");
     mkdirSync(serverDir);
     execFileSync("tar", ["-xzf", join(workDir, server.filename), "--strip-components=1", "-C", serverDir]);
-    for (const platform of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]) {
+    assert.equal(server.version, packedManifest.dependencies["pi-better-server"]);
+    for (const platform of Object.keys(NODE_DISTRIBUTIONS)) {
       const archive = join(serverDir, "runtime-artifacts", `${platform}.gz`);
-      const sha256 = createHash("sha256").update(readFileSync(archive)).digest("hex");
+      const bytes = readFileSync(archive);
       if (platform === "linux-x64") {
         const remote = createServerArtifact({ platform, packageDir: serverDir });
-        assert.equal(remote.sha256, sha256, "remote setup builds the same artifact from the published server sources");
+        assert.ok(remote.bytes.equals(bytes), "remote setup builds the same artifact from the published server sources");
       }
       for (const consumer of ["pi-better-subagents", "pi-better-background-tasks"]) {
         const client = join(unpackedDir, "node_modules", consumer, "runtime-client");
         const manifest = JSON.parse(readFileSync(join(client, "artifacts", `${platform}.json`), "utf8"));
-        assert.equal(sha256, manifest.sha256);
-        assert.equal(manifest.build.serverVersion, packedManifest.dependencies["pi-better-server"]);
+        const { build } = decodeServerArtifact({ ...manifest, bytes });
+        assert.equal(build.platform, platform);
+        assert.equal(build.serverVersion, packedManifest.dependencies["pi-better-server"]);
         assert.equal(createRequire(join(client, "src/runtime/client.mjs")).resolve(`pi-better-server/runtime-artifacts/${platform}.gz`), realpathSync(archive));
       }
     }
