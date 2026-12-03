@@ -4,6 +4,41 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.63.6] - 2026-12-03
+
+### Fixed
+
+- Bundle the native Windows x64 runtime and the subagent launcher fix. Workers use Pi's installed CLI and start with hidden console windows (#921, #1002).
+- Include the fix for confined application launches under standalone Pi (#1003).
+
+## [pi-better-server@0.11.6] - 2026-12-03
+
+### Added
+
+- Ship the native Windows x64 runtime archive and distinguish unsupported hosts from damaged installations (#921, #1008).
+
+### Fixed
+
+- Resolve the installed Pi CLI when launching a Windows worker and hide its bootstrap and nested CLI windows (#1002).
+
+## [pi-better-subagents@0.41.8] - 2026-12-03
+
+### Fixed
+
+- Launch the installed Pi CLI through Node on Windows, including installations in paths with spaces. Use the matching Server 0.11.6 runtime (#1002).
+
+## [pi-better-background-tasks@0.21.15] - 2026-12-03
+
+### Changed
+
+- Use Server 0.11.6 and its Windows x64 runtime archive (#921).
+
+## [pi-better-sandbox@0.15.3] - 2026-12-03
+
+### Fixed
+
+- Run confined applications with the standalone Pi executable (#1003).
+
 ## [pi-better-harness@0.63.5] - 2026-12-03
 
 ### Fixed
