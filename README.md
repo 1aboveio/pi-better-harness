@@ -138,6 +138,7 @@ pi -e .
 
 - [Architecture decisions by subject](docs/adr/README.md)
 - [Development and release notes](docs/development-and-release.md)
+- [Debug a worktree on a disposable Windows VM](docs/winvm.md)
 - [Write sandbox details](packages/pi-better-sandbox/README.md)
 - [Subagents details](packages/pi-better-subagents/docs/usage.md)
 - [Agent catalog subscription](packages/pi-better-subagents/docs/catalog-subscription.md)

@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { before, describe } from "node:test";
 import assert from "node:assert/strict";
 import { fork, spawnSync } from "node:child_process";
 import { once } from "node:events";
@@ -9,6 +9,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { defaultSandboxPermissions } from "../../pi-better-sandbox/permissions.ts";
 import { connect } from "node:net";
 import { WorkClient } from "../src/runtime/work-client.mjs";
+import { runLocal } from "../src/runtime/client.ts";
+import { createServerArtifact } from "../src/startup/artifact.ts";
+import { stageRuntime } from "../src/startup/install.ts";
+import type { RuntimePlatform } from "../src/startup/managed-types.ts";
 import { inspectDaemonOwner, ownerIdentityVerified, ownerIsAlive, processMatchesStart, type DaemonOwnerIdentity } from "../src/daemon-owner.ts";
 import { onlyStatusProbeRemains } from "./support/runtime-status.ts";
 import { parkPhaseTrace } from "./support/park-phase-trace.ts";
@@ -16,17 +20,43 @@ const { launchFixtureRequest } = await import(String("./support/launch-phase-pro
 
 type RecoveryScenario = "standalone" | "unavailable" | "parent" | "park" | "writer" | "claim" | "spawn" | "result" | "bootstrap" | "published" | "lease" | "tools";
 
-export function testContinuationRecovery(scenario: RecoveryScenario): void {
-  test(`managed worker continuation recovery: ${scenario}`, { timeout: scenario === "unavailable" ? 90000 : 60000 }, t => runScenario(scenario, t));
+function createFixtureRoot(): string {
+  const base = resolve("../../.work/761");
+  mkdirSync(base, { recursive: true });
+  return mkdtempSync(join(base, "launch-"));
 }
 
-async function runScenario(scenario: RecoveryScenario, t: import("node:test").TestContext) {
+export function testContinuationRecovery(scenario: RecoveryScenario): void {
+  const name = `managed worker continuation recovery: ${scenario}`;
+  if (scenario !== "unavailable") {
+    test(name, { timeout: 60000 }, t => runScenario(scenario, t, createFixtureRoot()));
+    return;
+  }
+
+  describe(name, () => {
+    let root: string;
+    before(async t => {
+      root = createFixtureRoot();
+      // The SDK must launch the successor itself. Prepare only its verified files
+      // so downloading Node and installing dependencies cannot consume the reconnect deadline.
+      const platform = `${process.platform}-${process.arch}` as RuntimePlatform;
+      await stageRuntime({ artifact: createServerArtifact({ platform }), run: runLocal,
+        installRoot: join(root, "agent", "managed-runtime"), signal: t.signal });
+    }, { timeout: 300_000 });
+    test("starts the installed successor and releases its idle owners", { timeout: 90000 }, async t => {
+      await runScenario(scenario, t, root);
+      const { removeOwnedFixture } = await import(String("../../../scripts/test-support/remove-owned-fixture.mjs"));
+      removeOwnedFixture(root);
+    });
+  });
+}
+
+async function runScenario(scenario: RecoveryScenario, t: import("node:test").TestContext, root: string) {
   const trace = scenario === "unavailable" ? parkPhaseTrace(t.signal, record => console.error(JSON.stringify(record))) : undefined;
   trace?.mark("fixture-setup");
   t.after(() => trace?.close());
   const restart = scenario === "park";
-  const base = resolve("../../.work/761"); mkdirSync(base, { recursive: true });
-  const root = mkdtempSync(join(base, "launch-")), transport = realpathSync(mkdtempSync("/tmp/p761-"));
+  const transport = realpathSync(mkdtempSync("/tmp/p761-"));
   const agent = join(root, "agent"), cwd = join(root, "workspace"); mkdirSync(join(agent, "agents/roles"), { recursive: true }); mkdirSync(cwd);
   const entered = join(cwd, "entered.json"), release = join(cwd, "release");
   writeFileSync(join(agent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline-fixture" } }));
