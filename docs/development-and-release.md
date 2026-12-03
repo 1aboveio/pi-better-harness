@@ -11,6 +11,7 @@ core extensions:
 | `pi-better-sandbox` | Confine writes from Pi's built-in `bash`, `write`, and `edit` tools, `!` commands, local background tasks, and subagents to the launch directory. |
 | `pi-better-subagents` | Launch detached `pi -p` subagents, inspect their output, and receive completion callbacks. |
 | `pi-better-background-tasks` | Run durable shell tasks and command watchers without blocking the current turn. |
+| `pi-better-server` | Share a local task runtime and enable remote sessions with `PI_BETTER_SERVER_ENABLE_REMOTE=1`. |
 | `pi-better-ssh` | Run short synchronous remote commands over reusable SSH connections. |
 | `pi-better-goal` | Track the current objective and keep Pi aware of active background work. |
 | Harness Goal & Todo | Display saved session context and checklist progress by default; hooks are opt-in in `/harness-settings`. |
@@ -45,6 +46,7 @@ pi install npm:pi-better-sandbox
 pi install npm:pi-better-subagents
 pi install npm:pi-better-background-tasks
 pi install npm:pi-better-ssh
+pi install npm:pi-better-server
 pi install npm:pi-better-goal
 pi install npm:pi-better-model-router
 ```
@@ -69,14 +71,14 @@ The package workspaces are:
 | `packages/pi-better-ssh` | `pi-better-ssh` | yes | yes |
 | `packages/pi-better-goal` | `pi-better-goal` | yes | yes |
 | `packages/pi-better-plan` | retired private archive | no | no |
-| `packages/pi-better-server` | `pi-better-server` | yes | no |
+| `packages/pi-better-server` | `pi-better-server` | yes | yes |
 | `packages/pi-better-read-aloud` | not configured for publishing | no | no |
 | `packages/pi-better-model-router` | `pi-better-model-router` | yes | no |
 | `packages/navigator` | internal workspace | no | no |
 | `packages/sandbox-core` | internal workspace, vendored into consumers | no | no |
 | `packages/sandbox-diagnostics` | internal workspace, vendored into sandbox consumers | no | no |
 
-All publish-configured packages carry the `pi-package` npm keyword. Use `npx pi-better-harness install` to register all five Harness components separately and load the Harness-owned extensions. You can also install the bundle directly. The installer removes an old Plan registration only in the selected scope.
+All publish-configured packages carry the `pi-package` npm keyword. Use `npx pi-better-harness install` to register all six Harness components separately and load the Harness-owned extensions. You can also install the bundle directly. The installer removes an old Plan registration only in the selected scope.
 
 ## Development
 
@@ -349,6 +351,8 @@ pi install ./packages/pi-better-model-router
 
 ## Release Checklist
 
+When updating the shared runtime, publish `pi-better-server` first, then the pinned Subagents and Background Tasks packages, and finally Harness.
+
 Packages are versioned and published independently. A release changes only the
 manifest for the package being released. When a component package changes, bump
 `pi-better-harness` separately only if the meta package should bundle that new
@@ -409,11 +413,22 @@ same semantic version without colliding:
 ```
 
 Commit the manifest, lockfile, and changelog changes through a reviewed pull
-request. After CI passes and the PR is merged, dispatch
-`.github/workflows/publish.yml` and select the single npm package to release.
-The workflow reads the version from that package's manifest, publishes only its
-workspace, and creates a package-scoped tag and GitHub release such as
-`pi-better-goal@0.1.15`.
+request. After merge, `release-green.yml` checks the required PR results and tags
+the resulting `main` commit as `green/<full-sha>`. List recent green commits,
+choose the one containing the intended manifest version and changelog, and dispatch
+the publish workflow at its tag:
+
+```sh
+gh run list --workflow release-green.yml --branch main --event push --status success \
+  --limit 10 --json createdAt,headSha,displayTitle
+gh workflow run publish.yml --ref "green/$sha" -f package=pi-better-harness
+```
+
+Set `sha` to the full commit SHA you selected. Dispatching from `main` also
+works when its commit already has a successful green run. The publish workflow
+checks that run before packing and publishing the selected workspace. Once
+that version is visible on npm and its provenance matches the release commit, the
+workflow creates a package-scoped tag and GitHub release such as `pi-better-goal@0.1.15`.
 
 Monitor a dispatched GitHub run with the state-based helper in a background task:
 
@@ -428,8 +443,8 @@ refreshes cannot keep resetting the background task's progress clock. The normal
 quiet and suspected-stall observations remain available while a phase is unchanged.
 A suspected stall is an observation to inspect, not proof that CI is hung.
 
-For an active Harness Outcome, **Supervisor mode > CI observation recovery**
-can diagnose an interrupted local Background task observing a GitHub.com run.
+For an active Harness Outcome, enable **Supervisor mode** and select **CI observation recovery**
+under **Supervisor scenarios** to diagnose an interrupted local Background task observing a GitHub.com run.
 Pass an explicit repository and run ID through `shell: false` argv. Supported
 forms are `gh run watch` or the helper above through `bg_task_spawn`, and
 `gh run view --json` through `bg_task_watch`. The daemon checks that the
@@ -522,7 +537,7 @@ deprecate the unattested one — not to relax the check.
 
 ### npm version skew between CI and publish
 
-`publish.yml` runs only from `main` and pins Node 24.14.1 and npm 11.19.0.
+`publish.yml` pins Node 24.14.1 and npm 11.19.0.
 The Node pin matches the managed-runtime tests; the npm pin supports trusted
 publishing without depending on a changing `npm@latest`. CI's host-side lane
 still uses Node 22.

@@ -9,7 +9,8 @@ import { selectPackedResult } from "./stage-harness-dependencies.mjs";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const dir = mkdtempSync(join(tmpdir(), "sandbox-diagnostics-pack-"));
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-const names = ["pi-better-sandbox", "pi-better-subagents", "pi-better-background-tasks", "pi-better-harness"];
+const consumers = ["pi-better-sandbox", "pi-better-subagents", "pi-better-background-tasks"];
+const names = [...consumers, "pi-better-server", "pi-better-harness"];
 try {
   const tarballs = names.map(name => {
     const output = execFileSync(npm, ["pack", "--json", "--pack-destination", dir, "-w", `packages/${name}`], {
@@ -18,8 +19,8 @@ try {
     const packed = selectPackedResult(output);
     assert.ok(packed?.filename, `${name} must produce a tarball`);
     const prefix = name === "pi-better-background-tasks" ? "src/" : "";
-    if (name !== "pi-better-harness") assert.ok(packed.files.some(file => file.path === `${prefix}shared-sandbox-diagnostics.ts`));
-    else for (const consumer of names.slice(0, 3)) {
+    if (consumers.includes(name)) assert.ok(packed.files.some(file => file.path === `${prefix}shared-sandbox-diagnostics.ts`));
+    if (name === "pi-better-harness") for (const consumer of consumers) {
       const prefix = consumer === "pi-better-background-tasks" ? "src/" : "";
       assert.ok(packed.files.some(file => file.path === `node_modules/${consumer}/${prefix}shared-sandbox-diagnostics.ts`));
     }
@@ -30,7 +31,7 @@ try {
   execFileSync(npm, ["install", "--prefix", dir, "--ignore-scripts", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org/", ...tarballs], {
     cwd: dir, shell: process.platform === "win32", stdio: "inherit",
   });
-  const modules = names.slice(0, 3).map(name => pathToFileURL(join(dir, "node_modules", name,
+  const modules = consumers.map(name => pathToFileURL(join(dir, "node_modules", name,
     name === "pi-better-background-tasks" ? "src/shared-sandbox-diagnostics.ts" : "shared-sandbox-diagnostics.ts")).href);
   const fixture = join(dir, "installed-diagnostics.mjs");
   writeFileSync(fixture, `import assert from 'node:assert/strict';

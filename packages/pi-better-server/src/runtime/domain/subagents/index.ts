@@ -214,6 +214,7 @@ import {
     blankCatalogSelector,
     hasCatalogSelector,
     loadSharedLaunchSnapshot,
+    readConsoleCatalog,
     noteCatalogHost,
     prepareCatalogJob,
     catalogDefaultNote,
@@ -1844,11 +1845,11 @@ function subagentWorkDetail(id: string, now: number, options?: { logTailLines?: 
         providerId: "subagents", id, title: "Subagent status sync", status: workObservation()?.status ?? "rebuilding", statusTone: "warning",
         subtitle: "Shared status service · task status unconfirmed",
         metadata: [{ label: "scope", value: "Subagent status reads; not an individual task" }],
-        evidence: { label: "Full diagnostic", text: workObservationFailure() },
+        evidence: { label: "Full diagnostic", text: workObservationFailure(), format: "diagnostic" },
         footerActions: [],
     };
     const row = requestWorkDetail(id);
-    if (!row?.detail) return { providerId: "subagents", id, title: id, status: row?.observationError ? "degraded" : "rebuilding", statusTone: "warning", metadata: [], evidence: { label: "observation", text: row?.observationError ?? workObservationFailure() } };
+    if (!row?.detail) return { providerId: "subagents", id, title: id, status: row?.observationError ? "degraded" : "rebuilding", statusTone: "warning", metadata: [], evidence: { label: "observation", text: row?.observationError ?? workObservationFailure(), format: "diagnostic" } };
     const health = row.health ? observeRunHealth({ ...row.health, status: row.assignment.processStatus === "exited" ? row.meta.status : row.assignment.processStatus, now, startedAt: row.meta.startedAt }) : undefined;
     const detail = withAssignmentObservations([row], () => buildNavigatorDetail(id, {
         readMeta: () => row.meta, effectiveStatus: () => row.assignment.processStatus, parseRun: () => row.detail.parsed,
@@ -2485,7 +2486,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         const skills = activeSkills();
         const value = skills.mode === "inherit" ? undefined : [...skills.paths];
         const error = skills.error ?? (skills.mode === "explicit" && skills.paths.length === 0
-            ? "Selected skills has no paths. Add at least one skill path or choose No skill catalog."
+            ? "Selected skills has no paths. Add at least one skill path or choose Load no skills."
             : undefined);
         return { value, source: skills.source, ...(error ? { error } : {}) };
     };
@@ -2502,7 +2503,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
     const sessionSkillChoice = (): { value?: unknown } | undefined => {
         if (!skillsOverride) return undefined;
         if (skillsOverride.mode === "explicit" && skillsOverride.paths.length === 0) {
-            throw new Error("Selected skills has no paths. Add at least one skill path or choose No skill catalog before launching.");
+            throw new Error("Selected skills has no paths. Add at least one skill path or choose Load no skills before launching.");
         }
         if (skillsOverride.mode === "inherit") return {};
         return { value: skillsOverride.mode === "none" ? [] : [...skillsOverride.paths] };
@@ -2654,7 +2655,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
                 };
             }
             if (skills.mode === "explicit" && skills.paths.length === 0) {
-                return { ok: false, message: "Add at least one skill path, or choose No skill catalog to load none." };
+                return { ok: false, message: "Add at least one skill path, or choose Load no skills." };
             }
             // Saving mode and cap must not write a skill key into a config that
             // never had one. Discovery only replaces a saved choice when a saved
@@ -4536,7 +4537,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
     });
     const openSettings = async (ctx: ExtensionCommandContext): Promise<void> => {
         if (ctx.mode === "tui" && ctx.hasUI && typeof ctx.ui.custom === "function") {
-            const next = await ctx.ui.custom<"agents" | undefined>((tui, theme, _kb, done) => createSubagentSettingsPage(theme, {
+            const showSettings = (selected?: "agents") => ctx.ui.custom<"agents" | undefined>((tui, theme, _kb, done) => createSubagentSettingsPage(theme, {
                 get: () => {
                     const settings = effectiveSettings();
                     const skills = activeSkills();
@@ -4563,8 +4564,13 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
                 discoverSkills: () => discoveredSkillsFromContext(ctx),
                 // Close this page first; the catalog opens after ui.custom resolves.
                 openAgents: () => done("agents"),
-            }, () => { refreshBackgroundWorkNavigator(ctx); tui.requestRender(); }, () => done(undefined)));
-            if (next === "agents") await agentOperations.openCatalog(ctx);
+                settingsChanged: () => refreshBackgroundWorkNavigator(ctx),
+            }, () => tui.requestRender(), () => done(undefined), () => tui.terminal?.rows ?? 30, selected));
+            let next = await showSettings();
+            while (next === "agents") {
+                await agentOperations.openCatalog(ctx);
+                next = await showSettings(next);
+            }
         } else {
             const skills = activeSkills();
             const skillChoice = skills.mode === "inherit" ? "discovery"
@@ -4578,6 +4584,15 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
     };
     const contribution = { id: "subagents", label: "Subagents", command: "/subagents settings", open: openSettings };
     const agentsContribution = { id: "agents", label: "Agents", command: "/agents", open: agentOperations.openCatalog };
+    const unsubscribeConsoleCatalog = pi.events?.on?.("harness-console:read-catalog", (payload: unknown) => {
+        const request = payload as { ctx: ExtensionContext; personal: boolean; reply(value: Promise<unknown>): void };
+        if (!request?.ctx || typeof request.reply !== "function") return;
+        request.reply((async () => {
+            const host = catalogHostFrom(request.ctx);
+            if (request.personal) host.projectTrusted = false;
+            return readConsoleCatalog(host);
+        })());
+    });
     const registerSettings = () => {
         pi.events?.emit("harness-settings:register", contribution);
         pi.events?.emit("harness-settings:register", agentsContribution);
@@ -4649,7 +4664,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
                 if (tokens.length === 1 && tokens[0] === "save") {
                     const skills = activeSkills();
                     if (skills.mode === "explicit" && skills.paths.length === 0) {
-                        ctx.ui.notify("Add at least one skill path, or choose No skill catalog to load none.", "warning");
+                        ctx.ui.notify("Add at least one skill path, or choose Load no skills.", "warning");
                         return;
                     }
                     const skillChoice = skills.mode === "inherit" ? "skill discovery"
@@ -4884,6 +4899,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         closeOutcomeHost(outcomeHost);
         if (typeof unsubscribeOutcomeWorkflow === "function") unsubscribeOutcomeWorkflow();
         if (typeof unsubscribeToolLoading === "function") unsubscribeToolLoading();
+        if (typeof unsubscribeConsoleCatalog === "function") unsubscribeConsoleCatalog();
         if (typeof unsubscribeSettingsRequest === "function") unsubscribeSettingsRequest();
         // #625: subagent children are detached process groups that outlive this
         // foreground session. A controlled reload or quit must not destroy

@@ -21,7 +21,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
-export const AREA_NAMES = ["workspace", "sandbox", "windows", "server", "extensions"];
+export const AREA_NAMES = ["workspace", "sandbox", "windows", "server", "extensions", "resources"];
 
 /** A change here can invalidate any lane's assumptions. */
 const SHARED = [
@@ -53,6 +53,7 @@ const AREA_PATTERNS = {
     "packages/pi-better-server/test/support/subagent-offline-model.ts",
     "packages/pi-better-server/test/support/subagent-launch-sdk.mjs",
     "packages/pi-better-server/test/support/native-message-framing.mjs",
+    "packages/pi-better-server/test/runtime-subagent-park*.ts",
     "packages/pi-better-server/src/runtime/domain/subagents/**",
     "packages/pi-better-server/src/runtime/domain/sandbox-policy/**",
     "scripts/require-sandbox-backend.mjs",
@@ -89,6 +90,30 @@ const AREA_PATTERNS = {
     "packages/ssh-core/**",
     "packages/pi-better-ssh/**",
   ],
+  resources: [
+    "packages/pi-better-server/src/**",
+    "packages/pi-better-server/scripts/**",
+    "packages/pi-better-server/test/support/**",
+    "packages/pi-better-server/test/runtime-standalone.test.ts",
+    "packages/pi-better-server/test/runtime-assignment-slow-socket.test.ts",
+    "packages/pi-better-background-tasks/**",
+    "packages/pi-better-subagents/**",
+    "packages/pi-better-goal/**",
+    "packages/pi-better-sandbox/**",
+    "packages/callback-batcher/**",
+    "packages/failure-observations/**",
+    "packages/harness-settings/**",
+    "packages/log-utils/**",
+    "packages/navigator/**",
+    "packages/operation-coordinator/**",
+    "packages/render-scheduler/**",
+    "packages/sandbox-core/**",
+    "packages/sandbox-diagnostics/**",
+    "packages/ssh-core/**",
+    "packages/stall-detector/**",
+    "packages/task-sandbox/**",
+    "scripts/sync-**",
+  ],
 };
 
 /** Paths that cannot change what any lane runs: prose, images and local state. */
@@ -109,6 +134,8 @@ const EXPLICIT_CODE = new Set(
 );
 
 function isCode(file) {
+  // The catalog loads these Markdown files as agent definitions.
+  if (file.startsWith("packages/pi-better-subagents/roles/")) return true;
   return EXPLICIT_CODE.has(file) || !NOT_CODE.some((pattern) => pattern.test(file));
 }
 

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { getAgentDir, type RpcCommand } from "@earendil-works/pi-coding-agent";
 import { CompanionManager, type CompanionManagerOptions } from "./companion.ts";
+import { readGitBranch } from "./git.ts";
 import { ConnectionControl } from "./control.ts";
 import { checkHello } from "./handshake.ts";
 import { defaultServerDir, ensureServerDir, socketPathFor } from "./paths.ts";
@@ -25,7 +26,7 @@ import { RuntimeCancellation } from "./runtime/cancellation.ts";
 import { RuntimeResultSupervision } from "./runtime/result-supervision.ts";
 import { SharedCatalog } from "./runtime/catalog.ts";
 import { acquireMutationStore, mutationStoreMetrics } from "./runtime/mutation-store.ts";
-import { WorkQueryExecutor } from "./runtime/query-executor.ts";
+import { WorkQueryExecutor, type SubscriptionTrace } from "./runtime/query-executor.ts";
 import { createSubagentLaunch } from "./runtime/subagent-launch.ts";
 
 export interface DaemonOptions extends Partial<LifecycleConfig> {
@@ -102,7 +103,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     let backgroundTools: Awaited<ReturnType<typeof createBackgroundTools>> | undefined;
     const initializeBackground = () => backgroundInitialization ??= (() => {
       options.rpcEvidence?.event('background', 0, 'init-pending');
-      return createBackgroundTools(realpathSync(getAgentDir()), instanceId!, () => Boolean(pendingUpgrade), scope => work().snapshot(scope), config.runtimeIdleMs,
+      return createBackgroundTools(realpathSync(getAgentDir()), instanceId!, () => upgradeFenced, scope => work().snapshot(scope), config.runtimeIdleMs,
         options.rpcEvidence ? (slot, phase) => options.rpcEvidence!.event('adapter', slot, phase) : undefined, catalog.sources)
         .then(host => { options.rpcEvidence?.event('background', 0, 'init-returned'); return backgroundTools = host; })
         .catch(error => { options.rpcEvidence?.event('background', 0, 'init-failed'); backgroundInitialization = undefined; throw error; });
@@ -113,6 +114,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     const resultPortKey = Symbol.for("pi-better-server:result-supervision-ports-v1");
     const resultPorts: Map<string, any> = (globalThis as any)[resultPortKey] ??= new Map();
     const resultRoot = realpathSync(getAgentDir());
+    const hasQueuedCleanup = () => controlStore.store.serverAssignmentCleanup(1).length > 0;
+    const cleanupReason = () => resultSupervision?.busy || hasQueuedCleanup()
+      ? { kind: "assignment-cleanup", id: resultSupervision?.hostId ?? "server:" + instanceId } : undefined;
+    const cleanupBlocksShutdown = () => {
+      const revision = controlStore.store.serverAssignmentCleanupRevision();
+      if (!resultSupervision && hasQueuedCleanup()) {
+        resultSupervision = new RuntimeResultSupervision(resultRoot, instanceId!, config.runtimeIdleMs);
+      }
+      return resultSupervision?.hasCleanupAtIdle(revision) || controlStore.store.serverAssignmentCleanupRevision() !== revision;
+    };
     const resultPort = { status() {
       resultSupervision ??= new RuntimeResultSupervision(resultRoot, instanceId!, config.runtimeIdleMs);
       resultSupervision.reconcile();
@@ -135,7 +146,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
         }
       }
     };
-    if (controlStore.store.resultSupervisions(true).length || controlStore.store.serverAssignmentCleanup(1).length) {
+    if (controlStore.store.resultSupervisions(true).length || hasQueuedCleanup()) {
       resultSupervision = new RuntimeResultSupervision(resultRoot, instanceId!, config.runtimeIdleMs);
     }
     resultPorts.set(resultRoot, resultPort);
@@ -185,9 +196,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     let pendingUpgrade: UpgradeRequest | undefined;
     if(controlStore.store.backgroundRequests().hasPending()) void initializeBackground().catch(error => log(`Background request recovery unavailable: ${String(error)}`));
     const reconnectControllers = new Map<ConnectionControl, boolean>();
+    let upgradeFenced = false;
     const setUpgradeFence = (epoch: string | null) => {
       const lease = acquireMutationStore(realpathSync(getAgentDir()));
       try { lease.store.setUpgradeFence(epoch); } finally { lease.release(); }
+      upgradeFenced = epoch !== null;
     };
     // Startup ownership has proved the preceding manager exited.
     setUpgradeFence(null);
@@ -208,6 +221,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     let inFlight = 0;
     let requestCounter = 0, connectionCounter = 0;
     const requests = new Map<number, { kind: string; id: number; connection: number; operation?: { kind: string; id: string }; lastProgressAt: number; nextDeadline: null; executionDeadline: null; recovery: string }>();
+    const subscriptionTraces: SubscriptionTrace[] = [];
     options.rpcEvidence?.bind(() => ({ lanes: controlStore.budget.metrics().lanes,
       read: workModel?.metrics().executor, observation: workModel?.observation().status }));
     let draining = false;
@@ -245,13 +259,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
         }
         const id = typeof command.id === "string" ? command.id : undefined;
         const type = typeof command.type === "string" ? command.type : "";
+        const trace: SubscriptionTrace | undefined = greeted && type === "runtime_subscribe" && id && /^sub-[a-f0-9-]{36}$/.test(id)
+          ? { id, serverReceivedAt: Date.now() } : undefined;
+        if (trace) {
+          subscriptionTraces.push(trace);
+          if (subscriptionTraces.length > 32) subscriptionTraces.shift();
+        }
         const reply = (message: Record<string, unknown>): void => send({ ...(id !== undefined ? { id } : {}), type: "response", command: type, success: true, ...message } as ServerMessage);
         let releaseSessionOperation: (() => void) | undefined;
         if (draining) {
           send(failure(id, type || "unknown", "Daemon is shutting down; reconnect to start it again"));
           return;
         }
-        if (pendingUpgrade && type === "runtime_launch_subagent") {
+        if (upgradeFenced && type === "runtime_launch_subagent") {
           send(failure(id, type, "runtime-draining: new execution is deferred while a fixed-build upgrade is pending"));
           return;
         }
@@ -290,6 +310,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             if (!greeted) throw new Error("runtime_get_status requires hello");
             // Status observes the last inventory; only idle shutdown requests a fresh liveness check.
             const observation = workModel?.observation();
+            const cleanup = cleanupReason();
             return reply({ data: { agentDir: realpathSync(getAgentDir()), serverDir, instanceId, build, nodeVersion: process.versions.node,
               capabilities: ["runtime-status-v1"], hostedSessions: registry.activeCount, lifecycle: config,
               subagentManagement: launches?.status() ?? null,
@@ -301,7 +322,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               livenessReasons: [...[...runtimeClients.values()].map(id => ({ kind: "connection", id })),
                 ...requests.values(),
                 ...registry.lifecycleReasons(),
-                ...(resultSupervision?.busy ? [{ kind: "assignment-cleanup", id: resultSupervision.hostId }] : []),
+                ...(cleanup ? [cleanup] : []),
                 ...(resultSupervision?.livenessReasons() ?? []),
                 ...(launches?.lifecycleReasons() ?? []),
                 ...(backgroundTools?.lifecycleReasons() ?? []),
@@ -404,16 +425,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             runtimeInFlight++;
             try {
               workQueries ??= work().connect(socket);
-              const data = await workQueries.handle(command);
+              const data = await workQueries.handle(command, trace);
               if (type === "runtime_get_metrics") {
-                return reply({ data: { ...JSON.parse(data.json), mutationSqlite: mutationStoreMetrics(getAgentDir()),
+                return reply({ data: { ...JSON.parse(data.json), subscriptionTraces, mutationSqlite: mutationStoreMetrics(getAgentDir()),
                   workBudget: controlStore.budget.metrics(), resultSupervision: resultSupervision?.metrics,
                   subagentLifecycle: launches?.status().lifecycle } });
               }
               if (socket.writableLength > 4 * 1024 * 1024) { socket.destroy(); return; }
               // Snapshot JSON is encoded in the worker; only the small envelope runs here.
               const envelope = JSON.stringify({ id, type: "response", command: type, success: true });
-              if (!socket.destroyed) socket.write(envelope.slice(0, -1) + ',"data":' + data.json + "}\n");
+              if (!socket.destroyed) socket.write(envelope.slice(0, -1) + ',"data":' + data.json + "}\n",
+                trace ? error => { if (!error) trace.replySentAt = Date.now(); } : undefined);
               return;
             } finally {
               runtimeInFlight--;
@@ -429,7 +451,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               || journal.previousOwner?.token !== instanceId || journal.phase !== "prepared") throw new Error("Upgrade request does not match this daemon's activation journal");
             if (!compatibleUpgrade(build, runtime.build)) throw new Error("Unsafe SDK downgrade or incompatible protocol");
             if (pendingUpgrade && pendingUpgrade.operationId !== command.operationId) throw new Error("activation-conflict: another upgrade is pending");
-            setUpgradeFence(instanceId!);
             pendingUpgrade = { runtime, operationId: command.operationId, serverDir, agentDir: command.agentDir as string };
             setImmediate(() => { void daemon.sweepIdle().catch(error => log(`upgrade maintenance failed: ${String(error)}`)); });
             return reply({ data: { status: "deferred", operationId: command.operationId, reason: "Waiting for accepted runtime work and idle sessions" } });
@@ -500,6 +521,29 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             send(failure(id, type, reason ? `Session ${sessionId} failed to resume: ${reason}` : `Session not open: ${sessionId}`, sessionId));
             return;
           }
+          if (type === "console_frame" || type === "console_inventory") {
+            if (!greeted) throw new Error("Console observation requires hello");
+            const session = hosted.session;
+            if (type === "console_inventory") {
+              if (command.inventory === "mcp") return reply({sessionId,data:hosted.observedMcpServers()});
+              if (command.inventory === "tools") {
+                const active = new Set(session.getActiveToolNames());
+                return reply({sessionId,data:session.getAllTools().map(tool => ({
+                name:tool.name,description:tool.description,source:tool.sourceInfo?.source,scope:tool.sourceInfo?.scope,
+                path:tool.sourceInfo?.path,status:active.has(tool.name) ? "Active" : "Registered",
+                }))});
+              }
+              if (command.inventory === "skills") return reply({sessionId,data:session.resourceLoader.getSkills().skills.map(skill => ({
+                name:skill.name,description:skill.description,path:skill.filePath,source:skill.sourceInfo.source,scope:skill.sourceInfo.scope,
+              }))});
+              throw new Error("Unknown session inventory.");
+            }
+            const manager = session.sessionManager;
+            const detail = {sessionId,cwd:manager.getCwd(),branch:readGitBranch(manager.getCwd()),leaf:manager.getLeafId(),name:session.sessionName,questions:hosted.needsInput};
+            const companion = await companions.frame(sessionId);
+            if (companion) return reply({sessionId,data:{...detail,...companion}});
+            return reply({sessionId,data:{...detail,...hosted.consoleProjection()}});
+          }
           if (type === "client_reload") {
             if (!hosted.isController(control)) throw new Error("Acquire the session controller lease before reloading");
             await nativeHost.reload(sessionId);
@@ -533,8 +577,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           releaseSessionOperation?.();
           inFlight--;
           requests.delete(request);
-          if (registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
-          else zeroSince ??= now();
+          // A passive console poll (including its handshake) cannot change session ownership.
+          if (type !== "console_frame" && type !== "console_inventory" && type !== "hello") {
+            if (registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
+            else zeroSince ??= now();
+          }
         }
       };
 
@@ -627,10 +674,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                   // HostedSession idleness does not cover detached accepted work.
                   // Unknown observation fails closed for an irreversible activation.
                   upgradeBlockers = await work().upgradeObligations();
+                  if (cleanupBlocksShutdown() || hasQueuedCleanup()) upgradeBlockers.push({ kind: "assignment-cleanup", id: resultSupervision?.hostId });
                   if (upgradeBlockers.length) throw new Error(`Waiting for runtime work: ${JSON.stringify(upgradeBlockers)}`);
                   if (launches?.cleaningRegistry) throw new Error("Waiting for subagent registry cleanup");
                   if (inFlight > 0 || resultSupervision?.busy || cancellations?.busy) throw new Error("Waiting for in-flight runtime admission");
-                  commitActivationStop(request, lease, () => { draining = true; upgradeCommitted = true; });
+                  // A separate process can admit work during the first read. Fence writers
+                  // for the final authoritative check, releasing them on every busy pass.
+                  setUpgradeFence(instanceId!);
+                  try {
+                    upgradeBlockers = await work().upgradeObligations();
+                    if (upgradeBlockers.length || inFlight > 0 || launches?.busy || backgroundTools?.busy
+                      || resultSupervision?.busy || cancellations?.busy || cleanupBlocksShutdown() || hasQueuedCleanup()) {
+                      throw new Error("Waiting for work admitted during the upgrade check");
+                    }
+                    commitActivationStop(request, lease, () => { draining = true; upgradeCommitted = true; });
+                  } finally { if (!upgradeCommitted) setUpgradeFence(null); }
                   for (const hosted of live) {
                     (hosted as HostedSession & { publishRuntimeEvent(event: unknown): void }).publishRuntimeEvent({
                       type: "runtime_upgrade", phase: "restarting", operationId: request.operationId, buildId: request.runtime.build.contentId,
@@ -688,12 +746,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           // No create/open can slip between this check and the synchronous admission fence.
           if (runtimeClients.size > 0 || registry.activeCount > 0 || inFlight > 0 || launches?.busy || backgroundTools?.busy || resultSupervision?.busy || cancellations?.busy || sessionMaintenance?.busy || nativeHost.busy || registry.hasPendingOperations) return;
           // An assignment can end after startup or between two asynchronous stops.
-          const cleanupRevision = controlStore.store.serverAssignmentCleanupRevision();
-          if (!resultSupervision && controlStore.store.serverAssignmentCleanup(1).length) {
-            resultSupervision = new RuntimeResultSupervision(resultRoot, instanceId!, config.runtimeIdleMs);
-          }
-          if (resultSupervision?.hasCleanupAtIdle(cleanupRevision) || resultSupervision?.livenessReasons().length) return;
-          if (controlStore.store.serverAssignmentCleanupRevision() !== cleanupRevision) return;
+          if (cleanupBlocksShutdown() || resultSupervision?.livenessReasons().length) return;
           draining = true;
           idleStopping = true;
           idleEvidence = { at: now(), deadline: hostedUsed ? zeroSince! + config.daemonIdleMs : runtimeZeroSince! + config.runtimeIdleMs,

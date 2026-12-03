@@ -23,6 +23,25 @@ function output() {
 const pi = process.platform === "win32" ? "pi.cmd" : "pi";
 const noHarness = () => ({ harnessRegistered: false });
 
+test("the CLI exposes web commands only with explicit opt-in", t => {
+  const env = { ...process.env };
+  delete env.PI_HARNESS_WEB_UI;
+  t.mock.property(process, "env", env);
+  for (const value of [undefined, "", "0", "true", "1"]) {
+    if (value !== undefined) env.PI_HARNESS_WEB_UI = value;
+    const stdout = output();
+    assert.equal(run(["--help"], { stdout: stdout.stream }), 0);
+    assert.equal(stdout.read().includes("pi-better-harness web"), value === "1");
+    assert.equal(stdout.read().includes("|web>"), value === "1");
+    if (value === "1") continue;
+    for (const args of [["web"], ["instructions", "web"]]) {
+      const stderr = output();
+      assert.equal(run(args, { stderr: stderr.stream }), 1);
+      assert.match(stderr.read(), /PI_HARNESS_WEB_UI=1/);
+    }
+  }
+});
+
 test("install configures every component as a standalone Pi package", () => {
   const calls = [];
   const status = run(["install"], {
@@ -35,7 +54,13 @@ test("install configures every component as a standalone Pi package", () => {
   });
 
   assert.equal(status, 0);
-  assert.deepEqual(calls.map((call) => call.args), [...componentPackages, "pi-better-harness"].map((name) => ["install", `npm:${name}`]));
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const expected = componentPackages.map((name) => {
+    const pinned = ["pi-better-server", "pi-better-subagents", "pi-better-background-tasks", "pi-better-goal"].includes(name);
+    return ["install", pinned ? `npm:${name}@${manifest.dependencies[name]}` : `npm:${name}`];
+  });
+  assert.ok(componentPackages.includes("pi-better-server"));
+  assert.deepEqual(calls.map((call) => call.args), [...expected, ["install", `npm:pi-better-harness@${manifest.version}`]]);
   assert.ok(calls.every((call) => call.command === pi));
   assert.ok(calls.every((call) => call.options.stdio === "inherit"));
 });
@@ -64,9 +89,13 @@ test("install leaves consent prompts and scope selection to Pi", () => {
   }
 });
 
-test("uninstall removes every component with project-local scope", () => {
+for (const includeServer of [false, true]) test(`uninstall removes registered components with project-local scope (server: ${includeServer})`, () => {
+  const packages = [...componentPackages, "pi-better-harness"].filter(name => includeServer || name !== "pi-better-server");
+  const path = join(agentDir, "local-settings.json");
+  writeFileSync(path, JSON.stringify({ packages: packages.map(name => ({ source: `npm:${name}@1.0.0` })) }));
   const calls = [];
   const status = run(["uninstall", "--local"], {
+    settings: { path },
     spawn: (_command, args) => {
       calls.push(args);
       return { status: 0 };
@@ -74,7 +103,7 @@ test("uninstall removes every component with project-local scope", () => {
   });
 
   assert.equal(status, 0);
-  assert.deepEqual(calls, [...componentPackages, "pi-better-harness"].map((name) => ["remove", `npm:${name}`, "--local"]));
+  assert.deepEqual(calls, packages.map((name) => ["remove", `npm:${name}`, "--local"]));
 });
 
 test("stops at the first failed Pi command and returns its status", () => {
@@ -94,7 +123,8 @@ test("stops at the first failed Pi command and returns its status", () => {
 
 test("reports process launch errors", () => {
   const stderr = output();
-  const status = run(["uninstall"], {
+  const status = run(["install"], {
+    preflight: noHarness,
     spawn: () => ({ error: new Error("pi not found"), status: null }),
     stderr: stderr.stream,
   });

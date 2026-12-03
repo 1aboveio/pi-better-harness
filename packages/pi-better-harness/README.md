@@ -11,9 +11,12 @@ Use `pi-better-harness` when you want the full working set for Pi. It manages:
 - `pi-better-sandbox` for an opt-in write sandbox around Pi's foreground tools.
 - `pi-better-subagents` for detached, sandboxed subagent runs.
 - `pi-better-background-tasks` for durable shell tasks and watchers.
+- `pi-better-server` provides the shared task runtime and opt-in remote session commands.
 - `pi-better-ssh` for short remote commands over reusable SSH connections.
 - `pi-better-goal` for explicit triggers, pause/resume, and background-aware continuation.
 - Harness-owned Goal & Todo for session context and checklist progress. Saved work appears in the panel. Automatic Goal execution defaults to Off.
+
+Both Harness install methods include the shared server for subagents and background tasks. Remote session commands are off by default. Set `PI_BETTER_SERVER_ENABLE_REMOTE=1` before starting Pi to enable `/remote` and `/detach`. The same variable enables the `pi-remote` CLI.
 
 `pi-better-read-aloud` is intentionally not included yet.
 
@@ -22,10 +25,9 @@ Use `pi-better-harness` when you want the full working set for Pi. It manages:
 
 The Goal records what the user wants to achieve. Its Todo lists the steps. The
 panel shows checklist progress on the left and Goal status on the right. A
-saved Goal has a **Start Goal** button. Click it or press **Alt+G** to start work
-with the existing checklist. Use `/goal pause` to interrupt
-foreground work and hold continuation. Both commands use the current Todo,
-including checklists saved before a Goal was attached.
+saved Goal has a **Resume** button, even without a checklist. Click it, press
+**Alt+G**, or enter `/goal resume` to start the saved work. The Goal keeps any
+existing checklist. Use `/goal pause` to interrupt foreground work and hold continuation.
 
 `/harness-settings` has one Goal setting, **Auto-start Goals** (default **Off**).
 Turn it on to start a newly saved Goal with acceptance criteria, restart explicitly
@@ -56,13 +58,16 @@ revision checks continue to govern workflow-owned plans. See the [usage guide](d
 ### Dynamic workflows
 
 Run `/dynamic-workflow` to plan the current task once. In `/harness-settings`,
-**Automatic dynamic workflows** defaults to **off**. **On** lets the planning agent
-start a workflow. **Adaptive** lets it handle simple requests directly and use a
-workflow for dependencies, role handoffs or repeated review. The command works
-in every mode and keeps your saved preference.
+**Automatic dynamic workflows (Beta)** defaults to **Off**. With **On**, Pi handles
+simple requests directly and can plan a workflow for dependencies, role handoffs
+or repeated review. Existing **Adaptive** settings are treated as **On**.
+The command works with either setting and keeps your saved preference.
 
 The agent records an objective, acceptance criteria, required outputs and task
-dependencies. The diagram shows dependencies and review loops.
+dependencies. When the steps form a single chain in list order, the task list
+uses the full width. Parallel branches, joins and review loops keep their
+diagram as work progresses. The list uses full task titles. The diagram uses
+short step or stage labels such as `Code review` and `UX review`.
 Task icons distinguish ready (○), working (●), waiting (·), optional standby (–),
 failed (×), and completed (✓) steps. In mouse-enabled Pi, click a task to highlight
 its stage and inspect its latest result. Use `/todo expand` to show every task.
@@ -214,14 +219,14 @@ pi -e ./packages/pi-better-harness/extensions/minimal-output/index.ts
 
 ## Harness Settings
 
-The bundled harness provides `/harness-settings`, using Pi's native settings
-list. Work planning comes first, followed by delegation and sandbox access,
-background waits and completion delivery, then display settings. It opens
-the settings screens of loaded Sandbox and Subagents
-packages without duplicating their configuration, plus the **Agent catalog** shortcut
-to the `/agents` catalog. `/sandbox`, `/subagents settings`, `/agents`, and
-`/goal settings` remain available in standalone installations.
-Packages without a settings screen are not listed. Pi's `/settings` is unchanged.
+Open `/harness-settings` to browse settings by function. Use the up and down
+keys to move between settings. Each row shows its current value, a `›` for a
+page, or **Edit…** for a prompt editor. Enter or Space activates the focused
+row. Escape returns from a child page to the row that opened it.
+
+**Agents & permissions** includes the settings pages of loaded Sandbox and
+Subagents packages and the **Agent catalog** shortcut. Standalone installations
+also provide `/sandbox`, `/subagents settings`, `/agents`, and `/goal settings`.
 
 **Navigator layout** selects **Flat list** (the default) or **Tree**. Flatten keeps the Subagents
 and Background Tasks groups and includes tasks launched by subagents. Tree puts
@@ -271,9 +276,17 @@ prompt; in Instructions, it restores the prompt while preserving model/effort.
 A user Markdown override is archived when its prompt is reset. Saved defaults
 survive sessions and upgrades.
 
+### OpenAI native compaction
+
+Turn on **OpenAI native compaction** under **Recaps & instructions** in `/harness-settings` to use the provider’s native compressor for manual `/compact` and automatic compaction. The switch defaults to Off and applies to future compactions. It supports GPT models on OpenAI Responses and Codex Responses routes. If the standalone endpoint is unavailable, Harness tries the Responses compaction trigger. Routes without either capability use Pi’s summary.
+
+Pi saves the complete compacted window in the session journal alongside the boundary of the recent messages it kept. Restarting before that write leaves the previous history available for retry. After the write, Pi can reopen the session and reuse the saved window. Switching to another route restores the original Pi history for that route.
+
+The first request with a newly compacted prefix can be cold. Later turns reuse the same prefix, including across a restart. Cache hit rate depends on the length of the reusable input and the provider. To run the metered acceptance check, set `PI_NATIVE_COMPACTION_LIVE=1` and run `node --import tsx --test --test-name-pattern 'live GPT' packages/pi-better-harness/test/native-compaction.test.mjs` from the repository root with a configured `OPENAI_API_KEY`. The check reports each turn and requires more than 95% cached input on each of three warm follow-ups.
+
 ### Session recap
 
-Enable **Session recap** in `/harness-settings` to add a one-line summary to the conversation transcript. The default is Off. Expand the entry with Pi’s expand-output shortcut to read the full text and any agreed next step. Saved recaps scroll with the conversation and reappear on their original branch.
+Enable **Session recap** in `/harness-settings` to show a summary below the corresponding answer. The default is Off. The summary wraps after `↳ Recap:`. An agreed next step appears on its own line under the summary, marked `Next:`. Saved recaps scroll with the conversation and reappear on their original branch.
 
 Recap waits for the foreground turn and queued messages to settle and for the session’s background workers to drain. If a Goal exists, it must be paused or complete. A later pause or worker completion can produce the recap without another turn. Work that resumes during generation cancels the pending summary.
 
@@ -294,7 +307,8 @@ The CLI manages the same switch. To enable it from the command line:
 npx pi-better-harness instructions enable
 ```
 
-By default, Harness copies its bundled `AGENTS.md` into a marked block in
+By default, Harness renders the ordered Markdown modules in
+`extensions/harness-instructions/AGENTS.md` into a marked block in
 `<agent-dir>/APPEND_SYSTEM.md`. It preserves text outside the markers,
 including blocks owned by other extensions. To use your own Markdown, set
 `piBetterHarness.instructionsFile` in the global Pi `settings.json` to an
@@ -304,6 +318,7 @@ over this file. Remove `instructionsPrompt` and sync to use the file again.
 
 | Command | Effect |
 | --- | --- |
+| `npx pi-better-harness instructions preview` | Print the selected modular prompt. |
 | `npx pi-better-harness instructions enable` | Create or refresh the block. |
 | `npx pi-better-harness instructions sync` | Refresh an existing block after editing the source or changing its path. |
 | `npx pi-better-harness instructions disable` | Remove the block and preserve the surrounding file. |
@@ -320,6 +335,141 @@ current file. Pi gives a trusted project's `.pi/APPEND_SYSTEM.md` precedence
 over the global file. Explicit `--append-system-prompt` sources also take
 precedence over automatic discovery.
 
+### Try a prompt edit
+
+The Web UI is off by default. Run `PI_HARNESS_WEB_UI=1 pi-better-harness web`
+to inspect the local server, sessions and inventories. To open **Prompts → Edit**
+directly, run `PI_HARNESS_WEB_UI=1 pi-better-harness instructions web`.
+To use the browser actions from Pi, start `PI_HARNESS_WEB_UI=1 pi` and
+choose **Open in browser** in `/harness-settings → Prompt manager`. All use
+the current Pi agent directory (`PI_CODING_AGENT_DIR`). The CLI prints a
+private loopback URL and opens the browser. Set `BROWSER=none` to print
+the URL only. Stop the CLI to close the server.
+
+**Prompts**, **Agent Catalog**, **MCP**, **Skills** and **Tools** use the host agent
+directory. You can open them with no Pi sessions running. Skills are grouped by
+directory or package. Tools groups registered definitions by source and cached MCP
+tools by server. MCP lists configured servers. **Authenticate** opens Pi's OAuth
+sign-in for an eligible HTTP server and reports the result after Pi reconnects.
+
+Opening the session list automatically connects running interactive Pi terminals in
+this agent directory. After upgrading, run `/reload`
+once in already-open terminals to load the extension. Select a terminal to see
+its live Pi screen at the terminal's current dimensions. Browser and terminal
+input share the same editor, menus and dialogs. A daemon session with no attached
+interactive Pi terminal shows its read-only output.
+Closing the last console tab releases the web connections. The terminals and
+their current work continue.
+
+Each bundled module retains its package original and position. Edit its local
+override, toggle inclusion, or use **Reset to original**. Turning a slot off
+retains its override for the next time it is enabled.
+User modules have separate names, text and order, including when a user module
+shares a name with a bundled module. Enabled bundled modules render first.
+Package updates retain the toggles and user text. Historical snapshots keep
+their original rendering. The manager shows the scope of matching upstream
+validation or says when evidence is missing.
+
+Select a revision, edit the local composition and save a candidate. Review
+the parent and active diffs before publishing. Manual publication and
+rollback appear in activation history. Reload Pi to load the installed
+revision. Off, saved-text and custom-file configurations retain their source.
+
+To evaluate a complete session, run `/prompt-task-capture <manifest.json>`
+before the task. The manifest specifies the number of user turns, required
+workspace files and expected final file contents. In **Replay → Evaluate
+sessions**, review the recommended tasks from connected sessions and their
+expectation sources. Each arm restores the starting Git checkout and working
+files. A later user turn runs when the preceding reply matches the historical
+one, or when the reviewed manifest explicitly lists that turn in
+`independentTurns`. The report includes each file check and the reason for
+any unscored session.
+
+To compare a candidate on one response, capture it with `/prompt-capture` or load
+a reviewed suite with `/prompt-import`. The TUI can use its current session
+directly. For browser replay, choose **Connect browser** in the TUI that owns
+the capture or suite. The connection lasts until disconnect, reload or session
+shutdown. Select a captured request or a suite and model
+in **Replay** and choose the two saved revisions. Results and judgments stay in the agent directory and
+can be reopened from either interface. Promotion requires a reviewed result
+for the displayed baseline and candidate.
+
+Enable the modular instructions and reload Pi. For existing overrides, remove
+`instructionsPrompt` and `instructionsFile` from the global Harness settings
+before syncing. Use a streaming `openai-completions` model for response replay.
+
+1. Run `/prompt-capture`, then send the writing request you want to evaluate,
+   for example "Unit checks passed and deployment verification is pending. Can we close delivery?"
+2. Ask the agent to list modules, read `bundled:verification`, and use
+   `prompt_edit` to create a `user:verification` module requiring the pending
+   check in the first sentence. To replace a bundled rule, turn it off in the manager.
+3. Ask it to run `prompt_replay` with the case and candidate IDs, inspect
+   both new responses, and use `prompt_compare` to record the rubric and judgment.
+4. Request `prompt_promote` for those revisions and the evaluation ID. Confirm
+   the change in Pi. Use `/reload` to adopt it in the working session.
+5. Request `prompt_rollback` with the current and former active IDs. Confirm
+   and reload to use the previous rendering.
+
+Capture holds one pre-answer provider payload in session memory until another
+capture or reload. Replay sends two requests to the captured model endpoint.
+A capture uses Pi's `before_provider_request` hook. Load the experiment extension
+after any extension that rewrites the request body so capture sees those edits.
+A requested tool ends that arm and is reported for turn replay. Comparisons
+and revision history are saved under `<agent-dir>/harness-prompt-revisions`.
+The offline walkthrough runs with `node --test packages/pi-better-harness/test/harness-instructions.test.mjs` from the repository root.
+
+### Replay a turn or task
+
+After `/prompt-capture`, let the original turn finish. Ask for
+`prompt_turn_replay` with the case ID, candidate ID and generation budget
+(1 through 64 per arm). Each requested tool must match the next recorded
+name and arguments. The result includes the assistant actions, returned tool
+data and the first divergence, cancellation or budget stop.
+
+For a multi-turn file task, run `/prompt-task-capture task.json` from the Git
+repository root before sending the first task input. For example:
+
+```json
+{
+  "turns": 2,
+  "required": ["notes.txt"],
+  "omit": ["node_modules"],
+  "checks": [{ "path": "notes.txt", "equals": "Ready for review.\n" }]
+}
+```
+
+Capture records the starting commit and working files, including untracked
+and uncommitted inputs. Use `omit` for paths outside the task. Send the
+declared number of user turns and request `prompt_task_replay` with the same
+arguments as turn replay. Each arm restores a private checkout, shares its
+budget across the turns and reports its diff and file-equality checks.
+The fixture supports whole-file `read` and `write` on restored regular files.
+Other actions, including shell commands and external writes, stop that arm
+with a trace. Reload or start another capture to release the saved checkpoint.
+
+### Evaluate cases and propose edits
+
+Run `prompt_evaluate` with a sample count (1 through 16) and an optional
+candidate ID. The default suite pairs narrow status questions with a delivery
+question that needs a qualification. Each case has expected behavior, a
+counterexample and a case-insensitive required/forbidden phrase rubric.
+The report includes every response and its score or reason it could not be scored.
+
+After a response replay, `/prompt-export path.json` opens its captured input
+for review and redaction. Add the rubric and examples before saving the new
+file. In another session, `/prompt-import path.json` loads the reviewed suite.
+An empty import argument restores the bundled cases.
+
+To use evaluated cases for an edit, enable `/prompt-learning on`. Ask the
+agent to select two distinct baseline failures with the same failure category
+and one passing counterexample. With `prompt_propose`, it supplies those IDs
+and a user module edit. Inspect the before/after samples, then use
+`prompt_judge_proposal` and `prompt_promote` or clear the pending proposal
+with `/prompt-learning discard`. Learning is disabled in a fresh session.
+
+Run `node --test packages/pi-better-harness/test/prompt-experiments.test.mjs`
+from the repository root for the offline turn, task and historical-case fixtures.
+
 Next-prompt inference is deferred pending safe public auth/header resolution in
 Pi's SDK. It is not loaded by the bundle, has no toggle or preference store in
 this version, and makes no auxiliary model requests. The integration blocker is
@@ -333,7 +483,7 @@ pi -e ./packages/pi-better-harness/extensions/settings/index.ts
 
 ### Agent Supervisor
 
-Open **Supervisor mode** in `/harness-settings`. Turn it on and select the scenarios to run. First use starts with an empty selection. Settings apply to sessions sharing the Pi agent directory. Turning the mode off preserves the selection and lets existing tasks continue.
+In `/harness-settings`, use **Supervisor scenarios** to choose which scenarios to run. **Supervisor mode** turns that selection on or off. You can edit the selection while the mode is off. First use starts with an empty selection. Settings apply to sessions sharing the Pi agent directory. Turning the mode off preserves the selection and lets existing tasks continue.
 
 | Scenario | What the owner receives |
 | --- | --- |
@@ -360,6 +510,8 @@ Use the installer when you want every core extension with standalone package ide
 | Development runtime | Node.js 22+ |
 
 ## Update Or Remove
+
+For an installer-managed setup, run `npx pi-better-harness@latest install` to update Harness, Server and both task clients together. Add `--local` for a project install. For a direct bundle install, run `pi update npm:pi-better-harness`.
 
 Remove every standalone package:
 

@@ -10,14 +10,14 @@ import { Type } from "typebox";
 import { readHarnessSetting, updateHarnessSetting } from "../shared-harness-settings.js";
 import { initializeNavigatorPanels, setNavigatorPanel } from "../shared-navigator-panels.ts";
 import { commandAvailable } from "pi-better-goal/src/command-binding.ts";
-import { workflowOwnerFromSkill } from "pi-better-goal/src/workflow.ts";
+import { currentWorkflowOwner, restoredWorkflowMatches, workflowOwnerFromSkill } from "pi-better-goal/src/workflow.ts";
 import { reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
 import { formatClockDuration, goalTiming } from "pi-better-goal/src/goal-clock.ts";
 import { OUTCOME_ENTRY, prepareOutcome, restoreOutcome, formatOutcome, type Outcome, type OutcomeInput } from "./outcome-state.js";
 import { changeLedgerPreference, parseOutcomeTodoPreferences } from "./preferences.js";
 import { canRenderTaskRuntime, renderCompactTaskHeader, type CompactTaskHeader } from "./compact-task-header.js";
 import type { GoalSnapshot } from "pi-better-goal/src/types.ts";
-import { GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, type TaskContextRequest } from "pi-better-goal/src/task-context.ts";
+import { GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, type OutcomeAcceptedEvent, type TaskContextRequest } from "pi-better-goal/src/task-context.ts";
 
 import {
   completedPlanClearDelay,
@@ -177,12 +177,12 @@ function workflowPlanOwner(ctx: ExtensionContext, entries = ctx.sessionManager.g
 function reopeningPlanOwner(pi: ExtensionAPI, ctx: ExtensionContext, goal: GoalSnapshot): string | null {
   const command = goal.command;
   if (command?.source !== "skill") return null;
-  const binding = workflowBinding(ctx.sessionManager.getBranch());
-  if (binding) return binding.owner;
+  const entries = ctx.sessionManager.getBranch();
   if (!commandAvailable(pi, command)) throw new Error(`Restore /${command.name} before changing its task plan.`);
   const owner = workflowOwnerFromSkill(command.name.slice("skill:".length), command.path,
     name => pi.getCommands().find(item => item.source === "skill" && item.name === `skill:${name}`)?.sourceInfo.path);
-  return owner?.name ?? null;
+  if (!restoredWorkflowMatches(goal, entries, owner)) throw new Error("Reinvoke the original workflow before changing its Todo.");
+  return workflowBinding(entries)?.owner ?? owner?.name ?? null;
 }
 
 export default function taskContextExtension(pi: ExtensionAPI): void {
@@ -491,8 +491,19 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
     scheduleCompletedPlanClear();
   };
 
+  const inheritedChecklist = (ctx: ExtensionContext): PlanSnapshot | null => {
+    if (!currentPlan || !outcome?.goalId) return null;
+    const entries = ctx.sessionManager.getBranch();
+    const goal = reconstructGoalSnapshot(entries);
+    if (goal?.goalId !== outcome.goalId || goal.status !== "active") return null;
+    if (!goal.command) return currentPlan;
+    if (goal.command.source !== "skill") return null;
+    const owner = currentWorkflowOwner(entries);
+    const binding = goal.workflowBinding === undefined ? currentWorkflowOwner(entries, goal.goalId) : goal.workflowBinding;
+    return owner && binding?.name === owner.name && binding.path === owner.path ? currentPlan : null;
+  };
+
   const persistPlan = (plan: PlanSnapshot): void => {
-    clearWorkflowPlan();
     currentPlan = plan;
     pi.appendEntry(EXTENSION_NAME, planSetEntry(plan));
     refresh(true);
@@ -631,7 +642,7 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
     description: "Manage the accepted Goal, Todo, workflow canonical task plan, and optional durable long-term work ledger through one interface. Existing workflow and ledger revision checks apply.",
     promptSnippet: "Remember the accepted Goal and update Todo, workflow, or durable ledger progress",
     promptGuidelines: [
-      "Capture the accepted Goal before substantive implementation, delegation, or investigation. A goal-only update is valid. Record the user’s acceptance criteria when available.",
+      "Capture the accepted Goal before substantive implementation, delegation, or investigation. A goal-only update is valid. Derive observable goal.doneWhen criteria from the requested result. For example, verifying and configuring access means checking current permissions, making any necessary authorized change, and verifying that change. After saving, continue the work the user already authorized in this turn.",
       "Use newTask:true with its goal when the user switches to unrelated work. Omit newTask for a correction or refinement of the same task. For a running Goal, call update_goal after verifying delivery. For a saved Goal, set goal.status to complete after verification.",
       "Use a Todo checklist when several meaningful milestones help track delivery; update it when work completes, is blocked, or changes scope.",
       "Write each Todo label as a short action in plain language, usually 3-7 English words or a similarly short phrase in the task's language. For example: 'Add Todo toggle' or 'Test keyboard controls'. Put methods, file paths, rationale, and acceptance criteria in the goal, explanation, or workflow records, not the label. Apply this to workflow titles too; do not copy long issue headings.",
@@ -702,13 +713,22 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
         const prior = reconstructGoalSnapshot(ctx.sessionManager.getBranch());
         if (prior?.goalId === reopenedGoalId) todoOwner = reopeningPlanOwner(pi, ctx, prior);
       }
-      if (input.todo !== undefined && todoOwner) throw new Error(`${todoOwner} owns the task plan. Send workflow instead of todo.`);
-      const replacement = input.todo?.length ? replacePlan(input.newTask ? null : currentPlan, input.todo, input.explanation) : null;
+      const inherited = input.todo && owner && !input.newTask && !input.goal ? inheritedChecklist(ctx) : null;
+      let steps = input.todo;
+      if (steps && todoOwner) {
+        if (!inherited || steps.length !== inherited.steps.length || !steps.every((step, i) => {
+          const saved = inherited.steps[i]!;
+          return step.step === saved.step && (step.id === undefined || step.id === saved.id)
+            && (step.dependsOn === undefined || JSON.stringify(step.dependsOn) === JSON.stringify(saved.dependsOn ?? []));
+        })) throw new Error(`${todoOwner} owns the task plan. Send workflow instead of todo.`);
+        steps = steps.map((step, i) => ({ ...inherited.steps[i]!, status: step.status }));
+      }
+      const replacement = steps?.length ? replacePlan(input.newTask ? null : currentPlan, steps, input.explanation ?? inherited?.explanation) : null;
       const detachOnCommit = input.newTask && ledgerId !== null;
       // Commit task memory only after the requested checklist or workflow operation succeeds.
-      const commitOutcome = (): void => {
+      const commitOutcome = (summary = ""): string => {
         if (activeRun?.evidence && (input.newTask || input.todo || input.workflow)) dynamic.clear();
-        if (!nextOutcome) return;
+        if (!nextOutcome) return summary;
         if (detachOnCommit) detachLedger(ctx);
         if (input.newTask && input.todo === undefined) {
           if (!input.workflow) clearWorkflowPlan();
@@ -716,13 +736,17 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
         }
         saveOutcome(nextOutcome);
         const sessionId = ctx.sessionManager.getSessionId?.();
+        let feedback = "Goal saved.";
         if (typeof sessionId === "string") {
-          pi.events.emit(OUTCOME_ACCEPTED_EVENT, { sessionId, reopenedGoalId: nextOutcome.reopenedGoalId, outcome: { ...nextOutcome } });
+          const event: OutcomeAcceptedEvent = { sessionId, reopenedGoalId: nextOutcome.reopenedGoalId, outcome: { ...nextOutcome } };
+          pi.events.emit(OUTCOME_ACCEPTED_EVENT, event);
+          feedback = event.feedback ?? feedback;
         }
+        return summary ? `${feedback}\n${summary}` : feedback;
       };
       if (!input.workflow && input.todo === undefined) {
-        commitOutcome();
-        return { content: [{ type: "text", text: "Goal updated." }], details: { ok: true, goal: outcome, outcome } };
+        const text = commitOutcome();
+        return { content: [{ type: "text", text }], details: { ok: true, goal: outcome, outcome } };
       }
       if (input.workflow !== undefined) {
         const savedBinding = workflowBinding(ctx.sessionManager.getBranch());
@@ -756,41 +780,40 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
           binding = { owner: owner ?? binding!.owner, path, runId: plan.runId };
           if (transition.event === undefined) {
             displayWorkflowPlan(plan, binding, ctx, !owner);
-            commitOutcome();
-            return { content: [{ type: "text", text: `Showing ${binding.owner} rev ${plan.planRevision}: ${plan.issues.length} units.${owner ? "" : " Read-only handoff."}` }], details: { ok: true, runId: plan.runId, revision: plan.planRevision, ...(!owner ? { readOnly: true } : {}) } };
+            const text = commitOutcome(`Showing ${binding.owner} rev ${plan.planRevision}: ${plan.issues.length} units.${owner ? "" : " Read-only handoff."}`);
+            return { content: [{ type: "text", text }], details: { ok: true, runId: plan.runId, revision: plan.planRevision, ...(!owner ? { readOnly: true } : {}) } };
           }
         }
         if (!binding) throw new Error(`No ${owner} plan is bound; send workflow.path and workflow.revision to update_todo first.`);
         if (transition.event === undefined) throw new Error("workflow.path is required to bind or reload a plan; otherwise send workflow.event and changes.");
         const result = applyRushPlanUpdate(binding.path, ctx.cwd, binding.runId, { ...transition, event: transition.event });
         displayWorkflowPlan(result.plan, binding, ctx);
-        commitOutcome();
         const rows = result.changed.map(({ target, id, added }) =>
           `${added ? "+" : ""}${id === null ? "run" : target === "unit" ? `#${id}` : id}`);
         const logNote = result.logAheadRevision === undefined ? ""
           : ` The profiling log already held rev ${result.logAheadRevision} (an earlier write stopped after logging); this event supersedes it.`;
+        const text = commitOutcome(`Saved ${owner} rev ${result.revision} (${transition.event.trim()})${rows.length ? `: ${rows.join(", ")}` : ""}${input.workflow.decision ? `${rows.length ? ";" : ":"} decision ${input.workflow.decision.id}` : ""}. Profiling: ${result.profilingPath}.${logNote}`);
         return {
-          content: [{ type: "text", text: `Saved ${owner} rev ${result.revision} (${transition.event.trim()})${rows.length ? `: ${rows.join(", ")}` : ""}${input.workflow.decision ? `${rows.length ? ";" : ":"} decision ${input.workflow.decision.id}` : ""}. Profiling: ${result.profilingPath}.${logNote}` }],
+          content: [{ type: "text", text }],
           details: {
             ok: true, runId: result.plan.runId, revision: result.revision, changed: result.changed, profilingPath: result.profilingPath,
             ...(result.logAheadRevision === undefined ? {} : { logAheadRevision: result.logAheadRevision }),
           },
         };
       }
-      if (owner) {
-        throw new Error(`${owner} owns the task plan. Send workflow instead of plan; include path and revision to bind its persisted task plan.`);
-      }
       if (input.todo === undefined) throw new Error("todo is required: send the full list of steps.");
       if (!replacement) {
-        clearWorkflowPlan(); clearPlan(); commitOutcome();
-        return { content: [{ type: "text", text: "Todo cleared." }], details: { ok: true, goal: outcome, outcome } };
+        clearWorkflowPlan(); clearPlan();
+        const text = commitOutcome("Todo cleared.");
+        return { content: [{ type: "text", text }], details: { ok: true, goal: outcome, outcome } };
       }
       const plan = replacement;
+      if (!inherited) clearWorkflowPlan();
       persistPlan(plan);
-      commitOutcome();
       const progress = planProgress(plan);
+      const text = commitOutcome(formatProgress(plan));
       return {
-        content: [{ type: "text", text: formatProgress(plan) }],
+        content: [{ type: "text", text }],
         details: { ok: true, plan, progress, goal: outcome },
       };
     },
@@ -858,6 +881,11 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
           content: [{ type: "text", text: `${formatOutcome(outcome)}\n${formatPlan(currentPlan)}${ledgerText ? `\n${ledgerText}` : ""}` }],
           details: { goal: outcome, outcome, hasPlan: true, plan: currentPlan, progress, ...ledgerFields },
         };
+      }
+      const inherited = owner && inheritedChecklist(ctx);
+      if (inherited) {
+        view.content[0]!.text += `\nOutcome checklist (use todo to update step status)\n${formatPlan(inherited)}`;
+        view.details.inheritedTodo = inherited;
       }
       if (input.ledger === undefined) return view;
       const query = executeLedgerQuery(input.ledger, ctx.cwd, ledgerId);
@@ -1032,9 +1060,7 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
             request.ledgerBlocker = error instanceof Error ? error.message : String(error);
           }
         }
-        if (!request.workflowOwnsPlan) {
-          request.openSteps = currentPlan?.steps.filter(step => step.status !== "completed").map(step => step.step);
-        }
+        request.openSteps = currentPlan?.steps.filter(step => step.status !== "completed").map(step => step.step);
       }
       const state = request.goalId && sessionContext && readDynamic(sessionContext.sessionManager.getBranch(), request.goalId);
       if (state && "run" in state) {
@@ -1046,6 +1072,7 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
         request.doneWhen = [...new Set([...originalCriteria, ...run.criteria])];
         request.evidence = run.evidence;
       }
+      request.auditHandled = true;
       return;
     }
     if (request.action === "inspect") {

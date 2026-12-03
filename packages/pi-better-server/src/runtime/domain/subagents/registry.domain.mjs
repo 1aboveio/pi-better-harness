@@ -22,6 +22,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { readFile, readdir } from "node:fs/promises";
+import { setImmediate as yieldToIO } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { processExists } from "./spawn.domain.mjs";
@@ -165,11 +166,11 @@ export function isPendingPark(record) {
  * Runs whose park disposition can still resume. Used by cleanup protection and
  * by resume reconciliation; a consumed or cancelled park is not included.
  */
-export function listPendingParkedRuns(metas = listMetas()) {
-    return listParkRecordCandidates(metas, isPendingPark);
+export function listPendingParkedRuns(metas = listMetas(), purpose) {
+    return listParkRecordCandidates(metas, isPendingPark, purpose);
 }
 /** Read live sidecars before consulting the listed disposition of a reclaimed run. */
-export function listParkRecordCandidates(metas = listMetas(), include) {
+export function listParkRecordCandidates(metas = listMetas(), include, purpose) {
     const runs = join(baseDir(), "runs");
     let volatileIds;
     try {
@@ -185,7 +186,7 @@ export function listParkRecordCandidates(metas = listMetas(), include) {
         if (!volatileIds || volatileIds.has(meta.id)) {
             if (!record && !existsSync(join(runs, meta.id, "park.json")))
                 continue;
-            record = readParkRecord(meta.id, meta);
+            record = readParkRecord(meta.id, meta) ?? (purpose === "cleanup" ? meta.park : undefined);
         }
         if (record && (!include || include(record)))
             parked.push({ ...meta, park: record });
@@ -215,6 +216,8 @@ export async function* scanParkRecords(metas = listMetas(), include) {
         for (const entry of batch)
             if (entry)
                 yield entry;
+        if (offset + batchSize < metas.length)
+            await yieldToIO();
     }
 }
 /**

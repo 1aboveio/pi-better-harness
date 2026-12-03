@@ -81,7 +81,7 @@ import { assertThinkingLevel, parseModelThinking } from "./thinking.domain.mjs";
 import { absolutizeSkillPaths, configuredSkillExposure, describeSkillExposure, normalizeSkillExposure, resolveSkillExposure, skillLaunchArgs, } from "./skills.domain.mjs";
 import { createAgentOperations } from "./agent-operations.domain.mjs";
 import { createAgentSessionSettings } from "./agent-session-settings.domain.mjs";
-import { clarifyCatalogRequest, createLaunchEnricher, blankCatalogSelector, hasCatalogSelector, loadSharedLaunchSnapshot, noteCatalogHost, prepareCatalogJob, catalogDefaultNote, tiersForLaunch, } from "./catalog-runtime.domain.mjs";
+import { clarifyCatalogRequest, createLaunchEnricher, blankCatalogSelector, hasCatalogSelector, loadSharedLaunchSnapshot, readConsoleCatalog, noteCatalogHost, prepareCatalogJob, catalogDefaultNote, tiersForLaunch, } from "./catalog-runtime.domain.mjs";
 import { registerSubagentsGoalProvider } from "./goal-provider.domain.mjs";
 import { DEFAULT_WORKER_BRIDGE_TOOLS, PreSpawnResumeError, assertAssignmentPermissionScope, assertFinalResumeDispatch, releaseChild, cancelParkedWait, branchContains, captureWorkerPolicy, createOwnedAttemptStopper, childBridgeExtensionPath, childWriterLeaseEnv, createResumeOrchestration, createWorkerOperationsHost, finalizeWorkerParkAfterExit, manualResumeRefusal, ownerBindingFromContext, parkedWaitForRun, planWorkerBridgeTools, reconcileParkedWaits, resolveProductionSchemas, resumePrompt, settleResumedAttemptExit, } from "./worker-waits.domain.mjs";
 import { defaultUserRoot } from "./catalog-store.domain.mjs";
@@ -1797,12 +1797,12 @@ function subagentWorkDetail(id, now, options) {
             providerId: "subagents", id, title: "Subagent status sync", status: workObservation()?.status ?? "rebuilding", statusTone: "warning",
             subtitle: "Shared status service · task status unconfirmed",
             metadata: [{ label: "scope", value: "Subagent status reads; not an individual task" }],
-            evidence: { label: "Full diagnostic", text: workObservationFailure() },
+            evidence: { label: "Full diagnostic", text: workObservationFailure(), format: "diagnostic" },
             footerActions: [],
         };
     const row = requestWorkDetail(id);
     if (!row?.detail)
-        return { providerId: "subagents", id, title: id, status: row?.observationError ? "degraded" : "rebuilding", statusTone: "warning", metadata: [], evidence: { label: "observation", text: row?.observationError ?? workObservationFailure() } };
+        return { providerId: "subagents", id, title: id, status: row?.observationError ? "degraded" : "rebuilding", statusTone: "warning", metadata: [], evidence: { label: "observation", text: row?.observationError ?? workObservationFailure(), format: "diagnostic" } };
     const health = row.health ? observeRunHealth({ ...row.health, status: row.assignment.processStatus === "exited" ? row.meta.status : row.assignment.processStatus, now, startedAt: row.meta.startedAt }) : undefined;
     const detail = withAssignmentObservations([row], () => buildNavigatorDetail(id, {
         readMeta: () => row.meta, effectiveStatus: () => row.assignment.processStatus, parseRun: () => row.detail.parsed,
@@ -2447,7 +2447,7 @@ export default function (pi, managed) {
         const skills = activeSkills();
         const value = skills.mode === "inherit" ? undefined : [...skills.paths];
         const error = skills.error ?? (skills.mode === "explicit" && skills.paths.length === 0
-            ? "Selected skills has no paths. Add at least one skill path or choose No skill catalog."
+            ? "Selected skills has no paths. Add at least one skill path or choose Load no skills."
             : undefined);
         return { value, source: skills.source, ...(error ? { error } : {}) };
     };
@@ -2466,7 +2466,7 @@ export default function (pi, managed) {
         if (!skillsOverride)
             return undefined;
         if (skillsOverride.mode === "explicit" && skillsOverride.paths.length === 0) {
-            throw new Error("Selected skills has no paths. Add at least one skill path or choose No skill catalog before launching.");
+            throw new Error("Selected skills has no paths. Add at least one skill path or choose Load no skills before launching.");
         }
         if (skillsOverride.mode === "inherit")
             return {};
@@ -2613,7 +2613,7 @@ export default function (pi, managed) {
                 };
             }
             if (skills.mode === "explicit" && skills.paths.length === 0) {
-                return { ok: false, message: "Add at least one skill path, or choose No skill catalog to load none." };
+                return { ok: false, message: "Add at least one skill path, or choose Load no skills." };
             }
             // Saving mode and cap must not write a skill key into a config that
             // never had one. Discovery only replaces a saved choice when a saved
@@ -4442,7 +4442,7 @@ export default function (pi, managed) {
     });
     const openSettings = async (ctx) => {
         if (ctx.mode === "tui" && ctx.hasUI && typeof ctx.ui.custom === "function") {
-            const next = await ctx.ui.custom((tui, theme, _kb, done) => createSubagentSettingsPage(theme, {
+            const showSettings = (selected) => ctx.ui.custom((tui, theme, _kb, done) => createSubagentSettingsPage(theme, {
                 get: () => {
                     const settings = effectiveSettings();
                     const skills = activeSkills();
@@ -4469,9 +4469,13 @@ export default function (pi, managed) {
                 discoverSkills: () => discoveredSkillsFromContext(ctx),
                 // Close this page first; the catalog opens after ui.custom resolves.
                 openAgents: () => done("agents"),
-            }, () => { refreshBackgroundWorkNavigator(ctx); tui.requestRender(); }, () => done(undefined)));
-            if (next === "agents")
+                settingsChanged: () => refreshBackgroundWorkNavigator(ctx),
+            }, () => tui.requestRender(), () => done(undefined), () => tui.terminal?.rows ?? 30, selected));
+            let next = await showSettings();
+            while (next === "agents") {
                 await agentOperations.openCatalog(ctx);
+                next = await showSettings(next);
+            }
         }
         else {
             const skills = activeSkills();
@@ -4486,6 +4490,17 @@ export default function (pi, managed) {
     };
     const contribution = { id: "subagents", label: "Subagents", command: "/subagents settings", open: openSettings };
     const agentsContribution = { id: "agents", label: "Agents", command: "/agents", open: agentOperations.openCatalog };
+    const unsubscribeConsoleCatalog = pi.events?.on?.("harness-console:read-catalog", (payload) => {
+        const request = payload;
+        if (!request?.ctx || typeof request.reply !== "function")
+            return;
+        request.reply((async () => {
+            const host = catalogHostFrom(request.ctx);
+            if (request.personal)
+                host.projectTrusted = false;
+            return readConsoleCatalog(host);
+        })());
+    });
     const registerSettings = () => {
         pi.events?.emit("harness-settings:register", contribution);
         pi.events?.emit("harness-settings:register", agentsContribution);
@@ -4564,7 +4579,7 @@ export default function (pi, managed) {
                 if (tokens.length === 1 && tokens[0] === "save") {
                     const skills = activeSkills();
                     if (skills.mode === "explicit" && skills.paths.length === 0) {
-                        ctx.ui.notify("Add at least one skill path, or choose No skill catalog to load none.", "warning");
+                        ctx.ui.notify("Add at least one skill path, or choose Load no skills.", "warning");
                         return;
                     }
                     const skillChoice = skills.mode === "inherit" ? "skill discovery"
@@ -4818,6 +4833,8 @@ export default function (pi, managed) {
             unsubscribeOutcomeWorkflow();
         if (typeof unsubscribeToolLoading === "function")
             unsubscribeToolLoading();
+        if (typeof unsubscribeConsoleCatalog === "function")
+            unsubscribeConsoleCatalog();
         if (typeof unsubscribeSettingsRequest === "function")
             unsubscribeSettingsRequest();
         // #625: subagent children are detached process groups that outlive this

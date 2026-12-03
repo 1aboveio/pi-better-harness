@@ -1,6 +1,6 @@
 {
   "name": "pi-better-subagents",
-  "version": "0.39.3",
+  "version": "0.41.6",
   "description": "Pi extension for detached, sandboxed subagent runs that keep the foreground session free.",
   "license": "MIT",
   "type": "module",
@@ -46,6 +46,8 @@
     "prepack": "node ../../scripts/sync-shared-log-utils.mjs && node ../../scripts/sync-shared-sandbox-core.mjs && node ../../scripts/sync-task-sandbox.mjs && node ../../scripts/sync-runtime-client.mjs",
     "typecheck": "tsc -p tsconfig.task-runtime.json",
     "test": "node --import tsx --import ./tests/isolate-registry.mjs --test tests/*.test.mjs",
+    "pretest:shard": "npm run pretest",
+    "test:shard": "node --import tsx --import ./tests/isolate-registry.mjs --test",
     "test:cross-session": "node --import tsx --import ./tests/isolate-registry.mjs --test --test-name-pattern \"callback session isolation\" tests/extension_health_lifecycle.test.mjs",
     "pretest:macos-sandbox": "node ../../scripts/sync-shared-sandbox-core.mjs",
     "test:macos-sandbox": "bash tests/test_sandbox_applied.sh && bash tests/test_sandbox_deny_outside.sh && bash tests/test_sandbox_wrapper_argv.sh && PI_SANDBOX_RECOVERY_SNAPSHOT=off node --import tsx --test tests/sandbox_profile.test.mjs tests/child_incidents.test.mjs",
@@ -79,6 +81,7 @@
     "@earendil-works/pi-tui": "*"
   },
   "dependencies": {
+    "pi-better-server": "0.11.4",
     "proper-lockfile": "^4.1.2",
     "shell-quote": "1.12.0",
     "smol-toml": "1.9.0",

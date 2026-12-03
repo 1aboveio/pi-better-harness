@@ -6,18 +6,21 @@ import type { AgentSessionOverrides } from "./agent-session-settings.ts";
 import { catalogHostAuthority } from "./catalog-host-admission.ts";
 
 /** Short-lived catalog connection. No transcript or permission authority travels here. */
-export async function openSharedCatalog(cwd: string, userRoot = defaultUserRoot(), sessionId = "catalog", projectAccess?: boolean, signal?: AbortSignal, hostAuthority = catalogHostAuthority) {
+export async function openSharedCatalog(cwd: string, userRoot = defaultUserRoot(), sessionId = "catalog", projectAccess?: boolean, signal?: AbortSignal, hostAuthority = catalogHostAuthority, observeOnly = false) {
     signal?.throwIfAborted();
     const agentDir = realpathSync(userRoot);
     let registration;
     try { registration = JSON.parse(readFileSync(join(agentDir, "server-registration-v1.json"), "utf8")); }
     catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        if (observeOnly) throw new Error("Catalog unavailable. Start the server to inspect this host.");
         await waitForCatalogSetup(ensureCatalogRuntime(agentDir, undefined, undefined, signal), signal);
         registration = JSON.parse(readFileSync(join(agentDir, "server-registration-v1.json"), "utf8"));
     }
     if (registration.version !== 1 || registration.agentDir !== agentDir) throw new Error("Invalid canonical runtime registration");
-    const client = await connectCatalogClient(agentDir, registration.serverDir, undefined, signal);
+    const client = observeOnly
+        ? await connectWorkClient(join(registration.serverDir,"pi-server.sock"), agentDir, ["runtime-catalog-v1"], {timeoutMs:2500,signal})
+        : await connectCatalogClient(agentDir, registration.serverDir, undefined, signal);
     const register = async (setupSignal?: AbortSignal) => {
         const authority = await hostAuthority(agentDir, cwd, join(registration.serverDir, "pi-server.sock"));
         setupSignal?.throwIfAborted();

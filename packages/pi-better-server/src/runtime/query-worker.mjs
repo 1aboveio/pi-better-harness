@@ -88,14 +88,17 @@ const cacheComparisons = workerData.queryCacheDiagnostics ? [] : undefined;
 const metrics = () => ({ ...model.indexCounters, background: model.backgroundCounters, sqlite: { ...connections }, cacheHits, queryCount, serializationCount, eventEncoding: { ...queryEncodingMetrics }, cacheBytes,
   cacheEntries: cache.size, queryDurationMs: [...durations], ...(cacheComparisons ? { cacheComparisons: [...cacheComparisons] } : {}) });
 const snapshot = model.snapshot.bind(model);
-model.snapshot = scope => observeExecution("snapshot", () => {
+model.snapshot = (scope, published = false) => observeExecution("snapshot", () => {
   scope = workScope(scope ?? {});
   const key = JSON.stringify(scope ?? {});
-  const revision = model.contentRevision(scope);
-  const cacheable = !scope?.backgroundHistory;
+  // Explicit exact and history requests verify their sources inside snapshot().
+  // During publication identical subscribers can share the committed observation.
+  const cacheable = published || !scope?.backgroundHistory && !(scope?.background && scope.id);
+  const revision = cacheable ? model.contentRevision(scope, published) : undefined;
+  // Historical IDs can outlive the parent's active/recent observation window.
   const previous = cacheable ? cache.get(key) : undefined;
   const comparedAt = Date.now();
-  const hit = previous?.revision === revision && (previous.value.nextDeadline === null || previous.value.nextDeadline > comparedAt);
+  const hit = previous && previous.revision === revision && (previous.value.nextDeadline === null || previous.value.nextDeadline > comparedAt);
   // Only the original regression fixture opts in; no extra source reads.
   let comparison;
   if (cacheComparisons) {
@@ -111,7 +114,7 @@ model.snapshot = scope => observeExecution("snapshot", () => {
   }
   if (previous) { cacheBytes -= previous.bytes; cache.delete(key); }
   const started = performance.now();
-  const value = snapshot(scope);
+  const value = snapshot(scope, published);
   if (comparison) Object.assign(comparison, { scopeRevision: value.scopeRevision,
     nextDeadline: value.nextDeadline, seq: value.seq, observedRevisionVector: value.observedRevisionVector });
   const json = snapshotJSON(value);
@@ -120,7 +123,7 @@ model.snapshot = scope => observeExecution("snapshot", () => {
   encoded.set(value, json);
   queryCount++; durations.push(performance.now() - started);
   if (durations.length > 128) durations.shift();
-  if (cacheable && bytes <= 4 * 1024 * 1024) {
+  if (cacheable && !(scope.detail && value.status === "rebuilding") && bytes <= 4 * 1024 * 1024) {
     while (cache.size && (cache.size >= 32 || cacheBytes + bytes > 16 * 1024 * 1024)) {
       const oldest = cache.keys().next().value;
       cacheBytes -= cache.get(oldest).bytes; cache.delete(oldest);
@@ -187,6 +190,7 @@ parentPort.on("message", async message => {
     return;
   }
   if (message.type !== "query") return;
+  if (message.traceSubscription) parentPort.postMessage({ type: "subscription-started", id: message.id, at: Date.now() });
   const request = { connection: message.connection, cancelled: false };
   requests.set(message.id, request);
   const release = budget.enter("query");
@@ -194,6 +198,14 @@ parentPort.on("message", async message => {
     if (!release) throw new Error("runtime-overloaded: shared source query budget exhausted");
     const command = message.command;
     if (["runtime_get_liveness", "runtime_get_upgrade_obligations"].includes(command.type)) {
+      if (command.type === "runtime_get_upgrade_obligations") {
+        const blockers = model.coordinatorUpgradeBlockers();
+        if (blockers.length) {
+          // A durable blocker defers activation without renewing idle/liveness evidence.
+          parentPort.postMessage({ type: "reply", id: message.id, json: JSON.stringify(blockers), metrics: metrics() });
+          return;
+        }
+      }
       await model.reconcile();
       if (request.cancelled) return;
       observeExecution("request", () => {
@@ -203,7 +215,7 @@ parentPort.on("message", async message => {
       return;
     }
     if (!["runtime_get_snapshot", "runtime_subscribe", "runtime_unsubscribe"].includes(command.type)) throw new Error("Unsupported read operation");
-    const indexed = command.type !== "runtime_get_snapshot" || !command.scope?.id || await model.ensureId(command.scope.id);
+    const indexed = command.type !== "runtime_get_snapshot" || !command.scope?.id || command.scope.background === true || await model.ensureId(command.scope.id);
     if (request.cancelled) return;
     observeExecution("request", () => {
       const state = session(message.connection);

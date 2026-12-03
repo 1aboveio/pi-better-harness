@@ -3,7 +3,19 @@
 A daemon that hosts several Pi `AgentSession`s behind one local Unix socket, so
 sessions keep running when no client is attached and come back after a crash.
 
+Harness installs this server automatically. Local task management works with the default settings. To enable `/remote`, `/detach` and `pi-remote` in this shell, run:
+
+```sh
+export PI_BETTER_SERVER_ENABLE_REMOTE=1
+```
+
+Start or restart Pi to load the commands.
+
 ## Run
+
+`pi install npm:pi-better-server` and `pi update npm:pi-better-server` stage the package's pinned runtime in the local Pi agent directory when npm runs install scripts. To run the same installer explicitly, use `~/.pi/agent/npm/node_modules/.bin/pi-better-server-install` (adjust the prefix for a custom agent directory).
+
+The installer returns `ready` after verifying the live socket, or `deferred` while the activation worker waits for work to finish. If another upgrade is already running, the local installer queues the installed build and lets npm finish. When that upgrade releases the daemon, the latest queued install proceeds automatically. An installed package version can therefore be newer than the serving version. The active build and upgrade phase are recorded in `server/active-runtime.json` and `server/activation.json` under the selected agent directory.
 
 ```sh
 node src/cli.ts        # Node >= 22.18 runs the .ts directly
@@ -107,7 +119,7 @@ A client that skips `hello` is still served.
 ## Native remote client (`/remote`, experimental)
 
 The native client provides an experimental VS Code Remote-style workflow:
-start ordinary local Pi **1.4.0** with this package loaded at startup, then run
+start ordinary local Pi **1.7.0** with this package loaded at startup, then run
 `/remote connect r5`, or `/remote connect localhost` for the daemon on this machine.
 The terminal keeps Pi's native local UI while the daemon owns
 the model, tools, workspace and session state. Your local conversation stays separate
@@ -288,10 +300,10 @@ dependency lock. Supported remote targets are Linux and macOS on x64 and arm64.
 
 The server runs from an immutable release under
 `~/.pi-better-server/managed/releases/<build-id>`, outside `node_modules`. Each
-release contains private Node **24.14.1** and SDK **1.4.0** dependencies installed
+release contains private Node **24.14.1** and SDK **1.7.0** dependencies installed
 on the target. Node checksums and locked dependency integrity are verified. If
 target downloads fail, the client downloads and uploads verified archives instead.
-Automatic server setup targets Pi 1.4.0. Pi 1.2.0 clients require an explicitly configured matching server through `PI_SERVER_COMMAND`.
+Automatic server setup targets Pi 1.7.0. Clients on another Pi minor version, including 1.2 and 1.4, can select a matching server through `PI_SERVER_COMMAND`.
 Concurrent connectors share the same release only after integrity validation.
 Published releases are not overwritten to repair corruption.
 
@@ -327,6 +339,14 @@ copy credentials or rewrite agent preferences. Remote-only packages and session
 histories remain in their existing directories. Global runtime registration is
 updated only after verified readiness for the registered default state directory.
 Workspace package synchronization remains a separate approval step below.
+
+For a timed-out Work Navigator subscription, match the `sub-...` ID in the
+client error or `WorkClient.lastSubscriptionTrace` to `subscriptionTraces`
+in `runtime_get_metrics` on the same server instance. The client records
+send and receipt or timeout. The server retains the latest 32 requests with
+receipt, worker start, and successful socket write times in epoch milliseconds.
+A missing stage can indicate the request had not reached it when sampled.
+Older clients do not supply trace IDs.
 
 Older daemons without `safe-upgrade-v1`, unknown owners, incompatible protocols
 and SDK downgrades are deferred. A missing socket or elapsed timeout is not
@@ -623,8 +643,8 @@ use native Pi on the host in tmux for those screens. The local native `/remote`
 client above also cannot transport arbitrary custom screens. Project workspaces
 belong outside the runtime installation, for example under `~/workspaces/`.
 
-`PI_VERSION=1.0.0` picks the Pi version (default 0.82.1);
-the daemon works on Pi 0.82 and 1.x, and `hello` reports the installed one. On Pi 1.x the
+The bootstrap script defaults to Pi 1.7.0. Set `PI_VERSION` to select another version.
+The daemon works on Pi 0.82 and 1.x, and `hello` reports the installed one. On Pi 1.x the
 `prompt`, `steer` and `follow_up` responses carry Pi's `data.disposition`
 (`started`, `handled` or `queued`); on 0.82 they carry no data.
 `scripts/test-on-pi.sh <pi-version>` runs the package tests against any Pi version in an

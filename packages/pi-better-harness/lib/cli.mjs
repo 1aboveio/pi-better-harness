@@ -2,11 +2,13 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { configureHarnessResources, preflightHarnessInstall } from "./install-settings.mjs";
+import { configureHarnessResources, defaultAgentDir, preflightHarnessInstall, registeredHarnessPackages } from "./install-settings.mjs";
+import { activeRevision } from "./prompt-revisions.mjs";
 import { manageInstructions } from "./instructions.mjs";
+import { webUiDisabledMessage, webUiEnabled } from "./web-ui-flag.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const { version } = JSON.parse(readFileSync(resolve(packageRoot, "package.json"), "utf8"));
+const { version, dependencies } = JSON.parse(readFileSync(resolve(packageRoot, "package.json"), "utf8"));
 
 const HARNESS_PACKAGE = "pi-better-harness";
 
@@ -17,11 +19,23 @@ export const componentPackages = [
   "pi-better-subagents",
   "pi-better-background-tasks",
   "pi-better-ssh",
+  "pi-better-server",
   "pi-better-goal",
 ];
 
-const usage = `Usage: pi-better-harness <install|uninstall> [--local]
-       pi-better-harness instructions <enable|sync|disable>
+// Pi saves the install spec. Resolve the server and its clients as a tested set.
+const installVersions = {
+  "pi-better-goal": dependencies["pi-better-goal"],
+  [HARNESS_PACKAGE]: version,
+  "pi-better-server": dependencies["pi-better-server"],
+  "pi-better-subagents": dependencies["pi-better-subagents"],
+  "pi-better-background-tasks": dependencies["pi-better-background-tasks"],
+};
+
+function usage() {
+  const web = webUiEnabled();
+  return `Usage: pi-better-harness <install|uninstall> [--local]
+       pi-better-harness instructions <preview|enable|sync|disable${web ? "|web" : ""}>${web ? "\n       pi-better-harness web" : ""}
 
 Commands:
   instructions  Manage the Harness block in the global APPEND_SYSTEM.md
@@ -32,6 +46,7 @@ Options:
   -l, --local  Use project-local Pi settings
   -h, --help   Show this help
   -v, --version  Show the package version`;
+}
 
 function scopeArgs(local) {
   return local ? ["--local"] : [];
@@ -47,7 +62,7 @@ export function run(argv, options = {}) {
   const stderr = options.stderr ?? process.stderr;
 
   if (argv.includes("--help") || argv.includes("-h")) {
-    stdout.write(`${usage}\n`);
+    stdout.write(`${usage()}\n`);
     return 0;
   }
   if (argv.includes("--version") || argv.includes("-v")) {
@@ -58,8 +73,22 @@ export function run(argv, options = {}) {
   const local = argv.includes("--local") || argv.includes("-l");
   const positional = argv.filter((arg) => !["--local", "-l"].includes(arg));
   const command = positional[0];
-  if (command === "instructions" && !local && positional.length === 2 && ["enable", "sync", "disable"].includes(positional[1])) {
+  const serverPage = command === "web" && positional.length === 1;
+  const promptPage = command === "instructions" && positional.length === 2 && positional[1] === "web";
+  if (!local && (serverPage || promptPage)) {
+    if (!webUiEnabled()) {
+      stderr.write(webUiDisabledMessage + "\n");
+      return 1;
+    }
+    return import("./prompt-web.mjs").then(m => m.launchPromptWeb(
+      options.agentDir ?? defaultAgentDir(), stdout, serverPage ? "/server" : "/prompts/edit"));
+  }
+  if (command === "instructions" && !local && positional.length === 2 && ["preview", "enable", "sync", "disable"].includes(positional[1])) {
     try {
+      if (positional[1] === "preview") {
+        stdout.write(activeRevision(options.agentDir ?? defaultAgentDir()).rendered + "\n");
+        return 0;
+      }
       const changed = manageInstructions(positional[1], options.agentDir);
       stdout.write(changed ? "Updated the Harness block in APPEND_SYSTEM.md.\n" : "No change to APPEND_SYSTEM.md.\n");
       return 0;
@@ -69,7 +98,7 @@ export function run(argv, options = {}) {
     }
   }
   if (!command || positional.length !== 1 || !["install", "uninstall"].includes(command)) {
-    stderr.write(`${usage}\n`);
+    stderr.write(`${usage()}\n`);
     return 2;
   }
 
@@ -87,8 +116,19 @@ export function run(argv, options = {}) {
 
   const piCommand = process.platform === "win32" ? "pi.cmd" : "pi";
   const piAction = command === "install" ? "install" : "remove";
-  for (const packageName of [...componentPackages, HARNESS_PACKAGE]) {
-    const args = [piAction, `npm:${packageName}`, ...scopeArgs(local)];
+  let packages = [...componentPackages, HARNESS_PACKAGE];
+  if (command === "uninstall") {
+    try {
+      packages = registeredHarnessPackages(local, packages, options.settings);
+    } catch (error) {
+      stderr.write(`Could not read the selected Pi registrations: ${error.message}\n`);
+      return 1;
+    }
+  }
+  for (const packageName of packages) {
+    const pin = installVersions[packageName];
+    const source = command === "install" && pin ? `npm:${packageName}@${pin}` : `npm:${packageName}`;
+    const args = [piAction, source, ...scopeArgs(local)];
     const result = spawn(piCommand, args, { stdio: "inherit" });
     if (result.error) {
       stderr.write(`Failed to run Pi for ${packageName}: ${result.error.message}\n`);

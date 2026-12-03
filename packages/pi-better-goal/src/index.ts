@@ -43,8 +43,8 @@ import {
 import { createRenderScheduler } from "./shared-render-scheduler.js";
 import { initializeNavigatorPanels, setNavigatorPanel } from "./shared-navigator-panels.js";
 import { collectSubagentActivity } from "./subagents.js";
-import { currentWorkflowOwner, ISSUE_WORKFLOW_SKILLS, skillCommandName, workflowEntry, workflowOwnerFromSkill, WORKFLOW_ENTRY_TYPE } from "./workflow.js";
-import { completionGate, pauseGate, schedulerWaitUntil, operationResumeSchedulerGate } from "./workflow-gates.js";
+import { currentWorkflowOwner, restoredWorkflowMatches, ISSUE_WORKFLOW_SKILLS, skillCommandName, workflowEntry, workflowOwnerFromSkill, WORKFLOW_ENTRY_TYPE } from "./workflow.js";
+import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, pauseGate, schedulerWaitUntil, operationResumeSchedulerGate } from "./workflow-gates.js";
 import { workflowRehydrateMessage, WORKFLOW_REHYDRATE_MESSAGE_TYPE } from "./rehydrate.js";
 import { canStartGoalFromOutcome, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, requestTaskContext, type OutcomeAcceptedEvent } from "./task-context.js";
 import {
@@ -398,8 +398,9 @@ export default function (pi: ExtensionAPI): void {
       return false;
     }
   };
-  const recordWorkflow = (owner: ReturnType<typeof currentWorkflowOwner>, resumePlan = false): void => {
-    pi.appendEntry(WORKFLOW_ENTRY_TYPE, { ...workflowEntry(owner), ...(resumePlan && { resumePlan }) });
+  const recordWorkflow = (owner: ReturnType<typeof currentWorkflowOwner>, plan?: ReturnType<typeof boundPlanEntry>): void => {
+    pi.appendEntry(WORKFLOW_ENTRY_TYPE, workflowEntry(owner));
+    if (plan) pi.appendEntry(WORKFLOW_PLAN_ENTRY, plan);
     pi.events.emit("pi-better-workflow:changed", owner);
   };
 
@@ -505,8 +506,8 @@ export default function (pi: ExtensionAPI): void {
     escapeAbortSuppression.turn === turnGeneration &&
     escapeAbortSuppression.execution === executionGeneration;
 
-  /** Why a paused goal cannot become active again, or null when it can. */
-  const resumeBlocker = (goal: GoalSnapshot, ctx: ExtensionContext): string | null => {
+  /** Resolve and verify the saved coordinator once before recording it on resume. */
+  const resolveResumeOwner = (goal: GoalSnapshot, ctx: ExtensionContext): ReturnType<typeof currentWorkflowOwner> | string => {
     if (!goal.command && skillCommandName(goal.objective)) {
       return "Invoke the skill directly; this legacy slash-command goal cannot resume as plain text.";
     }
@@ -515,7 +516,11 @@ export default function (pi: ExtensionAPI): void {
     }
     if (goal.command?.source === "skill") {
       try {
-        goalWorkflowOwner(goal);
+        const restored = goalWorkflowOwner(goal);
+        if (!restoredWorkflowMatches(goal, ctx.sessionManager.getBranch(), restored)) {
+          return "Reinvoke the original workflow to continue its Todo.";
+        }
+        return restored;
       } catch (error) {
         return `Cannot resume: ${error instanceof Error ? error.message : String(error)} Reinvoke /${goal.command.name}.`;
       }
@@ -529,15 +534,13 @@ export default function (pi: ExtensionAPI): void {
       ? workflowOwnerFromSkill(goal.command.name.slice("skill:".length), goal.command.path, registeredSkillPath)
       : null;
 
-  /**
-   * The session's workflow owner when an active goal is bound to it through its skill command, else
-   * null. Only these goals are gated by the workflow's scheduler.
-   */
   const boundWorkflow = (goal: GoalSnapshot, ctx: ExtensionContext): NonNullable<ReturnType<typeof currentWorkflowOwner>> | null => {
     const owner = getWorkflow(ctx);
-    if (!owner || goal.status !== "active" || goal.command?.source !== "skill") return null;
+    if (!owner || goal.command?.source !== "skill") return null;
     try {
       const bound = goalWorkflowOwner(goal);
+      if (goal.workflowBinding !== undefined &&
+          (goal.workflowBinding?.name !== bound?.name || goal.workflowBinding?.path !== bound?.path)) return null;
       return bound?.name === owner.name && bound.path === owner.path ? owner : null;
     } catch {
       return null;
@@ -561,14 +564,11 @@ export default function (pi: ExtensionAPI): void {
     if (source === "tool" && currentContinuationState(ctx, current.goalId)?.blocked) {
       return { ok: false, message: "Only /goal resume or alt+g can reopen a no-progress hold." };
     }
-    const blocker = resumeBlocker(current, ctx);
-    if (blocker) {
-      return { ok: false, message: blocker };
-    }
+    const owner = resolveResumeOwner(current, ctx);
+    if (typeof owner === "string") return { ok: false, message: owner };
     const goal = held ? current : goalWithStatus(current, "active");
     // Resuming a skill-bound goal is explicit re-entry into its workflow: rebind the owner the
     // goal was created with (released by a handback) before the continuation runs.
-    const owner = goalWorkflowOwner(current);
     const activeOwner = getWorkflow(ctx);
     if (owner && (activeOwner?.name !== owner.name || activeOwner.path !== owner.path)) recordWorkflow(owner);
     setGoal(goal, ctx, source);
@@ -698,6 +698,7 @@ export default function (pi: ExtensionAPI): void {
     const owner = command?.source === "skill"
       ? workflowOwnerFromSkill(command.name.slice("skill:".length), command.path, registeredSkillPath)
       : null;
+    if (command?.source === "skill") goal.workflowBinding = owner ? { name: owner.name, path: owner.path } : null;
     if (getWorkflow(ctx)) recordWorkflow(null);
     setGoal(goal, ctx, source);
     if (command) {
@@ -1037,42 +1038,55 @@ export default function (pi: ExtensionAPI): void {
     const invalid = validateObjective(objective);
     if (invalid) return invalid;
     const owner = getWorkflow(ctx);
-    if (owner && !workflowAvailable(owner)) return `Restore /skill:${owner.name} before continuing its Todo.`;
-    if (previous) {
-      const blocker = resumeBlocker(previous, ctx);
-      if (blocker) return blocker;
-    }
+    if (!previous && owner && !workflowAvailable(owner)) return `Restore /skill:${owner.name} before continuing its Todo.`;
+    const restoredOwner = previous ? resolveResumeOwner(previous, ctx) : null;
+    if (typeof restoredOwner === "string") return restoredOwner;
     if (objective.startsWith("/") && (!previous?.command || previous.objective.trim() !== objective)) {
       return "Reinvoke the original command to continue this Goal.";
     }
-    const command = previous?.command ?? (owner ? resolveGoalCommand(pi, `/skill:${owner.name}`) : null);
+    const command = previous ? previous.command : owner ? resolveGoalCommand(pi, `/skill:${owner.name}`) : null;
     const goal = createGoalSnapshot(objective, null, undefined, command ?? undefined);
-    const restoredOwner = previous?.command ? goalWorkflowOwner(goal) : null;
-    const completedOwner = previous?.command?.source === "skill"
-      ? currentWorkflowOwner(ctx.sessionManager.getBranch(), previous.goalId) : null;
-    if ((completedOwner && (restoredOwner?.name !== completedOwner.name || restoredOwner.path !== completedOwner.path)) ||
-        (handoffOwner && restoredOwner?.name !== handoffOwner) ||
-        (restoredOwner && owner && (restoredOwner.name !== owner.name || restoredOwner.path !== owner.path))) {
-      return "Reinvoke the original workflow to continue its Todo.";
+    if (handoffOwner && restoredOwner?.name !== handoffOwner) return "Reinvoke the original workflow to continue its Todo.";
+    if (command?.source === "skill") {
+      const binding = previous ? restoredOwner : owner;
+      goal.workflowBinding = binding ? { name: binding.name, path: binding.path } : null;
     }
-    return { goal, restore: owner ? null : restoredOwner };
+    const plan = restoredOwner && previous ? boundPlanEntry(ctx.sessionManager.getBranch(), restoredOwner, previous.goalId) : undefined;
+    return { goal, restore: restoredOwner, plan };
+  };
+
+  const acceptOutcome = (ctx: ExtensionContext, event: OutcomeAcceptedEvent): string => {
+    const saved = event.outcome;
+    const current = getGoal(ctx);
+    if (current && current.goalId === saved.goalId) {
+      if (current.status === "active") return "Goal is running.";
+      if (current.status === "budgetLimited") return "Goal reached its token budget.";
+      return `Goal ${current.status}.`;
+    }
+    if (saved.status !== "active") return `Goal ${saved.status}.`;
+    if (current && current.status !== "complete") return "Goal saved. Another Goal owns execution. Inspect it with /goal.";
+    const reopenedGoal = current?.status === "complete" && current.goalId === event.reopenedGoalId ? current : undefined;
+    if (saved.goalId || (event.reopenedGoalId && !reopenedGoal)) return "Goal saved. Reinvoke its original Goal or workflow to continue.";
+    const objective = saved.objective.trim();
+    if (!canStartGoalFromOutcome(saved, reopenedGoal)) {
+      if (objective.startsWith("/")) return "Goal saved. Reinvoke the original command to continue.";
+      if (preferences.autoStartFromOutcome) return "Goal saved. Auto-start requires completion criteria in goal.doneWhen. Use /goal resume to start it manually.";
+    }
+    if (!preferences.autoStartFromOutcome) return "Goal saved. Use /goal resume to start it.";
+    const prepared = prepareSavedGoal(ctx, objective, reopenedGoal);
+    if (typeof prepared === "string") return `Goal saved. ${prepared}`;
+    if (prepared.restore) recordWorkflow(prepared.restore, prepared.plan);
+    setGoal(prepared.goal, ctx, "runtime", "bind");
+    resetContinuationState(prepared.goal);
+    return "Goal is running.";
   };
 
   const unsubscribeOutcomeAccepted = pi.events.on(OUTCOME_ACCEPTED_EVENT, (value: unknown) => {
     const ctx = currentCtx;
-    const event = value as Partial<OutcomeAcceptedEvent> | null;
-    if (!preferences.autoStartFromOutcome || !ctx || !event ||
+    const event = value as OutcomeAcceptedEvent | null;
+    if (!ctx || typeof event?.outcome?.objective !== "string" ||
         typeof event.sessionId !== "string" || event.sessionId !== ctx.sessionManager.getSessionId()) return;
-    const current = getGoal(ctx);
-    if (current && current.status !== "complete") return;
-    const reopenedGoal = current?.status === "complete" && current.goalId === event.reopenedGoalId ? current : undefined;
-    if (event.reopenedGoalId && !reopenedGoal) return;
-    if (!canStartGoalFromOutcome(event.outcome, reopenedGoal)) return;
-    const prepared = prepareSavedGoal(ctx, event.outcome.objective.trim(), reopenedGoal);
-    if (typeof prepared === "string") return;
-    setGoal(prepared.goal, ctx, "runtime", "bind");
-    if (prepared.restore) recordWorkflow(prepared.restore, true);
-    resetContinuationState(prepared.goal);
+    event.feedback = acceptOutcome(ctx, event);
   });
 
   const inspectGoal = (ctx: ExtensionContext) => {
@@ -1118,8 +1132,8 @@ export default function (pi: ExtensionAPI): void {
       const prepared = prepareSavedGoal(ctx, savedGoal.objective, previous, handoffOwner);
       if (typeof prepared === "string") { warn(prepared); return; }
       const { goal } = prepared;
+      if (prepared.restore) recordWorkflow(prepared.restore, prepared.plan);
       setGoal(action === "pause" ? goalWithStatus(goal, "paused") : goal, ctx, "command", "adopt");
-      if (prepared.restore) recordWorkflow(prepared.restore, true);
       if (action === "resume") queueGoalContinuation(goal, ctx);
     } else if (action === "resume") {
       if (!current) { warn("No saved Goal or unfinished Todo to resume."); return; }
@@ -1240,8 +1254,9 @@ export default function (pi: ExtensionAPI): void {
           notifyGoal(ctx, "No goal is set.", "warning");
           return;
         }
+        const releaseOwner = current.status !== "complete" ? boundWorkflow(current, ctx) : null;
         setGoal(goalWithStatus(current, "complete"), ctx, "command");
-        if (getWorkflow(ctx)) recordWorkflow(null);
+        if (releaseOwner) recordWorkflow(null);
         notifyGoal(ctx, "Goal marked complete.");
         return;
       }
@@ -1314,7 +1329,8 @@ export default function (pi: ExtensionAPI): void {
           details: { ok: true, goal: current },
         };
       }
-      const gated = boundWorkflow(current, ctx);
+      const releaseOwner = boundWorkflow(current, ctx);
+      const gated = current.status === "active" ? releaseOwner : null;
       const verdict = gated ? await completionGate(ctx.sessionManager.getBranch(), gated) : null;
       if (verdict && !verdict.allow) {
         return {
@@ -1326,13 +1342,15 @@ export default function (pi: ExtensionAPI): void {
       if (latest?.goalId !== current.goalId || latest.status !== current.status) {
         return { content: [{ type: "text", text: "Goal changed during the completion check. Read the current Goal." }], details: { ok: false, goal: latest } };
       }
-      if (gated) {
-        const owner = getWorkflow(ctx);
-        if (owner?.name !== gated.name || owner.path !== gated.path) {
-          return { content: [{ type: "text", text: "Workflow changed during the completion check. Read the current Goal." }], details: { ok: false, goal: latest } };
-        }
+      const activeOwner = boundWorkflow(latest, ctx);
+      if (releaseOwner?.name !== activeOwner?.name || releaseOwner?.path !== activeOwner?.path) {
+        return { content: [{ type: "text", text: "Workflow changed during the completion check. Read the current Goal." }], details: { ok: false, goal: latest } };
       }
-      const audit = requestTaskContext(pi, { action: "audit", workflowOwnsPlan: !!gated }, current);
+      const audit = requestTaskContext(pi, "audit", current);
+      if (audit.enabled && !audit.auditHandled) {
+        return { content: [{ type: "text", text: "Harness did not confirm the Todo audit. Update Harness before completing this Goal." }],
+          details: { ok: false, goal: current } };
+      }
       const criteria = audit.doneWhen?.length ? audit.doneWhen : audit.objective ? [audit.objective] : [];
       const evidence = [...input.evidence ?? [], ...audit.evidence ?? []];
       const missing = criteria.filter(criterion => !evidence.some(item => item.criterion === criterion && item.result.trim()));
@@ -1347,7 +1365,7 @@ export default function (pi: ExtensionAPI): void {
       }
       const goal = goalWithStatus(latest, "complete");
       setGoal(goal, ctx, "tool");
-      if (gated) recordWorkflow(null);
+      if (releaseOwner) recordWorkflow(null);
       const warning = verdict?.allow ? verdict.warning : undefined;
       return {
         content: [{ type: "text", text: warning ? `Goal marked complete. ${warning}` : "Goal marked complete." }],
@@ -1431,7 +1449,7 @@ export default function (pi: ExtensionAPI): void {
       const owner = getWorkflow(ctx);
       if (!owner) return { content: [{ type: "text", text: "No workflow owns this session." }], details: { released: false } };
       const goal = getGoal(ctx);
-      const gated = goal ? boundWorkflow(goal, ctx) : null;
+      const gated = goal?.status === "active" ? boundWorkflow(goal, ctx) : null;
       const verdict = gated ? await pauseGate(ctx.sessionManager.getBranch(), gated) : null;
       if (verdict && !verdict.allow) {
         return { content: [{ type: "text", text: verdict.message }], details: { released: false, goalPaused: false } };
