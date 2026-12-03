@@ -2,7 +2,6 @@ import { mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-
 import { windowsProcessStart } from "./runtime/windows-native.ts";
 
 export interface DaemonOwnerIdentity {
@@ -65,6 +64,9 @@ export function inspectDaemonOwner(serverDir: string, lockName = "daemon-owner")
     if (names.length !== 1) return { status: "ambiguous", reason: "Ownership directory is empty or has multiple entries" };
     const owner: Owner = JSON.parse(readFileSync(join(lock, names[0]!), "utf8"));
     validateOwner(owner, names[0]!, lock);
+    if (process.platform === "win32" && alive(owner) && !ownerIdentityVerified(owner)) {
+      return { status: "ambiguous", reason: "Cannot verify the Windows owner creation time" };
+    }
     return { status: alive(owner) ? "live" : "dead", owner };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {

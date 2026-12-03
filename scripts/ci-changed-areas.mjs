@@ -85,6 +85,7 @@ const AREA_PATTERNS = {
     "scripts/sync-runtime-domain.mjs",
     "scripts/verify-windows-managed-artifact.mjs",
     "scripts/verify-windows-runtime-user.ps1",
+    "scripts/verify-windows-runtime-service.mjs",
     "packages/pi-better-server/src/runtime/client.ts",
     "packages/pi-better-server/src/runtime/status-cli.ts",
     "packages/pi-better-server/src/runtime/windows-native.ts",
