@@ -132,7 +132,7 @@ export async function up(cloud, c, existing, { minutes, budget }, save, report, 
     return s;
   } catch (error) {
     // A service rejection with a request ID is distinct from a lost HTTP response.
-    if (!s.instance && error.requestId && /^(InvalidParameter(?:Value)?|UnauthorizedOperation|LimitExceeded|ResourceInsufficient)(\.|$)/.test(error.code)) {
+    if (!s.instance && error.requestId && /^(InvalidParameter(?:Value)?|UnauthorizedOperation|LimitExceeded|ResourceInsufficient|VpcIpIsUsed)(\.|$)/.test(error.code)) {
       save(null);
       throw error;
     }

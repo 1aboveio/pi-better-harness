@@ -84,10 +84,13 @@ test("lost create response recovers by session tag, ambiguous create retains the
   await assert.rejects(f.up(), /lost response/);
   assert.deepEqual(f.counts(), [1, 1, 1]);
 
-  const rejected = fixture();
-  rejected.cloud.create = async () => { throw Object.assign(new Error("no quota"), { requestId: "request", code: "LimitExceeded.InstanceQuota" }); };
-  await assert.rejects(rejected.up(), /no quota/);
-  assert.equal(rejected.journal, null);
+  for (const code of ["LimitExceeded.InstanceQuota", "VpcIpIsUsed"]) {
+    const rejected = fixture();
+    rejected.cloud.create = async () => { throw Object.assign(new Error(code), { requestId: "request", code }); };
+    await assert.rejects(rejected.up(), { message: code });
+    assert.equal(rejected.journal, null);
+    assert.deepEqual(rejected.counts(), [0, 0, 0]);
+  }
 
   const g = fixture();
   g.cloud.create = async () => { throw new Error("connection interrupted"); };
