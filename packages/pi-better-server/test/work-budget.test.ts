@@ -19,20 +19,25 @@ test('pending source state is bounded by live owner kind entity and reports actu
   assert.equal(calls,1);
 });
 
-test('observation owner saturation does not block another owner or critical work behind it', async () => {
+test('observation owner saturation does not block another owner or critical work behind it', { timeout: 5000 }, async () => {
   const budget = createWorkBudget();
   const done: Array<() => void> = [];
+  let queuedStarted!: () => void;
+  const bothQueuedStarted = new Promise<void>(resolve => { queuedStarted = resolve; });
   const first = Array.from({length:4}, (_, i) => budget.scheduleSource('legacy-remote-poll',String(i),
-    () => new Promise<void>(resolve => done.push(resolve)), 'owner-a'));
+    () => new Promise<void>(resolve => {
+      done.push(resolve);
+      if (i >= 2 && done.length === 2) queuedStarted();
+    }), 'owner-a'));
   assert.equal(done.length,2);
   assert.equal(budget.metrics().queuedSources,2);
   assert.equal(await budget.scheduleSource('legacy-handoff','critical',()=>42,'owner-b'),42);
   assert.equal(await budget.scheduleSource('legacy-remote-poll','0',()=>7,'owner-b'),7);
   assert.equal(budget.metrics().queuedSources,2);
-  const keepAlive = setTimeout(()=>{},1000);
+  const keepAlive = setTimeout(()=>{},5000);
   try {
     done.splice(0).forEach(resolve=>resolve());
-    await new Promise(resolve=>setTimeout(resolve,10));
+    await bothQueuedStarted;
     assert.equal(done.length,2);
     done.forEach(resolve=>resolve()); await Promise.all(first);
     assert.equal(budget.metrics().queuedSources,0);

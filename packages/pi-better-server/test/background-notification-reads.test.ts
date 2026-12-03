@@ -117,6 +117,10 @@ test("a symlinked session receives durable updates and retains its legacy origin
     assert.ok(frames.at(-1)?.snapshot.rows.some(row => row.meta.operationId === "linked" && row.meta.terminal));
     const detail = query.handle({ type: "runtime_get_snapshot", scope: { ...scope, id: taskId(1) } }) as WorkSnapshot;
     assert.equal(detail.rows[0]?.meta.operationId, "linked");
+    const other = join(root, "second");
+    mkdirSync(other);
+    store.registerOperation({ operationId: "second-workspace", taskId: taskId(2), launchToken: "second",
+      owner: { ...owner, workspace: other }, observer });
     const deadline = Date.now() + 5000;
     for (;;) {
       const history = query.handle({ type: "runtime_get_snapshot", scope: { ...scope, backgroundHistory: true } }) as WorkSnapshot;
@@ -131,13 +135,11 @@ test("a symlinked session receives durable updates and retains its legacy origin
     const historyScope = {...scope, backgroundHistory:true, limit:1};
     const first = model.snapshot(historyScope);
     assert.ok(first.nextCursor);
-    const other = join(root, "second");
-    mkdirSync(other);
     rmSync(alias); symlinkSync(other, alias, "junction");
     const next = model.snapshot({...historyScope, cursor:first.nextCursor});
     assert.notEqual(next.backgroundIndex.page.resource, first.backgroundIndex.page.resource);
     assert.equal(next.backgroundIndex.page.before, 0);
-    assert.ok(!next.rows.some(row => row.meta.operationId === "linked"));
+    assert.deepEqual(next.rows.map(row => row.meta.operationId), ["second-workspace"]);
     if (process.platform !== "win32") {
       rmSync(alias); symlinkSync(alias, alias);
       await model.reconcile();
