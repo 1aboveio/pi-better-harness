@@ -23,7 +23,7 @@ import { currentSandboxPermissions } from "./permission-policy.ts";
 import { assertWaitToolDependencies, createToolDescriptor } from "./operation-bridge-types.ts";
 import { requestResumeAdmission } from "./worker-waits.ts";
 import { Worker } from "node:worker_threads";
-import { writeFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { existsSync, writeFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import * as PiTui from "@earendil-works/pi-tui";
@@ -3343,10 +3343,17 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             // They deliver deadline steers and keep external monitoring with the coordinator.
             const codemodeArgs = !sandboxEnabled && allow.split(",").includes("codemode") && !requestedExcludes.has("codemode")
                 ? ["--extension", join(selfDir(), "child-codemode.ts")] : [];
-            const extArgs = workerArgs([...resolvedExtArgs, ...trustedExtArgs, ...codemodeArgs,
+            // An isolated worker skips the foreground Harness package. Load just
+            // its model prompt, preserving old continuations' frozen extension list.
+            const harnessRoot = resolution.mode !== "inherit" && workerResolvePath("npm:pi-better-harness");
+            const modelPrompt = harnessRoot && join(harnessRoot, "extensions", "codex-model-prompt", "index.ts");
+            const modelPromptArgs = modelPrompt && existsSync(modelPrompt) &&
+                (!resume?.recipe.extensionArgs || resume.recipe.extensionArgs.includes(modelPrompt))
+                ? ["--extension", modelPrompt] : [];
+            const extArgs = workerArgs([...resolvedExtArgs, ...trustedExtArgs, ...codemodeArgs, ...modelPromptArgs,
                 "--extension", childSteerExtensionPath(), "--extension", join(selfDir(), "child-ownership.ts")]
                 .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value));
-            const baseExtensionArgs = workerArgs([...resolvedExtArgs, ...codemodeArgs,
+            const baseExtensionArgs = workerArgs([...resolvedExtArgs, ...codemodeArgs, ...modelPromptArgs,
                 "--extension", childSteerExtensionPath(), "--extension", join(selfDir(), "child-ownership.ts")]
                 .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value));
             if (resume?.recipe.extensionArgs) {
@@ -3358,7 +3365,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     model: resume.recipe.model, clean, allowNested: sandboxEnabled ? false : allowNested, config: extensionConfig,
                 }) });
                 const referenceArgs = [...extensionArgs(reference, (spec) => reference.paths[spec] ?? workerResolvePath(spec)).args, ...codemodeArgs,
-                    ...(!resume.recipe.baseExtensionArgs ? trustedExtArgs : []),
+                    ...modelPromptArgs, ...(!resume.recipe.baseExtensionArgs ? trustedExtArgs : []),
                     "--extension", childSteerExtensionPath(), "--extension", join(selfDir(), "child-ownership.ts")]
                     .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value);
                 assertContinuationExtensions(resume.prior.id, resume.recipe,

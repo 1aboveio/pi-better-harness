@@ -1,0 +1,2 @@
+# Upstream SHA-256 covers the exact UTF-8 bytes, including whitespace.
+*.md -text -whitespace
