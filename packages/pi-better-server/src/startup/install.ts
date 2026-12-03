@@ -3,7 +3,7 @@ import { posix } from "node:path";
 import { decodeServerArtifact } from "./artifact.ts";
 import { absolutePath, probeRemoteRuntime, shellQuote } from "./runtime.ts";
 import type { RunRemote, ServerArtifact, StagedRuntime } from "./managed-types.ts";
-import { NODE_CHECKSUMS, NODE_EXECUTABLE_CHECKSUMS, validateStaged } from "../../scripts/private-runtime/format.ts";
+import { nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
 
 export interface StageRuntimeOptions {
   run: RunRemote;
@@ -39,6 +39,7 @@ export async function stageRuntime(options: StageRuntimeOptions): Promise<Staged
   const probe = await probeRemoteRuntime(run, { signal, registration: false });
   if (probe.explicitCommand) throw new Error("Runtime staging: explicit PI_SERVER_COMMAND opts out of managed installation");
   if (probe.platform !== artifact.build.platform) throw new Error("Runtime staging: artifact platform does not match target");
+  const distribution = nodeDistribution(probe.platform);
   const root = posix.normalize(absolutePath(options.installRoot ?? `${probe.home}/.pi-better-server/managed`, "installRoot"));
   if (root === "/" || root.split("/").includes("node_modules")) throw new Error("Runtime staging: releases must be outside node_modules");
   const owner = randomUUID();
@@ -119,7 +120,7 @@ done
 mkdir -p ${q(`${work}/node/bin`)}
 cp ${q(cachedNode)} ${q(node)}
 if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum ${q(node)} | cut -d ' ' -f 1); else actual=$(shasum -a 256 ${q(node)} | cut -d ' ' -f 1); fi
-[ "$actual" = ${q(NODE_EXECUTABLE_CHECKSUMS[probe.platform])} ] || { echo 'Node executable integrity mismatch' >&2; exit 1; }
+[ "$actual" = ${q(distribution.executableSha256)} ] || { echo 'Node executable integrity mismatch' >&2; exit 1; }
 printf 'reuse\\n'`, undefined, 120_000);
     const cachedState = cached.stdout.trim();
     if (cachedState !== "reuse" && cachedState !== "absent") throw new Error("Runtime staging: unexpected cache probe result");
@@ -129,9 +130,7 @@ printf 'reuse\\n'`, undefined, 120_000);
       if (options.offline) throw new Error(`Offline cache miss: pinned Node ${artifact.build.nodeVersion} and runtime ${artifact.build.contentId} are not cached at ${finalRoot}; connect once to install them`);
       onProgress?.("node-download");
       signal?.throwIfAborted();
-      const archive = `node-v${artifact.build.nodeVersion}-${probe.platform}`;
-      const url = `https://nodejs.org/dist/v${artifact.build.nodeVersion}/${archive}.tar.gz`;
-      const sha = NODE_CHECKSUMS[probe.platform];
+      const { url, archiveSha256: sha } = distribution;
       const tar = `${work}/node.tar.gz`;
       const remote = await run(`curl -q --fail --silent --show-error --location --proto '=https' --connect-timeout 10 --max-time 120 ${q(url)} -o ${q(tar)}`, undefined, 125_000);
       signal?.throwIfAborted();
@@ -139,7 +138,7 @@ printf 'reuse\\n'`, undefined, 120_000);
         onProgress?.("node-upload");
         await checked(`cat > ${q(tar)}`, await download(url, `sha256-${sha}`, signal), 120_000);
       }
-      await checked(`set -eu; if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum ${q(tar)} | cut -d ' ' -f 1); else actual=$(shasum -a 256 ${q(tar)} | cut -d ' ' -f 1); fi; [ "$actual" = ${q(sha)} ] || { echo 'Node archive integrity mismatch' >&2; exit 1; }; tar -xzf ${q(tar)} -C ${q(work)}; mv ${q(`${work}/${archive}`)} ${q(`${work}/node`)}; rm ${q(tar)}`, undefined, 120_000);
+      await checked(`set -eu; if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum ${q(tar)} | cut -d ' ' -f 1); else actual=$(shasum -a 256 ${q(tar)} | cut -d ' ' -f 1); fi; [ "$actual" = ${q(sha)} ] || { echo 'Node archive integrity mismatch' >&2; exit 1; }; tar -xzf ${q(tar)} -C ${q(work)}; mv ${q(`${work}/${distribution.directory}`)} ${q(`${work}/node`)}; rm ${q(tar)}`, undefined, 120_000);
     }
     const invoke = (mode: "online" | "offline" | "reuse-only") => `env -i HOME=${q(`${work}/home`)} PATH=${q(`${work}/node/bin:/usr/bin:/bin`)} ${q(node)} ${q(`${work}/installer.ts`)} ${q(work)} ${q(root)} ${q(archiveDigest ?? artifact.sha256)} ${mode} ${q(artifact.build.contentId)}`;
     if (!reuse) onProgress?.("dependencies");
