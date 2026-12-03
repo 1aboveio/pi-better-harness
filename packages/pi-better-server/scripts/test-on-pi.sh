@@ -17,7 +17,7 @@ node "$ROOT_DIR/scripts/sync-shared-ssh-core.mjs"
 node "$ROOT_DIR/scripts/sync-runtime-client.mjs"
 
 rm -rf "$PREFIX"
-mkdir -p "$PREFIX/packages/pi-better-server" "$PREFIX/scripts"
+mkdir -p "$PREFIX/packages/pi-better-server" "$PREFIX/scripts/test-support"
 printf '{ "name": "pi-compat", "private": true }\n' > "$PREFIX/package.json"
 (
   cd "$PREFIX"
@@ -46,6 +46,7 @@ NODE
 )
 
 cp "$ROOT_DIR/scripts/isolate-registry.mjs" "$PREFIX/scripts/"
+cp "$ROOT_DIR/scripts/test-support/remove-owned-fixture.mjs" "$PREFIX/scripts/test-support/"
 cp -R "$PKG_DIR/bin" "$PKG_DIR/runtime-artifacts" "$PKG_DIR/src" "$PKG_DIR/test" "$PKG_DIR/scripts" "$PKG_DIR/package.json" "$PKG_DIR/tsconfig.json" "$PREFIX/packages/pi-better-server/"
 [ -d "$PKG_DIR/codex-plugin" ] && cp -R "$PKG_DIR/codex-plugin" "$PREFIX/packages/pi-better-server/"
 # Activity and permission regressions load the real sibling providers against this SDK.
