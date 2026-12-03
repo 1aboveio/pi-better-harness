@@ -82,6 +82,8 @@ test("Windows checks follow their packages, shared sources and generation script
     "scripts/fixtures/subagent-console.mjs",
     "scripts/verify-windows-managed-artifact.mjs",
     "scripts/verify-windows-runtime-user.ps1",
+    "scripts/verify-windows-runtime-service.mjs",
+    "scripts/verify-windows-vm.ps1",
   ]) {
     assert.equal(selectAreas([path]).windows, false, path);
   }

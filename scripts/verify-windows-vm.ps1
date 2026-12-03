@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $Results,
-    [string] $Packs
+    [string] $Packs,
+    [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')][string] $RegistryVersion
 )
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -10,6 +11,9 @@ if ($identity.Name -ne "$env:COMPUTERNAME\Pi Product Test" -or $identity.Groups.
 }
 if (!$Packs) { $Packs = Join-Path $PSScriptRoot "../runtime-packs" }
 $env:WINVM_PACKS = (Resolve-Path -LiteralPath $Packs).Path
+if ($RegistryVersion -and !(Test-Path -LiteralPath "$env:WINVM_PACKS/pi-better-harness-$RegistryVersion.tgz" -PathType Leaf)) {
+    throw "The synced Harness tarball must match registry version $RegistryVersion."
+}
 # A fresh directory prevents an old peer acknowledgment from satisfying this run.
 $env:WINVM_RESULTS = (New-Item -ItemType Directory -Path $Results).FullName
 New-Item -ItemType Directory -Path "$Results/exchange" | Out-Null
@@ -27,7 +31,12 @@ try {
     ) | Set-Content -LiteralPath "$Results/environment.log"
     & cmd.exe /d /c 'node scripts\verify-windows-managed-artifact.mjs "%WINVM_PACKS%" "%WINVM_RESULTS%\exchange" > "%WINVM_RESULTS%\service.log" 2>&1'
     $service = $LASTEXITCODE
-    & cmd.exe /d /c 'node scripts\verify-windows-product.mjs "%WINVM_PACKS%" > "%WINVM_RESULTS%\product.log" 2>&1'
+    if ($RegistryVersion) {
+        $env:WINVM_VERSION = $RegistryVersion
+        & cmd.exe /d /c 'node scripts\verify-windows-product.mjs --registry "%WINVM_VERSION%" > "%WINVM_RESULTS%\product.log" 2>&1'
+    } else {
+        & cmd.exe /d /c 'node scripts\verify-windows-product.mjs "%WINVM_PACKS%" > "%WINVM_RESULTS%\product.log" 2>&1'
+    }
     $product = $LASTEXITCODE
     "service=$service product=$product" | Tee-Object -FilePath "$Results/result.txt"
     if ($service -ne 0 -or $product -ne 0) { throw "Windows acceptance failed. See $Results." }

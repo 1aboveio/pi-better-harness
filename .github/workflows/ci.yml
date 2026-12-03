@@ -161,8 +161,7 @@ jobs:
   windows-verify:
     name: windows-verify
     needs: changes
-    # Always runs so this required name keeps reporting; an empty selector
-    # output means "prove everything".
+    # Keep the required check reporting. Run the native checks if the selector has no result.
     if: always()
     runs-on: windows-latest
     timeout-minutes: 10

@@ -111,15 +111,9 @@ for file in environment.log service.log product.log result.txt; do
 done
 ```
 
-Record the candidate commit, four hashes, Windows version, desktop observations, test outcomes and verified cleanup in the PR or release issue. After publishing, use the same desktop to test the normal registry installation. Set `$version` to the published Harness version and use the Node that winvm installed.
+Record the candidate commit, four hashes, Windows version, desktop observations, test outcomes and verified cleanup in the PR or release issue. After publishing, collect each of the four published versions with `npm pack <name>@<version>` in a fresh directory and sync them with `--packs`. Repeat the peer and desktop commands with a fresh result directory, adding `-RegistryVersion <published Harness version>` to the desktop command. The service suite checks the published tarballs. The product suite installs Harness by version alongside its host SDK and lets npm resolve the product dependencies. Pull the four new logs.
 
-```powershell
-Set-Location C:\winvm-work\source
-$env:Path = "C:\Program Files\PiWinVM\node-v22.23.5-win-x64;C:\Program Files\PiWinVM\git\cmd;$env:Path"
-node scripts/verify-windows-product.mjs --registry $version
-```
-
-The registry run installs Harness by version alongside its host SDK. npm resolves the product dependencies. Save and pull the registry output when the package is available. After each acceptance session, run the following commands from the operator checkout and verify the reported cleanup.
+After each acceptance session, run the following commands from the operator checkout and verify the reported cleanup.
 
 ```sh
 npm run winvm -- down
