@@ -21,7 +21,6 @@ import { registerAssignmentAttempt, commitAssignmentTerminal, readOutcome, recei
 import { currentSandboxPermissions } from "./permission-policy.domain.mjs";
 import { assertWaitToolDependencies, createToolDescriptor } from "./operation-bridge-types.domain.mjs";
 import { requestResumeAdmission } from "./worker-waits.domain.mjs";
-import { execSync } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { writeFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
@@ -34,7 +33,7 @@ import { formatNavigatorHealthFacts } from "./health-surface.mjs";
 import { matchesKey, Key, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { disposeBackgroundWorkNavigator, ensureBackgroundWorkNavigator, isNavigatorUiAvailable, refreshBackgroundWorkNavigator, registerBackgroundWorkProvider, observeNavigatorLaunch, renderRegisteredWorkDetail, } from "./shared-navigator.domain.mjs";
-import { spawnDetached } from "./spawn.domain.mjs";
+import { childRuntimeCommand, spawnDetached } from "./spawn.domain.mjs";
 import { parseRun, parseRunForLifecycle, resetParseRunCursor } from "./parse.domain.mjs";
 import { finalizeRun as finalizeRunCore, reconcileInterruptedRun } from "./finalization.domain.mjs";
 import { completeOwnedExit } from "./owned-exit.domain.mjs";
@@ -2029,19 +2028,6 @@ function ensureNavigator(ctx, owner) {
     }
     catch { /* ignore */ }
 }
-/** Resolve the pi binary once per session. */
-let cachedPi;
-function resolvePiBinary() {
-    if (cachedPi !== undefined)
-        return cachedPi;
-    try {
-        cachedPi = execSync("which pi", { encoding: "utf-8", timeout: 3000 }).trim();
-    }
-    catch {
-        cachedPi = "pi";
-    }
-    return cachedPi;
-}
 function forgetRunCaches(id) {
     spendCache.delete(id);
     healthLogCache.delete(id);
@@ -3397,7 +3383,7 @@ export default function (pi, managed) {
             }
             const currentCommand = taskRuntime ? { file: taskRuntime.file, fileArgs: [...taskRuntime.fileArgs, ...args] }
                 : managed ? managed.workerCommand(args)
-                    : { file: process.execPath, fileArgs: [join(selfDir(), "child-runtime.mjs"), resolvePiBinary(), ...args] };
+                    : childRuntimeCommand(selfDir(), args, PiCodingAgent.getPackageDir);
             const cmd = continuationRuntime?.command(currentCommand) ?? currentCommand;
             const sandboxDir = taskRuntime ? requestedSandboxDir : undefined;
             // Reservations prevent competing admissions, but do not grandfather

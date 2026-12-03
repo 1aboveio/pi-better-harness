@@ -40,6 +40,16 @@ test("a background-task edit adds sandbox, windows and extensions", () => {
   ]);
 });
 
+test("Windows exercises installed subagent launchers when their source, packaging or fixture changes", () => {
+  for (const path of [
+    "packages/pi-better-subagents/index.ts", "packages/pi-better-subagents/spawn.ts",
+    "packages/pi-better-subagents/child-runtime.mjs", "packages/pi-better-harness/extensions/subagents/index.ts",
+    "packages/pi-better-server/src/runtime/domain/subagents/spawn.domain.mjs",
+    "packages/pi-better-server/test/support/subagent-offline-model.ts", "scripts/smoke-subagent-bootstrap.mjs",
+    "scripts/stage-harness-dependencies.mjs", "scripts/sync-runtime-domain.mjs", "scripts/sync-runtime-client.mjs",
+  ]) assert.equal(selectAreas([path]).windows, true, path);
+});
+
 test("resource measurements follow their runtime, fixtures and packaging inputs", () => {
   for (const path of [
     "packages/pi-better-server/src/runtime/work-client.mjs",

@@ -31,7 +31,9 @@ function packPackage(packageDir, stagingDir, ignoreScripts) {
   const args = ["pack", "--dry-run=false", "--json", "--pack-destination", stagingDir];
   if (ignoreScripts) args.push("--ignore-scripts");
   args.push(packageDir);
-  const packOutput = execFileSync("npm", args, {
+  // npm supplies its JS entry point during prepack, including on Windows where npm.cmd needs a shell.
+  const npmCli = process.env.npm_execpath;
+  const packOutput = execFileSync(npmCli ? process.execPath : "npm", npmCli ? [npmCli, ...args] : args, {
     cwd: root,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "inherit"],

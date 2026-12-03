@@ -185,6 +185,19 @@ jobs:
         id: install
         run: npm ci
 
+      - name: Launch the npm-installed subagent bootstrap on Windows
+        if: env.AFFECTED == 'true'
+        timeout-minutes: 6
+        run: |
+          $install = Join-Path $env:RUNNER_TEMP 'Pi bootstrap install'
+          New-Item -ItemType Directory -Force -Path $install | Out-Null
+          npm pack -w pi-better-harness --pack-destination "$install" --silent
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tarball = (Get-Item "$install/pi-better-harness-*.tgz").FullName
+          npm install --prefix "$install" --no-audit --no-fund "$tarball" '@earendil-works/pi-coding-agent@1.7.0' '@earendil-works/pi-ai@1.7.0' '@earendil-works/pi-tui@1.7.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --import tsx scripts/smoke-subagent-bootstrap.mjs "$install"
+
       # Existing SSH fixtures use /tmp; native Windows resolves it on this drive.
       - name: Prepare SSH fixtures and report native OpenSSH
         if: env.AFFECTED == 'true'
