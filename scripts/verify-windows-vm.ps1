@@ -1,13 +1,14 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $Results,
-    [string] $Packs = "$PSScriptRoot/../runtime-packs"
+    [string] $Packs
 )
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ($identity.Name -ne "$env:COMPUTERNAME\Pi Product Test" -or $identity.Groups.Value -contains 'S-1-5-32-544' -or (Get-Process -Id $PID).SessionId -eq 0) {
     throw 'Sign in to the Windows desktop as the ordinary Pi Product Test user.'
 }
+if (!$Packs) { $Packs = Join-Path $PSScriptRoot "../runtime-packs" }
 $env:WINVM_PACKS = (Resolve-Path -LiteralPath $Packs).Path
 # A fresh directory prevents an old peer acknowledgment from satisfying this run.
 $env:WINVM_RESULTS = (New-Item -ItemType Directory -Path $Results).FullName
