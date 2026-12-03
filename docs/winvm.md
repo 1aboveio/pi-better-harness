@@ -100,7 +100,7 @@ In PowerShell on the signed-in Windows desktop run the following command.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\winvm-work\source\scripts\verify-windows-vm.ps1 -Results "$env:PUBLIC\Pi VM acceptance\candidate-1"
 ```
 
-The desktop command records the OS, session, tools and package hashes. It checks cold and offline staging, two-client reconnection and shutdown, the installed bootstrap and SDK CLI, and the public Git Bash task lifecycle. It verifies visibility with a real control window, checks stop and log retrieval, then reads the same receipt after a clean install and after upgrading the previous registry version.
+The desktop command records the OS, session, tools and package hashes. It checks cold and offline staging, two-client reconnection and shutdown, the installed bootstrap and SDK CLI, and the public Git Bash task lifecycle. It verifies visibility with a real control window, checks stop and log retrieval, then reads the same receipt after a clean install and after upgrading from Harness 0.63.6, the last registry release before Windows support.
 
 After the desktop command exits, copy its four logs into the synced workspace and pull them. Preserve any failing logs before syncing again. `result.txt` reports the exit codes of both suites.
 

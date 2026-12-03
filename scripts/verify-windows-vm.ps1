@@ -15,7 +15,8 @@ if ($RegistryVersion -and !(Test-Path -LiteralPath "$env:WINVM_PACKS/pi-better-h
     throw "The synced Harness tarball must match registry version $RegistryVersion."
 }
 # A fresh directory prevents an old peer acknowledgment from satisfying this run.
-$env:WINVM_RESULTS = (New-Item -ItemType Directory -Path $Results).FullName
+$Results = (New-Item -ItemType Directory -Path $Results).FullName
+$env:WINVM_RESULTS = $Results
 New-Item -ItemType Directory -Path "$Results/exchange" | Out-Null
 $env:Path = "C:\Program Files\PiWinVM\node-v22.23.5-win-x64;C:\Program Files\PiWinVM\git\cmd;$env:Path"
 Push-Location -LiteralPath "$PSScriptRoot/.."
