@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync, gunzipSync } from "node:zlib";
 import type { ServerArtifact, ServerBuild, RuntimePlatform, StagedRuntime } from "./managed-types.ts";
-import { digest, stable, validateBuild, validatePayload, validateStaged, type ArtifactPayload } from "../../scripts/private-runtime/format.ts";
+import { PINNED_NODE_VERSION, digest, stable, validateBuild, validatePayload, validateStaged, type ArtifactPayload } from "../../scripts/private-runtime/format.ts";
 
 export const ownPackageDir = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -37,7 +37,7 @@ export function createServerArtifact(options: { platform: RuntimePlatform; packa
   files.sort((a, b) => a.path.localeCompare(b.path, "en"));
   const identity = {
     format: 1 as const, sourceDigest: digest(stable(files)), piSdkVersion: lock.packages[""].dependencies["@earendil-works/pi-coding-agent"],
-    nodeVersion: "24.14.1", platform: options.platform, dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
+    nodeVersion: PINNED_NODE_VERSION, platform: options.platform, dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
   };
   const build: ServerBuild = { ...identity, contentId: digest(stable(identity)) };
   const payload = { format: 1 as const, build, files };
