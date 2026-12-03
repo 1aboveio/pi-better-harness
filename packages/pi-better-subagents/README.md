@@ -174,6 +174,7 @@ Use this package for independent coding, review, research, or verification work 
 |-------------|---------|
 | Pi | Required for worker execution through this extension; not for standalone catalog planning |
 | Install method | `pi install npm:pi-better-subagents` |
+| Managed subagent execution | macOS and Linux on x64 or arm64. Native Windows is unsupported in this release. [Windows support status (#917)](https://github.com/1aboveio/pi-better-harness/issues/917) |
 | macOS sandboxing | Supported when enabled |
 | Linux sandboxing | Requires usable `bubblewrap` when enabled |
 | Development runtime | Node.js 22+ |

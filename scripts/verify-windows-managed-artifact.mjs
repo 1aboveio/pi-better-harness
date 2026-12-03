@@ -44,7 +44,12 @@ try {
     assert.throws(() => decodeServerArtifact({ ...manifest, bytes: damaged }), /compressed integrity mismatch/);
 
     const { ensureRuntime } = await import(pathToFileURL(join(client, "src/runtime/client.mjs")));
-    await assert.rejects(ensureRuntime({ agentDir: staging }), /native Windows managed-service installation/);
+    await assert.rejects(ensureRuntime({ agentDir: staging }), error => {
+      assert.match(error.message, /does not support managed Subagents and Background Tasks on win32-x64/);
+      assert.ok(error.message.includes("https://github.com/1aboveio/pi-better-harness/issues/917"));
+      assert.doesNotMatch(error.message, /reinstall/i);
+      return true;
+    });
   }
 
   const format = join(modules, consumers[0], "runtime-client/scripts/private-runtime/format.mjs");
