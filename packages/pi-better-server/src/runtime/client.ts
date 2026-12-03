@@ -7,10 +7,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { stageRuntime } from "../startup/install.ts";
 import { inspectDaemonOwner } from "../daemon-owner.ts";
-import type { RunRemote, ServerArtifact } from "../startup/managed-types.ts";
+import { decodeServerArtifact } from "../startup/artifact.ts";
+import type { RunRemote, RuntimePlatform, ServerArtifact } from "../startup/managed-types.ts";
 import { runtimeRoot } from "./root.ts";
 import { socketPathFor } from "./socket.ts";
 export { WorkClient } from "./work-client.mjs";
+
+// End-to-end release support. Building an artifact for a new target does not enable it here.
+const releasedManagedPlatforms: readonly string[] = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"] satisfies RuntimePlatform[];
 
 export interface RuntimeOptions {
   agentDir: string;
@@ -74,17 +78,21 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   const timeoutMs = options.timeoutMs ?? 15000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) throw new Error("Runtime timeout must be from 1 to 120000 ms");
   const platform = `${process.platform}-${process.arch}`;
+  if (!releasedManagedPlatforms.includes(platform)) {
+    const tracking = process.platform === "win32" ? " Track native Windows support at https://github.com/1aboveio/pi-better-harness/issues/917" : "";
+    throw new Error(`runtime-unavailable: this release does not support managed Subagents and Background Tasks on ${platform}. `
+      + `Use a supported host (${releasedManagedPlatforms.join(", ")}).${tracking}`);
+  }
   const directory = fileURLToPath(new URL("../../artifacts/", import.meta.url));
   let artifact: ServerArtifact;
   try {
     const manifest = JSON.parse(readFileSync(join(directory, `${platform}.json`), "utf8"));
     const archive = createRequire(import.meta.url).resolve(`pi-better-server/runtime-artifacts/${platform}.gz`);
     artifact = { ...manifest, bytes: readFileSync(archive) };
-  } catch (error) { throw new Error(`runtime-unavailable: cannot read pinned artifact for ${platform}; reinstall the standalone package. ${String(error)}`); }
-  const { decodeServerArtifact } = await import("../startup/artifact.ts");
-  decodeServerArtifact(artifact);
-  if (process.platform === "win32") {
-    throw new Error("runtime-unavailable: native Windows managed-service installation is not available yet. Run Pi on a supported Linux or macOS host.");
+    decodeServerArtifact(artifact);
+    if (artifact.build.platform !== platform) throw new Error(`Artifact targets ${artifact.build.platform}, expected ${platform}`);
+  } catch (error) {
+    throw new Error(`runtime-unavailable: invalid managed runtime installation for ${platform}. Reinstall the task package and its pinned pi-better-server dependency together. ${String(error)}`, { cause: error });
   }
   const root = runtimeRoot(options.agentDir, options.serverDir ?? join(options.agentDir, "server"));
   const socketPath = socketPathFor(root.serverDir);
