@@ -53,3 +53,5 @@ LaunchRecipe 保存子会话使用的 managed release 路径。server 更新后�
 恢复只接受同一安装目录下的已发布 release，并要求双方使用 v1 协议且 Node、SDK、平台一致。worker admission、policy 或 bridge 的不兼容变更必须提升协议版本。版本缺失、路径重定向或不兼容时，在启动前报告恢复受阻；不自动切换实现，也不自动创建替代会话。自定义扩展变更仍受原有一致性检查约束。
 
 现有安装器保留已发布 release，只删除本次安装的 staging。将来增加 release 清理时，必须把运行中、等待中及仍可恢复的 LaunchRecipe 引用纳入回收条件。保留版本文件不创建进程，也不阻止 server 空闲退出。
+
+Local staging uses the host Node process to verify the selected artifact and the official Node distribution. It invokes the system archive extractor by absolute path and starts the verified private Node with an argument array. On Windows x64 it reads the official ZIP and stages under the current user's profile. The same private installer checks the locked SDK, verifies an isolated server import and publishes the content-addressed release under the existing build lock. SSH staging retains its remote transport. Installed artifacts and end-to-end platform support have separate acceptance checks.

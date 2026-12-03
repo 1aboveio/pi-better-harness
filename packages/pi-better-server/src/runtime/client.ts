@@ -5,10 +5,10 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { stageRuntime } from "../startup/install.ts";
+import { stageLocalRuntime } from "../startup/stage-local.ts";
 import { inspectDaemonOwner } from "../daemon-owner.ts";
 import { decodeServerArtifact } from "../startup/artifact.ts";
-import type { RunRemote, RuntimePlatform, ServerArtifact } from "../startup/managed-types.ts";
+import type { RuntimePlatform, ServerArtifact } from "../startup/managed-types.ts";
 import { runtimeRoot } from "./root.ts";
 import { socketPathFor } from "./socket.ts";
 export { WorkClient } from "./work-client.mjs";
@@ -62,17 +62,6 @@ export async function runtimeStatus(socketPath: string, agentDir: string, artifa
   });
 }
 
-export const runLocal: RunRemote = (command, input, timeoutMs) => new Promise((resolve, reject) => {
-  const child = spawn("/bin/sh", ["-c", command], { stdio: "pipe", timeout: timeoutMs });
-  let stdout = "", stderr = "";
-  child.stdout.on("data", chunk => { stdout += chunk; });
-  child.stderr.on("data", chunk => { stderr += chunk; });
-  child.on("error", reject);
-  child.stdin.on("error", () => undefined);
-  child.on("close", (exitCode, signal) => resolve({ stdout, stderr, exitCode, timedOut: signal === "SIGTERM" }));
-  child.stdin.end(input);
-});
-
 export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   options.signal?.throwIfAborted();
   const timeoutMs = options.timeoutMs ?? 15000;
@@ -104,7 +93,7 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   const recovered = await waitForRuntimeOwner(root.serverDir, query, timeoutMs, options.signal);
   if (recovered !== undefined) return recovered;
   let runtime;
-  try { runtime = await stageRuntime({ run: runLocal, artifact, installRoot: options.installRoot ?? join(root.agentDir, "managed-runtime"), signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
+  try { runtime = await stageLocalRuntime({ artifact, installRoot: options.installRoot ?? join(root.agentDir, "managed-runtime"), signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
   catch (error) { throw new Error(`runtime-unavailable: ${String(error)}. Connect to the network to cache the pinned runtime, or repair the reported corrupt cache; no fallback manager was started.`); }
   options.signal?.throwIfAborted();
   const fd = openSync(join(root.serverDir, "daemon.log"), "a", 0o600);

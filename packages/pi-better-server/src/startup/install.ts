@@ -14,7 +14,7 @@ export interface StageRuntimeOptions {
   offline?: boolean;
 }
 
-async function download(url: string, integrity: string, signal?: AbortSignal): Promise<Buffer> {
+export async function download(url: string, integrity: string, signal?: AbortSignal): Promise<Buffer> {
   const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000), redirect: "error" });
   if (!response.ok || !response.body) throw new Error(`Runtime download: HTTP ${response.status} for ${url}`);
   const parts: Buffer[] = [];

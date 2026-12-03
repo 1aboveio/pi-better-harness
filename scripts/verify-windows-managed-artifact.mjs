@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -12,7 +12,12 @@ const packs = resolve(process.argv[2]);
 const readJson = path => JSON.parse(readFileSync(path, "utf8"));
 const pins = readJson(new URL("../packages/pi-better-harness/package.json", import.meta.url)).dependencies;
 const consumers = ["pi-better-subagents", "pi-better-background-tasks"];
-const staging = mkdtempSync(join(tmpdir(), "pi Windows runtime "));
+const profile = userInfo();
+assert.match(profile.homedir, /Pi Runtime Test/i);
+const groups = execFileSync("whoami.exe", ["/groups", "/fo", "csv"], { encoding: "utf8" });
+assert.doesNotMatch(groups, /S-1-5-32-544/);
+console.log(`Verifying installed packages as ordinary user ${profile.username} under ${profile.homedir}`);
+const staging = mkdtempSync(join(profile.homedir, "pi Windows runtime "));
 
 try {
   const modules = join(staging, "node_modules");
@@ -52,21 +57,42 @@ try {
     });
   }
 
-  const format = join(modules, consumers[0], "runtime-client/scripts/private-runtime/format.mjs");
-  const { digest, nodeDistribution, PINNED_NODE_VERSION } = await import(pathToFileURL(format));
-  const distribution = nodeDistribution(platform);
-  const response = await fetch(distribution.url, { signal: AbortSignal.timeout(120_000) });
-  assert.equal(response.status, 200);
-  const zip = Buffer.from(await response.arrayBuffer());
-  assert.equal(digest(zip), distribution.archiveSha256);
-  const archive = join(staging, "node.zip");
-  writeFileSync(archive, zip);
-  execFileSync("tar.exe", ["-xf", archive, distribution.executable], { cwd: staging });
-  const node = join(staging, distribution.executable);
-  assert.equal(digest(readFileSync(node)), distribution.executableSha256);
-  const version = execFileSync(node, ["--version"], { encoding: "utf8" }).trim();
-  assert.equal(version, `v${PINNED_NODE_VERSION}`);
-  console.log(`Verified Node ZIP and node.exe checksums. node.exe --version returned ${version}.`);
+  const client = join(modules, consumers[0], "runtime-client");
+  const manifest = readJson(join(client, "artifacts", platform + ".json"));
+  const artifact = { ...manifest, bytes: readFileSync(join(modules, "pi-better-server", "runtime-artifacts", platform + ".gz")) };
+  const { stageLocalRuntime } = await import(pathToFileURL(join(client, "src/startup/stage-local.mjs")));
+  const { nodeDistribution, digest } = await import(pathToFileURL(join(client, "scripts/private-runtime/format.mjs")));
+  const installRoot = join(staging, "managed runtime");
+  const options = { artifact, installRoot };
+  await assert.rejects(stageLocalRuntime({ ...options, offline: true }), /Offline cache miss/);
+  const runtime = await stageLocalRuntime({ ...options, onProgress: stage => console.log(stage) });
+  assert.equal(digest(readFileSync(runtime.node)), nodeDistribution(platform).executableSha256);
+  const version = execFileSync(runtime.node, ["--version"], { encoding: "utf8" }).trim();
+  assert.equal(version, "v" + manifest.build.nodeVersion);
+  assert.deepEqual(readJson(runtime.manifestPath), runtime);
+  const cached = { ...options, offline: true };
+  const [first, second] = await Promise.all([stageLocalRuntime(cached), stageLocalRuntime(cached)]);
+  assert.deepEqual(first, runtime);
+  assert.deepEqual(second, runtime);
+
+  const locked = join(installRoot, "locks", manifest.build.contentId);
+  mkdirSync(locked);
+  const controller = new AbortController();
+  await assert.rejects(stageLocalRuntime({ ...cached, signal: controller.signal, onProgress(stage) {
+    if (stage === "verifying") setTimeout(() => controller.abort(), 500);
+  } }), { name: "AbortError" });
+  assert.deepEqual(readdirSync(join(installRoot, "locks")), [manifest.build.contentId]);
+  assert.deepEqual(readdirSync(installRoot).filter(name => name.startsWith(".stage-")), []);
+  rmSync(locked, { recursive: true });
+  const linked = join(staging, "junction");
+  symlinkSync(installRoot, linked, "junction");
+  await assert.rejects(stageLocalRuntime({ ...cached, installRoot: linked }), /unsafe directory/);
+  assert.equal(execFileSync(runtime.node, ["--version"], { encoding: "utf8" }).trim(), version);
+  const archive = join(runtime.root, "artifact.gz");
+  chmodSync(archive, 0o600);
+  writeFileSync(archive, "damaged");
+  await assert.rejects(stageLocalRuntime(cached));
+  console.log(`Verified ${runtime.node} ${version}, isolated SDK/server import, concurrent offline reuse, cancellation, junction and cache integrity checks.`);
 } finally {
   rmSync(staging, { recursive: true, force: true });
 }
