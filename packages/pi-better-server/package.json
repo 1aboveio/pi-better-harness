@@ -1,22 +1,27 @@
 {
   "name": "pi-better-server",
-  "version": "0.8.3",
+  "version": "0.11.5",
   "description": "Daemon that hosts Pi agent sessions behind a local Unix socket with session-addressed Pi RPC.",
   "license": "MIT",
   "type": "module",
   "main": "src/index.ts",
   "bin": {
     "pi-better-server": "src/cli.ts",
-    "pi-remote": "src/remote-cli.ts"
+    "pi-better-server-install": "scripts/install-local.mjs",
+    "pi-remote": "bin/pi-remote.mjs"
   },
   "files": [
+    "bin",
+    "runtime-artifacts",
     "src",
+    "dist/install.mjs",
     "!src/shared-ssh-core/test-support/**",
     "scripts",
     "codex-plugin",
     "README.md"
   ],
   "keywords": [
+    "pi-package",
     "pi",
     "daemon",
     "rpc"
@@ -41,7 +46,9 @@
   },
   "scripts": {
     "pretest": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-domain.mjs",
-    "prepack": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-domain.mjs",
+    "build:installer": "esbuild src/startup/install-local.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/install.mjs",
+    "prepack": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-client.mjs && npm run build:installer",
+    "postinstall": "node scripts/install-local.mjs --postinstall",
     "test": "node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=4 test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "verify": "npm run typecheck && npm test"
@@ -54,7 +61,7 @@
     "@earendil-works/pi-ai": "^0.82.0",
     "@earendil-works/pi-coding-agent": "^0.82.0",
     "@types/node": "^25.0.0",
-    "tsx": "^4.22.3",
+    "esbuild": "~0.28.0",
     "typebox": "1.3.27",
     "typescript": "^6.0.0"
   },
@@ -66,8 +73,10 @@
   },
   "dependencies": {
     "proper-lockfile": "^4.1.2",
+    "semver": "7.8.5",
     "shell-quote": "1.12.0",
     "smol-toml": "1.9.0",
+    "tsx": "^4.22.3",
     "yaml": "^2.9.1"
   }
 }

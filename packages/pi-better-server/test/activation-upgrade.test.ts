@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
+import { acquireMutationStore } from "../src/runtime/mutation-store.ts";
 import { DaemonClient } from "../src/client.ts";
 import { inspectDaemonOwner } from "../src/daemon-owner.ts";
 import { hasActivationReservations, readActivationJournal } from "../src/startup/activation.ts";
@@ -143,6 +144,68 @@ test("managed CLI retires a stale legacy activation after owner exit and preserv
   assert.equal(reservations(env).length, 0);
 });
 
+test("installed candidate supersedes an unreserved cancelled preparation on a verified live daemon", { timeout: 45_000 }, async t => {
+  const env = fixture(t);
+  const serving = staged(env, "serving"), cancelled = staged(env, "cancelled"), installed = staged(env, "installed");
+  const initial = await activate(env, serving, "initial");
+  const previous = inspectDaemonOwner(env.serverDir);
+  assert.ok(previous.status === "live");
+  const path = join(env.serverDir, "activation.json");
+  writeFileSync(path, JSON.stringify({ version: 1, phase: "prepared", operationId: "cancelled", serverDir: env.serverDir,
+    agentDir: env.agentDir, previousOwner: previous.owner, previousBuild: serving.build, previousRuntime: serving,
+    runtime: cancelled, desiredBuild: cancelled.build, emptyNamespace: false, reason: "Activation cancelled before stop commitment" }));
+  const outcome = await activate(env, installed, "replace-cancelled");
+  assert.notEqual(outcome.code, "activation-conflict");
+  const next = await successor(t, env, installed);
+  assert.equal(next.client.server!.build!.contentId, installed.build.contentId);
+  assert.notEqual(next.client.server!.instanceId, initial.readiness.hello.instanceId);
+});
+
+test("local package installs queue behind a busy legacy activation and only the latest queued build activates", { timeout: 60_000 }, async t => {
+  const env = fixture(t);
+  const serving = staged(env, "serving");
+  const pending = staged(env, "pending");
+  const skipped = staged(env, "skipped");
+  const latest = staged(env, "latest");
+  const initial = await run(env, serving, [...activationArgs(serving, env.agentDir, env.serverDir, "initial"), "--installed"]).result;
+  const client = await connected(t, env, initial.readiness);
+  const { sessionId } = await client.call({ type: "create_session", cwd: env.cwd, model: { provider: "fake", modelId: "fake-1" } });
+  await client.call({ type: "acquire_control", sessionId });
+  const prompt = client.call({ type: "prompt", sessionId, message: "tool gated" });
+  await waitFor("active tool", gate(env, "gated").started);
+  assert.equal((await activate(env, pending, "legacy-upgrade")).status, "deferred");
+  for (const [runtime, id] of [[skipped, "earlier-install"], [latest, "latest-install"]] as const) {
+    const queued = await run(env, runtime, [...activationArgs(runtime, env.agentDir, env.serverDir, id), "--installed"]).result;
+    assert.equal(queued.status, "deferred");
+    assert.equal(queued.operationId, id);
+    assert.match(queued.reason, /queued/i);
+    assert.equal(readActivationJournal(env.serverDir)?.operationId, "legacy-upgrade");
+    assert.equal((await client.call({ type: "client_snapshot", sessionId })).success, true);
+  }
+  gate(env, "gated").release();
+  await prompt;
+  const next = await successor(t, env, latest);
+  assert.equal(next.journal.previousBuild?.contentId, pending.build.contentId);
+  assert.equal(next.journal.operationId, "latest-install");
+  assert.equal(reservations(env).length, 0);
+});
+
+test("local install reports an abandoned conflict or recovery requirement without claiming it queued", { timeout: 30_000 }, async t => {
+  const env = fixture(t);
+  const serving = staged(env, "attention");
+  const installed = staged(env, "requested");
+  await activate(env, serving, "initial");
+  const journal = readActivationJournal(env.serverDir)!;
+  for (const phase of ["prepared", "recovery-required"] as const) {
+    writeFileSync(join(env.serverDir, "activation.json"), JSON.stringify({ ...journal, phase, reason: "existing operation needs attention" }));
+    const result = await run(env, installed, [...activationArgs(installed, env.agentDir, env.serverDir, "install"), "--installed"]).result;
+    if (phase === "prepared") assert.equal(result.code, "activation-conflict");
+    else assert.equal(result.status, "recovery-required");
+    assert.equal(readActivationJournal(env.serverDir)?.desiredBuild.contentId, serving.build.contentId);
+    assert.equal(reservations(env).length, 0);
+  }
+});
+
 test("ready activation updates registration atomically while preserving registered directories", { timeout: 30_000 }, async t => {
   const env = fixture(t);
   const runtime = staged(env, "registered-default");
@@ -190,9 +253,11 @@ test("busy daemon keeps both views usable, then sends restarting events and resu
   const { openStore } = await import(new URL("../../operation-coordinator/index.ts", import.meta.url).href);
   const foreground = openStore({ path: join(env.agentDir, "operation-coordinator.sqlite") });
   try {
-    assert.throws(() => foreground.registerOperation({ operationId: "new-during-upgrade", taskId: "new-task",
+    foreground.registerOperation({ operationId: "new-during-upgrade", taskId: "new-task",
       launchToken: "new-launch", owner: { kind: "parent-session", sessionId, workspace: env.cwd },
-      observer: { kind: "local-supervisor", version: "1" } }), /runtime-draining/);
+      observer: { kind: "local-supervisor", version: "1" } });
+    foreground.recordTerminalOutcome({ operationId: "new-during-upgrade", eventId: "done", outcome: "succeeded",
+      owner: { kind: "parent-session", sessionId, workspace: env.cwd }, reason: "fixture work finished" });
   } finally { foreground.close(); }
 
   assert.equal(hasActivationReservations(readActivationJournal(env.serverDir)!), true, "a deferred caller leaves its request reserved");
@@ -352,6 +417,33 @@ for (const publicationRace of [false, true]) {
     assert.match(JSON.stringify(snapshot.data.messages), /answer:keep this answer/);
   });
 }
+
+test("a terminal lost task defers activation until its queued cleanup is verified", { timeout: 45000 }, async t => {
+  const env = fixture(t);
+  const before = staged(env, "cleanup-before"), after = staged(env, "cleanup-after");
+  const lease = acquireMutationStore(env.agentDir);
+  t.after(() => lease.release());
+  const owner = { kind: "worker-conversation", sessionId: "worker", workspace: env.cwd };
+  const recipient = { kind: "parent-session", sessionId: "parent", workspace: env.cwd };
+  const operationId = "lost-operation", launchToken = "lost-token";
+  lease.store.registerAssignment({ assignmentId: "assignment", attemptId: "attempt", owner, recipient });
+  lease.store.registerOperation({ operationId, taskId: "bgs_0123456789abcdef0123", launchToken, owner,
+    assignmentAttemptId: "attempt", observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId: "original" } });
+  lease.store.handoffResultSupervision({ operationId, expectedHostId: "original", directory: join(env.root, "supervisor"),
+    hostId: "server:previous", epoch: "previous",
+    capability: { adapter: "background-results-v1", captured: { authorized: true }, current: { authorized: true } } });
+  lease.store.publishSupervisedResult({ operationId, epoch: "previous", publication: {
+    operationId, eventId: "terminal", owner, outcome: "lost", reason: "Runner exited without terminal evidence", evidence: [],
+  } });
+  lease.store.recordAssignmentOutcome({ assignmentId: "assignment", revision: 1, owner, recipient, outcome: "succeeded",
+    reason: "Done", processUncertain: false, evidence: [], waits: [] });
+
+  await activate(env, before, "initial");
+  assert.equal((await activate(env, after, "cleanup-upgrade")).status, "deferred");
+  await waiting(env, /assignment-cleanup/);
+  assert.equal(lease.store.verifyAssignmentCleanup(operationId, launchToken, 1), true);
+  await successor(t, env, after);
+});
 
 test("pending background observation and active background work protect the owner without holding admission", { timeout: 45_000 }, async t => {
   const env = fixture(t);

@@ -15,6 +15,7 @@ const PLAN_PACKAGE = "pi-better-plan";
 export const harnessExtensionFilters = [
   "extensions/task-context/index.ts",
   "extensions/settings/index.ts",
+  "extensions/harness-instructions/index.ts",
   "extensions/minimal-output/index.ts",
 ];
 
@@ -123,6 +124,11 @@ export function acquire(path) {
     }
   }
   throw new Error(`Cannot lock Pi settings at ${path}`);
+}
+
+export function registeredHarnessPackages(local, names, options = {}) {
+  const packages = readSettings(settingsPath(local, options), { allowMissing: true })?.packages ?? [];
+  return names.filter(name => packages.some(entry => matchesPackage(entry, name)));
 }
 
 // Read-only validation used before the installer asks Pi to touch settings.

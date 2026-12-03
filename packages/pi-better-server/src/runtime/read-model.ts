@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { opendir, readFile, stat, writeFile, mkdir, rename } from "node:fs/promises";
 import { watchSource, type SourceWatch, type SourceWatcher as FSWatcher } from "./source-watch.ts";
 import { basename, dirname, relative, join, resolve, sep } from "node:path";
-import { realpathSync, statSync, mkdirSync } from "node:fs";
+import { realpathSync, readdirSync, statSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { setImmediate as yieldTurn } from "node:timers/promises";
@@ -27,11 +27,12 @@ import { readFailureStateReadOnly, pendingFailureAttention } from "./domain/suba
 import { readHealthConfig } from "./health-config.ts";
 
 export interface WorkScope { processId?: number; backgroundAll?: boolean; background?: boolean; backgroundHistory?: boolean; cwd?: string; sessionId?: string; id?: string; statuses?: string[]; active?: boolean; pendingRecipient?: boolean; endedAfter?: number; detail?: boolean; limit?: number; cursor?: string }
+type WorkDetail = { parsed: ReturnType<typeof parseRun>; transcript: ReturnType<typeof readRunTranscript> };
 export interface WorkSnapshot {
   instanceId: string; runtimeEpoch: string; scopeRevision: string; seq: number;
   observedRevisionVector: { inventory: number; coordinator: string; healthConfig: string };
   status: "ready" | "rebuilding" | "degraded"; reason?: string;
-  rows: Array<{ meta: any; assignment: any; sourceRevision: string; recipientPending?: boolean }>;
+  rows: Array<{ meta: any; assignment: any; sourceRevision: string; recipientPending?: boolean; detail?: WorkDetail }>;
   nextCursor?: string; activity: { active: number }; nextDeadline: number | null;
   totalMatching: number;
   backgroundIndex?: any;
@@ -39,6 +40,7 @@ export interface WorkSnapshot {
 }
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const safeId = /^[A-Za-z0-9_-]+$/;
+const archiveConflict = new Error("Source changed during observation (terminal archive); retrying.");
 
 function healthWithThresholds(health: any, config: any, meta: any) {
   if (!health) return undefined;
@@ -94,11 +96,13 @@ export class WorkReadModel {
     assignmentChanges?: Map<string, string>; assignmentGeneration: string;
   };
   private healthRevision = "";
-  private details = new Map<string, { revision: string; value: any }>();
+  private details = new Map<string, { revision: string; value: WorkDetail }>();
   private watchers = new Map<string, FSWatcher>();
   private rootParents = new Map<string, { path: string; identity: string; watcher: FSWatcher }>();
   private rootWatchIdentities = new Map<string, string>();
   private listeners = new Set<() => void>();
+  private subagentListeners = new Set<() => void>();
+  private backgroundRevision = 0;
   private timer?: ReturnType<typeof setInterval>;
   private pending?: Promise<void>;
   private dirty = false;
@@ -108,6 +112,7 @@ export class WorkReadModel {
   private hints = new Map<string, number>();
   private repair?: AsyncGenerator<string[]>;
   private repairOwed = false;
+  private legacyPollOwed = true;
   private imported = false;
   private repairWrite: Promise<void> = Promise.resolve();
   private repairPersistencePending = false;
@@ -180,7 +185,12 @@ export class WorkReadModel {
     // can retain a replaced file's old inode after atomic rename and miss later
     // commits. Flat archives need one watcher; raw runs use one per directory.
     for (const path of [this.runs, this.archives, this.markers]) { this.watchRootParent(path); this.watchDirectory(path); }
-    this.timer = setInterval(() => { this.checkpointAttemptAllowed = true; this.repairOwed = true; if (!this.pending) void this.reconcile(false); }, options.intervalMs ?? 1000);
+    this.timer = setInterval(() => {
+      this.checkpointAttemptAllowed = true;
+      this.repairOwed = true;
+      this.legacyPollOwed = true;
+      if (!this.pending) void this.reconcile(false);
+    }, options.intervalMs ?? 1000);
     this.timer.unref();
   }
 
@@ -342,14 +352,15 @@ export class WorkReadModel {
   onChange(listener: () => void, scope?: WorkScope) {
     if (scope) scope = { ...scope, cursor: undefined };
     const release = scope?.background ? this.background.retain(scope) : undefined;
-    let revision = scope ? this.contentRevision(scope) : undefined;
+    let revision = scope ? this.contentRevision(scope, true) : undefined;
     const notify = () => {
-      const next = scope ? this.contentRevision(scope) : undefined;
+      const next = scope ? this.contentRevision(scope, true) : undefined;
       if (scope && next === revision) return;
       revision = next; listener();
     };
-    this.listeners.add(notify);
-    return () => { this.listeners.delete(notify); release?.(); };
+    const listeners = scope && !scope.background ? this.subagentListeners : this.listeners;
+    listeners.add(notify);
+    return () => { listeners.delete(notify); release?.(); };
   }
   get inboxDiagnostics() {
     // The owner can yield while applying a batch. Only sample committed queue state.
@@ -371,12 +382,39 @@ export class WorkReadModel {
       ...this.background.livenessReasons(options),
     ];
   }
+  coordinatorUpgradeBlockers() {
+    if (!this.observationInitialized || this.db.isTransaction || this.reader.snapshotActive) return [];
+    return this.reader.upgradeObligations();
+  }
   upgradeObligations() {
-    if (this.state !== "ready") throw new Error(`Runtime observation ${this.state}: ${this.reason}`);
-    return [...this.livenessReasons(), ...this.reader.upgradeObligations(),
+    const historyOnly = this.state === "degraded" && this.imported && this.reason === String(archiveConflict)
+      && this.sourceErrors.size > 0 && [...this.sourceErrors.values()].every(reason => reason === String(archiveConflict));
+    if (historyOnly) this.verifyPublishedWriters();
+    else if (this.state !== "ready") throw new Error(`Runtime observation ${this.state}: ${this.reason}`);
+    const live = this.livenessReasons();
+    if (this.background.status !== "ready") throw new Error(`Background writer coverage: ${this.background.reason ?? this.background.status}`);
+    return [...live, ...this.reader.upgradeObligations(),
       ...[...this.projected.values()].filter(row => ["running", "orphaned"].includes(row.meta.status)
         && !processMatchesStart(row.meta.pid, row.meta.pidStartTime))
         .map(row => ({ kind: "unresolved-writer", id: row.meta.id }))];
+  }
+  /** Only the upgrade worker pays for independent coverage of every live run. */
+  private verifyPublishedWriters() {
+    if (!this.observationInitialized || this.assignmentFault || this.reader.revision() !== this.coordinator)
+      throw new Error("Coordinator writer coverage changed during archive repair");
+    const signature = (path: string) => {
+      const s = statSync(path, { bigint: true });
+      return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+    };
+    const directory = signature(this.runs);
+    const known = new Set([...this.files.keys()].filter(path => path.startsWith(this.runs + sep)));
+    for (const id of readdirSync(this.runs).filter(name => safeId.test(name))) {
+      const path = join(this.runs, id, "meta.json");
+      if (!known.delete(path) || this.files.get(path)?.signature !== signature(path))
+        throw new Error(`Unverified run metadata during upgrade: ${id}`);
+    }
+    if (known.size) throw new Error(`Missing run metadata during upgrade: ${basename(dirname(known.values().next().value!))}`);
+    if (signature(this.runs) !== directory) throw new Error("Run directory changed during upgrade");
   }
   async ensureId(id: string): Promise<boolean> {
 
@@ -419,10 +457,11 @@ export class WorkReadModel {
   prepareBackgroundQuery() {
     this.background.prepareQuery();
   }
-  contentRevision(scope: WorkScope = {}) {
+  contentRevision(scope: WorkScope = {}, fromRefresh = false) {
     if (scope.background) {
-      if (scope.backgroundHistory) return String(this.revision);
-      return hash([this.revision, this.background.sourceRevision(scope)]);
+      if (!this.observationInitialized) return hash([this.state, this.reason]);
+      if (scope.backgroundHistory) return String(this.backgroundRevision);
+      return this.background.contentRevision(scope, fromRefresh);
     }
     const entry = this.scopeEntry(scope);
     return `${entry.token}:${entry.revision}`;
@@ -447,8 +486,8 @@ export class WorkReadModel {
   }
   private publish(backgroundOnly = false) {
     this.revision++;
-    for (const entry of this.scopes.values()) {
-      if (backgroundOnly) continue;
+    if (backgroundOnly) this.backgroundRevision++;
+    else for (const entry of this.scopes.values()) {
       const status = hash(this.scopeStatus(entry.scope));
       if (entry.status !== status || this.changedRows.some(({ before, after }) =>
         this.matchesScope(entry.scope, before) || this.matchesScope(entry.scope, after)
@@ -457,6 +496,7 @@ export class WorkReadModel {
     }
     this.changedRows = [];
     for (const listener of this.listeners) listener();
+    if (!backgroundOnly) for (const listener of this.subagentListeners) listener();
   }
 
   /** Ordinary coordinator commits use the reverse scope index, not the source inventory. */
@@ -499,7 +539,7 @@ export class WorkReadModel {
           || (meta.status === "lost" && meta.lostCallbackSentAt === undefined && meta.lostCallbackSuppressedAt === undefined)
           || (meta.callback !== false && (meta.assignment ? outcome && !outcome.deliveryReceipt && !outcome.disposition
             : meta.completionCallbackPendingAt !== undefined && meta.completionCallbackSentAt === undefined && meta.completionCallbackSuppressedAt === undefined)));
-        updated.push({ ...row, assignment, recipientPending, sourceRevision: hash([meta, assignment.revision, row.display, row.health, recipientPending, row.failurePending, this.failureJournals.get(meta.id)]) });
+        updated.push({ ...row, assignment, recipientPending, sourceRevision: hash([meta, assignment.revision, row.display, row.health, recipientPending, row.failurePending, this.failureJournals.get(meta.id), this.logs.get(meta.id)]) });
       }
       let changed = false;
       const changedRows: WorkReadModel["changedRows"] = [];
@@ -621,7 +661,9 @@ export class WorkReadModel {
         this.dirty = false;
         // Background progress is independent of whether Subagent repair finds files.
         this.inventoryPhase?.("background");
-        if (this.background.refresh()) this.publish(true);
+        const pollLegacy = this.legacyPollOwed;
+        this.legacyPollOwed = false;
+        if (this.background.refresh({ pollLegacy, checkRunning: resetRepair })) this.publish(true);
         if (this.rejectUnsupportedAssignmentRevision()) break;
         this.refreshAssignments();
         // Metadata repair cannot verify an incompatible coordinator. Keep its
@@ -917,7 +959,7 @@ export class WorkReadModel {
           if (deadlineChanged) this.invalidations.healthDeadline++;
           this.counters.healthRecomputations++;
           const health = healthWithThresholds(row.health, healthConfig.config, meta);
-          row = { ...row, health, sourceRevision: hash([meta, row.assignment.revision, row.display, health, row.recipientPending, row.failurePending, failureJournals.get(meta.id)]) };
+          row = { ...row, health, sourceRevision: hash([meta, row.assignment.revision, row.display, health, row.recipientPending, row.failurePending, failureJournals.get(meta.id), logs.get(meta.id)]) };
         } else if (assignmentChanged || logChanged || failureChanged) {
           if (!row) this.invalidations.initial++;
           else {
@@ -983,7 +1025,7 @@ export class WorkReadModel {
             || (meta.status === "lost" && meta.lostCallbackSentAt === undefined && meta.lostCallbackSuppressedAt === undefined)
             || (meta.callback !== false && (meta.assignment ? outcome && !outcome.deliveryReceipt && !outcome.disposition
               : meta.completionCallbackPendingAt !== undefined && meta.completionCallbackSentAt === undefined && meta.completionCallbackSuppressedAt === undefined)));
-          row = { meta, assignment, display, health, recipientPending, failurePending, sourceRevision: hash([meta, assignment.revision, display, health, recipientPending, failurePending, failureJournals.get(meta.id)]) };
+          row = { meta, assignment, display, health, recipientPending, failurePending, sourceRevision: hash([meta, assignment.revision, display, health, recipientPending, failurePending, failureJournals.get(meta.id), logs.get(meta.id)]) };
         }
         rows.push(row!);
         if (++batch % 256 === 0 || performance.now() - sliceStarted >= 8) {
@@ -1018,13 +1060,19 @@ export class WorkReadModel {
         }));
         for (const [index, [path, entry]] of group.entries()) {
           const observation = observations[index]!;
-          if (!observation.info) throw observation.error;
           const info = observation.info;
-          if (`${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}` !== entry.signature) {
+          if (!info && (observation.error as NodeJS.ErrnoException).code !== "ENOENT") throw observation.error;
+          if (!info || `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}` !== entry.signature) {
             sourceConflict = true;
             this.dirty = true;
+            // Verification includes related files outside the current watcher batch.
+            if (!this.hints.has(path)) this.hints.set(path, Date.now());
+            const verifiedArchiveRace = info && path.startsWith(this.archives + sep) && !globallyUnverified && !failedPaths.size
+              && (this.state === "ready" || this.reason === String(archiveConflict))
+              && [...this.sourceErrors.values()].every(reason => reason === String(archiveConflict));
+            if (verifiedArchiveRace) throw archiveConflict;
             const error = new Error("Source changed during observation; retaining the previous snapshot while reconciling.");
-            if (!globallyUnverified && (this.state === "ready" || this.sourceRace && this.reason === this.sourceRace.reason)
+            if (info && !globallyUnverified && (this.state === "ready" || this.sourceRace && this.reason === this.sourceRace.reason)
                 && path.startsWith(this.runs + sep) && info.size <= 1024n * 1024n && !failedPaths.size && [...this.sourceErrors].every(([path, reason]) =>
               this.sourceRace?.paths.has(path) && reason === this.sourceRace.reason)) {
               // Recheck only for error routing: a concurrent move can affect a
@@ -1146,7 +1194,25 @@ export class WorkReadModel {
     for (const entry of batch) acknowledge.run(entry.revision, ++this.foldQueueSequence, entry.id);
   }
 
-  snapshot(scope: WorkScope = {}): WorkSnapshot {
+  private indexedDetail(id: string) {
+    const expectedLog = this.logs.get(id) ?? "missing";
+    const cached = this.details.get(id);
+    if (cached?.revision === expectedLog) return cached.value;
+    const logPath = join(this.runs, id, "output.log");
+    const signature = () => {
+      try { const info = statSync(logPath, { bigint: true }); return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`; }
+      catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unverified"; }
+    };
+    if (signature() !== expectedLog) return undefined;
+    const value = { parsed: parseRun(id, { logPath }), transcript: readRunTranscript(id, { logPath }) };
+    if (signature() !== expectedLog) return undefined;
+    if (Buffer.byteLength(JSON.stringify(value)) > 3 * 1024 * 1024) throw new Error("state-degraded: detail exceeds the bounded snapshot allowance");
+    this.details.set(id, { revision: expectedLog, value });
+    if (this.details.size > 16) this.details.delete(this.details.keys().next().value!);
+    return value;
+  }
+
+  snapshot(scope: WorkScope = {}, published = false): WorkSnapshot {
     if (!this.observationInitialized && !this.closed) return { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([scope, this.state, this.reason]), seq: this.revision,
       observedRevisionVector: { inventory: this.inventory, coordinator: this.coordinator, healthConfig: this.healthRevision }, status: this.state, reason: this.reason,
       rows: [], totalMatching: 0, activity: { active: 0 }, nextDeadline: null };
@@ -1158,18 +1224,20 @@ export class WorkReadModel {
           observedRevisionVector: { inventory: this.inventory, coordinator: this.coordinator, healthConfig: this.healthRevision },
           status, reason, rows: [], totalMatching: 0, activity: { active: 0 }, nextDeadline: null };
       }
-      if (scope.backgroundHistory && this.background.refresh()) this.publish(true);
-      const index = scope.backgroundHistory ? this.background.historyIndex(scope) : undefined;
-      const tasks = this.background.read(scope, index);
+      // A watcher can observe a partial sidecar before the caller finishes writing a dismissal.
+      const retryExact = scope.id && this.background.status === "degraded";
+      if (!published && (scope.backgroundHistory || retryExact) && this.background.refresh({ pollLegacy: false })) this.publish(true);
+      const index = scope.backgroundHistory ? this.background.historyIndex(scope, published) : undefined;
+      const { rows: tasks, nextDeadline } = this.background.query(scope, index, published);
       const status = this.background.status === "degraded" ? "degraded" : index ? this.background.historyStatus : this.background.status;
-      const active = (index ? this.background.read({ ...scope, backgroundHistory: false, active: true }) : tasks).filter(task => task.durable ? task.active : task.status === "running").length;
+      const active = (index ? this.background.query({ ...scope, backgroundHistory: false, active: true }, undefined, published).rows : tasks).filter(task => task.durable ? task.active : task.status === "running").length;
       return { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([scope, tasks, status, index?.page, active]), seq: this.revision,
         observedRevisionVector: { inventory: this.inventory, coordinator: this.coordinator, healthConfig: this.healthRevision },
         status, reason: this.background.reason ?? (index ? this.background.historyReason : undefined),
         rows: tasks.map(meta => ({ meta, assignment: null, sourceRevision: hash(meta) })), totalMatching: index?.page.total ?? tasks.length,
         ...(index?.page.nextCursor ? { nextCursor: index.page.nextCursor } : {}),
         ...(index ? { backgroundIndex: index } : {}),
-        activity: { active }, nextDeadline: scope.backgroundHistory ? null : this.background.nextDeadline(scope) };
+        activity: { active }, nextDeadline };
     }
     const clauses: string[] = [], args: any[] = [];
     if (scope.id) { clauses.push("id = ?"); args.push(scope.id); }
@@ -1204,33 +1272,22 @@ export class WorkReadModel {
       return row;
     });
     const deadlines = rows.map((row: any) => row.health?.nextDeadline).filter((deadline: any) => typeof deadline === "number");
-    return { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([key, entry.token, entry.revision]), seq: this.revision,
+    const snapshot: WorkSnapshot = { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([key, entry.token, entry.revision]), seq: this.revision,
       observedRevisionVector: { inventory: this.inventory, coordinator: this.coordinator, healthConfig: this.healthRevision }, ...this.scopeStatus(scope),
       totalMatching,
-      rows: page.map((record: any, index: number) => {
-        const row = rows[index];
-        if (scope.detail && scope.id) {
-          let cached = this.details.get(row.meta.id);
-          if (!cached || cached.revision !== row.sourceRevision) {
-            const logPath = join(this.runs, row.meta.id, "output.log");
-            const expectedLog = this.logs.get(row.meta.id) ?? "missing";
-            const signature = () => {
-              try { const info = statSync(logPath, { bigint: true }); return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`; }
-              catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unverified"; }
-            };
-            if (signature() !== expectedLog) throw new Error("state-degraded: log changed since the indexed observation; resync required");
-            const value = { parsed: parseRun(row.meta.id, { logPath }), transcript: readRunTranscript(row.meta.id, { logPath }) };
-            if (signature() !== expectedLog) throw new Error("state-degraded: log changed during detail observation; resync required");
-            if (Buffer.byteLength(JSON.stringify(value)) > 3 * 1024 * 1024) throw new Error("state-degraded: detail exceeds the bounded snapshot allowance");
-            cached = { revision: row.sourceRevision, value }; this.details.set(row.meta.id, cached);
-            if (this.details.size > 16) this.details.delete(this.details.keys().next().value!);
-          }
-          row.detail = cached.value;
-        }
-        return { ...row, cursor: Buffer.from(JSON.stringify([key, this.instanceId, `${entry.token}:${entry.revision}`, record.started, record.id])).toString("base64url") };
-      }),
+      rows: page.map((record: any, index: number) => ({ ...rows[index], cursor: Buffer.from(JSON.stringify([key, this.instanceId, `${entry.token}:${entry.revision}`, record.started, record.id])).toString("base64url") })),
       ...(records.length > limit ? { nextCursor: Buffer.from(JSON.stringify([key, this.instanceId, `${entry.token}:${entry.revision}`, last.started, last.id])).toString("base64url") } : {}),
       activity: { active }, nextDeadline: deadlines.length ? Math.min(...deadlines) : null };
+    if (scope.detail && scope.id && snapshot.rows.length) {
+      const detail = this.indexedDetail(scope.id);
+      if (detail === undefined) {
+        // The shared log watcher advances this run's revision. Exact-ID reads
+        // already retry an empty rebuilding snapshot and subscriptions stay attached.
+        return { ...snapshot, rows: [], status: "rebuilding", reason: "The task log changed. Waiting for its transcript to be indexed." };
+      }
+      snapshot.rows[0]!.detail = detail;
+    }
+    return snapshot;
   }
 
   async close() {
@@ -1240,7 +1297,7 @@ export class WorkReadModel {
     for (const { watcher } of this.rootParents.values()) watcher.close();
     this.rootParents.clear();
     this.watchers.clear(); this.rootWatchIdentities.clear();
-    await this.pending; await this.repairWrite; this.listeners.clear(); await this.background.close(); this.reader?.close(); this.checkpoints.close(); this.db.close();
+    await this.pending; await this.repairWrite; this.listeners.clear(); this.subagentListeners.clear(); await this.background.close(); this.reader?.close(); this.checkpoints.close(); this.db.close();
     await this.repair?.return(undefined);
   }
 }

@@ -119,6 +119,14 @@ function atRow(label, ...keys) {
     };
 }
 
+function chooseSkillMode(label, ...keys) {
+    return (page) => {
+        atRow("Skill exposure")(page);
+        page.handleInput("\r");
+        return atRow(label, "\r", ...keys)(page);
+    };
+}
+
 function writeRoleDefinition() {
     const dir = join(agentDir, "agents", "roles");
     mkdirSync(dir, { recursive: true });
@@ -272,9 +280,8 @@ test("the settings page saves selected skills, reloads, and reaches the child ar
     const skill = join(skillDir, "SKILL.md");
     writeFileSync(skill, "---\nname: review\n---\n");
 
-    const page = await openSettings(atRow(
-        "Selected skills",
-        "\r", // open checkbox picker
+    const page = await openSettings(chooseSkillMode(
+        "Load selected skills only",
         "\x1b[B", // apply -> add path
         "\r",
         skill,
@@ -284,7 +291,7 @@ test("the settings page saves selected skills, reloads, and reaches the child ar
         "\x13", // save default
         "\x1b",
     ));
-    assert.match(page.render(100).join("\n"), /Selected skills/);
+    assert.match(page.render(100).join("\n"), /Skill exposure\s+Load selected skills only/);
     assert.deepEqual(readSkills(), [skill], "the page wrote the global default, not a package fallback");
     assert.deepEqual(reloadedConfig().defaultSkills, [skill], "a later load reads the saved value");
 
@@ -304,13 +311,12 @@ test("saving discovery replaces a saved path list with an explicit null", async 
     config.setConfigForTests(undefined);
     assert.deepEqual(config.loadConfig().defaultSkills, [skill]);
 
-    const page = await openSettings(atRow(
-        "Skill exposure",
-        "\r", // selected -> discovery
+    const page = await openSettings(chooseSkillMode(
+        "Load all skills",
         "\x13",
         "\x1b",
     ));
-    assert.match(page.render(100).join("\n"), /Discover automatically/);
+    assert.match(page.render(100).join("\n"), /Skill exposure\s+Load all skills/);
     assert.equal(readSkills(), null, "discovery is stored as null rather than dropping the key");
     assert.equal(reloadedConfig().defaultSkills, null);
     const exposure = resolveSkillExposure({ configured: reloadedConfig().defaultSkills, cwd: root });
@@ -325,14 +331,13 @@ test("saving discovery replaces a saved path list with an explicit null", async 
     assert.equal(inheritedRecipe.source, "recipe");
 });
 
-test("No skill catalog persists [] and launches with --no-skills", async () => {
-    const page = await openSettings(atRow(
-        "Skill exposure",
-        "\r", // discovery -> none
+test("Load no skills persists [] and launches with --no-skills", async () => {
+    const page = await openSettings(chooseSkillMode(
+        "Load no skills",
         "\x13",
         "\x1b",
     ));
-    assert.match(page.render(100).join("\n"), /No skill catalog/);
+    assert.match(page.render(100).join("\n"), /Skill exposure\s+Load no skills/);
     assert.deepEqual(readSkills(), []);
     assert.deepEqual(reloadedConfig().defaultSkills, []);
     const exposure = resolveSkillExposure({ configured: reloadedConfig().defaultSkills, cwd: root });
@@ -372,7 +377,7 @@ test("unsaved session skill choices drive the actual child argv", async () => {
     saveConfig([saved]);
     const runtime = createRuntime();
 
-    await openSettings(atRow("Skill exposure", "\r", "\r", "\x1b"), runtime);
+    await openSettings(chooseSkillMode("Load no skills", "\x1b"), runtime);
     let run = await spawn(runtime);
     assert.deepEqual(readSkills(), [saved], "the unsaved choice did not rewrite the saved config");
     assert.equal(run.argv.includes("--no-skills"), true);
@@ -382,9 +387,8 @@ test("unsaved session skill choices drive the actual child argv", async () => {
     assert.match(run.text, /source session/);
 
     const chosen = skill("chosen");
-    await openSettings(atRow(
-        "Selected skills",
-        "\r", // open picker
+    await openSettings(chooseSkillMode(
+        "Load selected skills only",
         "\x1b[B", "\r", chosen, "\r", // add path
         "\x1b[A", "\r", // apply
         "\x1b",
@@ -394,7 +398,7 @@ test("unsaved session skill choices drive the actual child argv", async () => {
     assert.equal(run.meta.skillsSource, "session");
     assert.deepEqual(run.argv.flatMap((arg, index) => arg === "--skill" ? [run.argv[index + 1]] : []), [chosen]);
 
-    await openSettings(atRow("Skill exposure", "\r", "\x1b"), runtime);
+    await openSettings(chooseSkillMode("Load all skills", "\x1b"), runtime);
     run = await spawn(runtime);
     assert.equal(run.argv.includes("--no-skills"), false, "session discovery emits no flag");
     assert.equal(run.meta.skills, undefined);
@@ -412,7 +416,7 @@ test("reset restores the saved default and a saved choice reaches later launches
     saveConfig([saved]);
     const runtime = createRuntime();
 
-    await openSettings(atRow("Skill exposure", "\r", "\r", "\x1b"), runtime);
+    await openSettings(chooseSkillMode("Load no skills", "\x1b"), runtime);
     let run = await spawn(runtime);
     assert.deepEqual(run.meta.skills, []);
     assert.equal(run.meta.skillsSource, "session");
@@ -422,7 +426,7 @@ test("reset restores the saved default and a saved choice reaches later launches
     assert.deepEqual(run.meta.skills, [saved]);
     assert.equal(run.meta.skillsSource, "config");
 
-    await openSettings(atRow("Skill exposure", "\r", "\r", "\x13", "\x1b"), runtime);
+    await openSettings(chooseSkillMode("Load no skills", "\x13", "\x1b"), runtime);
     assert.deepEqual(readSkills(), []);
     run = await spawn(runtime);
     assert.deepEqual(run.meta.skills, []);
@@ -430,17 +434,16 @@ test("reset restores the saved default and a saved choice reaches later launches
     assert.equal(run.argv.includes("--no-skills"), true);
 });
 
-test("zero checked in the settings picker becomes No skill catalog and launches --no-skills", async () => {
+test("zero checked in the settings picker selects Load no skills and launches --no-skills", async () => {
     saveConfig([]);
     const runtime = createRuntime();
 
-    const draftPage = await openSettings(atRow(
-        "Selected skills",
-        "\r", // open picker
+    const draftPage = await openSettings(chooseSkillMode(
+        "Load selected skills only",
         "\r", // zero checked -> apply
         "\x1b",
     ), runtime);
-    assert.match(draftPage.render(100).join("\n"), /No skills checked\. Skill exposure set to No skill catalog/);
+    assert.match(draftPage.render(100).join("\n"), /Skill exposure\s+Load no skills/);
     const run = await spawn(runtime);
     assert.deepEqual(run.meta.skills, []);
     assert.equal(run.meta.skillsSource, "session");
@@ -473,7 +476,7 @@ test("Ctrl+S keeps a malformed saved defaultSkills until the user deliberately r
     assert.match(page.render(100).join("\n"), /Config error:.*must be an array/);
     assert.equal(readSkills(), "review", "an unchanged invalid value is not replaced by discovery");
 
-    await openSettings(atRow("Skill exposure", "\r", "\x13", "\x1b"));
+    await openSettings(chooseSkillMode("Load no skills", "\x13", "\x1b"));
     assert.deepEqual(readSkills(), [], "a deliberate choice is allowed to replace the invalid value");
 });
 
@@ -483,7 +486,7 @@ test("catalog inspection and the /agents view follow the live session skill defa
     writeRoleDefinition();
     const runtime = createRuntime();
 
-    await openSettings(atRow("Skill exposure", "\r", "\r", "\x1b"), runtime);
+    await openSettings(chooseSkillMode("Load no skills", "\x1b"), runtime);
     let view = await inspectRole(runtime);
     assert.deepEqual(view.skills.effective, { mode: "none", paths: [], source: "session" });
     assert.match(await agentsView(runtime), /Skills\s+inherit\s+session/);
@@ -492,7 +495,7 @@ test("catalog inspection and the /agents view follow the live session skill defa
     assert.equal(run.meta.skillsSource, "session");
     assert.equal(run.argv.includes("--no-skills"), true);
 
-    await openSettings(atRow("Skill exposure", "\r", "\x1b"), runtime);
+    await openSettings(chooseSkillMode("Load all skills", "\x1b"), runtime);
     view = await inspectRole(runtime);
     assert.deepEqual(view.skills.effective, { mode: "discovery", paths: [], source: "session" });
     assert.match(await agentsView(runtime), /Skills\s+inherit\s+session/);
@@ -509,7 +512,7 @@ test("catalog inspection and the /agents view follow the live session skill defa
     assert.deepEqual(run.meta.skills, [saved]);
     assert.equal(run.meta.skillsSource, "config");
 
-    await openSettings(atRow("Skill exposure", "\r", "\x13", "\x1b"), runtime);
+    await openSettings(chooseSkillMode("Load all skills", "\x13", "\x1b"), runtime);
     view = await inspectRole(runtime);
     assert.deepEqual(view.skills.effective, { mode: "discovery", paths: [], source: "discovery" });
     assert.match(await agentsView(runtime), /Skills\s+inherit\s+discovery/);

@@ -726,7 +726,7 @@ function statusIndicator(row, now = Date.now()) {
     void now;
     if (row.statusTone !== "running")
         return { glyph: statusGlyph(row), color: toneColor(row.statusTone, row.status) };
-    const glyph = row.treeDepth === 1 && row.providerId === "background-tasks" ? ">_" : RUNNING_DOT_GLYPH;
+    const glyph = row.treeDepth === 1 && row.providerId === "background-tasks" ? ">" : RUNNING_DOT_GLYPH;
     return { glyph, color: "accent" };
 }
 function mainListSignature(rows, options = {}) {
@@ -1665,7 +1665,7 @@ function buildDetailLines(detail, width, truncate, fg, options = {}) {
         const tailEvidence = isTailEvidence(detail);
         const evidenceLabel = tailEvidence ? `${detail.evidence.label} · latest ${tailRows} rows` : detail.evidence.label;
         lines.push(dim(section(evidenceLabel, width), fg));
-        const wrapped = /log/i.test(detail.evidence.label)
+        const wrapped = detail.evidence.format === "diagnostic" || /log/i.test(detail.evidence.label)
             ? wrapLogText(body, width - 6)
             : wrapEvidenceText(body, width - 6);
         let shown = tailEvidence ? wrapped.slice(-tailRows) : wrapped;
@@ -1708,7 +1708,7 @@ function applyDefaultExpandedSections(detail, expandedSections, initializedSecti
     }
 }
 function isFoldableEvidence(detail) {
-    return !isTailEvidence(detail);
+    return detail.evidence.format !== "diagnostic" && !isTailEvidence(detail);
 }
 function isTailEvidence(detail) {
     return /log|transcript/i.test(detail.evidence.label);

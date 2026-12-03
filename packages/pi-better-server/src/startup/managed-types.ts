@@ -1,6 +1,7 @@
+import type { NODE_DISTRIBUTIONS } from "../../scripts/private-runtime/format.ts";
 import type { Readiness } from "./ensure.ts";
 
-export type RuntimePlatform = "linux-x64" | "linux-arm64" | "darwin-x64" | "darwin-arm64" | "win32-x64";
+export type RuntimePlatform = keyof typeof NODE_DISTRIBUTIONS;
 
 /** Identity excludes timestamps and the generated manifest itself. */
 export interface ServerBuild {

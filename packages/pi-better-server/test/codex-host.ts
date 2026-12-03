@@ -125,7 +125,7 @@ export interface CliResult {
 /** Run a command asynchronously (the daemons under test live in this process and must keep answering). */
 export function run(argv: string[], env: Record<string, string> = {}, cwd = pkgRoot): Promise<CliResult> {
   return new Promise((resolve) => {
-    const child = spawn(argv[0]!, argv.slice(1), { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(argv[0]!, argv.slice(1), { cwd, env: { ...process.env, PI_BETTER_SERVER_ENABLE_REMOTE: "1", ...env }, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));

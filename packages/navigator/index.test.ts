@@ -10,6 +10,7 @@ import {
   isNavigatorUiAvailable,
   refreshBackgroundWorkNavigator,
   registerBackgroundWorkProvider,
+  renderRegisteredWorkDetail,
   getNavigatorView,
   setNavigatorView,
   wrapLogText,
@@ -49,6 +50,23 @@ function provider(id: string, label: string, priority: number, startedAt: number
     },
   };
 }
+
+it("shows the complete path of a status diagnostic without expanding the detail", () => {
+  const sample = provider("diagnostic", "Status sync", 10, 1, () => {});
+  const path = "/private/var/folders/" + "a".repeat(64) + "/T/pi-better-subagents/runs/sa_example/meta.json";
+  const error = "Error: ENOENT: no such file or directory, stat '" + path + "'";
+  const unregister = registerBackgroundWorkProvider({
+    ...sample,
+    detail: id => ({ providerId: sample.id, id, title: "Status sync", status: "degraded",
+      statusTone: "warning", metadata: [], evidence: { label: "Full diagnostic", text: error, format: "diagnostic" } }),
+  });
+  try {
+    const { lines } = renderRegisteredWorkDetail(sample.id, "diagnostic-1", 50);
+    assert.doesNotMatch(lines.join("\n"), /folded|Enter expand/);
+    assert.ok(lines.map(line => line.trim()).join("").includes(path));
+    for (const line of lines) assert.ok(visibleWidth(line) <= 50);
+  } finally { unregister(); }
+});
 
 function renderWidget(value: unknown, width: number, theme: unknown = { fg: (_color: string, value: string) => value }): string[] {
   if (Array.isArray(value)) return value;
@@ -170,14 +188,14 @@ describe("shared background work navigator", () => {
       const lines = renderWidget(widget, 100);
       const mainTask = lines.findIndex(line => line.includes(title));
       assert.ok(mainTask >= 0, "the short running status leaves room for the full child title");
-      assert.match(lines[mainTask]!, /└─ >_ Verify.*running +1s$/);
+      assert.match(lines[mainTask]!, /└─ >  Verify.*running +1s$/);
       assert.match(lines[mainTask + 1]!, /●\s+leaf-a/);
       assert.match(lines[mainTask + 2]!, /leaf-b/);
       assert.match(lines[mainTask + 3]!, /with-task/);
       assert.match(lines[mainTask + 4]!, /└.*with-task-task/);
       assert.match(lines[mainTask + 5]!, /missing-owner.*not running/);
       assert.match(lines[mainTask + 6]!, /└.*missing-owner-task/);
-      const taskAt = (width: number) => renderWidget(widget, width).find(line => line.includes("└─ >_ Verify"))!;
+      const taskAt = (width: number) => renderWidget(widget, width).find(line => line.includes("└─ >  Verify"))!;
       diagnostic = "suspected stall; no observed progress for six minutes";
       refreshBackgroundWorkNavigator(ctx);
       const crowded = taskAt(120);

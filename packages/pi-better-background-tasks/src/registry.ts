@@ -286,9 +286,68 @@ export function recentMetaDeadline(origin: BackgroundTaskCallbackOrigin): number
   return recentEntries(origin).map(entry => entry.observedAt + RECENT_MS);
 }
 
+/** Read each task once, even when its active and recent pointers overlap. */
+export function observeOriginActivity(origin: BackgroundTaskCallbackOrigin, retained: string[] = [], exactId?: string) {
+  let active: string[];
+  let recent: Array<{ id: string; observedAt: number }>;
+  if (exactId !== undefined) {
+    if (!/^[A-Za-z0-9_-]+$/.test(exactId)) throw new Error("Invalid Background task ID");
+    registryIo.indexRevisionChecks += 2;
+    const marker = statSync(join(recentPath(origin), exactId), { throwIfNoEntry: false });
+    recent = marker && marker.mtimeMs + RECENT_MS > Date.now() ? [{ id: exactId, observedAt: marker.mtimeMs }] : [];
+    active = statSync(join(originActiveIndexDir(origin), exactId), { throwIfNoEntry: false }) ? [exactId] : [];
+  } else {
+    registryIo.indexDirectoryReads++;
+    try { active = readdirSync(originActiveIndexDir(origin)).filter(id => id !== ".initialized"); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; active = []; }
+    recent = recentEntries(origin);
+  }
+  const deadlines = recent.map(entry => entry.observedAt + RECENT_MS);
+  const recentIds = new Set(recent.map(entry => entry.id));
+  const activeIds = new Set(active);
+  const retainedIds = new Set(retained);
+  const rows: BackgroundTaskMeta[] = [];
+  for (const id of new Set([...active, ...recentIds, ...retained])) {
+    const record = inspectMeta(id);
+    if (record.found && !record.meta) throw new Error(`Unverified background task ${id}: ${record.error}`);
+    const meta = record.meta;
+    if (!meta || !belongsToOrigin(meta, origin) || meta.dismissedAt !== undefined) continue;
+    const wasRetained = retainedIds.has(id) && meta.status !== "running" && (!meta.endedAt || meta.endedAt + RECENT_MS > Date.now());
+    if (wasRetained && meta.endedAt) deadlines.push(meta.endedAt + RECENT_MS);
+    if (wasRetained || recentIds.has(id) || (activeIds.has(id) && meta.callbackOrigin && meta.status === "running")) rows.push(meta);
+  }
+  return { rows, deadline: deadlines.length ? Math.min(...deadlines) : null };
+}
+
 /** Exact cooperative source identity; no metadata or historical enumeration. */
 export function observationRevisionForOrigin(origin: BackgroundTaskCallbackOrigin): string {
-  return [originActiveIndexDir(origin), recentPath(origin)].map(indexDirectorySignature).join(";");
+  return observedIndexRevision(originKey(origin));
+}
+
+const absentOrigin = "missing;missing";
+function observedIndexRevision(key: string): string {
+  const root = baseDir();
+  return [join(root, "by-origin-active", key), join(root, "by-origin-recent", key)]
+    .map(path => indexDirectorySignature(path, true)).join(";");
+}
+
+/** A missing origin directory cannot appear without changing its parent. Existing directories
+ * still need exact checks because writes to their children do not change the parent's stamp. */
+export function beginOriginIndexScan(previous?: { roots: string; missing: Set<string> }) {
+  const roots = observedIndexRevision("");
+  const missing = new Set<string>();
+  const revisions = new Map<string, string>();
+  function revision(origin: BackgroundTaskCallbackOrigin): string {
+    if (roots === absentOrigin) return absentOrigin;
+    const key = originKey(origin);
+    const cached = revisions.get(key);
+    if (cached !== undefined) return cached;
+    const stamp = previous?.roots === roots && previous.missing.has(key) ? absentOrigin : observedIndexRevision(key);
+    if (stamp === absentOrigin) missing.add(key);
+    revisions.set(key, stamp);
+    return stamp;
+  }
+  return { state: { roots, missing }, revision };
 }
 
 /** Bounded cooperative writes, including results written before the first reader. */
@@ -441,12 +500,13 @@ function removeIndexEntry(directory: string, id: string): void {
   }
 }
 
-function indexDirectorySignature(directory: string): string {
+function indexDirectorySignature(directory: string, verifyAbsence = false): string {
   registryIo.indexRevisionChecks += 1;
   try {
-    const stat = statSync(directory);
-    return `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}`;
-  } catch {
+    const stat = statSync(directory, { bigint: true });
+    return [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs].join(":");
+  } catch (error) {
+    if (verifyAbsence && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return "missing";
   }
 }

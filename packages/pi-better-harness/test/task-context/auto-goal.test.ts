@@ -83,10 +83,23 @@ async function fixture(t: TestContext, options: { autoStart?: boolean; ledger?: 
     update: (input: unknown) => tools.get("update_todo").execute("update", input, undefined, undefined, ctx),
     getGoal: async () => (await tools.get("get_goal").execute("get", {}, undefined, undefined, ctx)).details,
     getTodo: async () => (await tools.get("get_todo").execute("get", {}, undefined, undefined, ctx)).details,
+    releaseWorkflow: async () => (await tools.get("release_workflow").execute("release", {}, undefined, undefined, ctx)).details,
     complete: (evidence?: { criterion: string; result: string }[]) => tools.get("update_goal").execute("complete", { status: "complete", evidence }, undefined, undefined, ctx),
     command: (args: string) => commands.get("goal").handler(args, ctx),
   };
 }
+
+test("an enabled Harness must acknowledge the completion audit", async t => {
+  const h = await fixture(t);
+  await h.command("Check deployment");
+  h.events.on("pi-better-harness:task-context", (request: any) => {
+    if (request.action === "audit") delete request.auditHandled;
+  });
+  const result = await h.complete();
+  assert.equal(result.details.ok, false);
+  assert.match(result.content[0].text, /did not confirm/);
+  assert.equal(h.goal()?.status, "active");
+});
 
 const accepted = { objective: "Ship checkout", doneWhen: ["Checkout succeeds"], boundaries: ["No production writes"] };
 
@@ -122,11 +135,28 @@ for (const first of ["pause", "resume"] as const) {
   });
 }
 
+test("Resume starts a saved objective without a checklist or completion criteria", async t => {
+  const h = await fixture(t);
+  const objective = "Verify the two test accounts' effective permissions";
+  const result = await h.update({ goal: { objective } });
+  assert.match(result.content[0].text, /Goal saved.*goal\.doneWhen.*\/goal resume/);
+  assert.equal((await h.getGoal()).executionStatus, "saved");
+  assert.equal(h.messages.length, 0);
+  h.ctx.hasUI = true;
+  h.events.emit(GOAL_PANEL_START_EVENT, { action: "start", sessionId: h.ctx.sessionManager.getSessionId(), objective });
+  assert.equal((await h.getGoal()).executionStatus, "active");
+  assert.equal(h.goal()?.objective, objective);
+  assert.equal(h.messages.length, 1);
+});
+
 test("the panel starts only its current saved objective and ignores repeat clicks", async t => {
   const h = await fixture(t, { autoStart: false });
   h.ctx.hasUI = true;
   const sessionId = h.ctx.sessionManager.getSessionId();
-  await h.update({ goal: accepted, todo: [{ step: "Check payments", status: "pending" }] });
+  const result = await h.update({ goal: accepted, todo: [{ step: "Check payments", status: "pending" }] });
+  assert.match(result.content[0].text, /Goal saved.*\/goal resume/);
+  assert.doesNotMatch(result.content[0].text, /goal\.doneWhen/);
+  assert.equal((await h.getGoal()).executionStatus, "saved");
   const before = await h.getTodo();
   const click = { action: "start", sessionId, objective: accepted.objective };
   h.events.emit(GOAL_PANEL_START_EVENT, { ...click, sessionId: "another-session" });
@@ -210,6 +240,96 @@ test("automatic Goals retain the workflow's completion gates on creation and reo
   assert.equal(h.goal()?.command, undefined, "a new task with the same objective has its own binding");
 });
 
+for (const via of ["command", "tool"] as const) test("completing a paused Goal releases its owner via " + via, async t => {
+  const h = await fixture(t, { workflow: "available" });
+  await h.update({ outcome: accepted });
+  const owner = currentWorkflowOwner(h.entries)!;
+  await h.command("pause");
+  assert.equal(h.goal()?.status, "paused");
+  if (via === "command") await h.command("complete");
+  else assert.equal((await h.complete([{ criterion: accepted.doneWhen[0]!, result: "Verified" }])).details.ok, true);
+  assert.equal(h.goal()?.status, "complete");
+  assert.equal(currentWorkflowOwner(h.entries), null);
+  h.entries.push({ type: "custom", customType: WORKFLOW_ENTRY_TYPE, data: workflowEntry(owner) });
+  await h.command("complete");
+  assert.deepEqual(currentWorkflowOwner(h.entries), owner, "repeating completion preserves the subsequent workflow");
+});
+
+test("a finished workflow keeps the adopted Outcome's checklist until its steps are verified", async t => {
+  const h = await fixture(t, { workflow: "available", autoStart: false });
+  const objective = "/skill:rush-issues verify checkout";
+  h.entries.push({ type: "custom", customType: WORKFLOW_ENTRY_TYPE, data: workflowEntry(null) });
+  const step = { step: "Verify receipts", status: "pending" };
+  await h.update({ outcome: { ...accepted, objective }, todo: [step] });
+  await h.command(objective);
+  mkdirSync(join(h.ctx.cwd, "scripts"));
+  writeFileSync(join(h.ctx.cwd, "scripts", "next-actions.mjs"), 'console.log(JSON.stringify({due:[{action:"finish"}]}))');
+  const plan = { owner: "rush-issues", runId: "checkout", path: join(h.ctx.cwd, "task-plan.json") };
+  h.entries.push({ type: "custom", customType: WORKFLOW_PLAN_ENTRY, data: { version: 1, kind: "set", ...plan } });
+  const evidence = [{ criterion: accepted.doneWhen[0]!, result: "Checkout passed" }];
+  const blocked = await h.complete(evidence);
+  assert.deepEqual(blocked.details.openSteps, [step.step]);
+  assert.equal(h.goal()?.status, "active");
+  assert.equal((await h.getTodo()).inheritedTodo.steps[0].step, step.step);
+  await assert.rejects(h.update({ todo: [] }), /owns the task plan/);
+  await h.update({ todo: [{ ...step, status: "completed" }] });
+  assert.deepEqual(workflowBinding(h.entries), plan);
+  assert.equal((await h.complete(evidence)).details.ok, true);
+});
+
+for (const legacy of [true, false]) test(`reopening restores the original coordinator after a different coordinator owned the session (legacy: ${legacy})`, async t => {
+  const h = await fixture(t, { workflow: "available" });
+  await h.update({ outcome: accepted });
+  const original = h.goal()!;
+  const plan = { owner: "rush-issues", path: join(h.ctx.cwd, "original", "task-plan.json"), runId: "original" };
+  h.entries.push({ type: "custom", customType: WORKFLOW_PLAN_ENTRY, data: { version: 1, kind: "set", ...plan } });
+  const other = { ...currentWorkflowOwner(h.entries)!, name: "another-coordinator", path: join(h.ctx.cwd, "other.md") };
+  h.entries.push({ type: "custom", customType: WORKFLOW_ENTRY_TYPE, data: workflowEntry(other) });
+  h.entries.push({ type: "custom", customType: WORKFLOW_PLAN_ENTRY,
+    data: { version: 1, kind: "set", owner: other.name, path: join(h.ctx.cwd, "other.json"), runId: "other" } });
+  await h.command("complete");
+  if (legacy) {
+    for (const entry of h.entries) if (entry.data?.goal) delete entry.data.goal.workflowBinding;
+  }
+  assert.deepEqual(currentWorkflowOwner(h.entries), other);
+  await h.update({ outcome: { ...accepted, status: "active" } });
+  assert.equal(h.goal()?.status, "active");
+  assert.deepEqual(h.goal()?.command, original.command);
+  assert.deepEqual(workflowBinding(h.entries), plan);
+  assert.equal(boundPlanPath(h.entries, currentWorkflowOwner(h.entries)!), plan.path);
+  assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
+  await h.command("complete");
+  const sameSkill = { name: plan.owner, path: original.command!.path, role: "coordinator", planOwner: "workflow" } as const;
+  h.entries.push({ type: "custom", customType: WORKFLOW_ENTRY_TYPE, data: workflowEntry(sameSkill) });
+  h.entries.push({ type: "custom", customType: WORKFLOW_PLAN_ENTRY,
+    data: { version: 1, kind: "set", owner: plan.owner, path: join(h.ctx.cwd, "new-run.json"), runId: "different-run" } });
+  await h.update({ outcome: { ...accepted, status: "active" } });
+  assert.deepEqual(h.goal()?.workflowBinding, original.workflowBinding);
+  assert.deepEqual(workflowBinding(h.entries), plan);
+  assert.equal(h.goal()?.status, "active");
+});
+
+test("reopening a Goal restores the run bound after its handback and resume", async t => {
+  const h = await fixture(t, { workflow: "available" });
+  await h.update({ outcome: accepted });
+  const goalId = h.goal()!.goalId;
+  const bind = (runId: string) => {
+    const plan = { owner: "rush-issues", runId, path: join(h.ctx.cwd, runId, "task-plan.json") };
+    h.entries.push({ type: "custom", customType: WORKFLOW_PLAN_ENTRY, data: { version: 1, kind: "set", ...plan } });
+    return plan;
+  };
+  bind("original");
+  assert.equal((await h.releaseWorkflow()).goalPaused, true);
+  await h.command("resume");
+  assert.equal(h.goal()?.goalId, goalId);
+  const resumed = bind("resumed");
+  await h.command("complete");
+  assert.equal(h.goal()?.status, "complete");
+  await h.update({ outcome: { ...accepted, status: "active" } });
+  assert.equal(h.goal()?.status, "active");
+  assert.deepEqual(workflowBinding(h.entries), resumed);
+});
+
 test("a failed workflow reopen keeps its binding across edits and reload", async t => {
   const h = await fixture(t, { workflow: "available" });
   await h.update({ outcome: accepted });
@@ -228,6 +348,10 @@ test("a failed workflow reopen keeps its binding across edits and reload", async
 
   await assert.rejects(h.update({ todo: [] }), /Restore \/skill:rush-issues/);
   writeFileSync(skill, "# Skill without workflow metadata");
+  const before = h.entries.length;
+  await assert.rejects(h.update({ outcome: refinement, todo: [{ step: "Replace original plan", status: "pending" }] }), /original workflow/);
+  assert.equal(h.entries.length, before);
+  assert.equal(h.goal()?.status, "complete");
   await h.update({ outcome: refinement });
   assert.equal(h.goal()?.status, "complete");
   writeFileSync(skill, contents);
@@ -302,8 +426,9 @@ test("auto-start defaults off, enabling does not replay existing state, and disa
   assert.equal(control.get(), "On");
   assert.equal(h.goal(), null);
   assert.equal(h.entries.length, before, "changing a preference does not start an existing outcome");
-  await h.update({ outcome: accepted });
-  assert.equal(h.goal()?.status, "active");
+  const result = await h.update({ outcome: accepted });
+  assert.equal(result.content[0].text, "Goal is running.");
+  assert.equal((await h.getGoal()).executionStatus, "active");
   await h.command("complete");
   await h.command("settings auto-start-from-outcome off");
   assert.equal(control.get(), "Off");
@@ -385,8 +510,15 @@ test("a separate coordinator cannot bypass a plain Goal's unfinished Todo or be 
       assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
       const result = await h.complete([{ criterion: accepted.doneWhen[0]!, result: "Checkout test passed" }]);
       assert.equal(result.details.ok, status === "completed");
-      if (status === "pending") assert.deepEqual(result.details.openSteps, ["Check receipts"]);
-      assert.equal(h.goal()?.status, status === "pending" ? "active" : "complete");
+      if (status === "pending") {
+        assert.deepEqual(result.details.openSteps, ["Check receipts"]);
+        const checklist = (await h.getTodo()).inheritedTodo;
+        assert.equal(checklist.steps[0].step, "Check receipts");
+        await assert.rejects(h.update({ todo: [{ step: "Different step", status: "completed" }] }), /owns the task plan/);
+        await h.update({ todo: [{ step: "Check receipts", status: "completed" }] });
+        assert.equal((await h.complete([{ criterion: accepted.doneWhen[0]!, result: "Checkout test passed" }])).details.ok, true);
+      }
+      assert.equal(h.goal()?.status, "complete");
       assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
     });
   }

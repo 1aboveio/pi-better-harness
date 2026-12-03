@@ -3,10 +3,18 @@ import { parentPort, workerData } from "node:worker_threads";
 import { collectRunFailures } from "./failures.ts";
 import { readMeta } from "./registry.ts";
 const revoked = new Int32Array(workerData.revocation);
-const assertCurrent = () => {
-    if (!Number.isSafeInteger(workerData.epoch) || Atomics.load(revoked, 0)) throw new Error("failure-fold-owner-revoked");
-};
-parentPort.on("message", ({ ids }) => {
+parentPort.on("message", ({ ids, cancelled }) => {
+    let nextProgress = performance.now() + workerData.progressIntervalMs;
+    const assertCurrent = () => {
+        if (!Number.isSafeInteger(workerData.epoch) || Atomics.load(revoked, 0)) throw new Error("failure-fold-owner-revoked");
+        if (Atomics.load(cancelled, 0)) throw new Error("failure-fold-batch-cancelled");
+        // Called while advancing through IDs and log chunks. A blocked read cannot renew the deadline.
+        const now = performance.now();
+        if (now >= nextProgress) {
+            nextProgress = now + workerData.progressIntervalMs;
+            parentPort.postMessage({ progress: true });
+        }
+    };
     try {
         assertCurrent();
         if (!Array.isArray(ids) || ids.length > 128) throw new Error("failure-fold-batch-overflow");

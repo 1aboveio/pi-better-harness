@@ -58,12 +58,16 @@ test("discovery rejects malformed links and sorts valid contributions", () => {
   registry.dispose();
 });
 
-test("native settings list selects package links without opening or changing them itself", async () => {
+test("grouped settings menu selects package links without opening or changing them itself", async () => {
   let page;
   let opened = false;
   const ctx = { ui: { custom(build) { return new Promise(resolve => { page = build({}, theme, {}, resolve); }); } } };
   const selected = chooseHarnessSetting(ctx, [{ id: "sandbox", label: "Sandbox", command: "/sandbox", open() { opened = true; } }], "link:sandbox");
-  assert.match(page.render(80).join("\n"), /Sandbox settings\s+Open/);
+  assert.match(page.render(80).join("\n"), /Sandbox settings\s+›/);
+  const narrow = page.render(24);
+  assert.ok(narrow.every(line => visibleWidth(line) <= 24));
+  assert.match(narrow.join("\n"), /Agents & permissions\s+> Sandbox settings\s+›/);
+  assert.match(narrow.join(" "), /to open/);
   assert.match(page.render(80).join("\n"), /You can also run \/sandbox/);
   page.handleInput("\r");
   assert.equal(await selected, "link:sandbox");
@@ -113,7 +117,7 @@ test("the selected setting explains its effect at narrow and wide terminal width
   assert.match(layout, /Tree nests tasks under their\s+agent/);
   assert.doesNotMatch(layout, /Ctrl\+S/);
   page.handleInput("\x1b[B");
-  assert.match(page.render(100).join("\n"), /Subagent settings\s+Open/);
+  assert.match(page.render(100).join("\n"), /Subagent settings\s+›/);
   assert.match(page.render(100).join("\n"), /You can also run \/subagents settings/);
   page.handleInput("\x1b");
   await opening;
@@ -137,6 +141,7 @@ test("keyboard order groups controls with their package pages and keeps third-pa
     "Navigator layout", "Pin work panels", "tool-output", "Tool progress animation",
     "extra-control", "extra-page",
   ];
+  assert.match(page.render(80).join("\n"), /Goals & workflows\n> Auto-start Goals/);
   for (const label of expected) {
     assert.ok(page.render(80).some(line => line.startsWith(`> ${label}  `)), label);
     page.handleInput("\x1b[B");
@@ -355,9 +360,9 @@ test("Harness instructions start Off, allow editing while On, and keep the draft
   const edits = [undefined, customPrompt];
   const pages = [
     page => {
-      assert.match(page.render(80).join("\n"), /Harness instructions\s+Off/);
+      assert.match(page.render(80).join("\n"), /Harness instructions \(Beta\)\s+Off/);
       assert.doesNotMatch(page.render(80).join("\n"), /Instructions prompt/);
-      selectRow(page, "Harness instructions");
+      selectRow(page, "Harness instructions (Beta)");
     },
     page => selectRow(page, "Instructions prompt"),
     page => {
@@ -366,15 +371,15 @@ test("Harness instructions start Off, allow editing while On, and keep the draft
     },
     page => {
       assert.ok(readFileSync(path, "utf8").includes(customPrompt));
-      selectRow(page, "Harness instructions");
+      selectRow(page, "Harness instructions (Beta)");
     },
     page => {
       assert.equal(readFileSync(path, "utf8"), original);
-      selectRow(page, "Harness instructions");
+      selectRow(page, "Harness instructions (Beta)");
     },
     page => {
       assert.ok(readFileSync(path, "utf8").includes(customPrompt));
-      assert.match(page.render(80).join("\n"), /Harness instructions\s+On/);
+      assert.match(page.render(80).join("\n"), /Harness instructions \(Beta\)\s+On/);
       page.handleInput("\x1b");
     },
   ];
@@ -390,4 +395,25 @@ test("Harness instructions start Off, allow editing while On, and keep the draft
   assert.deepEqual(errors, []);
   assert.equal(pages.length, 0);
   assert.equal(edits.length, 0);
+});
+
+test("the installed settings hub saves the OpenAI native compaction toggle in both directions", async () => {
+  const pi = eventApi();
+  let command;
+  pi.on = () => {};
+  pi.registerCommand = (_name, options) => { command = options.handler; };
+  harnessSettings(pi);
+  let page;
+  const errors = [];
+  const opening = command("", { mode: "tui", isIdle: () => true, sessionManager: { getBranch: () => [] },
+    ui: { notify: message => errors.push(message), custom: build => new Promise(resolve => { page = build({}, theme, {}, resolve); }) } });
+  for (const expected of [true, false]) {
+    selectRow(page, "OpenAI native compaction");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(JSON.parse(readFileSync(join(isolatedAgentDir, "settings.json"), "utf8")).piBetterHarness.openaiNativeCompaction, expected);
+    assert.match(page.render(80).join("\n"), expected ? /OpenAI native compaction\s+On/ : /OpenAI native compaction\s+Off/);
+  }
+  page.handleInput("\x1b");
+  await opening;
+  assert.deepEqual(errors, []);
 });

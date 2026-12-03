@@ -1,12 +1,12 @@
 import test from "node:test";
 import { openSync, writeSync, closeSync } from "node:fs";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, appendFileSync, renameSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, appendFileSync, renameSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import type { Socket } from "node:net";
-import { WorkReadModel } from "../src/runtime/read-model.ts";
+import { WorkReadModel, type WorkSnapshot } from "../src/runtime/read-model.ts";
 import { WorkQueries } from "../src/runtime/queries.ts";
 
 test("A staged source race degrades A but preserves verified B frames and cursor", async () => {
@@ -54,6 +54,60 @@ test("A staged source race degrades A but preserves verified B frames and cursor
     model.invalidate("Source root unavailable");
     assert.equal(model.snapshot(scope).status, "degraded", "unknown root failures still affect B");
     assert.ok(bFrames > 0);
+  } finally { await model.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("verification retries a changed archive when only the live run was hinted", async () => {
+  const root = mkdtempSync(join(tmpdir(), "scope-archive-race-"));
+  const durableDir = join(root, "durable");
+  const id = "sa_race";
+  const meta = { id, cwd: root, sessionId: id, status: "completed", startedAt: 1,
+    recipe: { version: 1, sessionId: id, cwd: root, sessionDir: join(durableDir, "sessions") } };
+  const runDir = join(root, "runs", id);
+  const archives = join(durableDir, "attempts");
+  mkdirSync(runDir, { recursive: true });
+  mkdirSync(archives, { recursive: true });
+  const live = join(runDir, "meta.json"), archive = join(archives, id + ".json");
+  writeFileSync(live, JSON.stringify(meta));
+  writeFileSync(archive, JSON.stringify({ version: 1, meta }));
+  const model = new WorkReadModel(root, "archive-race", { baseDir: root, durableDir, intervalMs: 60000 });
+  try {
+    await model.reconcile();
+    for (const watcher of (model as any).watchers.values()) watcher.close();
+    for (const entry of (model as any).rootParents.values()) entry.watcher.close();
+    writeFileSync(live, JSON.stringify({ ...meta, name: "updated" }));
+    appendFileSync(archive, "\n");
+    await (model as any).scan([live]);
+    assert.match(model.observation().reason!, /Source changed during observation/);
+    await model.reconcile(false);
+    assert.equal(model.snapshot({ id }).status, "ready");
+    assert.equal(model.snapshot({ id }).rows[0]!.meta.name, "updated");
+  } finally { await model.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("verification retries a removed run when only its updated archive was hinted", async () => {
+  const root = mkdtempSync(join(tmpdir(), "removed-run-"));
+  const durableDir = join(root, "durable");
+  const id = "sa_removed", live = join(root, "runs", id, "meta.json");
+  const archive = join(durableDir, "attempts", id + ".json");
+  const archived = { id, cwd: root, sessionId: id, status: "completed", startedAt: 1,
+    recipe: { version: 1, sessionId: id, cwd: root, sessionDir: join(durableDir, "sessions") } };
+  mkdirSync(join(root, "runs", id), { recursive: true });
+  mkdirSync(join(durableDir, "attempts"), { recursive: true });
+  writeFileSync(live, JSON.stringify({ ...archived, name: "original" }));
+  writeFileSync(archive, JSON.stringify({ version: 1, meta: archived }));
+  const model = new WorkReadModel(root, "removed-run", { baseDir: root, durableDir, intervalMs: 60000 });
+  try {
+    await model.reconcile();
+    for (const watcher of (model as any).watchers.values()) watcher.close();
+    for (const entry of (model as any).rootParents.values()) entry.watcher.close();
+    writeFileSync(archive, JSON.stringify({ version: 1, meta: { ...archived, name: "archived" } }));
+    rmSync(live);
+    await (model as any).scan([archive]);
+    assert.equal(model.snapshot({ id }).rows[0]!.meta.name, "original");
+    await model.reconcile(false);
+    assert.equal(model.snapshot({ id }).status, "ready");
+    assert.equal(model.snapshot({ id }).rows[0]!.meta.name, "archived");
   } finally { await model.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -326,4 +380,60 @@ test("a failing detail subscriber requests resync without failing shared publica
     detail.handle({ type: "runtime_subscribe", scope: { id: "sa_detail", detail: true } });
     assert.equal(callbacks.size, 2, "the detail reader can subscribe again after resync");
   } finally { detail.close(); list.close(); }
+});
+
+test("a detail read between a log append and indexing recovers on the same subscription", async () => {
+  const root = mkdtempSync(join(tmpdir(), "scope-live-detail-"));
+  const id = "sa_detail", dir = join(root, "runs", id), log = join(dir, "output.log");
+  const event = (text: string) => JSON.stringify({ type: "message_update", message: { role: "assistant", content: text } }) + "\n";
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "meta.json"), JSON.stringify({ id, cwd: root, startedAt: 1, status: "running", pid: process.pid }));
+  writeFileSync(log, event("first"));
+  const model = new WorkReadModel(root, "live-detail", { baseDir: root, durableDir: join(root, "durable"), intervalMs: 60000 });
+  const events: any[] = [];
+  const socket = Object.assign(new EventEmitter(), { write(line: string) { events.push(JSON.parse(line).event); return true; } });
+  const queries = new WorkQueries(model, socket as unknown as Socket);
+  const scope = { id, detail: true };
+  try {
+    await model.reconcile();
+    let unrelatedUpdates = 0;
+    for (let i = 0; i < 16; i++) model.onChange(() => unrelatedUpdates++, { cwd: root, sessionId: `unrelated-${i}` });
+    const before = model.metrics.logProjections;
+    appendFileSync(log, event("second"));
+    const pending = queries.handle({ type: "runtime_subscribe", scope }) as WorkSnapshot;
+    assert.equal(pending.status, "rebuilding");
+    assert.deepEqual(pending.rows, []);
+    assert.equal(model.snapshot({ id }).status, "ready");
+    await model.reconcile();
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, "runtime_snapshot");
+    assert.equal(events[0].snapshot.rows[0].detail.transcript.entries[0].content[0].text, "second");
+    assert.equal(unrelatedUpdates, 0);
+    assert.equal(model.metrics.logProjections - before, 1);
+  } finally { queries.close(); await model.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("replacing a log with the same size and mtime refreshes cached detail", async () => {
+  const root = mkdtempSync(join(tmpdir(), "scope-replaced-log-"));
+  const id = "sa_detail", dir = join(root, "runs", id), log = join(dir, "output.log");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "meta.json"), JSON.stringify({ id, cwd: root, status: "completed", startedAt: 1 }));
+  const write = (text: string) => {
+    writeFileSync(log + ".new", JSON.stringify({ type: "message_update", message: { role: "assistant", content: text } }) + "\n");
+    utimesSync(log + ".new", 1000, 1000);
+    renameSync(log + ".new", log);
+  };
+  write("first");
+  const model = new WorkReadModel(root, "replaced-log", { baseDir: root, durableDir: join(root, "durable"), intervalMs: 60000 });
+  const scope = { id, detail: true };
+  try {
+    await model.reconcile();
+    const first = model.snapshot(scope);
+    assert.equal(first.rows[0]?.detail?.transcript.entries[0].content[0].text, "first");
+    write("other");
+    await model.reconcile();
+    const next = model.snapshot(scope);
+    assert.notEqual(next.scopeRevision, first.scopeRevision, "the worker must invalidate its encoded snapshot too");
+    assert.equal(next.rows[0]?.detail?.transcript.entries[0].content[0].text, "other");
+  } finally { await model.close(); rmSync(root, { recursive: true, force: true }); }
 });

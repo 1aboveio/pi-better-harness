@@ -1,0 +1,25 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Prompt manager · Pi Better Harness</title><link rel="stylesheet" href="/manager.css"></head><body><aside class="rail"><div class="brand"><img src="/console-logo.png" width="40" height="40" alt=""><div><b>Pi Better <br>Harness</b><small>Local console</small></div></div>
+<nav aria-label="Main navigation"></nav><div class="rail-foot" hidden>Agent directory<code></code></div></aside>
+<header class="crumb">Local <span>/</span> <strong></strong></header>
+<main class="prompts"><div class="page-head"><h1>Prompt manager</h1><a class="action" href="#revision-history" id="history-link">Revision history</a></div>
+<div class="revision-bar panel"><div><span class="caption">Active revision</span><strong id="active-id"></strong></div>
+<label>Editing from<select id="revisions"></select></label><button id="refresh">Refresh</button></div>
+<p role="status" id="notice"></p><nav class="tabs" aria-label="Prompt workspace"><button data-view="edit">Edit</button><button data-view="replay">Replay</button></nav>
+<section id="edit"><div class="workspace">
+<section class="panel module-list"><h2>Modules</h2><div id="rows"></div><button id="add">+ Add module</button></section>
+<section class="panel module-edit"><span id="module-origin" class="caption"></span><h2 id="module-title">Module</h2><code id="module-id"></code><div id="editor"></div>
+<details><summary>Review changes</summary><pre id="draftDiff"></pre></details><footer><button class="primary" id="save">Save revision</button><button id="compare">Replay saved revision</button></footer></section>
+<section class="panel preview"><span class="caption">Working draft</span><h2>Full prompt preview</h2><p id="omission"></p><div id="draft"></div></section></div>
+<details class="panel disclosure"><summary>Publication</summary><h2>Changes from parent</h2><pre id="parentDiff"></pre><h2>Changes from active</h2><pre id="diff"></pre><button id="publish">Publish manually</button><h2>Installed block</h2><pre id="installed"></pre></details></section>
+<section id="replay" hidden><div class="page-head"><h2>Replay</h2><label>Replay mode<select id="mode"><option value="fork">Session fork</option><option value="sessions">Evaluate sessions</option><option value="single">Captured response only</option><option value="suite">Reviewed case suite</option></select></label></div>
+<section class="panel replay-config"><div class="pair"><label>Baseline revision<select id="base"></select></label><label>Candidate revision<select id="target"></select></label></div><details><summary>Selected compositions</summary><pre id="compositions"></pre></details></section>
+<section id="sessions" hidden><h2>Complete sessions</h2><div id="sessionSet"></div><button id="runSessions">Evaluate selected sessions</button></section>
+<section id="fork"><label>Recommended fork<select id="forks"></select></label><pre id="forkDetails"></pre><button id="runFork">Run session fork</button></section>
+<section id="single" hidden><label>Captured request<select id="captures"></select></label><pre id="captureDetails"></pre><button id="runResponse">Replay a response</button></section>
+<section id="suite" hidden><label>Reviewed suite<select id="suites"></select></label><label>Model<select id="models"></select></label><label>Samples per case<input id="samples" type="number" min="1" max="16" value="1"></label><button id="evaluate">Evaluate case suite</button></section>
+<h2>Comparison evidence</h2><label>Result<select id="evidence"></select></label><div id="result"></div>
+<label>Rubric<textarea id="rubric" rows="2"></textarea></label><label>Judgment<textarea id="judgment" rows="3"></textarea></label><footer><button id="judge">Record judgment</button><button id="promote">Promote evaluated revision</button></footer></section>
+
+<details class="panel disclosure" id="revision-history"><summary>Revision history</summary><dl id="status" class="metadata"></dl><div id="history"></div></details>
+<section id="packageProof"></section></main><script type="module" src="/manager.js"></script></body></html>

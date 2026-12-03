@@ -25,6 +25,7 @@ pi install npm:pi-better-sandbox
 pi install npm:pi-better-subagents
 pi install npm:pi-better-background-tasks
 pi install npm:pi-better-ssh
+pi install npm:pi-better-server
 pi install npm:pi-better-goal
 pi install npm:pi-better-model-router
 ```
@@ -34,6 +35,8 @@ The backward-compatible bundled installation remains available:
 ```sh
 pi install npm:pi-better-harness
 ```
+
+Both Harness install methods include the shared server for subagents and background tasks. Remote session commands are off by default. Set `PI_BETTER_SERVER_ENABLE_REMOTE=1` before starting Pi to enable `/remote` and `/detach`. The same variable enables the `pi-remote` CLI.
 
 ## Minimal Tool Output
 
@@ -83,6 +86,7 @@ Do not use the bundle when you only need one extension; install that package dir
 - `pi-better-sandbox`: an opt-in write sandbox for Pi's foreground tools.
 - `pi-better-subagents`: detached, sandboxed subagent runs.
 - `pi-better-background-tasks`: durable shell tasks, watchers, logs, and status inspection.
+- `pi-better-server` provides the shared task runtime and opt-in remote session commands.
 - `pi-better-ssh`: safe synchronous remote commands over reusable SSH connections.
 - `pi-better-goal`: explicit triggers, pause/resume, and background-aware continuation.
 - [`pi-better-model-router`](packages/pi-better-model-router/README.md): price-based routing between DeepSeek and Ollama Cloud.

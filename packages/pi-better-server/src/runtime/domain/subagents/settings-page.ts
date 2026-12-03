@@ -46,31 +46,32 @@ export interface SubagentSettingsHandlers {
     reset(): void;
     /** Opens the same catalog as `/agents`. The caller closes this page first. */
     openAgents?(): void;
+    settingsChanged?(): void;
 }
 
 type EditTarget = { kind: "cap" } | { kind: "toolWait" } | { kind: "stuck" } | { kind: "timeout" };
 
-const rows = [
-    { kind: "mode", label: "Delegation mode" },
-    { kind: "cap", label: "Concurrent subagents" },
-    { kind: "workspace", label: "Git workspace" },
-    { kind: "timeout", label: "Run timeout" },
-    { kind: "toolWait", label: "Tool-wait alert" },
-    { kind: "stuck", label: "No-progress alert" },
-    { kind: "skills", label: "Skill exposure" },
-    { kind: "choose", label: "Selected skills" },
-    { kind: "agents", label: "Agents" },
-    { kind: "reset", label: "Reset to defaults" },
+const settingsRows = [
+    { section: "Delegation", kind: "mode", label: "Delegation mode" },
+    { section: "Delegation", kind: "cap", label: "Concurrent subagents" },
+    { section: "Delegation", kind: "workspace", label: "Git workspace" },
+    { section: "Run limits & alerts", kind: "timeout", label: "Run timeout" },
+    { section: "Run limits & alerts", kind: "toolWait", label: "Tool-wait alert" },
+    { section: "Run limits & alerts", kind: "stuck", label: "No-progress alert" },
+    { section: "Skills & agents", kind: "skills", label: "Skill exposure" },
+    { section: "Skills & agents", kind: "choose", label: "Selected skills" },
+    { section: "Skills & agents", kind: "agents", label: "Agent catalog" },
+    { section: "Session defaults", kind: "reset", label: "Reset to defaults" },
 ] as const;
 
-type Row = typeof rows[number];
-const labelWidth = Math.max(...rows.map(({ label }) => Tui.visibleWidth(label)));
+const skillModeRows = [
+    { section: "Skill exposure", kind: "inherit", label: "Load all skills" },
+    { section: "Skill exposure", kind: "none", label: "Load no skills" },
+    { section: "Skill exposure", kind: "explicit", label: "Load selected skills only" },
+] as const satisfies readonly { section: string; kind: SkillExposureMode; label: string }[];
 
-const SKILL_MODES: readonly { mode: SkillExposureMode; label: string }[] = [
-    { mode: "inherit", label: "Discover automatically" },
-    { mode: "none", label: "No skill catalog" },
-    { mode: "explicit", label: "Selected skills" },
-];
+type Row = typeof settingsRows[number] | typeof skillModeRows[number];
+const labelWidth = Math.max(...settingsRows.map(({ label }) => Tui.visibleWidth(label)));
 
 const MAX_TIMEOUT = "24 hours";
 
@@ -82,14 +83,6 @@ function parseRunTimeout(input: string): number {
         throw new Error("Enter 24 hours or a duration up to 1440 minutes.");
     }
     return minutes;
-}
-
-function skillLabel(mode: SkillExposureMode): string {
-    return SKILL_MODES.find((entry) => entry.mode === mode)!.label;
-}
-
-function cycleSkillMode(mode: SkillExposureMode): SkillExposureMode {
-    return mode === "inherit" ? "none" : "inherit";
 }
 
 function skillSource(settings: SubagentSettingsSnapshot): string {
@@ -106,10 +99,10 @@ function settingValue(kind: Row["kind"], s: SubagentSettingsSnapshot): string {
         case "timeout": return s.maxMinutes === 0 || s.maxMinutes >= 1440 ? MAX_TIMEOUT : `${s.maxMinutes} min`;
         case "toolWait": return s.toolWaitMinutes === 0 ? "Off" : `${s.toolWaitMinutes} min`;
         case "stuck": return s.stuckMinutes === 0 ? "Off" : `${s.stuckMinutes} min`;
-        case "skills": return skillLabel(s.skillsMode);
-        case "choose": return s.skillsMode === "explicit" ? `${s.skillsPaths.length} checked` : "Choose…";
-        case "agents": return "Open";
-        case "reset": return "Restore";
+        case "skills": return skillModeRows.find(entry => entry.kind === s.skillsMode)!.label;
+        case "choose": return s.skillsMode === "explicit" ? `${s.skillsPaths.length} checked ›` : "›";
+        case "agents": return "›";
+        case "inherit": case "none": case "explicit": case "reset": return "";
     }
 }
 
@@ -127,7 +120,10 @@ function description(kind: Row["kind"], s: SubagentSettingsSnapshot): string {
         case "timeout": return "Stop a subagent when its run reaches this limit. The maximum is 24 hours.";
         case "toolWait": return "Notify the parent when a tool call stays open this long. Enter 0 to turn this alert off.";
         case "stuck": return "Notify the parent after this long without progress. Time spent waiting for a tool is excluded. Enter 0 to turn this alert off.";
-        case "skills": return "Choose how new subagents discover skills.\n" + skillSource(s);
+        case "skills": return "Choose which skills new subagents load by default.\n" + skillSource(s);
+        case "inherit": return "Let Pi discover all available skills when a subagent starts.";
+        case "none": return "Start new subagents with no skills.";
+        case "explicit": return "Choose the skills new subagents will load.";
         case "choose": return "Choose the skills to load for new subagents.";
         case "agents": return "Browse agent roles and edit their profiles in /agents.";
         case "reset": return "Restore saved defaults for this session, including its workspace, limits, and skills.";
@@ -141,15 +137,17 @@ function primaryKey(action: Tui.Keybinding, excludeSpace = false): string | unde
     return key.split("+").map(part => part.length === 1 ? part : part[0]!.toUpperCase() + part.slice(1)).join("+");
 }
 
-function shortcuts(kind: Row["kind"], editing: boolean): string {
+function shortcuts(kind: Row["kind"], editing: boolean, choosingMode: boolean): string {
     const cancel = primaryKey("tui.select.cancel");
     const confirm = primaryKey(editing ? "tui.input.submit" : "tui.select.confirm", !editing);
     const change = confirm ? `${confirm}/Space` : "Space";
-    const verb = kind === "agents" || kind === "choose" ? "open" : kind === "reset" ? "restore" : "change";
+    const verb = choosingMode ? "select"
+        : kind === "agents" || kind === "choose" || kind === "skills" ? "open"
+        : kind === "reset" ? "restore" : "change";
     const actions = editing ? [confirm && `${confirm} to apply`]
         : kind === "timeout" ? ["Space for 24 hours", confirm && `${confirm} to edit minutes`]
         : [`${change} to ${verb}`];
-    if (!editing) actions.push("Ctrl+S to save defaults");
+    if (!editing && !choosingMode) actions.push("Ctrl+S to save defaults");
     if (cancel) actions.push(`${cancel} to ${editing ? "cancel" : "go back"}`);
     return actions.filter(Boolean).join(" · ");
 }
@@ -160,10 +158,13 @@ export function createSubagentSettingsPage(
     requestRender: () => void,
     close: () => void,
     getHeight: () => number = () => process.stdout.rows ?? 30,
+    selected?: typeof settingsRows[number]["kind"],
 ): Tui.Component & Tui.Focusable {
     const input = new Tui.Input();
+    let settings = handlers.get();
     let focused = false;
-    let row = 0;
+    let rows: readonly Row[] = settingsRows;
+    let row = Math.max(0, rows.findIndex(entry => entry.kind === selected));
     let editing: EditTarget | undefined;
     let picker: ReturnType<typeof createSkillPicker> | undefined;
     let rememberedSkillPaths: string[] | undefined;
@@ -177,6 +178,12 @@ export function createSubagentSettingsPage(
         requestRender();
     }
 
+    function reportChange(text: string): void {
+        settings = handlers.get();
+        handlers.settingsChanged?.();
+        report(text);
+    }
+
     function startEditing(target: EditTarget, value: string): void {
         editing = target;
         input.setValue(value);
@@ -188,14 +195,19 @@ export function createSubagentSettingsPage(
     function finishEditing(text: string): void {
         input.focused = false;
         editing = undefined;
-        report(text);
+        reportChange(text);
     }
 
-    function openSkillPicker(initial: readonly string[], previousMode: SkillExposureMode): void {
+    function closeModeMenu(): void {
+        rows = settingsRows;
+        row = settingsRows.findIndex(entry => entry.kind === "skills");
+    }
+
+    function openSkillPicker(): void {
         picker = createSkillPicker({
             theme,
             skills: handlers.discoverSkills?.() ?? [],
-            selected: initial,
+            selected: settings.skillsMode === "explicit" ? settings.skillsPaths : rememberedSkillPaths ?? [],
             requestRender,
             getHeight,
             title: "Selected skills",
@@ -204,37 +216,42 @@ export function createSubagentSettingsPage(
                     if (paths.length === 0) {
                         handlers.changeSkills("none", []);
                         rememberedSkillPaths = [];
-                        report("No skills checked. Skill exposure set to No skill catalog.");
-                        return { ok: true, message: "No skill catalog selected." };
+                        reportChange("No skills checked. New subagents will load no skills.");
+                        return { ok: true, message: "No skills selected." };
                     }
                     handlers.changeSkills("explicit", paths);
                     rememberedSkillPaths = [...paths];
-                    report(`${paths.length} skill${paths.length === 1 ? "" : "s"} selected.`);
+                    reportChange(`${paths.length} skill${paths.length === 1 ? "" : "s"} selected.`);
                     return { ok: true, message: `${paths.length} selected.` };
                 } catch (cause) {
                     return { ok: false, message: cause instanceof Error ? cause.message : String(cause) };
                 }
             },
-            finish() { picker = undefined; requestRender(); },
+            finish() {
+                picker = undefined;
+                if (rows === skillModeRows) closeModeMenu();
+                requestRender();
+            },
             cancel() {
                 picker = undefined;
-                report(previousMode === "explicit" ? "Skill selection unchanged." : "Skill mode unchanged.");
-                requestRender();
+                report("Skill selection unchanged.");
             },
         });
         picker.focused = focused;
         requestRender();
     }
 
-    function action(settings: SubagentSettingsSnapshot, selected: Row, key: string): void {
+    function action(selected: Row, key: string): void {
         try {
+            // Defaults may have changed in a second Pi session since this page opened.
+            settings = handlers.get();
             if (selected.kind === "workspace") {
                 handlers.changeWorkspace(settings.gitWorkspace === "worktree" ? "clone" : "worktree");
-                report("Session workspace updated.");
+                reportChange("Session workspace updated.");
             } else if (selected.kind === "mode") {
                 const next = DELEGATION_MODES[(DELEGATION_MODES.indexOf(settings.mode) + 1) % DELEGATION_MODES.length]!;
                 handlers.changeMode(next);
-                report("Session mode updated.");
+                reportChange("Session mode updated.");
             } else if (selected.kind === "cap") {
                 startEditing({ kind: "cap" }, String(settings.maxConcurrent));
             } else if (selected.kind === "toolWait") {
@@ -244,27 +261,27 @@ export function createSubagentSettingsPage(
             } else if (selected.kind === "timeout") {
                 if (key === " ") {
                     handlers.changeTiming("maxMinutes", 0);
-                    report("Run timeout set to 24 hours.");
+                    reportChange("Run timeout set to 24 hours.");
                 } else {
                     startEditing(selected, settings.maxMinutes === 0 || settings.maxMinutes >= 1440 ? MAX_TIMEOUT : String(settings.maxMinutes));
                 }
             } else if (selected.kind === "skills") {
+                rows = skillModeRows;
+                row = skillModeRows.findIndex(entry => entry.kind === settings.skillsMode);
+                message = "";
+            } else if (selected.kind === "inherit" || selected.kind === "none") {
                 if (settings.skillsMode === "explicit") rememberedSkillPaths = [...settings.skillsPaths];
-                const next = cycleSkillMode(settings.skillsMode);
-                handlers.changeSkills(next, []);
-                report(`Skill exposure: ${skillLabel(next).toLowerCase()}.`);
-            } else if (selected.kind === "choose") {
-                openSkillPicker(
-                    settings.skillsMode === "explicit" ? settings.skillsPaths : rememberedSkillPaths ?? [],
-                    settings.skillsMode,
-                );
-                return;
+                handlers.changeSkills(selected.kind, []);
+                closeModeMenu();
+                reportChange(`Skill exposure: ${selected.label.toLowerCase()}.`);
+            } else if (selected.kind === "choose" || selected.kind === "explicit") {
+                openSkillPicker();
             } else if (selected.kind === "agents") {
                 handlers.openAgents?.();
             } else {
                 handlers.reset();
                 rememberedSkillPaths = undefined;
-                report("Session settings reset to saved defaults.");
+                reportChange("Session settings reset to saved defaults.");
             }
         } catch (cause) {
             report(cause instanceof Error ? cause.message : String(cause), true);
@@ -314,14 +331,17 @@ export function createSubagentSettingsPage(
             input.focused = editing !== undefined && value;
             if (picker) picker.focused = value;
         },
-        invalidate() { input.invalidate(); picker?.invalidate(); },
+        invalidate() {
+            settings = handlers.get();
+            input.invalidate();
+            picker?.invalidate();
+        },
         handleInput(data: string) {
             if (picker) {
-                picker.handleInput(data);
+                picker.handleInput?.(data);
                 requestRender();
                 return;
             }
-            const settings = handlers.get();
             if (editing) {
                 input.handleInput(data);
                 requestRender();
@@ -329,23 +349,26 @@ export function createSubagentSettingsPage(
             }
             const selected = rows[row]!;
             const keys = Tui.getKeybindings();
-            if (keys.matches(data, "tui.select.cancel")) close();
-            else if (keys.matches(data, "tui.select.up") || keys.matches(data, "tui.select.down")) {
+            if (keys.matches(data, "tui.select.cancel")) {
+                if (rows === skillModeRows) {
+                    closeModeMenu();
+                    message = "";
+                } else close();
+            } else if (keys.matches(data, "tui.select.up") || keys.matches(data, "tui.select.down")) {
                 row = Math.max(0, Math.min(rows.length - 1, row + (keys.matches(data, "tui.select.up") ? -1 : 1)));
                 message = "";
-            } else if (keys.matches(data, "tui.select.confirm") || data === " ") action(settings, selected, data);
-            else if (Tui.matchesKey(data, "ctrl+s")) {
+            } else if (keys.matches(data, "tui.select.confirm") || data === " ") action(selected, data);
+            else if (rows === settingsRows && Tui.matchesKey(data, "ctrl+s")) {
                 const result = handlers.save();
                 if (result.ok) {
                     rememberedSkillPaths = settings.skillsMode === "explicit" ? [...settings.skillsPaths] : undefined;
-                }
-                report(result.message, !result.ok);
+                    reportChange(result.message);
+                } else report(result.message, true);
             }
             requestRender();
         },
         render(width: number) {
             if (picker) return picker.render(width);
-            const settings = handlers.get();
             const w = Math.max(1, Math.floor(width));
             const height = Math.max(1, Math.floor(getHeight()));
             const valueColumn = 2 + labelWidth + 2;
@@ -353,16 +376,23 @@ export function createSubagentSettingsPage(
             let selectedStart = 0;
             let selectedEnd = 0;
             for (const [index, entry] of rows.entries()) {
+                const startsSection = rows[index - 1]?.section !== entry.section;
+                if (startsSection) {
+                    if (index > 0) body.push("");
+                    body.push(theme.fg("muted", theme.bold(entry.section)));
+                }
                 const active = index === row;
                 const value = settingValue(entry.kind, settings);
                 const stacked = valueColumn + Math.max(Tui.visibleWidth(value), editing?.kind === entry.kind ? 8 : 0) > w;
                 const column = stacked ? Math.min(4, Math.max(0, w - 1)) : valueColumn;
                 const valueText = editing?.kind === entry.kind
                     ? input.render(Math.max(1, w - column))[0] ?? ""
-                    : active ? theme.inverse(value) : theme.fg("muted", value);
+                    : active && entry.kind !== "choose" && entry.kind !== "agents" ? theme.inverse(value) : theme.fg(active ? "accent" : "muted", value);
                 const label = (active ? "> " : "  ") + theme.fg(active ? "accent" : "text", entry.label);
                 if (active) selectedStart = body.length;
-                if (stacked) {
+                if (!value) {
+                    body.push(label);
+                } else if (stacked) {
                     const valueLines = Tui.wrapTextWithAnsi(valueText, Math.max(1, w - column));
                     body.push(label, ...valueLines.map(line => " ".repeat(column) + line));
                 } else {
@@ -372,7 +402,7 @@ export function createSubagentSettingsPage(
             }
 
             const selected = rows[row]!.kind;
-            const hint = shortcuts(selected, editing !== undefined);
+            const hint = shortcuts(selected, editing !== undefined, rows === skillModeRows);
             const wrap = (text: string, color: Parameters<Theme["fg"]>[0]) =>
                 Tui.wrapTextWithAnsi(text, Math.max(1, w - 2)).map(line => "  " + theme.fg(color, line));
             const help = wrap(description(selected, settings), "text");

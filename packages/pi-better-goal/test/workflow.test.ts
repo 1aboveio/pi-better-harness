@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -258,6 +258,17 @@ test("an alias declaring workflow-alias-of binds its coordinator for goal handba
   }, undefined, undefined, toolContext(ctx)), /read-only handoff/);
   await goalHandlers.get("input")?.({ source: "extension", text: "/skill:resolve-issues #312" }, ctx);
   assert.equal(currentWorkflowOwner(entries), null, "synthetic input does not reacquire ownership");
+  const originalAlias = readFileSync(aliasPath, "utf8");
+  registered.set("other", rushPath);
+  writeFileSync(aliasPath, "---\nmetadata:\n  workflow-alias-of: other\n---\n");
+  const beforeResume = entries.length;
+  const blocked = await goalTools.get("goal_resume")!.execute("changed-binding", {}, undefined, undefined, toolContext(ctx));
+  assert.equal((blocked.details as any).ok, false);
+  assert.equal(currentGoalSnapshot(ctx)?.status, "paused");
+  assert.equal(currentWorkflowOwner(entries), null);
+  assert.equal(entries.length, beforeResume);
+  assert.equal(userMessages.length, before);
+  writeFileSync(aliasPath, originalAlias);
   const resumed = await goalTools.get("goal_resume")!.execute("go-ahead", { reason: "authorize resolving the issues" }, undefined, undefined, toolContext(ctx));
   assert.equal((resumed.details as { ok: boolean }).ok, true, "the user's go-ahead resumes a handed-back goal");
   assert.equal(currentGoalSnapshot(ctx)?.goalId, goalId);

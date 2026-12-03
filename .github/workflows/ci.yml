@@ -28,6 +28,7 @@ jobs:
       windows: ${{ steps.areas.outputs.windows }}
       server: ${{ steps.areas.outputs.server }}
       extensions: ${{ steps.areas.outputs.extensions }}
+      resources: ${{ steps.areas.outputs.resources }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,20 +37,18 @@ jobs:
       - name: Select the lanes this change needs
         id: areas
         run: node scripts/ci-changed-areas.mjs
-  # Two groups run as separate jobs so a server change waits for the slower
-  # measurement only, not for both. Each group still gets its own clean VM, which
-  # is what makes a resource measurement meaningful.
+  # Keep timing measurements on separate VMs from other tests.
   shared-read-resources:
     name: shared-read-resources (${{ matrix.os }}, ${{ matrix.group }})
     needs: changes
-    if: needs.changes.outputs.server == 'true'
+    if: needs.changes.outputs.resources == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-latest]
-        group: [runtime, reads]
+        group: [runtime, standalone, reads]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -68,7 +67,7 @@ jobs:
           PI_FULL_RUNTIME_REPORT: ${{ runner.temp }}/full-runtime-resources.json
         run: node --import tsx packages/pi-better-server/scripts/measure-full-runtime.mjs
       - name: Qualify packed standalone domains and cached offline restart
-        if: ${{ matrix.group == 'runtime' && !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ matrix.group == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-server
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-standalone.test.ts
       - name: Prove real socket recipient backpressure recovery
@@ -96,8 +95,6 @@ jobs:
           if-no-files-found: warn
           include-hidden-files: true
 
-  # Two groups so the Node 24 kernel proofs and the real-SDK replays do not wait
-  # for each other. Both keep the require-backend contract.
   node24-sandbox:
     name: node24-sandbox (${{ matrix.group }})
     needs: changes
@@ -107,7 +104,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [confinement, sdk]
+        group: [confinement, sdk, launch]
     env:
       PI_SANDBOX_REQUIRE_BACKEND: linux-bubblewrap
     steps:
@@ -157,13 +154,37 @@ jobs:
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-cancellation.test.ts test/runtime-result-supervision.test.ts
 
       - name: Real SDK subagent launch and bootstrap fences
-        if: matrix.group == 'sdk'
+        if: matrix.group == 'launch'
         working-directory: packages/pi-better-server
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-*.test.ts
 
+  pack-runtime-artifacts:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.windows != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.1
+          cache: npm
+      - run: npm install --global npm@11.19.0
+      - run: npm ci --allow-remote=all --no-audit --no-fund
+      - name: Pack the server and both standalone runtime clients
+        run: |
+          mkdir "$RUNNER_TEMP/runtime-packs"
+          npm pack --silent --pack-destination "$RUNNER_TEMP/runtime-packs" -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-packs
+          path: ${{ runner.temp }}/runtime-packs/*.tgz
+          if-no-files-found: error
+          compression-level: 0
+
   windows-verify:
     name: windows-verify
-    needs: changes
+    needs: [changes, pack-runtime-artifacts]
     # Always runs so this required name keeps reporting; an empty selector
     # output means "prove everything".
     if: always()
@@ -188,9 +209,15 @@ jobs:
         id: install
         run: npm ci
 
+      - uses: actions/download-artifact@v4
+        if: env.AFFECTED == 'true'
+        with:
+          name: runtime-packs
+          path: ${{ runner.temp }}/runtime-packs
+
       - name: Verify the packaged Windows runtime and execute its pinned Node
         if: env.AFFECTED == 'true'
-        run: node --import tsx scripts/verify-windows-managed-artifact.mjs
+        run: node scripts/verify-windows-managed-artifact.mjs "$env:RUNNER_TEMP/runtime-packs"
 
       # Existing SSH fixtures use /tmp; native Windows resolves it on this drive.
       - name: Prepare SSH fixtures and report native OpenSSH
@@ -227,7 +254,7 @@ jobs:
 
   # Not a required check: runs the pi-better-server suite against Pi 1.x, which the workspace's Pi 0.82 cannot exercise.
   pi-1x-compat:
-    name: pi-1x-compat (${{ matrix.shard }}/3)
+    name: pi-1x-compat (${{ matrix.pi-version }}, ${{ matrix.partition }})
     needs: changes
     if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-24.04
@@ -235,7 +262,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        pi-version: ["1.2.0", "1.7.0"]
+        partition: ["1/3", "2/3", "3/3", standalone, recovery]
     steps:
       - uses: actions/checkout@v4
 
@@ -261,13 +289,36 @@ jobs:
           npm install --global @openai/codex@0.159.2
           test "$(codex --version)" = "codex-cli 0.159.2"
 
-      - name: pi-better-server suite on supported native Pi 1.2
+      - name: pi-better-server suite on Pi ${{ matrix.pi-version }}
+        working-directory: packages/pi-better-server
         env:
-          TEST_SHARD: ${{ matrix.shard }}/3
-        run: bash packages/pi-better-server/scripts/test-on-pi.sh 1.2.0 "$RUNNER_TEMP/pi-compat"
+          TEST_PARTITION: ${{ matrix.partition }}
+          PI_SDK_VERSION: ${{ matrix.pi-version }}
+        run: |
+          set -euo pipefail
+          # Keep the real-pack and slow recovery fixtures off the general shards.
+          standalone=test/runtime-standalone.test.ts
+          recovery=(test/runtime-result-supervision.test.ts test/startup-ensure.test.ts)
+          test -f "$standalone"
+          for file in "${recovery[@]}"; do test -f "$file"; done
+          prefix="$RUNNER_TEMP/pi-compat"
+          if [[ "$TEST_PARTITION" == standalone ]]; then
+            bash scripts/test-on-pi.sh "$PI_SDK_VERSION" "$prefix" "$standalone"
+          elif [[ "$TEST_PARTITION" == recovery ]]; then
+            bash scripts/test-on-pi.sh "$PI_SDK_VERSION" "$prefix" "${recovery[@]}"
+          else
+            tests=()
+            for file in test/*.test.ts; do
+              case "$file" in
+                "$standalone"|"${recovery[0]}"|"${recovery[1]}") ;;
+                *) tests+=("$file") ;;
+              esac
+            done
+            test "${#tests[@]}" -gt 0
+            TEST_SHARD="$TEST_PARTITION" bash scripts/test-on-pi.sh "$PI_SDK_VERSION" "$prefix" "${tests[@]}"
+          fi
 
-  # Exercise the affected extensions against the minimum and current Pi 1.x
-  # SDKs without taking over the server lane's supported Pi 1.2 proof.
+  # Verify extensions against each supported Pi 1.x baseline.
   pi-1x-compat-extensions:
     name: pi-1x-compat-extensions (${{ matrix.pi-version }})
     needs: changes
@@ -279,7 +330,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pi-version: ["1.0.0", "1.3.0"]
+        pi-version: ["1.0.0", "1.3.0", "1.7.0"]
     env:
       PI_SDK_VERSION: ${{ matrix.pi-version }}
     steps:
@@ -313,6 +364,20 @@ jobs:
           bwrap --ro-bind / / -- /bin/true
           node --import tsx scripts/require-sandbox-backend.mjs linux-bubblewrap
 
+      - name: Align workspace development dependencies with the Pi 1.7.0 host
+        if: matrix.pi-version == '1.7.0'
+        run: |
+          node --input-type=module <<'NODE'
+          import { globSync, readFileSync, writeFileSync } from "node:fs";
+          for (const path of ["package.json", ...globSync("packages/*/package.json")]) {
+            const manifest = JSON.parse(readFileSync(path, "utf8"));
+            const pins = Object.keys(manifest.devDependencies ?? {}).filter(name => name.startsWith("@earendil-works/pi-"));
+            if (!pins.length) continue;
+            for (const name of pins) manifest.devDependencies[name] = process.env.PI_SDK_VERSION;
+            writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
+          }
+          NODE
+
       - name: Install selected Pi SDK without changing the lockfile
         run: |
           npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ \
@@ -337,11 +402,24 @@ jobs:
           NODE
 
       - name: Typecheck affected extensions and shared modules
+        if: matrix.pi-version != '1.7.0'
         run: npm run typecheck -w pi-better-background-tasks -w navigator -w ssh-core -w pi-better-ssh
 
+      - name: Typecheck the workspace and exercise Harness on Pi 1.7.0
+        if: matrix.pi-version == '1.7.0'
+        run: |
+          npm run typecheck
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            packages/pi-better-harness/test/{supervisor,session-recap,native-compaction}.test.mjs \
+            packages/pi-better-harness/test/task-context/{dynamic-workflow,work-ledger,work-ledger-session}.test.ts
+
       - name: Verify Recap settings and foreground request isolation in Pi
-        if: matrix.pi-version == '1.3.0'
+        if: matrix.pi-version == '1.7.0'
         run: PI_RECAP_TEST_CLI="$PWD/node_modules/.bin/pi" node --import tsx --import ./scripts/isolate-registry.mjs --test scripts/session-recap.tui.e2e.test.mjs
+
+      - name: Verify native remote browsing and attachment on Pi 1.7.0
+        if: matrix.pi-version == '1.7.0'
+        run: PI12_NATIVE_CLI="$PWD/node_modules/.bin/pi" node --import tsx --test packages/pi-better-server/test/pi-1.2-bridge.native.test.ts
 
       - name: Test background lifecycle, navigator, and SSH compatibility
         env:
@@ -360,7 +438,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [scripts-1, scripts-2, scripts-3, workspaces-1, workspaces-2, workspaces-3, meta-1]
+        lane: [scripts-1, scripts-2, scripts-3, scripts-4, workspaces-1, workspaces-2, workspaces-3, workspaces-4, workspaces-5, meta-1]
     steps:
       - uses: actions/checkout@v4
 
@@ -418,6 +496,10 @@ jobs:
           path: ${{ runner.temp }}/assignment-projection-performance.json
           if-no-files-found: warn
 
+      - name: Check agent catalog
+        if: matrix.lane == 'meta-1'
+        run: npm run catalog:check
+
       - name: Typecheck
         if: matrix.lane == 'meta-1'
         run: npm run typecheck
@@ -427,7 +509,7 @@ jobs:
         env:
           PI_NAVIGATOR_EVIDENCE_DIR: ${{ runner.temp }}/navigator-golden
           TEST_LANE: ${{ matrix.lane }}
-        run: node --import tsx --import ./scripts/isolate-registry.mjs --test --test-concurrency=1 --test-shard="${TEST_LANE#scripts-}/3" scripts/*.test.mjs
+        run: node --import tsx --import ./scripts/isolate-registry.mjs --test --test-concurrency=1 --test-shard="${TEST_LANE#scripts-}/4" scripts/*.test.mjs
 
       - name: Stage bundled components for isolated workspace tests
         if: startsWith(matrix.lane, 'workspaces-')
@@ -437,7 +519,8 @@ jobs:
         if: startsWith(matrix.lane, 'workspaces-')
         env:
           TEST_LANE: ${{ matrix.lane }}
-        run: node scripts/test-ci-workspaces.mjs --shard "${TEST_LANE#workspaces-}/3"
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
+        run: node scripts/test-ci-workspaces.mjs --shard "${TEST_LANE#workspaces-}/5"
 
       - name: Upload navigator golden-path evidence
         if: ${{ always() && startsWith(matrix.lane, 'scripts-') }}
@@ -463,6 +546,9 @@ jobs:
             extensions/subagents/index.ts \
             extensions/background-tasks/index.ts \
             extensions/ssh/index.ts \
+            extensions/server/remote.ts \
+            extensions/server/detach.ts \
+            bin/pi-remote.mjs \
             extensions/goal/index.ts \
             extensions/execution-policy.ts \
             extensions/minimal-output/index.ts \
@@ -473,6 +559,14 @@ jobs:
             node_modules/pi-better-subagents/supervisor-client.mjs \
             extensions/recap/summary.ts \
             extensions/settings/index.ts \
+            extensions/harness-instructions/index.ts \
+            extensions/harness-instructions/AGENTS.md \
+            extensions/harness-instructions/modules/communication.md \
+            extensions/harness-instructions/modules/decisions.md \
+            extensions/harness-instructions/modules/engineering.md \
+            extensions/harness-instructions/modules/ownership.md \
+            extensions/harness-instructions/modules/verification.md \
+            extensions/harness-instructions/modules/collaboration.md \
             node_modules/pi-better-sandbox/index.ts \
             node_modules/pi-better-sandbox/shared-sandbox-core.ts \
             node_modules/pi-better-sandbox/shared-sandbox-diagnostics.ts \
@@ -539,7 +633,7 @@ jobs:
           node --import tsx --import ./scripts/isolate-registry.mjs --test scripts/goal-retry-runtime.test.mjs
 
   server-tests:
-    name: server-tests (${{ matrix.shard }}/3)
+    name: server-tests (${{ matrix.shard }}/6)
     needs: changes
     if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-24.04
@@ -547,7 +641,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
 
@@ -587,7 +681,7 @@ jobs:
         working-directory: packages/pi-better-server
         env:
           TEST_SHARD: ${{ matrix.shard }}
-        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=4 --test-shard="$TEST_SHARD/3" test/*.test.ts
+        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=4 --test-shard="$TEST_SHARD/6" test/*.test.ts
 
   # Keep the existing required check name. A lane may report skipped only when the
   # selector said its area did not change; any other skip, failure or cancellation
@@ -640,9 +734,8 @@ jobs:
           check server-tests "$SERVER_RESULT" "$SERVER_AREA"
           exit "$fail"
 
-  # Five focused macOS lanes behind one required name. Running the same suites
-  # in a single job took eleven minutes, because every journey waited for the
-  # one before it.
+  # Share macOS runners across isolated functional suites so that resource
+  # measurements can start while the sandbox checks are running.
   macos-lifecycle:
     name: macos-sandbox (lifecycle)
     needs: changes
@@ -663,32 +756,12 @@ jobs:
         run: npm ci
       - name: Require the macOS Seatbelt backend
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
-      - name: Prove runtime lifecycle with real processes and sockets
-        run: node --import tsx --import ./scripts/isolate-registry.mjs --test --test-concurrency=1 packages/pi-better-server/test/runtime-lifecycle.test.ts packages/pi-better-server/test/daemon-owner.test.ts
-
-  macos-cancellation:
-    name: macos-sandbox (cancellation)
-    needs: changes
-    if: needs.changes.outputs.sandbox == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 10
-    env:
-      # Turns "no backend, so skip" into a hard failure on a lane whose whole
-      # point is that backend.
-      PI_SANDBOX_REQUIRE_BACKEND: macos-seatbelt
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Require the macOS Seatbelt backend
-        run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
-      - name: Prove cancellation authority and crash recovery with real processes
+      - name: Prove lifecycle, cancellation and crash recovery
         working-directory: packages/pi-better-server
-        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-cancellation.test.ts test/runtime-result-supervision.test.ts
+        run: |
+          node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=3 \
+            test/runtime-lifecycle.test.ts test/daemon-owner.test.ts \
+            test/runtime-cancellation.test.ts test/runtime-result-supervision.test.ts
 
   macos-subagent:
     name: macos-sandbox (subagent ${{ matrix.shard }}/2)
@@ -721,7 +794,7 @@ jobs:
         if: matrix.shard == 1
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/isolated-workspace.test.mjs
       - name: Accept tool loading and use permissions in a real SDK worker
-        if: matrix.shard == 1
+        if: matrix.shard == 2
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/continuation.test.mjs
       - name: Prove subagent launch and bootstrap ownership on Node 24
         working-directory: packages/pi-better-server
@@ -746,6 +819,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Require the macOS Seatbelt backend
+        id: seatbelt
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
       - name: Run macOS compatibility golden paths
         timeout-minutes: 5
@@ -771,54 +845,30 @@ jobs:
           npm test -w packages/pi-better-sandbox
       - name: Run local background-task confinement checks
         run: npm run test:sandbox -w packages/pi-better-background-tasks
-
-  macos-confined-harness:
-    name: macos-sandbox (confined harness)
-    needs: changes
-    if: needs.changes.outputs.sandbox == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 10
-    env:
-      # Turns "no backend, so skip" into a hard failure on a lane whose whole
-      # point is that backend.
-      PI_SANDBOX_REQUIRE_BACKEND: macos-seatbelt
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Require the macOS Seatbelt backend
-        run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
-      # The whole-session demonstration gates itself on a real backend, and the
-      # only job that runs the root suite is `ci`, which has none — so without
-      # this step it skips everywhere and proves nothing. PI_SANDBOX_REQUIRE_BACKEND
-      # is already set for this lane, which turns that skip into a hard failure.
+      # Keep running the harness checks if a package check fails, as the
+      # independent job did. Both groups require the same Seatbelt preflight.
       - name: Run the whole-session harness demonstration
+        id: confined-harness
+        if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test scripts/harness-session.e2e.test.mjs
       - name: Run macOS sandbox-exec confinement checks
+        if: ${{ !cancelled() && steps.confined-harness.outcome == 'success' }}
         run: npm run test:macos-sandbox -w packages/pi-better-subagents
 
-  # Required check name for the macOS sandbox proof. The work runs in two
-  # parallel halves so neither sits near a twenty-minute ceiling; this job only
-  # reduces their results, so the required name keeps reporting.
+  # Keep the required name while the sandbox jobs run in parallel.
   macos-sandbox:
     name: macos-sandbox
-    needs: [changes, macos-lifecycle, macos-cancellation, macos-subagent, macos-confined-packages, macos-confined-harness]
+    needs: [changes, macos-lifecycle, macos-subagent, macos-confined-packages]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require both macOS halves
+      - name: Require all macOS sandbox jobs
         env:
           AFFECTED: ${{ needs.changes.outputs.sandbox || 'true' }}
           LIFECYCLE_RESULT: ${{ needs.macos-lifecycle.result }}
-          CANCELLATION_RESULT: ${{ needs.macos-cancellation.result }}
           SUBAGENT_RESULT: ${{ needs.macos-subagent.result }}
           PACKAGES_RESULT: ${{ needs.macos-confined-packages.result }}
-          HARNESS_RESULT: ${{ needs.macos-confined-harness.result }}
         run: |
           set -uo pipefail
           fail=0
@@ -837,10 +887,8 @@ jobs:
             esac
           }
           check macos-lifecycle "$LIFECYCLE_RESULT"
-          check macos-cancellation "$CANCELLATION_RESULT"
           check macos-subagent "$SUBAGENT_RESULT"
           check macos-confined-packages "$PACKAGES_RESULT"
-          check macos-confined-harness "$HARNESS_RESULT"
           exit "$fail"
 
   linux-sandbox:

@@ -1,5 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-work-client.mjs. Do not edit directly.
 import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { connect } from "node:net";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
@@ -15,8 +16,12 @@ export function shouldRestoreWorkObservation(event, session) {
     const file = session.getSessionFile();
     return file ? existsSync(file) : Boolean(session.getLeafId?.());
 }
+function unknownLaunchReceipt(cause) {
+    return Object.assign(new Error(`Launch receipt unavailable: ${cause.message}`, { cause }), { code: "LAUNCH_OUTCOME_UNKNOWN" });
+}
 /** SDK-free observation stream. Cached snapshots are the only synchronous read API. */
 export class WorkClient {
+    lastSubscriptionTrace;
     socket;
     snapshot;
     pending = new Map();
@@ -31,6 +36,7 @@ export class WorkClient {
     recoveryAgain = false;
     recoveryDelay = 100;
     scopeGeneration = 0;
+    snapshotGeneration = 0;
     constructor(socketPath, agentDir, requiredCapabilities = []) {
         this.socket = typeof socketPath === "string" ? connect(socketPath) : socketPath;
         this.socket.setEncoding("utf8");
@@ -53,8 +59,10 @@ export class WorkClient {
                             this.degrade(message.event.reason);
                             this.scheduleRecovery();
                         }
-                        else if (message.event.type === "runtime_snapshot")
-                            this.accept(message.event.snapshot, message.event.previousSeq);
+                        else if (message.event.type === "runtime_snapshot") {
+                            const generation = message.event.subscriptionGeneration ?? this.snapshotGeneration;
+                            this.accept(message.event.snapshot, message.event.previousSeq, generation);
+                        }
                     }
                     else {
                         const request = this.pending.get(message.id);
@@ -86,10 +94,37 @@ export class WorkClient {
             return Promise.reject(new Error("runtime-unavailable: disconnected; resync required"));
         if (this.pending.size >= 32)
             return Promise.reject(new Error("runtime-unhealthy: too many in-flight queries"));
-        const id = `work-${++this.sequence}`;
+        const trace = type === "runtime_subscribe" ? { id: `sub-${randomUUID()}`, sentAt: Date.now() } : undefined;
+        if (trace)
+            this.lastSubscriptionTrace = trace;
+        const id = trace?.id ?? `work-${++this.sequence}`;
         return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`runtime-unhealthy: ${type} timed out`)); }, 5000);
-            this.pending.set(id, { resolve, reject, timer });
+            // The host rechecks the caller's grant between workers and replies after batch admission.
+            const launch = type === "runtime_launch_subagent";
+            const rejectPending = launch ? error => reject(unknownLaunchReceipt(error)) : reject;
+            const timer = setTimeout(() => {
+                this.pending.delete(id);
+                if (trace)
+                    trace.timedOutAt = Date.now();
+                rejectPending(new Error(`runtime-unhealthy: ${type} timed out${trace ? ` (${trace.id})` : ""}`));
+            }, launch ? 120_000 : 5000);
+            this.pending.set(id, { resolve: value => {
+                    if (trace)
+                        trace.receivedAt = Date.now();
+                    // Apply subscription receipts in wire order, including events in the same socket chunk.
+                    try {
+                        if (type === "runtime_subscribe" && Number.isSafeInteger(params.subscriptionGeneration))
+                            this.accept(value, undefined, params.subscriptionGeneration);
+                        resolve(value);
+                    }
+                    catch (error) {
+                        reject(error);
+                    }
+                }, reject: error => {
+                    if (trace)
+                        trace.receivedAt = Date.now();
+                    reject(error);
+                }, rejectPending, timer });
             this.socket.write(JSON.stringify({ id, type, ...params }) + "\n");
         });
     }
@@ -101,19 +136,23 @@ export class WorkClient {
         this.snapshot = { ...this.snapshot, status: "degraded", reason, rows: this.snapshot?.rows ?? [] };
         this.notify();
     }
-    accept(snapshot, previousSeq) {
-        if (this.snapshot?.instanceId === snapshot.instanceId && snapshot.seq < this.snapshot.seq)
+    accept(snapshot, previousSeq, generation = this.scopeGeneration) {
+        if (this.closed || generation !== this.scopeGeneration)
+            return;
+        const sameSubscription = this.snapshotGeneration === generation;
+        if (sameSubscription && this.snapshot?.instanceId === snapshot.instanceId && snapshot.seq < this.snapshot.seq)
             return;
         if (this.snapshot?.instanceId && this.snapshot.instanceId !== snapshot.instanceId) {
             this.degrade("instance-changed: resync required");
             snapshot = { ...snapshot, resyncRequired: true, resyncReason: "instance-changed" };
         }
-        else if (this.snapshot?.seq !== undefined && Number.isSafeInteger(previousSeq) && previousSeq > this.snapshot.seq) {
+        else if (sameSubscription && this.snapshot?.seq !== undefined && Number.isSafeInteger(previousSeq) && previousSeq > this.snapshot.seq) {
             this.degrade("sequence-gap: replacing with a full authoritative snapshot");
             snapshot = { ...snapshot, resyncRequired: true, resyncReason: "sequence-gap" };
         }
         // Global seq may skip unrelated changes; only a missing subscription
         // predecessor indicates loss. The received snapshot is still complete.
+        this.snapshotGeneration = generation;
         this.snapshot = Object.freeze(snapshot);
         this.notify();
     }
@@ -158,22 +197,18 @@ export class WorkClient {
     }
     async subscribe(scope) {
         await this.ready;
-        this.scopeGeneration++;
+        const generation = ++this.scopeGeneration;
         clearTimeout(this.recoveryTimer);
         this.recoveryTimer = undefined;
         this.recoveryAgain = false;
         this.recoveryDelay = 100;
         this.scope = scope;
-        const snapshot = await this.request("runtime_subscribe", { scope });
-        this.accept(snapshot);
-        return snapshot;
+        return this.request("runtime_subscribe", { scope, subscriptionGeneration: generation });
     }
     async resync() {
         const generation = this.scopeGeneration;
-        const snapshot = await this.request("runtime_subscribe", { scope: this.scope, sinceSeq: this.snapshot?.seq, instanceId: this.snapshot?.instanceId });
-        if (!this.closed && generation === this.scopeGeneration)
-            this.accept(snapshot);
-        return snapshot;
+        return this.request("runtime_subscribe", { scope: this.scope, subscriptionGeneration: generation,
+            sinceSeq: this.snapshotGeneration === generation ? this.snapshot?.seq : undefined, instanceId: this.snapshot?.instanceId });
     }
     async get(scope) {
         await this.ready;
@@ -195,7 +230,7 @@ export class WorkClient {
         this.recoveryTimer = undefined;
         for (const request of this.pending.values()) {
             clearTimeout(request.timer);
-            request.reject(error);
+            request.rejectPending(error);
         }
         this.pending.clear();
         this.socket.destroy();
