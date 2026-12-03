@@ -171,10 +171,10 @@ jobs:
           cache: npm
       - run: npm install --global npm@11.19.0
       - run: npm ci --allow-remote=all --no-audit --no-fund
-      - name: Pack the server and both standalone runtime clients
+      - name: Pack the Harness, server and both standalone runtime clients
         run: |
           mkdir "$RUNNER_TEMP/runtime-packs"
-          npm pack --silent --pack-destination "$RUNNER_TEMP/runtime-packs" -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks
+          npm pack --silent --pack-destination "$RUNNER_TEMP/runtime-packs" -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
       - uses: actions/upload-artifact@v4
         with:
           name: runtime-packs
@@ -189,7 +189,7 @@ jobs:
     # output means "prove everything".
     if: always()
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 50
     permissions:
       contents: read
     env:
@@ -219,15 +219,18 @@ jobs:
         if: env.AFFECTED == 'true'
         run: ./scripts/verify-windows-runtime-user.ps1 "$env:RUNNER_TEMP/runtime-packs"
 
+      - name: Run installed public managed tools under a fresh Windows user
+        if: env.AFFECTED == 'true'
+        timeout-minutes: 34
+        run: ./scripts/verify-windows-runtime-user.ps1 "$env:RUNNER_TEMP/runtime-packs" -Product
+
       - name: Launch the npm-installed subagent bootstrap on Windows
         if: env.AFFECTED == 'true'
         timeout-minutes: 6
         run: |
           $install = Join-Path $env:RUNNER_TEMP 'Pi bootstrap install'
           New-Item -ItemType Directory -Force -Path $install | Out-Null
-          npm pack -w pi-better-harness --pack-destination "$install" --silent
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $tarball = (Get-Item "$install/pi-better-harness-*.tgz").FullName
+          $tarball = (Get-Item "$env:RUNNER_TEMP/runtime-packs/pi-better-harness-*.tgz").FullName
           $server = (Get-Item "$env:RUNNER_TEMP/runtime-packs/pi-better-server-*.tgz").FullName
           npm install --prefix "$install" --no-audit --no-fund "$server" "$tarball" '@earendil-works/pi-coding-agent@1.7.0' '@earendil-works/pi-ai@1.7.0' '@earendil-works/pi-tui@1.7.0'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -235,7 +238,7 @@ jobs:
 
       # Existing SSH fixtures use /tmp; native Windows resolves it on this drive.
       - name: Prepare SSH fixtures and report native OpenSSH
-        if: env.AFFECTED == 'true'
+        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
         run: |
           New-Item -ItemType Directory -Force -Path /tmp | Out-Null
           & "$env:WINDIR\System32\OpenSSH\ssh.exe" -V
