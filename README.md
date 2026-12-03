@@ -36,12 +36,14 @@ The backward-compatible bundled installation remains available:
 pi install npm:pi-better-harness
 ```
 
-Both Harness install methods include the shared server for subagents and background tasks. Remote session commands are off by default. Set `PI_BETTER_SERVER_ENABLE_REMOTE=1` before starting Pi to enable `/remote` and `/detach`. The same variable enables the `pi-remote` CLI.
+Open `/harness-settings` or `/better-harness-settings` for the same tabbed menu. Use ←/→ to switch tabs, ↑/↓ to choose a row, Enter to open it and Esc to go back. `/goal` and `/subagents` also have direct entries. [See all settings tabs](packages/pi-better-harness/README.md#harness-settings).
+
+Both Harness install methods include the shared server for subagents and background tasks. Remote session commands are off by default. Set `PI_BETTER_SERVER_ENABLE_REMOTE=1` before starting Pi to enable `/harness-settings remote` and `/harness-settings detach`. The same variable enables the `pi-remote` CLI.
 
 ## Minimal Tool Output
 
 With Harness installed through either route, use
-`/tool-output minimal` to keep the conversation readable. Live calls show one
+`/harness-settings tool-output minimal` to keep the conversation readable. Live calls show one
 quiet, indented row with a tool-specific icon and inline arguments; result
 bodies stay hidden. The icon is accent-colored while running, muted when
 completed, and error-colored when failed. Names stay muted and arguments use
@@ -53,7 +55,7 @@ stays visible, and only the failure count uses the error color. Extension and
 MCP calls fold the same way. The agent still receives the complete result;
 execution, sandboxing, paging, and execution defaults are unchanged.
 
-`/tool-output normal` restores each tool's ordinary renderer; `/tool-output`
+`/harness-settings tool-output normal` restores each tool's ordinary renderer; `/harness-settings tool-output`
 toggles between the two modes. Ctrl+O reveals all original tool details and
 folds them again on the next toggle. In Pi fullscreen mode with clickable rows,
 click a folded block to reveal its call rows, then click a call for its original

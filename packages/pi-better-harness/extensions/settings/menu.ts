@@ -7,6 +7,7 @@ export interface MenuItem {
   kind: "toggle" | "choice" | "page" | "editor";
   value?: string;
   description?: string;
+  tab?: string;
 }
 
 export interface MenuSection {
@@ -26,13 +27,28 @@ export function createSettingsMenu(options: {
   back: () => void;
 }) {
   const { theme } = options;
-  const rows = options.sections.flatMap(section => section.items.map(item => ({ section, item })));
-  const labelWidth = Math.max(0, ...rows.map(({ item }) => visibleWidth(item.label)));
-  let cursor = Math.max(0, rows.findIndex(({ item }) => item.id === options.selected));
-  let first = 0;
+  const tabs = options.sections.filter(section => section.items.length);
+  let tab = Math.max(0, tabs.findIndex(section => section.items.some(item => item.id === options.selected)));
+  const positions = tabs.map(section => Math.max(0, section.items.findIndex(item => item.id === options.selected)));
+  const activeItem = () => tabs[tab]?.items[positions[tab] ?? 0];
   let feedback = "";
 
-  function renderItem(item: MenuItem, active: boolean, width: number): string[] {
+  function tabBar(width: number): string {
+    const labels = tabs.map((section, i) => i === tab ? theme.inverse(` ${section.title} `) : theme.fg("muted", section.title));
+    let start = tab, end = tab + 1;
+    const line = () => [start > 0 ? "‹" : "", ...labels.slice(start, end), end < tabs.length ? "›" : ""].filter(Boolean).join("  ");
+    while (start > 0) {
+      start--;
+      if (visibleWidth(line()) > width) { start++; break; }
+    }
+    while (end < tabs.length) {
+      end++;
+      if (visibleWidth(line()) > width) { end--; break; }
+    }
+    return truncateToWidth(line(), width, "…");
+  }
+
+  function renderItem(item: MenuItem, active: boolean, width: number, labelWidth: number): string[] {
     const value = item.kind === "page" ? [item.value, "›"].filter(Boolean).join(" ")
       : item.kind === "editor" ? "Edit…" : item.value ?? "";
     const link = item.kind === "page" || item.kind === "editor";
@@ -50,12 +66,15 @@ export function createSettingsMenu(options: {
     handleInput(data: string) {
       const kb = getKeybindings();
       if (kb.matches(data, "tui.select.cancel")) { options.back(); return; }
-      const row = rows[cursor];
-      if (!row) return;
-      if (kb.matches(data, "tui.select.up")) cursor = (cursor + rows.length - 1) % rows.length;
-      else if (kb.matches(data, "tui.select.down")) cursor = (cursor + 1) % rows.length;
+      const section = tabs[tab];
+      if (!section) return;
+      const cursor = positions[tab]!;
+      if (matchesKey(data, "left") || matchesKey(data, "shift+tab")) tab = (tab + tabs.length - 1) % tabs.length;
+      else if (matchesKey(data, "right") || matchesKey(data, "tab")) tab = (tab + 1) % tabs.length;
+      else if (kb.matches(data, "tui.select.up")) positions[tab] = (cursor + section.items.length - 1) % section.items.length;
+      else if (kb.matches(data, "tui.select.down")) positions[tab] = (cursor + 1) % section.items.length;
       else if (kb.matches(data, "tui.select.confirm") || matchesKey(data, "space")) {
-        options.activate(row.item);
+        options.activate(section.items[cursor]!);
         return;
       } else return;
       feedback = "";
@@ -63,17 +82,20 @@ export function createSettingsMenu(options: {
     render(width: number) {
       const w = Math.max(1, width);
       const title = theme.bold(theme.fg("text", options.title));
-      const row = rows[cursor];
-      if (!row) return [title, "  No settings available"].map(line => truncateToWidth(line, w));
+      const item = activeItem();
+      const section = tabs[tab];
+      const cursor = positions[tab] ?? 0;
+      if (!item || !section) return [title, "  No settings available"].map(line => truncateToWidth(line, w));
 
       // Inline settings share the terminal with the conversation, work panels and Pi footer.
       const height = Math.max(1, Math.floor(options.height() * 2 / 3));
-      const lines = rows.map(({ item }, i) => renderItem(item, i === cursor, w));
+      const labelWidth = Math.max(...section.items.map(row => visibleWidth(row.label)));
+      const lines = section.items.map((row, i) => renderItem(row, i === cursor, w, labelWidth));
       const focused = lines[cursor]!;
       if (height < focused.length + 2) return focused.slice(0, height);
       const indent = "  ";
       const wrap = (s: string) => wrapTextWithAnsi(s, Math.max(1, w - indent.length)).map(line => indent + line);
-      const help = row.item.description ? wrap(row.item.description) : [];
+      const help = item.description ? wrap(item.description) : [];
       const kb = getKeybindings();
       const key = (binding: "tui.select.confirm" | "tui.select.cancel") => {
         const name = kb.getKeys(binding)[0] ?? "";
@@ -82,44 +104,19 @@ export function createSettingsMenu(options: {
       const confirm = key("tui.select.confirm");
       const cancel = key("tui.select.cancel");
       const action = [confirm, confirm === "Space" ? "" : "Space"].filter(Boolean).join("/");
-      const hint = wrap([action + " to " + verbs[row.item.kind], cancel && cancel + " back"].filter(Boolean).join(" · "));
+      const hint = wrap([tabs.length > 1 ? "←/→ tab" : "", action + " to " + verbs[item.kind], cancel && cancel + " back"].filter(Boolean).join(" · "));
       const status = feedback ? wrap(feedback) : [];
-      const headerGap = height >= 8 ? [""] : [];
-      const minBody = 1 + focused.length;
-      const available = height - 1 - headerGap.length;
-      const footRoom = Math.max(0, available - minBody - 1);
+      const header = [title, tabBar(w)];
+      const footRoom = Math.max(0, height - header.length - focused.length - 1);
       const keys = [...status, ...hint.map(line => theme.fg("dim", line))].slice(0, footRoom);
-      const helpRoom = Math.min(Math.floor(height / 3), footRoom - keys.length - 1);
-      const details = help.slice(0, Math.max(0, helpRoom));
+      const details = help.slice(0, Math.max(0, Math.min(Math.floor(height / 3), footRoom - keys.length - 1)));
       const footer = [...details, ...(details.length ? [""] : []), ...keys];
       if (footer.length) footer.unshift("");
-      const budget = Math.min(16, available - footer.length);
-
-      // Scroll whole rows and repeat the first visible section heading after a scroll.
-      let start = cursor;
-      let used = 1 + lines[cursor]!.length;
-      while (start > first) {
-        const cost = lines[start - 1]!.length + (rows[start - 1]!.section === rows[start]!.section ? 0 : 2);
-        if (used + cost > budget) break;
-        used += cost;
-        start--;
-      }
-      first = start;
-      const body: string[] = [];
-      let end = first;
-      for (; end < rows.length; end++) {
-        const { section } = rows[end]!;
-        const heading = end === first || rows[end - 1]!.section !== section;
-        const gap = heading && body.length > 0;
-        const cost = Number(gap) + Number(heading) + lines[end]!.length;
-        if (body.length && body.length + cost > budget) break;
-        if (gap) body.push("");
-        if (heading) body.push(theme.fg("muted", theme.bold(section.title)));
-        body.push(...lines[end]!);
-      }
-      const count = `  ${cursor + 1}/${rows.length}`;
-      const showCount = (first > 0 || end < rows.length) && visibleWidth(title + count) <= w;
-      return [title + (showCount ? theme.fg("dim", count) : ""), ...headerGap, ...body, ...footer]
+      const budget = Math.max(focused.length, height - header.length - footer.length);
+      let first = cursor, used = focused.length;
+      while (first > 0 && used + lines[first - 1]!.length <= budget) used += lines[--first]!.length;
+      const body = lines.slice(first).flat().slice(0, budget);
+      return [...header, ...body, ...footer]
         .map(line => truncateToWidth(line, w, "…"));
     },
   };

@@ -76,7 +76,7 @@ function description(kind, s) {
         case "none": return "Start new subagents with no skills.";
         case "explicit": return "Choose the skills new subagents will load.";
         case "choose": return "Choose the skills to load for new subagents.";
-        case "agents": return "Browse agent roles and edit their profiles in /agents.";
+        case "agents": return "Browse agent roles and edit their profiles in /harness-settings agents.";
         case "reset": return "Restore saved defaults for this session, including its workspace, limits, and skills.";
     }
 }

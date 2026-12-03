@@ -179,8 +179,8 @@ async function agentsView(runtime) {
             },
         },
     };
-    await runtime.commands.get("agents").handler("show role.work", host);
-    assert.ok(components.length > 0, "the /agents view must open");
+    await runtime.commands.get("harness-settings").handler("agents show role.work", host);
+    assert.ok(components.length > 0, "the /harness-settings agents view must open");
     return visibleScreen;
 }
 
@@ -480,7 +480,7 @@ test("Ctrl+S keeps a malformed saved defaultSkills until the user deliberately r
     assert.deepEqual(readSkills(), [], "a deliberate choice is allowed to replace the invalid value");
 });
 
-test("catalog inspection and the /agents view follow the live session skill default", async () => {
+test("catalog inspection and the /harness-settings agents view follow the live session skill default", async () => {
     const saved = skill("catalog-saved");
     saveConfig([saved]);
     writeRoleDefinition();

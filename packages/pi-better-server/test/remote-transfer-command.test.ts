@@ -35,7 +35,7 @@ test("pull parses copy, workspace scope, destination, session, and remote server
 
 test("transfer command parsing refuses push and other commands rather than opening a transfer", () => {
   for (const text of ["", "push", "push r5 --copy", "connect r5", "list", "r5", "/remote pull r5"]) {
-    assert.throws(() => parseRemoteTransferArgs(text), /Use \/remote connect.*\/remote pull/, text);
+    assert.throws(() => parseRemoteTransferArgs(text), /Use \/harness-settings remote connect.*\/harness-settings remote pull/, text);
   }
 });
 

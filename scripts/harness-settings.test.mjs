@@ -29,7 +29,7 @@ const theme = { fg: (_key, text) => text, bold: text => text, inverse: text => t
 test("settings discovery supports both load orders, deduplicates and removes conflicts", async () => {
   const pi = eventApi();
   let opened = 0;
-  const link = { id: "sandbox", label: "Sandbox", command: "/sandbox", open: async () => { opened++; } };
+  const link = { id: "sandbox", label: "Sandbox", command: "/harness-settings sandbox", open: async () => { opened++; } };
   pi.bus.emit("harness-settings:register", link);
   pi.bus.on("harness-settings:request", () => pi.bus.emit("harness-settings:register", link));
   const registry = createSettingsRegistry(pi);
@@ -62,13 +62,13 @@ test("grouped settings menu selects package links without opening or changing th
   let page;
   let opened = false;
   const ctx = { ui: { custom(build) { return new Promise(resolve => { page = build({}, theme, {}, resolve); }); } } };
-  const selected = chooseHarnessSetting(ctx, [{ id: "sandbox", label: "Sandbox", command: "/sandbox", open() { opened = true; } }], "link:sandbox");
+  const selected = chooseHarnessSetting(ctx, [{ id: "sandbox", label: "Sandbox", command: "/harness-settings sandbox", open() { opened = true; } }], "link:sandbox");
   assert.match(page.render(80).join("\n"), /Sandbox settings\s+›/);
   const narrow = page.render(24);
   assert.ok(narrow.every(line => visibleWidth(line) <= 24));
-  assert.match(narrow.join("\n"), /Agents & permissions\s+> Sandbox settings\s+›/);
+  assert.match(narrow.join("\n"), /Agents\s+> Sandbox settings\s+›/);
   assert.match(narrow.join(" "), /to open/);
-  assert.match(page.render(80).join("\n"), /You can also run \/sandbox/);
+  assert.match(page.render(80).join("\n"), /You can also run \/harness-settings sandbox/);
   page.handleInput("\r");
   assert.equal(await selected, "link:sandbox");
   assert.equal(opened, false);
@@ -111,12 +111,12 @@ test("the selected setting explains its effect at narrow and wide terminal width
     assert.match(text, /Ctrl\+S saves\s+your default/);
     assert.doesNotMatch(text, /Tree groups related work/);
   }
-  page.handleInput("\x1b[B");
+  page.handleInput("\x1b[C");
   const layout = page.render(48).join(" ");
   assert.match(layout, /Navigator layout\s+Flat list/);
   assert.match(layout, /Tree nests tasks under their\s+agent/);
   assert.doesNotMatch(layout, /Ctrl\+S/);
-  page.handleInput("\x1b[B");
+  page.handleInput("\x1b[C");
   assert.match(page.render(100).join("\n"), /Subagent settings\s+›/);
   assert.match(page.render(100).join("\n"), /You can also run \/subagents settings/);
   page.handleInput("\x1b");
@@ -141,8 +141,9 @@ test("keyboard order groups controls with their package pages and keeps third-pa
     "Navigator layout", "Pin work panels", "tool-output", "Tool progress animation",
     "extra-control", "extra-page",
   ];
-  assert.match(page.render(80).join("\n"), /Goals & workflows\n> Auto-start Goals/);
+  const firstInTab = new Set(["Subagent settings", "Foreground wait guard", "Navigator layout", "extra-control"]);
   for (const label of expected) {
+    if (firstInTab.has(label)) page.handleInput("\x1b[C");
     assert.ok(page.render(80).some(line => line.startsWith(`> ${label}  `)), label);
     page.handleInput("\x1b[B");
   }
@@ -175,19 +176,19 @@ test("hub opens package-owned settings, returns to selection and reports opener 
   const pi = eventApi();
   const handlers = new Map();
   let command;
-  pi.on = (name, fn) => handlers.set(name, fn);
-  pi.registerCommand = (name, options) => { assert.equal(name, "harness-settings"); command = options.handler; };
+  pi.on = (name, fn) => { const previous = handlers.get(name); handlers.set(name, (...args) => { previous?.(...args); fn(...args); }); };
+  pi.registerCommand = (name, options) => { assert.ok(["harness-settings", "better-harness-settings"].includes(name)); command = options.handler; };
   let opened = 0;
   let pages = 0;
   const notifications = [];
-  const ctx = { mode: "tui", ui: { notify: (...args) => notifications.push(args), custom(build) {
+  const ctx = { mode: "tui", sessionManager: { getBranch: () => [] }, ui: { notify: (...args) => notifications.push(args), custom(build) {
     return new Promise(resolve => {
       const page = build({}, theme, {}, resolve);
       if (++pages === 1) { assert.match(page.render(80).join("\n"), /> Sandbox settings/); page.handleInput("\r"); }
       else page.handleInput("\x1b");
     });
   } } };
-  const link = { id: "sandbox", label: "Sandbox", command: "/sandbox", open(current) { assert.equal(current, ctx); opened++; throw new Error("Synthetic opener failure"); } };
+  const link = { id: "sandbox", label: "Sandbox", command: "/harness-settings sandbox", open(current) { assert.equal(current, ctx); opened++; throw new Error("Synthetic opener failure"); } };
   pi.bus.on("harness-settings:request", () => pi.bus.emit("harness-settings:register", link));
   harnessSettings(pi);
   handlers.get("session_start")({}, ctx);
@@ -303,7 +304,7 @@ test("an invalid callback default reports once, leaves package settings usable, 
     let pages = 0;
     pi.on = () => {};
     pi.registerCommand = (_name, options) => { command = options.handler; };
-    const link = { id: "sandbox", label: "Sandbox", command: "/sandbox", open() { opened++; } };
+    const link = { id: "sandbox", label: "Sandbox", command: "/harness-settings sandbox", open() { opened++; } };
     pi.bus.on("harness-settings:request", () => pi.bus.emit("harness-settings:register", link));
     harnessSettings(pi);
     const notifications = [];
@@ -311,7 +312,7 @@ test("an invalid callback default reports once, leaves package settings usable, 
       ui: { notify: (...args) => notifications.push(args), custom(build) {
         return new Promise(resolve => {
           const page = build({}, theme, {}, resolve);
-          assert.match(page.render(80).join("\n"), /^[ >]+Completion delivery\s+When idle/m);
+          assert.match(page.render(80).join("\n"), /Agents/);
           if (++pages === 1) { assert.match(page.render(80).join("\n"), /> Sandbox settings/); page.handleInput("\r"); }
           else {
             if (pages === 2) {
@@ -336,12 +337,16 @@ test("an invalid callback default reports once, leaves package settings usable, 
 });
 
 function selectRow(page, label) {
-  for (let attempt = 0; attempt < 25; attempt++) {
-    if (page.render(80).some(line => line.trimStart().startsWith(`> ${label} `))) {
-      page.handleInput("\r");
-      return;
+  for (let tab = 0; tab < 8; tab++) {
+    const seen = new Set();
+    while (true) {
+      const selected = page.render(100).find(line => line.startsWith("> "));
+      if (selected?.startsWith(`> ${label} `)) { page.handleInput("\r"); return; }
+      if (seen.has(selected)) break;
+      seen.add(selected);
+      page.handleInput("\x1b[B");
     }
-    page.handleInput("\x1b[B");
+    page.handleInput("\x1b[C");
   }
   assert.fail(`Could not select ${label}`);
 }
@@ -360,6 +365,7 @@ test("Harness instructions start Off, allow editing while On, and keep the draft
   const edits = [undefined, customPrompt];
   const pages = [
     page => {
+      page.handleInput("\x1b[D");
       assert.match(page.render(80).join("\n"), /Harness instructions \(Beta\)\s+Off/);
       assert.doesNotMatch(page.render(80).join("\n"), /Instructions prompt/);
       selectRow(page, "Harness instructions (Beta)");

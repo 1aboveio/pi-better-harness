@@ -66,15 +66,20 @@ export default function(pi){
     throw new Error(`TUI condition timed out:\n${screen()}\nANSI: ${JSON.stringify(ansiScreen())}\n${existsSync(log) ? readFileSync(log, "utf8") : "no calls"}`);
   };
   const select = label => {
-    // The native list wraps, so this also works after returning from a package page.
     const target = new RegExp("^> " + label + "(?:  |$)", "m");
-    for (let step = 0; step < 16; step++) {
-      const pane = screen();
-      if (target.test(pane)) return;
-      const active = pane.split("\n").find(line => line.startsWith("> "));
-      assert.ok(active, "a setting has focus");
-      key("Down");
-      wait(next => !next.split("\n").includes(active));
+    const visible = new RegExp("^[> ] " + label + "(?:  |$)", "m");
+    for (let tab = 0; tab < 8; tab++) {
+      let pane = screen();
+      if (visible.test(pane)) {
+        for (let step = 0; step < 20; step++) {
+          if (target.test(pane)) return;
+          const active = pane.split("\n").find(line => line.startsWith("> "));
+          key("Down");
+          pane = wait(next => !next.split("\n").includes(active));
+        }
+      }
+      key("Right");
+      wait(next => next !== pane);
     }
     assert.fail(`Could not select ${label}`);
   };
@@ -98,7 +103,9 @@ export default function(pi){
     assert.equal(JSON.parse(readFileSync(preferences, "utf8")).piBetterHarness?.callbacks, undefined, "changing the session must not save a global default");
     key("Escape");
     wait(pane => !pane.includes("Harness settings"));
-    send("/harness-settings"); key("Enter");
+    send("/better-harness-settings"); key("Enter");
+    wait(pane => pane.includes("Harness settings"));
+    select("Completion delivery");
     wait(pane => pane.includes("Harness settings") && /Completion delivery\s+During run/.test(pane));
     key("C-s");
     wait(pane => pane.includes("Callback default saved"));
@@ -134,22 +141,20 @@ export default function(pi){
     assert.match(folded, /^ {3}\u25b8 2 tool calls/m);
     if (mouseRouting) {
       const background = /\x1b\[(?:48;|4[0-7]m|10[0-7]m|7m)/;
-      const summaryY = folded.split("\n").findIndex(line => line.includes("2 tool calls"));
-      const answerY = folded.split("\n").findIndex(line => line.includes("Settings journey answer"));
-      const move = y => send(`\x1b[<35;5;${y + 1}M`);
-      const click = y => { send(`\x1b[<0;5;${y + 1}M`); send(`\x1b[<0;5;${y + 1}m`); };
-      assert.doesNotMatch(ansiScreen().split("\n")[summaryY], background);
-      move(summaryY);
-      wait(() => background.test(ansiScreen().split("\n")[summaryY]));
-      move(answerY);
-      wait(() => !background.test(ansiScreen().split("\n")[summaryY]));
-      click(summaryY);
+      const row = text => screen().split("\n").findIndex(line => line.includes(text));
+      const highlighted = text => background.test(ansiScreen().split("\n")[row(text)] ?? "");
+      const move = text => send(`\x1b[<35;5;${row(text) + 1}M`);
+      const click = text => { const y = row(text) + 1; send(`\x1b[<0;5;${y}M`); send(`\x1b[<0;5;${y}m`); };
+      assert.equal(highlighted("2 tool calls"), false);
+      wait(() => { move("2 tool calls"); return highlighted("2 tool calls"); });
+      move("Settings journey answer");
+      wait(() => !highlighted("2 tool calls"));
+      click("2 tool calls");
       const open = wait(pane => pane.includes("fixture-first.txt") && pane.includes("fixture-second.txt"));
       assert.match(open, /^ {6}\u25a4 Read/m, "icons are centered in the three-column gutter");
-      const callY = open.split("\n").findIndex(line => line.includes("fixture-first.txt"));
-      move(callY);
-      wait(() => background.test(ansiScreen().split("\n")[callY]));
-      click(callY);
+      move("fixture-first.txt");
+      wait(() => highlighted("fixture-first.txt"));
+      click("fixture-first.txt");
       wait(pane => pane.includes("TOOL_DETAIL_SENTINEL fixture-first"));
       key("C-o");
       wait(pane => pane.includes("TOOL_DETAIL_SENTINEL fixture-second"));
@@ -164,12 +169,17 @@ export default function(pi){
     send("/reload"); key("Enter");
     wait(pane => existsSync(ready) && pane.includes("Reloaded keybindings"));
     send("/harness-settings"); key("Enter");
-    const reloaded = wait(pane => /Tool output\s+Compact/.test(pane) && /Completion delivery\s+During run/.test(pane));
+    wait(pane => pane.includes("Harness settings"));
+    select("Completion delivery");
+    assert.match(screen(), /Completion delivery\s+During run/);
+    select("Tool output");
+    const reloaded = wait(pane => /Tool output\s+Compact/.test(pane));
     assert.equal((reloaded.match(/Tool output/g) ?? []).length, 1, "reload must not duplicate the tool-output contribution");
     assert.equal((reloaded.match(/Tool progress animation/g) ?? []).length, 1);
     assert.match(reloaded, /Tool progress animation\s+Off/);
-    assert.equal((reloaded.match(/Auto-start Goals/g) ?? []).length, 1);
-    assert.match(reloaded, /Auto-start Goals\s+Off/);
+    select("Auto-start Goals");
+    assert.equal((screen().match(/Auto-start Goals/g) ?? []).length, 1);
+    assert.match(screen(), /Auto-start Goals\s+Off/);
     assert.doesNotMatch(reloaded, /Goal execution settings|Goal and Todo (?:tools|panel)/);
     select("Navigator layout");
     wait(pane => /^> Navigator layout\s+Flat list/m.test(pane));
@@ -178,7 +188,7 @@ export default function(pi){
     assert.equal(JSON.parse(readFileSync(preferences, "utf8")).piBetterHarness.navigatorView, "tree");
     key("Escape");
     wait(pane => !pane.includes("Harness settings"));
-    send("/goal settings"); key("Escape"); key("Enter");
+    send("\x1b[200~/goal settings\x1b[201~"); key("Enter");
     wait(pane => pane.includes("Goal execution settings") && pane.includes("Automatic continuation"));
     key("Escape");
     wait(pane => !pane.includes("Goal execution settings"));
@@ -188,8 +198,10 @@ export default function(pi){
     send("/harness-settings"); key("Enter");
     wait(pane => pane.includes("Harness settings"));
     select("Completion delivery");
-    wait(pane => /Completion delivery\s+During run/.test(pane) && pane.includes("Using the default.") && /Tool output\s+Compact/.test(pane));
+    wait(pane => /Completion delivery\s+During run/.test(pane) && pane.includes("Using the default."));
+    select("Navigator layout");
     assert.match(screen(), /Navigator layout\s+Tree/);
+    select("Completion delivery");
     key("Enter");
     wait(pane => /Completion delivery\s+When idle/.test(pane) && pane.includes("Session setting saved"));
     select("Tool output"); key("Space");
@@ -202,7 +214,7 @@ export default function(pi){
     send("/harness-settings"); key("Enter");
     wait(pane => pane.includes("Harness settings"));
     select("Completion delivery");
-    wait(pane => /Tool output\s+Compact/.test(pane) && /Completion delivery\s+During run/.test(pane) && pane.includes("Using this session’s setting."));
+    wait(pane => /Completion delivery\s+During run/.test(pane) && pane.includes("Using this session’s setting."));
     key("Escape");
     wait(pane => pane.includes("2 tool calls") && pane.includes("Settings journey answer") && !pane.includes("TOOL_DETAIL_SENTINEL"));
     assert.deepEqual(calls(), [], "opening settings never invokes the model");

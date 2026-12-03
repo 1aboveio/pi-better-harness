@@ -263,7 +263,7 @@ test("a rule that would swallow a narrower rule names it instead of retiring it 
         (error: unknown) =>
             error instanceof DenyRuleError &&
             error.kind === "overlapping" &&
-            /Remove that rule first with \/sandbox deny remove \.git\/hooks/.test(error.message),
+            /Remove that rule first with \/harness-settings sandbox deny remove \.git\/hooks/.test(error.message),
     );
     // The narrower rule is still there, untouched.
     assert.ok(
@@ -417,7 +417,7 @@ test("a broken override keeps the packaged defaults in force and is not overwrit
         (error: unknown) =>
             error instanceof DenyRuleError &&
             error.kind === "unreadable-override" &&
-            /\/sandbox deny reset/.test(error.message),
+            /\/harness-settings sandbox deny reset/.test(error.message),
     );
     assert.equal(readFileSync(fixture.overridePath, "utf8"), broken);
 

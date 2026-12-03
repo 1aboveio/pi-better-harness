@@ -19,7 +19,7 @@ export const controlCopy = new Map<string, SettingCopy>([
     description: "Blocks recognized shell waits, such as watching CI or following logs. Pi gets a prompt to run them in the background so the session stays responsive.",
   }],
   ["dynamic-workflow", {
-    description: "Let Pi plan a workflow for tasks with dependencies, handoffs or review. Use /dynamic-workflow to start one manually.",
+    description: "Let Pi plan a workflow for tasks with dependencies, handoffs or review. Use /harness-settings dynamic-workflow to start one manually.",
     values: { on: "On", off: "Off" },
   }],
   ["outcome-todo", {
@@ -28,7 +28,7 @@ export const controlCopy = new Map<string, SettingCopy>([
   }],
   ["outcome-todo-ledger", {
     label: "Project work ledger",
-    description: "Lets sessions attach a saved project checklist and carry its progress across sessions. Use /ledger to list or attach a ledger.",
+    description: "Lets sessions attach a saved project checklist and carry its progress across sessions. Use /harness-settings ledger to list or attach a ledger.",
   }],
   ["outcome-todo-display", {
     label: "Goal and Todo panel",

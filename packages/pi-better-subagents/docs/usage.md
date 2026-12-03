@@ -38,7 +38,7 @@ closes the page without undoing them.
 Enter edits the cap as a positive whole number or a timing value in minutes;
 Escape cancels an unfinished edit. Ctrl+S saves the session’s delegation, workspace,
 timing, and skill settings as defaults. Reset to defaults restores them from the saved
-config. Sandbox permissions remain in `/sandbox`.
+config. Sandbox permissions remain in `/harness-settings sandbox`.
 
 Command equivalents also work outside the terminal UI:
 
@@ -93,7 +93,7 @@ is present; without this extension it uses adaptive guidance.
   call for a subagent to waste wall-clock on — a child missing a piece of info
   resolves it from what it was given, or records it unavailable and returns.
 - **Sandboxing is opt-in.** Fresh Subagents settings start Off. Enable the
-  Subagents profile in `/sandbox` or request `sandbox:true` for kernel confinement.
+  Subagents profile in `/harness-settings sandbox` or request `sandbox:true` for kernel confinement.
   An enabled human profile cannot be bypassed with `sandbox:false`. Explicit
   saved profiles and session choices retain their values.
 - **Observable.** A live status widget and on-demand queries show each run's
@@ -498,7 +498,7 @@ where ordinary home folders are read-only. See
 [pi-better-sandbox](../../pi-better-sandbox/README.md) and
 [ADR 0008](../../../docs/adr/0008-write-without-delete.md). Commands and network
 default On. A subagent's project root is its selected workspace (`cwd` / `sandbox_dir`),
-or its disposable clone. `/sandbox off` changes Main, not Subagents.
+or its disposable clone. `/harness-settings sandbox off` changes Main, not Subagents.
 
 Pi runs as the trusted runtime so it can take settings/authentication locks,
 connect to its provider, and persist sessions. A mandatory guard loads before
@@ -544,11 +544,11 @@ covers ordinary process-group descendants, not deliberate daemons. This limit
 is separate from the subagent run ceiling. Shell scripts defaults On and the
 limit defaults to No limit, including for legacy profiles. To opt in, set
 Subagents → Sandbox On, Run applications On, Shell scripts Off, and Command time
-limit to 10 min in `/sandbox`, then press Ctrl+S. New launches capture the policy;
+limit to 10 min in `/harness-settings sandbox`, then press Ctrl+S. New launches capture the policy;
 running children keep theirs. An incompatible older consumer is rejected rather
 than silently dropping these restrictions.
 
-Select tools in the role, worker defaults or spawn request. Loading a tool grants access to call it. Use `/sandbox` to edit the resource rules.
+Select tools in the role, worker defaults or spawn request. Loading a tool grants access to call it. Use `/harness-settings sandbox` to edit the resource rules.
 [Sandbox tool loading and permission to use tools](../../../docs/adr/0027-sandbox-tools-and-permissions.md) defines the contract.
 
 - **Guarded:** `apply_patch`, a harness adapter with the Codex tool's name,
@@ -640,7 +640,7 @@ Each level distinguishes "not set" from `[]`, so `[]` disables discovery rather
 than falling through to a wider default. The session choice applies to the next
 launch even before Ctrl+S.
 
-`/agents` edits the catalog's own value: the Skills row shows the effective mode
+`/harness-settings agents` edits the catalog's own value: the Skills row shows the effective mode
 and whether it comes from the agent override, the base role, the session or
 global default, or discovery, and offers Inherit, No skill catalog, or Selected
 skills. `/subagents` edits the session choice first, then saves it as the global

@@ -1,3 +1,4 @@
+import { withHarnessCommands } from "../settings/commands.ts";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
 import { sessionIdleEvent, type SessionIdleInspection } from "pi-better-goal/src/types.ts";
@@ -25,7 +26,7 @@ function preferences(value: unknown): Preferences {
   };
 }
 
-export default function recapExtension(pi: ExtensionAPI): void {
+function recapExtension(pi: ExtensionAPI): void {
   let prefs: Preferences = {};
   let run: AbortController | undefined;
   let ended: { timestamp: number; aborted: boolean } | undefined;
@@ -92,7 +93,7 @@ export default function recapExtension(pi: ExtensionAPI): void {
     id: "recap-prompt",
     label: "Recap prompt",
     description: "Edit instructions used only by the summary model.",
-    command: "/recap-prompt",
+    command: "/harness-settings recap-prompt",
     open: editPrompt,
   };
   const register = () => {
@@ -196,3 +197,5 @@ export default function recapExtension(pi: ExtensionAPI): void {
     unsubscribe = undefined;
   });
 }
+
+export default withHarnessCommands(recapExtension);

@@ -19,12 +19,12 @@ const callbackDescription = (source: "session" | "default") => [
 ].join("\n");
 
 const groups = [
-  { title: "Goals & workflows", ids: ["setting:goal-auto-start", "setting:dynamic-workflow", "setting:outcome-todo", "setting:outcome-todo-ledger", "link:goal"] },
-  { title: "Agents & permissions", ids: ["link:subagents", "link:agents", "link:sandbox"] },
-  { title: "Background work", ids: ["setting:tool-call-guard", "setting:background-review-interval", CALLBACK_SETTING_ID] },
-  { title: "Work display", ids: ["setting:navigator-view", "setting:navigator-sticky", "setting:outcome-todo-display", "setting:tool-output", "setting:tool-animation"] },
+  { title: "Goals", ids: ["setting:goal-auto-start", "setting:dynamic-workflow", "setting:outcome-todo", "setting:outcome-todo-ledger", "link:goal"] },
+  { title: "Agents", ids: ["link:subagents", "link:agents", "link:sandbox"] },
+  { title: "Background", ids: ["setting:tool-call-guard", "setting:background-review-interval", CALLBACK_SETTING_ID] },
+  { title: "Display", ids: ["setting:navigator-view", "setting:navigator-sticky", "setting:outcome-todo-display", "setting:tool-output", "setting:tool-animation"] },
   { title: "Supervision", ids: ["setting:supervisor-mode", "supervisor:scenarios"] },
-  { title: "Recaps & instructions", ids: ["setting:session-recap", "link:recap-prompt", "instructions:toggle", "link:prompt-manager", "instructions:edit", "setting:native-compaction"] },
+  { title: "Prompts", ids: ["setting:session-recap", "link:recap-prompt", "instructions:toggle", "link:prompt-manager", "instructions:edit", "setting:native-compaction"] },
 ];
 
 function groupSettings(items: MenuItem[]): MenuSection[] {
@@ -36,7 +36,12 @@ function groupSettings(items: MenuItem[]): MenuSection[] {
       return item ? [item] : [];
     }),
   }));
-  sections.push({ title: "Extensions", items: [...remaining.values()] });
+  for (const item of remaining.values()) {
+    const title = item.tab ?? "Extensions";
+    let section = sections.find(section => section.title === title);
+    if (!section) { section = { title, items: [] }; sections.push(section); }
+    section.items.push(item);
+  }
   return sections.filter(section => section.items.length);
 }
 
@@ -91,7 +96,7 @@ export async function chooseHarnessSetting(ctx: ExtensionCommandContext, links: 
       tui.requestRender?.();
     };
     const menu = createSettingsMenu({
-      title: "Harness settings", theme, sections, selected, height: () => tui.terminal?.rows ?? 32,
+      title: "Harness settings", theme, sections, ...(selected && { selected }), height: () => tui.terminal?.rows ?? 32,
       back: () => done(),
       activate(item) {
         if (item === callbackSetting && callbacks) {

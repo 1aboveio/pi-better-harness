@@ -36,7 +36,7 @@ test("sandbox edits restore before Ctrl+S and only Ctrl+S saves defaults in the 
     try {
         tmux("new-session", "-d", "-s", "permissions", "-x", "100", "-y", "36", command);
         wait(/sandbox/);
-        literal("/sandbox"); key("Enter");
+        literal("/harness-settings sandbox"); key("Enter");
         let text = wait(/Sandbox permissions\s+Main\s+Subagents\s+Background tasks/);
         assert.match(text, /Tool loading.*Use permissions/);
         key("Tab");
@@ -93,7 +93,7 @@ test("sandbox edits restore before Ctrl+S and only Ctrl+S saves defaults in the 
         key("Enter"); // Not a save command.
         key("Escape"); wait(/^(?![\s\S]*Sandbox permissions\s+Main)/);
         literal("/reload"); key("Enter"); wait(/Reloaded/);
-        literal("/sandbox"); key("Enter");
+        literal("/harness-settings sandbox"); key("Enter");
         wait(/Outside project\s+-\s+Write & delete/);
         wait(/Sandbox\s+Off\s+On\s+On/);
         wait(/Network access\s+-\s+On\s+Off/);
@@ -119,7 +119,7 @@ test("sandbox edits restore before Ctrl+S and only Ctrl+S saves defaults in the 
         key("Escape");
         wait(/^(?![\s\S]*Sandbox permissions\s+Main)/);
         literal("/new"); key("Enter"); wait(/New session/);
-        literal("/sandbox"); key("Enter");
+        literal("/harness-settings sandbox"); key("Enter");
         wait(/Sandbox\s+Off\s+On\s+On/);
         wait(/Network access\s+-\s+On\s+Off/);
         wait(/Outside project\s+-\s+Write & delete/);

@@ -1,3 +1,4 @@
+import { withHarnessCommands } from "../settings/commands.ts";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { providerContext } from "../provider-context.ts";
 import { Type } from "typebox";
@@ -20,7 +21,7 @@ const prompts = {
 };
 const FEEDBACK = "pi-better-harness:supervisor-progress";
 type Receipt = { scopeTargets?: string; outcome: string; plan?: string; evidence: string[]; expected: string; steps: string[]; key: string; scenario: Scenario; advice: string | null; revision: string; catalogRevision: string; role: { instructions: string; model: string; effort?: string | null } };
-export default function supervisor(pi: ExtensionAPI) {
+function supervisor(pi: ExtensionAPI) {
   installSupervisor(pi, openSupervisorClient);
 }
 export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervisorClient) {
@@ -206,3 +207,5 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     }
   });
 }
+
+export default withHarnessCommands(supervisor);

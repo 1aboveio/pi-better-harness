@@ -210,7 +210,7 @@ test("Pi replays a captured writing request, promotes the edit on reload and rol
     return result.details;
   };
   await session.prompt("Unit checks passed. Deployment verification is pending.");
-  await session.prompt("/prompt-capture");
+  await session.prompt("/harness-settings prompt-capture");
   await session.prompt("Can we close delivery?");
   const selected = structuredClone(requests.at(-1));
   await session.prompt("Later, unrelated message.");

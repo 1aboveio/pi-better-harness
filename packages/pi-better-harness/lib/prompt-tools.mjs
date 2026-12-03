@@ -156,7 +156,7 @@ export default function registerPromptTools(pi) {
     });
   };
   pi.events?.on("harness-settings:request", () => pi.events.emit("harness-settings:register",
-    { id: "prompt-manager", label: "Prompt manager", command: "/prompt-manager", open: openManager }));
+    { id: "prompt-manager", label: "Prompt manager", command: "/harness-settings prompt-manager", open: openManager }));
   pi.registerCommand("prompt-manager", { description: "Manage Harness prompt revisions", handler: (_, ctx) => openManager(ctx) });
   let capture;
   let run;
@@ -304,7 +304,7 @@ export default function registerPromptTools(pi) {
   pi.registerCommand("prompt-export", { description: "Review and export the last replay case to a new JSON file.",
     handler: async (path, ctx) => {
       if (!ctx.hasUI || !path.trim() || !capture || !run || run.caseId !== capture.id)
-        throw Error("Replay the captured input first, then use /prompt-export <new-file.json> in the UI.");
+        throw Error("Replay the captured input first, then use /harness-settings prompt-export <new-file.json> in the UI.");
       const payload = swapModule(capture.payload, { rendered:capture.loaded }, { rendered: moduleSlot });
       const draft = { version: 1, cases: [{ id: capture.id, level: "response", provider: run.provider, model: run.model, payload,
         expected: "", counterexample: "", failure: "", rubric: { required: [], forbidden: [] } }] };
@@ -330,7 +330,7 @@ export default function registerPromptTools(pi) {
     });
   pi.registerCommand("prompt-learning", { description: "Enable case-based proposals for this session (on/off), or discard the pending proposal.",
     handler: async (args, ctx) => {
-      if (!["on", "off", "discard"].includes(args.trim())) throw Error("Use /prompt-learning on, off or discard.");
+      if (!["on", "off", "discard"].includes(args.trim())) throw Error("Use /harness-settings prompt-learning on, off or discard.");
       if (args.trim() !== "discard") learning = args.trim() === "on";
       proposal = undefined;
       ctx.ui.notify(`Case-based proposals ${learning ? "enabled" : "disabled"}. Pending proposal cleared.`, "info");
@@ -339,7 +339,7 @@ export default function registerPromptTools(pi) {
     { module: string, text: Type.Union([Type.String(),Type.Null()]), failures: Type.Array(string, { minItems: 2 }), counterexample: string },
     async (args, ctx, signal) => {
       if (!learning || !comparison || comparison.active !== active().id)
-        throw Error("Enable /prompt-learning on and evaluate the current active revision.");
+        throw Error("Enable /harness-settings prompt-learning on and evaluate the current active revision.");
       const selected = proposalCases(comparison, args.failures, args.counterexample, cases);
       const before = comparison.results.filter(row => selected.some(c => c.id === row.id));
       const edit = createCandidate(dir, comparison.active, comparison.active, args.module, args.text);
@@ -368,7 +368,7 @@ export default function registerPromptTools(pi) {
   async function replay(args, ctx, signal) {
       const selected = capture;
       if (promptSource(dir) !== "modular") throw Error("Replay requires enabled modular Harness instructions.");
-      if (!selected?.reference || selected.id !== args.caseId) throw Error("Missing pre-answer input. Run /prompt-capture before the selected answer.");
+      if (!selected?.reference || selected.id !== args.caseId) throw Error("Missing pre-answer input. Run /harness-settings prompt-capture before the selected answer.");
       const { payload, model } = selected;
       if (model?.api !== "openai-completions" || payload.stream !== true || (payload.n ?? 1) !== 1)
         throw Error("Replay requires a single streamed openai-completions response");

@@ -152,7 +152,7 @@ function harness(t: TestContext, f: Fixture, options: {
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
   });
 
-  const command = async (text: string) => commands.get("ledger")?.handler(text, ctx);
+  const command = async (text: string) => commands.get("harness-settings")?.handler(`ledger ${text}`, ctx);
   const get = async (): Promise<ToolResult> => tools.get("get_todo")!.execute("get", {}, undefined, undefined, ctx) as Promise<ToolResult>;
   const update = async (input: any): Promise<ToolResult> => tools.get("update_todo")!.execute("update", input, undefined, undefined, ctx) as Promise<ToolResult>;
   const mutateLedger = async (ledger: any): Promise<ToolResult> =>
@@ -527,12 +527,12 @@ test("hiding the Todo preserves the ledger association and reminder", async (t) 
   await h.command(`attach ${ledger.id}`);
   assert.equal(h.sent.length, 1);
   assert.match(h.render().join("\n"), /ledger 0\/2 complete · 2 open/);
-  await h.commands.get("todo")!.handler("hide", h.ctx);
+  await h.commands.get("harness-settings")!.handler("todo hide", h.ctx);
   assert.deepEqual(h.render(), [], "display off hides the existing Todo surface");
   await h.command("show");
   assert.match(h.notices.at(-1)!.text, new RegExp(ledger.id), "the association remains inspectable while hidden");
   assert.equal((await h.get()).details.ledger.id, ledger.id);
-  await h.commands.get("todo")!.handler("show", h.ctx);
+  await h.commands.get("harness-settings")!.handler("todo show", h.ctx);
   assert.match(h.render().join("\n"), /ledger 0\/2 complete/);
   assert.equal(h.sent.length, 1, "changing visibility does not send another reminder");
 });

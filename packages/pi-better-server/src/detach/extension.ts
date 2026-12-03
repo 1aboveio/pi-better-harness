@@ -1,5 +1,6 @@
+import { withHarnessCommands } from "../shared-harness-commands.ts";
 /**
- * Pi extension: `/detach <host>` moves the current local session, with its workspace,
+ * Pi extension: `/harness-settings detach <host>` moves the current local session, with its workspace,
  * into the pi-better-server daemon on <host> and leaves it running there.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -11,7 +12,7 @@ import { resolveTarget, type Target } from "../remote/target.ts";
 import { detachSession } from "./detach.ts";
 import { localBlockedReason, localStateDir, readLocalRecord } from "./local-state.ts";
 
-const USAGE = "Usage: /detach <ssh-alias> [--remote-dir <dir>] [--to-cwd <dir>]";
+const USAGE = "Usage: /harness-settings detach <ssh-alias> [--remote-dir <dir>] [--to-cwd <dir>]";
 
 export function parseDetachArgs(args: string): { host: string; remoteDir?: string; toCwd?: string } {
   const words = args.trim().split(/\s+/).filter(Boolean);
@@ -259,8 +260,10 @@ export function registerDetach(pi: ExtensionAPI, deps: DetachDeps = { resolveTar
   });
 }
 
-export default function (pi: ExtensionAPI): void {
+function detachExtension(pi: ExtensionAPI): void {
   // A previously transferred transcript must remain protected after opting out.
   if (remoteSessionsEnabled()) registerOnce(pi, "detach", () => registerDetach(pi));
   else registerLocalOwnershipGuard(pi);
 }
+
+export default withHarnessCommands(detachExtension);

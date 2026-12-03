@@ -40,7 +40,7 @@ The API is `runtime-client/src/runtime/client.mjs`, exporting `ensureRuntime`.
 
 When [`pi-better-sandbox`](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-sandbox#readme)
 is installed, local tasks follow the independent **Background tasks** column in
-`/sandbox`. Its Sandbox switch starts Off for fresh settings. When enabled,
+`/harness-settings sandbox`. Its Sandbox switch starts Off for fresh settings. When enabled,
 commands run under macOS Seatbelt or Linux Bubblewrap with that column's project,
 outside-project, credential-file, command and network permissions. Protected
 paths remain denied. Run applications is the master execution switch. With it
@@ -56,7 +56,7 @@ to No limit, including for legacy settings.
 
 The policy is captured once at launch. Later settings changes affect only new
 tasks. An existing process, including a watcher resumed in a later Pi session,
-keeps its launch policy. `/sandbox on|off` and `/sandbox default on|off` now
+keeps its launch policy. `/harness-settings sandbox on|off` and `/harness-settings sandbox default on|off` now
 change Main only; use the Background tasks column to change new task launches.
 Older settings migrate by copying Main's values into Background tasks once.
 
@@ -182,7 +182,7 @@ are excluded from task progress.
 
 ## Launch Policy And Diagnostics
 
-`/sandbox` has an independent **Background tasks** column. New tasks capture
+`/harness-settings sandbox` has an independent **Background tasks** column. New tasks capture
 that column at launch; subsequent changes do not alter an existing process or
 its future watch polls. Older saved settings copy Main into Background tasks
 once so the migration preserves behavior. Older sandbox publishers without the

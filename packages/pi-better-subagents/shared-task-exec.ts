@@ -50,11 +50,11 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 /** The profile's documented command-time-limit ceiling, in seconds. */
 const MAX_COMMAND_TIMEOUT_SECONDS = 2_147_483;
 
-export const SHELL_SCRIPTS_OFF = "Sandbox: Shell scripts are Off. Use run_application for a direct executable, or turn Shell scripts on in /sandbox.";
+export const SHELL_SCRIPTS_OFF = "Sandbox: Shell scripts are Off. Use run_application for a direct executable, or turn Shell scripts on in /harness-settings sandbox.";
 
 export function shellInterpreterOff(interpreter: string): string {
     return `Sandbox: Shell scripts are Off; run_application cannot launch the shell interpreter ${interpreter}. ` +
-        "Run an application directly, or turn Shell scripts on in /sandbox.";
+        "Run an application directly, or turn Shell scripts on in /harness-settings sandbox.";
 }
 
 /** The SDK's timeout contract, kept verbatim so callers keep their error text. */

@@ -1,3 +1,4 @@
+import { withHarnessCommands } from "./shared-harness-commands.ts";
 import type { CustomEditor, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
@@ -317,7 +318,7 @@ function formatSnapshot(snapshot: ActivitySnapshot): string {
   ].join("\n");
 }
 
-export default function (pi: ExtensionAPI): void {
+function installGoal(pi: ExtensionAPI): void {
   initializeNavigatorPanels(pi);
   const providers = new Map<string, BackgroundActivityProvider>();
   const providerUnsubscribers = new Map<string, () => void>();
@@ -1922,3 +1923,5 @@ export default function (pi: ExtensionAPI): void {
     }
   });
 }
+
+export default withHarnessCommands(installGoal);
