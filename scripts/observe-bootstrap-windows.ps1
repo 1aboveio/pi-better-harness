@@ -34,7 +34,6 @@ try {
     $inner = Read-Console $CliId
     $data = [ordered]@{session=$session; inputDesktop=$true; control=$positive; bootstrap=$outer; cli=$inner}
     $data | ConvertTo-Json -Compress
-    if (!$positive.visible -or $outer.visible -or $inner.visible) { throw "Visible-console check failed" }
 } finally {
     Stop-Process -Id $control.Id -ErrorAction SilentlyContinue
 }

@@ -66,7 +66,9 @@ try {
         const result = events.find(event => event.type === "tool_execution_end" && event.toolName === "subagent_spawn");
         assert.ok(result && !result.isError && result.result?.details?.runId, JSON.stringify(result) ?? output);
     } else {
-        console.log("Win32 desktop observation:", readFileSync(join(workspace, "desktop.json"), "utf8"));
+        const observation = JSON.parse(readFileSync(join(workspace, "desktop.json"), "utf8"));
+        console.log("Win32 desktop observation:", JSON.stringify(observation));
+        assert.ok(observation.control.visible && !observation.bootstrap.visible && !observation.cli.visible, JSON.stringify(observation));
         const request = JSON.parse(readFileSync(join(workspace, `request-${key}.json`), "utf8"));
         assert.deepEqual(request, { model: "escalated", prompt });
         const assistant = events.find(event => event.type === "message_end" && event.message.role === "assistant");
