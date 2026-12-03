@@ -11,7 +11,8 @@ import { safePath, snapshot, sourceFiles } from "./winvm/source.mjs";
 import { commandScript, psString } from "./winvm/tat.mjs";
 
 const usage = `npm run winvm -- up [--ttl 2h] [--approve-cost AMOUNT]
-npm run winvm -- status | files | sync | down
+npm run winvm -- status | files | down
+npm run winvm -- sync [--packs DIRECTORY]
 npm run winvm -- exec [--timeout SECONDS] 'PowerShell command'
 npm run winvm -- pull workspace/relative/file
 
@@ -43,7 +44,8 @@ async function main([command, ...args]) {
   if (!command || ["help", "--help", "-h"].includes(command)) { console.log(usage); return; }
   if (!["up", "down", "sync", "exec", "pull", "files", "status"].includes(command)) throw new Error(usage);
   const options = command === "up" ? { ttl: { type: "string" }, "approve-cost": { type: "string" } } :
-    command === "exec" ? { timeout: { type: "string" } } : {};
+    command === "exec" ? { timeout: { type: "string" } } :
+    command === "sync" ? { packs: { type: "string" } } : {};
   const { values, positionals } = parseArgs({ args, options, allowPositionals: true });
   if (positionals.length !== (["exec", "pull"].includes(command) ? 1 : 0)) throw new Error(usage);
   const root = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trimEnd();
@@ -86,7 +88,7 @@ async function main([command, ...args]) {
       const output = await cloud.run(s, commandScript(positionals[0]), { seconds });
       process.stdout.write(redact(output));
     } else if (command === "sync") {
-      const { body, count, sha256 } = snapshot(root);
+      const { body, count, sha256 } = snapshot(root, values.packs);
       const key = randomUUID() + ".tar.gz";
       try {
         await cloud.upload(s, key, body);

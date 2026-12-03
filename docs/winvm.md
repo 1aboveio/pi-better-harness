@@ -56,7 +56,7 @@ npm run winvm -- exec 'whoami; (Get-CimInstance Win32_OperatingSystem).Caption; 
 
 The first `up` prints the CVM quote. The approved invocation requests a fresh quote and rejects an estimate above the supplied ceiling. The amount covers the quoted CVM configuration and any instance-bound hourly bandwidth for the requested TTL. COS requests, storage and NAT traffic have separate charges. An existing session keeps its original deadline when reused.
 
-CVM receives a scheduled termination in the original creation request. The CLI reads back the exact instance, action, UTC expiry and pending status before bootstrap. Windows setup installs checksum-pinned Node 22/npm and MinGit. TAT invokes a fixed launcher. Windows Task Scheduler starts each product command under the local `PiWinTest` account with a limited token. Bootstrap preserves existing batch-logon rights and adds the test user. Windows DPAPI protects the generated local password under SYSTEM, in a directory accessible only to SYSTEM and administrators. The launcher keeps its script in Program Files, grants the user write access to the output file, and removes the task when it finishes. The command verifies its own identity before accessing the workspace.
+CVM receives a scheduled termination in the original creation request. The CLI reads back the exact instance, action, UTC expiry and pending status before bootstrap. Windows setup installs checksum-pinned Node 22/npm and PortableGit with Git Bash. TAT invokes a fixed launcher. Windows Task Scheduler starts each product command under the local `PiWinTest` account with a limited token. Bootstrap preserves existing batch-logon rights and adds the test user. Windows DPAPI protects the generated local password under SYSTEM, in a directory accessible only to SYSTEM and administrators. The launcher keeps its script in Program Files, grants the user write access to the output file, and removes the task when it finishes. The command verifies its own identity before accessing the workspace.
 
 To exercise two edits, modify a tracked file and create an untracked source file in the worktree. Sync before each run. This example runs a Windows contract from the existing Windows CI lane and saves its output.
 
@@ -75,6 +75,45 @@ npm run winvm -- down
 `files` lists the local paths selected for transfer. Sync reads current tracked files and non-ignored untracked source, documentation and fixtures with supported extensions. It excludes credentials and key files, local state, dependency and build directories, links and untracked dot directories outside `.github`. Inspect the list and keep secrets out of source code. The snapshot includes at most 128 MiB of files. Each sync replaces the remote source tree and retains its root `node_modules`. Rerun `npm ci` after dependency changes. Pull results before the next sync or teardown. Files up to 64 MiB are checksum-verified and saved under `.winvm/evidence/<session>/`.
 
 TAT combines stdout and stderr. `exec` defaults to 300 seconds and accepts 1 through 1800 seconds, capped at the remaining session lifetime. A remote nonzero exit reaches the caller. TAT timeout, missing exit status or dropped output also fails the command. Redirect verbose output to a file and pull it separately. The CLI displays the exact remote exit value if the local shell cannot represent it.
+
+## Accept a Windows release candidate
+
+Use the same VM for the packaged runtime and the installed public tools. Start the session using the quote, budget and TTL above. From the candidate checkout, prepare the four release tarballs or use the four artifacts from the release build. `sync --packs` adds these exact files to the verified source snapshot under `runtime-packs/`.
+
+```sh
+mkdir -p .winvm/packs
+npm pack --silent --pack-destination "$PWD/.winvm/packs" -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
+npm run winvm -- sync --packs .winvm/packs
+```
+
+Have the VM administrator create an ordinary local account named `Pi Product Test` and the directory `C:\Users\Public\Pi VM acceptance`. Give this account and `PiWinTest` Modify access to the directory and its children. Keep the default read access to the synced source. Sign in as `Pi Product Test` using the Tencent CVM VNC console. Keep the desktop unlocked for the visible-window control. The VM security group can keep denying all incoming connections.
+
+Choose a new result directory for each attempt. From the operator checkout start the peer check below, then run the desktop command while the peer is waiting. The two users check whether Windows refuses access from a different account to the service's named pipe.
+
+```sh
+npm run winvm -- exec --timeout 900 '& .\scripts\verify-windows-runtime-user.ps1 -ObservePipeIn "$env:PUBLIC\Pi VM acceptance\candidate-1\exchange"'
+```
+
+In PowerShell on the signed-in Windows desktop run the following command.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\winvm-work\source\scripts\verify-windows-vm.ps1 -Results "$env:PUBLIC\Pi VM acceptance\candidate-1"
+```
+
+The desktop command records the OS, session, tools and package hashes. It checks cold and offline staging, two-client reconnection and shutdown, the installed bootstrap and SDK CLI, and the public Git Bash task lifecycle. It verifies visibility with a real control window, checks stop and log retrieval, then reads the same receipt after a clean install and after upgrading the previous registry version.
+
+After the desktop command exits, copy its four logs into the synced workspace and pull them. Preserve any failing logs before syncing again. `result.txt` reports the exit codes of both suites.
+
+```sh
+npm run winvm -- exec 'Copy-Item "$env:PUBLIC\Pi VM acceptance\candidate-1\*.log","$env:PUBLIC\Pi VM acceptance\candidate-1\result.txt" -Destination .'
+for file in environment.log service.log product.log result.txt; do
+  npm run winvm -- pull "$file" || break
+done
+npm run winvm -- down
+npm run winvm -- status
+```
+
+Record the candidate commit, four hashes, Windows version, desktop observations, test outcomes and verified cleanup in the PR or release issue. After publishing, run the normal registry installation against the published version. A tarball upgrade exercises the prepublication candidate.
 
 ## Recover and clean up
 

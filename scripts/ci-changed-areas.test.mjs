@@ -51,14 +51,8 @@ test("Windows checks follow their packages, shared sources and generation script
     "packages/pi-better-subagents/child-runtime.mjs",
     "packages/pi-better-harness/extensions/subagents/index.ts",
     "packages/pi-better-server/src/runtime/domain/subagents/spawn.domain.mjs",
-    "packages/pi-better-server/test/support/subagent-offline-model.ts",
-    "scripts/smoke-subagent-bootstrap.mjs",
-    "scripts/fixtures/windows-public-tools.mjs",
-    "scripts/verify-windows-product.mjs",
     "packages/pi-better-server/src/runtime/guardian.ts",
     "packages/pi-better-harness/extensions/background-tasks/index.ts",
-    "scripts/fixtures/subagent-console.ps1",
-    "scripts/fixtures/subagent-console.mjs",
     "scripts/stage-harness-dependencies.mjs",
     "scripts/sync-runtime-domain.mjs",
     "packages/sandbox-core/index.ts",
@@ -69,8 +63,6 @@ test("Windows checks follow their packages, shared sources and generation script
     "packages/pi-better-server/src/startup/stage-local.ts",
     "packages/pi-better-server/src/startup/managed-types.ts",
     "scripts/sync-runtime-domain.mjs",
-    "scripts/verify-windows-managed-artifact.mjs",
-    "scripts/verify-windows-runtime-user.ps1",
     "packages/pi-better-server/src/runtime/client.ts",
     "packages/pi-better-server/src/runtime/status-cli.ts",
     "scripts/sync-operation-coordinator.mjs",
@@ -80,7 +72,17 @@ test("Windows checks follow their packages, shared sources and generation script
     "scripts/sync-shared-ssh-core.mjs",
   ]) assert.equal(selectAreas([path]).windows, true, path);
 
-  for (const path of ["packages/pi-better-server/src/remote/context.ts", "CONTRIBUTING.md"]) {
+  for (const path of [
+    "packages/pi-better-server/src/remote/context.ts", "CONTRIBUTING.md",
+    "packages/pi-better-server/test/support/subagent-offline-model.ts",
+    "scripts/smoke-subagent-bootstrap.mjs",
+    "scripts/fixtures/windows-public-tools.mjs",
+    "scripts/verify-windows-product.mjs",
+    "scripts/fixtures/subagent-console.ps1",
+    "scripts/fixtures/subagent-console.mjs",
+    "scripts/verify-windows-managed-artifact.mjs",
+    "scripts/verify-windows-runtime-user.ps1",
+  ]) {
     assert.equal(selectAreas([path]).windows, false, path);
   }
 });

@@ -10,10 +10,12 @@ const platform = "win32-x64";
 assert.equal(`${process.platform}-${process.arch}`, platform);
 const packs = resolve(process.argv[2]);
 const readJson = path => JSON.parse(readFileSync(path, "utf8"));
-const pins = readJson(new URL("../packages/pi-better-harness/package.json", import.meta.url)).dependencies;
+const harness = readdirSync(packs).filter(name => /^pi-better-harness-.*\.tgz$/.test(name));
+assert.equal(harness.length, 1);
+const { dependencies: pins } = JSON.parse(execFileSync("tar.exe", ["-xOf", join(packs, harness[0]), "package/package.json"], { encoding: "utf8" }));
 const consumers = ["pi-better-subagents", "pi-better-background-tasks"];
 const profile = userInfo();
-assert.match(profile.homedir, /Pi Runtime Test/i);
+assert.match(profile.homedir, /Pi (?:Runtime|Product) Test/i);
 const groups = execFileSync("whoami.exe", ["/groups", "/fo", "csv"], { encoding: "utf8" });
 assert.doesNotMatch(groups, /S-1-5-32-544/);
 console.log(`Verifying installed packages as ordinary user ${profile.username} under ${profile.homedir}`);
@@ -82,8 +84,8 @@ try {
   symlinkSync(installRoot, linked, "junction");
   await assert.rejects(stageLocalRuntime({ ...cached, installRoot: linked }), /unsafe directory/);
   assert.equal(execFileSync(runtime.node, ["--version"], { encoding: "utf8" }).trim(), version);
-  execFileSync(runtime.node, ["--input-type=module", "-e", `import {verifyWindowsService} from "./scripts/verify-windows-runtime-service.mjs";
-    await verifyWindowsService(${JSON.stringify(runtime)}, ${JSON.stringify(staging)}, ${JSON.stringify(resolve("exchange"))});`],
+  execFileSync(runtime.node, ["--input-type=module", "-e", `import {verifyWindowsService} from ${JSON.stringify(new URL("./verify-windows-runtime-service.mjs", import.meta.url).href)};
+    await verifyWindowsService(${JSON.stringify(runtime)}, ${JSON.stringify(staging)}, ${JSON.stringify(resolve(process.argv[3] ?? "exchange"))});`],
     { stdio: "inherit", windowsHide: true, timeout: 100000 });
   const archive = join(runtime.root, "artifact.gz");
   chmodSync(archive, 0o600);
