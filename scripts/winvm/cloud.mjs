@@ -19,7 +19,7 @@ export async function connect(c) {
   const { Type, AccountId } = await clients.sts.GetCallerIdentity({});
   if (!Type || Type.toLowerCase() === "root" || AccountId !== c.account) throw new Error("Expected a dedicated non-root identity in the configured account.");
   const { default: COS } = await import("cos-nodejs-sdk-v5");
-  const cos = new COS({ SecretId: credential.secretId, SecretKey: credential.secretKey, SecurityToken: credential.token, Protocol: "https:" });
+  const cos = new COS({ SecretId: credential.secretId, SecretKey: credential.secretKey, SecurityToken: credential.token, Protocol: "https:", Timeout: 60_000 });
   return provider(clients, cos, c);
 }
 
