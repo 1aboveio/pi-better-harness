@@ -102,6 +102,7 @@ To add model routing, install `pi-better-model-router` separately and select `ro
 |-------------|---------|
 | Pi | Required |
 | Install method | `pi install npm:...` |
+| Managed Subagents and Background Tasks | macOS and Linux on x64 or arm64. Native Windows is unsupported in this release. [Windows support status (#917)](https://github.com/1aboveio/pi-better-harness/issues/917) |
 | Development runtime | Node.js 22+ |
 
 ## Agent Catalog Subscription

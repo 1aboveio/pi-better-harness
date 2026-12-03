@@ -187,11 +187,35 @@ try {
 }
 `;
 
+/** The helper runs fixed JavaScript inside confinement. Only the host selects its runtime. */
+function applicationRunnerExecutable(): string {
+    const host = canonicalizePath(process.execPath);
+    if (!process.versions.bun) return host;
+
+    // A compiled Bun host interprets --eval as Pi input. Use a Node installation
+    // selected by the operator or a system prefix, independently of the task's PATH.
+    const configured = process.env.PI_BETTER_SANDBOX_NODE;
+    const candidates = configured ? [configured] : ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node", "/bin/node"];
+    const hostFile = statSync(host, { bigint: true, throwIfNoEntry: false });
+    for (const candidate of candidates) {
+        if (!isAbsolute(candidate)) continue;
+        try {
+            const path = realpathSync.native(candidate);
+            const file = statSync(path, { bigint: true });
+            if (!file.isFile() || (hostFile && file.dev === hostFile.dev && file.ino === hostFile.ino)) continue;
+            accessSync(path, constants.X_OK);
+            return path;
+        } catch { /* This installation may be absent or inaccessible. */ }
+    }
+    throw new Error("Direct application execution under standalone Pi requires Node.js with process.execve (22.15+ or 24+). " +
+        "Set PI_BETTER_SANDBOX_NODE to the absolute path of your Node.js executable.");
+}
+
 /** Fixed post-boundary launcher for literal argv, without env assignment or shell fallback. */
 export function directApplicationTarget(
     executable: string, args: readonly string[], env: NodeJS.ProcessEnv, shell: boolean,
 ): SandboxTarget {
-    return { execPath: canonicalizePath(process.execPath), execArgs: ["--eval", APPLICATION_RUNNER,
+    return { execPath: applicationRunnerExecutable(), execArgs: ["--eval", APPLICATION_RUNNER,
         JSON.stringify({ executable, args, env, shell, shellNames: SHELL_EXECUTABLE_NAMES })] };
 }
 

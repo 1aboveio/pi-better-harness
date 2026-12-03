@@ -19,9 +19,31 @@ node "$ROOT_DIR/scripts/sync-runtime-client.mjs"
 rm -rf "$PREFIX"
 mkdir -p "$PREFIX/packages/pi-better-server" "$PREFIX/scripts"
 printf '{ "name": "pi-compat", "private": true }\n' > "$PREFIX/package.json"
-(cd "$PREFIX" && npm install --no-audit --no-fund \
-  "@earendil-works/pi-coding-agent@$PI_VERSION" "@earendil-works/pi-ai@$PI_VERSION" \
-  tsx@^4.22.3 typescript@^6.0.0 @types/node@^25.0.0)
+(
+  cd "$PREFIX"
+  # Older Pi releases use caret ranges between SDK packages. Pin the whole
+  # Pi family so a later release cannot enter an earlier compatibility lane.
+  npm pkg set \
+    "overrides.@earendil-works/pi-ai=$PI_VERSION" \
+    "overrides.@earendil-works/pi-agent-core=$PI_VERSION" \
+    "overrides.@earendil-works/pi-tui=$PI_VERSION" \
+    "overrides.@earendil-works/pi-schema=$PI_VERSION" \
+    "overrides.@earendil-works/pi-mcp=$PI_VERSION" \
+    "overrides.@earendil-works/pi-codemode=$PI_VERSION" \
+    "overrides.@earendil-works/pi-telemetry=$PI_VERSION"
+  npm install --save-exact --no-audit --no-fund \
+    "@earendil-works/pi-coding-agent@$PI_VERSION" "@earendil-works/pi-ai@$PI_VERSION" \
+    tsx@^4.22.3 typescript@^6.0.0 @types/node@^25.0.0
+  node <<'NODE'
+const { packages } = require("./package-lock.json");
+const expected = packages["node_modules/@earendil-works/pi-coding-agent"].version;
+for (const [path, pkg] of Object.entries(packages)) {
+  if (/(?:^|\/)node_modules\/@earendil-works\/pi-[^/]+$/.test(path) && pkg.version !== expected) {
+    throw new Error(`Compatibility fixture resolved ${path} at ${pkg.version}, expected ${expected}`);
+  }
+}
+NODE
+)
 
 cp "$ROOT_DIR/scripts/isolate-registry.mjs" "$PREFIX/scripts/"
 cp -R "$PKG_DIR/bin" "$PKG_DIR/runtime-artifacts" "$PKG_DIR/src" "$PKG_DIR/test" "$PKG_DIR/scripts" "$PKG_DIR/package.json" "$PKG_DIR/tsconfig.json" "$PREFIX/packages/pi-better-server/"
