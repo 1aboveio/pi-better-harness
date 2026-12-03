@@ -31,7 +31,8 @@ const env = { ...process.env, USERPROFILE: homedir, LOCALAPPDATA: local, APPDATA
 const sdk = ["@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"];
 function npmRun(directory, args) {
   console.log("Running npm", args[0], "in", directory);
-  execFileSync(process.execPath, [npm, ...args, "--save-exact", "--prefer-offline", "--no-audit", "--no-fund"], {
+  const cachePolicy = registry ? "--prefer-online" : "--prefer-offline";
+  execFileSync(process.execPath, [npm, ...args, "--save-exact", cachePolicy, "--no-audit", "--no-fund"], {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
   });
 }
