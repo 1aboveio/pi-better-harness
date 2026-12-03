@@ -242,7 +242,7 @@ export type SandboxRequest = {
      * What this caller's operator can actually do about a missing backend,
      * appended when an explicit request has to be refused. Surfaces differ: a
      * subagent tool takes `sandbox:false`, a foreground session takes
-     * `/sandbox off`, so the remedy cannot be stated here.
+     * `/harness-settings sandbox off`, so the remedy cannot be stated here.
      */
     remedy?: string;
 };

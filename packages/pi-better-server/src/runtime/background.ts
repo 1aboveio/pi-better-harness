@@ -18,7 +18,7 @@ import { AssignmentInbox } from "./domain/assignment-inbox.mjs";
 
 type LegacyActivity = { rows: any[]; deadline: number | null; signature: string; index: string };
 type BackgroundOrigin = { cwd: string; sessionId?: string };
-type BackgroundScope = { origin: BackgroundOrigin; durableWorkspace: string; durableKey: string; rows: any[]; references: number;
+type BackgroundScope = { origin: BackgroundOrigin; durableWorkspace: string; durableKey: string; workspaceIssue?: string; bindingDirty?: boolean; rows: any[]; references: number;
   version: number; signature: string; local?: LegacyActivity; workspace?: LegacyActivity; legacyDeadline: number | null; recentDeadline?: number; recentDirty?: boolean; legacyDirty?: boolean;
   pending: any[]; pendingRevision?: number; recent: any[]; recentRevision?: number };
 const DISCOVERY_PAGE_SIZE = 256;
@@ -95,8 +95,8 @@ export class BackgroundObservation {
   }
   contentRevision(scope: WorkScope, fromRefresh: boolean): string {
     if (!this.ready || !scope.cwd) return JSON.stringify([this.status, this.reason]);
-    const entry = this.legacy.get(JSON.stringify([scope.cwd, scope.sessionId])) ?? this.legacyScope(scope);
-    const legacy = fromRefresh ? undefined : this.sourceRevision(scope);
+    const entry = this.legacyScope(scope, !fromRefresh);
+    const legacy = fromRefresh || entry.workspaceIssue ? undefined : this.sourceRevision(scope);
     return JSON.stringify([entry.version, this.status, this.reason, legacy]);
   }
   get registryMetrics() { return getRegistryIoMetrics(); }
@@ -368,7 +368,24 @@ export class BackgroundObservation {
       const scan = this.legacy.size && (pollLegacy || this.status !== "ready") ? beginOriginIndexScan(this.legacyIndexState) : undefined;
       const origins = new Map<string, LegacyActivity>();
       let changed = changedParents.size > 0 || this.status !== "ready";
-      for (const [key, entry] of this.legacy) {
+      const resolved = new Map<string, ReturnType<typeof this.resolveWorkspace>>();
+      for (const [key, retained] of this.legacy) {
+        let entry = retained;
+        if (pollLegacy) {
+          const cwd = entry.origin.cwd;
+          const target = resolved.get(cwd) ?? this.resolveWorkspace(cwd);
+          resolved.set(cwd, target);
+          if (target.path !== entry.durableWorkspace || target.issue !== entry.workspaceIssue) {
+            saveScope(key, entry);
+            entry = this.replaceWorkspace(key, entry.origin, target, entry.references);
+          }
+        }
+        if (entry.bindingDirty) {
+          saveScope(key, entry);
+          entry.bindingDirty = false;
+          changed = true;
+        }
+        if (entry.workspaceIssue) continue;
         const scopedRevision = this.hasInputVersions ? Math.max(this.scopeVersions.get(key) ?? 0, this.scopeVersions.get(entry.durableKey) ?? 0) : revision;
         const expired = entry.legacyDeadline !== null && entry.legacyDeadline <= now;
         let local = entry.local, workspace = entry.workspace;
@@ -640,38 +657,52 @@ export class BackgroundObservation {
     entry.legacyDeadline = Number.isFinite(deadline) ? deadline : null;
   }
   // Legacy registry keys retain the session's spelling. Managed owners use the physical workspace.
-  private durableWorkspace(cwd: string): string {
-    try { return realpathSync(cwd); }
+  private resolveWorkspace(cwd: string): {path: string; issue?: string} {
+    try { return {path: realpathSync(cwd)}; }
     catch (error) {
-      if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return cwd;
-      throw error;
+      if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return {path: cwd};
+      return {path: cwd, issue: String(error)};
     }
   }
-  private legacyScope(scope: { cwd?: string; sessionId?: string }) {
+  private replaceWorkspace(key: string, origin: BackgroundOrigin, target: {path: string; issue?: string}, references: number) {
+    this.retainedParentKeys = undefined;
+    const entry: BackgroundScope = {origin, durableWorkspace: target.path, durableKey: JSON.stringify([target.path, origin.sessionId]),
+      workspaceIssue: target.issue, references, rows: [], recent: [], pending: [], signature: "", legacyDeadline: null,
+      version: ++this.nextScopeVersion, bindingDirty: this.legacy.has(key)};
+    this.legacy.set(key, entry);
+    return entry;
+  }
+  private legacyScope(scope: { cwd?: string; sessionId?: string }, verify = false) {
     if (!scope.cwd) throw new Error("Background activity requires an exact workspace");
     const key = JSON.stringify([scope.cwd, scope.sessionId]);
     let entry = this.legacy.get(key);
-    if (!entry) {
-      this.retainedParentKeys = undefined;
-      if (this.legacy.size >= 128) {
-        const oldest = [...this.legacy].find(([, value]) => value.references === 0);
-        if (!oldest) throw new Error("runtime-overloaded: Background scope capacity reached; retry later");
-        this.legacy.delete(oldest[0]);
+    if (!entry || verify) {
+      const target = this.resolveWorkspace(scope.cwd);
+      if (!entry || target.path !== entry.durableWorkspace || target.issue !== entry.workspaceIssue) {
+        if (!entry && this.legacy.size >= 128) {
+          const oldest = [...this.legacy].find(([, value]) => value.references === 0);
+          if (!oldest) throw new Error("runtime-overloaded: Background scope capacity reached; retry later");
+          this.legacy.delete(oldest[0]);
+        }
+        const origin = {cwd: scope.cwd, sessionId: scope.sessionId};
+        entry = this.replaceWorkspace(key, origin, target, entry?.references ?? 0);
+        if (entry.bindingDirty) this.schedule();
+        if (this.ready && !entry.workspaceIssue) {
+          this.setLegacy(entry, this.observeOrigin(origin), origin.sessionId ? this.observeOrigin({cwd: origin.cwd}) : undefined);
+          const revision = this.status === "degraded" ? 0 : this.hasInputVersions ? Math.max(this.scopeVersions.get(key) ?? 0, this.scopeVersions.get(entry.durableKey) ?? 0)
+            : Number(this.db?.prepare("SELECT value FROM coordinator_state WHERE key='change_revision'").get()?.value ?? 0);
+          if (this.status !== "degraded" && this.db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='background_parent_callbacks'").get())
+            this.refreshPending(entry, revision);
+          if (this.status !== "degraded" && this.db) this.refreshRecent(entry, revision);
+          entry.signature = this.scopeSignature(entry);
+        }
       }
-      const origin = { cwd: scope.cwd, sessionId: scope.sessionId };
-      const durableWorkspace = this.durableWorkspace(origin.cwd);
-      entry = { origin, durableWorkspace, durableKey: JSON.stringify([durableWorkspace, origin.sessionId]), rows: [], references: 0, pending: [], recent: [], version: ++this.nextScopeVersion,
-        signature: "", legacyDeadline: null };
-      if (this.ready) this.setLegacy(entry, this.observeOrigin(origin), origin.sessionId ? this.observeOrigin({ cwd: origin.cwd }) : undefined);
-      const revision = !this.ready || this.status === "degraded" ? 0 : this.hasInputVersions ? Math.max(this.scopeVersions.get(key) ?? 0, this.scopeVersions.get(entry.durableKey) ?? 0)
-        : Number(this.db?.prepare("SELECT value FROM coordinator_state WHERE key='change_revision'").get()?.value ?? 0);
-      if (this.ready && this.status !== "degraded" && this.db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='background_parent_callbacks'").get())
-        this.refreshPending(entry, revision);
-      if (this.ready && this.status !== "degraded" && this.db) this.refreshRecent(entry, revision);
-      entry.signature = this.scopeSignature(entry);
     }
     this.legacy.delete(key); this.legacy.set(key, entry);
     return entry;
+  }
+  workspaceIssue(scope: WorkScope, published: boolean) {
+    return this.ready && scope.cwd ? this.legacyScope(scope, !published).workspaceIssue : undefined;
   }
   retain(scope: { cwd?: string; sessionId?: string }) {
     if (!this.ready) this.enabled = true;
@@ -700,7 +731,7 @@ export class BackgroundObservation {
     if (scope.id && this.status !== "degraded") {
       if (!/^[A-Za-z0-9_-]+$/.test(scope.id)) throw new Error("Invalid Background task ID");
       const operations = this.db?.prepare("SELECT * FROM operations WHERE task_id=? AND observer_kind='local-supervisor'").all(scope.id) ?? [];
-      const workspacePath = this.legacy.get(JSON.stringify([scope.cwd, scope.sessionId]))?.durableWorkspace ?? this.durableWorkspace(scope.cwd!);
+      const workspacePath = this.legacyScope(scope).durableWorkspace;
       const durable = this.project(operations).filter(row => this.belongsToDurableOrigin(row, scope, workspacePath) && row.dismissedAt === undefined && (!scope.active || row.active));
       const local = observeOriginActivity(scope, [], scope.id);
       const workspace = scope.sessionId ? observeOriginActivity({ cwd: scope.cwd }, [], scope.id) : undefined;
@@ -749,7 +780,7 @@ export class BackgroundObservation {
     if (!this.ready) throw new Error("Background inbox coverage is unverified");
     this.enable(scope);
     if (!this.history) throw new Error("Background history requires the shared root index");
-    const workspace = this.legacy.get(JSON.stringify([scope.cwd, scope.sessionId]))?.durableWorkspace ?? this.durableWorkspace(scope.cwd!);
+    const workspace = this.legacyScope(scope).durableWorkspace;
     return this.history.read(scope, published, workspace);
   }
 }

@@ -76,7 +76,7 @@ export function maybeBuildSandboxCommand(
     return maybeBuildSharedSandboxCommand(sharedArgs(args), {
         ...request,
         remedy: request.remedy ?? (args.permissions
-            ? "Change the Subagents permissions in /sandbox."
+            ? "Change the Subagents permissions in /harness-settings sandbox."
             : "Pass sandbox:false to run this subagent unconfined."),
     });
 }

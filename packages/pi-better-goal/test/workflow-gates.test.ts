@@ -329,6 +329,20 @@ test("update_goal complete is refused while the scheduler has work due, and the 
   assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues", "a refused completion keeps the workflow bound");
 });
 
+for (const field of ["path", "runId"]) test("scheduler finish is refused after rebinding the plan " + field, async t => {
+  const h = setup(t);
+  await h.startGoal();
+  h.scheduler([FINISH]);
+  const pending = h.run("update_goal", {status:"complete"});
+  h.entries.push({type:"custom", customType:"pi-better-workflow-plan", data:{
+    version:1, kind:"set", owner:"rush-issues", path:join(h.runDir, "task-plan.json"), runId:"run-1", [field]:"replacement"
+  }});
+  const result = await pending;
+  assert.match(h.text(result), /bound workflow run changed/);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
+  assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
+});
+
 test("update_goal complete is allowed once the scheduler reports finish", async (t) => {
   const h = setup(t);
   await h.startGoal();

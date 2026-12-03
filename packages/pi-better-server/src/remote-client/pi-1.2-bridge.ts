@@ -227,8 +227,8 @@ class Controller implements Pi12Bridge {
 
   private warning(operation: string): { cancelled: true } {
     const guidance = operation === "/settings"
-      ? "Use /model or /thinking for supported remote controls. Disconnect /remote to change local settings."
-      : "Disconnect /remote before using this local operation.";
+      ? "Use /model or /thinking for supported remote controls. Run /harness-settings remote disconnect to change local settings."
+      : "Run /harness-settings remote disconnect before using this local operation.";
     this.mode.showWarning(`${operation} is unavailable while connected remotely. ${guidance}`);
     return { cancelled: true };
   }

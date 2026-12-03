@@ -1,4 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-subagents/index.ts. Do not edit directly.
+import { withHarnessCommands } from "./shared-harness-commands.domain.mjs";
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.domain.mjs";
 import { shouldRestoreWorkObservation } from "./shared-work-client.mjs";
 import { appendTimingWake, removeTimingReceipt, receiptTimingWake, timingWakeReceipt } from "./timing-notifications.domain.mjs";
@@ -2390,7 +2391,7 @@ function discoveredSkillsFromContext(ctx) {
         return [];
     }
 }
-export default function (pi, managed) {
+function installSubagents(pi, managed) {
     managementPort = managed;
     // A standalone Subagents install has no Harness extension, so the parent
     // session applies the same linked-worktree project boundary as its children.
@@ -2903,7 +2904,7 @@ export default function (pi, managed) {
             const support = describeSandboxSupport();
             if (!support.supported) {
                 const remedy = permissionPlan.permissions
-                    ? "Turn off the Subagents sandbox in /sandbox settings to run without confinement."
+                    ? "Turn off the Subagents sandbox in /harness-settings sandbox settings to run without confinement."
                     : resume ? "Launch a new subagent with sandbox:false to run without confinement."
                         : "Pass sandbox:false to run without confinement.";
                 throw new Error(`Task sandbox unavailable: ${support.reason} ${remedy}`);
@@ -3925,7 +3926,7 @@ export default function (pi, managed) {
             ...SUBAGENT_ORCHESTRATION_GUIDELINES,
             "The tools param is both the tool allowlist AND what determines which extensions load in the child (e.g. tools='read,bash,web_fetch' loads only the web-tools package). Ask for the tools the task needs and nothing more; clean:true gives a built-ins-only child. When the task already names its SKILL.md by path, pass skills with those absolute paths (or [] for none) so the child does not advertise the whole skills catalog. Without an agent or role, pick a model with the model param (e.g. 'xai/grok-4.5@high'); providerless model patterns are resolved by Pi, while provider/model is deterministic and loads mapped provider extensions.",
             ...CATALOG_GUIDELINES,
-            "Subagent sandboxing defaults to off. Human settings in /sandbox control file, credential-file, command, and network permissions; sandbox:false cannot override an enabled human profile. Set sandbox:true to request kernel confinement, including without published settings. Set callback:false to finish quietly — then read the result on demand via subagent_result.",
+            "Subagent sandboxing defaults to off. Human settings in /harness-settings sandbox control file, credential-file, command, and network permissions; sandbox:false cannot override an enabled human profile. Set sandbox:true to request kernel confinement, including without published settings. Set callback:false to finish quietly — then read the result on demand via subagent_result.",
             "Every launch automatically joins one shared harness-owned watcher, including batch launches; it stops when the last active run ends. Do not start a separate heartbeat or background watcher for subagents. A tool call still open for tool_wait_minutes (default 5) or no progress for stuck_minutes (default 10) sends one factual alert; these alerts never stop, cancel, or restart the run. Hard timeouts default to 60 minutes; max_minutes overrides that default up to 24 hours (0 selects the maximum). Soft deadlines remain opt-in for work with a real wall-clock bound: deadline_minutes steers the child to wrap up and later stops it after grace_minutes, while max_minutes stops it without grace. Do not set elapsed-time limits merely because a task may take a while; use them only when the work needs a real wall-clock bound.",
             "Git writers receive separate checkouts by default. /subagents settings selects Clone or Worktree. isolation:false selects the live checkout. A sandboxed Worktree can return its files or explicitly continue in a verified Clone with recover_in_clone:true.",
             "Saved conversations persist automatically. To continue a completed or stopped worker in its own history, call subagent_spawn with session_id (the native session id reported for the saved conversation) and the new feedback as prompt. Omit session_id for a brand-new conversation.",
@@ -3949,7 +3950,7 @@ export default function (pi, managed) {
             exclude_tools: Type.Optional(Type.String({ description: "Comma-separated tool denylist, applied on top of the allowlist." })),
             skills: Type.Optional(Type.Array(Type.String(), { description: "Skill exposure for the child. Omit to inherit the catalog role/agent choice, then config defaultSkills, then user-catalog discovery. [] loads no skills (--no-skills). Absolute paths load exactly those skills (--no-skills --skill <path>), which is how a task that names one SKILL.md by path avoids advertising the whole catalog. Relative paths resolve against the child workspace." })),
             clean: Type.Optional(Type.Boolean({ description: "Run a hermetic child with NO extensions at all (only built-ins: read, bash, edit, write). Default false — the extensions backing the requested tools load, so web_fetch and model auth (e.g. xai) work." })),
-            sandbox: Type.Optional(Type.Boolean({ description: "Use the human Subagents profile from /sandbox. Defaults to off without published settings. True requests kernel confinement; false cannot bypass an enabled human profile." })),
+            sandbox: Type.Optional(Type.Boolean({ description: "Use the human Subagents profile from /harness-settings sandbox. Defaults to off without published settings. True requests kernel confinement; false cannot bypass an enabled human profile." })),
             sandbox_dir: Type.Optional(Type.String({ description: "Confine writes to (and run the child in) this directory instead of the working dir. Created if missing." })),
             callback: Type.Optional(Type.Boolean({ description: "Default TRUE: on completion, trigger a turn that calls subagent_result and presents the result. Set false to finish quietly — the result is then read on demand via subagent_result." })),
             cwd: Type.Optional(Type.String({ description: "Working directory (default: current)." })),
@@ -4475,7 +4476,7 @@ export default function (pi, managed) {
         }
     };
     const contribution = { id: "subagents", label: "Subagents", command: "/subagents settings", open: openSettings };
-    const agentsContribution = { id: "agents", label: "Agents", command: "/agents", open: agentOperations.openCatalog };
+    const agentsContribution = { id: "agents", label: "Agents", command: "/harness-settings agents", open: agentOperations.openCatalog };
     const unsubscribeConsoleCatalog = pi.events?.on?.("harness-console:read-catalog", (payload) => {
         const request = payload;
         if (!request?.ctx || typeof request.reply !== "function")
@@ -4649,7 +4650,7 @@ export default function (pi, managed) {
     });
     pi.on("model_select", async (_event, ctx) => {
         // The selected model is already on ctx. Inspection between this event
-        // and the next /agents call must not keep the previous foreground.
+        // and the next /harness-settings agents call must not keep the previous foreground.
         try {
             noteCatalogHost(catalogHostFrom(ctx));
         }
@@ -4883,3 +4884,4 @@ export default function (pi, managed) {
         catch { /* ignore */ }
     });
 }
+export default withHarnessCommands(installSubagents);

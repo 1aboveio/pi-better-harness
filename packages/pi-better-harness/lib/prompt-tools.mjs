@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Type } from "@sinclair/typebox";
 import { loadedBlock } from "./prompt-manager.mjs";
 import { openPromptManager } from "./prompt-tui.mjs";
+import { webUiEnabled } from "./web-ui-flag.mjs";
 import { readFile, writeFile } from "node:fs/promises";
 import { relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -73,6 +74,19 @@ export default function registerPromptTools(pi) {
   registerLocalSessions(pi, dir);
   let shared;
   let consoleWeb;
+  let catalogContext;
+  async function openWeb(ctx, path) {
+    if (path === "/catalog") catalogContext = ctx;
+    const module = import("./prompt-web.mjs");
+    const opening = consoleWeb ??= module.then(({startPromptWeb}) => startPromptWeb(dir, () => catalogContext));
+    try {
+      const [{openConsolePage}, web] = await Promise.all([module, opening]);
+      if (consoleWeb === opening) openConsolePage(web, path, { write: line => ctx.ui.notify(line.trim(), "info") });
+    } catch (error) {
+      if (consoleWeb === opening) consoleWeb = undefined;
+      throw error;
+    }
+  }
   let forks;
   let suiteLabel = "Imported reviewed suite";
   const connection = ctx => {
@@ -149,14 +163,19 @@ export default function registerPromptTools(pi) {
       shared = await shareSession(dir, session.describe().name, session);
       forks = new SessionForks();
       return "Session available in the browser connection selector.";
-    }, () => Boolean(shared), async () => {
-      const { openConsolePage, startPromptWeb } = await import("./prompt-web.mjs");
-      consoleWeb ??= await startPromptWeb(dir);
-      openConsolePage(consoleWeb,"/prompts/edit",{write:line=>ctx.ui.notify(line.trim(),"info")});
-    });
+    }, () => Boolean(shared), () => openWeb(ctx, "/prompts/edit"));
   };
-  pi.events?.on("harness-settings:request", () => pi.events.emit("harness-settings:register",
-    { id: "prompt-manager", label: "Prompt manager", command: "/prompt-manager", open: openManager }));
+  const browserLinks = [
+    { id: "catalog-web", label: "Edit agent defaults", target: "browser",
+      description: "Choose a model and reasoning effort for personal roles and named agents.", open: ctx => openWeb(ctx, "/catalog") },
+    { id: "prompts-web", label: "Edit prompt modules", target: "browser",
+      description: "Edit Harness prompt modules, preview a draft and publish a revision.", open: ctx => openWeb(ctx, "/prompts/edit") },
+  ];
+  pi.events?.on("harness-settings:request", () => {
+    pi.events.emit("harness-settings:register",
+      { id: "prompt-manager", label: "Prompt manager", command: "/harness-settings prompt-manager", open: openManager });
+    if (webUiEnabled()) for (const link of browserLinks) pi.events.emit("harness-settings:register", link);
+  });
   pi.registerCommand("prompt-manager", { description: "Manage Harness prompt revisions", handler: (_, ctx) => openManager(ctx) });
   let capture;
   let run;
@@ -165,9 +184,10 @@ export default function registerPromptTools(pi) {
   let learning = false;
   let proposal;
   let task;
-  pi.on("session_shutdown", () => {
-    consoleWeb?.close();
+  pi.on("session_shutdown", async () => {
+    const opening = consoleWeb;
     consoleWeb = undefined;
+    catalogContext = undefined;
     shared?.close();
     shared = undefined;
     forks = undefined;
@@ -179,6 +199,7 @@ export default function registerPromptTools(pi) {
     comparison = undefined;
     learning = false;
     proposal = undefined;
+    (await opening?.catch(() => undefined))?.close();
   });
   if (promptSource(dir) !== "modular") return;
   const string = Type.String({ minLength: 1 });
@@ -304,7 +325,7 @@ export default function registerPromptTools(pi) {
   pi.registerCommand("prompt-export", { description: "Review and export the last replay case to a new JSON file.",
     handler: async (path, ctx) => {
       if (!ctx.hasUI || !path.trim() || !capture || !run || run.caseId !== capture.id)
-        throw Error("Replay the captured input first, then use /prompt-export <new-file.json> in the UI.");
+        throw Error("Replay the captured input first, then use /harness-settings prompt-export <new-file.json> in the UI.");
       const payload = swapModule(capture.payload, { rendered:capture.loaded }, { rendered: moduleSlot });
       const draft = { version: 1, cases: [{ id: capture.id, level: "response", provider: run.provider, model: run.model, payload,
         expected: "", counterexample: "", failure: "", rubric: { required: [], forbidden: [] } }] };
@@ -330,7 +351,7 @@ export default function registerPromptTools(pi) {
     });
   pi.registerCommand("prompt-learning", { description: "Enable case-based proposals for this session (on/off), or discard the pending proposal.",
     handler: async (args, ctx) => {
-      if (!["on", "off", "discard"].includes(args.trim())) throw Error("Use /prompt-learning on, off or discard.");
+      if (!["on", "off", "discard"].includes(args.trim())) throw Error("Use /harness-settings prompt-learning on, off or discard.");
       if (args.trim() !== "discard") learning = args.trim() === "on";
       proposal = undefined;
       ctx.ui.notify(`Case-based proposals ${learning ? "enabled" : "disabled"}. Pending proposal cleared.`, "info");
@@ -339,7 +360,7 @@ export default function registerPromptTools(pi) {
     { module: string, text: Type.Union([Type.String(),Type.Null()]), failures: Type.Array(string, { minItems: 2 }), counterexample: string },
     async (args, ctx, signal) => {
       if (!learning || !comparison || comparison.active !== active().id)
-        throw Error("Enable /prompt-learning on and evaluate the current active revision.");
+        throw Error("Enable /harness-settings prompt-learning on and evaluate the current active revision.");
       const selected = proposalCases(comparison, args.failures, args.counterexample, cases);
       const before = comparison.results.filter(row => selected.some(c => c.id === row.id));
       const edit = createCandidate(dir, comparison.active, comparison.active, args.module, args.text);
@@ -368,7 +389,7 @@ export default function registerPromptTools(pi) {
   async function replay(args, ctx, signal) {
       const selected = capture;
       if (promptSource(dir) !== "modular") throw Error("Replay requires enabled modular Harness instructions.");
-      if (!selected?.reference || selected.id !== args.caseId) throw Error("Missing pre-answer input. Run /prompt-capture before the selected answer.");
+      if (!selected?.reference || selected.id !== args.caseId) throw Error("Missing pre-answer input. Run /harness-settings prompt-capture before the selected answer.");
       const { payload, model } = selected;
       if (model?.api !== "openai-completions" || payload.stream !== true || (payload.n ?? 1) !== 1)
         throw Error("Replay requires a single streamed openai-completions response");

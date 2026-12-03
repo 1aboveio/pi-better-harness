@@ -187,7 +187,8 @@ export class BackgroundHistory {
 
   read(scope: WorkScope, published = false, durableWorkspace = scope.cwd) {
     if (!published || !this.activated) this.prepareRead();
-    const resource = `list:${sessionScopeKey({ all: scope.backgroundAll, origin: { cwd: scope.cwd, sessionId: scope.sessionId }, processId: scope.processId })}:${[...(scope.statuses ?? [])].sort().join(",")}`;
+    const workspaceKey = !scope.backgroundAll && durableWorkspace !== scope.cwd ? ":" + JSON.stringify(durableWorkspace) : "";
+    const resource = `list:${sessionScopeKey({ all: scope.backgroundAll, origin: { cwd: scope.cwd, sessionId: scope.sessionId }, processId: scope.processId })}:${[...(scope.statuses ?? [])].sort().join(",")}${workspaceKey}`;
     const ownerClauses: string[] = [], ownerArgs: any[] = [];
     if (!scope.backgroundAll) {
       if (durableWorkspace === scope.cwd) {

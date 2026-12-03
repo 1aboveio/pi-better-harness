@@ -201,13 +201,53 @@ function detail() {
   addEventListener("pageshow",e=>{ if(e.persisted) read(); });
   read();
 }
+function catalogDefaults(row, editor, refresh) {
+  const form = box("fieldset", "catalog-defaults");
+  form.append(node("legend", "Personal defaults"));
+  const fields = new Map();
+  for (const [key, label, choices] of [["model", "Model", editor.models], ["effort", "Reasoning effort", editor.efforts]]) {
+    const current = row.fields?.[key]?.value ?? "inherited";
+    const input = select([["", "Keep current · " + current], ["inherit", "Inherit"], ...choices.map(value => [value, value])]);
+    input.name = key;
+    fields.set(key, input);
+    form.append(field(label, input));
+  }
+  const status = node("p");
+  status.setAttribute("role","status");
+  const save = button("Save personal defaults", async () => {
+    const preferences = {};
+    for (const [key, input] of fields) if (input.value) preferences[key] = input.value === "inherit" ? null : input.value;
+    form.disabled = true;
+    try {
+      await api("save_personal_defaults", {id:row.id, revision:editor.revision, preferences});
+      await refresh();
+    } catch (error) { status.textContent = error.message; }
+    finally { form.disabled = false; }
+  });
+  save.disabled = true;
+  save.className = "primary";
+  form.onchange = () => { save.disabled = ![...fields.values()].some(input => input.value); };
+  form.append(save, status);
+  return form;
+}
 async function inventory() {
   const version = observation;
   el("notice").textContent = "Loading…";
-  const {dir, rows} = await api("host_inventory",{inventory:page});
+  const read = () => api("host_inventory",{inventory:page});
+  let {dir, rows, editor, needsServer} = await read();
   if (version !== observation) return;
   el("notice").textContent = "";
   agentDirectory(dir);
+  if (needsServer) {
+    el("notice").textContent = "Start the local server to edit personal agent defaults.";
+    const start = button("Start server", async () => {
+      start.disabled = true;
+      try { await api("console_start"); await overview(); }
+      finally { start.disabled = false; }
+    });
+    content.append(start);
+    return;
+  }
   if (page === "mcp") {
     if (!rows.length) return content.append(node("p","No MCP servers configured."));
     const table = node("table"), head = node("tr"); head.append(...["Server","Status","Authentication"].map(label=>node("th",label))); table.append(head);
@@ -247,7 +287,17 @@ async function inventory() {
         if (value) facts.append(node("dt",title),node("dd",value));
       }
       const raw = node("details"); raw.append(node("summary","Full record"),node("pre",JSON.stringify(row,null,2)));
-      inspector.append(facts,raw);
+      inspector.append(facts);
+      if (editor && row.fields) inspector.append(catalogDefaults(row, editor, async () => {
+        const updated = await read();
+        if (version !== observation) return;
+        rows = updated.rows;
+        editor = updated.editor;
+        selected = rows.find(item => item.id === selected?.id);
+        draw();
+        el("notice").textContent = "Saved personal defaults for " + row.name + ".";
+      }));
+      inspector.append(raw);
       for (const item of results.querySelectorAll("button")) item.setAttribute("aria-pressed",String(item.dataset.name === row.name));
     };
     const entry = row => { const item = button(row.name,()=>pick(row)); item.dataset.name = row.name; return item; };

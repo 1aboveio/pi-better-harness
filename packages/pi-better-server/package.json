@@ -1,6 +1,6 @@
 {
   "name": "pi-better-server",
-  "version": "0.11.6",
+  "version": "0.11.7",
   "description": "Daemon that hosts Pi agent sessions behind a local Unix socket with session-addressed Pi RPC.",
   "license": "MIT",
   "type": "module",
@@ -47,7 +47,7 @@
   "scripts": {
     "pretest": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-domain.mjs",
     "build:installer": "esbuild src/startup/install-local.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/install.mjs",
-    "prepack": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-client.mjs && npm run build:installer",
+    "prepack": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-client.mjs pi-better-server && npm run build:installer",
     "postinstall": "node scripts/install-local.mjs --postinstall",
     "test": "node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=4 test/*.test.ts",
     "typecheck": "tsc --noEmit",
@@ -55,6 +55,7 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=0.82.0",
+    "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
   "devDependencies": {

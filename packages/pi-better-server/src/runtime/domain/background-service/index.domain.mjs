@@ -1,4 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/index.ts. Do not edit directly.
+import { harnessMenu } from "./shared-harness-commands.domain.mjs";
 import { shouldRestoreWorkObservation } from "./shared-work-client.mjs";
 import { initializeNavigatorPanels } from "./shared-navigator-panels.domain.mjs";
 import { registerBackgroundTasksGoalProvider } from "./goal-provider.domain.mjs";
@@ -12,6 +13,8 @@ import { readBackgroundReviewInterval, saveBackgroundReviewInterval } from "./re
 export default function backgroundTasksExtension(pi) {
     // The frontend owns native UI/delivery only. Mechanical tools run in the
     // fixed server service. Register their native definitions before the first turn.
+    if (typeof pi.registerCommand === "function")
+        harnessMenu(pi);
     const { host: observedWaits, proxy, ui } = createManagedBackgroundFrontend(pi);
     const navigator = createBackgroundTasksNavigator(undefined, ui);
     initializeNavigatorPanels(pi);

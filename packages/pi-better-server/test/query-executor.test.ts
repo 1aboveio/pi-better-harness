@@ -528,7 +528,8 @@ test("an 800 ms setup subscription cannot verify a source while fixture bootstra
     parentPort.off("message", buffer);
     for (const message of deferred) parentPort.emit("message", message);
   `)}`);
-  const f = await fixture({ timeoutMs: 800, watchdogMs: 2500, capacity: 2, workerUrl });
+  // The caller deadline is under test. Allow the cold worker to finish its first inventory.
+  const f = await fixture({ timeoutMs: 800, startupWatchdogMs: 10000, capacity: 2, workerUrl });
   try {
     const client = await f.client();
     await assert.rejects(ready(client), /runtime-timeout: caller read deadline exceeded; source was not verified/);
@@ -540,6 +541,7 @@ test("an 800 ms setup subscription cannot verify a source while fixture bootstra
     f.worker.postMessage({ type: "release-bootstrap" });
     await f.bootstrapped;
     await f.waitForSourceReady();
+    f.armWatchdog();
     await ready(client);
     assert.equal(client.snapshot?.status, "ready");
     assert.equal(f.executor.metrics().executor.callerTimeouts, 1);
@@ -550,7 +552,7 @@ test("an 800 ms setup subscription cannot verify a source while fixture bootstra
 });
 
 test("shared callers have separate deadlines and queue timeouts retain bounded admission", { timeout: 10000 }, async t => {
-  const f = await fixture({ timeoutMs: 800, watchdogMs: 2500, capacity: 2,
+  const f = await fixture({ timeoutMs: 800, startupWatchdogMs: 10000, capacity: 2,
     workerUrl: new URL("./support/cancellable-query-worker.mjs", import.meta.url) });
   let phase = "fixture-bootstrap";
   try {
@@ -558,6 +560,7 @@ test("shared callers have separate deadlines and queue timeouts retain bounded a
     await f.bootstrapped;
     phase = "verified-source-inventory";
     await f.waitForSourceReady();
+    f.armWatchdog();
     phase = "client-hello";
     const a = await f.client(), b = await f.client(), c = await f.client();
     phase = "initial-ready-subscription";

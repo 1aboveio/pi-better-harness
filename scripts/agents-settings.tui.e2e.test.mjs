@@ -49,7 +49,7 @@ export default function(pi) {
         assert.fail(`Missing ${pattern}:\n${screen}`);
     };
     const open = () => {
-        literal("/agents inspect role.fixture"); wait(/\/agents inspect role.fixture/); key("Tab"); key("Enter");
+        literal("/harness-settings agents inspect role.fixture"); wait(/\/harness-settings agents inspect role.fixture/); key("Tab"); key("Enter");
         wait(/Agents \/ Fixture/);
         wait(/> Model/);
     };
@@ -124,7 +124,7 @@ export default function(pi) {
         const freshSettings = wait(/Effort\s+low\s+user config/);
         assert.doesNotMatch(freshSettings, /^\s*>?\s*(?:Model|Effort)\s{2,}[^\n]*\bsession\b/m, "fresh settings come from durable catalog defaults");
         close();
-        literal("/agents inspect role.developer"); key("Tab"); key("Enter");
+        literal("/harness-settings agents inspect role.developer"); key("Tab"); key("Enter");
         wait(/Agents \/ Developer/);
         const actionable = wait(/Reset to bundled/);
         if (mouse) {

@@ -98,7 +98,7 @@ test("workflow metadata opts in through Pi's skill command provenance", async (t
   const unavailable = await invokeBeforeAgentStart(handlers, ctx, "base");
   assert.match(unavailable.systemPrompt, /no longer a registered, valid skill/);
   assert.equal(currentWorkflowOwner(entries), null, "a stale skill path loses ownership on resume");
-  await commands.get("workflow")?.handler("clear", ctx);
+  await commands.get("harness-settings")?.handler("workflow clear", ctx);
   assert.equal(currentWorkflowOwner(entries), null);
   await handlers.get("session_shutdown")?.({}, ctx);
 });
@@ -227,7 +227,7 @@ test("an alias declaring workflow-alias-of binds its coordinator for goal handba
   const synced = await harnessTools.get("update_todo")!.execute("bind", { workflow: { path: planPath, revision: 1 } }, undefined, undefined, toolContext(ctx));
   assert.equal((synced.details as { runId: string }).runId, "run-1");
 
-  await goalCommands.get("workflow")?.handler("clear", ctx);
+  await goalCommands.get("harness-settings")!.handler("workflow clear", ctx);
   // Invoking the alias already bound a goal; clear it so /goal creates the goal under test.
   assert.equal(currentGoalSnapshot(ctx)?.command?.name, "skill:resolve-issues");
   await goalCommands.get("goal")?.handler("clear", ctx);
@@ -289,7 +289,7 @@ test("an alias declaring workflow-alias-of binds its coordinator for goal handba
   await goalTools.get("release_workflow")!.execute("unrelated-release", {}, undefined, undefined, toolContext(ctx));
   assert.equal(currentGoalSnapshot(ctx)?.status, "active", "release does not pause an unrelated ordinary goal");
 
-  await goalCommands.get("workflow")?.handler("clear", ctx);
+  await goalCommands.get("harness-settings")!.handler("workflow clear", ctx);
   registered.delete("rush-issues");
   const result = await goalHandlers.get("input")?.({ source: "interactive", text: "/skill:resolve-issues #312" }, ctx);
   assert.deepEqual(result, { action: "handled" }, "an alias whose coordinator is not installed is refused, not run bare");

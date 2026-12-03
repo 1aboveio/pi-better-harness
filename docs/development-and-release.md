@@ -119,13 +119,13 @@ The bundled-host case reports a skip when the selected SDK has no bundled CLI.
 to Off. Harness makes the Todo tools available and displays saved work on startup,
 including for legacy settings with `enabled: false` or `display: false`. Empty
 sessions render no placeholder and write no task state. Test manual pause and
-resume with auto-start off, including after reload. Use `/todo hide` and
-`/todo show` to control the panel for the current session branch.
+resume with auto-start off, including after reload. Use `/harness-settings todo hide` and
+`/harness-settings todo show` to control the panel for the current session branch.
 
 The compact widget has one Todo heading with the caret after Todo, the completion
 count on the left, and matching Goal status and its existing active-time clock on
 the right. Its outcome is one muted, truncated subtitle. Collapsed view shows up
-to five relevant rows, expanded view all rows, and clicks toggle the view. `/todo`
+to five relevant rows, expanded view all rows, and clicks toggle the view. `/harness-settings todo`
 reveals the compact Overview when display is on and returns it to automatic
 display; the full objective, acceptance criteria, boundaries, and plan remain
 available through `get_todo`. Subagent and background-task rows open their

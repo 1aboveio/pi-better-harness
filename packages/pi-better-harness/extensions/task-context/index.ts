@@ -1,3 +1,4 @@
+import { withHarnessCommands } from "../settings/commands.ts";
 import { supportsPromptSections, type PromptSectionTarget } from "../execution-policy.js";
 import { registerDynamicWorkflow } from "./dynamic-workflow-runtime.js";
 import { openWork, readDynamic } from "./dynamic-workflow.js";
@@ -185,7 +186,7 @@ function reopeningPlanOwner(pi: ExtensionAPI, ctx: ExtensionContext, goal: GoalS
   return workflowBinding(entries)?.owner ?? owner?.name ?? null;
 }
 
-export default function taskContextExtension(pi: ExtensionAPI): void {
+function taskContextExtension(pi: ExtensionAPI): void {
   initializeNavigatorPanels(pi);
   let ledgerEnabled = false;
   let sessionContext: ExtensionContext | undefined;
@@ -907,7 +908,7 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
       }
       if (input === "clear") {
         if (workflowPlanOwner(ctx)) {
-          ctx.ui.notify("The workflow owns its plan; /todo clear cannot change it.", "warning");
+          ctx.ui.notify("The workflow owns its plan; /harness-settings todo clear cannot change it.", "warning");
           return;
         }
         const run = dynamic.run();
@@ -938,7 +939,7 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
         const ratio = /^split\s+(\d+)\s*:\s*(\d+)$/.exec(input);
         const left = Number(ratio?.[1]), right = Number(ratio?.[2]);
         if (!Number.isSafeInteger(left + right) || left <= 0 || right <= 0) {
-          ctx.ui.notify("Use /todo split LEFT:RIGHT with positive integers, e.g. /todo split 3:2.", "warning");
+          ctx.ui.notify("Use /harness-settings todo split LEFT:RIGHT with positive integers, e.g. /harness-settings todo split 3:2.", "warning");
           return;
         }
         saveWorkflowSplit(left / (left + right));
@@ -950,7 +951,7 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
         ctx.ui.notify(`Todo display: ${pinMode}.`, "info");
         return;
       }
-      ctx.ui.notify("Usage: /todo [clear|hide|show|expand|collapse|split LEFT:RIGHT|pin auto|pin on|pin off]", "warning");
+      ctx.ui.notify("Usage: /harness-settings todo [clear|hide|show|expand|collapse|split LEFT:RIGHT|pin auto|pin on|pin off]", "warning");
     },
   });
 
@@ -984,7 +985,7 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
         return;
       }
       if (action !== "attach" && action !== "switch") {
-        ctx.ui.notify("Usage: /ledger [list|attach <ledger-id>|switch <ledger-id>|detach|show]", "warning");
+        ctx.ui.notify("Usage: /harness-settings ledger [list|attach <ledger-id>|switch <ledger-id>|detach|show]", "warning");
         return;
       }
       if (!ledgerEnabled) {
@@ -992,15 +993,15 @@ export default function taskContextExtension(pi: ExtensionAPI): void {
         return;
       }
       if (!value) {
-        ctx.ui.notify(`Usage: /ledger ${action} <ledger-id>${store.list().length ? ` (ledger ids: ${store.list().map((item) => item.id).join(", ")})` : ""}`, "warning");
+        ctx.ui.notify(`Usage: /harness-settings ledger ${action} <ledger-id>${store.list().length ? ` (ledger ids: ${store.list().map((item) => item.id).join(", ")})` : ""}`, "warning");
         return;
       }
       if (action === "attach" && ledgerId && ledgerId !== value) {
-        ctx.ui.notify(`This session is already associated with ${ledgerId}. Use /ledger switch ${value} to replace it.`, "warning");
+        ctx.ui.notify(`This session is already associated with ${ledgerId}. Use /harness-settings ledger switch ${value} to replace it.`, "warning");
         return;
       }
       if (action === "switch" && !ledgerId) {
-        ctx.ui.notify("No work ledger is associated. Use /ledger attach <ledger-id> first.", "warning");
+        ctx.ui.notify("No work ledger is associated. Use /harness-settings ledger attach <ledger-id> first.", "warning");
         return;
       }
       if (ledgerId === value) {
@@ -1209,3 +1210,5 @@ function formatPlan(plan: PlanSnapshot): string {
       : []),
   ].join("\n");
 }
+
+export default withHarnessCommands(taskContextExtension);

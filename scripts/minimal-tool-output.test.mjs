@@ -36,6 +36,12 @@ const { CompactionSummaryMessageComponent } = await import(pathToFileURL(join(sd
 const { CustomMessageComponent } = await import(pathToFileURL(join(sdk, "modes/interactive/components/custom-message.js")).href);
 const themeModule = await import(pathToFileURL(join(sdk, "modes/interactive/theme/theme.js")).href);
 const { initTheme } = themeModule;
+function recordHooks(handlers) {
+  return (name, handler) => {
+    const previous = handlers.get(name);
+    handlers.set(name, previous ? async (...args) => { await previous(...args); return handler(...args); } : handler);
+  };
+}
 function events() {
   const bus = new EventEmitter();
   return { on(name, handler) { bus.on(name, handler); return () => bus.off(name, handler); }, emit: (name, data) => bus.emit(name, data) };
@@ -1076,7 +1082,7 @@ test("the contributed hub control changes real tool rows, shares command state, 
   const statuses = [];
   const sessionManager = SessionManager.inMemory(process.cwd());
   let failSave = false;
-  const pi = { events: events(), on: (name, handler) => handlers.set(name, handler),
+  const pi = { events: events(), on: recordHooks(handlers),
     registerCommand: (name, command) => commands.set(name, command),
     appendEntry(customType, data) {
       entries.push({ type: "custom", customType, data });
@@ -1116,7 +1122,7 @@ test("the contributed hub control changes real tool rows, shares command state, 
   page.handleInput("\x1b");
   await opening;
   failSave = false;
-  await commands.get("tool-output").handler("normal", ctx);
+  await commands.get("harness-settings").handler("tool-output normal", ctx);
   assert.equal(outputControl().get(), "Normal");
   assert.match(rendered(component), /RESULT_BODY_SENTINEL/);
   const settingsPath = join(settingsRoot, "settings.json");
@@ -1144,7 +1150,7 @@ test("the contributed hub control changes real tool rows, shares command state, 
 test("tool animation preference applies immediately, persists through reload, and survives failed saves", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 0 });
   const handlers = new Map();
-  const pi = { events: events(), on: (name, handler) => handlers.set(name, handler), registerCommand() {}, appendEntry() {} };
+  const pi = { events: events(), on: recordHooks(handlers), registerCommand() {}, appendEntry() {} };
   minimalOutputExtension(pi);
   const registry = createSettingsRegistry(pi);
   const ctx = { mode: "tui", sessionManager: { getBranch: () => [] }, ui: {
@@ -1203,7 +1209,7 @@ test("tool animation preference applies immediately, persists through reload, an
   registry.dispose();
 });
 
-test("slash-command argument completion offers both modes and filters partial arguments", () => {
+test("slash-command argument completion offers both modes and filters partial arguments", async () => {
   let command;
   minimalOutputExtension({
     events: events(),
@@ -1211,13 +1217,12 @@ test("slash-command argument completion offers both modes and filters partial ar
     registerCommand: (_name, definition) => { command = definition; },
   });
   const complete = command.getArgumentCompletions;
-  assert.deepEqual(complete("").map((option) => option.value), ["minimal", "normal"]);
-  assert.deepEqual(complete("mi").map((option) => option.value), ["minimal"]);
-  assert.deepEqual(complete("nor").map((option) => option.value), ["normal"]);
-  assert.deepEqual(complete("   MI").map((option) => option.value), ["minimal"]);
-  assert.equal(complete("unknown"), null);
-  assert.equal(complete("minimal extra"), null);
-  assert.match(command.description, /^\[minimal\|normal\] — /);
+  assert.deepEqual((await complete("tool-output ")).map((option) => option.value), ["tool-output minimal", "tool-output normal"]);
+  assert.deepEqual((await complete("tool-output mi")).map((option) => option.value), ["tool-output minimal"]);
+  assert.deepEqual((await complete("tool-output nor")).map((option) => option.value), ["tool-output normal"]);
+  assert.deepEqual((await complete("tool-output    MI")).map((option) => option.value), ["tool-output minimal"]);
+  assert.equal(await complete("tool-output unknown"), null);
+  assert.equal(await complete("tool-output minimal extra"), null);
 });
 
 test("print and RPC modes refuse the toggle without changing saved preferences", async () => {
@@ -1233,7 +1238,7 @@ test("print and RPC modes refuse the toggle without changing saved preferences",
       appendEntry: (...args) => saved.push(args),
     });
     await lifecycle.get("session_start")({}, { mode });
-    await command.handler("minimal", { mode, ui: { notify: (message) => notices.push(message) } });
+    await command.handler("tool-output minimal", { mode, ui: { notify: (message) => notices.push(message) } });
     assert.match(notices[0], /only in Pi's interactive TUI/);
     assert.equal(saved.length, 0);
   }
@@ -1258,13 +1263,13 @@ test("the command toggles existing rows, persists session preference, and restor
   };
   minimalOutputExtension({
     events: events(),
-    on: (name, handler) => handlers.set(name, handler),
+    on: recordHooks(handlers),
     registerCommand: (name, command) => commands.set(name, command),
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
   });
   shutdowns.push(() => handlers.get("session_shutdown")());
   await handlers.get("session_start")({}, ctx);
-  await commands.get("tool-output").handler("minimal", ctx);
+  await commands.get("harness-settings").handler("tool-output minimal", ctx);
   assert.doesNotMatch(rendered(existing), /RESULT_BODY_SENTINEL/);
   assert.equal(entries.at(-1).data.enabled, true);
   assert.equal(expanded, false);
@@ -1274,7 +1279,7 @@ test("the command toggles existing rows, persists session preference, and restor
   entries.length = 0;
   await handlers.get("session_start")({}, ctx);
   assert.doesNotMatch(rendered(existing), /RESULT_BODY_SENTINEL/, "a fresh session inherits the saved global default");
-  await commands.get("tool-output").handler("", ctx);
+  await commands.get("harness-settings").handler("tool-output", ctx);
   assert.match(rendered(existing), /RESULT_BODY_SENTINEL/);
   assert.equal(entries.at(-1).data.enabled, false);
   assert.match(notices.at(-1), /Normal tool output restored/);
@@ -1508,7 +1513,7 @@ test("the extension folds at settlement, keeps continuations visible, resumes hi
   const commands = new Map();
   const sessionManager = SessionManager.inMemory(process.cwd());
   minimalOutputExtension({
-    events: events(), on: (name, handler) => handlers.set(name, handler),
+    events: events(), on: recordHooks(handlers),
     registerCommand: (name, command) => commands.set(name, command),
     appendEntry: (type, data) => sessionManager.appendCustomEntry(type, data),
   });
@@ -1526,7 +1531,7 @@ test("the extension folds at settlement, keeps continuations visible, resumes hi
   const second = placedTool("second", ui);
   chat.addChild(first);
   chat.addChild(second);
-  await commands.get("tool-output").handler("minimal", ctx);
+  await commands.get("harness-settings").handler("tool-output minimal", ctx);
   const callback = new CustomMessageComponent({ customType: "subagent-stuck", content: "Worker stalled\nSESSION_CALLBACK_DETAIL" });
   chat.addChild(callback);
   assert.equal(callback.render(100).length, 1, "new notifications inherit minimal mode");
@@ -1556,7 +1561,7 @@ test("the extension folds at settlement, keeps continuations visible, resumes hi
   await handlers.get("session_start")({}, ctx);
   assert.match(rendered(chat), /2 tool calls/);
   assert.equal(callback.render(100).length, 1, "reload folds restored notifications");
-  await commands.get("tool-output").handler("normal", ctx);
+  await commands.get("harness-settings").handler("tool-output normal", ctx);
   assert.match(rendered(chat), /SESSION_CALLBACK_DETAIL/);
   first.setExpanded(true);
   await handlers.get("agent_settled")({}, ctx);

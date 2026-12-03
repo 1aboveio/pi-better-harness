@@ -97,6 +97,6 @@ export function describeUnsafeProjectRoot(
         `The sandbox will not treat ${projectRoot} as a writable project root:`,
         "it is broad enough that confining writes to it would protect nothing.",
         "Relaunch pi from the directory you are actually working in, or disable",
-        "the foreground sandbox on purpose with /sandbox off.",
+        "the foreground sandbox on purpose with /harness-settings sandbox off.",
     ].join(" ");
 }

@@ -1,6 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-subagents/agent-commands.ts. Do not edit directly.
 /**
- * `/agents` list, show/inspect, create, reload, and import-codex.
+ * `/harness-settings agents` list, show/inspect, create, reload, and import-codex.
  *
  * Lifecycle registers `registerAgentCommands`. This module does not edit the
  * extension entry and does not launch children. Import and ambiguous choices
@@ -23,11 +23,11 @@ const MODEL_PATTERN = /^[a-z0-9][a-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const TIER_PATTERN = /^[a-z][a-z0-9-]{0,32}$/;
 const KNOWN_FLAGS = new Set(["role", "scope", "name", "id", "mode", "description", "instructions", "model", "effort", "tier", "help"]);
 const USAGE = [
-    "/agents list",
-    "/agents show <id>    (inspect is the same command)",
-    "/agents create [--role <role>] [--name <name>] [--scope user|project] [--mode add|replace] [--instructions <text>] [--model <provider/model>] [--effort <level>] [--tier <label>]",
-    "/agents reload",
-    "/agents import-codex <file.toml> [--scope user|project] [--role <role>]",
+    "/harness-settings agents list",
+    "/harness-settings agents show <id>    (inspect is the same command)",
+    "/harness-settings agents create [--role <role>] [--name <name>] [--scope user|project] [--mode add|replace] [--instructions <text>] [--model <provider/model>] [--effort <level>] [--tier <label>]",
+    "/harness-settings agents reload",
+    "/harness-settings agents import-codex <file.toml> [--scope user|project] [--role <role>]",
     "Create and import write to the personal catalog unless --scope project is set.",
     "Import confirms one base role and replace mode. It does not scan .codex/agents.",
 ].join("\n");
@@ -140,7 +140,7 @@ export async function executeAgentsCommand(args, host, deps = {}) {
         return finish(host, await runCreate(parsed, host, loc, deps));
     if (command === "import-codex")
         return finish(host, await runImport(parsed, host, loc, deps));
-    return finish(host, result("error", command, false, `Unknown /agents command ${JSON.stringify(command)}.\n${USAGE}`));
+    return finish(host, result("error", command, false, `Unknown /harness-settings agents command ${JSON.stringify(command)}.\n${USAGE}`));
 }
 export function parseCommandArgs(input) {
     const positionals = [];
@@ -178,10 +178,10 @@ export function parseCommandArgs(input) {
 }
 async function runList(parsed, loc, deps) {
     if (parsed.positionals.length > 1)
-        return result("error", "list", false, "list does not take extra arguments. Use /agents show <id> to inspect one definition.");
+        return result("error", "list", false, "list does not take extra arguments. Use /harness-settings agents show <id> to inspect one definition.");
     const listed = presentCatalog(readCatalog(loc), deps.enrich, deps.readSkillDefaults);
     return {
-        ...result("ok", "list", false, `Listed from a fresh catalog read. File edits show up on the next list or launch; /agents reload is not required for that.\n${listed.text}`),
+        ...result("ok", "list", false, `Listed from a fresh catalog read. File edits show up on the next list or launch; /harness-settings agents reload is not required for that.\n${listed.text}`),
         diagnostics: listed.diagnostics,
         data: listed,
     };
@@ -202,7 +202,7 @@ async function runShow(command, parsed, host, loc, deps) {
     let id = parsed.positionals[1];
     if (!id) {
         if (!host.hasUI) {
-            return clarification(command, `${command} needs an id. UI is unavailable, so none was selected. Run /agents list and pass the id. Nothing was written.`);
+            return clarification(command, `${command} needs an id. UI is unavailable, so none was selected. Run /harness-settings agents list and pass the id. Nothing was written.`);
         }
         if (host.mode === "tui" && host.ui.custom) {
             const listed = presentCatalog(readCatalog(loc), deps.enrich, deps.readSkillDefaults);
@@ -351,7 +351,7 @@ async function runImport(parsed, host, loc, deps) {
     let filePath = parsed.positionals[1];
     if (!filePath) {
         if (!host.hasUI) {
-            return clarification("import-codex", "import-codex needs a TOML file path. UI is unavailable, so no path was chosen and .codex/agents was not scanned. Example: /agents import-codex .codex/agents/reviewer.toml. Nothing was imported.");
+            return clarification("import-codex", "import-codex needs a TOML file path. UI is unavailable, so no path was chosen and .codex/agents was not scanned. Example: /harness-settings agents import-codex .codex/agents/reviewer.toml. Nothing was imported.");
         }
         const entered = await host.ui.input("Codex TOML file", ".codex/agents/name.toml");
         if (!entered?.trim())

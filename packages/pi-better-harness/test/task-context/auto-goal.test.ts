@@ -75,7 +75,7 @@ async function fixture(t: TestContext, options: { autoStart?: boolean; ledger?: 
   settings.refresh();
   return {
     entries, ctx, events, messages, emit, settings,
-    startWorkflow: () => commands.get("dynamic-workflow").handler("", ctx),
+    startWorkflow: () => commands.get("harness-settings").handler("dynamic-workflow", ctx),
     workflow: async (input: unknown) => (await tools.get("dynamic_workflow").execute("wf", input, undefined, undefined, ctx)).details.run,
     setIdle(value: boolean) { idle = value; },
     goal: () => reconstructGoalSnapshot(entries),

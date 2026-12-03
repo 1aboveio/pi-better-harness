@@ -1,6 +1,6 @@
 # Pi Better Harness 本地控制台
 
-用户从总览确认当前 agent 目录运行的 build、哪几个托管会话正在工作、升级为何尚未生效。从列表进入会话即可看到 TUI。Agent Catalog、MCP、Skills、Tools 提供只读检查。界面沿用现有英文产品术语，以及 Pi Better Harness 的标志、薄荷绿和炭色。对应决策见 [ADR 0023](../../adr/0023-unified-server-runtime.md#本地-web-管理页)。
+用户从总览确认当前 agent 目录运行的 build、哪几个托管会话正在工作、升级为何尚未生效。从列表进入会话即可看到 TUI。Agent Catalog、MCP、Skills、Tools 展示宿主清单。界面沿用现有英文产品术语，以及 Pi Better Harness 的标志、薄荷绿和炭色。对应决策见 [ADR 0023](../../adr/0023-unified-server-runtime.md#本地-web-管理页)。
 
 ![Server 总览示意；示例数据](overview.png)
 
@@ -14,7 +14,7 @@
 | Sessions | 按完整工作目录分组的托管会话，显示名字、活动状态和更新时间 | 用 Needs input 筛选，打开独立详情页，直接看到 TUI 与当前问题。返回后恢复列表和筛选。 |
 | Prompts | 同一 agent 目录的 Bundled 与 User 模块 | 打开候选工作区，编辑 User 模块、编辑或重置 Bundled 模块的本地覆盖、单独切换启用状态，在编辑器内查看差异并保存，随后可直接运行推荐的会话分叉，或评估有明确预期结果的一组完整会话。参见[工作流程](prompt-manager.md) |
 | 会话详情 | 中央终端屏幕；右侧为名称、工作目录、分支、session ID 和待答问题 | 打开即查看，支持扩大终端；返回列表释放观察，不取得输入控制权 |
-| Agent Catalog | Roles、Named agents、来源及宿主作用域 | 搜索并筛选；打开 Settings、Instructions、Files，查看有效值是角色默认还是 agent override |
+| Agent Catalog | Roles、Named agents、来源及宿主作用域 | 搜索角色和命名 Agent，查看有效设置与来源。从 Pi 的 Agents 标签进入时，可保存个人默认模型和推理强度 |
 | MCP | 宿主报告的 MCP server、配置来源、连接状态 | 搜索和查看脱敏元数据。已配置和已连接分别显示 |
 | Skills | 可发现的技能名称、说明、来源路径与作用域 | 搜索，按 Personal / Trusted project 筛选，查看发现状态。只有会话另有证据时才显示已读取 |
 | Tools | 当前会话注册的工具，与其中 active 的子集 | 在 Tree / Flat 间切换，搜索和筛选 Active / Registered only，查看来源和说明 |

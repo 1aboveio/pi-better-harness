@@ -289,7 +289,7 @@ async function refreshSessions() {
     label.append(input," "+item.session);
     list.append(label,node("p",item.reason),node("p",item.source),node("pre",JSON.stringify(item.expected,null,2)));
   }
-  if (!sessions.length) list.append(node("p","No complete session with a recorded expectation. Use /prompt-task-capture with a reviewed file check, complete the task, and connect its Pi session."));
+  if (!sessions.length) list.append(node("p","No complete session with a recorded expectation. Use /harness-settings prompt-task-capture with a reviewed file check, complete the task, and connect its Pi session."));
   for (const problem of unavailable) list.append(node("p",problem));
   run.onclick = handle(async () => {
     const result = await api("evaluate_sessions",{...args,selection:[...selection.values()]});

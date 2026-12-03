@@ -1,6 +1,6 @@
 {
   "name": "pi-better-subagents",
-  "version": "0.41.8",
+  "version": "0.41.9",
   "description": "Pi extension for detached, sandboxed subagent runs that keep the foreground session free.",
   "license": "MIT",
   "type": "module",
@@ -43,7 +43,7 @@
   },
   "scripts": {
     "pretest": "node ../../scripts/sync-shared-log-utils.mjs && node ../../scripts/sync-shared-sandbox-core.mjs && node ../../scripts/sync-task-sandbox.mjs",
-    "prepack": "node ../../scripts/sync-shared-log-utils.mjs && node ../../scripts/sync-shared-sandbox-core.mjs && node ../../scripts/sync-task-sandbox.mjs && node ../../scripts/sync-runtime-client.mjs",
+    "prepack": "node ../../scripts/sync-shared-log-utils.mjs && node ../../scripts/sync-shared-sandbox-core.mjs && node ../../scripts/sync-task-sandbox.mjs && node ../../scripts/sync-runtime-client.mjs pi-better-subagents",
     "typecheck": "tsc -p tsconfig.task-runtime.json",
     "test": "node --import tsx --import ./tests/isolate-registry.mjs --test tests/*.test.mjs",
     "pretest:shard": "npm run pretest",
@@ -81,7 +81,7 @@
     "@earendil-works/pi-tui": "*"
   },
   "dependencies": {
-    "pi-better-server": "0.11.6",
+    "pi-better-server": "0.11.7",
     "proper-lockfile": "^4.1.2",
     "shell-quote": "1.12.0",
     "smol-toml": "1.9.0",

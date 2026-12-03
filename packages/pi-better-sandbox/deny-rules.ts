@@ -1,7 +1,7 @@
 /**
  * The one place write-deny rules are validated, stored, and put into force.
  *
- * `/sandbox deny list|add|remove|reset` and the `/sandbox rules` page are two
+ * `/harness-settings sandbox deny list|add|remove|reset` and the `/harness-settings sandbox rules` page are two
  * presentations of this module and nothing else: neither validates a path,
  * touches the override file, or talks to the controller on its own. That is
  * what keeps the slash commands and the settings page from drifting apart.
@@ -258,7 +258,7 @@ export function planDenyRuleAddition(
     if (ruleDenies(path, projectRoot, seams)) {
         throw new DenyRuleError(
             "unsafe",
-            `${template} resolves to ${path}, which contains the project root ${projectRoot}. Denying it would make every write in the project fail. Deny a path inside the project instead, or use /sandbox off if you meant to turn protection off.`,
+            `${template} resolves to ${path}, which contains the project root ${projectRoot}. Denying it would make every write in the project fail. Deny a path inside the project instead, or use /harness-settings sandbox off if you meant to turn protection off.`,
         );
     }
 
@@ -280,7 +280,7 @@ export function planDenyRuleAddition(
         if (ruleDenies(path, existing.path, seams)) {
             throw new DenyRuleError(
                 "overlapping",
-                `${path} would cover the narrower rule ${existing.template} (${existing.path}). Remove that rule first with /sandbox deny remove ${existing.template}, then add this one.`,
+                `${path} would cover the narrower rule ${existing.template} (${existing.path}). Remove that rule first with /harness-settings sandbox deny remove ${existing.template}, then add this one.`,
             );
         }
     }
@@ -540,7 +540,7 @@ export class DenyRuleManager {
         if (this.#overrideProblem === undefined) return;
         throw new DenyRuleError(
             "unreadable-override",
-            `${this.#overrideProblem} The packaged defaults are in force. Fix that file by hand, or run /sandbox deny reset to discard it.`,
+            `${this.#overrideProblem} The packaged defaults are in force. Fix that file by hand, or run /harness-settings sandbox deny reset to discard it.`,
         );
     }
 
@@ -602,7 +602,7 @@ export class DenyRuleManager {
     }
 }
 
-/** Render a rule set for `/sandbox deny list` and the `/sandbox` report. */
+/** Render a rule set for `/harness-settings sandbox deny list` and the `/harness-settings sandbox` report. */
 export function formatDenyRuleReport(report: DenyRuleReport): string {
     const lines = [report.summary, ""];
     if (report.rules.length === 0) lines.push("  (no write-denied paths)");

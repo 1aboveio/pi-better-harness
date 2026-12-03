@@ -27,7 +27,7 @@ export interface RemoteTransferArgs {
 export function parseRemoteTransferArgs(text: string): RemoteTransferArgs {
   const words = text.trim().split(/\s+/).filter(Boolean);
   const direction = words.shift();
-  if (direction !== "pull") throw new Error("Use /remote connect to send the local session, or /remote pull to bring a session back");
+  if (direction !== "pull") throw new Error("Use /harness-settings remote connect to send the local session, or /harness-settings remote pull to bring a session back");
   const { positionals, values } = parseArgs({ args: words, allowPositionals: true, options: {
     copy: { type: "boolean" }, "with-workspace": { type: "boolean" }, cwd: { type: "string" },
     session: { type: "string" }, "remote-dir": { type: "string" },
@@ -69,7 +69,7 @@ const shellWord = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 export async function runRemoteTransfer(args: RemoteTransferArgs, frontend: TransferFrontend): Promise<RemoteTransferOutcome | undefined> {
   const { ui } = frontend;
   if (args.direction === "push") {
-    if (!frontend.localSession || frontend.connected) throw new Error("Push starts from a local session. Use /remote disconnect first.");
+    if (!frontend.localSession || frontend.connected) throw new Error("Push starts from a local session. Use /harness-settings remote disconnect first.");
     const local = frontend.localSession;
     assertLocalSessionTransferSafe(local.manager);
     await local.assertIdle?.();
@@ -176,7 +176,7 @@ export async function runRemoteTransfer(args: RemoteTransferArgs, frontend: Tran
     const result = transferred.value;
     if (args.direction === "push" && !args.copy) markLocalSessionDeparted(frontend.localSession!.pi, source.sessionId, frontend.localSession!.manager);
     const follow = args.direction === "push"
-      ? `/remote connect ${host} --session ${result.sessionId}${remoteDir ? ` --remote-dir ${remoteDir}` : ""}`
+      ? `/harness-settings remote connect ${host} --session ${result.sessionId}${remoteDir ? ` --remote-dir ${remoteDir}` : ""}`
       : "sessionFile" in result && typeof result.sessionFile === "string" ? `pi --session ${shellWord(result.sessionFile)}` : "pi --resume";
     ui.notify(`${args.copy ? "Copied" : "Moved"} session to ${destinationLabel}:${result.cwd}.\n${follow}\n${args.copy ? "The source remains available; changes do not merge automatically." : "The source will not run this session again. Resume at the destination."}`, "info");
     return { direction: args.direction, copy: args.copy, host, sessionId: result.sessionId, cwd: result.cwd,

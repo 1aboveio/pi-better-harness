@@ -16,7 +16,7 @@ Use `pi-better-harness` when you want the full working set for Pi. It manages:
 - `pi-better-goal` for explicit triggers, pause/resume, and background-aware continuation.
 - Harness-owned Goal & Todo for session context and checklist progress. Saved work appears in the panel. Automatic Goal execution defaults to Off.
 
-Both Harness install methods include the shared server for subagents and background tasks. Remote session commands are off by default. Set `PI_BETTER_SERVER_ENABLE_REMOTE=1` before starting Pi to enable `/remote` and `/detach`. The same variable enables the `pi-remote` CLI.
+Both Harness install methods include the shared server for subagents and background tasks. Remote session commands are off by default. Set `PI_BETTER_SERVER_ENABLE_REMOTE=1` before starting Pi to enable `/harness-settings remote` and `/harness-settings detach`. The same variable enables the `pi-remote` CLI.
 
 `pi-better-read-aloud` is intentionally not included yet.
 
@@ -36,7 +36,7 @@ reopened work, or bind a Goal when invoking `/skill:rush-issues` or
 With it off, use `/goal resume` to start saved work manually.
 
 The panel shows `goal saved` before execution starts and `goal active` with a
-clock while it runs. Use `/todo` to reveal the panel and `/todo expand` to see
+clock while it runs. Use `/harness-settings todo` to reveal the panel and `/harness-settings todo expand` to see
 all steps. `get_todo` returns the full Goal and Todo, including acceptance criteria
 and boundaries. Completing a step updates checklist progress. The Goal stays
 open until its completion is recorded.
@@ -48,8 +48,8 @@ clients using the legacy `outcome` field remain supported.
 
 Todo uses the same workflow view for a bound task plan and a dynamic workflow.
 The task list and diagram start at equal widths. Drag their divider in fullscreen Pi
-or enter `/todo split 3:2` to give the task list three fifths of the available width.
-The session remembers the ratio across reloads. Use `/todo split 1:1` to restore equal columns.
+or enter `/harness-settings todo split 3:2` to give the task list three fifths of the available width.
+The session remembers the ratio across reloads. Use `/harness-settings todo split 1:1` to restore equal columns.
 Below 36 terminal columns, the diagram follows the task list. Stage counts use the task symbols, so `Implement ●2` shows two tasks in progress. A pending stage shows `○`. In a mixed stage, `!1 ●2` shows one blocked task and two running.
 
 Existing Plan session histories restore as Todo. Workflow task-plan files and
@@ -57,7 +57,7 @@ revision checks continue to govern workflow-owned plans. See the [usage guide](d
 
 ### Dynamic workflows
 
-Run `/dynamic-workflow` to plan the current task once. In `/harness-settings`,
+Run `/harness-settings dynamic-workflow` to plan the current task once. In `/harness-settings`,
 **Automatic dynamic workflows (Beta)** defaults to **Off**. With **On**, Pi handles
 simple requests directly and can plan a workflow for dependencies, role handoffs
 or repeated review. Existing **Adaptive** settings are treated as **On**.
@@ -70,7 +70,7 @@ diagram as work progresses. The list uses full task titles. The diagram uses
 short step or stage labels such as `Code review` and `UX review`.
 Task icons distinguish ready (○), working (●), waiting (·), optional standby (–),
 failed (×), and completed (✓) steps. In mouse-enabled Pi, click a task to highlight
-its stage and inspect its latest result. Use `/todo expand` to show every task.
+its stage and inspect its latest result. Use `/harness-settings todo expand` to show every task.
 Independent tasks can run together. A join waits for each prerequisite's output.
 If a reviewer requests changes, the revision opens and the revised artifact
 returns to review. Delivery waits for approval of the current version.
@@ -87,9 +87,9 @@ default; turning it off removes ledger views and hints without deleting records.
 The same `update_todo` / `get_todo` interface carries optional ledger payloads and
 selectors for create, update, attach, detach, list, and read. Updates require the
 current revision, preserve completed evidence and history, and never associate old
-work with a new session automatically. Use `/ledger attach <id>` (or an explicit
-`update_todo` ledger attach) to continue the same record; `/ledger list`,
-`/ledger switch`, and `/ledger detach` manage the reference without copying it. A
+work with a new session automatically. Use `/harness-settings ledger attach <id>` (or an explicit
+`update_todo` ledger attach) to continue the same record; `/harness-settings ledger list`,
+`/harness-settings ledger switch`, and `/harness-settings ledger detach` manage the reference without copying it. A
 resumed session keeps its reference, a fresh session stays unassociated, and
 bounded recovery reminders after compaction or resume are rebuilt from durable
 state. Workflow-owned rows keep their canonical stage/status rendering; the
@@ -145,24 +145,24 @@ You keep launching Pi the way you always have:
 pi
 ```
 
-The foreground write sandbox starts inactive. Use `/sandbox on` for the current
-session or `/sandbox default on` to persist opt-in across startup, new session,
+The foreground write sandbox starts inactive. Use `/harness-settings sandbox on` for the current
+session or `/harness-settings sandbox default on` to persist opt-in across startup, new session,
 resume, fork, and reload. There is no launcher.
 
 While it is on, Pi's built-in `bash`, `write`, and `edit` tools, your own `!` / `!!` commands, local background tasks, and subagents can write only under the directory you launched Pi from, minus the packaged deny paths (`.git/hooks`, `.env`, `.env.local`).
 
 **Reads and network access are unrestricted** — this sandbox limits writes only. Writes are confined for those integrated first-party execution paths; Pi's own process, arbitrary `pi.exec` calls, and unrelated third-party extension code are **not** confined. Confinement is also **per surface**: each integrated surface denies its own control plane, not every other surface's, so with several first-party surfaces installed a confined process on one can still write another's control plane.
 
-Sandbox state is human-only: `/sandbox`, `/sandbox on`, `/sandbox off`,
-`/sandbox default on|off`, `/sandbox deny ...`, and `/sandbox rules` are slash
-commands with no tool equivalent. `/sandbox off` and `/sandbox default off`
+Sandbox state is human-only: `/harness-settings sandbox`, `/harness-settings sandbox on`, `/harness-settings sandbox off`,
+`/harness-settings sandbox default on|off`, `/harness-settings sandbox deny ...`, and `/harness-settings sandbox rules` are slash
+commands with no tool equivalent. `/harness-settings sandbox off` and `/harness-settings sandbox default off`
 need interactive confirmation. Full policy: [pi-better-sandbox](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-sandbox#readme).
 
 ## Minimal Tool Output
 
 The bundled harness provides **Tool output** with **Normal** and **Compact** in
-`/harness-settings`. `/tool-output minimal`, `/tool-output normal`, and
-`/tool-output` (toggle) remain compatibility shortcuts to the same preference.
+`/harness-settings`. `/harness-settings tool-output minimal`, `/harness-settings tool-output normal`, and
+`/harness-settings tool-output` (toggle) remain compatibility shortcuts to the same preference.
 Minimal mode folds each tool call into a single-line header, including running
 calls. The tool-specific icon and tool name share a state color: accent while
 running, muted when completed, and error-colored when failed. In fullscreen Pi, a soft highlight travels through the entire visible running tool name and its
@@ -193,7 +193,7 @@ tool icons sit centered in a three-column gutter. Click the disclosure again to 
 block; native expanded call/result clicks collapse individual details. Regular
 terminals keep mouse input for terminal selection and scrollback; Ctrl+O expands
 all original tool details in both modes and folds them again on the next toggle.
-`/tool-output normal` restores ordinary rendering. Error result bodies are also
+`/harness-settings tool-output normal` restores ordinary rendering. Error result bodies are also
 hidden in minimal mode and remain available when expanded.
 
 Minimal mode also covers Harness tools: Subagents, Background Tasks, Goal, Todo,
@@ -219,14 +219,24 @@ pi -e ./packages/pi-better-harness/extensions/minimal-output/index.ts
 
 ## Harness Settings
 
-Open `/harness-settings` to browse settings by function. Use the up and down
-keys to move between settings. Each row shows its current value, a `›` for a
-page, or **Edit…** for a prompt editor. Enter or Space activates the focused
-row. Escape returns from a child page to the row that opened it.
+Open `/harness-settings` or `/better-harness-settings` for the same menu.
+Use ←/→ or Tab/Shift+Tab to switch tabs, ↑/↓ to select a row, and Enter or Space to open or change it.
+Esc returns from a page to the row that opened it. The slash menu also offers `/goal` and `/subagents`.
 
-**Agents & permissions** includes the settings pages of loaded Sandbox and
-Subagents packages and the **Agent catalog** shortcut. Standalone installations
-also provide `/sandbox`, `/subagents settings`, `/agents`, and `/goal settings`.
+| Tab | Settings and actions |
+| --- | --- |
+| Goals | Goal execution, Todo display and actions, project ledgers, workflow ownership and dynamic workflows |
+| Agents | Subagent settings and history, agent catalog, sandbox permissions, protected paths and diagnostics |
+| Background | Current activity, wait reviews and completion delivery |
+| Display | Navigator layout, pinned panels, tool output and animation |
+| Supervision | Supervisor mode, scenarios and recovery commitments |
+| Prompts | Recaps, prompt editor, prompt experiments and native compaction |
+| Remote | Connect to a host, pull a session or move it to a host |
+| Audio | Read a reply or selected text aloud and stop playback |
+
+The menu shows actions from loaded extensions. Remote appears when remote sessions are enabled.
+Audio appears when `pi-better-read-aloud` is installed. For scripts and direct access, both settings
+aliases accept an action and its arguments, for example `/harness-settings sandbox deny list`.
 
 **Navigator layout** selects **Flat list** (the default) or **Tree**. Flatten keeps the Subagents
 and Background Tasks groups and includes tasks launched by subagents. Tree puts
@@ -267,7 +277,7 @@ use after validation; global choices take precedence, and old files remain intac
 Updates preserve Pi's own settings and other packages' choices. SSH profiles,
 plans, run records, and role/agent definitions remain in their existing stores:
 they are session data or reusable definitions, not global UI defaults.
-In `/agents`, model and effort edits are session-local until Ctrl+S saves them
+In `/harness-settings agents`, model and effort edits are session-local until Ctrl+S saves them
 to the user or trusted project's `agents/settings.json`. Markdown definitions
 remain unchanged, so bundled prompt updates keep applying. The Settings,
 Instructions, and Files tabs keep configuration separate from prompts.
@@ -278,7 +288,7 @@ survive sessions and upgrades.
 
 ### OpenAI native compaction
 
-Turn on **OpenAI native compaction** under **Recaps & instructions** in `/harness-settings` to use the provider’s native compressor for manual `/compact` and automatic compaction. The switch defaults to Off and applies to future compactions. It supports GPT models on OpenAI Responses and Codex Responses routes. If the standalone endpoint is unavailable, Harness tries the Responses compaction trigger. Routes without either capability use Pi’s summary.
+Turn on **OpenAI native compaction** under **Prompts** in `/harness-settings` to use the provider’s native compressor for manual `/compact` and automatic compaction. The switch defaults to Off and applies to future compactions. It supports GPT models on OpenAI Responses and Codex Responses routes. If the standalone endpoint is unavailable, Harness tries the Responses compaction trigger. Routes without either capability use Pi’s summary.
 
 Pi saves the complete compacted window in the session journal alongside the boundary of the recent messages it kept. Restarting before that write leaves the previous history available for retry. After the write, Pi can reopen the session and reuse the saved window. Switching to another route restores the original Pi history for that route.
 
@@ -340,9 +350,14 @@ precedence over automatic discovery.
 The Web UI is off by default. Run `PI_HARNESS_WEB_UI=1 pi-better-harness web`
 to inspect the local server, sessions and inventories. To open **Prompts → Edit**
 directly, run `PI_HARNESS_WEB_UI=1 pi-better-harness instructions web`.
-To use the browser actions from Pi, start `PI_HARNESS_WEB_UI=1 pi` and
-choose **Open in browser** in `/harness-settings → Prompt manager`. All use
-the current Pi agent directory (`PI_CODING_AGENT_DIR`). The CLI prints a
+To open either editor from Pi, start `PI_HARNESS_WEB_UI=1 pi`, run
+`/harness-settings` or `/better-harness-settings`, and press Enter on the
+first row of **Agents** or **Prompts**. **Edit agent defaults** saves the
+model and reasoning effort for a personal role or named agent. It uses
+the models available to the current Pi session. **Edit prompt modules**
+opens the prompt revision editor. The standalone web console opens the
+catalog in view-only mode. All use the current Pi agent directory
+(`PI_CODING_AGENT_DIR`). The CLI prints a
 private loopback URL and opens the browser. Set `BROWSER=none` to print
 the URL only. Stop the CLI to close the server.
 
@@ -375,7 +390,7 @@ the parent and active diffs before publishing. Manual publication and
 rollback appear in activation history. Reload Pi to load the installed
 revision. Off, saved-text and custom-file configurations retain their source.
 
-To evaluate a complete session, run `/prompt-task-capture <manifest.json>`
+To evaluate a complete session, run `/harness-settings prompt-task-capture <manifest.json>`
 before the task. The manifest specifies the number of user turns, required
 workspace files and expected final file contents. In **Replay → Evaluate
 sessions**, review the recommended tasks from connected sessions and their
@@ -385,8 +400,8 @@ one, or when the reviewed manifest explicitly lists that turn in
 `independentTurns`. The report includes each file check and the reason for
 any unscored session.
 
-To compare a candidate on one response, capture it with `/prompt-capture` or load
-a reviewed suite with `/prompt-import`. The TUI can use its current session
+To compare a candidate on one response, capture it with `/harness-settings prompt-capture` or load
+a reviewed suite with `/harness-settings prompt-import`. The TUI can use its current session
 directly. For browser replay, choose **Connect browser** in the TUI that owns
 the capture or suite. The connection lasts until disconnect, reload or session
 shutdown. Select a captured request or a suite and model
@@ -398,7 +413,7 @@ Enable the modular instructions and reload Pi. For existing overrides, remove
 `instructionsPrompt` and `instructionsFile` from the global Harness settings
 before syncing. Use a streaming `openai-completions` model for response replay.
 
-1. Run `/prompt-capture`, then send the writing request you want to evaluate,
+1. Run `/harness-settings prompt-capture`, then send the writing request you want to evaluate,
    for example "Unit checks passed and deployment verification is pending. Can we close delivery?"
 2. Ask the agent to list modules, read `bundled:verification`, and use
    `prompt_edit` to create a `user:verification` module requiring the pending
@@ -420,13 +435,13 @@ The offline walkthrough runs with `node --test packages/pi-better-harness/test/h
 
 ### Replay a turn or task
 
-After `/prompt-capture`, let the original turn finish. Ask for
+After `/harness-settings prompt-capture`, let the original turn finish. Ask for
 `prompt_turn_replay` with the case ID, candidate ID and generation budget
 (1 through 64 per arm). Each requested tool must match the next recorded
 name and arguments. The result includes the assistant actions, returned tool
 data and the first divergence, cancellation or budget stop.
 
-For a multi-turn file task, run `/prompt-task-capture task.json` from the Git
+For a multi-turn file task, run `/harness-settings prompt-task-capture task.json` from the Git
 repository root before sending the first task input. For example:
 
 ```json
@@ -455,17 +470,17 @@ question that needs a qualification. Each case has expected behavior, a
 counterexample and a case-insensitive required/forbidden phrase rubric.
 The report includes every response and its score or reason it could not be scored.
 
-After a response replay, `/prompt-export path.json` opens its captured input
+After a response replay, `/harness-settings prompt-export path.json` opens its captured input
 for review and redaction. Add the rubric and examples before saving the new
-file. In another session, `/prompt-import path.json` loads the reviewed suite.
+file. In another session, `/harness-settings prompt-import path.json` loads the reviewed suite.
 An empty import argument restores the bundled cases.
 
-To use evaluated cases for an edit, enable `/prompt-learning on`. Ask the
+To use evaluated cases for an edit, enable `/harness-settings prompt-learning on`. Ask the
 agent to select two distinct baseline failures with the same failure category
 and one passing counterexample. With `prompt_propose`, it supplies those IDs
 and a user module edit. Inspect the before/after samples, then use
 `prompt_judge_proposal` and `prompt_promote` or clear the pending proposal
-with `/prompt-learning discard`. Learning is disabled in a fresh session.
+with `/harness-settings prompt-learning discard`. Learning is disabled in a fresh session.
 
 Run `node --test packages/pi-better-harness/test/prompt-experiments.test.mjs`
 from the repository root for the offline turn, task and historical-case fixtures.
@@ -492,7 +507,7 @@ In `/harness-settings`, use **Supervisor scenarios** to choose which scenarios t
 | Review Goal scope | A review of changed Todo steps against the latest user instruction and Goal. The owner chooses which steps to keep or prune. Use `supervisor_review` for an on-demand review. |
 | Shared daemon fault diagnosis | A shared read-plane diagnosis with an owner-specific verification step when a runtime read fails and the daemon confirms degraded or rebuilding inventory. |
 | Consolidate authorization requests | Owners in a trusted workspace can use `supervisor_request_decision` for the same proposal. The dialog shows the reference, operation, host, resource, side effect, workspace and validity period. Execution still needs the permissions normally required by the tool. |
-| Follow up on recovery commitments | Use `supervisor_followup` to record the action, expected verification and actual tool results. Read progress with `/supervisor-followup`. Request one reminder with `/supervisor-followup remind <id> <minutes>`. |
+| Follow up on recovery commitments | Use `supervisor_followup` to record the action, expected verification and actual tool results. Read progress with `/harness-settings supervisor-followup`. Request one reminder with `/harness-settings supervisor-followup remind <id> <minutes>`. |
 
 ## When To Use
 

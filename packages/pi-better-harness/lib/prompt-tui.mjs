@@ -92,7 +92,7 @@ export async function openPromptManager(dir, ui, session, toggleShare, isShared,
       } else {
         let result;
         if (action === "Replay a response") {
-          if (!state.session.captures.length) throw Error("No captured response. Use /prompt-capture before sending a request.");
+          if (!state.session.captures.length) throw Error("No captured response. Use /harness-settings prompt-capture before sending a request.");
           const selected = await choose(ui, "Captured response", state.session.captures);
           if (selected) result = await request({ action: "replay", ...pair, caseId: selected.id });
         } else {

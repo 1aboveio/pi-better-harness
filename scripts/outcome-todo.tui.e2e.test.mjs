@@ -227,7 +227,7 @@ export default function(pi){
 
     setLedger(true);
     assert.deepEqual(preferences(), { version: 1, ledger: true });
-    command(`/ledger attach ${ledgerId}`);
+    command(`/harness-settings ledger attach ${ledgerId}`);
     const withLedger = wait(frame => /^\s*ledger 1\/3 complete · 2 open · next: Ship worker/m.test(frame) && /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame));
     const ledgerRows = withLedger.split("\n");
     const ledgerIndex = ledgerRows.findIndex(line => /^todo(?:\s|$)/.test(line));
@@ -235,7 +235,7 @@ export default function(pi){
     assert.match(ledgerRows[ledgerIndex + 2], /^\s*ledger 1\/3 complete · 2 open · next: Ship worker/, "the existing Todo surface carries the ledger counts");
     assert.equal(ledgerRows[ledgerIndex + 3].trim(), resumeLabel);
     assert.equal(ledgerRows.filter(line => /^\s*ledger .*complete/.test(line)).length, 1, "the ledger adds no second widget");
-    command("/ledger detach");
+    command("/harness-settings ledger detach");
     const withoutLedger = wait(frame => !/^\s*ledger .*complete/m.test(frame) && /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame));
     assertCompactOutcome(withoutLedger, { mutedPrefix });
 
@@ -261,16 +261,16 @@ export default function(pi){
       return header !== undefined && header.length > 40 && !frame.includes("EDITOR_BOUNDARY_SENTINEL");
     });
 
-    command("/todo expand");
+    command("/harness-settings todo expand");
     wait(frame => /Journey task 9/.test(frame) && /^todo\s+▾\s{2}0\/9 complete/m.test(frame));
-    command("/todo collapse");
+    command("/harness-settings todo collapse");
     wait(frame => /^todo\s+▸\s{2}0\/9 complete/im.test(frame) && !frame.includes("Journey task 9"));
-    command("/todo hide");
+    command("/harness-settings todo hide");
     wait(frame => !headerLine(frame));
-    command("/todo");
+    command("/harness-settings todo");
     const revealed = wait(frame => /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame) &&
       frame.includes("Deliver the terminal journey") && !/^› /m.test(frame));
-    assert.doesNotMatch(revealed, /Goal \(saved\):|↑↓ navigate/, "/todo must reveal the compact overview, not the removed full view");
+    assert.doesNotMatch(revealed, /Goal \(saved\):|↑↓ navigate/, "/harness-settings todo must reveal the compact overview, not the removed full view");
     assert.ok(revealed.split("\n").some(line => /Journey task 1|step_1/.test(line)), "the revealed overview keeps its checklist");
     send("TODO_OVERVIEW_EDITOR_SENTINEL");
     const overviewWithEditor = wait(frame => frame.includes("TODO_OVERVIEW_EDITOR_SENTINEL") && /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame));
@@ -300,10 +300,10 @@ export default function(pi){
     assertNoStandaloneGoal(bound);
     assert.equal(bound.split("\n").filter(line => /^todo(?:\s|$)/.test(line)).length, 1, "one compact header owns the bound Goal");
 
-    command("/todo hide");
+    command("/harness-settings todo hide");
     const standalone = wait(frame => /^goal active \d+:\d{2}\b/m.test(frame) && !headerLine(frame));
     assert.match(standalone, new RegExp(`^goal active \\d+:\\d{2} ${objective.slice(0, 10)}`, "m"), "display off returns the clock to Goal's standalone line");
-    command("/todo show");
+    command("/harness-settings todo show");
     const combined = wait(frame => /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame) && /active\s+\d+:\d{2}\s*$/m.test(frame));
     assertNoStandaloneGoal(combined);
 

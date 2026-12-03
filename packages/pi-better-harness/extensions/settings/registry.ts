@@ -4,7 +4,8 @@ export interface SettingsLink {
   id: string;
   label: string;
   description?: string;
-  command: string;
+  command?: string;
+  target?: "browser";
   open(ctx: ExtensionCommandContext): Promise<void> | void;
 }
 
@@ -26,7 +27,8 @@ export function createSettingsRegistry(pi: ExtensionAPI) {
     if (!link || !/^[a-z][a-z0-9-]*$/.test(link.id ?? "") || typeof link.label !== "string") return;
     const control = Array.isArray(link.values) && link.values.length > 1 && link.values.every(value => typeof value === "string")
       && typeof link.get === "function" && typeof link.change === "function";
-    if (!control && (typeof link.command !== "string" || !link.command.startsWith("/") || typeof link.open !== "function")) return;
+    const destination = link.target === "browser" || (typeof link.command === "string" && link.command.startsWith("/"));
+    if (!control && (!destination || typeof link.open !== "function")) return;
     if (conflicts.has(link.id!)) return;
     const prior = links.get(link.id!);
     const priorControl = controls.get(link.id!);

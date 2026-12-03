@@ -18,7 +18,7 @@ Calls with no `agent` or `role` keep the previous name and the previous model ch
 
 ## Refresh and resolution
 
-A single launch loads the catalog immediately before resolution. A batch loads it once, before capacity admission, and every job in that batch uses that same snapshot. Later edits apply to the next launch, not to jobs already admitted. `/agents reload` is only the inspection command.
+A single launch loads the catalog immediately before resolution. A batch loads it once, before capacity admission, and every job in that batch uses that same snapshot. Later edits apply to the next launch, not to jobs already admitted. `/harness-settings agents reload` is only the inspection command.
 
 Each selected job calls `resolveModel` before `spawnSubagentRun`. The runtime does not read the task text for a model or effort. The coordinator copies an authoritative workflow or skill choice into structured `model` and `thinking` first. Quoted names and comparisons are not selections.
 
@@ -38,7 +38,7 @@ Navigator rows keep the display name, model, and effort. Details include the run
 
 ## Inspection
 
-The extension registers `/agents` and `agents_catalog` through `createAgentOperations`. The launch enricher calls `assessCatalog` / `assessSelection` with the current model registry, project trust, and user catalog root. It reports the existing spawn controls and `grantedByCatalog: false`. If the registry or snapshot is not the one just loaded, launchability stays unknown instead of being reported as launchable.
+The extension registers `/harness-settings agents` and `agents_catalog` through `createAgentOperations`. The launch enricher calls `assessCatalog` / `assessSelection` with the current model registry, project trust, and user catalog root. It reports the existing spawn controls and `grantedByCatalog: false`. If the registry or snapshot is not the one just loaded, launchability stays unknown instead of being reported as launchable.
 
 ## Session Settings
 

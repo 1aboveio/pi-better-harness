@@ -633,14 +633,15 @@ test("native command metadata retains the local remote menu and disconnect sugge
   const f = await hosted(t);
   const actions: string[] = [];
   const session = await f.attach(f.owner, { onLocalCommand: async (text: string) => { actions.push(text); return true; } });
-  const command = session.extensionRunner.getCommand("remote");
+  assert.equal(session.extensionRunner.getCommand("remote"), undefined);
+  const command = session.extensionRunner.getCommand("better-harness-settings");
   assert.ok(command);
-  assert.deepEqual(command.getArgumentCompletions("li").map((item: any) => item.value), ["list"]);
-  assert.deepEqual(command.getArgumentCompletions("dis").map((item: any) => item.value), ["disconnect"]);
+  assert.deepEqual((await command.getArgumentCompletions("remote li")).map((item: any) => item.value), ["remote list"]);
+  assert.deepEqual((await command.getArgumentCompletions("remote dis")).map((item: any) => item.value), ["remote disconnect"]);
   await command.handler("");
-  await command.handler("list");
-  await command.handler("disconnect");
-  assert.deepEqual(actions, ["/remote", "/remote list", "/remote disconnect"]);
+  await command.handler("remote list");
+  await command.handler("remote disconnect");
+  assert.deepEqual(actions, ["/better-harness-settings", "/better-harness-settings remote list", "/better-harness-settings remote disconnect"]);
   assert.deepEqual((await f.owner.call({ type: "get_messages", sessionId: f.sessionId })).data.messages, []);
 });
 
@@ -771,7 +772,7 @@ test("real daemon: transport loss rejects remote commands but leaves the local d
   const session = await f.attach(f.owner, {
     onDisconnect: disconnected,
     onLocalCommand: async (text: string) => {
-      if (text !== "/remote disconnect") return false;
+      if (text !== "/harness-settings remote disconnect") return false;
       escaped = true;
       return true;
     },
@@ -785,7 +786,7 @@ test("real daemon: transport loss rejects remote commands but leaves the local d
   assert.equal(session.isIdle, false);
   await assert.rejects(session.abort(), /Remote connection closed/);
   await assert.rejects(session.prompt("must not run"), /Remote connection closed/);
-  assert.equal(await session.prompt("/remote disconnect"), "handled");
+  assert.equal(await session.prompt("/harness-settings remote disconnect"), "handled");
   assert.equal(escaped, true);
   const next = await f.attach(await f.client());
   assert.equal(next.isStreaming, true);

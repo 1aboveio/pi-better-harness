@@ -1227,6 +1227,10 @@ export class WorkReadModel {
       // A watcher can observe a partial sidecar before the caller finishes writing a dismissal.
       const retryExact = scope.id && this.background.status === "degraded";
       if (!published && (scope.backgroundHistory || retryExact) && this.background.refresh({ pollLegacy: false })) this.publish(true);
+      const workspaceIssue = this.background.workspaceIssue(scope, published);
+      if (workspaceIssue) return { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([scope, workspaceIssue]), seq: this.revision,
+        observedRevisionVector: { inventory: this.inventory, coordinator: this.coordinator, healthConfig: this.healthRevision },
+        status: "degraded", reason: workspaceIssue, rows: [], totalMatching: 0, activity: { active: 0 }, nextDeadline: null };
       const index = scope.backgroundHistory ? this.background.historyIndex(scope, published) : undefined;
       const { rows: tasks, nextDeadline } = this.background.query(scope, index, published);
       const status = this.background.status === "degraded" ? "degraded" : index ? this.background.historyStatus : this.background.status;

@@ -87,7 +87,7 @@ test(`${owner} plan projects revisions and restores its owner-bound session`, as
     assert.doesNotMatch((result.content[0] as { text: string }).text, /Old generic step/);
     assert.match((result.content[0] as { text: string }).text, new RegExp(`${owner} · rev 1`));
     assert.equal((result.details as any).plan.planRevision, 1);
-    await commands.get("todo")!.handler("clear", ctx);
+    await commands.get("harness-settings")!.handler("todo clear", ctx);
     assert.match(notification, /workflow owns its plan/);
 
     file(2, "succeeded");
@@ -189,7 +189,7 @@ function workflowHarness(cwd: string, initialEntries: WorkflowSessionEntry[] = [
       const result = await tools.get("get_todo")!.execute("get", {}, undefined, undefined, ctx);
       return { ...result, details: result.details as { hasPlan: boolean; plan: { runId?: string; planRevision?: number } | null } };
     },
-    command: (args: string, context = ctx) => commands.get("todo")!.handler(args, context),
+    command: (args: string, context = ctx) => commands.get("harness-settings")!.handler(`todo ${args}`, context),
     mount: () => widgetFactory(tui, { fg: (_color: string, value: string) => value }),
     widget: () => widgetFactory(tui, { fg: (_color: string, value: string) => value }).render(140).join("\n"),
     notification: () => notification,

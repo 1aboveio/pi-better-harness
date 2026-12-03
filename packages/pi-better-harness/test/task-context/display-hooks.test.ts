@@ -72,11 +72,11 @@ test("saved work displays on startup without writing preferences or session entr
     assert.doesNotMatch(lines.join("\n"), /resolve-issues|Outcome \(/);
   }
   assert.deepEqual(f.entries, before);
-  await f.commands.get("todo").handler("hide", f.ctx);
+  await f.commands.get("harness-settings").handler("todo hide", f.ctx);
   assert.deepEqual(f.render(), []);
-  await f.commands.get("todo").handler("", f.ctx);
+  await f.commands.get("harness-settings").handler("todo", f.ctx);
   assert.match(f.render().join("\n"), /Customers can finish checkout/,
-    "/todo reveals the compact overview with its accepted outcome");
+    "/harness-settings todo reveals the compact overview with its accepted outcome");
 });
 
 test("an empty session stays invisible without placeholders, state writes, or implicit Goal ownership", async t => {
@@ -135,10 +135,10 @@ test("display changes preserve hooks and unrelated preferences, and hidden Todo 
   };
   assert.equal(inspect().display, true);
   assert.equal(inspect("another").display, false);
-  await f.commands.get("todo").handler("hide", f.ctx);
+  await f.commands.get("harness-settings").handler("todo hide", f.ctx);
   assert.deepEqual(f.render(), []);
   assert.equal(inspect().display, false);
-  await f.commands.get("todo").handler("show", f.ctx);
+  await f.commands.get("harness-settings").handler("todo show", f.ctx);
   assert.equal(inspect().display, true);
   assert.equal(readFileSync(f.settingsPath, "utf8"), originalSettings);
 });
