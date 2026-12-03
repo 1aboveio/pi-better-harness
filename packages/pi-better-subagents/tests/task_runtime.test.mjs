@@ -43,6 +43,12 @@ function fixture(t, permissions = {}, fixtureParent = process.platform === 'win3
 
 const supported = describeSandboxSupport().supported;
 
+test('required task confinement refuses launch on Windows without a sandbox backend', { skip: process.platform !== 'win32' }, t => {
+    const f = fixture(t);
+    assert.throws(() => prepareTaskRuntime({ root: f.project, controlDir: f.control, tools: ['read'] }),
+        /Task sandbox unavailable: sandbox is unsupported on win32/);
+});
+
 test('a pinned worker bridge uses current permissions and protects its saved release', { skip: !supported }, t => {
     const f = fixture(t);
     const bridge = join(f.base, 'old-runtime', 'child-operations.ts');

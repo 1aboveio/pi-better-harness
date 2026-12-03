@@ -71,6 +71,7 @@ const AREA_PATTERNS = {
     "packages/sandbox-core/**",
     "packages/task-sandbox/**",
     "packages/pi-better-server/src/runtime/client.ts",
+    "packages/pi-better-server/src/runtime/status-cli.ts",
     "scripts/sync-operation-coordinator.mjs",
     "scripts/sync-runtime-client.mjs",
     "scripts/sync-shared-sandbox-core.mjs",

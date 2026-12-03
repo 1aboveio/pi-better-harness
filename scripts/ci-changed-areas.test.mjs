@@ -49,6 +49,7 @@ test("Windows checks follow their packages, shared sources and generation script
     "packages/sandbox-core/index.ts",
     "packages/task-sandbox/exec.ts",
     "packages/pi-better-server/src/runtime/client.ts",
+    "packages/pi-better-server/src/runtime/status-cli.ts",
     "scripts/sync-operation-coordinator.mjs",
     "scripts/sync-runtime-client.mjs",
     "scripts/sync-shared-sandbox-core.mjs",
