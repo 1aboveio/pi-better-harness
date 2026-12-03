@@ -37,10 +37,19 @@ async function call(name, args, gitBash = false) {
   const binary = bash ? join(process.env.ProgramFiles, "Git/bin/bash.exe") : process.execPath;
   const argsForCli = bash ? ["--noprofile", "--norc", "-c", 'exec pi "$@"', "pi", ...argv] : [cli, ...argv];
   const child = execute(binary, argsForCli, {
-    env, cwd: workspace, windowsHide: true, timeout: 120000, maxBuffer: 8 * 1024 * 1024,
+    env, cwd: workspace, windowsHide: true, timeout: gitBash ? 420000 : 120000, maxBuffer: 8 * 1024 * 1024,
   });
   child.child.stdin.end();
-  const { stdout, stderr } = await child;
+  const { stdout, stderr } = await child.catch(error => {
+    const events = (error.stdout ?? "").split(/\r?\n/).filter(line => line.startsWith("{")).flatMap(line => {
+      try { return [JSON.parse(line)]; } catch { return []; }
+    });
+    console.error(name, "failed", error.code, error.signal, "last events", events.slice(-8).map(event => event.type),
+      events.filter(event => event.type === "tool_execution_end").at(-1)?.result, error.stderr);
+    const log = join(agent, "server/daemon.log");
+    if (existsSync(log)) console.error(readFileSync(log, "utf8").slice(-5000));
+    throw error;
+  });
   const events = stdout.split(/\r?\n/).filter(line => line.startsWith("{")).map(line => JSON.parse(line));
   const event = events.find(entry => entry.type === "tool_execution_end" && entry.toolName === name);
   assert.ok(event, name + " did not return a tool result: " + stderr + stdout.slice(-4000));

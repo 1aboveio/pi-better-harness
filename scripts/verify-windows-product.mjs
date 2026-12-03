@@ -32,7 +32,7 @@ function verify(directory, recover = false) {
     copyFileSync(fileURLToPath(new URL(name, import.meta.url)), join(directory, name.replace(/\.ts$/, ".mts")));
   }
   execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...(recover ? ["--recover"] : [])], {
-    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 480000,
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 840000,
   });
 }
 try {

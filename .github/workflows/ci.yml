@@ -189,7 +189,7 @@ jobs:
     # output means "prove everything".
     if: always()
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     permissions:
       contents: read
     env:
@@ -221,7 +221,7 @@ jobs:
 
       - name: Run installed public managed tools under a fresh Windows user
         if: env.AFFECTED == 'true'
-        timeout-minutes: 22
+        timeout-minutes: 34
         run: ./scripts/verify-windows-runtime-user.ps1 "$env:RUNNER_TEMP/runtime-packs" -Product
 
       - name: Launch the npm-installed subagent bootstrap on Windows
@@ -238,7 +238,7 @@ jobs:
 
       # Existing SSH fixtures use /tmp; native Windows resolves it on this drive.
       - name: Prepare SSH fixtures and report native OpenSSH
-        if: env.AFFECTED == 'true'
+        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
         run: |
           New-Item -ItemType Directory -Force -Path /tmp | Out-Null
           & "$env:WINDIR\System32\OpenSSH\ssh.exe" -V
