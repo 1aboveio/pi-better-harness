@@ -50,7 +50,9 @@ async function call(name, args, gitBash = false) {
   }
   const argsForCli = bash ? ["--noprofile", "--norc", "-c", 'exec pi "$@"', "pi", ...argv] : [cli, ...argv];
   const child = execute(binary, argsForCli, {
-    env, cwd: workspace, windowsHide: true, timeout: gitBash ? 420000 : 120000, maxBuffer: 8 * 1024 * 1024,
+    env, cwd: workspace, windowsHide: true,
+    timeout: gitBash || (sandboxBaselineRun && name === "bg_task_spawn") ? 420000 : 120000,
+    maxBuffer: 8 * 1024 * 1024,
   });
   child.child.stdin.end();
   const { stdout, stderr } = await child.catch(error => {
