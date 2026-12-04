@@ -1,6 +1,6 @@
 param([switch] $Guest)
 $ErrorActionPreference = 'Stop'
-$root = Join-Path $env:PUBLIC 'PiNativeProbe'
+$root = Join-Path ($env:SystemDrive + '\') 'PiNativeProbe'
 $name = 'PiNativeTest'
 if ($Guest) {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -24,6 +24,8 @@ try {
     npm.cmd install --no-audit --no-fund --ignore-scripts --no-save '@microsoft/mxc-sdk@1.1.0' 'koffi@3.3.1'
     if ($LASTEXITCODE -ne 0) { throw 'SDK install failed' }
     Get-FileHash "$root\node_modules\@microsoft\mxc-sdk\bin\x64\mxc_ffi.dll"
+    icacls.exe $root /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not grant read access to the fixture' }
 } finally { Pop-Location }
 $password = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'aA1!') -AsPlainText -Force
 $user = New-LocalUser -Name $name -Password $password
