@@ -93,7 +93,10 @@ export function spawnDetached(args: {
     }
     const pid = proc.pid;
     proc.unref();
-    if (args.foregroundOwned) return { pid, exit, stopOwnedChild: () => { if (proc.connected) proc.disconnect(); } };
+    if (args.foregroundOwned) {
+        proc.channel?.unref();
+        return { pid, exit, stopOwnedChild: () => { if (proc.connected) proc.disconnect(); } };
+    }
     return { pid, exit, ...(process.platform === "win32" ? { stopOwnedChild: () => { proc.kill("SIGKILL"); } } : {}) };
 }
 

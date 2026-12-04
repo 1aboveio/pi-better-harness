@@ -60,6 +60,10 @@ try {
     assert.equal((await call("subagent_settings", {})).details.executionMode, "direct");
     assert.match(JSON.stringify(await call("agents_catalog", { action: "list" })), /role\.explorer/);
     const options = { model: "test/model", thinking: "off", tools: "read", skills: [], isolation: false };
+    await assert.rejects(() => call("subagent_spawn", { ...options, session_id: "prior", prompt: "Resume." }), /continuation requires Managed/);
+    if (process.platform === "win32") {
+        await assert.rejects(() => call("subagent_spawn", { ...options, sandbox: true, prompt: "Require confinement." }), /sandbox unavailable/i);
+    }
     const batch = await call("subagent_spawn_batch", { shared: options,
         jobs: ["explorer", "reviewer"].map(role => ({ role, prompt: "Return the deterministic answer." })) });
     assert.equal(batch.details.launched.length, 2, JSON.stringify(batch));

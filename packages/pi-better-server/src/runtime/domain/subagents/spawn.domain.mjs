@@ -83,9 +83,11 @@ export function spawnDetached(args) {
     }
     const pid = proc.pid;
     proc.unref();
-    if (args.foregroundOwned)
+    if (args.foregroundOwned) {
+        proc.channel?.unref();
         return { pid, exit, stopOwnedChild: () => { if (proc.connected)
                 proc.disconnect(); } };
+    }
     return { pid, exit, ...(process.platform === "win32" ? { stopOwnedChild: () => { proc.kill("SIGKILL"); } } : {}) };
 }
 /** Kill an entire process group via negative-PID signal; fall back to the PID. */

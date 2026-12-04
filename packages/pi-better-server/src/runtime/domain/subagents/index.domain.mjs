@@ -5,6 +5,7 @@ import { shouldRestoreWorkObservation } from "./shared-work-client.mjs";
 import { appendTimingWake, removeTimingReceipt, receiptTimingWake, timingWakeReceipt } from "./timing-notifications.domain.mjs";
 import { captureLaunchContext } from "./launch-context.domain.mjs";
 import { DirectOwner, ensureOwnedDirectory } from "./direct-owner.domain.mjs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { directStorage } from "./session-store.domain.mjs";
 import { executionMode, writeExecutionMode } from "./config.domain.mjs";
 /**
@@ -428,18 +429,18 @@ function enqueueCompletionCallback(pi, id) {
     getCallbackBatcher(pi).enqueue({
         ...completionCallbackFields(meta, state, due?.incidents ?? []),
         callback: true,
-        isDelivered: () => {
+        isDelivered: AsyncLocalStorage.bind(() => {
             const current = readMeta(id);
             return current?.completionCallbackSentAt !== undefined
                 || current?.completionCallbackSuppressedAt !== undefined;
-        },
-        getSuppressionReason: () => {
+        }),
+        getSuppressionReason: AsyncLocalStorage.bind(() => {
             const current = readMeta(id);
             if (!current)
                 throw new Error("Subagent metadata is unavailable; defer completion");
             return callbackSuppressionReason(current);
-        },
-        onDelivered: (at) => {
+        }),
+        onDelivered: AsyncLocalStorage.bind((at) => {
             const state = collectRunFailures(id, meta.cwd, true);
             const due = pendingFailureAttention(state, at, { terminal: true });
             if (due) {
@@ -448,8 +449,8 @@ function enqueueCompletionCallback(pi, id) {
                     return;
             }
             markCompletionCallbackSent(id, at);
-        },
-        onSuppressed: (reason, at) => markCompletionCallbackSuppressed(id, reason, at),
+        }),
+        onSuppressed: AsyncLocalStorage.bind((reason, at) => markCompletionCallbackSuppressed(id, reason, at)),
     });
 }
 async function enqueueAssignmentOutcome(pi, meta) {
@@ -2804,8 +2805,12 @@ function installSubagents(pi, managed) {
                 catalogHostFrom(ctx);
                 if (directSelected()) {
                     signal?.throwIfAborted();
-                    if (params.workflow)
+                    const request = params;
+                    if (request.workflow)
                         throw new Error("Durable workflow assignments require Managed execution.");
+                    if ([request, ...(request.jobs ?? [])].some(job => job.session_id !== undefined || job.session_name !== undefined)) {
+                        throw new Error("Conversation continuation requires Managed execution.");
+                    }
                     restoreDelegationMode(ctx);
                     return foreground.launch(signal, () => definition.execute(key, params, signal, onUpdate, ctx));
                 }
