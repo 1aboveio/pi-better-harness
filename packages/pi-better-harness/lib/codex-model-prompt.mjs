@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readHarnessDefaults } from "./install-settings.mjs";
 
-const section = "codex_model_instructions";
+const section = "model_instructions";
 const pinType = "pi-better-harness:official-codex-release";
 const root = new URL("./codex-models/", import.meta.url);
 const texts = new Map();

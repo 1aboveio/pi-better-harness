@@ -149,7 +149,7 @@ test("named section keeps unrelated sections and chooses the exact provider and 
   function select(provider, id) {
     handlers.before_agent_start({ systemPromptOptions: { sections } }, { model: { provider, id } });
     assert.equal(sections.existing, "Keep me");
-    return sections.codex_model_instructions;
+    return sections.model_instructions;
   }
   assert.equal(select("openai", idA), undefined);
   writeFileSync(join(dir, "settings.json"), JSON.stringify({ piBetterHarness: { openaiModelInstructionTemplate: true } }));
