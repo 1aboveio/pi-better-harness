@@ -28,25 +28,25 @@ Each recording uses the same CSV exporter project. **Native Pi** is on the left 
 
 Watch the checklist go from **0/2 to 2/2** as Pi inspects the exporter and runs its tests. When Pi finishes, Harness folds the eight tool calls into one line by default.
 
-https://github.com/user-attachments/assets/daf84108-38c7-4402-81f2-7a563221036f
+[![Play the Todo and tool call folding comparison](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/todo-preview.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@56098e09/docs/images/package-gallery/compare/todo.mp4)
 
-[Todo setup](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/docs/usage.md#goal--todo) · [Tool output settings](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#minimal-tool-output) · [MP4 · 18s](https://github.com/1aboveio/pi-better-harness/blob/main/docs/images/package-gallery/compare/todo.mp4)
+[Todo setup](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/docs/usage.md#goal--todo) · [Tool output settings](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#minimal-tool-output) · [MP4 · 18s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@56098e09/docs/images/package-gallery/compare/todo.mp4)
 
 ### Subagents
 
 Ask a second Pi to review how the exporter handles commas. **The main prompt is ready** while the reviewer works. Its findings come back to the same conversation.
 
-https://github.com/user-attachments/assets/c00b4ac0-9070-4831-b3de-b22c1b626bba
+[![Play the subagent review comparison](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/subagent-preview.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@56098e09/docs/images/package-gallery/compare/subagent.mp4)
 
-[Subagent tools](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#tools) · [MP4 · 21s](https://github.com/1aboveio/pi-better-harness/blob/main/docs/images/package-gallery/compare/subagent.mp4)
+[Subagent tools](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#tools) · [MP4 · 21s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@56098e09/docs/images/package-gallery/compare/subagent.mp4)
 
 ### Background tasks
 
 Ask Pi a question while `npm test` runs. The task row shows elapsed time, and **Pi reports the result** when all three tests pass. An active Goal can check that result against its acceptance criteria.
 
-https://github.com/user-attachments/assets/44f54db3-6573-4859-8c30-ee8573c3d6a8
+[![Play the background task comparison](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/background-task-preview.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@56098e09/docs/images/package-gallery/compare/background-task.mp4)
 
-[Background task tools](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#tools) · [Completion callbacks](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#completion-callbacks) · [MP4 · 37s](https://github.com/1aboveio/pi-better-harness/blob/main/docs/images/package-gallery/compare/background-task.mp4)
+[Background task tools](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#tools) · [Completion callbacks](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#completion-callbacks) · [MP4 · 37s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@56098e09/docs/images/package-gallery/compare/background-task.mp4)
 
 <a name="try-it"></a><a name="install-the-whole-harness"></a>
 
