@@ -65,7 +65,12 @@ int wmain(int argc, wchar_t** argv) {
     if (!UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
         &job, sizeof job, nullptr, nullptr)) return fail("JOB_LIST");
     // Only the fixed fixture executable, script path and mode enter this command line.
-    std::wstring command = L"\"" + std::wstring(argv[3]) + L"\" \"" + argv[4] + L"\" \"" + argv[5] + L"\"";
+    // Skip Node's main-file realpath walk to measure the workload independently
+    // from the denied lstat of the volume root. Only the read-granted fixture is loaded.
+    std::wstring command = L"\"" + std::wstring(argv[3]) +
+        L"\" --input-type=module -e \"await import('data:text/javascript;base64,' + "
+        L"(await import('node:fs')).readFileSync(process.argv[1]).toString('base64'))\" \"" +
+        argv[4] + L"\" \"" + argv[5] + L"\"";
     PROCESS_INFORMATION pi = {};
     BOOL ok = CreateProcessW(argv[3], &command[0], nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
                              nullptr, nullptr, &si.StartupInfo, &pi);
