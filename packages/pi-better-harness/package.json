@@ -1,6 +1,6 @@
 {
   "name": "pi-better-harness",
-  "version": "0.67.2",
+  "version": "0.67.3",
   "description": "Pi extension bundle for a write sandbox, subagents, background tasks, SSH, Goals, and Todo lists.",
   "license": "MIT",
   "type": "module",
@@ -34,7 +34,8 @@
       "extensions/settings/index.ts",
       "extensions/harness-instructions/index.ts"
     ],
-    "image": "https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/pi-better-harness.png"
+    "image": "https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/pi-better-harness.png",
+    "video": "https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/todo.mp4"
   },
   "repository": {
     "type": "git",
