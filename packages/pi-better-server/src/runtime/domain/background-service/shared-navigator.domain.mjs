@@ -1265,9 +1265,22 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
     const initializedSections = new Set();
     let detailId = initialDetailId;
     const initialRow = initialRows.find((row) => row.navigatorId === detailId);
-    prepareDetail(detailId, { logTailLines: logTailRows });
-    let detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? (initialRow ? fallbackDetail(initialRow) : null);
-    applyDefaultExpandedSections(detail, expandedSections, initializedSections);
+    let stopObservation;
+    function observeDetail() {
+        stopObservation?.();
+        const { providerId, id } = splitRowKey(detailId);
+        stopObservation = state().providers.get(providerId)?.observeDetail?.(id, refreshDetail);
+    }
+    function refreshDetail() {
+        if (closed)
+            return;
+        prepareDetail(detailId, { logTailLines: logTailRows });
+        detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
+        applyDefaultExpandedSections(detail, expandedSections, initializedSections);
+        startDetailTimer();
+        requestRender();
+    }
+    let detail = initialRow ? fallbackDetail(initialRow) : null;
     {
         const idx = overlayState.rows.findIndex((row) => row.navigatorId === detailId);
         if (idx >= 0)
@@ -1361,7 +1374,10 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         if (!row)
             return;
         clearCloseArm();
-        detailId = row.navigatorId;
+        if (detailId !== row.navigatorId) {
+            detailId = row.navigatorId;
+            observeDetail();
+        }
         expandedSections.clear();
         initializedSections.clear();
         prepareDetail(detailId, { logTailLines: logTailRows });
@@ -1370,12 +1386,18 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         startDetailTimer();
         requestRender();
     }
+    observeDetail();
+    prepareDetail(detailId, { logTailLines: logTailRows });
+    detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
+    applyDefaultExpandedSections(detail, expandedSections, initializedSections);
     startDetailTimer();
     function close() {
         if (closed)
             return;
         closed = true;
         pointer.reset();
+        stopObservation?.();
+        stopObservation = undefined;
         clearCloseArm();
         detailScheduler.dispose();
         try {
@@ -1576,15 +1598,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             }
         },
         /** Observation arrival updates this row without resetting selection or folded sections. */
-        refreshDetail() {
-            if (closed)
-                return;
-            prepareDetail(detailId, { logTailLines: logTailRows });
-            detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
-            applyDefaultExpandedSections(detail, expandedSections, initializedSections);
-            startDetailTimer();
-            requestRender();
-        },
+        refreshDetail,
         /** Show another row's detail in this overlay (the main list moved while it was unfocused). */
         showDetail(navigatorId) {
             if (closed)
@@ -1603,6 +1617,8 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         dispose() {
             pointer.reset();
             pointerTargets = [];
+            stopObservation?.();
+            stopObservation = undefined;
             clearCloseArm();
             detailScheduler.dispose();
         },

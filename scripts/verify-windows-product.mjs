@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -11,6 +12,7 @@ const { homedir, username } = userInfo();
 assert.ok(["pi product test", "piwintest"].includes(username.toLowerCase()), "Expected a disposable ordinary test account");
 assert.doesNotMatch(execFileSync("whoami.exe", ["/groups", "/fo", "csv"], { encoding: "utf8" }), /S-1-5-32-544/);
 const registry = process.argv[2] === "--registry";
+const sandboxBaseline = process.argv.includes("--sandbox-baseline");
 let candidates;
 if (registry) {
   assert.match(process.argv[3] ?? "", /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "Expected a published Harness version");
@@ -18,16 +20,25 @@ if (registry) {
 } else {
   const packs = resolve(process.argv[2]);
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-  assert.equal(candidates.length, 4);
+  assert.equal(candidates.length, process.argv.includes("--direct-only") ? 2 : 4);
+  if (sandboxBaseline) {
+    for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
+  }
 }
-const root = mkdtempSync(join(homedir, "Windows managed tools "));
-const install = join(root, "npm install");
+const ancestor = process.argv.includes("--corporate-profile") ? join(homedir, "managed-policy-fixture") : homedir;
+const root = mkdtempSync(join(ancestor, "Windows managed tools "));
+const approvedCache = process.argv.includes("--corporate-profile") ? readFileSync("corporate-cache.txt", "utf8") : undefined;
+const packages = approvedCache ? mkdtempSync(join(dirname(approvedCache), "packages-")) : root;
+const install = join(packages, "npm install");
 mkdirSync(install);
 const npm = join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js");
 const local = join(homedir, "AppData/Local"), temp = join(local, "Temp");
+const redirectedLocal = approvedCache && join(dirname(approvedCache), "LocalAppData");
+const defaultCache = redirectedLocal && join(redirectedLocal, "PiBetter", "managed-runtime");
 mkdirSync(temp, { recursive: true });
-const env = { ...process.env, USERPROFILE: homedir, LOCALAPPDATA: local, APPDATA: join(homedir, "AppData/Roaming"),
+const env = { ...process.env, USERPROFILE: homedir, LOCALAPPDATA: redirectedLocal || local, APPDATA: join(homedir, "AppData/Roaming"),
   TEMP: temp, TMP: temp, npm_config_cache: join(local, "npm-cache") };
+delete env.PI_SERVER_RUNTIME_ROOT;
 const sdk = ["@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"];
 function npmRun(directory, args) {
   console.log("Running npm", args[0], "in", directory);
@@ -51,7 +62,7 @@ function verifyBootstrap(directory) {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 180000,
   });
 }
-function verify(directory, recover = false) {
+function verify(directory, mode = "fresh") {
   const fixtures = [
     ["./fixtures/windows-public-tools.mjs", "windows-public-tools.mjs"],
     ["./fixtures/subagent-console.ps1", "subagent-console.ps1"],
@@ -61,39 +72,78 @@ function verify(directory, recover = false) {
     copyFileSync(fileURLToPath(new URL(source, import.meta.url)), join(directory, name));
   }
   const flags = process.argv.includes("--batch-session") ? ["--batch-session"] : [];
-  if (recover) flags.push("--recover");
+  if (sandboxBaseline) flags.push("--sandbox-baseline");
+  if (mode !== "fresh") flags.push("--recover");
+  if (mode === "switch-cache") flags.push("--switch-cache");
+  if (mode === "fallback") flags.push("--check-fallback");
+  let launchEnv = env;
+  if (mode === "fallback") launchEnv = { ...env, PI_SERVER_RUNTIME_ROOT: join(ancestor, "rejected-cache") };
+  else if (mode !== "fresh" && approvedCache) launchEnv = { ...env, LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: approvedCache };
   execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...flags], {
-    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 840000,
+    cwd: directory, env: launchEnv, stdio: "inherit", windowsHide: true, timeout: 840000,
+  });
+}
+function verifyDirect(directory, entry) {
+  for (const path of ["scripts/smoke-direct-subagents.mjs", "packages/pi-better-server/package.json", "packages/pi-better-server/test/support/subagent-offline-model.ts"]) {
+    const dest = join(directory, path);
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(fileURLToPath(new URL("../" + path, import.meta.url)), dest);
+  }
+  execFileSync(process.execPath, ["--import", "tsx", "scripts/smoke-direct-subagents.mjs", entry], {
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 180000,
   });
 }
 try {
   npmRun(install, ["install", ...candidates, ...sdk]);
-  const manifest = join(install, "node_modules/pi-better-harness/package.json");
-  const harness = JSON.parse(readFileSync(manifest));
-  const installed = createRequire(manifest);
-  if (registry) assert.equal(harness.version, process.argv[3]);
-  console.log("Installed Harness", harness.version, "as", username, homedir, "on", release(), "from", candidates);
-  for (const name of ["pi-better-subagents", "pi-better-background-tasks", "pi-better-server"]) {
-    const dependency = JSON.parse(readFileSync(installed.resolve(name + "/package.json")));
-    assert.equal(dependency.version, harness.dependencies[name]);
-    console.log(name, dependency.version);
-  }
-  if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
-  verify(install);
-  const reinstall = join(root, "clean reinstall");
-  mkdirSync(reinstall);
-  npmRun(reinstall, ["install", ...candidates, ...sdk]);
-  verify(reinstall, true);
+  if (process.argv.includes("--direct-only")) {
+    verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts");
+    const standalone = join(root, "standalone");
+    mkdirSync(standalone);
+    npmRun(standalone, ["install", candidates.find(path => /pi-better-subagents-[^/\\]+\.tgz$/.test(path)), ...sdk]);
+    verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts");
+  } else {
+    if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
+    const manifest = join(install, "node_modules/pi-better-harness/package.json");
+    const harness = JSON.parse(readFileSync(manifest));
+    const installed = createRequire(manifest);
+    if (registry) assert.equal(harness.version, process.argv[3]);
+    console.log("Installed Harness", harness.version, "as", username, homedir, "on", release(), "from", candidates);
+    for (const name of ["pi-better-subagents", "pi-better-background-tasks", "pi-better-server"]) {
+      const dependency = JSON.parse(readFileSync(installed.resolve(name + "/package.json")));
+      assert.equal(dependency.version, harness.dependencies[name]);
+      console.log(name, dependency.version);
+    }
+    if (sandboxBaseline) {
+      const pi = JSON.parse(readFileSync(join(install, "node_modules/@earendil-works/pi-coding-agent/package.json")));
+      console.log("Host Node", process.version, process.arch, "Pi", pi.version);
+      verify(install);
+    } else {
+      if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
+      verify(install);
+      if (defaultCache) {
+        assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache");
+        verify(install, "fallback");
+        assert.equal(existsSync(join(approvedCache, "releases")), false);
+        verify(install, "switch-cache");
+        assert.ok(readdirSync(join(approvedCache, "releases")).length, "cold start did not populate the override cache");
+      }
+      const reinstall = join(packages, "clean reinstall");
+      mkdirSync(reinstall);
+      npmRun(reinstall, ["install", ...candidates, ...sdk]);
+      verify(reinstall, "offline");
 
-  const upgrade = join(root, "registry upgrade");
-  mkdirSync(upgrade);
-  npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
-  npmRun(upgrade, ["install", ...candidates]);
-  verify(upgrade, true);
+      const upgrade = join(packages, "registry upgrade");
+      mkdirSync(upgrade);
+      npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
+      npmRun(upgrade, ["install", ...candidates]);
+      verify(upgrade, "offline");
+    }
+  }
 } catch (error) {
   console.error("Installed-package acceptance failed", error);
   throw error;
 } finally {
   // The service releases its logs and SQLite handles after the idle timeout.
   rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 });
+  if (packages !== root) rmSync(packages, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 });
 }

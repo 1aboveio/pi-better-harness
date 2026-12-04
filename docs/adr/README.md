@@ -17,6 +17,7 @@ When a worker parks on a Background task, the Background policy determines when 
 
 | Subject | Decision and scope |
 | --- | --- |
+| Windows sandbox | [Harness 0035 · Confined tools in WSL 2](0035-windows-sandbox-wsl.md) records the selected backend, required permissions and Windows Server feasibility evidence. [0034 · Native restricted-token spike](0034-windows-sandbox-native-spike.md) records the earlier pipe limitation. |
 | Remote commands | [Harness 0001 · Synchronous SSH commands](0001-pi-better-ssh-sync-remote-bash.md) and [0002 · Shared SSH protocol](0002-ssh-core-shared-package.md) define the separate command and durable-job entry points and their common transport. |
 | Failure evidence | [Harness 0006 · Failure observations](0006-shared-failure-observations.md) defines incidents, dispositions and recovery evidence. [0012 · Permission reports](0012-actionable-permission-blockers.md) defines how an agent reports a failed operation. Its amendment removed automatic Goal holds. |
 | Settings | [Harness 0013 · Settings contributions](0013-harness-settings-and-next-prompt-suggestions.md) defines package-owned controls and records the deferral of prompt suggestions. [0014 · Global defaults](0014-global-harness-defaults.md) governs persistence. |

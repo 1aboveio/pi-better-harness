@@ -13,10 +13,18 @@ const root = process.argv[2], install = process.cwd();
 const harness = join(install, "node_modules/pi-better-harness");
 const agent = join(root, "agent"), workspace = join(root, "project"), session = join(root, "foreground.jsonl");
 const recovering = process.argv.includes("--recover");
+const switchingCache = process.argv.includes("--switch-cache");
+const checkFallback = process.argv.includes("--check-fallback");
 mkdirSync(agent, { recursive: true }); mkdirSync(workspace, { recursive: true });
 const { defaultSandboxPermissions } = await import(pathToFileURL(join(harness, "node_modules/pi-better-sandbox/permissions.ts")));
 const permissions = defaultSandboxPermissions();
-if (!recovering) writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { sandboxPermissions: { version: 1, permissions } } }));
+const sandboxBaselineRun = process.argv.includes("--sandbox-baseline");
+function savePermissions() {
+  const settings = { piBetterHarness: { sandboxPermissions: { version: 1, permissions } } };
+  if (sandboxBaselineRun) settings.shellPath = join(process.env.ProgramFiles, "PiWinVM/git/bin/bash.exe");
+  writeFileSync(join(agent, "settings.json"), JSON.stringify(settings));
+}
+if (!recovering) savePermissions();
 const model = await startContinuationModel(workspace);
 writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(model.baseUrl)));
 const sdk = join(install, "node_modules/@earendil-works/pi-coding-agent");
@@ -27,7 +35,7 @@ const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DAEMON_IDLE_
   PI_SKIP_VERSION_CHECK: "1", PATH: [join(install, "node_modules/.bin"), dirname(process.execPath), process.env.PATH].join(delimiter) };
 // The production runtime idle deadline also bounds worker startup acknowledgments.
 delete env.PI_SERVER_RUNTIME_IDLE_MS;
-if (recovering) env.PI_OFFLINE = "1";
+if (recovering && !switchingCache) env.PI_OFFLINE = "1";
 else delete env.PI_OFFLINE;
 async function call(name, args, gitBash = false) {
   const message = gitBash ? "spawn one subagent and report its run id" : name + " " + randomUUID();
@@ -44,7 +52,9 @@ async function call(name, args, gitBash = false) {
   }
   const argsForCli = bash ? ["--noprofile", "--norc", "-c", 'exec pi "$@"', "pi", ...argv] : [cli, ...argv];
   const child = execute(binary, argsForCli, {
-    env, cwd: workspace, windowsHide: true, timeout: gitBash ? 420000 : 120000, maxBuffer: 8 * 1024 * 1024,
+    env, cwd: workspace, windowsHide: true,
+    timeout: gitBash || (sandboxBaselineRun && name === "bg_task_spawn") ? 420000 : 120000,
+    maxBuffer: 8 * 1024 * 1024,
   });
   child.child.stdin.end();
   const { stdout, stderr } = await child.catch(error => {
@@ -68,19 +78,109 @@ async function recover(name, args, text) {
   const deadline = Date.now() + 45000;
   do {
     const event = await call(name, args);
-    assert.ok(!event.isError, output(event));
     const body = output(event);
+    if (sandboxBaselineRun && event.isError && name === "subagent_result" &&
+        body.includes("runtime-unhealthy: read worker unresponsive; watchdog deadline exceeded")) {
+      await delay(500);
+      continue;
+    }
+    assert.ok(!event.isError, body);
     if (name === "subagent_result") assert.doesNotMatch(body, /Outcome r\d+: failed| · failed · /i);
     if (body.includes(text) && (name !== "subagent_result" || /Outcome r\d+: complete| · completed · /i.test(body))) return;
     await delay(500);
   } while (Date.now() < deadline);
   throw new Error(name + " did not return " + text);
 }
+async function sandboxBaseline() {
+  assert.equal(process.platform, "win32");
+  const token = randomUUID();
+  const foreground = join(workspace, "foreground marker.txt");
+  const shell = "printf allowed > shell-marker.txt";
+  const shellMarker = join(workspace, "shell-marker.txt");
+  const bgMarker = join(workspace, "background marker.txt");
+  const deniedBgMarker = join(workspace, "refused background marker.txt");
+  const bg = marker => ({ shell: false, argv: [process.execPath, "-e",
+    `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran"); console.log("${token}")`] });
+  const worker = { model: "test/model", tools: "read", callback: false };
+  const deniedPrompt = "Required worker " + token;
+  function refusal(event, remedy) {
+    assert.match(output(event), /unsupported on win32/i);
+    assert.match(output(event), remedy);
+    assert.ok(!event.result.details?.launched && !event.result.details?.id && !event.result.details?.runId, output(event));
+  }
+
+  permissions.main.enabled = true;
+  savePermissions();
+  refusal(await call("write", { path: foreground, content: "denied" }), /\/harness-settings sandbox/);
+  refusal(await call("bash", { command: shell }), /\/harness-settings sandbox/);
+  assert.ok(!existsSync(foreground) && !existsSync(shellMarker));
+
+  permissions.main.enabled = false;
+  permissions.background.enabled = true;
+  savePermissions();
+  refusal(await call("bg_task_spawn", bg(deniedBgMarker)), /\/harness-settings sandbox/);
+  refusal(await call("subagent_spawn", { ...worker, prompt: deniedPrompt, sandbox: true }), /sandbox:\s*false/i);
+  permissions.subagents.enabled = true;
+  savePermissions();
+  refusal(await call("subagent_spawn", { ...worker, prompt: deniedPrompt }), /Subagents.*\/harness-settings sandbox/i);
+  assert.ok(!existsSync(deniedBgMarker) && !existsSync(join(workspace, "request-" + hash(deniedPrompt) + ".json")));
+
+  permissions.background.enabled = false;
+  permissions.subagents.enabled = false;
+  savePermissions();
+  assert.ok(!(await call("write", { path: foreground, content: "allowed" })).isError);
+  assert.ok(!(await call("bash", { command: shell })).isError);
+  assert.equal(readFileSync(foreground, "utf8"), "allowed");
+  assert.equal(readFileSync(shellMarker, "utf8"), "allowed");
+  const started = await call("bg_task_spawn", bg(bgMarker));
+  assert.ok(!started.isError && started.result.details?.id, output(started));
+  await recover("bg_task_log", { id: started.result.details.id }, token);
+  assert.equal(readFileSync(bgMarker, "utf8"), "ran");
+  const prompt = "Allowed worker " + token;
+  control(prompt, { answer: token });
+  const evidence = "background marker.txt";
+  writeFileSync(join(workspace, "tool-call-" + hash(prompt) + ".json"), JSON.stringify({
+    name: "report_assignment_result", arguments: { status: "complete", reason: token, evidence: [{ path: evidence, explanation: token }] },
+  }));
+  const launched = await call("subagent_spawn", { ...worker, prompt, sandbox: false });
+  assert.ok(!launched.isError && launched.result.details?.runId, output(launched));
+  await recover("subagent_result", { id: launched.result.details.runId, all: true }, token);
+  assert.ok(existsSync(join(workspace, "request-" + hash(prompt) + ".json")));
+  assert.ok(!existsSync(deniedBgMarker));
+  assert.ok(!existsSync(join(workspace, "request-" + hash(deniedPrompt) + ".json")));
+  console.log("Passed installed Windows unavailable-backend baseline (Main, Subagents, Background tasks).");
+}
+
 try {
-  if (recovering) {
+  if (!sandboxBaselineRun && (!recovering || switchingCache || checkFallback)) {
+    let instance;
+    for (const name of ["pi-better-subagents", "pi-better-background-tasks"]) {
+      if (checkFallback && instance) {
+        const owner = join(agent, "server", "daemon-owner");
+        const deadline = Date.now() + 60000;
+        while (existsSync(owner) && Date.now() < deadline) await delay(500);
+        assert.ok(!existsSync(owner), "expected a second cold start");
+      }
+      const cli = join(install, "node_modules", name, "runtime-client/src/runtime/status-cli.mjs");
+      const status = await execute(process.execPath, [cli], { cwd: workspace, env, windowsHide: true, timeout: 420000 })
+        .catch(error => { console.error(name, error.stderr); throw error; });
+      const identity = JSON.parse(status.stdout);
+      assert.equal(identity.agentDir, agent);
+      assert.ok(identity.instanceId);
+      if (checkFallback) {
+        const message = "PI_SERVER_RUNTIME_ROOT was unavailable. Using runtime cache " + join(env.LOCALAPPDATA, "PiBetter", "managed-runtime");
+        assert.equal(status.stderr.includes(message), !instance, status.stderr);
+      } else if (instance) assert.equal(identity.instanceId, instance);
+      instance = identity.instanceId;
+      console.log(name, "runtime status", status.stdout.slice(0, 500));
+    }
+  }
+  if (sandboxBaselineRun) {
+    await sandboxBaseline();
+  } else if (recovering) {
     const { runId, result } = JSON.parse(readFileSync(join(root, "receipt.json"), "utf8"));
     await recover("subagent_result", { id: runId, all: true }, result);
-    console.log("Recovered", runId, "after npm installation using the offline runtime.");
+    console.log("Recovered", runId, switchingCache ? "after switching caches." : "using the offline runtime.");
   } else {
     const id = randomUUID(), prompt = "Return " + id, result = "Recovered " + id;
     const evidence = `result-${id}.txt`;

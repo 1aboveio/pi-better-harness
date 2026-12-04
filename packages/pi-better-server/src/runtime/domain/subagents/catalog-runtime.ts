@@ -172,16 +172,16 @@ export async function loadSharedLaunchSnapshot(host: CatalogHost): Promise<Catal
     finally { remote.close(); }
 }
 
-export async function readConsoleCatalog(host: CatalogHost) {
-    const remote = await openSharedCatalog(host.cwd,host.userRoot,"console",host.projectTrusted,undefined,undefined,true);
+export async function readConsoleCatalog(host: CatalogHost, direct = false) {
+    const remote = direct ? undefined : await openSharedCatalog(host.cwd,host.userRoot,"console",host.projectTrusted,undefined,undefined,true);
     try {
-        const snapshot = await remote.get(host.getSessionSettings?.() ?? host.sessionSettings);
+        const snapshot = remote ? await remote.get(host.getSessionSettings?.() ?? host.sessionSettings) : loadLaunchSnapshot(host);
         return [...snapshot.roles.values(), ...snapshot.agents.values()].map(entry => ({
             ...inspectCatalog(snapshot, entry.id), name:entry.id, source:entry.kind === "role" ? "Roles" : "Named Agents",
             sessionSettings:snapshot.sessionSettings?.[entry.id], savedSettings:snapshot.savedSettings?.[entry.id],
             preferenceSources:snapshot.preferenceSources?.[entry.id],
         }));
-    } finally { remote.close(); }
+    } finally { remote?.close(); }
 }
 
 export function createLaunchEnricher(pi?: unknown): LaunchEnricher {

@@ -207,3 +207,31 @@ reason. See the [projection contract](https://github.com/1aboveio/pi-better-harn
 - Repository: https://github.com/1aboveio/pi-better-harness
 - Detailed notes: https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md
 - License: https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE
+
+### Select an execution mode
+
+Open `/harness-settings` and go to **Agents → Delegation → Execution mode**.
+Press Enter or Space to cycle through `managed`, `direct` and `auto`.
+The default, `auto`, tries the managed runtime for each launch. If the runtime
+is unavailable before submission, eligible tasks run directly in the foreground.
+The launch receipt reports the fallback. Permission refusals, cancellation and
+missing receipts after submission never trigger another launch. Workflow
+assignments, nested delegation and saved-session continuation require managed execution.
+The menu saves your choice immediately in `piBetterHarness.subagents.executionMode`
+and applies it to new launches. Managed work
+keeps its original owner and can still be inspected by run ID. In auto mode,
+`subagent_list` shows the backend used by the last launch; pass `source: "managed"`
+or `source: "direct"` to list runs from a specific backend.
+
+Direct runs use the foreground's Pi installation, role catalog, model and
+tool settings, preflight checks and sandbox permissions. Use `agents_catalog`,
+`subagent_spawn`, `subagent_spawn_batch`, `subagent_list`, `subagent_output`,
+`subagent_result` and `subagent_stop` in the launching session. A launch
+receipt identifies an attempt. Its exit and output determine its result.
+Leave the foreground open for asynchronous work and completion callbacks.
+Reloading, switching sessions and quitting stop Direct workers. Direct
+execution requires private temporary storage. A forced exit can leave private
+files in the OS temporary directory. Managed execution is required for saved
+conversation continuation, worker waits, durable workflow outcomes and
+cross-session supervision. Managed admission failures never change the mode.
+

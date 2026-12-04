@@ -24,6 +24,7 @@
  */
 
 import { randomBytes } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
@@ -36,6 +37,9 @@ import type { LaunchRecipe, RunMeta } from "./registry.ts";
  * they never touch the machine's real `~/.pi/agent/subagents`.
  */
 const DURABLE_ROOT_ENV = "PI_SUBAGENT_DURABLE_DIR";
+
+/** Binds a foreground launch, including its asynchronous finalizer, to its private registry. */
+export const directStorage = new AsyncLocalStorage<string>();
 
 const ARCHIVE_VERSION = 1;
 /**
@@ -74,6 +78,8 @@ function isSafeRunId(id: unknown): id is string {
  * agent directory (and every test) sees the same value the launcher used.
  */
 export function durableSubagentRoot(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
+    const direct = directStorage.getStore();
+    if (direct) return join(direct, "state");
     const override = env[DURABLE_ROOT_ENV]?.trim();
     if (override) {
         if (!isAbsolute(override)) throw new Error(`${DURABLE_ROOT_ENV} must be an absolute path.`);

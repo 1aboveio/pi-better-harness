@@ -34,6 +34,8 @@ import { parseRunForLifecycle } from "./parse.domain.mjs";
 import { effectiveStatus, launchAttemptInProgress, purgeAbandonedLaunch, readMeta, writeMeta, } from "./registry.domain.mjs";
 import { stopWindowsProcess } from "./shared-windows-native.mjs";
 import { killProcessTree } from "./spawn.domain.mjs";
+import { directStorage } from "./session-store.domain.mjs";
+import { stopDirectChild } from "./direct-owner.domain.mjs";
 /** Recorded process group for related-work signals (ADR 0002). */
 export function relatedProcessGroupId(meta) {
     const pgid = meta.pgid ?? meta.pid;
@@ -178,6 +180,10 @@ export function stopRun(id, deps = {}) {
     const probe = deps.probe ?? realProcessProbe;
     const now = typeof deps.now === "function" ? deps.now() : Date.now();
     const status = effectiveStatus(meta);
+    if (directStorage.getStore() && isStoppableStatus(meta.status)) {
+        stopDirectChild(id);
+        return recordStopped(meta, now);
+    }
     if (status === "running") {
         // Supervised path: same process-group kill + killed write as before.
         // Prefer recorded pgid so running and orphaned share one target rule.

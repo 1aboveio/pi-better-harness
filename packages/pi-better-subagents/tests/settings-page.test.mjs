@@ -89,7 +89,7 @@ function harness({ openAgents = true, skills, height, discovered = [] } = {}) {
 }
 
 const LABELS = [
-    "Delegation mode", "Concurrent subagents", "Git workspace", "Run timeout", "Tool-wait alert", "No-progress alert",
+    "Delegation mode", "Concurrent subagents", "Git workspace", "Execution mode", "Run timeout", "Tool-wait alert", "No-progress alert",
     "Skill exposure", "Selected skills", "Agent catalog", "Reset to defaults",
 ];
 

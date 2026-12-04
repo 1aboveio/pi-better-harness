@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { EventEmitter } from "node:events";
-import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Socket } from "node:net";
@@ -24,11 +24,13 @@ test("Background history queries observe work completed between shared active re
   });
   const socket = Object.assign(new EventEmitter(), { destroyed: false, writableLength: 0, write: (_line: string): boolean => true });
   const client = executor.connect(socket as unknown as Socket);
-  const scope = { background: true, backgroundHistory: true, cwd: root, sessionId: "parent" };
-  const read = async () => {
+  const alias = join(root, "workspace-link");
+  symlinkSync(realpathSync(root), alias, "dir");
+  const scope = { background: true, backgroundHistory: true, cwd: alias, sessionId: "parent" };
+  const read = async (page = {}) => {
     const deadline = Date.now() + 10000;
     for (;;) {
-      const snapshot = JSON.parse((await client.handle({ type: "runtime_get_snapshot", scope })).json);
+      const snapshot = JSON.parse((await client.handle({ type: "runtime_get_snapshot", scope: { ...scope, ...page } })).json);
       if (snapshot.status !== "rebuilding") return snapshot;
       assert.ok(Date.now() < deadline, "history index did not recover");
       await delay(20);
@@ -37,7 +39,7 @@ test("Background history queries observe work completed between shared active re
   try {
     await read(); await delay(200);
     assert.equal((await read()).rows.length, 0);
-    const owner = { kind: "parent-session", sessionId: "parent", workspace: root };
+    const owner = { kind: "parent-session", sessionId: "parent", workspace: realpathSync(root) };
     writer.registerOperation({ operationId: "history-op", taskId: "bgs_00000000000000000000", launchToken: "history-token",
       owner, observer: { kind: "local-supervisor", version: "1" } });
     writer.recordTerminalOutcome({ operationId: "history-op", eventId: "history-complete", owner,
@@ -59,6 +61,27 @@ test("Background history queries observe work completed between shared active re
     const afterWait = JSON.parse((await client.handle({ type: "runtime_get_metrics" })).json).background.history;
     assert.equal(afterWait.inventories, beforeWait.inventories, "a dependent wait updates history without restarting its baseline");
     assert.ok(afterWait.incrementalBatches > beforeWait.incrementalBatches);
+    const other = join(root, "other");
+    mkdirSync(other);
+    for (const [i, workspace] of [owner.workspace, realpathSync(other)].entries()) {
+      const operationId = `history-extra-${i}`, recipient = { ...owner, workspace };
+      writer.registerOperation({ operationId, taskId: `bgs_${String(i + 1).padStart(20, "0")}`, launchToken: operationId,
+        owner: recipient, observer: { kind: "local-supervisor", version: "1" } });
+      writer.recordTerminalOutcome({ operationId, eventId: operationId, owner: recipient,
+        outcome: "succeeded", evidence: [{ kind: "terminal-record", ref: operationId }] });
+    }
+    const first = await read({ limit: 1 });
+    assert.ok(first.nextCursor);
+    const options = { origin: { cwd: alias, sessionId: "parent" }, limit: 1 };
+    const cursor = formatList(options, first.backgroundIndex).match(/nextCursor=(\S+)/)?.[1];
+    assert.ok(cursor);
+    assert.equal((await read({ limit: 1, cursor })).rows.length, 1);
+    unlinkSync(alias); symlinkSync(other, alias);
+    const moved = await read({ limit: 1, cursor });
+    assert.notEqual(moved.backgroundIndex.page.resource, first.backgroundIndex.page.resource);
+    assert.deepEqual(moved.rows.map((row: any) => row.meta.operationId), ["history-extra-1"]);
+    assert.equal(moved.backgroundIndex.page.before, 0);
+    assert.match(formatList({ ...options, cursor }, moved.backgroundIndex), /stale-cursor/);
   } finally {
     client.close(); await executor.close(); writer.close(); rmSync(root, { recursive: true, force: true });
   }
@@ -89,6 +112,38 @@ test("Background fences replaced or removed coordinator connections", () => {
     observation.refresh();
     assert.equal(observation.status, "ready");
   } finally { observation.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const unrelated of [1, 16]) test(`one task change with ${unrelated} unrelated workspaces skips alias resolution`, async () => {
+  const root = mkdtempSync("/tmp/background-alias-");
+  const writer = openStore({ path: join(root, "operation-coordinator.sqlite") });
+  const observation = new BackgroundObservation(root);
+  try {
+    const healthy = { cwd: realpathSync(root), sessionId: "healthy" };
+    const alias = join(root, "alias"), broken = { cwd: alias, sessionId: "broken" };
+    symlinkSync(healthy.cwd, alias);
+    observation.read(healthy);
+    observation.retain(healthy);
+    observation.retain(broken);
+    for (let i = 0; i < unrelated; i++) {
+      const cwd = join(root, String(i)); mkdirSync(cwd);
+      observation.read({ cwd, sessionId: String(i) });
+    }
+    unlinkSync(alias); symlinkSync(alias, alias);
+    const owner = { kind: "parent-session", workspace: healthy.cwd, sessionId: healthy.sessionId };
+    writer.registerOperation({ owner, operationId: "one", taskId: "bgs_00000000000000000001", launchToken: "one", observer: { kind: "local-supervisor", version: "1" } });
+    const before = observation.metrics.workspaceResolutions;
+    observation.refresh({ pollLegacy: false });
+    assert.equal(observation.metrics.workspaceResolutions, before);
+    observation.refresh({ pollLegacy: true });
+    assert.equal(observation.metrics.workspaceResolutions - before, 2, "only retained workspace bindings are polled");
+    assert.match(observation.workspaceIssue(broken, true) ?? "", /ELOOP/);
+    assert.equal(observation.status, "ready");
+    assert.ok(observation.read(healthy).some(row => row.operationId === "one"));
+    unlinkSync(alias); symlinkSync(healthy.cwd, alias);
+    observation.refresh();
+    assert.equal(observation.workspaceIssue(broken, true), undefined);
+  } finally { await observation.close(); writer.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
 test("one-shot Background origins have a fixed retained-scope budget", () => {

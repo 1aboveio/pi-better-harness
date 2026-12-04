@@ -144,7 +144,7 @@ export class BackgroundObservation {
       } catch (error) { this.status = "degraded"; this.reason = String(error); return []; }
     });
   }
-  readonly metrics = { runnerSnapshots: 0, activeQueries: 0, historyQueries: 0, inputStats: 0, dependencyQueries: 0, projectionHits: 0,
+  readonly metrics = { runnerSnapshots: 0, activeQueries: 0, historyQueries: 0, inputStats: 0, dependencyQueries: 0, projectionHits: 0, workspaceResolutions: 0,
     repairEntries: 0, exactHints: 0, journalEntities: 0, overflows: 0, activeRows: 0, exactOperationQueries: 0,
     sourceWork: { active: { stats: 0, waits: 0, snapshots: 0 }, repair: { stats: 0, waits: 0, snapshots: 0 }, history: { stats: 0, waits: 0, snapshots: 0 } } };
   private schedule() {
@@ -371,7 +371,7 @@ export class BackgroundObservation {
       const resolved = new Map<string, ReturnType<typeof this.resolveWorkspace>>();
       for (const [key, retained] of this.legacy) {
         let entry = retained;
-        if (pollLegacy) {
+        if (pollLegacy && entry.references > 0) {
           const cwd = entry.origin.cwd;
           const target = resolved.get(cwd) ?? this.resolveWorkspace(cwd);
           resolved.set(cwd, target);
@@ -658,6 +658,7 @@ export class BackgroundObservation {
   }
   // Legacy registry keys retain the session's spelling. Managed owners use the physical workspace.
   private resolveWorkspace(cwd: string): {path: string; issue?: string} {
+    this.metrics.workspaceResolutions++;
     try { return {path: realpathSync(cwd)}; }
     catch (error) {
       if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return {path: cwd};

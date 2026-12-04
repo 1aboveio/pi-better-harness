@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
-import { closeSync, openSync, readFileSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { checkWindowsContents, checkWindowsFile } from "./windows-directory.ts";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 import { createRequire } from "node:module";
-import { connectRuntimeSocket as connect } from "./windows-native.ts";
+import { connectRuntimeSocket as connect, windowsSystemRoot } from "./windows-native.ts";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -39,6 +40,16 @@ export interface RuntimeOptions {
   offline?: boolean;
 }
 
+function reportWindowsRuntimeRoot(root: string, preferred?: string) {
+  const fallback = preferred && preferred.toLowerCase() !== root.toLowerCase();
+  // Both standalone clients may finish the same cold start concurrently.
+  try { closeSync(openSync(join(root, fallback ? ".fallback-reported" : ".location-reported"), "wx", 0o600)); }
+  catch { return; }
+  process.stderr.write(fallback
+    ? `Pi: PI_SERVER_RUNTIME_ROOT was unavailable. Using runtime cache ${root}\n`
+    : `Pi: Using runtime cache ${root}\n`);
+}
+
 type Startup = { worker: Worker; waiters: number };
 const startupKey = Symbol.for("pi-better-runtime.foreground-starts.v1");
 const starts = (globalThis as typeof globalThis & { [startupKey]?: Map<string, Startup> })[startupKey] ??= new Map<string, Startup>();
@@ -54,10 +65,15 @@ export async function ensureRuntimeInBackground({ agentDir, serverDir = process.
   const pin = await readFile(new URL(`../../artifacts/${platform}.json`, import.meta.url), { encoding: "utf8", signal: deadline });
   deadline?.throwIfAborted();
   const offline = process.env.PI_OFFLINE === "1";
-  const key = JSON.stringify([agentDir, pin, offline]);
+  const windowsEnv = process.platform === "win32" ? { SystemRoot: windowsSystemRoot(), LOCALAPPDATA: process.env.LOCALAPPDATA ?? "",
+    PI_SERVER_RUNTIME_ROOT: process.env.PI_SERVER_RUNTIME_ROOT ?? "" } : undefined;
+  const key = JSON.stringify([agentDir, pin, offline, windowsEnv]);
   let start = starts.get(key);
   if (!start) {
     const worker = new Worker(new URL("./startup-worker.mjs", import.meta.url), {
+      // Windows workers have case-sensitive environment copies. Git Bash can
+      // supply SYSTEMROOT while the native DLL and tar loaders use SystemRoot.
+      ...(windowsEnv ? { env: { ...process.env, ...windowsEnv } } : {}),
       execArgv: [], workerData: { client: import.meta.url, options: { agentDir, serverDir, offline, timeoutMs: 120000 } },
     });
     worker.setMaxListeners(0);
@@ -143,10 +159,15 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   const recovered = await waitForRuntimeOwner(root.serverDir, query, timeoutMs, options.signal);
   if (recovered !== undefined) return recovered;
   let runtime;
-  try { runtime = await stageLocalRuntime({ artifact, installRoot: options.installRoot ?? join(root.agentDir, "managed-runtime"), signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
-  catch (error) { throw new Error(`runtime-unavailable: ${String(error)}. Connect to the network to cache the pinned runtime, or repair the reported corrupt cache; no fallback manager was started.`); }
+  try { runtime = await stageLocalRuntime({ artifact, agentDir: root.agentDir, installRoot: options.installRoot, signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
+  catch (error) {
+    const guidance = error instanceof Error && error.message.startsWith("permission:") ? "" : " Connect to the network to cache the pinned runtime, or repair the reported corrupt cache.";
+    throw new Error(`runtime-unavailable: ${String(error)}.${guidance} No fallback manager was started.`, { cause: error });
+  }
   options.signal?.throwIfAborted();
-  const fd = openSync(join(root.serverDir, "daemon.log"), "a", 0o600);
+  const logPath = join(root.serverDir, "daemon.log");
+  if (process.platform === "win32" && lstatSync(logPath, { throwIfNoEntry: false })) checkWindowsFile(logPath);
+  const fd = openSync(logPath, "a", 0o600);
   try {
     const env = { ...process.env, PI_SERVER_DIR: root.serverDir, PI_CODING_AGENT_DIR: root.agentDir, PI_SERVER_AGENT: "pi" };
     for (const key of ["NODE_OPTIONS", "PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT"]) delete (env as NodeJS.ProcessEnv)[key];
@@ -156,7 +177,11 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     options.signal?.throwIfAborted();
-    try { return await query(); }
+    try {
+      const status = await query();
+      if (process.platform === "win32") reportWindowsRuntimeRoot(runtime.installRoot, options.installRoot ?? process.env.PI_SERVER_RUNTIME_ROOT);
+      return status;
+    }
     catch (error) { if (!["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
     await delay(50, undefined, { signal: options.signal });
   }
@@ -168,6 +193,7 @@ export async function waitForRuntimeOwner(serverDir: string, query: () => Promis
   // A draining owner can outlive its listening socket. Wait for it rather than
   // treating the handoff window as failure or starting a competing writer.
   const ownerDeadline = Date.now() + timeoutMs;
+  if (process.platform === "win32") checkWindowsContents(serverDir, ["daemon-owner"]);
   let backoff = 100;
   for (;;) {
     const owner = inspectDaemonOwner(serverDir);

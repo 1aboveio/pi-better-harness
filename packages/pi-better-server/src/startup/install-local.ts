@@ -15,7 +15,7 @@ export async function installLocalServer(packageDir: string, agentDir: string): 
     ? registration.defaultServerDir : join(selectedAgent, "server")));
   const platform = `${process.platform}-${process.arch}` as RuntimePlatform;
   const artifact = createServerArtifact({ packageDir, platform });
-  const runtime = await stageLocalRuntime({ artifact, installRoot: join(root.agentDir, "managed-runtime") });
+  const runtime = await stageLocalRuntime({ artifact, agentDir: root.agentDir });
   // The coordinator and successor must survive replacement of the npm package.
   const { stdout } = await promisify(execFile)(runtime.node, [runtime.entrypoint, "activate", "--installed", "--agent", "pi",
     "--runtime", runtime.manifestPath, "--agent-dir", root.agentDir, "--server-dir", root.serverDir, "--operation-id", randomUUID()]);

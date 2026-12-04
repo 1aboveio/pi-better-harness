@@ -26,6 +26,7 @@ function loadWindowsApi() {
   const kernel = ffi.load(join(system, "kernel32.dll"));
   const security = ffi.load(join(system, "advapi32.dll"));
   return {
+    ffi, kernel, security,
     openProcess: kernel.func("void *OpenProcess(uint32_t access, int inherit, uint32_t pid)"),
     terminate: kernel.func("int TerminateProcess(void *process, uint32_t code)"),
     createJob: kernel.func("void *CreateJobObjectW(void *attributes, void *name)"),
@@ -56,7 +57,8 @@ function loadWindowsApi() {
 }
 
 let windows: ReturnType<typeof loadWindowsApi> | undefined;
-function api() { return windows ??= loadWindowsApi(); }
+export function windowsApi(): ReturnType<typeof loadWindowsApi> { return windows ??= loadWindowsApi(); }
+const api = windowsApi;
 
 function creationTime(handle: bigint): string | undefined {
   const created = Buffer.alloc(8);
@@ -106,7 +108,7 @@ export function ownWindowsWorkerTree(): void {
   } finally { if (!workerJob) os.close(job); }
 }
 
-function sidString(pointer: bigint): string {
+export function sidString(pointer: bigint): string {
   const text = Buffer.alloc(8);
   const os = api();
   if (!pointer || !os.sidString(pointer, text)) throw new Error("Cannot read Windows security identifier");
@@ -115,7 +117,7 @@ function sidString(pointer: bigint): string {
 }
 
 let currentUserSid: string | undefined;
-function userSid(): string {
+export function userSid(): string {
   if (currentUserSid) return currentUserSid;
   const os = api(), token = Buffer.alloc(8), user = Buffer.alloc(256);
   if (!os.openProcessToken(os.self(), 8 /* TOKEN_QUERY */, token)) throw new Error("Cannot read Windows process token");

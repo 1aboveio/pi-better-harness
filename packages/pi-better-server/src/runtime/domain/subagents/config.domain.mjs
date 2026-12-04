@@ -20,6 +20,10 @@ import { isDelegationMode } from "./delegation.domain.mjs";
 import { normalizeSkillExposure } from "./skills.domain.mjs";
 import { validatedTimingMinutes } from "./timing.domain.mjs";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.domain.mjs";
+export const EXECUTION_MODES = ["managed", "direct", "auto"];
+export function isExecutionMode(value) {
+    return EXECUTION_MODES.some(mode => mode === value);
+}
 /** Concurrency cap when config.json sets none. */
 export const DEFAULT_MAX_CONCURRENT = 6;
 export function isConcurrencyCap(value) {
@@ -121,6 +125,13 @@ export function writeDelegationMode(mode, path = configPath()) {
     if (!isDelegationMode(mode))
         throw new Error(`Invalid delegation mode: ${String(mode)}`);
     writeConfigSettings({ delegationMode: mode }, path);
+}
+export function executionMode() {
+    const mode = loadConfig().executionMode;
+    return isExecutionMode(mode) ? mode : "auto";
+}
+export function writeExecutionMode(mode) {
+    writeConfigSettings({ executionMode: mode }, configPath());
 }
 /** Save human-facing defaults together, preserving unrelated configuration. */
 export function writeSubagentSettings(settings, path = configPath()) {

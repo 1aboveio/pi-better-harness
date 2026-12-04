@@ -21,7 +21,7 @@ import { admitDaemonStartup, startupIntentFromEnv } from "./startup/admission.ts
 import type { IdleSessionsLease, UpgradeRequest } from "./startup/managed-types.ts";
 import { HostedSession } from "./hosted-session.ts";
 import { readLifecycleConfig, type LifecycleConfig } from "./lifecycle-config.ts";
-import { runtimeRoot } from "./runtime/root.ts";
+import { runtimeRoot, verifyWindowsRuntimeState } from "./runtime/root.ts";
 import { startTaskExpiry } from "./runtime/task-expiry.ts";
 import { RuntimeCancellation } from "./runtime/cancellation.ts";
 import { RuntimeResultSupervision } from "./runtime/result-supervision.ts";
@@ -75,7 +75,10 @@ function socketIsLive(path: string): Promise<boolean> {
 }
 
 export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> {
-  const serverDir = runtimeRoot(getAgentDir(), canonicalStateDir(options.serverDir ?? defaultServerDir())).serverDir;
+  const requested = options.serverDir ?? defaultServerDir();
+  const root = runtimeRoot(getAgentDir(), process.platform === "win32" ? requested : canonicalStateDir(requested));
+  const { serverDir } = root;
+  if (process.platform === "win32") verifyWindowsRuntimeState(root);
   const socketPath = socketPathFor(serverDir);
   const log = options.log ?? (() => undefined);
   ensureServerDir(serverDir);

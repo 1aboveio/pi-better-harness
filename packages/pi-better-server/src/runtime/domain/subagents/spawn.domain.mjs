@@ -10,6 +10,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 let posixPi;
 /** The active SDK owns its Windows npm bin. POSIX launchers keep their own interpreter. */
 export function childRuntimeCommand(directory, args, getPackageDir) {
@@ -47,8 +48,9 @@ export function spawnDetached(args) {
     const outFd = openSync(args.logPath, "w");
     let proc;
     try {
-        proc = spawn(args.file, args.fileArgs, {
-            stdio: ["ignore", outFd, outFd],
+        const direct = args.foregroundOwned;
+        proc = spawn(direct ? process.execPath : args.file, direct ? [fileURLToPath(new URL("./direct-worker.mjs", import.meta.url)), args.file, ...args.fileArgs] : args.fileArgs, {
+            stdio: direct ? ["ignore", outFd, outFd, "ipc"] : ["ignore", outFd, outFd],
             cwd: args.cwd,
             detached: true,
             windowsHide: true,
@@ -62,7 +64,14 @@ export function spawnDetached(args) {
     // so an async spawn failure (ENOENT / EMFILE / EAGAIN) can never surface as
     // an uncaught exception that takes the foreground pi down.
     const exit = new Promise((resolve) => {
-        proc.on("close", (code) => resolve(code));
+        let workerExit = null;
+        if (args.foregroundOwned)
+            proc.once("message", message => {
+                const code = message?.exitCode;
+                if (typeof code === "number" && Number.isInteger(code))
+                    workerExit = code;
+            });
+        proc.on(args.foregroundOwned ? "exit" : "close", (code) => resolve(args.foregroundOwned ? workerExit ?? 1 : code));
         proc.on("error", () => resolve(1));
     });
     if (!proc.pid) {
@@ -74,6 +83,11 @@ export function spawnDetached(args) {
     }
     const pid = proc.pid;
     proc.unref();
+    if (args.foregroundOwned) {
+        proc.channel?.unref();
+        return { pid, exit, stopOwnedChild: () => { if (proc.connected)
+                proc.disconnect(); } };
+    }
     return { pid, exit, ...(process.platform === "win32" ? { stopOwnedChild: () => { proc.kill("SIGKILL"); } } : {}) };
 }
 /** Kill an entire process group via negative-PID signal; fall back to the PID. */
