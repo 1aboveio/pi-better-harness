@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release, userInfo } from "node:os";
@@ -11,6 +12,7 @@ const { homedir, username } = userInfo();
 assert.ok(["pi product test", "piwintest"].includes(username.toLowerCase()), "Expected a disposable ordinary test account");
 assert.doesNotMatch(execFileSync("whoami.exe", ["/groups", "/fo", "csv"], { encoding: "utf8" }), /S-1-5-32-544/);
 const registry = process.argv[2] === "--registry";
+const sandboxBaseline = process.argv.includes("--sandbox-baseline");
 let candidates;
 if (registry) {
   assert.match(process.argv[3] ?? "", /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "Expected a published Harness version");
@@ -19,6 +21,9 @@ if (registry) {
   const packs = resolve(process.argv[2]);
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
   assert.equal(candidates.length, 4);
+  if (sandboxBaseline) {
+    for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
+  }
 }
 const root = mkdtempSync(join(homedir, "Windows managed tools "));
 const install = join(root, "npm install");
@@ -61,6 +66,7 @@ function verify(directory, recover = false) {
     copyFileSync(fileURLToPath(new URL(source, import.meta.url)), join(directory, name));
   }
   const flags = process.argv.includes("--batch-session") ? ["--batch-session"] : [];
+  if (sandboxBaseline) flags.push("--sandbox-baseline");
   if (recover) flags.push("--recover");
   execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...flags], {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 840000,
@@ -78,18 +84,24 @@ try {
     assert.equal(dependency.version, harness.dependencies[name]);
     console.log(name, dependency.version);
   }
-  if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
-  verify(install);
-  const reinstall = join(root, "clean reinstall");
-  mkdirSync(reinstall);
-  npmRun(reinstall, ["install", ...candidates, ...sdk]);
-  verify(reinstall, true);
+  if (sandboxBaseline) {
+    const pi = JSON.parse(readFileSync(join(install, "node_modules/@earendil-works/pi-coding-agent/package.json")));
+    console.log("Host Node", process.version, process.arch, "Pi", pi.version);
+    verify(install);
+  } else {
+    if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
+    verify(install);
+    const reinstall = join(root, "clean reinstall");
+    mkdirSync(reinstall);
+    npmRun(reinstall, ["install", ...candidates, ...sdk]);
+    verify(reinstall, true);
 
-  const upgrade = join(root, "registry upgrade");
-  mkdirSync(upgrade);
-  npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
-  npmRun(upgrade, ["install", ...candidates]);
-  verify(upgrade, true);
+    const upgrade = join(root, "registry upgrade");
+    mkdirSync(upgrade);
+    npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
+    npmRun(upgrade, ["install", ...candidates]);
+    verify(upgrade, true);
+  }
 } catch (error) {
   console.error("Installed-package acceptance failed", error);
   throw error;

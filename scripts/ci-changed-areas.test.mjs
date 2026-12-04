@@ -61,6 +61,7 @@ test("Windows checks follow their packages, shared sources and generation script
     "scripts/stage-harness-dependencies.mjs",
     "scripts/sync-runtime-domain.mjs",
     "packages/sandbox-core/index.ts",
+    "packages/pi-better-sandbox/test/extension.test.ts",
     "packages/task-sandbox/exec.ts",
     "packages/pi-better-server/scripts/private-runtime/format.ts",
     "packages/pi-better-server/src/startup/artifact.ts",
