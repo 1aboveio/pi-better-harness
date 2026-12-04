@@ -19,9 +19,15 @@ mkdirSync(agent, { recursive: true }); mkdirSync(workspace, { recursive: true })
 const { defaultSandboxPermissions } = await import(pathToFileURL(join(harness, "node_modules/pi-better-sandbox/permissions.ts")));
 const permissions = defaultSandboxPermissions();
 const sandboxBaselineRun = process.argv.includes("--sandbox-baseline");
+function gitBashPath() {
+  const binary = process.env.PI_TEST_GIT_BASH || ["Git", "PiWinVM/git"]
+    .map(dir => join(process.env.ProgramFiles, dir, "bin/bash.exe")).find(existsSync);
+  assert.ok(binary && existsSync(binary), "Git Bash is required for the Windows public tool fixture.");
+  return binary;
+}
 function savePermissions() {
   const settings = { piBetterHarness: { sandboxPermissions: { version: 1, permissions } } };
-  if (sandboxBaselineRun) settings.shellPath = join(process.env.ProgramFiles, "PiWinVM/git/bin/bash.exe");
+  if (sandboxBaselineRun) settings.shellPath = gitBashPath();
   writeFileSync(join(agent, "settings.json"), JSON.stringify(settings));
 }
 if (!recovering) savePermissions();
@@ -44,12 +50,7 @@ async function call(name, args, gitBash = false) {
     ...["sandbox", "background-tasks", "subagents"].flatMap(extension => ["--extension", join(harness, "extensions", extension, "index.ts")]),
     "--tools", "read," + name, "--model", "test/model", "--mode", "json", "-p", message];
   const bash = gitBash && process.platform === "win32";
-  let binary = process.execPath;
-  if (bash) {
-    binary = process.env.PI_TEST_GIT_BASH || ["Git", "PiWinVM/git"]
-      .map(dir => join(process.env.ProgramFiles, dir, "bin/bash.exe")).find(existsSync);
-    assert.ok(binary && existsSync(binary), "Git Bash is required for the headless pi invocation.");
-  }
+  const binary = bash ? gitBashPath() : process.execPath;
   const argsForCli = bash ? ["--noprofile", "--norc", "-c", 'exec pi "$@"', "pi", ...argv] : [cli, ...argv];
   const child = execute(binary, argsForCli, {
     env, cwd: workspace, windowsHide: true,
