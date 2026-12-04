@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory,ParameterSetName='Provision')][string] $Packs,
     [Parameter(ParameterSetName='Provision')][switch] $Product,
+    [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(Mandatory,ParameterSetName='Peer')][string] $ObservePipeIn
 )
 $ErrorActionPreference = 'Stop'
@@ -52,13 +53,17 @@ try {
         Copy-Item "$PSScriptRoot/fixtures/windows-public-tools.mjs","$PSScriptRoot/fixtures/subagent-console.ps1" $fixtures.FullName
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/test/support/subagent-offline-model.ts" $support.FullName
         Copy-Item "$PSScriptRoot/smoke-subagent-bootstrap.mjs" $scripts.FullName
+        Copy-Item "$PSScriptRoot/smoke-direct-subagents.mjs" $scripts.FullName
         Copy-Item "$PSScriptRoot/fixtures/subagent-console.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/package.json" "$root/packages/pi-better-server"
         $modules = New-Item -ItemType Directory -Path "$root/node_modules"
         $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
         Copy-Item $npm "$($modules.FullName)/npm" -Recurse
+        $productArgs = @('scripts/verify-windows-product.mjs','packs')
+        if ($DirectOnly) { $productArgs += '--direct-only' }
         $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
-            -ArgumentList 'scripts/verify-windows-product.mjs','packs' -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+            -ArgumentList $productArgs -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+        Get-Content "$root/out.log", "$root/err.log"
         if ($child.ExitCode -ne 0) { throw "Installed Windows public tools exited $($child.ExitCode)." }
         return
     }

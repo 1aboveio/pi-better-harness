@@ -158,13 +158,17 @@ jobs:
         working-directory: packages/pi-better-server
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-*.test.ts
 
+      - name: Foreground-owned Direct workers
+        if: matrix.group == 'launch'
+        run: node --import tsx scripts/smoke-direct-subagents.mjs packages/pi-better-subagents/index.ts
+
   windows-verify:
     name: windows-verify
     needs: changes
     # Keep the required check reporting. Run the native checks if the selector has no result.
     if: always()
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     permissions:
       contents: read
     env:
@@ -235,9 +239,22 @@ jobs:
         if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-subagents
         run: |
-          node --import tsx --import ./tests/isolate-registry.mjs --test tests/permission-policy.test.mjs
+          node --import tsx --import ./tests/isolate-registry.mjs --test tests/permission-policy.test.mjs tests/direct-owner.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --import tsx --import ./tests/isolate-registry.mjs --test --test-name-pattern="required task confinement|launcher spawn errors|standalone client reports the missing runtime artifact" tests/task_runtime.test.mjs tests/child-runtime.test.mjs tests/native-bootstrap-installed.test.mjs
+
+      - uses: actions/setup-node@v4
+        if: env.AFFECTED == 'true'
+        with:
+          node-version: 24
+
+      - name: Installed Direct workers under an ordinary Windows account
+        if: env.AFFECTED == 'true'
+        run: |
+          New-Item -ItemType Directory packs | Out-Null
+          npm pack -w pi-better-harness -w pi-better-subagents --pack-destination packs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly
 
   # Not a required check: runs the pi-better-server suite against Pi 1.x, which the workspace's Pi 0.82 cannot exercise.
   pi-1x-compat:
