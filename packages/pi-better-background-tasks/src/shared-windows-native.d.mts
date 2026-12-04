@@ -1,5 +1,6 @@
 import { type Stats } from "node:fs";
 import { Socket } from "node:net";
+export declare function windowsSystemRoot(env?: NodeJS.ProcessEnv): string;
 /** FILETIME is a 64-bit count of 100 ns ticks. Keep every bit of the creation time. */
 export declare function windowsProcessStart(pid: number): string | undefined;
 /** The process handle checked here is the handle used for termination. */

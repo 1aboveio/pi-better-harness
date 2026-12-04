@@ -3,6 +3,7 @@ import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSyn
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { windowsSystemRoot } from "../runtime/windows-native.ts";
 import { digest, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
 import { decodeServerArtifact } from "./artifact.ts";
 import { download, type StageRuntimeOptions } from "./install.ts";
@@ -29,7 +30,7 @@ function checkDirectory(path: string, create: boolean): boolean {
 
 // File modes do not describe Windows access. Inspect the profile and installation ancestors
 // before trusting cached code or creating a scratch directory that inherits their permissions.
-async function checkWindowsRoot(root: string, signal?: AbortSignal) {
+async function checkWindowsRoot(root: string, systemRoot: string, signal?: AbortSignal) {
   const profile = realpathSync(userInfo().homedir);
   const within = relative(profile, root);
   if (!within || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) {
@@ -52,7 +53,6 @@ while ($true) {
   $path = [IO.Path]::GetDirectoryName($path)
   if (-not $path) { throw "installation path left the user profile" }
 }`;
-  const systemRoot = process.env.SystemRoot!;
   const check = execute(join(systemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe"),
     ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
       env: { SystemRoot: systemRoot, USERPROFILE: profile, TEMP: join(profile, "AppData/Local/Temp"), PI_INSTALL_ROOT: root, PI_INSTALL_PROFILE: profile },
@@ -73,7 +73,8 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
   if (artifact.build.platform !== `${process.platform}-${process.arch}`) throw new Error("Runtime staging: artifact platform does not match target");
   const root = resolve(options.installRoot);
   if (!isAbsolute(options.installRoot) || root === parse(root).root || root.toLowerCase().split(sep).includes("node_modules") || /[\0\r\n]/.test(root)) throw new Error("Runtime staging: unsafe install root");
-  if (windows) await checkWindowsRoot(root, signal);
+  const systemRoot = windows ? windowsSystemRoot() : undefined;
+  if (systemRoot) await checkWindowsRoot(root, systemRoot, signal);
   checkDirectory(root, true);
   if (realpathSync(root) !== root || (process.getuid && lstatSync(root).uid !== process.getuid())) throw new Error("permission: unsafe install root");
   const distribution = nodeDistribution(artifact.build.platform);
@@ -117,9 +118,9 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
       writeFileSync(archive, await download(distribution.url, `sha256-${distribution.archiveSha256}`, signal));
       // The entire official distribution is pinned before passing it to the system extractor.
       // Extract into an empty, private directory using tar's default path and link protections.
-      const tar = windows ? join(process.env.SystemRoot!, "System32", "tar.exe") : "/usr/bin/tar";
+      const tar = systemRoot ? join(systemRoot, "System32", "tar.exe") : "/usr/bin/tar";
       await execute(tar, ["-xf", archive], { cwd: work, signal, timeout: 120_000, windowsHide: true,
-        env: windows ? { SystemRoot: process.env.SystemRoot } : { PATH: "/usr/bin:/bin" } });
+        env: systemRoot ? { SystemRoot: systemRoot } : { PATH: "/usr/bin:/bin" } });
       renameSync(join(work, distribution.directory), join(work, "node"));
     }
     if (!lstatSync(node).isFile() || digest(readFileSync(node)) !== distribution.executableSha256) throw new Error("Node executable integrity mismatch");
@@ -127,7 +128,7 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
     signal?.throwIfAborted();
     if (!reuse) onProgress?.("dependencies");
     const home = join(work, "home");
-    const env = { HOME: home, ...(windows ? { SystemRoot: process.env.SystemRoot, USERPROFILE: home, TEMP: work, TMP: work } : {}),
+    const env = { HOME: home, ...(systemRoot ? { SystemRoot: systemRoot, USERPROFILE: home, TEMP: work, TMP: work } : {}),
       PATH: dirname(node) };
     const result = await execute(node, [join(work, "installer.ts"), work, root, sha, reuse ? "reuse-only" : "online", artifact.build.contentId, "--caller-cleans"],
       { cwd: work, env, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
