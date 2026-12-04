@@ -12,7 +12,10 @@ Run `pi-subagents-runtime-status` to ensure the manifest-pinned local server and
 print its canonical agent root, build, Node version, instance and capabilities as JSON.
 This command does not create a hosted Pi session or require Harness.
 The package pins its `pi-better-server` dependency and verifies the shared runtime archive against its own manifest.
-The first use installs a verified private Node 24 and locked server dependencies.
+When Pi starts a foreground session, Subagents connects to the server in the background.
+On a cold start, a worker verifies the archive and installs the private Node 24 runtime and locked server dependencies.
+Pi can accept input during startup. A task requested before the server is ready waits for that same startup.
+A fresh session subscribes to task updates when a tool, assignment or Navigator needs them.
 Set `PI_OFFLINE=1` to require the cached runtime without downloads.
 `PI_CODING_AGENT_DIR` selects the agent root; `PI_SERVER_DIR` selects the initial
 transport directory. Later calls for the same canonical root reuse the registered

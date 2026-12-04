@@ -28,7 +28,7 @@ import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import * as PiTui from "@earendil-works/pi-tui";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { initializeNavigatorPanels } from "./shared-navigator-panels.domain.mjs";
-import { workObservation, workObservationStarted, workObservationFailure, configureWorkObservation, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.domain.mjs";
+import { workObservation, workObservationStarted, workObservationFailure, configureWorkObservation, warmWorkRuntime, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.domain.mjs";
 import { withAssignmentObservations } from "./assignment-projection.mjs";
 import { formatNavigatorHealthFacts } from "./health-surface.mjs";
 import { matchesKey, Key, truncateToWidth } from "@earendil-works/pi-tui";
@@ -4732,14 +4732,11 @@ function installSubagents(pi, managed) {
                 refreshBackgroundWorkNavigator(ctx);
                 observeRecipientNotifications(pi);
             });
-            if (!event?.reason) {
-                // Older hosts use completion of their untyped start callback as the readiness signal.
-                await activateWorkObservation();
-            }
-            else if (shouldRestoreWorkObservation(event, ctx.sessionManager)) {
+            if (shouldRestoreWorkObservation(event, ctx.sessionManager)) {
                 restoreObservation = setImmediate(() => { void activateWorkObservation(); });
             }
             else {
+                restoreObservation = setImmediate(warmWorkRuntime);
                 // Another extension can assign work to this recipient before it calls a tool.
                 const origin = activeCallbackOrigin;
                 offFirstAssignment = onMetaChanged(meta => {

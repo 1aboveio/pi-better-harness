@@ -1,5 +1,8 @@
 import { spawn } from "node:child_process";
 import { closeSync, openSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 import { createRequire } from "node:module";
 import { connectRuntimeSocket as connect } from "./windows-native.ts";
 import { join } from "node:path";
@@ -16,6 +19,16 @@ export { WorkClient } from "./work-client.mjs";
 // End-to-end release support. Building an artifact for a new target does not enable it here.
 const releasedManagedPlatforms: readonly string[] = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"] satisfies RuntimePlatform[];
 
+function supportedPlatform() {
+  const platform = `${process.platform}-${process.arch}`;
+  if (!releasedManagedPlatforms.includes(platform)) {
+    const tracking = process.platform === "win32" ? " Track native Windows support at https://github.com/1aboveio/pi-better-harness/issues/917" : "";
+    throw new Error(`runtime-unavailable: this release does not support managed Subagents and Background Tasks on ${platform}. `
+      + `Use a supported host (${releasedManagedPlatforms.join(", ")}).${tracking}`);
+  }
+  return platform;
+}
+
 export interface RuntimeOptions {
   agentDir: string;
   serverDir?: string;
@@ -24,6 +37,48 @@ export interface RuntimeOptions {
   signal?: AbortSignal;
   onProgress?: (stage: string) => void;
   offline?: boolean;
+}
+
+type Startup = { worker: Worker; waiters: number };
+const startupKey = Symbol.for("pi-better-runtime.foreground-starts.v1");
+const starts = (globalThis as typeof globalThis & { [startupKey]?: Map<string, Startup> })[startupKey] ??= new Map<string, Startup>();
+
+/** Both standalone packages can join the same cold start without staging an archive on Pi's event loop. */
+export async function ensureRuntimeInBackground({ agentDir, serverDir = process.env.PI_SERVER_DIR, timeoutMs, signal }:
+  Pick<RuntimeOptions, "agentDir" | "serverDir" | "timeoutMs" | "signal">): Promise<void> {
+  signal?.throwIfAborted();
+  const platform = supportedPlatform();
+  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000))
+    throw new Error("Runtime timeout must be from 1 to 120000 ms");
+  const deadline = timeoutMs === undefined ? signal : AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]);
+  const pin = await readFile(new URL(`../../artifacts/${platform}.json`, import.meta.url), { encoding: "utf8", signal: deadline });
+  deadline?.throwIfAborted();
+  const offline = process.env.PI_OFFLINE === "1";
+  const key = JSON.stringify([agentDir, pin, offline]);
+  let start = starts.get(key);
+  if (!start) {
+    const worker = new Worker(new URL("./startup-worker.mjs", import.meta.url), {
+      execArgv: [], workerData: { client: import.meta.url, options: { agentDir, serverDir, offline, timeoutMs: 120000 } },
+    });
+    worker.setMaxListeners(0);
+    // All waiters can abort before the worker reports a staging error.
+    worker.on("error", () => {});
+    start = { worker, waiters: 0 };
+    starts.set(key, start);
+  }
+  start.waiters++;
+  try {
+    const [code] = await once(start.worker, "exit", { signal: deadline });
+    if (code !== 0) throw new Error(`runtime-unavailable: startup worker exited with code ${code}`);
+  } finally {
+    if (--start.waiters === 0) {
+      starts.delete(key);
+      if (deadline?.aborted) {
+        start.worker.postMessage("abort");
+        start.worker.unref();
+      }
+    }
+  }
 }
 
 /** One bounded LF-JSON exchange; importing this module never loads the Pi SDK. */
@@ -66,12 +121,7 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   options.signal?.throwIfAborted();
   const timeoutMs = options.timeoutMs ?? 15000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) throw new Error("Runtime timeout must be from 1 to 120000 ms");
-  const platform = `${process.platform}-${process.arch}`;
-  if (!releasedManagedPlatforms.includes(platform)) {
-    const tracking = process.platform === "win32" ? " Track native Windows support at https://github.com/1aboveio/pi-better-harness/issues/917" : "";
-    throw new Error(`runtime-unavailable: this release does not support managed Subagents and Background Tasks on ${platform}. `
-      + `Use a supported host (${releasedManagedPlatforms.join(", ")}).${tracking}`);
-  }
+  const platform = supportedPlatform();
   const directory = fileURLToPath(new URL("../../artifacts/", import.meta.url));
   let artifact: ServerArtifact;
   try {

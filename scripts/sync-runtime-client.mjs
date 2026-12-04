@@ -51,6 +51,7 @@ for (const name of clients) {
     } }).outputText.replaceAll(/(from\s+["'][^"']+)\.js(["'])/g, "$1.mjs$2").replaceAll(/(import\(["'][^"']+)\.js(["'])/g, "$1.mjs$2");
     writeFileSync(join(target, path.replace(/\.ts$/, ".mjs")), output);
   }
+  writeFileSync(join(target, "src/runtime/startup-worker.mjs"), readFileSync(join(source, "src/runtime/startup-worker.mjs")));
   mkdirSync(join(target, "artifacts"), { recursive: true });
   writeFileSync(join(target, "src/runtime/work-client.mjs"), readFileSync(join(source, "src/runtime/work-client.mjs"), "utf8").replace("./windows-native.ts", "./windows-native.mjs"));
   for (const { build, sha256 } of artifacts) {

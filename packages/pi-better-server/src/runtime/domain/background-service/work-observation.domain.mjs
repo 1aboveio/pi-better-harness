@@ -1,6 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/work-observation.ts. Do not edit directly.
 import { socketPathFor } from "./shared-work-client.mjs";
-import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { mkdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
@@ -109,22 +109,22 @@ function observationClient(pi, scope) {
                 }
             }
             const requestedRoot = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-            mkdirSync(requestedRoot, { recursive: true, mode: 0o700 });
-            const root = realpathSync(requestedRoot);
+            await mkdir(requestedRoot, { recursive: true, mode: 0o700 });
+            const root = await realpath(requestedRoot);
             const ensure = async (timeoutMs, signal) => {
                 const installer = new URL("../runtime-client/src/runtime/client.mjs", import.meta.url).href;
-                const { ensureRuntime } = await import(installer);
-                await ensureRuntime({ agentDir: root, serverDir: process.env.PI_SERVER_DIR, timeoutMs, signal });
+                const { ensureRuntimeInBackground } = await import(installer);
+                await ensureRuntimeInBackground({ agentDir: root, serverDir: process.env.PI_SERVER_DIR, timeoutMs, signal });
             };
             let registration;
             try {
-                registration = JSON.parse(readFileSync(join(root, "server-registration-v1.json"), "utf8"));
+                registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal }));
             }
             catch (error) {
                 if (error.code !== "ENOENT")
                     throw error;
                 await ensure(undefined, controller.signal);
-                registration = JSON.parse(readFileSync(join(root, "server-registration-v1.json"), "utf8"));
+                registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal }));
             }
             if (registration.version !== 1 || registration.agentDir !== root)
                 throw new Error("Invalid canonical runtime registration");
