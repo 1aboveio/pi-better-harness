@@ -2,12 +2,6 @@ name: Windows Server WSL 2 feasibility
 
 on:
   workflow_dispatch:
-  push:
-    branches: [probe/wsl2-windows-2025]
-    paths:
-      - .github/workflows/probe-windows-wsl.yml
-      - scripts/ci-windows-wsl.ps1
-      - scripts/probe-windows-wsl.mjs
 
 permissions:
   contents: read
