@@ -19,7 +19,7 @@ if ($Guest) {
     Run-Wsl --version
     Run-Wsl --import $distro (Join-Path $env:LOCALAPPDATA $distro) "$root\debian.wsl" --version 2
     Run-Wsl -d $distro -u root --exec apt-get -q update
-    Run-Wsl -d $distro -u root --exec apt-get -qy install --no-install-recommends bubblewrap passwd
+    Run-Wsl -d $distro -u root --exec apt-get -qy install --no-install-recommends bubblewrap passwd python3-minimal libseccomp2
     Run-Wsl -d $distro -u root --exec tar -xzf /mnt/c/Users/Public/PiWslProbe/node.tar.gz -C /usr/local --strip-components=1 node-v24.14.1-linux-x64/bin/node
     Run-Wsl -d $distro -u root --exec /usr/sbin/useradd --create-home harness
     Run-Wsl -d $distro -u harness --exec uname -sr
@@ -27,7 +27,20 @@ if ($Guest) {
     & "$root\node.exe" "$root\probe-windows-wsl.mjs" --require-wsl2
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & "$root\node.exe" "$root\probe-wsl-lifecycle.mjs"
-    exit $LASTEXITCODE
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $scratch = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+    New-Item -ItemType Directory -Path "$scratch\workspace with spaces" | Out-Null
+    try {
+        Set-Content -NoNewline -Encoding ascii -Path "$scratch\private" -Value "host control"
+        New-Item -ItemType Junction -Path "$scratch\workspace-link" -Target "$scratch\workspace with spaces" | Out-Null
+        $linux = (& $wsl -d $distro -u harness --exec /usr/bin/wslpath -a $scratch)
+        if ($LASTEXITCODE -ne 0) { throw "wslpath failed" }
+        Run-Wsl -d $distro -u harness --exec /usr/bin/python3 /mnt/c/Users/Public/PiWslProbe/probe-wsl-mounts.py $linux
+    } finally {
+        if (Test-Path "$scratch\workspace-link") { [IO.Directory]::Delete("$scratch\workspace-link") }
+        Remove-Item $scratch -Recurse -Force
+    }
+    exit 0
 }
 
 function Download-Verified($url, $path, $hash) {
@@ -44,6 +57,7 @@ Download-Verified 'https://nodejs.org/dist/v24.14.1/node-v24.14.1-linux-x64.tar.
 Copy-Item (Get-Command node.exe).Source "$root\node.exe"
 Copy-Item "$PSScriptRoot\probe-windows-wsl.mjs" $root
 Copy-Item "$PSScriptRoot\probe-wsl-lifecycle.mjs" $root
+Copy-Item "$PSScriptRoot\probe-wsl-mounts.py" $root
 Copy-Item $PSCommandPath $root
 
 $password = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'aA1!') -AsPlainText -Force
