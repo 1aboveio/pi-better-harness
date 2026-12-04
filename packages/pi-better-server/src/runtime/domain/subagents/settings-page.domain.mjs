@@ -9,6 +9,7 @@ const settingsRows = [
     { section: "Delegation", kind: "mode", label: "Delegation mode" },
     { section: "Delegation", kind: "cap", label: "Concurrent subagents" },
     { section: "Delegation", kind: "workspace", label: "Git workspace" },
+    { section: "Delegation", kind: "execution", label: "Execution mode" },
     { section: "Run limits & alerts", kind: "timeout", label: "Run timeout" },
     { section: "Run limits & alerts", kind: "toolWait", label: "Tool-wait alert" },
     { section: "Run limits & alerts", kind: "stuck", label: "No-progress alert" },
@@ -16,7 +17,6 @@ const settingsRows = [
     { section: "Skills & agents", kind: "choose", label: "Selected skills" },
     { section: "Skills & agents", kind: "agents", label: "Agent catalog" },
     { section: "Session defaults", kind: "reset", label: "Reset to defaults" },
-    { section: "Execution", kind: "execution", label: "Execution mode" },
 ];
 const skillModeRows = [
     { section: "Skill exposure", kind: "inherit", label: "Load all skills" },

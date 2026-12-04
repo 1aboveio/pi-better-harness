@@ -43,9 +43,9 @@ export default function (pi) { setConfigPathForTests(${JSON.stringify(config)});
     };
     const select = label => {
         // Up clamps to the first setting, including when the menu has just reopened.
-        tmux("send-keys", "-t", "settings", "-N", "10", "Up");
+        tmux("send-keys", "-t", "settings", "-N", "20", "Up");
         wait(/^> Delegation mode/m);
-        for (let step = 0; step < 10; step++) {
+        for (let step = 0; step < 20; step++) {
             const active = wait(/^> /m).split("\n").find(line => line.startsWith("> "));
             if (active.trimEnd() === "> " + label || active.startsWith("> " + label + " ")) return;
             key("Down");
@@ -104,6 +104,11 @@ export default function (pi) { setConfigPathForTests(${JSON.stringify(config)});
         assert.equal(saved.defaultTools, "read");
         assert.equal(saved.gitWorkspace, "worktree");
         assert.deepEqual(saved.defaultSkills, [skill]);
+        select("Execution mode"); wait(/> Execution mode\s+managed/); key("Enter");
+        wait(/> Execution mode\s+direct/);
+        assert.deepEqual(JSON.parse(readFileSync(config, "utf8")).piBetterHarness.subagents, {
+            ...saved, executionMode: "direct",
+        });
         select("Concurrent subagents");
         key("Enter"); key("C-u"); literal("2"); key("Enter");
         wait(/Concurrent subagents\s+2/);
@@ -120,12 +125,15 @@ export default function (pi) { setConfigPathForTests(${JSON.stringify(config)});
         wait(/Concurrent subagents\s+6/);
         key("Escape"); wait(/^(?![\s\S]*Harness settings)/);
         literal("/reload"); key("Enter"); wait(/Reloaded/);
-        literal("/subagents"); key("Enter");
+        literal("/harness-settings"); key("Enter");
         wait(/Delegation mode\s+coordinator/);
         wait(/Concurrent subagents\s+6/);
         wait(/Tool-wait alert\s+6\.5 min/);
         wait(/No-progress alert\s+12\.5 min/);
         wait(/Run timeout\s+24 hours/);
+        select("Execution mode"); wait(/> Execution mode\s+direct/); key("Space");
+        wait(/> Execution mode\s+managed/);
+        assert.equal(JSON.parse(readFileSync(config, "utf8")).piBetterHarness.subagents.executionMode, "managed");
         assert.equal(JSON.parse(readFileSync(config, "utf8")).piBetterHarness.subagents.maxConcurrent, 7, "an unsaved cap survives reload without changing defaults");
         tmux("resize-window", "-t", "settings", "-x", "40", "-y", "24");
         select("Concurrent subagents"); wait(/Concurrent subagents\s+6/);

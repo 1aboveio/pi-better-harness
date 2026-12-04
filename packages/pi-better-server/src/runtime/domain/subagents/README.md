@@ -207,12 +207,13 @@ reason. See the [projection contract](https://github.com/1aboveio/pi-better-harn
 - Repository: https://github.com/1aboveio/pi-better-harness
 - Detailed notes: https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md
 - License: https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE
+
 ### Select an execution mode
 
-Use `/subagents execution direct` or select **Execution mode** in
-`/subagents settings`. The choice is saved in the user settings file as
-`piBetterHarness.subagents.executionMode`. Use `/subagents execution managed`
-to restore the default. The setting applies to new launches. Managed work
+Open `/harness-settings` and go to **Agents → Delegation → Execution mode**.
+Press Enter or Space to switch between `managed` (the default) and `direct`.
+The menu saves your choice immediately in `piBetterHarness.subagents.executionMode`
+and applies it to new launches. Managed work
 keeps its original owner and can still be inspected by run ID.
 
 Direct runs use the foreground's Pi installation, role catalog, model and
