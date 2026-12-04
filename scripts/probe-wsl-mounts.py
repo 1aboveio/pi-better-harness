@@ -1,14 +1,12 @@
 """Observe the ADR's proposed mounts with synthetic data on an ordinary user's drive."""
 import ctypes
 import errno
-import json
 import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
-import time
 
 def install_filter(out):
     # Let libseccomp select the native syscall ABI and reject unknown architectures.
