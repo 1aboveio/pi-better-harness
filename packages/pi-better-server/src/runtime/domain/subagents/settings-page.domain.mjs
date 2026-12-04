@@ -16,6 +16,7 @@ const settingsRows = [
     { section: "Skills & agents", kind: "choose", label: "Selected skills" },
     { section: "Skills & agents", kind: "agents", label: "Agent catalog" },
     { section: "Session defaults", kind: "reset", label: "Reset to defaults" },
+    { section: "Execution", kind: "execution", label: "Execution mode" },
 ];
 const skillModeRows = [
     { section: "Skill exposure", kind: "inherit", label: "Load all skills" },
@@ -42,6 +43,7 @@ function skillSource(settings) {
 }
 function settingValue(kind, s) {
     switch (kind) {
+        case "execution": return s.executionMode ?? "managed";
         case "mode": return s.mode;
         case "cap": return String(s.maxConcurrent);
         case "workspace": return s.gitWorkspace === "worktree" ? "Worktree" : "Clone";
@@ -59,6 +61,7 @@ function settingValue(kind, s) {
 }
 function description(kind, s) {
     switch (kind) {
+        case "execution": return "Save the backend for new launches. Managed supports recovery. Direct requires a live foreground parent.";
         case "mode": return {
             manual: "Delegate when you ask or when the active workflow requires it.",
             adaptive: "Delegate independent work when a suitable agent is available.",
@@ -195,7 +198,11 @@ export function createSubagentSettingsPage(theme, handlers, requestRender, close
             }
             // Defaults may have changed in a second Pi session since this page opened.
             settings = handlers.get();
-            if (selected.kind === "workspace") {
+            if (selected.kind === "execution") {
+                handlers.changeExecutionMode?.(settings.executionMode === "direct" ? "managed" : "direct");
+                reportChange("Execution mode saved for new launches.");
+            }
+            else if (selected.kind === "workspace") {
                 handlers.changeWorkspace(settings.gitWorkspace === "worktree" ? "clone" : "worktree");
                 reportChange("Session workspace updated.");
             }

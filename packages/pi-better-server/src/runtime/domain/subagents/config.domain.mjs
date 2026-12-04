@@ -122,6 +122,12 @@ export function writeDelegationMode(mode, path = configPath()) {
         throw new Error(`Invalid delegation mode: ${String(mode)}`);
     writeConfigSettings({ delegationMode: mode }, path);
 }
+export function executionMode() {
+    return loadConfig().executionMode === "direct" ? "direct" : "managed";
+}
+export function writeExecutionMode(mode) {
+    writeConfigSettings({ executionMode: mode }, configPath());
+}
 /** Save human-facing defaults together, preserving unrelated configuration. */
 export function writeSubagentSettings(settings, path = configPath()) {
     if (!isDelegationMode(settings.delegationMode))

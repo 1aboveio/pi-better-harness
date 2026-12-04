@@ -124,7 +124,7 @@ const registry = ts.createSourceFile("registry.ts", readFileSync(join(root, "pac
 const printer = ts.createPrinter();
 const paths = registry.statements.filter(statement => ts.isFunctionDeclaration(statement) && ["baseDir", "runDir", "logPathFor", "evidenceLogPath"].includes(statement.name?.text));
 writeFileSync(join(target, "log-paths.mjs"), ts.transpileModule(
-  'import { retainedLogPath } from "./session-store.mjs"; import { existsSync, realpathSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";\n' +
+  'import { directStorage, retainedLogPath } from "./session-store.mjs"; import { existsSync, realpathSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";\n' +
   paths.map(statement => printer.printNode(ts.EmitHint.Unspecified, statement, registry)).join("\n"),
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText);
 for (const name of ["parse.ts", "log-cursor.ts", "shared-log-utils.ts", "health-observation.ts", "shared-stall-detector.ts", "shared-harness-settings.ts"]) {

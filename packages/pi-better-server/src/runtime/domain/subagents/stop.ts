@@ -41,6 +41,8 @@ import {
 } from "./registry.ts";
 import { stopWindowsProcess } from "./shared-windows-native.mjs";
 import { killProcessTree } from "./spawn.ts";
+import { directStorage } from "./session-store.ts";
+import { stopDirectChild } from "./direct-owner.ts";
 
 export type StopOutcome =
     | { action: "stopped"; id: string }
@@ -212,7 +214,8 @@ export function stopRun(id: string, deps: StopDeps = {}): StopOutcome {
     if (status === "running") {
         // Supervised path: same process-group kill + killed write as before.
         // Prefer recorded pgid so running and orphaned share one target rule.
-        terminateRelatedWork(meta);
+        if (directStorage.getStore()) stopDirectChild(id);
+        else terminateRelatedWork(meta);
         const { pid, pidStartTime } = meta;
         if (process.platform !== "win32" && meta.management && Number.isSafeInteger(pid) && pid > 0 && pidStartTime) {
             // Pi 1.6 waits for providers to finish on SIGTERM. A second SIGTERM

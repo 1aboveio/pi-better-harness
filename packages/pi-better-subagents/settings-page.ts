@@ -10,6 +10,7 @@ import { isTimingMinutes, validatedTimingMinutes } from "./timing.ts";
 export type TimingSettingKey = "maxMinutes" | "toolWaitMinutes" | "stuckMinutes";
 
 export interface SubagentSettingsSnapshot {
+    executionMode?: "managed" | "direct";
     mode: DelegationMode;
     gitWorkspace: "clone" | "worktree";
     maxConcurrent: number;
@@ -35,6 +36,7 @@ export interface SubagentSettingsSnapshot {
 }
 
 export interface SubagentSettingsHandlers {
+    changeExecutionMode?(mode: "managed" | "direct"): void;
     get(): SubagentSettingsSnapshot;
     changeWorkspace(mode: "clone" | "worktree"): void;
     changeMode(mode: DelegationMode): void;
@@ -63,6 +65,7 @@ const settingsRows = [
     { section: "Skills & agents", kind: "choose", label: "Selected skills" },
     { section: "Skills & agents", kind: "agents", label: "Agent catalog" },
     { section: "Session defaults", kind: "reset", label: "Reset to defaults" },
+    { section: "Execution", kind: "execution", label: "Execution mode" },
 ] as const;
 
 const skillModeRows = [
@@ -94,6 +97,7 @@ function skillSource(settings: SubagentSettingsSnapshot): string {
 
 function settingValue(kind: SettingRow["kind"], s: SubagentSettingsSnapshot): string {
     switch (kind) {
+        case "execution": return s.executionMode ?? "managed";
         case "mode": return s.mode;
         case "cap": return String(s.maxConcurrent);
         case "workspace": return s.gitWorkspace === "worktree" ? "Worktree" : "Clone";
@@ -109,6 +113,7 @@ function settingValue(kind: SettingRow["kind"], s: SubagentSettingsSnapshot): st
 
 function description(kind: SettingRow["kind"], s: SubagentSettingsSnapshot): string {
     switch (kind) {
+        case "execution": return "Save the backend for new launches. Managed supports recovery. Direct requires a live foreground parent.";
         case "mode": return {
             manual: "Delegate when you ask or when the active workflow requires it.",
             adaptive: "Delegate independent work when a suitable agent is available.",
@@ -253,7 +258,10 @@ export function createSubagentSettingsPage(
             if (selected.kind === "external") { pane?.activate(selected.item); return; }
             // Defaults may have changed in a second Pi session since this page opened.
             settings = handlers.get();
-            if (selected.kind === "workspace") {
+            if (selected.kind === "execution") {
+                handlers.changeExecutionMode?.(settings.executionMode === "direct" ? "managed" : "direct");
+                reportChange("Execution mode saved for new launches.");
+            } else if (selected.kind === "workspace") {
                 handlers.changeWorkspace(settings.gitWorkspace === "worktree" ? "clone" : "worktree");
                 reportChange("Session workspace updated.");
             } else if (selected.kind === "mode") {

@@ -23,6 +23,7 @@ import { validatedTimingMinutes, type TimingSettings } from "./timing.ts";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.ts";
 
 export interface SubagentConfig extends TimingSettings {
+    executionMode?: "managed" | "direct";
     /** Foreground delegation policy; /subagents mode overrides this for the current session. */
     delegationMode?: DelegationMode | null;
     gitWorkspace?: "clone" | "worktree";
@@ -191,6 +192,14 @@ export function loadConfig(): SubagentConfig {
 export function writeDelegationMode(mode: DelegationMode, path = configPath()): void {
     if (!isDelegationMode(mode)) throw new Error(`Invalid delegation mode: ${String(mode)}`);
     writeConfigSettings({ delegationMode: mode }, path);
+}
+
+export function executionMode(): "managed" | "direct" {
+    return loadConfig().executionMode === "direct" ? "direct" : "managed";
+}
+
+export function writeExecutionMode(mode: "managed" | "direct"): void {
+    writeConfigSettings({ executionMode: mode }, configPath());
 }
 
 /** Save human-facing defaults together, preserving unrelated configuration. */

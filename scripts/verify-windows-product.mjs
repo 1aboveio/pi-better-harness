@@ -18,7 +18,7 @@ if (registry) {
 } else {
   const packs = resolve(process.argv[2]);
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-  assert.equal(candidates.length, 4);
+  assert.equal(candidates.length, process.argv.includes("--direct-only") ? 2 : 4);
 }
 const root = mkdtempSync(join(homedir, "Windows managed tools "));
 const install = join(root, "npm install");
@@ -66,8 +66,25 @@ function verify(directory, recover = false) {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 840000,
   });
 }
+function verifyDirect(directory, entry) {
+  for (const path of ["scripts/smoke-direct-subagents.mjs", "packages/pi-better-server/test/support/subagent-offline-model.ts"]) {
+    const dest = join(directory, path);
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(fileURLToPath(new URL("../" + path, import.meta.url)), dest);
+  }
+  execFileSync(process.execPath, ["--import", "tsx", "scripts/smoke-direct-subagents.mjs", entry], {
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 180000,
+  });
+}
 try {
   npmRun(install, ["install", ...candidates, ...sdk]);
+  if (process.argv.includes("--direct-only")) {
+    verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts");
+    const standalone = join(root, "standalone");
+    mkdirSync(standalone);
+    npmRun(standalone, ["install", candidates.find(path => /pi-better-subagents-[^/\\]+\.tgz$/.test(path)), ...sdk]);
+    verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts");
+  } else {
   const manifest = join(install, "node_modules/pi-better-harness/package.json");
   const harness = JSON.parse(readFileSync(manifest));
   const installed = createRequire(manifest);
@@ -90,6 +107,7 @@ try {
   npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
   npmRun(upgrade, ["install", ...candidates]);
   verify(upgrade, true);
+  }
 } catch (error) {
   console.error("Installed-package acceptance failed", error);
   throw error;
