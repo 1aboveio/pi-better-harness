@@ -1,6 +1,6 @@
 // Generated from packages/pi-better-harness/extensions/settings/menu.ts. Do not edit directly.
 import type { ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
-import { getKeybindings, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import * as Tui from "@earendil-works/pi-tui";
 
 export interface MenuItem {
   id: string;
@@ -89,13 +89,13 @@ export function createSettingsMenu(options: {
     const line = () => [start > 0 ? "‹" : "", ...labels.slice(start, end), end < tabs.length ? "›" : ""].filter(Boolean).join("  ");
     while (start > 0) {
       start--;
-      if (visibleWidth(line()) > width) { start++; break; }
+      if (Tui.visibleWidth(line()) > width) { start++; break; }
     }
     while (end < tabs.length) {
       end++;
-      if (visibleWidth(line()) > width) { end--; break; }
+      if (Tui.visibleWidth(line()) > width) { end--; break; }
     }
-    return truncateToWidth(line(), width, "…");
+    return Tui.truncateToWidth(line(), width, "…");
   }
 
   function renderItem(item: MenuItem, active: boolean, width: number, labelWidth: number): string[] {
@@ -104,10 +104,10 @@ export function createSettingsMenu(options: {
     const link = item.kind === "page" || item.kind === "editor";
     const trailing = active && !link ? theme.inverse(value) : theme.fg(active ? "accent" : "muted", value);
     const label = (active ? "> " : "  ") + theme.fg(active ? "accent" : "text", item.label);
-    if (labelWidth + visibleWidth(value) + 4 <= width) {
-      return [label + " ".repeat(labelWidth - visibleWidth(item.label) + 2) + trailing];
+    if (labelWidth + Tui.visibleWidth(value) + 4 <= width) {
+      return [label + " ".repeat(labelWidth - Tui.visibleWidth(item.label) + 2) + trailing];
     }
-    return [truncateToWidth(label, width, "…"), truncateToWidth("    " + trailing, width, "…")];
+    return [Tui.truncateToWidth(label, width, "…"), Tui.truncateToWidth("    " + trailing, width, "…")];
   }
 
   return {
@@ -117,11 +117,11 @@ export function createSettingsMenu(options: {
     set focused(value: boolean) { focused = value; const current = panes.get(tabs[tab]!); if (current) current.focused = value; },
     invalidate() { panes.get(tabs[tab]!)?.invalidate(); },
     handleInput(data: string) {
-      const kb = getKeybindings();
+      const kb = Tui.getKeybindings();
       const section = tabs[tab];
       const current = pane();
-      const left = matchesKey(data, "left") || matchesKey(data, "shift+tab");
-      const right = matchesKey(data, "right") || matchesKey(data, "tab");
+      const left = Tui.matchesKey(data, "left") || Tui.matchesKey(data, "shift+tab");
+      const right = Tui.matchesKey(data, "right") || Tui.matchesKey(data, "tab");
       if ((left || right) && tabs.length > 1 && !current?.editing) {
         if (current) current.focused = false;
         tab = (tab + (left ? -1 : 1) + tabs.length) % tabs.length;
@@ -136,7 +136,7 @@ export function createSettingsMenu(options: {
       const cursor = positions[tab]!;
       if (kb.matches(data, "tui.select.up")) positions[tab] = (cursor + section.items.length - 1) % section.items.length;
       else if (kb.matches(data, "tui.select.down")) positions[tab] = (cursor + 1) % section.items.length;
-      else if (kb.matches(data, "tui.select.confirm") || matchesKey(data, "space")) {
+      else if (kb.matches(data, "tui.select.confirm") || Tui.matchesKey(data, "space")) {
         options.activate(section.items[cursor]!);
         return;
       } else return;
@@ -144,7 +144,7 @@ export function createSettingsMenu(options: {
     },
     render(width: number) {
       const w = Math.max(1, width);
-      const title = truncateToWidth(theme.bold(theme.fg("text", options.title)), w, "…");
+      const title = Tui.truncateToWidth(theme.bold(theme.fg("text", options.title)), w, "…");
       const item = activeItem();
       const section = tabs[tab];
       const cursor = positions[tab] ?? 0;
@@ -155,8 +155,8 @@ export function createSettingsMenu(options: {
         const lines = current.render(w);
         return settingsViewport(height, header, lines, 0, Math.min(lines.length, Math.max(1, height - header.length)), []);
       }
-      if (!item || !section) return settingsViewport(height, header, [truncateToWidth("  No settings available", w, "…")], 0, 1, []);
-      const labelWidth = Math.max(...section.items.map(row => visibleWidth(row.label)));
+      if (!item || !section) return settingsViewport(height, header, [Tui.truncateToWidth("  No settings available", w, "…")], 0, 1, []);
+      const labelWidth = Math.max(...section.items.map(row => Tui.visibleWidth(row.label)));
       const body: string[] = [];
       let selectedStart = 0, selectedEnd = 0;
       for (const [i, row] of section.items.entries()) {
@@ -170,9 +170,9 @@ export function createSettingsMenu(options: {
         if (i === cursor) selectedEnd = body.length;
       }
       const indent = "  ";
-      const wrap = (s: string) => wrapTextWithAnsi(s, Math.max(1, w - indent.length)).map(line => indent + line);
+      const wrap = (s: string) => Tui.wrapTextWithAnsi(s, Math.max(1, w - indent.length)).map(line => indent + line);
       const help = item.description ? wrap(item.description) : [];
-      const kb = getKeybindings();
+      const kb = Tui.getKeybindings();
       const key = (binding: "tui.select.confirm" | "tui.select.cancel") => {
         const name = kb.getKeys(binding)[0] ?? "";
         return name === "escape" ? "Esc" : name.length > 1 ? name.charAt(0).toUpperCase() + name.slice(1) : name;
@@ -188,7 +188,7 @@ export function createSettingsMenu(options: {
       const footer = [...details, ...(details.length ? [""] : []), ...keys];
       if (footer.length) footer.unshift("");
       return settingsViewport(height, header, body, selectedStart, selectedEnd, footer)
-        .map(line => truncateToWidth(line, w, "…"));
+        .map(line => Tui.truncateToWidth(line, w, "…"));
     },
   };
 }
