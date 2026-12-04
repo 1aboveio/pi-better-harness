@@ -130,22 +130,29 @@ export function checkWindowsFile(path: string) { checkPath(path, false, false); 
 /** Called on cold admission, inside a verified private directory, before reuse.
  * Check parents before enumeration. An existing child can carry an explicit ACL.
  */
-export function checkWindowsContents(root: string, skip?: string) {
+export function checkWindowsContents(root: string, names: readonly string[] = readdirSync(root)) {
   const os = api();
-  for (const name of readdirSync(root)) {
+  for (const name of names) {
     const path = join(root, name);
-    if (path === skip) continue;
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) continue;
     const directory = stat.isDirectory();
     const handle = os.openPipe(win32.toNamespacedPath(path), 0x20080, 7, null, 3, 0x02200000, null);
     if (!handle || BigInt.asIntN(64, handle) === -1n) {
       const code = os.lastError();
-      if (code === 2) continue; // A trusted writer removed this entry.
+      if (code === 2 || code === 3) continue; // A trusted writer removed this entry.
       unsafe(path, `cannot inspect existing object (Win32 ${code})`);
     }
     try { checkObject(handle, path, false, directory); }
     finally { os.close(handle); }
-    if (directory) checkWindowsContents(path, skip);
+    if (directory) {
+      let children: string[];
+      try { children = readdirSync(path); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      checkWindowsContents(path, children);
+    }
   }
 }

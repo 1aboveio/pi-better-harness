@@ -57,7 +57,7 @@ function verifyBootstrap(directory) {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 180000,
   });
 }
-function verify(directory, recover = false) {
+function verify(directory, mode = "fresh") {
   const fixtures = [
     ["./fixtures/windows-public-tools.mjs", "windows-public-tools.mjs"],
     ["./fixtures/subagent-console.ps1", "subagent-console.ps1"],
@@ -67,8 +67,9 @@ function verify(directory, recover = false) {
     copyFileSync(fileURLToPath(new URL(source, import.meta.url)), join(directory, name));
   }
   const flags = process.argv.includes("--batch-session") ? ["--batch-session"] : [];
-  if (recover) flags.push("--recover");
-  const launchEnv = recover && defaultCache ? { ...env, LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: defaultCache } : env;
+  if (mode !== "fresh") flags.push("--recover");
+  if (mode === "switch-cache") flags.push("--switch-cache");
+  const launchEnv = mode !== "fresh" && approvedCache ? { ...env, LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: approvedCache } : env;
   execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...flags], {
     cwd: directory, env: launchEnv, stdio: "inherit", windowsHide: true, timeout: 840000,
   });
@@ -90,18 +91,20 @@ try {
   verify(install);
   if (defaultCache) {
     assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache");
-    verify(install, true); // Same npm installation, with the runtime root set only for this launch.
+    assert.equal(existsSync(join(approvedCache, "releases")), false);
+    verify(install, "switch-cache");
+    assert.ok(readdirSync(join(approvedCache, "releases")).length, "cold start did not populate the override cache");
   }
   const reinstall = join(packages, "clean reinstall");
   mkdirSync(reinstall);
   npmRun(reinstall, ["install", ...candidates, ...sdk]);
-  verify(reinstall, true);
+  verify(reinstall, "offline");
 
   const upgrade = join(packages, "registry upgrade");
   mkdirSync(upgrade);
   npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
   npmRun(upgrade, ["install", ...candidates]);
-  verify(upgrade, true);
+  verify(upgrade, "offline");
 } catch (error) {
   console.error("Installed-package acceptance failed", error);
   throw error;

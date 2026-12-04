@@ -76,6 +76,10 @@ async function main(): Promise<void> {
   if (agent === "pi" && !process.env.PI_SERVER_GUARDED_CHILD) {
     const { runtimeRoot } = await import("./runtime/root.ts");
     const root = runtimeRoot(process.env.PI_CODING_AGENT_DIR!, process.env.PI_SERVER_DIR!);
+    if (process.platform === "win32") {
+      const { checkWindowsContents } = await import("./runtime/windows-directory.ts");
+      checkWindowsContents(root.serverDir);
+    }
     const { runGuardian } = await import("./runtime/guardian.ts");
     const rebind = process.env.PI_SERVER_GUARDIAN_REBIND ? JSON.parse(process.env.PI_SERVER_GUARDIAN_REBIND) : undefined;
     if (rebind) {

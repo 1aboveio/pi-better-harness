@@ -67,6 +67,7 @@ test("Windows checks follow their packages, shared sources and generation script
     "packages/pi-better-server/src/startup/install.ts",
     "packages/pi-better-server/src/startup/stage-local.ts",
     "packages/pi-better-server/src/startup/managed-types.ts",
+    "packages/pi-better-server/test/windows-runtime-directory.test.ts",
     "scripts/sync-runtime-domain.mjs",
     "packages/pi-better-server/src/runtime/client.ts",
     "packages/pi-better-server/src/runtime/status-cli.ts",

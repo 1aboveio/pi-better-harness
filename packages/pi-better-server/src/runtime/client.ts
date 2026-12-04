@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { closeSync, lstatSync, openSync, readFileSync } from "node:fs";
-import { checkWindowsFile } from "./windows-directory.ts";
+import { checkWindowsContents, checkWindowsFile } from "./windows-directory.ts";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
@@ -179,6 +179,7 @@ export async function waitForRuntimeOwner(serverDir: string, query: () => Promis
   // A draining owner can outlive its listening socket. Wait for it rather than
   // treating the handoff window as failure or starting a competing writer.
   const ownerDeadline = Date.now() + timeoutMs;
+  if (process.platform === "win32") checkWindowsContents(serverDir, ["daemon-owner"]);
   let backoff = 100;
   for (;;) {
     const owner = inspectDaemonOwner(serverDir);

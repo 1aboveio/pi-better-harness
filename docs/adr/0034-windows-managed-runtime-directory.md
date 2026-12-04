@@ -10,7 +10,7 @@ Walk from a local fixed NTFS volume, opening each component relative to its chec
 
 An ancestor may grant permission to read or create siblings. Each selected child must still have a trusted owner. Refuse rights that can delete a child, delete the directory, change its owner or change its DACL. Evaluate inherit-only entries at the child where they take effect. Recheck ancestor reparse attributes after opening the child. An NTFS directory containing a protected child cannot become a reparse point while that child exists. [NTFS reparse restrictions](https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points)
 
-Check the agent and server trees, the temporary worker registries, workspace directory and any durable subagent directory override on cold daemon startup. The check can read one security descriptor per existing object. A live managed status query checks the registration and endpoint and uses the existing authenticated named pipe. It does not traverse the release or task history.
+On cold startup the client verifies the owner directory before inspecting an existing owner. The guardian verifies the registered transport tree before startup admission or ownership claims. The daemon independently verifies that tree before recovery, including transports within a legacy cache. Under the agent directory it checks runtime databases and their sidecars, repair data, admission records and credential/configuration files. It also checks the selected durable subagent directory and temporary worker registries and workspaces. General package installations, archives and Pi session history are outside this recursive check. A live status query verifies registration and uses the existing authenticated named pipe.
 
 ## Installation and recovery
 

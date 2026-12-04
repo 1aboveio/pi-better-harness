@@ -14,9 +14,12 @@ function ensureDirectory(path: string) {
  * has its own verification immediately before executable reuse.
  */
 export function verifyWindowsRuntimeState({ agentDir, serverDir }: { agentDir: string; serverDir: string }) {
-  const releaseCache = join(agentDir, "managed-runtime");
-  checkWindowsContents(agentDir, releaseCache);
-  if (!serverDir.startsWith(agentDir + "\\")) checkWindowsContents(serverDir, releaseCache);
+  checkWindowsContents(serverDir);
+  const databases = ["operation-coordinator.sqlite", "runtime-log-checkpoints.sqlite", "supervisor-decisions.sqlite"];
+  checkWindowsContents(agentDir, [
+    "catalog-host-admission", "runtime-read-repair", "settings.json", "auth.json", "models.json", "models-store.json",
+    ...databases.flatMap(name => [name, name + "-shm", name + "-wal", name + "-journal"]),
+  ]);
   // Windows can supply an 8.3 profile name in TEMP. Use the long name from the
   // verified handle in the daemon and in workers inheriting its environment.
   const temp = verifiedWindowsTemp(tmpdir());
@@ -26,10 +29,9 @@ export function verifyWindowsRuntimeState({ agentDir, serverDir }: { agentDir: s
     ensureWindowsDirectory(path);
     checkWindowsContents(path);
   }
-  if (process.env.PI_SUBAGENT_DURABLE_DIR) {
-    ensureWindowsDirectory(process.env.PI_SUBAGENT_DURABLE_DIR);
-    checkWindowsContents(process.env.PI_SUBAGENT_DURABLE_DIR);
-  }
+  const durable = process.env.PI_SUBAGENT_DURABLE_DIR?.trim() || join(agentDir, "subagents");
+  ensureWindowsDirectory(durable);
+  checkWindowsContents(durable);
 }
 
 /** Transport selection is durable and independent of installation or package version. */

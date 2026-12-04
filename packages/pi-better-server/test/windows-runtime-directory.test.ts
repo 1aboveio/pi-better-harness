@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs, { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { fileURLToPath } from "node:url";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { runtimeRoot } from "../src/runtime/root.ts";
+import { runtimeRoot, verifyWindowsRuntimeState } from "../src/runtime/root.ts";
 import { prepareLocalRuntimeRoot } from "../src/startup/stage-local.ts";
 import { checkWindowsContents, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../src/runtime/windows-directory.ts";
 
@@ -36,14 +38,40 @@ test("private managed state under corporate ancestor ACEs", { skip: process.plat
     const before = acl(ancestor);
     assert.throws(() => ensureWindowsCodeDirectory(join(ancestor, "code")), /untrusted Allow access mask/);
     const agent = join(ancestor, "agent");
-    const root = runtimeRoot(agent, join(agent, "server"));
+    const root = runtimeRoot(agent, join(agent, "managed-runtime", "transport"));
     assert.deepEqual(runtimeRoot(agent, join(ancestor, "other-server")), root);
     assert.equal(acl(ancestor), before);
     const db = join(agent, "operation-coordinator.sqlite-wal");
     writeFileSync(db, "");
     acl(db, "Read");
-    assert.throws(() => checkWindowsContents(agent), /sqlite-wal.*untrusted Allow/);
+    assert.throws(() => verifyWindowsRuntimeState(root), /sqlite-wal.*untrusted Allow/);
     acl(db, "remove");
+    const journal = join(root.serverDir, "activation.json");
+    writeFileSync(journal, "invalid journal");
+    acl(journal, "Read");
+    assert.throws(() => verifyWindowsRuntimeState(root), /activation.json.*untrusted Allow/);
+    const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const guardian = spawnSync(process.execPath, ["--import", "tsx", cli, "--agent", "pi"], {
+      env: { ...process.env, PI_SERVER_DIR: root.serverDir, PI_CODING_AGENT_DIR: agent, PI_SERVER_GUARDED_CHILD: "" },
+      encoding: "utf8", timeout: 20000,
+    });
+    assert.equal(guardian.status, 1, guardian.stderr);
+    assert.match(guardian.stderr, /activation.json.*untrusted Allow/);
+    rmSync(journal);
+    const previous = { TEMP: process.env.TEMP, TMP: process.env.TMP, PI_SUBAGENT_DURABLE_DIR: process.env.PI_SUBAGENT_DURABLE_DIR };
+    try {
+      const temp = join(ancestor, "temp");
+      ensureWindowsDirectory(temp);
+      process.env.TEMP = process.env.TMP = temp;
+      delete process.env.PI_SUBAGENT_DURABLE_DIR;
+      symlinkSync(temp, join(agent, "unrelated-archive"), "junction");
+      verifyWindowsRuntimeState(root);
+      rmSync(join(agent, "unrelated-archive"));
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
     const deep = join(agent, "cache".repeat(30), "nested".repeat(20));
     mkdirSync(deep, { recursive: true });
     writeFileSync(join(deep, "dependency.js"), "");
@@ -66,6 +94,26 @@ test("private managed state under corporate ancestor ACEs", { skip: process.plat
     symlinkSync(privateChild, junction, "junction");
     assert.throws(() => ensureWindowsDirectory(join(junction, "subdirectory")), /reparse point/);
   } finally { rmSync(ancestor, { recursive: true, force: true }); }
+});
+
+test("a verified task directory can disappear before enumeration", { skip: process.platform !== "win32" }, t => {
+  const root = mkdtempSync(join(userInfo().homedir, "pi-cleanup-"));
+  const task = join(root, "finished-task");
+  const enumerate = fs.readdirSync;
+  try {
+    ensureWindowsDirectory(task);
+    const hook = t.mock.method(fs, "readdirSync", (path: string) => {
+      if (path === task) rmSync(task, { recursive: true });
+      return enumerate(path);
+    });
+    syncBuiltinESMExports();
+    checkWindowsContents(root);
+    assert.ok(hook.mock.calls.some(call => call.arguments[0] === task));
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("Windows selects the runtime cache from the Pi launch environment", { skip: process.platform !== "win32" }, () => {
