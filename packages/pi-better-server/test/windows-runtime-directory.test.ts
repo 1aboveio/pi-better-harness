@@ -42,6 +42,9 @@ test("private managed state under corporate ancestor ACEs", { skip: process.plat
     acl(db, "Read");
     assert.throws(() => checkWindowsContents(agent), /sqlite-wal.*untrusted Allow/);
     acl(db, "remove");
+    const deep = join(agent, "cache".repeat(30), "nested".repeat(20));
+    mkdirSync(deep, { recursive: true });
+    writeFileSync(join(deep, "dependency.js"), "");
     checkWindowsContents(agent);
     const registration = join(agent, "server-registration-v1.json");
     acl(registration, "Write");

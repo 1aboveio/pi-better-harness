@@ -123,11 +123,14 @@ export function checkWindowsContents(root: string, skip?: string) {
   for (const name of readdirSync(root)) {
     const path = join(root, name);
     if (path === skip) continue;
-    const directory = lstatSync(path).isDirectory();
-    const handle = os.openPipe(path, 0x20080, 7, null, 3, 0x02200000, null);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) continue;
+    const directory = stat.isDirectory();
+    const handle = os.openPipe(win32.toNamespacedPath(path), 0x20080, 7, null, 3, 0x02200000, null);
     if (!handle || BigInt.asIntN(64, handle) === -1n) {
-      if (os.lastError() === 2) continue; // A trusted writer removed this entry.
-      unsafe(path, "cannot inspect existing object");
+      const code = os.lastError();
+      if (code === 2) continue; // A trusted writer removed this entry.
+      unsafe(path, `cannot inspect existing object (Win32 ${code})`);
     }
     try { checkObject(handle, path, false, directory); }
     finally { os.close(handle); }
