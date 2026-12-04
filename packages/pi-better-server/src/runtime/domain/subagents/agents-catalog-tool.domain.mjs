@@ -8,7 +8,7 @@ import { presentCatalog, presentCatalogEntry } from "./agent-inspection.domain.m
 import { canonicalCatalogId } from "./catalog-schema.domain.mjs";
 import { defaultUserRoot, loadCatalog } from "./catalog-store.domain.mjs";
 import { withAgentSessionSettings } from "./agent-session-settings.domain.mjs";
-import { openSharedCatalog } from "./shared-catalog.domain.mjs";
+import { ManagedRuntimeUnavailable, openSharedCatalog } from "./shared-catalog.domain.mjs";
 export function agentsCatalogTool(Type, deps = {}) {
     return {
         name: "agents_catalog",
@@ -37,7 +37,13 @@ export function agentsCatalogTool(Type, deps = {}) {
                 return toolError(`agents_catalog action must be list or inspect, got ${JSON.stringify(action ?? "")}. It does not create, import, reload, or launch. Nothing was written.`);
             }
             const host = resolveHost(ctx, deps);
-            const remote = (deps.sharedCatalog ?? !deps.userRoot) ? await openSharedCatalog(host.cwd, host.userRoot, "catalog-tool", host.projectTrusted) : undefined;
+            const remote = (deps.sharedCatalog ?? !deps.userRoot) ? await openSharedCatalog(host.cwd, host.userRoot, "catalog-tool", host.projectTrusted, _signal)
+                .catch(error => {
+                _signal?.throwIfAborted();
+                if (!deps.allowLocalDiscovery || !(error instanceof ManagedRuntimeUnavailable))
+                    throw error;
+                return undefined;
+            }) : undefined;
             let snapshot;
             try {
                 snapshot = remote ? await remote.get(host.sessionSettings ?? deps.sessionSettings?.snapshot())

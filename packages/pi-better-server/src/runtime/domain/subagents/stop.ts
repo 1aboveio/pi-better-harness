@@ -41,6 +41,8 @@ import {
 } from "./registry.ts";
 import { stopWindowsProcess } from "./shared-windows-native.mjs";
 import { killProcessTree } from "./spawn.ts";
+import { directStorage } from "./session-store.ts";
+import { stopDirectChild } from "./direct-owner.ts";
 
 export type StopOutcome =
     | { action: "stopped"; id: string }
@@ -208,6 +210,10 @@ export function stopRun(id: string, deps: StopDeps = {}): StopOutcome {
     const probe = deps.probe ?? realProcessProbe;
     const now = typeof deps.now === "function" ? deps.now() : Date.now();
     const status = effectiveStatus(meta);
+    if (directStorage.getStore() && isStoppableStatus(meta.status)) {
+        stopDirectChild(id);
+        return recordStopped(meta, now);
+    }
 
     if (status === "running") {
         // Supervised path: same process-group kill + killed write as before.

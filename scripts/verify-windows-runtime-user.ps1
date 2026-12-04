@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory,ParameterSetName='Provision')][string] $Packs,
     [Parameter(ParameterSetName='Provision')][switch] $Product,
     [Parameter(ParameterSetName='Provision')][switch] $CorporateProfile,
+    [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(Mandatory,ParameterSetName='Peer')][string] $ObservePipeIn
 )
 $ErrorActionPreference = 'Stop'
@@ -99,8 +100,10 @@ try {
         Copy-Item "$PSScriptRoot/fixtures/windows-public-tools.mjs","$PSScriptRoot/fixtures/subagent-console.ps1" $fixtures.FullName
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/test/support/subagent-offline-model.ts" $support.FullName
         Copy-Item "$PSScriptRoot/smoke-subagent-bootstrap.mjs" $scripts.FullName
+        Copy-Item "$PSScriptRoot/smoke-direct-subagents.mjs" $scripts.FullName
         Copy-Item "$PSScriptRoot/fixtures/subagent-console.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/package.json" "$root/packages/pi-better-server"
+        if ($DirectOnly) { $productArgs += '--direct-only' }
         $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
             -ArgumentList $productArgs -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
         if ($child.ExitCode -ne 0) { throw "Installed Windows public tools exited $($child.ExitCode)." }
