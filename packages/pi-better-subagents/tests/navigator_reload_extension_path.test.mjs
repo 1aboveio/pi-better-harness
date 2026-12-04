@@ -306,6 +306,7 @@ function bootRegisteredNavigator(mod, { writeMeta, metaBase }) {
         async reload() {
             // Host reload / session switch without a guaranteed shutdown first.
             await handlers.session_start({}, ctx);
+            await eventually(() => seededIds.every(id => requestWorkDetail(id)?.detail));
         },
         async shutdown() { await handlers.session_shutdown?.({}, ctx); },
         focusViaLeftKey() {
