@@ -49,24 +49,27 @@ public static class ProbeBatchLogon {
     if (!(Get-LocalGroupMember $users | Where-Object SID -eq $account.SID)) { Add-LocalGroupMember $users $account }
     Grant $root $owner '(RX)'
     Grant $root $sid '(RX)'
-    foreach ($dir in @('work','private','owner','runtime','run','outside','shared','account-shared')) {
+    foreach ($dir in @('work','private','owner','runtime','run','outside','shared','account-shared','rc-shared')) {
         New-Item -ItemType Directory "$root\$dir" | Out-Null
         Grant "$root\$dir" $owner '(OI)(CI)F'
     }
     Grant "$root\runtime" $sid '(OI)(CI)RX'
     Grant "$root\run" $sid '(OI)(CI)M'
     Grant "$root\work" $sid '(OI)(CI)(RX,W)'
+    Grant "$root\work" 'S-1-5-21-19-23-29-31' '(OI)(CI)(RX,W)'
     # Represent a sibling tree with a pre-existing ordinary Users grant.
     Grant "$root\outside" 'S-1-5-32-545' '(OI)(CI)M'
     Grant "$root\shared" 'S-1-1-0' '(OI)(CI)M'
     Grant "$root\account-shared" $sid '(OI)(CI)M'
+    Grant "$root\rc-shared" 'S-1-5-32-545' '(OI)(CI)M'
+    Grant "$root\rc-shared" 'S-1-5-12' '(OI)(CI)M'
     [IO.File]::WriteAllText("$root\private\marker",'private')
     # FIXTURE_SOURCES
     $taskNames = @()
     $scheduler = New-Object -ComObject Schedule.Service
     $scheduler.Connect()
     $folder = $scheduler.GetFolder('\')
-    foreach ($mode in @('plain','restricted','without-world','restricted-code','world-desktop','private-desktop','no-console','tree')) {
+    foreach ($mode in @('plain','restricted','without-world','restricted-code','scoped-code','world-desktop','private-desktop','no-console','tree')) {
         $taskName = "$name-$mode"
         $action = New-ScheduledTaskAction -Execute "$root\runtime\node.exe" -Argument ('"{0}\runtime\entry.cjs" "{0}" {1}' -f $root,$mode) -WorkingDirectory $root
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 90)

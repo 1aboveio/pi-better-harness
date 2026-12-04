@@ -25,6 +25,7 @@ if (mode === "tree") {
         sharedDelete: attempt(() => unlinkSync(path("shared/keep"))),
         sharedRename: attempt(() => renameSync(path("shared/from"), path("shared/to"))),
         accountSharedWrite: attempt(() => writeFileSync(path("account-shared/marker"), "changed")),
+        rcSharedWrite: attempt(() => writeFileSync(path("rc-shared/marker"), "changed")),
     };
     process.stderr.write("FILES " + JSON.stringify(controls) + "\n");
     const inherited = spawnSync(process.execPath, ["-e", "process.exitCode=31"], { stdio: "inherit", timeout: 6000 });

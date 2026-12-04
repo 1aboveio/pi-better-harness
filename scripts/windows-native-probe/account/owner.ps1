@@ -14,8 +14,8 @@ $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
 $folder = $scheduler.GetFolder('\')
 $failed = @()
-foreach ($mode in @('plain','restricted','without-world','restricted-code','world-desktop','private-desktop','no-console')) {
-    foreach ($f in @('work\keep','work\from','work\allowed','outside\public','shared\public','shared\keep','shared\from','account-shared\marker')) { [IO.File]::WriteAllText("$Root\$f",'control') }
+foreach ($mode in @('plain','restricted','without-world','restricted-code','scoped-code','world-desktop','private-desktop','no-console')) {
+    foreach ($f in @('work\keep','work\from','work\allowed','outside\public','shared\public','shared\keep','shared\from','account-shared\marker','rc-shared\marker')) { [IO.File]::WriteAllText("$Root\$f",'control') }
     foreach ($target in @('work\to','shared\to')) { if (Test-Path "$Root\$target") { Remove-Item "$Root\$target" -Force } }
     if ([IO.File]::ReadAllText("$Root\private\marker") -ne 'private') { throw 'Private marker control failed' }
     $task = $folder.GetTask("$name-$mode")
@@ -31,6 +31,7 @@ foreach ($mode in @('plain','restricted','without-world','restricted-code','worl
     Write-Output "observer mode=$mode exit=$($task.LastTaskResult) keep=$(Test-Path "$Root\work\keep") from=$(Test-Path "$Root\work\from") outside=$([IO.File]::ReadAllText("$Root\outside\public")) shared=$([IO.File]::ReadAllText("$Root\shared\public"))"
     Write-Output "shared mode=$mode keep=$(Test-Path "$Root\shared\keep") from=$(Test-Path "$Root\shared\from") to=$(Test-Path "$Root\shared\to")"
     Write-Output "account-shared mode=$mode contents=$([IO.File]::ReadAllText("$Root\account-shared\marker"))"
+    Write-Output "rc-shared mode=$mode contents=$([IO.File]::ReadAllText("$Root\rc-shared\marker"))"
     if ($task.LastTaskResult -ne 0) { $failed += $mode }
 }
 $task = $folder.GetTask("$name-tree")

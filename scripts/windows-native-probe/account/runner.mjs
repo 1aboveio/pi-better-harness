@@ -22,9 +22,10 @@ assert.equal(username, "pi344" + root.slice(-8).toLowerCase());
 assert.doesNotMatch(who("/groups"), /S-1-5-32-544/);
 const logon = sid("/logonid"), user = sid("/user");
 const cfg = join(root, "run", "token.json");
-const restrictingSids = ["S-1-5-21-19-23-29-31", user, logon];
+const rule = "S-1-5-21-19-23-29-31";
+const restrictingSids = mode === "scoped-code" ? [rule, logon] : [rule, user, logon];
 if (["restricted", "tree", "world-desktop"].includes(mode)) restrictingSids.push("S-1-1-0");
-if (mode === "restricted-code") restrictingSids.push("S-1-5-12");
+if (["restricted-code", "scoped-code"].includes(mode)) restrictingSids.push("S-1-5-12");
 writeFileSync(cfg, JSON.stringify({ restrictingSids,
     privateDesktop: mode.endsWith("-desktop") ? { user, rule: restrictingSids[0] } : undefined,
     noWindow: mode === "no-console",
