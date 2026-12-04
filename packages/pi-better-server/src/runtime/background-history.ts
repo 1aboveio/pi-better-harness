@@ -237,6 +237,7 @@ export class BackgroundHistory {
       FROM background_history WHERE dismissed = 0${diagnosticScope}`).get(...ownerArgs);
     return { records: records.slice(0, scope.limit ?? 10).map((meta: any) => ({ id: meta.id, found: true, readable: true, meta })),
       page: { total: Number(aggregate.n), before, nextCursor: page.nextCursor, resource,
+        ...(!scope.backgroundAll && scope.cwd !== durableWorkspace && { workspaceAlias: { cwd: scope.cwd, target: durableWorkspace } }),
         contentRevision: digest([aggregate.n, revisions.content, diagnostics.unreadable, diagnostics.unknown]), failureRevision: digest(revisions.failure),
         unreadable: Number(diagnostics.unreadable ?? 0), unknown: scope.backgroundAll ? 0 : Number(diagnostics.unknown ?? 0) } };
   }

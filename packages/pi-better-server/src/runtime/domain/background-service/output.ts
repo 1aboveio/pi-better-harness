@@ -858,7 +858,10 @@ export function formatList(options: OutputOptions = {}, index = listTaskRecords(
       if (record.found) unreadable += 1;
       continue;
     }
-    const ownership = classifyOwnership(record.meta, options);
+    const alias = index.page?.workspaceAlias;
+    const canonical = alias && options.origin?.cwd === alias.cwd && record.meta.callbackOrigin?.cwd === alias.target
+      && (record.meta as BackgroundTaskMeta & { durable?: boolean }).durable;
+    const ownership = classifyOwnership(record.meta, canonical ? { ...options, origin: { ...options.origin!, cwd: alias.target } } : options);
     if (ownership === "allow") {
       if (!wanted || wanted.has(record.meta.status) || wanted.has("running") && (record.meta as BackgroundTaskMeta & { durable?: boolean; active?: boolean }).durable
         && (record.meta as BackgroundTaskMeta & { active?: boolean }).active) allowed.push(record.meta);

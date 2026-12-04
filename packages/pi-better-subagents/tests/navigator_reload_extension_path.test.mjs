@@ -466,6 +466,7 @@ describe("registered extension path: session_start reload cleanup", () => {
         nav.press("x");
         assert.equal(timerSpies.pendingIntervals(), 1, "foreground retains only recipient reconciliation");
         const intervalsBeforeReload = new Set(timerSpies.intervalIds());
+        await eventually(() => timerSpies.pendingTimeouts() <= 3);
         assert.equal(timerSpies.pendingTimeouts(), 3, "main-list polling, detail refresh and close-arm deadlines are live");
         const deadlinesBeforeReload = new Set(timerSpies.timeoutIds());
         assert.match(component.render(120).join("\n"), /x again to stop reload-job/);
