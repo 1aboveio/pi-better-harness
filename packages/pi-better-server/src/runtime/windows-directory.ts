@@ -127,6 +127,14 @@ export function verifiedWindowsTemp(path: string): string { return checkPath(pat
 export function ensureWindowsCodeDirectory(path: string) { checkPath(path, true, true, true); }
 export function checkWindowsFile(path: string) { checkPath(path, false, false); }
 
+/** Check the effective NTFS access on a newly created private staging file. */
+export function checkWindowsExecuteAccess(path: string) {
+  const os = api();
+  const handle = os.openPipe(win32.toNamespacedPath(path), 0x20 /* FILE_EXECUTE */, 7, null, 3, 0x00200000, null);
+  if (!handle || BigInt.asIntN(64, handle) === -1n) unsafe(path, `cannot open for execution (Win32 ${os.lastError()})`);
+  os.close(handle);
+}
+
 /** Called on cold admission, inside a verified private directory, before reuse.
  * Check parents before enumeration. An existing child can carry an explicit ACL.
  */

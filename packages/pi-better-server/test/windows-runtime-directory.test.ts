@@ -130,14 +130,27 @@ test("Windows selects the runtime cache from the Pi launch environment", { skip:
     process.env.PI_SERVER_RUNTIME_ROOT = override;
     assert.equal(prepareLocalRuntimeRoot({ agentDir }), override);
     process.env.PI_SERVER_RUNTIME_ROOT = "relative";
-    assert.throws(() => prepareLocalRuntimeRoot({ agentDir }), /unsafe install root/);
+    assert.equal(prepareLocalRuntimeRoot({ agentDir }), legacy);
+    const unusable = join(base, "bad-layout");
+    mkdirSync(unusable);
+    writeFileSync(join(unusable, "locks"), "not a directory");
+    process.env.PI_SERVER_RUNTIME_ROOT = unusable;
+    assert.equal(prepareLocalRuntimeRoot({ agentDir }), legacy);
+    assert.throws(() => prepareLocalRuntimeRoot({ installRoot: unusable }));
     delete process.env.PI_SERVER_RUNTIME_ROOT;
     const junction = join(base, "redirect");
     symlinkSync(local, junction, "junction");
     process.env.LOCALAPPDATA = junction;
     const otherAgent = join(base, "other");
     assert.equal(prepareLocalRuntimeRoot({ agentDir: otherAgent }), join(otherAgent, "managed-runtime"));
-    assert.throws(() => prepareLocalRuntimeRoot({ agentDir: junction }), /no usable default Windows runtime root/);
+    assert.throws(() => prepareLocalRuntimeRoot({ agentDir: junction }), /no usable Windows runtime root/);
+    process.env.LOCALAPPDATA = local;
+    const releases = join(local, "PiBetter", "managed-runtime", "releases");
+    rmSync(releases, { recursive: true });
+    writeFileSync(releases, "blocked");
+    const programs = join(local, "Programs", "PiBetter", "managed-runtime");
+    assert.equal(prepareLocalRuntimeRoot({ agentDir: junction }), programs);
+    for (const name of ["locks", "releases"]) assert.deepEqual(fs.readdirSync(join(programs, name)), []);
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;

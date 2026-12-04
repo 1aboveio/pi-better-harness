@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { checkWindowsContents, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
-import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { checkWindowsContents, checkWindowsExecuteAccess, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { digest, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
 import { decodeServerArtifact } from "./artifact.ts";
@@ -36,24 +36,45 @@ function prepareRoot(path: string): string {
   if (windows) ensureWindowsCodeDirectory(path);
   else checkDirectory(root, true);
   if (realpathSync(root) !== root || (process.getuid && lstatSync(root).uid !== process.getuid())) throw new Error("permission: unsafe install root");
+  if (windows) {
+    const locks = join(root, "locks"), releases = join(root, "releases");
+    ensureWindowsDirectory(locks);
+    ensureWindowsDirectory(releases);
+    // Exercise the directory operations used to lock and publish a build.
+    let probe = mkdtempSync(join(root, ".probe-"));
+    try {
+      const file = join(probe, "check.exe");
+      writeFileSync(file, "Pi runtime directory probe\n", { flag: "wx" });
+      checkWindowsExecuteAccess(file);
+      for (const parent of [locks, releases]) {
+        const target = join(parent, basename(probe));
+        renameSync(probe, target);
+        probe = target;
+      }
+    } finally { rmSync(probe, { recursive: true, maxRetries: 3 }); }
+  }
   return root;
 }
 
 export function prepareLocalRuntimeRoot(options: LocalRoot): string {
-  const requested = options.installRoot ?? (windows ? process.env.PI_SERVER_RUNTIME_ROOT || undefined : undefined);
-  if (requested !== undefined) return prepareRoot(requested);
+  if (options.installRoot !== undefined) return prepareRoot(options.installRoot);
   const legacy = join(options.agentDir!, "managed-runtime");
   if (!windows) return prepareRoot(legacy);
   const local = process.env.LOCALAPPDATA;
-  const candidates = local && isAbsolute(local) ? [join(local, "PiBetter", "managed-runtime")] : [];
-  if (existsSync(legacy)) candidates.unshift(legacy);
-  else candidates.push(legacy);
+  const candidates = [
+    process.env.PI_SERVER_RUNTIME_ROOT,
+    existsSync(legacy) ? legacy : undefined,
+    local && isAbsolute(local) ? join(local, "PiBetter", "managed-runtime") : undefined,
+    legacy,
+    local && isAbsolute(local) ? join(local, "Programs", "PiBetter", "managed-runtime") : undefined,
+  ];
   const failures: string[] = [];
   for (const path of new Set(candidates)) {
+    if (!path) continue;
     try { return prepareRoot(path); }
     catch (error) { failures.push(`${path}: ${error instanceof Error ? error.message : String(error)}`); }
   }
-  throw new Error(`permission: no usable default Windows runtime root. ${failures.join("\n")}\nSet PI_SERVER_RUNTIME_ROOT to an approved private directory before starting pi.`);
+  throw new Error(`permission: no usable Windows runtime root. ${failures.join("\n")}\nSet PI_SERVER_RUNTIME_ROOT to an approved private directory before starting pi.`);
 }
 
 export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot): Promise<StagedRuntime> {
@@ -64,10 +85,6 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
   if (process.env.PI_SERVER_COMMAND) throw new Error("Runtime staging: explicit PI_SERVER_COMMAND opts out of managed installation");
   if (artifact.build.platform !== `${process.platform}-${process.arch}`) throw new Error("Runtime staging: artifact platform does not match target");
   const root = prepareLocalRuntimeRoot(options);
-  if (windows) {
-    ensureWindowsDirectory(join(root, "locks"));
-    ensureWindowsDirectory(join(root, "releases"));
-  }
   const distribution = nodeDistribution(artifact.build.platform);
   const finalRoot = join(root, "releases", artifact.build.contentId);
   const work = mkdtempSync(join(root, ".stage-"));
@@ -126,7 +143,12 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
     const env = { HOME: home, ...(windows ? { SystemRoot: process.env.SystemRoot, USERPROFILE: home, TEMP: work, TMP: work } : {}),
       PATH: dirname(node) };
     const result = await execute(node, [join(work, "installer.ts"), work, root, sha, reuse ? "reuse-only" : "online", artifact.build.contentId, "--caller-cleans"],
-      { cwd: work, env, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+      { cwd: work, env, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }).catch(error => {
+        if (windows && ["EPERM", "EACCES"].includes(error.code)) {
+          throw new Error(`permission: Windows refused to start the verified runtime in ${root}: ${error.message}`, { cause: error });
+        }
+        throw error;
+      });
     signal?.throwIfAborted();
     const runtime = validateStaged(JSON.parse(result.stdout));
     if (runtime.root !== finalRoot) throw new Error("Runtime staging: unexpected published identity");

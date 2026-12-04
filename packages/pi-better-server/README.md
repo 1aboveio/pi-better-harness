@@ -32,16 +32,16 @@ Each session's conversation is an ordinary Pi session JSONL in the usual
 
 ### Managed Windows profiles
 
-Install the package normally, then run `pi`. On first use the managed runtime selects a private executable cache. New setups prefer `%LOCALAPPDATA%\PiBetter\managed-runtime`. Upgrades reuse a verified `<agentDir>\managed-runtime` cache when present. If a default directory fails the Windows permission checks, Pi tries the other candidate.
+Install the package normally, then run `pi`. When the managed runtime first starts, Pi checks NTFS permissions and tests creating, writing, moving and removing files in the cache. New setups prefer `%LOCALAPPDATA%\PiBetter\managed-runtime`. Upgrades first try the existing `<agentDir>\managed-runtime` cache. Alternatives include the agent cache and `%LOCALAPPDATA%\Programs\PiBetter\managed-runtime`.
 
-If both defaults are refused, ask IT for an approved private NTFS directory. Set the optional override in PowerShell **before starting Pi**:
+To prefer a specific private NTFS directory, set it in PowerShell **before starting Pi**:
 
 ```powershell
 $env:PI_SERVER_RUNTIME_ROOT = 'D:\PiPrivate\runtime'
 pi
 ```
 
-Both bundled and standalone clients honor the launch environment. Run `pi-subagents-runtime-status` in the same shell for diagnostics. See the [Windows directory security decision](../../docs/adr/0034-windows-managed-runtime-directory.md) for supported permissions and rollback.
+If the preferred directory fails the probe, Pi automatically tries the defaults. On the first successful fallback it prints the selected path in the terminal. If all probes fail, the error lists the attempted paths and reasons. Run `pi-subagents-runtime-status` in the same shell for diagnostics. See the [Windows directory security decision](../../docs/adr/0034-windows-managed-runtime-directory.md) for supported permissions and rollback.
 
 ### Session and daemon lifetime
 

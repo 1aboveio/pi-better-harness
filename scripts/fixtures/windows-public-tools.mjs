@@ -14,6 +14,7 @@ const harness = join(install, "node_modules/pi-better-harness");
 const agent = join(root, "agent"), workspace = join(root, "project"), session = join(root, "foreground.jsonl");
 const recovering = process.argv.includes("--recover");
 const switchingCache = process.argv.includes("--switch-cache");
+const checkFallback = process.argv.includes("--check-fallback");
 mkdirSync(agent, { recursive: true }); mkdirSync(workspace, { recursive: true });
 const { defaultSandboxPermissions } = await import(pathToFileURL(join(harness, "node_modules/pi-better-sandbox/permissions.ts")));
 const permissions = defaultSandboxPermissions();
@@ -151,16 +152,25 @@ async function sandboxBaseline() {
 }
 
 try {
-  if (!sandboxBaselineRun && (!recovering || switchingCache)) {
+  if (!sandboxBaselineRun && (!recovering || switchingCache || checkFallback)) {
     let instance;
     for (const name of ["pi-better-subagents", "pi-better-background-tasks"]) {
+      if (checkFallback && instance) {
+        const owner = join(agent, "server", "daemon-owner");
+        const deadline = Date.now() + 60000;
+        while (existsSync(owner) && Date.now() < deadline) await delay(500);
+        assert.ok(!existsSync(owner), "expected a second cold start");
+      }
       const cli = join(install, "node_modules", name, "runtime-client/src/runtime/status-cli.mjs");
       const status = await execute(process.execPath, [cli], { cwd: workspace, env, windowsHide: true, timeout: 420000 })
         .catch(error => { console.error(name, error.stderr); throw error; });
       const identity = JSON.parse(status.stdout);
       assert.equal(identity.agentDir, agent);
       assert.ok(identity.instanceId);
-      if (instance) assert.equal(identity.instanceId, instance);
+      if (checkFallback) {
+        const message = "PI_SERVER_RUNTIME_ROOT was unavailable. Using runtime cache " + join(env.LOCALAPPDATA, "PiBetter", "managed-runtime");
+        assert.equal(status.stderr.includes(message), !instance, status.stderr);
+      } else if (instance) assert.equal(identity.instanceId, instance);
       instance = identity.instanceId;
       console.log(name, "runtime status", status.stdout.slice(0, 500));
     }

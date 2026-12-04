@@ -75,7 +75,10 @@ function verify(directory, mode = "fresh") {
   if (sandboxBaseline) flags.push("--sandbox-baseline");
   if (mode !== "fresh") flags.push("--recover");
   if (mode === "switch-cache") flags.push("--switch-cache");
-  const launchEnv = mode !== "fresh" && approvedCache ? { ...env, LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: approvedCache } : env;
+  if (mode === "fallback") flags.push("--check-fallback");
+  let launchEnv = env;
+  if (mode === "fallback") launchEnv = { ...env, PI_SERVER_RUNTIME_ROOT: join(ancestor, "rejected-cache") };
+  else if (mode !== "fresh" && approvedCache) launchEnv = { ...env, LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: approvedCache };
   execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...flags], {
     cwd: directory, env: launchEnv, stdio: "inherit", windowsHide: true, timeout: 840000,
   });
@@ -102,6 +105,7 @@ try {
     verify(install);
     if (defaultCache) {
       assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache");
+      verify(install, "fallback");
       assert.equal(existsSync(join(approvedCache, "releases")), false);
       verify(install, "switch-cache");
       assert.ok(readdirSync(join(approvedCache, "releases")).length, "cold start did not populate the override cache");

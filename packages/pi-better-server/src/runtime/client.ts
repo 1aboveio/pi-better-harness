@@ -40,6 +40,16 @@ export interface RuntimeOptions {
   offline?: boolean;
 }
 
+function reportWindowsRuntimeRoot(root: string, preferred?: string) {
+  const fallback = preferred && preferred.toLowerCase() !== root.toLowerCase();
+  // Both standalone clients may finish the same cold start concurrently.
+  try { closeSync(openSync(join(root, fallback ? ".fallback-reported" : ".location-reported"), "wx", 0o600)); }
+  catch { return; }
+  process.stderr.write(fallback
+    ? `Pi: PI_SERVER_RUNTIME_ROOT was unavailable. Using runtime cache ${root}\n`
+    : `Pi: Using runtime cache ${root}\n`);
+}
+
 type Startup = { worker: Worker; waiters: number };
 const startupKey = Symbol.for("pi-better-runtime.foreground-starts.v1");
 const starts = (globalThis as typeof globalThis & { [startupKey]?: Map<string, Startup> })[startupKey] ??= new Map<string, Startup>();
@@ -167,7 +177,11 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     options.signal?.throwIfAborted();
-    try { return await query(); }
+    try {
+      const status = await query();
+      if (process.platform === "win32") reportWindowsRuntimeRoot(runtime.installRoot, options.installRoot ?? process.env.PI_SERVER_RUNTIME_ROOT);
+      return status;
+    }
     catch (error) { if (!["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
     await delay(50, undefined, { signal: options.signal });
   }
