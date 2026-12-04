@@ -10,14 +10,18 @@ if ($Guest) {
     $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     Write-Output "$($os.ProductName) $($os.CurrentBuild).$($os.UBR) $($id.Name) non-admin"
     & "$root\node.exe" "$root\probe.mjs"
+    if ($LASTEXITCODE -eq 22) {
+        & "$root\node.exe" "$root\legacy.mjs"
+    }
     exit $LASTEXITCODE
 }
 New-Item -ItemType Directory $root | Out-Null
 Copy-Item "$PSScriptRoot\*" $root
+Copy-Item ".\archived-spike\spike-windows\launch.mjs",".\archived-spike\spike-windows\acl.mjs" $root
 Copy-Item (Get-Command node.exe).Source "$root\node.exe"
 Push-Location $root
 try {
-    npm.cmd install --no-audit --no-fund --ignore-scripts --no-save '@microsoft/mxc-sdk@1.1.0'
+    npm.cmd install --no-audit --no-fund --ignore-scripts --no-save '@microsoft/mxc-sdk@1.1.0' 'koffi@3.3.1'
     if ($LASTEXITCODE -ne 0) { throw 'SDK install failed' }
     Get-FileHash "$root\node_modules\@microsoft\mxc-sdk\bin\x64\mxc_ffi.dll"
 } finally { Pop-Location }

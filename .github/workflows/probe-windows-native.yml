@@ -23,6 +23,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24.21.0
+      - uses: actions/checkout@v4
+        with:
+          ref: 0fd0a2bd108b14eeff720578a1214edd49049bd3
+          path: archived-spike
+          sparse-checkout: spike-windows
+          persist-credentials: false
       - name: Probe ProcessContainer as a standard user
         shell: powershell
         run: .\scripts\windows-native-probe\run.ps1

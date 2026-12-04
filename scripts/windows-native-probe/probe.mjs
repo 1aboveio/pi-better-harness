@@ -33,6 +33,7 @@ async function qualify() {
         if (!facts.tier && facts.error && !facts.probes.baseContainerApiPresent &&
             /PSEC|ProcessContainer|BaseContainer/i.test(error.message)) {
             console.log("UNAVAILABLE: PSEC absent, confined controls could not start");
+            process.exitCode = 22;
             return;
         }
         throw error;
