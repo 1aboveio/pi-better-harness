@@ -19,9 +19,9 @@ if ($Guest) {
     Run-Wsl --version
     Run-Wsl --import $distro (Join-Path $env:LOCALAPPDATA $distro) "$root\debian.wsl" --version 2
     Run-Wsl -d $distro -u root --exec apt-get -q update
-    Run-Wsl -d $distro -u root --exec apt-get -qy install --no-install-recommends bubblewrap
+    Run-Wsl -d $distro -u root --exec apt-get -qy install --no-install-recommends bubblewrap passwd
     Run-Wsl -d $distro -u root --exec tar -xzf /mnt/c/Users/Public/PiWslProbe/node.tar.gz -C /usr/local --strip-components=1 node-v24.14.1-linux-x64/bin/node
-    Run-Wsl -d $distro -u root --exec useradd --create-home harness
+    Run-Wsl -d $distro -u root --exec /usr/sbin/useradd --create-home harness
     Run-Wsl -d $distro -u harness --exec uname -sr
     $env:WINVM_WSL_USER = 'harness'
     & "$root\node.exe" "$root\probe-windows-wsl.mjs" --require-wsl2
