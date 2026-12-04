@@ -25,6 +25,8 @@ if ($Guest) {
     Run-Wsl -d $distro -u harness --exec uname -sr
     $env:WINVM_WSL_USER = 'harness'
     & "$root\node.exe" "$root\probe-windows-wsl.mjs" --require-wsl2
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & "$root\node.exe" "$root\probe-wsl-lifecycle.mjs"
     exit $LASTEXITCODE
 }
 
@@ -41,6 +43,7 @@ Download-Verified 'https://salsa.debian.org/debian/WSL/-/jobs/9606244/artifacts/
 Download-Verified 'https://nodejs.org/dist/v24.14.1/node-v24.14.1-linux-x64.tar.gz' "$root\node.tar.gz" 'ace9fa104992ed0829642629c46ca7bd7fd6e76278cb96c958c4b387d29658ea'
 Copy-Item (Get-Command node.exe).Source "$root\node.exe"
 Copy-Item "$PSScriptRoot\probe-windows-wsl.mjs" $root
+Copy-Item "$PSScriptRoot\probe-wsl-lifecycle.mjs" $root
 Copy-Item $PSCommandPath $root
 
 $password = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'aA1!') -AsPlainText -Force
