@@ -99,6 +99,15 @@ function temp(t) {
   return dir;
 }
 
+function useAgentDir(t, dir) {
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+  });
+}
+
 test("import is byte-exact, repeatable, retains history and does not publish a failed update", t => {
   const dir = temp(t);
   const row = (slug, text) => ({ slug, model_messages: { instructions_template: text } });
@@ -120,15 +129,19 @@ test("import is byte-exact, repeatable, retains history and does not publish a f
   }
 });
 
-test("named section keeps unrelated sections and chooses the exact provider and model", () => {
+test("named section keeps unrelated sections and chooses the exact provider and model", t => {
+  const dir = temp(t);
+  useAgentDir(t, dir);
   const handlers = {};
   const inspect = register({ on: (name, callback) => { handlers[name] = callback; }, appendEntry() {} });
+  const sections = { existing: "Keep me" };
   function select(provider, id) {
-    const sections = { existing: "Keep me" };
     handlers.before_agent_start({ systemPromptOptions: { sections } }, { model: { provider, id } });
     assert.equal(sections.existing, "Keep me");
     return sections.codex_model_instructions;
   }
+  assert.equal(select("openai", idA), undefined);
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ piBetterHarness: { openaiModelInstructionTemplate: true } }));
   assert.equal(select("openai", idA), body(idA));
   assert.equal(inspect().sha256, models[idA]);
   assert.ok(!Object.hasOwn(inspect(), "text"));
@@ -138,10 +151,15 @@ test("named section keeps unrelated sections and chooses the exact provider and 
   assert.equal(select("unrelated", idA), undefined);
   assert.equal(inspect(), null);
   assert.equal(inspect({ includeText: true }), null);
+  assert.equal(select("openai-codex", idB), body(idB));
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ piBetterHarness: { openaiModelInstructionTemplate: false } }));
+  assert.equal(select("openai-codex", idB), undefined);
+  assert.equal(inspect({ includeText: true }), null);
 });
 
 test("recorded Pi requests use the official text through switch, compact, resume and fork", async t => {
   const dir = temp(t);
+  useAgentDir(t, dir);
   const requests = [];
   const server = createServer(async (req, res) => {
     const data = [];
@@ -184,8 +202,12 @@ test("recorded Pi requests use the official text through switch, compact, resume
     assert.ok(!prompt.includes("LOCAL_CACHE_TRAP"));
     for (const known of [idA, idB]) assert.equal(prompt.split(body(known)).length - 1, Number(known === id));
   }
+  const preference = enabled => writeFileSync(join(dir, "settings.json"),
+    JSON.stringify({ piBetterHarness: { openaiModelInstructionTemplate: enabled } }));
   const manager = SessionManager.create(dir, dir);
   const session = await open(manager, idA);
+  await check(session, undefined);
+  preference(true);
   await check(session, idA);
   const first = requests.at(-1).messages[0].content;
   await check(session, idA);
@@ -198,5 +220,12 @@ test("recorded Pi requests use the official text through switch, compact, resume
   await check(session, idB);
   const path = manager.getSessionFile();
   await check(await open(SessionManager.open(path), idB), idB);
-  await check(await open(SessionManager.forkFrom(path, dir, dir), idB, true), idB);
+  const worker = await open(SessionManager.forkFrom(path, dir, dir), idB, true);
+  await check(worker, idB);
+  preference(false);
+  await check(session, undefined);
+  await check(worker, undefined);
+  preference(true);
+  await check(session, idB);
+  await check(worker, idB);
 });

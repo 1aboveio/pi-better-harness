@@ -124,7 +124,7 @@ test("subagents contributes the standalone settings opener with shared session a
                         uiEvents.push(`close:${call}`);
                         resolve(value);
                     };
-                    const page = factory({ requestRender() {} }, theme, {}, done);
+                    const page = factory({ requestRender() {}, terminal: {rows: 60} }, theme, {}, done);
                     pages.push(page.render(100).join("\n"));
                     const batch = keyBatches.length > 0 ? keyBatches.shift() : keys;
                     const selectedKeys = typeof batch === "function" ? batch(page) : batch;

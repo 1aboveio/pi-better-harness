@@ -37,7 +37,6 @@ test("the Supervisor switch and scenario picker are independent and preserve con
     const command = handler("", { mode: "tui", sessionManager: { getBranch: () => [] }, ui: {
       notify: assert.fail, custom: (build: Function) => new Promise(resolve => { pagesOpened++; page = build({}, theme, {}, resolve); }),
     } });
-    await press("\x1b[C"); // Display
     await press("\x1b[C"); // Supervision
     focus("Supervisor scenarios");
     assert.match(screen(), /Supervisor mode \(Beta\)\s+Off/);

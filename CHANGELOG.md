@@ -4,6 +4,44 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.66.0] - 2026-12-04
+
+### Changed
+
+- Open **OpenAI Optimization** in `/harness-settings` to change two independent switches. **Responses compaction** defaults to On. **Model instruction (Beta)** defaults to Off and applies to the next prompt for a matching OpenAI model.
+- Edit Subagent settings directly under **Agents**. Open **Sandbox** from its own tab. Settings stay in a fixed-height menu with grouped rows and arrow-key scrolling.
+- Click the layout switch at the right edge of the Navigator to change between **Flat** and **Tree**, or press **v** while the Navigator has focus.
+
+## [pi-better-server@0.11.10] - 2026-12-04
+
+### Changed
+
+- Use the grouped settings menu for the Remote extension and include the updated Subagents and Sandbox settings in the packaged runtime.
+
+## [pi-better-subagents@0.41.12] - 2026-12-04
+
+### Changed
+
+- Edit delegation, concurrency, run limits, and skills directly in the **Agents** tab. Switch layouts on the Navigator itself.
+
+## [pi-better-background-tasks@0.21.19] - 2026-12-04
+
+### Changed
+
+- Switch between Flat and Tree on the Navigator and browse Background settings in the shared scrolling menu.
+
+## [pi-better-sandbox@0.15.5] - 2026-12-04
+
+### Changed
+
+- Open Sandbox settings from their own tab. Scroll through permissions, protected paths, and diagnostics in a fixed-height menu.
+
+## [pi-better-goal@0.18.6] - 2026-12-04
+
+### Changed
+
+- Use the shared scrolling menu for Goal execution settings. The execution controls support the existing keyboard shortcuts.
+
 ## [pi-better-harness@0.65.2] - 2026-12-04
 
 ### Changed

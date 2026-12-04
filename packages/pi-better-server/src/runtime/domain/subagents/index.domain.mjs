@@ -42,6 +42,7 @@ import { selectSessionByName } from "./session-selection.domain.mjs";
 import { isWithinWorkspace } from "./workspace-scope.domain.mjs";
 import { BUILTIN_TOOLS } from "./extensions.domain.mjs";
 import { ORDINARY_TOOL_PROVIDERS, activeChildProviders, ordinaryChildConfig, addEditablePatch, loadConfig, writeDelegationMode, writeSubagentSettings, isConcurrencyCap, normalizeConcurrencyCap, normalizeTools, resolveExtensionPath, configPath, selfDir, SAFE_DEFAULT_TOOLS, SAFE_CLEAN_TOOLS } from "./config.domain.mjs";
+import { settingsHeight } from "./shared-harness-menu.domain.mjs";
 import { createSubagentSettingsPage } from "./settings-page.domain.mjs";
 import { deliverSubagentPrompt, effectiveSubagentSettings, subagentSettingsTool } from "./effective-settings.domain.mjs";
 import { STEER_FILE_ENV, readSteerReceipt } from "./child-steer.domain.mjs";
@@ -4439,37 +4440,38 @@ function installSubagents(pi, managed) {
         },
         enrich: createLaunchEnricher(pi),
     });
+    const settingsHandlers = (ctx) => ({
+        get: () => {
+            const settings = effectiveSettings();
+            const skills = activeSkills();
+            const timing = timingState();
+            return {
+                mode: settings.delegationMode, maxConcurrent: settings.maxConcurrent,
+                gitWorkspace: activeWorkspace(),
+                maxMinutes: timing.maxMinutes,
+                modeSource: settings.sources.delegationMode,
+                capSource: settings.sources.maxConcurrent,
+                defaultMode: normalizeDelegationMode(loadConfig().delegationMode),
+                defaultCap: normalizeConcurrencyCap(loadConfig().maxConcurrent),
+                toolWaitMinutes: settings.toolWaitMinutes, stuckMinutes: settings.stuckMinutes,
+                toolWaitSource: settings.timingSources.toolWaitMinutes,
+                stuckSource: settings.timingSources.stuckMinutes,
+                defaultToolWaitMinutes: timing.defaultToolWaitMinutes,
+                defaultStuckMinutes: timing.defaultStuckMinutes,
+                ...(settings.timingError ? { timingError: settings.timingError } : {}),
+                skillsMode: skills.mode, skillsPaths: skills.paths, skillsSource: skills.source,
+                skillsError: skills.error,
+            };
+        },
+        changeMode, changeWorkspace, changeCap, changeTiming, changeSkills, save: saveSettings, reset: resetSettings,
+        discoverSkills: () => discoveredSkillsFromContext(ctx),
+        settingsChanged: () => refreshBackgroundWorkNavigator(ctx),
+    });
     const openSettings = async (ctx) => {
         if (ctx.mode === "tui" && ctx.hasUI && typeof ctx.ui.custom === "function") {
             const showSettings = (selected) => ctx.ui.custom((tui, theme, _kb, done) => createSubagentSettingsPage(theme, {
-                get: () => {
-                    const settings = effectiveSettings();
-                    const skills = activeSkills();
-                    const timing = timingState();
-                    return {
-                        mode: settings.delegationMode, maxConcurrent: settings.maxConcurrent,
-                        gitWorkspace: activeWorkspace(),
-                        maxMinutes: timing.maxMinutes,
-                        modeSource: settings.sources.delegationMode,
-                        capSource: settings.sources.maxConcurrent,
-                        defaultMode: normalizeDelegationMode(loadConfig().delegationMode),
-                        defaultCap: normalizeConcurrencyCap(loadConfig().maxConcurrent),
-                        toolWaitMinutes: settings.toolWaitMinutes, stuckMinutes: settings.stuckMinutes,
-                        toolWaitSource: settings.timingSources.toolWaitMinutes,
-                        stuckSource: settings.timingSources.stuckMinutes,
-                        defaultToolWaitMinutes: timing.defaultToolWaitMinutes,
-                        defaultStuckMinutes: timing.defaultStuckMinutes,
-                        ...(settings.timingError ? { timingError: settings.timingError } : {}),
-                        skillsMode: skills.mode, skillsPaths: skills.paths, skillsSource: skills.source,
-                        skillsError: skills.error,
-                    };
-                },
-                changeMode, changeWorkspace, changeCap, changeTiming, changeSkills, save: saveSettings, reset: resetSettings,
-                discoverSkills: () => discoveredSkillsFromContext(ctx),
-                // Close this page first; the catalog opens after ui.custom resolves.
-                openAgents: () => done("agents"),
-                settingsChanged: () => refreshBackgroundWorkNavigator(ctx),
-            }, () => tui.requestRender(), () => done(undefined), () => tui.terminal?.rows ?? 30, selected));
+                ...settingsHandlers(ctx), openAgents: () => done("agents"),
+            }, () => tui.requestRender(), () => done(undefined), () => settingsHeight(tui.terminal?.rows ?? 30), selected));
             let next = await showSettings();
             while (next === "agents") {
                 await agentOperations.openCatalog(ctx);
@@ -4487,7 +4489,12 @@ function installSubagents(pi, managed) {
                 `Use /subagents mode <mode>, cap <number>, tool-wait <minutes>, stuck <minutes>, or settings; /subagents save persists them.`, "info");
         }
     };
-    const contribution = { id: "subagents", label: "Subagents", command: "/subagents settings", open: openSettings };
+    const contribution = {
+        id: "subagents", label: "Subagents", command: "/subagents settings", open: openSettings,
+        createPane(ctx, options) {
+            return createSubagentSettingsPage(options.theme, settingsHandlers(ctx), options.requestRender, options.back, options.height, undefined, options);
+        },
+    };
     const agentsContribution = { id: "agents", label: "Agents", command: "/harness-settings agents", open: agentOperations.openCatalog };
     const unsubscribeConsoleCatalog = pi.events?.on?.("harness-console:read-catalog", (payload) => {
         const request = payload;

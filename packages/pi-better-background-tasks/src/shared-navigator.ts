@@ -459,22 +459,102 @@ const BACK_TO_MAIN = "← main (Esc)";
 const BACK_TARGET = "back-to-main";
 
 function highlightPointerTarget(theme: unknown, line: string, width: number): string {
-  const colors = theme as { bg?(color: string, value: string): string } | undefined;
-  return colors?.bg?.("selectedBg", line + " ".repeat(Math.max(0, width - piVisibleWidth(line))))
-    ?? themeFgFromTheme(theme)("accent", line);
+  const colors = theme as { bg?(color: string, value: string): string; inverse?(text: string): string } | undefined;
+  const padded = line + " ".repeat(Math.max(0, width - piVisibleWidth(line)));
+  const shaded = colors?.bg?.("selectedBg", padded);
+  // Pi's terminal theme can map the selected background to the default background.
+  if (shaded && !shaded.startsWith("\x1b[49m")) return shaded;
+  return colors?.inverse?.(padded) ?? themeFgFromTheme(theme)("accent", padded);
 }
 
-function createPointerNavigation(targetAt: (event: WidgetMouseEvent) => string | undefined, activate: (target: string) => boolean) {
+const VIEW_TARGET = "navigator-layout";
+
+function switchNavigatorView(): boolean {
+  try {
+    setNavigatorView(getNavigatorView() === "tree" ? "flatten" : "tree");
+  } catch (error) {
+    state().uiCtx?.ui.notify(`Navigator layout: ${error instanceof Error ? error.message : String(error)}`, "error");
+  }
+  return true;
+}
+
+function viewSwitch(width: number, theme?: unknown, hovered = false) {
+  const tree = getNavigatorView() === "tree";
+  const fg = themeFgFromTheme(theme);
+  const label = width >= 18
+    ? fg(tree ? "dim" : "accent", tree ? "Flat" : "[Flat]") + fg("dim", " / ") + fg(tree ? "accent" : "dim", tree ? "[Tree]" : "Tree")
+    : fg("accent", tree ? "Tree" : "Flat");
+  const size = piVisibleWidth(label);
+  const text = hovered ? highlightPointerTarget(theme, label, size) : label;
+  return { start: width - size, text };
+}
+
+function renderViewSwitch(line: string, width: number, theme: unknown, hovered: boolean): string {
+  const control = viewSwitch(width, theme, hovered);
+  if (control.start < 0) return line;
+  const left = control.start > 1 ? piTruncateToWidth(line, control.start - 1) : "";
+  return left + " ".repeat(Math.max(0, control.start - piVisibleWidth(left))) + control.text;
+}
+
+// Fullscreen Pi sends a move only to its destination component. Observe the
+// viewport dispatch while a Navigator target is highlighted to detect an exit.
+const HOVER_WATCH = Symbol.for("pi-better-harness.navigator.hover-watch");
+type PointerHost = {
+  requestRender?(): void;
+  handleViewportInput?(data: string): unknown;
+  [HOVER_WATCH]?: { leave: (() => void) | undefined; stop(): void };
+};
+
+function watchPointerExit(host: PointerHost, leave: () => void): void {
+  const existing = host[HOVER_WATCH];
+  if (existing) { existing.leave = leave; return; }
+  const dispatch = host.handleViewportInput;
+  if (!dispatch) return;
+  const watch = {
+    leave: leave as (() => void) | undefined,
+    stop() {
+      if (host.handleViewportInput !== observe || watch.leave) return;
+      host.handleViewportInput = dispatch;
+      delete host[HOVER_WATCH];
+    },
+  };
+  function observe(this: PointerHost, data: string): unknown {
+    const previous = watch.leave;
+    if (!previous || !data.startsWith("\x1b[<35;") && data !== "\x1b[O") return dispatch!.call(this, data);
+    watch.leave = undefined;
+    try { return dispatch!.call(this, data); }
+    finally {
+      // The destination reclaims the watch in handleMouse if still hovered.
+      if (watch.leave !== previous) previous();
+      watch.stop();
+    }
+  }
+  host[HOVER_WATCH] = watch;
+  host.handleViewportInput = observe;
+}
+
+function createPointerNavigation(host: PointerHost, targetAt: (event: WidgetMouseEvent) => string | undefined, activate: (target: string) => boolean) {
   let hovered: string | undefined;
   let pressed: { target: string; y: number } | undefined;
+  function releaseHover() {
+    hovered = undefined;
+    const watch = host[HOVER_WATCH];
+    if (watch?.leave === leave) { watch.leave = undefined; watch.stop(); }
+  }
+  function leave() {
+    if (!hovered) return;
+    releaseHover();
+    host.requestRender?.();
+  }
   return {
     get hovered() { return hovered; },
-    reset() { hovered = undefined; pressed = undefined; },
+    reset() { releaseHover(); pressed = undefined; },
     handleMouse(event: WidgetMouseEvent): WidgetMouseResult | undefined {
       if (event.type === "move" || event.type === "leave") {
         const target = event.type === "leave" ? undefined : targetAt(event);
         const changed = hovered !== target;
-        hovered = target;
+        if (target) { hovered = target; watchPointerExit(host, leave); }
+        else releaseHover();
         return changed || target ? { handled: true, render: changed } : undefined;
       }
       if (event.button !== "left" || event.shift || event.alt || event.ctrl) {
@@ -506,9 +586,13 @@ function createMainListWidget(tui: { requestRender?(): void }, theme: unknown, d
     if (!Number.isFinite(event.x) || event.x < 0 || event.x >= width) return undefined;
     if (!Number.isInteger(event.y) || event.y < 0 || event.y >= lineOwners.length) return undefined;
     const id = lineOwners[event.y];
+    if (id === VIEW_TARGET) {
+      const start = viewSwitch(lineWidth).start;
+      return start >= 0 && event.x >= start && event.x < lineWidth ? id : undefined;
+    }
     return id && state().mainListRows?.some((row) => row.navigatorId === id) ? id : undefined;
   };
-  const pointer = createPointerNavigation(rowAt, openNavigatorRow);
+  const pointer = createPointerNavigation(tui, rowAt, target => target === VIEW_TARGET ? switchNavigatorView() : openNavigatorRow(target));
   return {
     render(width: number): string[] {
       const rows = state().mainListRows ?? [];
@@ -536,16 +620,18 @@ function createMainListWidget(tui: { requestRender?(): void }, theme: unknown, d
         const count = Math.max(0, budget - 1);
         const start = selected >= 0 ? Math.max(0, Math.min(selected - Math.floor(count / 2), rawLines.length - count)) : 2;
         rawLines = rawLines.slice(start, start + count);
-        lineOwners = lineOwners.slice(start, start + count);
+        // The summary owns the layout switch in the clipped viewport.
+        lineOwners = lineOwners.slice(start, start + count).map(id => id === VIEW_TARGET ? undefined : id);
         const visible = new Set(lineOwners.filter(Boolean));
         if (budget > 0) {
           const hidden = rows.length - visible.size;
           rawLines.push(deps.truncate(hidden ? `   +${hidden} tasks` : `   ${rows.length} tasks`, renderWidth(width)));
-          lineOwners.push(undefined);
+          lineOwners.push(VIEW_TARGET);
         }
       }
-      const lines = rawLines.map((line, index) =>
-        pointer.hovered && lineOwners[index] === pointer.hovered ? highlightPointerTarget(theme, line, lineWidth) : line);
+      const lines = rawLines.map((line, index) => lineOwners[index] === VIEW_TARGET
+        ? renderViewSwitch(line, lineWidth, theme, pointer.hovered === VIEW_TARGET)
+        : pointer.hovered && lineOwners[index] === pointer.hovered ? highlightPointerTarget(theme, line, lineWidth) : line);
       state().lastMainListLines = lines;
       return lines;
     },
@@ -737,7 +823,7 @@ function buildMainListLayout(
       if (row.ownerGroupLabel) push(`  ${dim(row.ownerGroupLabel, fg)}`);
       push(formatMainListRow(row, options.focused === true && row.navigatorId === options.selectedId, fg, width), row.navigatorId);
     }
-    push(""); push(shortcutsLine(options.focused === true, fg));
+    push(""); push(shortcutsLine(options.focused === true, fg), VIEW_TARGET);
     return {lines: lines.map(line => safeTruncate(line, width, truncate)), owners};
   }
   const grouped = new Map<string, InternalRow[]>();
@@ -759,14 +845,14 @@ function buildMainListLayout(
     }
   }
   push("");
-  push(shortcutsLine(options.focused === true, fg));
+  push(shortcutsLine(options.focused === true, fg), VIEW_TARGET);
   return { lines: lines.map((line) => safeTruncate(line, width, truncate)), owners };
 }
 
 function shortcutsLine(focused: boolean, fg: (color: string, value: string) => string): string {
   const selected = state().mainListRows?.find(row => row.navigatorId === state().mainListSelectedId);
   const keys = focused
-    ? `↑↓ switch · Enter detail${selected?.readOnly || selected?.parentRow ? "" : " · x stop"} · Esc unfocus`
+    ? `↑↓ switch · Enter detail${selected?.readOnly || selected?.parentRow ? "" : " · x stop"} · Esc unfocus · v layout`
     : "← work navigator";
   return dim(keys, fg);
 }
@@ -1020,6 +1106,7 @@ function handleMainListInput(data: string, deps: HostDeps): boolean {
     focusMainList();
     return true;
   }
+  if (data === "v") return switchNavigatorView();
   if (deps.matchKey(data, "up")) {
     clearMainListCloseArm();
     if (moveMainListSelection(-1)) {
@@ -1213,13 +1300,18 @@ function createOverlayComponent(
   let transcriptComponent: Component | null = null;
   let pointerTargets: Array<string | undefined> = [];
   let pointerWidth = 0;
-  const pointer = createPointerNavigation((event) => {
+  const pointer = createPointerNavigation(tui, (event) => {
     if (closed || !Number.isInteger(event.y) || !Number.isFinite(event.x) || event.x < 0 || event.x >= pointerWidth) return undefined;
     const target = pointerTargets[event.y];
     if (target === BACK_TARGET) return event.x >= 3 && event.x < 3 + visibleWidth(BACK_TO_MAIN) ? target : undefined;
-    return target && listRows().some((row) => row.navigatorId === target) ? target : undefined;
+    if (target === VIEW_TARGET) {
+      const start = viewSwitch(pointerWidth).start;
+      return start >= 0 && event.x >= start ? target : undefined;
+    }
+    return target && state().mainListRows?.some(row => row.navigatorId === target) ? target : undefined;
   }, (target) => {
     if (target === BACK_TARGET) { backToMain(); return true; }
+    if (target === VIEW_TARGET) return switchNavigatorView();
     refreshRows();
     const index = overlayState.rows.findIndex((row) => row.navigatorId === target);
     if (index < 0) return false;
@@ -1302,6 +1394,7 @@ function createOverlayComponent(
   function close(): void {
     if (closed) return;
     closed = true;
+    pointer.reset();
     clearCloseArm();
     detailScheduler.dispose();
     try { done(null); } catch { /* ignore */ }
@@ -1423,6 +1516,7 @@ function createOverlayComponent(
       pointerTargets = allTargets.slice(start);
       pointerWidth = renderWidth(width);
       return allLines.slice(start).map((line, index) => {
+        if (pointerTargets[index] === VIEW_TARGET) return renderViewSwitch(line, pointerWidth, theme, pointer.hovered === VIEW_TARGET);
         if (!pointer.hovered || pointerTargets[index] !== pointer.hovered) return line;
         if (pointer.hovered === BACK_TARGET) return line;
         return highlightPointerTarget(theme, line, width);
@@ -1433,6 +1527,7 @@ function createOverlayComponent(
     },
     handleInput(data: string) {
       if (closed) return;
+      if (data === "v") { switchNavigatorView(); requestRender(); return; }
       if (data === "x" || data === "X" || deps.matchKey(data, "x") || deps.matchKey(data, "X")) {
         handleCloseKey();
         return;

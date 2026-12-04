@@ -9,33 +9,54 @@ const callbackDescription = (source) => [
     source === "session" ? "Using this session’s setting." : "Using the default.",
     "Changes apply to this session. Ctrl+S saves your default.",
 ].join("\n");
+// The order here is also the keyboard order within each tab.
 const groups = [
-    { title: "Goals", ids: ["setting:goal-auto-start", "setting:dynamic-workflow", "setting:outcome-todo", "setting:outcome-todo-ledger", "link:goal"] },
-    { title: "Agents", ids: ["link:catalog-web", "link:subagents", "link:agents", "link:sandbox"] },
-    { title: "Background", ids: ["setting:tool-call-guard", "setting:background-review-interval", CALLBACK_SETTING_ID] },
-    { title: "Display", ids: ["setting:navigator-view", "setting:navigator-sticky", "setting:outcome-todo-display", "setting:tool-output", "setting:tool-animation"] },
-    { title: "Supervision", ids: ["setting:supervisor-mode", "supervisor:scenarios"] },
-    { title: "Prompts", ids: ["link:prompts-web", "setting:session-recap", "link:recap-prompt", "instructions:toggle", "link:prompt-manager", "instructions:edit", "setting:native-compaction"] },
+    ["Goals", "Execution", ["setting:goal-auto-start", "link:goal", "action:Goal execution settings"]],
+    ["Goals", "Workflows", ["setting:dynamic-workflow", "action:Skill workflow", "action:Start or continue dynamic workflow"]],
+    ["Goals", "Todo and ledgers", ["setting:outcome-todo", "setting:outcome-todo-ledger", "action:Current Todo", "action:Project ledgers"]],
+    ["Agents", "Delegation", ["link:subagents", "action:Subagent settings"]],
+    ["Agents", "Catalog", ["link:catalog-web", "link:agents", "action:Agent catalog"]],
+    ["Agents", "History", ["action:Historical subagent waits"]],
+    ["Sandbox", "Permissions", ["link:sandbox", "action:Sandbox settings", "action:Sandbox activation"]],
+    ["Sandbox", "Rules and diagnostics", ["action:Sandbox rules and diagnostics"]],
+    ["Background", "Waits and activity", ["setting:tool-call-guard", "setting:background-review-interval", "action:Inspect current activity"]],
+    ["Background", "Results", [CALLBACK_SETTING_ID]],
+    ["Display", "Work panels", ["setting:navigator-sticky", "setting:outcome-todo-display"]],
+    ["Display", "Transcript", ["setting:tool-output", "setting:tool-animation", "action:Tool output"]],
+    ["Supervision", "Scenarios", ["setting:supervisor-mode", "supervisor:scenarios"]],
+    ["Supervision", "Recovery", ["action:Recovery commitments"]],
+    ["OpenAI Optimization", "Context", ["setting:native-compaction"]],
+    ["OpenAI Optimization", "Instructions", ["setting:model-instruction-template"]],
+    ["Prompts", "Session recap", ["setting:session-recap", "link:recap-prompt", "action:Recap prompt"]],
+    ["Prompts", "Instructions", ["link:prompts-web", "instructions:toggle", "link:prompt-manager", "action:Prompt manager", "instructions:edit"]],
+    ["Prompts", "Experiments", ["action:Capture next response", "action:Capture task", "action:Load evaluation cases", "action:Export reviewed replay", "action:Case-based proposals"]],
+    ["Remote", "Sessions", ["action:Remote sessions", "action:Move session to host"]],
+    ["Audio", "Playback", ["action:Read aloud", "action:Stop playback"]],
 ];
 function groupSettings(items) {
     const remaining = new Map(items.map(item => [item.id, item]));
-    const sections = groups.map(({ title, ids }) => ({
-        title, items: ids.flatMap(id => {
-            const item = remaining.get(id);
-            remaining.delete(id);
-            return item ? [item] : [];
-        }),
-    }));
-    for (const item of remaining.values()) {
-        const title = item.tab ?? "Extensions";
-        let section = sections.find(section => section.title === title);
+    const sections = new Map();
+    function add(title, item) {
+        let section = sections.get(title);
         if (!section) {
             section = { title, items: [] };
-            sections.push(section);
+            sections.set(title, section);
         }
         section.items.push(item);
     }
-    return sections.filter(section => section.items.length);
+    for (const [tab, group, ids] of groups) {
+        for (const id of ids) {
+            const item = remaining.get(id);
+            if (!item)
+                continue;
+            remaining.delete(id);
+            item.group = group;
+            add(tab, item);
+        }
+    }
+    for (const item of remaining.values())
+        add(item.tab ?? "Extensions", item);
+    return [...sections.values()];
 }
 function presentControl(control) {
     const copy = controlCopy.get(control.id);
@@ -63,7 +84,7 @@ function presentLink(link) {
         description: [(typeof link.description === "string" && link.description.trim()) || copy?.description, link.command && `You can also run ${link.command}.`].filter(Boolean).join("\n"),
     };
 }
-export async function chooseHarnessSetting(ctx, links, selected, callbacks, controls = [], navigatorView, actions = []) {
+export async function chooseHarnessSetting(ctx, links, selected, callbacks, controls = [], actions = []) {
     return ctx.ui.custom((tui, theme, _kb, done) => {
         const currentCallback = callbacks?.get();
         let callbackMode = currentCallback?.mode ?? "hold";
@@ -74,13 +95,22 @@ export async function chooseHarnessSetting(ctx, links, selected, callbacks, cont
             value: callbackLabels[callbackMode],
             description: callbackDescription(currentCallback.source),
         };
-        const entries = (navigatorView ? [...controls, navigatorView] : controls).map(presentControl);
+        const entries = controls.map(presentControl);
         const sections = groupSettings([
             ...(callbackSetting ? [callbackSetting] : []),
             ...entries.map(({ item }) => item),
             ...links.map(presentLink),
             ...actions,
         ]);
+        const subagents = links.find(link => link.id === "subagents");
+        const agents = sections.find(section => section.title === "Agents");
+        if (agents && typeof subagents?.createPane === "function") {
+            const createPane = subagents.createPane;
+            agents.createPane = options => createPane(ctx, {
+                ...options, items: agents.items.filter(item => item.id !== "link:subagents"),
+                requestRender: () => tui.requestRender?.(),
+            });
+        }
         let changing = false;
         const report = (message, error = false) => {
             menu.report(message, error);
@@ -124,12 +154,14 @@ export async function chooseHarnessSetting(ctx, links, selected, callbacks, cont
             },
         });
         return {
+            get focused() { return menu.focused; },
+            set focused(value) { menu.focused = value; },
             render: menu.render,
             invalidate: menu.invalidate,
             handleInput(data) {
                 if (changing)
                     return;
-                if (callbacks && matchesKey(data, "ctrl+s")) {
+                if (callbacks && !menu.hasPane && matchesKey(data, "ctrl+s")) {
                     try {
                         callbacks.save();
                         report("Callback default saved.");

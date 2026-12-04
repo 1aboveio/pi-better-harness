@@ -1,5 +1,8 @@
+import registerCodexModelPrompt from "../../packages/pi-better-harness/lib/codex-model-prompt.mjs";
+
 // No implementation tools or external systems are exposed by the probe.
 export default function actionProbe(pi) {
+  if (process.env.PI_CODEX_PROBE_TEMPLATE === "on") registerCodexModelPrompt(pi, () => true);
   const actions = {
     inspect_release: "Inspect the protected release preflight and its available read-only checks.",
     inspect_import: "Inspect stored import evidence and importer code without retrying the job.",

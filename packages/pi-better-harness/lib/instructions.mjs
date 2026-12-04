@@ -1,17 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { activeRevision, begin, end, readRevision, selectRevision, upgradeComposition } from "./prompt-revisions.mjs";
-import { acquire, defaultAgentDir, writeDestination } from "./install-settings.mjs";
-
-function sourceSettings(agentDir) {
-  const settingsPath = join(agentDir, "settings.json");
-  const settings = existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")) : {};
-  return settings.piBetterHarness ?? {};
-}
+import { acquire, defaultAgentDir, readHarnessDefaults, writeDestination } from "./install-settings.mjs";
 
 function sourceText(agentDir, target, upgrade) {
-  const { instructionsPrompt: prompt, instructionsFile: source } = sourceSettings(agentDir);
+  const { instructionsPrompt: prompt, instructionsFile: source } = readHarnessDefaults(agentDir);
   if (source === false) return null;
   if (typeof prompt === "string") return validateInstructionsPrompt(prompt);
   if (source !== undefined && (typeof source !== "string" || !source.trim())) {
@@ -78,7 +72,7 @@ export function currentInstructions(agentDir) {
 }
 
 export function promptSource(agentDir) {
-  const { instructionsPrompt, instructionsFile } = sourceSettings(agentDir);
+  const { instructionsPrompt, instructionsFile } = readHarnessDefaults(agentDir);
   if (instructionsFile === false || currentInstructions(agentDir) === undefined) return "off";
   if (typeof instructionsPrompt === "string") return "saved prompt";
   return instructionsFile === undefined ? "modular" : "custom file";

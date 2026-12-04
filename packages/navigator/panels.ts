@@ -28,6 +28,7 @@ type State = {
   anchor?: string | undefined;
   pendingAnchor: boolean;
   generation: number;
+  pointerPanel?: PanelComponent | undefined;
   ranges: Array<{ start: number; end: number; component: PanelComponent }>;
   control?: { id: string; label: string; values: string[]; get(): string; change(value: string, ctx: ExtensionContext): void } | undefined;
 };
@@ -56,6 +57,7 @@ function disposePanels(s: State): void {
     panel.component = undefined;
   }
   s.ranges = [];
+  s.pointerPanel = undefined;
 }
 function orderedPanels(s: State): Panel[] {
   const rank = (key: string) => key === "pi-better-goal" ? 0 : key === "pi-better-plan" ? 1 : 2;
@@ -95,7 +97,15 @@ function renderPanels(s: State, width: number): string[] {
 }
 function mouse(s: State, event: MouseEvent) {
   const range = s.ranges.find(range => event.y >= range.start && event.y < range.end);
-  return range?.component.handleMouse?.({ ...event, y: event.y - range.start });
+  const panel = event.type === "leave" ? undefined : range?.component;
+  const previous = s.pointerPanel;
+  let cleared = false;
+  if (event.type === "move" || event.type === "leave") {
+    if (previous && previous !== panel) cleared = previous.handleMouse?.({ ...event, type: "leave" })?.render === true;
+    s.pointerPanel = panel;
+  }
+  const result = range && panel?.handleMouse?.({ ...event, y: event.y - range.start });
+  return cleared ? { handled: true as const, render: true } : result;
 }
 function restoreAnchor(ctx: ExtensionContext): string | undefined {
   let anchor: string | undefined;

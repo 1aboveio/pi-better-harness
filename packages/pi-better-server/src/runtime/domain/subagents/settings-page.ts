@@ -1,3 +1,4 @@
+import { settingsViewport, type MenuItem, type MenuPane, type PaneOptions } from "./shared-harness-menu.ts";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import * as Tui from "@earendil-works/pi-tui";
 import { isConcurrencyCap } from "./config.ts";
@@ -70,8 +71,8 @@ const skillModeRows = [
     { section: "Skill exposure", kind: "explicit", label: "Load selected skills only" },
 ] as const satisfies readonly { section: string; kind: SkillExposureMode; label: string }[];
 
-type Row = typeof settingsRows[number] | typeof skillModeRows[number];
-const labelWidth = Math.max(...settingsRows.map(({ label }) => Tui.visibleWidth(label)));
+type SettingRow = typeof settingsRows[number] | typeof skillModeRows[number];
+type Row = SettingRow | { kind: "external"; section: string; label: string; item: MenuItem };
 
 const MAX_TIMEOUT = "24 hours";
 
@@ -91,7 +92,7 @@ function skillSource(settings: SubagentSettingsSnapshot): string {
     return "Source: discovery default";
 }
 
-function settingValue(kind: Row["kind"], s: SubagentSettingsSnapshot): string {
+function settingValue(kind: SettingRow["kind"], s: SubagentSettingsSnapshot): string {
     switch (kind) {
         case "mode": return s.mode;
         case "cap": return String(s.maxConcurrent);
@@ -106,7 +107,7 @@ function settingValue(kind: Row["kind"], s: SubagentSettingsSnapshot): string {
     }
 }
 
-function description(kind: Row["kind"], s: SubagentSettingsSnapshot): string {
+function description(kind: SettingRow["kind"], s: SubagentSettingsSnapshot): string {
     switch (kind) {
         case "mode": return {
             manual: "Delegate when you ask or when the active workflow requires it.",
@@ -142,11 +143,12 @@ function shortcuts(kind: Row["kind"], editing: boolean, choosingMode: boolean): 
     const confirm = primaryKey(editing ? "tui.input.submit" : "tui.select.confirm", !editing);
     const change = confirm ? `${confirm}/Space` : "Space";
     const verb = choosingMode ? "select"
-        : kind === "agents" || kind === "choose" || kind === "skills" ? "open"
+        : kind === "external" || kind === "agents" || kind === "choose" || kind === "skills" ? "open"
         : kind === "reset" ? "restore" : "change";
     const actions = editing ? [confirm && `${confirm} to apply`]
         : kind === "timeout" ? ["Space for 24 hours", confirm && `${confirm} to edit minutes`]
         : [`${change} to ${verb}`];
+    if (!editing) actions.unshift("↑/↓ scroll");
     if (!editing && !choosingMode) actions.push("Ctrl+S to save defaults");
     if (cancel) actions.push(`${cancel} to ${editing ? "cancel" : "go back"}`);
     return actions.filter(Boolean).join(" · ");
@@ -159,16 +161,21 @@ export function createSubagentSettingsPage(
     close: () => void,
     getHeight: () => number = () => process.stdout.rows ?? 30,
     selected?: typeof settingsRows[number]["kind"],
-): Tui.Component & Tui.Focusable {
+    pane?: PaneOptions,
+): MenuPane {
+    const mainRows: readonly Row[] = pane ? [
+        ...settingsRows.filter(entry => entry.kind !== "agents"),
+        ...pane.items.map(item => ({ kind: "external" as const, section: item.group ?? "Agents", label: item.label, item })),
+    ] : settingsRows;
+    const labelWidth = Math.max(...mainRows.map(entry => Tui.visibleWidth(entry.label)));
     const input = new Tui.Input();
     let settings = handlers.get();
     let focused = false;
-    let rows: readonly Row[] = settingsRows;
-    let row = Math.max(0, rows.findIndex(entry => entry.kind === selected));
+    let rows: readonly Row[] = mainRows;
+    let row = Math.max(0, rows.findIndex(entry => entry.kind === "external" ? entry.item.id === pane?.selected : entry.kind === selected));
     let editing: EditTarget | undefined;
     let picker: ReturnType<typeof createSkillPicker> | undefined;
     let rememberedSkillPaths: string[] | undefined;
-    let viewportStart = 0;
     let message = "";
     let error = false;
 
@@ -199,8 +206,8 @@ export function createSubagentSettingsPage(
     }
 
     function closeModeMenu(): void {
-        rows = settingsRows;
-        row = settingsRows.findIndex(entry => entry.kind === "skills");
+        rows = mainRows;
+        row = mainRows.findIndex(entry => entry.kind === "skills");
     }
 
     function openSkillPicker(): void {
@@ -243,6 +250,7 @@ export function createSubagentSettingsPage(
 
     function action(selected: Row, key: string): void {
         try {
+            if (selected.kind === "external") { pane?.activate(selected.item); return; }
             // Defaults may have changed in a second Pi session since this page opened.
             settings = handlers.get();
             if (selected.kind === "workspace") {
@@ -325,6 +333,7 @@ export function createSubagentSettingsPage(
     };
 
     return {
+        get editing() { return !!(editing || picker || rows === skillModeRows); },
         get focused() { return focused; },
         set focused(value: boolean) {
             focused = value;
@@ -358,7 +367,7 @@ export function createSubagentSettingsPage(
                 row = Math.max(0, Math.min(rows.length - 1, row + (keys.matches(data, "tui.select.up") ? -1 : 1)));
                 message = "";
             } else if (keys.matches(data, "tui.select.confirm") || data === " ") action(selected, data);
-            else if (rows === settingsRows && Tui.matchesKey(data, "ctrl+s")) {
+            else if (rows === mainRows && Tui.matchesKey(data, "ctrl+s")) {
                 const result = handlers.save();
                 if (result.ok) {
                     rememberedSkillPaths = settings.skillsMode === "explicit" ? [...settings.skillsPaths] : undefined;
@@ -382,7 +391,7 @@ export function createSubagentSettingsPage(
                     body.push(theme.fg("muted", theme.bold(entry.section)));
                 }
                 const active = index === row;
-                const value = settingValue(entry.kind, settings);
+                const value = entry.kind === "external" ? [entry.item.value, "›"].filter(Boolean).join(" ") : settingValue(entry.kind, settings);
                 const stacked = valueColumn + Math.max(Tui.visibleWidth(value), editing?.kind === entry.kind ? 8 : 0) > w;
                 const column = stacked ? Math.min(4, Math.max(0, w - 1)) : valueColumn;
                 const valueText = editing?.kind === entry.kind
@@ -401,18 +410,18 @@ export function createSubagentSettingsPage(
                 if (active) selectedEnd = body.length;
             }
 
-            const selected = rows[row]!.kind;
-            const hint = shortcuts(selected, editing !== undefined, rows === skillModeRows);
+            const selected = rows[row]!;
+            const hint = (pane && !editing && rows === mainRows ? "←/→ tab · " : "") + shortcuts(selected.kind, editing !== undefined, rows === skillModeRows);
             const wrap = (text: string, color: Parameters<Theme["fg"]>[0]) =>
                 Tui.wrapTextWithAnsi(text, Math.max(1, w - 2)).map(line => "  " + theme.fg(color, line));
-            const help = wrap(description(selected, settings), "text");
+            const help = wrap(selected.kind === "external" ? selected.item.description ?? "" : description(selected.kind, settings), "text");
             const feedback = [
                 ...(settings.timingError ? wrap(settings.timingError, "error") : []),
                 ...(settings.skillsError ? wrap(`Config error: ${settings.skillsError}`, "error") : []),
                 ...(message ? wrap(message, error ? "error" : "muted") : []),
             ];
             const title = theme.bold(theme.fg("text", "Subagent settings"));
-            const header = height >= 6 ? [title, ""] : [];
+            const header = !pane && height >= 6 ? [title, ""] : [];
             // Reserve space for the focused control and validation before its help or shortcuts.
             const footerRoom = Math.max(0, height - header.length - (selectedEnd - selectedStart));
             const status = feedback.slice(0, footerRoom);
@@ -421,11 +430,7 @@ export function createSubagentSettingsPage(
             const budget = footerRoom - status.length;
             const visibleHelp = footer.length + 1 <= budget ? ["", ...footer]
                 : editing ? hints.slice(0, budget) : help.slice(0, Math.min(budget, 2));
-            const room = Math.max(1, height - header.length - visibleHelp.length - status.length);
-            viewportStart = Math.max(0, Math.min(viewportStart, body.length - room));
-            if (selectedEnd > viewportStart + room) viewportStart = selectedEnd - room;
-            if (selectedStart < viewportStart) viewportStart = selectedStart;
-            return [...header, ...body.slice(viewportStart, viewportStart + room), ...visibleHelp, ...status]
+            return settingsViewport(height, header, body, selectedStart, selectedEnd, [...visibleHelp, ...status])
                 .map(line => Tui.truncateToWidth(line, w, ""));
         },
     };

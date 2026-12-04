@@ -16,6 +16,7 @@
  * or drive it, and it refuses to run without an interactive UI rather than
  * silently applying a default answer.
  */
+import { chooseSettingsOption } from "./shared-harness-menu.domain.mjs";
 import { basename } from "node:path";
 import { DenyRuleError } from "./deny-rules.domain.mjs";
 const ADD_ACTION = "+ Add a write-denied path…";
@@ -51,9 +52,12 @@ export async function openSandboxRulesPage(manager, ctx) {
                 inertReason: rule.reason,
             });
         }
-        const options = [...choices.keys(), ADD_ACTION, RESTORE_ACTION, CLOSE_ACTION];
+        const options = [
+            ...Array.from(choices.keys(), label => ({ label, group: "Protected paths" })),
+            ...[ADD_ACTION, RESTORE_ACTION, CLOSE_ACTION].map(label => ({ label, group: "Actions" })),
+        ];
         // Escape returns undefined, which closes the page the same way Close does.
-        const chosen = await ctx.ui.select(pageTitle(report), options);
+        const chosen = await chooseSettingsOption(ctx, pageTitle(report), options);
         if (chosen === undefined || chosen === CLOSE_ACTION)
             return;
         if (chosen === ADD_ACTION) {

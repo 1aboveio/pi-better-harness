@@ -39,11 +39,6 @@ export const controlCopy = new Map<string, SettingCopy>([
     label: "Pin work panels",
     description: "Keeps the work panels above the editor as the conversation scrolls. Off lets them scroll with the conversation on supported Pi versions.",
   }],
-  ["navigator-view", {
-    label: "Navigator layout",
-    description: "Tree nests tasks under their agent. Flat list groups rows by work type.",
-    values: { tree: "Tree", flatten: "Flat list" },
-  }],
   ["tool-output", {
     description: "Normal shows the usual tool transcript. Compact groups completed calls and hides their details until you expand the group.",
     values: { Minimal: "Compact" },
