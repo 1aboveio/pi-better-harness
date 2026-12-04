@@ -19,6 +19,7 @@ function loadWindowsApi() {
     const kernel = ffi.load(join(system, "kernel32.dll"));
     const security = ffi.load(join(system, "advapi32.dll"));
     return {
+        ffi, kernel, security,
         openProcess: kernel.func("void *OpenProcess(uint32_t access, int inherit, uint32_t pid)"),
         terminate: kernel.func("int TerminateProcess(void *process, uint32_t code)"),
         createJob: kernel.func("void *CreateJobObjectW(void *attributes, void *name)"),
@@ -48,7 +49,8 @@ function loadWindowsApi() {
     };
 }
 let windows;
-function api() { return windows ??= loadWindowsApi(); }
+export function windowsApi() { return windows ??= loadWindowsApi(); }
+const api = windowsApi;
 function creationTime(handle) {
     const created = Buffer.alloc(8);
     if (!api().processTimes(handle, created, Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8)))
@@ -113,7 +115,7 @@ export function ownWindowsWorkerTree() {
             os.close(job);
     }
 }
-function sidString(pointer) {
+export function sidString(pointer) {
     const text = Buffer.alloc(8);
     const os = api();
     if (!pointer || !os.sidString(pointer, text))
@@ -126,7 +128,7 @@ function sidString(pointer) {
     }
 }
 let currentUserSid;
-function userSid() {
+export function userSid() {
     if (currentUserSid)
         return currentUserSid;
     const os = api(), token = Buffer.alloc(8), user = Buffer.alloc(256);

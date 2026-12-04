@@ -30,6 +30,19 @@ The directory is created with mode `0700` and tightened if it already exists.
 Each session's conversation is an ordinary Pi session JSONL in the usual
 `~/.pi/agent/sessions/` tree.
 
+### Managed Windows profiles
+
+Install the package normally, then run `pi`. When the managed runtime first starts, Pi checks NTFS permissions and tests creating, writing, moving and removing files in the cache. New setups prefer `%LOCALAPPDATA%\PiBetter\managed-runtime`. Upgrades first try the existing `<agentDir>\managed-runtime` cache. Alternatives include the agent cache and `%LOCALAPPDATA%\Programs\PiBetter\managed-runtime`.
+
+To prefer a specific private NTFS directory, set it in PowerShell **before starting Pi**:
+
+```powershell
+$env:PI_SERVER_RUNTIME_ROOT = 'D:\PiPrivate\runtime'
+pi
+```
+
+If the preferred directory fails the probe, Pi automatically tries the defaults. On the first successful fallback it prints the selected path in the terminal. If all probes fail, the error lists the attempted paths and reasons. Run `pi-subagents-runtime-status` in the same shell for diagnostics. See the [Windows directory security decision](../../docs/adr/0034-windows-managed-runtime-directory.md) for supported permissions and rollback.
+
 ### Session and daemon lifetime
 
 An active session is an open session, not a connected client or a currently

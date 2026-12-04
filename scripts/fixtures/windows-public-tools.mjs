@@ -13,6 +13,8 @@ const root = process.argv[2], install = process.cwd();
 const harness = join(install, "node_modules/pi-better-harness");
 const agent = join(root, "agent"), workspace = join(root, "project"), session = join(root, "foreground.jsonl");
 const recovering = process.argv.includes("--recover");
+const switchingCache = process.argv.includes("--switch-cache");
+const checkFallback = process.argv.includes("--check-fallback");
 mkdirSync(agent, { recursive: true }); mkdirSync(workspace, { recursive: true });
 const { defaultSandboxPermissions } = await import(pathToFileURL(join(harness, "node_modules/pi-better-sandbox/permissions.ts")));
 const permissions = defaultSandboxPermissions();
@@ -33,7 +35,7 @@ const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DAEMON_IDLE_
   PI_SKIP_VERSION_CHECK: "1", PATH: [join(install, "node_modules/.bin"), dirname(process.execPath), process.env.PATH].join(delimiter) };
 // The production runtime idle deadline also bounds worker startup acknowledgments.
 delete env.PI_SERVER_RUNTIME_IDLE_MS;
-if (recovering) env.PI_OFFLINE = "1";
+if (recovering && !switchingCache) env.PI_OFFLINE = "1";
 else delete env.PI_OFFLINE;
 async function call(name, args, gitBash = false) {
   const message = gitBash ? "spawn one subagent and report its run id" : name + " " + randomUUID();
@@ -150,12 +152,35 @@ async function sandboxBaseline() {
 }
 
 try {
+  if (!sandboxBaselineRun && (!recovering || switchingCache || checkFallback)) {
+    let instance;
+    for (const name of ["pi-better-subagents", "pi-better-background-tasks"]) {
+      if (checkFallback && instance) {
+        const owner = join(agent, "server", "daemon-owner");
+        const deadline = Date.now() + 60000;
+        while (existsSync(owner) && Date.now() < deadline) await delay(500);
+        assert.ok(!existsSync(owner), "expected a second cold start");
+      }
+      const cli = join(install, "node_modules", name, "runtime-client/src/runtime/status-cli.mjs");
+      const status = await execute(process.execPath, [cli], { cwd: workspace, env, windowsHide: true, timeout: 420000 })
+        .catch(error => { console.error(name, error.stderr); throw error; });
+      const identity = JSON.parse(status.stdout);
+      assert.equal(identity.agentDir, agent);
+      assert.ok(identity.instanceId);
+      if (checkFallback) {
+        const message = "PI_SERVER_RUNTIME_ROOT was unavailable. Using runtime cache " + join(env.LOCALAPPDATA, "PiBetter", "managed-runtime");
+        assert.equal(status.stderr.includes(message), !instance, status.stderr);
+      } else if (instance) assert.equal(identity.instanceId, instance);
+      instance = identity.instanceId;
+      console.log(name, "runtime status", status.stdout.slice(0, 500));
+    }
+  }
   if (sandboxBaselineRun) {
     await sandboxBaseline();
   } else if (recovering) {
     const { runId, result } = JSON.parse(readFileSync(join(root, "receipt.json"), "utf8"));
     await recover("subagent_result", { id: runId, all: true }, result);
-    console.log("Recovered", runId, "after npm installation using the offline runtime.");
+    console.log("Recovered", runId, switchingCache ? "after switching caches." : "using the offline runtime.");
   } else {
     const id = randomUUID(), prompt = "Return " + id, result = "Recovered " + id;
     const evidence = `result-${id}.txt`;

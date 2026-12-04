@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory,ParameterSetName='Provision')][string] $Packs,
     [Parameter(ParameterSetName='Provision')][switch] $Product,
+    [Parameter(ParameterSetName='Provision')][switch] $CorporateProfile,
     [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(Mandatory,ParameterSetName='Peer')][string] $ObservePipeIn
 )
@@ -46,7 +47,53 @@ try {
     icacls.exe $exchange.FullName /grant ("*{0}:(OI)(CI)M" -f $user.SID.Value) | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the test rendezvous.' }
     $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
+    $modules = New-Item -ItemType Directory -Path "$root/node_modules"
+    $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
+    Copy-Item $npm "$($modules.FullName)/npm" -Recurse
     if ($Product) {
+        $productArgs = @('scripts/verify-windows-product.mjs','packs')
+        if ($CorporateProfile) {
+            $image = Join-Path $env:TEMP ("pi-runtime-" + [guid]::NewGuid() + ".vhdx")
+            $diskScript = $image + '.txt'
+            @("create vdisk file=`"$image`" maximum=6144 type=expandable","attach vdisk") | Set-Content -Encoding ASCII $diskScript
+            diskpart.exe /s $diskScript
+            if ($LASTEXITCODE -ne 0) { throw 'Could not create disposable test disk.' }
+            $disk = Get-DiskImage -ImagePath $image | Get-Disk
+            if (!$disk -or $disk.IsBoot -or $disk.IsSystem -or $disk.PartitionStyle -ne 'RAW') { throw 'Expected an empty test disk.' }
+            $partition = $disk | Initialize-Disk -PartitionStyle GPT -PassThru | New-Partition -UseMaximumSize -AssignDriveLetter
+            $volume = $partition | Format-Volume -FileSystem NTFS -Confirm:$false
+            if (!$volume.DriveLetter -or $partition.DiskNumber -ne $disk.Number) { throw 'Missing isolated test volume.' }
+            $volumeRoot = "$($volume.DriveLetter):\"
+            $volumeAcl = [Security.AccessControl.DirectorySecurity]::new()
+            $volumeAcl.SetAccessRuleProtection($true,$false)
+            foreach ($principal in @('S-1-5-32-544','S-1-5-18',$user.SID.Value)) {
+                $id = [Security.Principal.SecurityIdentifier]::new($principal)
+                $volumeAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+            }
+            $volumeAcl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+            Set-Acl -LiteralPath $volumeRoot -AclObject $volumeAcl
+            [IO.File]::WriteAllText("$root/corporate-cache.txt",(Join-Path $volumeRoot 'runtime'))
+            # Initialize only the disposable account's profile, then lock a synthetic ancestor.
+            $init = Start-Process "$env:WINDIR\System32\whoami.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru
+            if ($init.ExitCode -ne 0) { throw 'Could not initialize test profile.' }
+            $profilePath = (Get-CimInstance Win32_UserProfile | Where-Object SID -eq $user.SID.Value).LocalPath
+            if (!$profilePath) { throw 'Missing disposable profile.' }
+            $policy = New-Item -ItemType Directory -Path "$profilePath\managed-policy-fixture"
+            $acl = Get-Acl $policy.FullName
+            $acl.SetAccessRuleProtection($true,$false)
+            $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+            $acl.SetOwner($admins)
+            foreach ($principal in @($admins,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'))) {
+                $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($principal,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+            }
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user.SID,'ReadAndExecute,Write','Allow'))
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user.SID,'FullControl','ContainerInherit,ObjectInherit','InheritOnly','Allow'))
+            $unknown = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-5555')
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($unknown,'ReadAndExecute,Write','Allow'))
+            Set-Acl -LiteralPath $policy.FullName -AclObject $acl
+            $before = (Get-Acl $policy.FullName).Sddl
+            $productArgs += '--corporate-profile','--batch-session'
+        }
         Copy-Item "$PSScriptRoot/verify-windows-product.mjs" $scripts.FullName
         $fixtures = New-Item -ItemType Directory -Path "$scripts/fixtures"
         $support = New-Item -ItemType Directory -Path "$root/packages/pi-better-server/test/support" -Force
@@ -56,19 +103,16 @@ try {
         Copy-Item "$PSScriptRoot/smoke-direct-subagents.mjs" $scripts.FullName
         Copy-Item "$PSScriptRoot/fixtures/subagent-console.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/package.json" "$root/packages/pi-better-server"
-        $modules = New-Item -ItemType Directory -Path "$root/node_modules"
-        $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
-        Copy-Item $npm "$($modules.FullName)/npm" -Recurse
-        $productArgs = @('scripts/verify-windows-product.mjs','packs')
         if ($DirectOnly) { $productArgs += '--direct-only' }
         $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
             -ArgumentList $productArgs -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
-        Get-Content "$root/out.log", "$root/err.log"
         if ($child.ExitCode -ne 0) { throw "Installed Windows public tools exited $($child.ExitCode)." }
+        if ($CorporateProfile -and (Get-Acl $policy.FullName).Sddl -ne $before) { throw 'Corporate ACL changed.' }
         return
     }
     $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -PassThru `
         -ArgumentList 'scripts/verify-windows-managed-artifact.mjs','packs' -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+    $null = $child.Handle
     $deadline = (Get-Date).AddMinutes(7)
     while (!$child.HasExited -and !(Test-Path "$exchange/pipe.txt") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
     if (Test-Path "$exchange/pipe.txt") {
@@ -90,5 +134,10 @@ try {
     if (Test-Path "$root/out.log") { Get-Content "$root/out.log" }
     if (Test-Path "$root/err.log") { Get-Content "$root/err.log" }
     Remove-LocalUser -SID $user.SID
+    if ($image -and (Test-Path -LiteralPath $image)) {
+        if ((Get-DiskImage -ImagePath $image).Attached) { Dismount-DiskImage -ImagePath $image }
+        Remove-Item -LiteralPath $image
+    }
+    if ($diskScript -and (Test-Path -LiteralPath $diskScript)) { Remove-Item -LiteralPath $diskScript }
     if ($root -and (Test-Path $root)) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Continue }
 }

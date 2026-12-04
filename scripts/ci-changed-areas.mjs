@@ -79,6 +79,7 @@ const AREA_PATTERNS = {
     "packages/pi-better-server/src/runtime/**",
     "packages/pi-better-server/src/startup/**",
     "packages/pi-better-server/src/cli.ts",
+    "packages/pi-better-server/test/windows-runtime-directory.test.ts",
     "packages/pi-better-server/src/client.ts",
     "packages/pi-better-server/src/daemon-owner.ts",
     "packages/pi-better-server/src/paths.ts",

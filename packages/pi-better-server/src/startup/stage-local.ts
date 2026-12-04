@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { userInfo } from "node:os";
-import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { checkWindowsContents, checkWindowsExecuteAccess, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { digest, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
 import { decodeServerArtifact } from "./artifact.ts";
@@ -27,55 +27,64 @@ function checkDirectory(path: string, create: boolean): boolean {
   return true;
 }
 
-// File modes do not describe Windows access. Inspect the profile and installation ancestors
-// before trusting cached code or creating a scratch directory that inherits their permissions.
-async function checkWindowsRoot(root: string, signal?: AbortSignal) {
-  const profile = realpathSync(userInfo().homedir);
-  const within = relative(profile, root);
-  if (!within || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) {
-    throw new Error("permission: install the Windows runtime inside the current user's profile");
+type LocalRoot = { installRoot: string; agentDir?: string } | { agentDir: string; installRoot?: string };
+
+function prepareRoot(path: string): string {
+  const root = resolve(path);
+  if (!isAbsolute(path) || root === parse(root).root || root.toLowerCase().split(sep).includes("node_modules") || /[\0\r\n]/.test(root))
+    throw new Error("permission: unsafe install root; supply an absolute, dedicated runtime directory");
+  if (windows) ensureWindowsCodeDirectory(path);
+  else checkDirectory(root, true);
+  if (realpathSync(root) !== root || (process.getuid && lstatSync(root).uid !== process.getuid())) throw new Error("permission: unsafe install root");
+  if (windows) {
+    const locks = join(root, "locks"), releases = join(root, "releases");
+    ensureWindowsDirectory(locks);
+    ensureWindowsDirectory(releases);
+    // Exercise the directory operations used to lock and publish a build.
+    let probe = mkdtempSync(join(root, ".probe-"));
+    try {
+      const file = join(probe, "check.exe");
+      writeFileSync(file, "Pi runtime directory probe\n", { flag: "wx" });
+      checkWindowsExecuteAccess(file);
+      for (const parent of [locks, releases]) {
+        const target = join(parent, basename(probe));
+        renameSync(probe, target);
+        probe = target;
+      }
+    } finally { rmSync(probe, { recursive: true, maxRetries: 3 }); }
   }
-  const script = `
-$ErrorActionPreference = 'Stop'
-$trusted = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')
-$path = $env:PI_INSTALL_ROOT
-while ($true) {
-  if ([IO.Directory]::Exists($path)) {
-    $acl = [IO.Directory]::GetAccessControl($path)
-    if ($trusted -notcontains $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value) { throw "untrusted owner at $path" }
-    foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-      if ($rule.AccessControlType -eq 'Allow' -and ($rule.FileSystemRights.value__ -band 0xD0156) -and
-          $trusted -notcontains $rule.IdentityReference.Value -and $rule.IdentityReference.Value -ne 'S-1-3-0') { throw "untrusted write access at $path" }
-    }
-  }
-  if ($path -eq $env:PI_INSTALL_PROFILE) { break }
-  $path = [IO.Path]::GetDirectoryName($path)
-  if (-not $path) { throw "installation path left the user profile" }
-}`;
-  const systemRoot = process.env.SystemRoot!;
-  const check = execute(join(systemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe"),
-    ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
-      env: { SystemRoot: systemRoot, USERPROFILE: profile, TEMP: join(profile, "AppData/Local/Temp"), PI_INSTALL_ROOT: root, PI_INSTALL_PROFILE: profile },
-      signal, windowsHide: true, timeout: 45_000,
-    });
-  check.child.stdin?.end();
-  await check.catch(cause => {
-    throw new Error(`permission: could not verify Windows runtime directory ownership: ${cause.stderr || cause.signal || cause.code}`, { cause });
-  });
+  return root;
 }
 
-export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & { installRoot: string }): Promise<StagedRuntime> {
+export function prepareLocalRuntimeRoot(options: LocalRoot): string {
+  if (options.installRoot !== undefined) return prepareRoot(options.installRoot);
+  const legacy = join(options.agentDir!, "managed-runtime");
+  if (!windows) return prepareRoot(legacy);
+  const local = process.env.LOCALAPPDATA;
+  const candidates = [
+    process.env.PI_SERVER_RUNTIME_ROOT,
+    existsSync(legacy) ? legacy : undefined,
+    local && isAbsolute(local) ? join(local, "PiBetter", "managed-runtime") : undefined,
+    legacy,
+    local && isAbsolute(local) ? join(local, "Programs", "PiBetter", "managed-runtime") : undefined,
+  ];
+  const failures: string[] = [];
+  for (const path of new Set(candidates)) {
+    if (!path) continue;
+    try { return prepareRoot(path); }
+    catch (error) { failures.push(`${path}: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+  throw new Error(`permission: no usable Windows runtime root. ${failures.join("\n")}\nSet PI_SERVER_RUNTIME_ROOT to an approved private directory before starting pi.`);
+}
+
+export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot): Promise<StagedRuntime> {
   const { artifact, signal, onProgress } = options;
   signal?.throwIfAborted();
   const payload = decodeServerArtifact(artifact);
   onProgress?.("probe");
   if (process.env.PI_SERVER_COMMAND) throw new Error("Runtime staging: explicit PI_SERVER_COMMAND opts out of managed installation");
   if (artifact.build.platform !== `${process.platform}-${process.arch}`) throw new Error("Runtime staging: artifact platform does not match target");
-  const root = resolve(options.installRoot);
-  if (!isAbsolute(options.installRoot) || root === parse(root).root || root.toLowerCase().split(sep).includes("node_modules") || /[\0\r\n]/.test(root)) throw new Error("Runtime staging: unsafe install root");
-  if (windows) await checkWindowsRoot(root, signal);
-  checkDirectory(root, true);
-  if (realpathSync(root) !== root || (process.getuid && lstatSync(root).uid !== process.getuid())) throw new Error("permission: unsafe install root");
+  const root = prepareLocalRuntimeRoot(options);
   const distribution = nodeDistribution(artifact.build.platform);
   const finalRoot = join(root, "releases", artifact.build.contentId);
   const work = mkdtempSync(join(root, ".stage-"));
@@ -86,6 +95,10 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
   try {
     signal?.throwIfAborted();
     const reuse = checkDirectory(finalRoot, false);
+    if (windows && reuse) {
+      ensureWindowsDirectory(finalRoot, false);
+      checkWindowsContents(finalRoot);
+    }
     const archivePath = join(work, "artifact.gz");
     let sha = artifact.sha256;
     const cached = join(finalRoot, "artifact.gz");
@@ -130,7 +143,12 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
     const env = { HOME: home, ...(windows ? { SystemRoot: process.env.SystemRoot, USERPROFILE: home, TEMP: work, TMP: work } : {}),
       PATH: dirname(node) };
     const result = await execute(node, [join(work, "installer.ts"), work, root, sha, reuse ? "reuse-only" : "online", artifact.build.contentId, "--caller-cleans"],
-      { cwd: work, env, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+      { cwd: work, env, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }).catch(error => {
+        if (windows && ["EPERM", "EACCES"].includes(error.code)) {
+          throw new Error(`permission: Windows refused to start the verified runtime in ${root}: ${error.message}`, { cause: error });
+        }
+        throw error;
+      });
     signal?.throwIfAborted();
     const runtime = validateStaged(JSON.parse(result.stdout));
     if (runtime.root !== finalRoot) throw new Error("Runtime staging: unexpected published identity");

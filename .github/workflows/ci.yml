@@ -4,18 +4,46 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      windows_corporate:
+        description: Run the installed-package corporate ACL fixture as an ordinary user
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ inputs.windows_corporate || false }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  windows-corporate:
+    if: inputs.windows_corporate
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts
+      - name: Pack release candidates and verify the installed public tools
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Path runtime-packs | Out-Null
+          npm.cmd pack --silent --pack-destination runtime-packs -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs -Product -CorporateProfile
+      - name: Verify packaged staging, concurrent reuse and cross-user IPC
+        shell: powershell
+        run: .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs
   # Selects the lanes a change has to prove. Every job below still runs so the
   # required check names keep reporting; only the expensive work is conditional.
   changes:
+    if: ${{ !inputs.windows_corporate }}
     name: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -166,7 +194,7 @@ jobs:
     name: windows-verify
     needs: changes
     # Keep the required check reporting. Run the native checks if the selector has no result.
-    if: always()
+    if: always() && !inputs.windows_corporate
     runs-on: windows-latest
     timeout-minutes: 25
     permissions:
@@ -217,6 +245,10 @@ jobs:
         if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
         run: npx vitest run src/process-windows.test.ts src/process-windows.integration.test.ts src/runtime-windows.test.ts src/windows-paths.test.ts
         working-directory: packages/pi-better-background-tasks
+
+      - name: Managed runtime NTFS directory and state ACLs
+        if: env.AFFECTED == 'true'
+        run: node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts
 
       - name: Refresh shared launch and policy sources
         if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
@@ -699,7 +731,7 @@ jobs:
   # query-executor.test.ts inside server-tests, which this gate does require.
   ci:
     name: ci
-    if: always()
+    if: always() && !inputs.windows_corporate
     needs: [changes, workspace-ci, server-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -863,7 +895,7 @@ jobs:
   macos-sandbox:
     name: macos-sandbox
     needs: [changes, macos-lifecycle, macos-subagent, macos-confined-packages]
-    if: always()
+    if: always() && !inputs.windows_corporate
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -900,7 +932,7 @@ jobs:
     needs: changes
     # Always runs so this required name keeps reporting; an empty selector
     # output means "prove everything".
-    if: always()
+    if: always() && !inputs.windows_corporate
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:

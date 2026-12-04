@@ -43,7 +43,7 @@ for (const name of clients) {
   });
   const target = join(root, "packages", name, "runtime-client");
   rmSync(target, { recursive: true, force: true });
-  for (const path of ["src/runtime/client.ts", "src/runtime/root.ts", "src/runtime/socket.ts", "src/runtime/windows-native.ts", "src/runtime/status-cli.ts", "src/daemon-owner.ts",
+  for (const path of ["src/runtime/client.ts", "src/runtime/root.ts", "src/runtime/windows-directory.ts", "src/runtime/socket.ts", "src/runtime/windows-native.ts", "src/runtime/status-cli.ts", "src/daemon-owner.ts",
     "src/startup/artifact.ts", "src/startup/install.ts", "src/startup/stage-local.ts", "src/startup/runtime.ts", "src/startup/managed-types.ts", "scripts/private-runtime/format.ts"]) {
     mkdirSync(dirname(join(target, path)), { recursive: true });
     const output = ts.transpileModule(readFileSync(join(source, path), "utf8"), { compilerOptions: {
