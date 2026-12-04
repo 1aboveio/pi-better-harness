@@ -58,11 +58,11 @@ The three 1080p60 comparisons replay the captured terminal screens in Pi’s bui
 
 The homepage follows one prompt in Pi 1.7.0 with Harness 0.65.2. The Todo checklist tracks a CSV quoting review and a test run. In **Tree** view, the background `npm test` appears under `main`, alongside a separate row for the reviewer. All three tests pass, and the reviewer finds a missing case for fields containing line breaks.
 
-The recording plays continuously at 2× from prompt entry to the completed checklist. To use the same layout, open `/harness-settings` and choose **Display → Navigator layout → Tree**.
+Around 0:11, the task tree shows the reviewer and the background test running together. Playback speeds up during the waits and slows for the final report. To use the same layout, open `/harness-settings` and choose **Display → Navigator layout → Tree**.
 
-https://github.com/user-attachments/assets/01d26db2-22ef-4432-b67a-e214d8e255f1
+https://github.com/user-attachments/assets/471dac81-d94e-4088-8738-e98c2dd5d682
 
-[Download the 1080p MP4 · 1m 25s](images/package-gallery/csv-release-check.mp4)
+[Download the 1080p MP4 · 31s](images/package-gallery/csv-release-check.mp4)
 
 ## Standalone Todo demo
 
