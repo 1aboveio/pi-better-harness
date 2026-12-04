@@ -706,7 +706,7 @@ jobs:
   # query-executor.test.ts inside server-tests, which this gate does require.
   ci:
     name: ci
-    if: always()
+    if: always() && !inputs.windows_corporate
     needs: [changes, workspace-ci, server-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
