@@ -30,7 +30,8 @@ async function qualify() {
     } catch (error) {
         console.log("launch refused", error.name, error.code, error.message);
         assert.equal(existsSync(file("started")), false);
-        if (!facts.tier && facts.error && !facts.probes.baseContainerApiPresent) {
+        if (!facts.tier && facts.error && !facts.probes.baseContainerApiPresent &&
+            /PSEC|ProcessContainer|BaseContainer/i.test(error.message)) {
             console.log("UNAVAILABLE: PSEC absent, confined controls could not start");
             return;
         }
