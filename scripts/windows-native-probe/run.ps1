@@ -12,6 +12,7 @@ if ($Guest) {
     & "$root\node.exe" "$root\probe.mjs"
     if ($LASTEXITCODE -eq 22) {
         & "$root\node.exe" "$root\legacy.mjs"
+        if ($LASTEXITCODE -eq 0) { & "$root\node.exe" "$root\appcontainer.mjs" }
     }
     exit $LASTEXITCODE
 }
@@ -21,6 +22,10 @@ Copy-Item ".\archived-spike\spike-windows\launch.mjs",".\archived-spike\spike-wi
 Copy-Item (Get-Command node.exe).Source "$root\node.exe"
 Push-Location $root
 try {
+    $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+    cl.exe /nologo /EHsc /MT appcontainer.cpp
+    if ($LASTEXITCODE -ne 0) { throw 'AppContainer test fixture did not compile' }
     npm.cmd install --no-audit --no-fund --ignore-scripts --no-save '@microsoft/mxc-sdk@1.1.0' 'koffi@3.3.1'
     if ($LASTEXITCODE -ne 0) { throw 'SDK install failed' }
     Get-FileHash "$root\node_modules\@microsoft\mxc-sdk\bin\x64\mxc_ffi.dll"
@@ -35,6 +40,9 @@ try {
         Add-LocalGroupMember -Group $users -Member $user
     }
     $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
+    New-Item -ItemType Directory "$root\cases" | Out-Null
+    icacls.exe "$root\cases" /grant ("*" + $user.SID.Value + ':(OI)(CI)F') | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the guest fixture directory' }
     $options = @{
         Credential = $credential
         WorkingDirectory = $root
