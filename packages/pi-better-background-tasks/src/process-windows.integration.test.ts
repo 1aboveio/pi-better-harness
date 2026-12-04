@@ -1,8 +1,10 @@
 import type { ChildProcess } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { Worker } from "node:worker_threads";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveDefaultShell } from "./process.js";
@@ -22,6 +24,25 @@ afterEach(() => {
 });
 
 windowsDescribe("Windows process integration", () => {
+  it("loads the native process API in a worker with Git Bash's uppercase SYSTEMROOT", async () => {
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === "SYSTEMROOT") delete env[key];
+    }
+    env.SYSTEMROOT = process.env.SystemRoot ?? process.env.SYSTEMROOT;
+    const module = new URL("./shared-windows-native.mjs", import.meta.url).href;
+    const worker = new Worker(`
+      const { parentPort, workerData } = require("node:worker_threads");
+      import(workerData).then(({ windowsProcessStart }) => parentPort.postMessage(windowsProcessStart(process.pid)));
+    `, { eval: true, env, workerData: module });
+    try {
+      const [start] = await once(worker, "message");
+      expect(start).toMatch(/^\d+$/);
+    } finally {
+      await worker.terminate();
+    }
+  });
+
   it.each(["effective settings", "legacy settings file"])("runs spawns and watches with shellPath from %s", async (source) => {
     delete process.env.PI_BETTER_BACKGROUND_TASKS_SHELL;
     const bash = resolveDefaultShell();

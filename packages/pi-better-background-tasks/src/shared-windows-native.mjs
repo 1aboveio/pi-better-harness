@@ -2,6 +2,14 @@ import { closeSync } from "node:fs";
 import { connect, Socket } from "node:net";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+// Worker threads get a case-sensitive environment copy, even on Windows.
+export function windowsSystemRoot(env = process.env) {
+    const key = Object.keys(env).find(name => name.toUpperCase() === "SYSTEMROOT");
+    const root = key && env[key];
+    if (!root)
+        throw new Error("Windows runtime requires the SystemRoot environment variable");
+    return root;
+}
 // Private, x64-only bindings. Library resolution and DLL loading are lazy so POSIX
 // clients and hosts that only inspect the package never load a native module.
 function loadWindowsApi() {
@@ -15,7 +23,7 @@ function loadWindowsApi() {
         binding = createRequire(require.resolve("pi-better-server/package.json")).resolve("@koromix/koffi-win32-x64");
     }
     const ffi = require(binding);
-    const system = join(process.env.SystemRoot, "System32");
+    const system = join(windowsSystemRoot(), "System32");
     const kernel = ffi.load(join(system, "kernel32.dll"));
     const security = ffi.load(join(system, "advapi32.dll"));
     return {

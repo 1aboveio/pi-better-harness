@@ -3,6 +3,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
 import { checkWindowsContents, checkWindowsExecuteAccess, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { windowsSystemRoot } from "../runtime/windows-native.ts";
 import { digest, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
 import { decodeServerArtifact } from "./artifact.ts";
 import { download, type StageRuntimeOptions } from "./install.ts";
@@ -85,6 +86,7 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
   if (process.env.PI_SERVER_COMMAND) throw new Error("Runtime staging: explicit PI_SERVER_COMMAND opts out of managed installation");
   if (artifact.build.platform !== `${process.platform}-${process.arch}`) throw new Error("Runtime staging: artifact platform does not match target");
   const root = prepareLocalRuntimeRoot(options);
+  const systemRoot = windows ? windowsSystemRoot() : undefined;
   const distribution = nodeDistribution(artifact.build.platform);
   const finalRoot = join(root, "releases", artifact.build.contentId);
   const work = mkdtempSync(join(root, ".stage-"));
@@ -130,9 +132,9 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
       writeFileSync(archive, await download(distribution.url, `sha256-${distribution.archiveSha256}`, signal));
       // The entire official distribution is pinned before passing it to the system extractor.
       // Extract into an empty, private directory using tar's default path and link protections.
-      const tar = windows ? join(process.env.SystemRoot!, "System32", "tar.exe") : "/usr/bin/tar";
+      const tar = systemRoot ? join(systemRoot, "System32", "tar.exe") : "/usr/bin/tar";
       await execute(tar, ["-xf", archive], { cwd: work, signal, timeout: 120_000, windowsHide: true,
-        env: windows ? { SystemRoot: process.env.SystemRoot } : { PATH: "/usr/bin:/bin" } });
+        env: systemRoot ? { SystemRoot: systemRoot } : { PATH: "/usr/bin:/bin" } });
       renameSync(join(work, distribution.directory), join(work, "node"));
     }
     if (!lstatSync(node).isFile() || digest(readFileSync(node)) !== distribution.executableSha256) throw new Error("Node executable integrity mismatch");
@@ -140,7 +142,7 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
     signal?.throwIfAborted();
     if (!reuse) onProgress?.("dependencies");
     const home = join(work, "home");
-    const env = { HOME: home, ...(windows ? { SystemRoot: process.env.SystemRoot, USERPROFILE: home, TEMP: work, TMP: work } : {}),
+    const env = { HOME: home, ...(systemRoot ? { SystemRoot: systemRoot, USERPROFILE: home, TEMP: work, TMP: work } : {}),
       PATH: dirname(node) };
     const result = await execute(node, [join(work, "installer.ts"), work, root, sha, reuse ? "reuse-only" : "online", artifact.build.contentId, "--caller-cleans"],
       { cwd: work, env, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }).catch(error => {

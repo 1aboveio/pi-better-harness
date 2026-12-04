@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 import { createRequire } from "node:module";
-import { connectRuntimeSocket as connect } from "./windows-native.ts";
+import { connectRuntimeSocket as connect, windowsSystemRoot } from "./windows-native.ts";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -65,7 +65,7 @@ export async function ensureRuntimeInBackground({ agentDir, serverDir = process.
   const pin = await readFile(new URL(`../../artifacts/${platform}.json`, import.meta.url), { encoding: "utf8", signal: deadline });
   deadline?.throwIfAborted();
   const offline = process.env.PI_OFFLINE === "1";
-  const windowsEnv = process.platform === "win32" ? { SystemRoot: process.env.SystemRoot, LOCALAPPDATA: process.env.LOCALAPPDATA ?? "",
+  const windowsEnv = process.platform === "win32" ? { SystemRoot: windowsSystemRoot(), LOCALAPPDATA: process.env.LOCALAPPDATA ?? "",
     PI_SERVER_RUNTIME_ROOT: process.env.PI_SERVER_RUNTIME_ROOT ?? "" } : undefined;
   const key = JSON.stringify([agentDir, pin, offline, windowsEnv]);
   let start = starts.get(key);

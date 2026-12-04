@@ -1,5 +1,6 @@
 import { type Stats } from "node:fs";
 import { Socket } from "node:net";
+export declare function windowsSystemRoot(env?: NodeJS.ProcessEnv): string;
 declare function loadWindowsApi(): {
     ffi: any;
     kernel: any;

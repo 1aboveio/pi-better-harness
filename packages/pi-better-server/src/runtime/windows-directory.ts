@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync } from "node:fs";
 import { join, win32 } from "node:path";
 import { userInfo } from "node:os";
-import { sidString, userSid, windowsApi } from "./windows-native.ts";
+import { sidString, userSid, windowsApi, windowsSystemRoot } from "./windows-native.ts";
 
 const trustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 const remediation = "Use a private local NTFS directory. Set PI_SERVER_RUNTIME_ROOT before starting pi for the code cache, PI_SERVER_DIR for a new transport, or PI_CODING_AGENT_DIR for a new agent.";
@@ -14,7 +14,7 @@ function loadBindings() {
   const unicode = ffi.struct({ length: "uint16_t", maximumLength: "uint16_t", buffer: "str16" });
   const attributes = ffi.struct({ length: "uint32_t", root: "void *", name: ffi.pointer(unicode),
     flags: "uint32_t", descriptor: "void *", qos: "void *" });
-  const nt = ffi.load(join(process.env.SystemRoot!, "System32", "ntdll.dll"));
+  const nt = ffi.load(join(windowsSystemRoot(), "System32", "ntdll.dll"));
   return {
     ...os,
     openChild: nt.func("NtCreateFile", "int32_t", ["void *", "uint32_t", ffi.pointer(attributes), "void *",
