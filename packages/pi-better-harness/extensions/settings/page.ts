@@ -24,7 +24,8 @@ const groups = [
   { title: "Background", ids: ["setting:tool-call-guard", "setting:background-review-interval", CALLBACK_SETTING_ID] },
   { title: "Display", ids: ["setting:navigator-view", "setting:navigator-sticky", "setting:outcome-todo-display", "setting:tool-output", "setting:tool-animation"] },
   { title: "Supervision", ids: ["setting:supervisor-mode", "supervisor:scenarios"] },
-  { title: "Prompts", ids: ["link:prompts-web", "setting:session-recap", "link:recap-prompt", "instructions:toggle", "link:prompt-manager", "instructions:edit", "setting:native-compaction"] },
+  { title: "OpenAI Optimization", ids: ["setting:native-compaction", "setting:model-instruction-template"] },
+  { title: "Prompts", ids: ["link:prompts-web", "setting:session-recap", "link:recap-prompt", "instructions:toggle", "link:prompt-manager", "instructions:edit"] },
 ];
 
 function groupSettings(items: MenuItem[]): MenuSection[] {

@@ -33,7 +33,7 @@ function archivedPrefix(branch: SessionEntry[], checkpoint: Checkpoint) {
 }
 
 export const nativeCompactionSetting = {
-  id: "native-compaction", label: "OpenAI native compaction", values: ["Off", "On"],
+  id: "native-compaction", label: "Responses compaction", values: ["Off", "On"],
   description: "Use native compaction for GPT models on supported Responses endpoints. Applies to future compactions.",
   get: () => readHarnessSetting(key) === true ? "On" : "Off",
   change: (value: string) => { updateHarnessSetting(key, () => value === "On"); },

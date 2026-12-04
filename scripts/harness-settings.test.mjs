@@ -403,7 +403,7 @@ test("Harness instructions start Off, allow editing while On, and keep the draft
   assert.equal(edits.length, 0);
 });
 
-test("the installed settings hub saves the OpenAI native compaction toggle in both directions", async () => {
+test("OpenAI Optimization saves Responses compaction and model templates independently", async () => {
   const pi = eventApi();
   let command;
   pi.on = () => {};
@@ -411,14 +411,42 @@ test("the installed settings hub saves the OpenAI native compaction toggle in bo
   harnessSettings(pi);
   let page;
   const errors = [];
-  const opening = command("", { mode: "tui", isIdle: () => true, sessionManager: { getBranch: () => [] },
-    ui: { notify: message => errors.push(message), custom: build => new Promise(resolve => { page = build({}, theme, {}, resolve); }) } });
-  for (const expected of [true, false]) {
-    selectRow(page, "OpenAI native compaction");
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(JSON.parse(readFileSync(join(isolatedAgentDir, "settings.json"), "utf8")).piBetterHarness.openaiNativeCompaction, expected);
-    assert.match(page.render(80).join("\n"), expected ? /OpenAI native compaction\s+On/ : /OpenAI native compaction\s+Off/);
+  const tabTheme = { ...theme, inverse: text => text.startsWith(" ") ? `[${text.trim()}]` : text };
+  const open = () => command("", { mode: "tui", isIdle: () => true, sessionManager: { getBranch: () => [] },
+    ui: { notify: message => errors.push(message), custom: build => new Promise(resolve => { page = build({}, tabTheme, {}, resolve); }) } });
+  function openTab() {
+    for (let i = 0; i < 8 && !page.render(100)[1].includes("[OpenAI Optimization]"); i++) page.handleInput("\x1b[C");
+    assert.match(page.render(100)[1], /\[OpenAI Optimization\]/);
   }
+  const assertRows = (compaction, template) => {
+    const rows = page.render(100).join("\n");
+    assert.match(rows, new RegExp(`Responses compaction\\s+${compaction}`));
+    assert.match(rows, new RegExp(`Model instruction template\\s+${template}`));
+  };
+  async function toggle(label) {
+    selectRow(page, label);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  let opening = open();
+  openTab();
+  assertRows("Off", "On");
+  await toggle("Responses compaction");
+  assertRows("On", "On");
+  await toggle("Model instruction template");
+  assertRows("On", "Off");
+  page.handleInput("\x1b");
+  await opening;
+
+  const saved = JSON.parse(readFileSync(join(isolatedAgentDir, "settings.json"), "utf8")).piBetterHarness;
+  assert.equal(saved.openaiNativeCompaction, true);
+  assert.equal(saved.openaiModelInstructionTemplate, false);
+  opening = open();
+  openTab();
+  assertRows("On", "Off");
+  await toggle("Responses compaction");
+  assertRows("Off", "Off");
+  await toggle("Model instruction template");
+  assertRows("Off", "On");
   page.handleInput("\x1b");
   await opening;
   assert.deepEqual(errors, []);

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { readHarnessDefaults } from "./install-settings.mjs";
 
 const section = "codex_model_instructions";
 const pinType = "pi-better-harness:official-codex-release";
@@ -62,6 +63,7 @@ export default function registerCodexModelPrompt(pi) {
     if (sections) delete sections[section];
     const model = ctx.model;
     if (model?.provider !== "openai" && model?.provider !== "openai-codex") return;
+    if (readHarnessDefaults().openaiModelInstructionTemplate === false) return;
     const snapshot = index();
     const release = snapshot.releases[tag ?? snapshot.active];
     if (!release) throw Error("Missing pinned official Codex release: " + tag);

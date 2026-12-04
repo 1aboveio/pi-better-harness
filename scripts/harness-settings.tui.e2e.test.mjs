@@ -118,6 +118,18 @@ export default function(pi){
     key("Space");
     wait(pane => /Auto-start Goals\s+Off/.test(pane) && pane.includes("Setting saved"));
     assert.equal(JSON.parse(readFileSync(preferences, "utf8")).piBetterHarness.goal.autoStartFromOutcome, false);
+    select("Responses compaction");
+    const optimization = screen();
+    assert.match(optimization, /OpenAI Optimization/);
+    assert.match(optimization, /Responses compaction\s+Off/);
+    assert.match(optimization, /Model instruction template\s+On/);
+    key("Space");
+    wait(pane => /Responses compaction\s+On/.test(pane));
+    select("Model instruction template"); key("Space");
+    wait(pane => /Model instruction template\s+Off/.test(pane));
+    const defaults = JSON.parse(readFileSync(preferences, "utf8")).piBetterHarness;
+    assert.equal(defaults.openaiNativeCompaction, true);
+    assert.equal(defaults.openaiModelInstructionTemplate, false);
     select("Pin work panels");
     wait(pane => /^> Pin work panels\s+On/m.test(pane) && pane.includes("Keeps the work panels above the editor"));
     select("Navigator layout");

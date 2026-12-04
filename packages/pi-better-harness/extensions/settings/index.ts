@@ -15,6 +15,13 @@ export default function harnessSettingsExtension(pi: ExtensionAPI): void {
   const registry = createSettingsRegistry(pi);
   const view = { id: "navigator-view", label: "View", values: ["tree", "flatten"],
     get: getNavigatorView, change: (value: string) => setNavigatorView(value) };
+  const templateKey = "openaiModelInstructionTemplate";
+  const modelInstructionTemplate = {
+    id: "model-instruction-template", label: "Model instruction template", values: ["Off", "On"],
+    description: "Include the official Codex instructions for matching OpenAI models. Changes apply on the next prompt.",
+    get: () => readHarnessSetting(templateKey) === false ? "Off" : "On",
+    change(value: string) { updateHarnessSetting(templateKey, () => value === "On"); },
+  };
   const supervisorMode = {
     id: "supervisor-mode", label: "Supervisor mode (Beta)", values: ["Off", "On"],
     description: "Run the selected scenarios for sessions sharing this agent directory. Turning the mode off keeps your selections.",
@@ -56,7 +63,7 @@ export default function harnessSettingsExtension(pi: ExtensionAPI): void {
           get: readSettings,
           change: mode => changeCallbackSetting(pi, ctx, mode),
           save: () => saveCallbackDefault(readSettings().mode),
-        }, [...controls, nativeCompactionSetting, supervisorMode], view, [
+        }, [...controls, nativeCompactionSetting, modelInstructionTemplate, supervisorMode], view, [
           ...available,
           { id: "supervisor:scenarios", label: "Supervisor scenarios", kind: "page",
             description: "Choose which scenarios run when Supervisor mode is on." },
