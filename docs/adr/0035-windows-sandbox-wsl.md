@@ -2,7 +2,7 @@
 
 ## Decision
 
-First delivery is blocked on the two tested Windows Server images. MXC could not start a ProcessContainer. The restricted-token and per-user AppContainer launchers both failed nested Node pipes. Keep required launches on the existing pre-execution refusal path. Reopen backend selection when an ordinary account can launch on a PSEC-capable host, or a native launcher change passes the failed controls with stock Windows workloads. A separately provisioned account would require a product decision about administrator setup.
+First delivery remains blocked on the tested Windows Server configurations. MXC could not start a ProcessContainer. The same-user restricted-token and per-user AppContainer launchers failed nested Node pipes. An operator-authorized, pre-provisioned account ran those pipes and cleaned up on cancellation, but its restricted token admitted an outside write and direct headless logon failed before readiness. Keep required launches on the existing pre-execution refusal path. Reopen selection when an ordinary account can launch on a PSEC-capable host, or a native launcher change passes the failed controls with stock Windows workloads.
 
 A confined Windows command must execute as a Windows process with its native paths, argv and pipes. WSL 2 with Bubblewrap is reserved for an explicitly selected Linux workload. The previous WSL-first decision and its experiments are retained below. [Backend scope (#344)](https://github.com/1aboveio/pi-better-harness/issues/344)
 
@@ -38,6 +38,31 @@ The same ordinary user exercised the archived Harness launcher on both builds. E
 | Full token with a fresh SID granted access to objects it creates | Allowed | Both denied with `EPERM` | `EPERM` | Connected |
 
 All six launches returned the 256 KiB binary input unchanged through inherited pipes, consumed EOF, wrote diagnostics to stderr and exited 37. In a separate run for each variant, the observer saw a live task and grandchild before killing the launcher and found both gone one second later. The Job Object therefore provides a useful ownership mechanism. These tokens cannot enforce Network Off. The installed Main, Direct, Managed and Background enforcement matrix still needs a viable backend. [Server 2022 and 2025 results](https://github.com/1aboveio/pi-better-harness/actions/runs/47346149961)
+
+## What Codex delegates to Windows
+
+The following observations refer to Codex commit `0192da5b`. Its elevated backend separates privileged provisioning, ordinary-user submission and process ownership.
+
+| Stage | Codex design | Consequence for Harness |
+| --- | --- | --- |
+| Admission and setup | The elevated policy validator rejects requests without effective read access to the volume root. Provisioning manages dedicated online and offline accounts, path ACLs and filters for the offline identity. | Check the requested read policy before launch. A write-restricted token alone cannot implement Outside Off or Network Off. [Policy validation](https://github.com/openai/codex/blob/0192da5b9ba0973d6582a93de1a396e46d449cc4/codex-rs/windows-sandbox-rs/src/resolved_permissions.rs#L105), [provisioning](https://github.com/openai/codex/blob/0192da5b9ba0973d6582a93de1a396e46d449cc4/codex-rs/windows-sandbox-rs/src/setup_provisioning.rs), [WFP setup](https://github.com/openai/codex/blob/0192da5b9ba0973d6582a93de1a396e46d449cc4/codex-rs/windows-sandbox-rs/src/wfp_setup.rs#L115) |
+| Submission | The client creates two named pipes with ACLs scoped to the sandbox account. It starts the runner with `CreateProcessWithLogonW` and checks the connecting client PID against the process it launched. | A shared sandbox account does not identify one task. Bind any command and receipt to the expected runner before sending a payload. [Client](https://github.com/openai/codex/blob/0192da5b9ba0973d6582a93de1a396e46d449cc4/codex-rs/windows-sandbox-rs/src/elevated/runner_client.rs#L351), [pipe authentication](https://github.com/openai/codex/blob/0192da5b9ba0973d6582a93de1a396e46d449cc4/codex-rs/windows-sandbox-rs/src/elevated/runner_pipe.rs#L108) |
+| Workload token | The elevated runner includes the dedicated account SID, capability SIDs, logon SID and Everyone in the restricting list. New objects get a default DACL granting the creating logon access and limiting implicit owner rights. | A right already granted to the sandbox identity or Everyone can participate in the second Windows access check. Check external grants with real files as well as checking synthetic credential denies. [Token construction](https://github.com/openai/codex/blob/0192da5b9ba0973d6582a93de1a396e46d449cc4/codex-rs/windows-sandbox-rs/src/token.rs#L443) |
+| Output and lifetime | The runner sends a ready frame after spawning. It transports stdin, output, termination and final status separately. Loss of the control channel triggers job termination. One normal-exit path deliberately preserves descendants. | Map receipt, cancellation and owner death to the existing execution owners. Decide descendant lifetime from the Harness contract for foreground, Managed and Background work. [Command runner](https://github.com/openai/codex/blob/0192da5b9ba0973d6582a93de1a396e46d449cc4/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs#L442) |
+
+### Pre-provisioned account on Tencent
+
+The operator authorized one disposable standard-account experiment on the existing Server 2022 VM (20348.5499). The ordinary `PiWinTest` client attempted a direct secondary logon. Stock Node 22.23.5 exited with `0xC0000142` before its readiness marker, both with and without profile loading. This identifies a headless launch failure; its underlying cause is unresolved. A separate measurement used pre-registered, limited Task Scheduler actions and a batch-logon right scoped to the test SID. These fixed actions allowed the ordinary caller to start and cancel the test. The fixture used the archived Harness launcher with a Codex-style restricting list. It did not exercise Codex's authenticated IPC, private desktop, exact default DACL or WFP filters. [Fixture at a9fc3922](https://github.com/1aboveio/pi-better-harness/tree/a9fc3922/scripts/windows-native-probe/account)
+
+| Scheduled ordinary-user test | Dedicated account | Dedicated account with write-restricted token |
+| --- | --- | --- |
+| Nested stock Node and outer launcher pipes | Both 256 KiB binary comparisons, stderr, EOF and exit 37 passed | Same |
+| Work directory granted read/write without delete | Wrote allowed file. Credential read, deletion and rename of pre-existing files returned `EPERM`. | Same |
+| Outside sibling with pre-existing `BUILTIN\Users: Modify` | Read and wrote the marker | Read succeeded, write returned `EPERM`; original contents remained |
+| Outside sibling with pre-existing `Everyone: Modify` | Wrote the marker | Wrote the marker; the ordinary observer read back the changed contents |
+| Ordinary caller stopped the scheduled runner | Not measured | Both task and grandchild were live beforehand and gone after cancellation |
+
+This candidate fails Outside Read on an ordinary NTFS grant. Keep it out of production selection. It also lacks qualification for owner death through registered tools, newly created files, network policy and concurrent policies. The operator verified removal of the test accounts, scheduled tasks, credentials, fixture directories and owned processes. Two deleted accounts' profile directories remained loaded by Windows when checked. The release session retains ownership of the shared VM and its teardown. [Observed outcomes and cleanup](evidence/0035-tencent-account.txt)
 
 ## Per-user Win32 AppContainer
 

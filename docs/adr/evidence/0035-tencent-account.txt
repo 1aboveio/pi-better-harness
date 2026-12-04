@@ -1,0 +1,14 @@
+direct profile-free logon exit -1073741502
+dedicated runner entered plain
+account pi3441edd1d19 variant plain node v22.23.5 outerExit 37 outerBytesMatch true error  RESULT {"nested":"ok","write":"ok","readCredential":"EPERM","delete":"EPERM","rename":"EPERM","outsideRead":"ok","outsideWrite":"ok","sharedWrite":"ok"}
+observer mode=plain exit=0 keep=True from=True outside=changed shared=changed
+dedicated runner entered restricted
+account pi3441edd1d19 variant restricted node v22.23.5 outerExit 37 outerBytesMatch true error  launch: pid 4424 hProcess set
+RESULT {"nested":"ok","write":"ok","readCredential":"EPERM","delete":"EPERM","rename":"EPERM","outsideRead":"ok","outsideWrite":"EPERM","sharedWrite":"ok"}
+observer mode=restricted exit=0 keep=True from=True outside=control shared=changed
+PASS ordinary owner cancelled runner; observed task and grandchild exited
+Test profile still loaded
+Profile service: The process cannot access the file because it is being used by another process.
+tag=1ce95d05 account=absent tasks=absent fixture=absent processes=0 profileLoaded=True directory=True
+Profile service: The process cannot access the file because it is being used by another process.
+tag=1edd1d19 account=absent tasks=absent fixture=absent processes=0 profileLoaded=True directory=True
