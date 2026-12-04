@@ -16,6 +16,10 @@ on:
           - pi-better-server
           - pi-better-model-router
           - pi-better-harness
+      harness_docs_base:
+        description: "For a Harness documentation patch, reuse the bundled components from this published Harness version"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -108,6 +112,34 @@ jobs:
           npm pack "pi-better-server@$version" --ignore-scripts --registry=https://registry.npmjs.org/ --pack-destination "$package_dir"
           tar -xzf "$package_dir/pi-better-server-$version.tgz" -C "$package_dir"
           echo "PI_RUNTIME_SERVER_PACKAGE_DIR=$package_dir/package" >> "$GITHUB_ENV"
+
+      - name: Prepare and verify the documentation-only Harness tarball
+        if: inputs.harness_docs_base != ''
+        env:
+          BASE: ${{ inputs.harness_docs_base }}
+          WORKSPACE: ${{ steps.package.outputs.workspace }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKSPACE" == packages/pi-better-harness && "$BASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          base_dir=$(mktemp -d)
+          candidate_dir=$(mktemp -d)
+          npm pack "pi-better-harness@$BASE" --registry=https://registry.npmjs.org/ --ignore-scripts --pack-destination "$base_dir"
+          tar -xzf "$base_dir/pi-better-harness-$BASE.tgz" -C "$base_dir"
+          diff -u <(jq -S 'del(.version)' "$base_dir/package/package.json") <(jq -S 'del(.version)' "$WORKSPACE/package.json")
+          mkdir -p "$WORKSPACE/node_modules"
+          for component in "$base_dir/package/node_modules/"*; do
+            destination="$WORKSPACE/node_modules/$(basename "$component")"
+            rm -rf "$destination"
+            cp -a "$component" "$destination"
+          done
+          node scripts/generate-harness-changelog.mjs
+          npm pack -w "$WORKSPACE" --ignore-scripts --pack-destination "$candidate_dir"
+          archive=("$candidate_dir/"*.tgz)
+          tar -xzf "${archive[0]}" -C "$candidate_dir"
+          cp "$WORKSPACE/README.md" "$WORKSPACE/CHANGELOG.md" "$WORKSPACE/package.json" "$base_dir/package/"
+          diff -qr "$base_dir/package" "$candidate_dir/package"
+          echo "HARNESS_DOCS_TARBALL=${archive[0]}" >> "$GITHUB_ENV"
+          echo "npm_config_ignore_scripts=true" >> "$GITHUB_ENV"
 
       - name: Pack dry run
         env:
@@ -307,6 +339,8 @@ jobs:
           # publish by minutes: a rerun after a slow publish must skip, not republish.
           if node scripts/npm-version-visible.mjs "$PACKAGE" "$VERSION"; then
             echo "Skipping ${PACKAGE}@${VERSION}; already published."
+          elif [[ -n "${HARNESS_DOCS_TARBALL:-}" ]]; then
+            npm publish "$HARNESS_DOCS_TARBALL" --registry=https://registry.npmjs.org/
           else
             npm publish -w "$WORKSPACE" --registry=https://registry.npmjs.org/
           fi

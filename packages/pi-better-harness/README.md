@@ -1,8 +1,12 @@
 # pi-better-harness
 
-<img src="https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/brand/logo.png" alt="Pi Better Harness logo" width="128" height="128" />
+See the current step in a live Todo list. Run builds and tests in the background while you keep talking to Pi. When the results arrive, an active Goal can continue the work and verify the outcome.
 
-`pi-better-harness` is a Pi meta package for an opt-in foreground write sandbox, delegated subagents, durable background tasks, synchronous SSH commands, goal tracking, and Goal & Todo.
+[![Play the Pi terminal demo from prompt entry to the test result and elapsed time.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/harness-workflow.png)](https://github.com/1aboveio/pi-better-harness/blob/main/docs/images/package-gallery/harness-workflow.mp4)
+
+[Play the 12-second demo](https://github.com/1aboveio/pi-better-harness/blob/main/docs/images/package-gallery/harness-workflow.mp4)
+
+Install with `npx pi-better-harness install`, then start `pi`. [Install options](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-harness#install) · [Feature index for agents](https://github.com/1aboveio/pi-better-harness/blob/main/llms.txt) · [Compare Pi extensions](https://github.com/1aboveio/pi-better-harness/blob/main/docs/extension-comparison.md)
 
 ## Quick Answer
 

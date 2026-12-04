@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.67.1] - 2026-12-04
+
+### Changed
+
+- The package README opens with a 12-second terminal demo and links to installation, the feature index and the extension comparison.
+
 ## [pi-better-harness@0.67.0] - 2026-12-04
 
 ### Changed
