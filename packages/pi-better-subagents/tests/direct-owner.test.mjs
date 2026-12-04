@@ -17,15 +17,22 @@ if (process.argv.includes("--owner-fixture")) {
 } else {
     test("loss of the foreground closes its Direct worker tree", { timeout: 20000 }, async t => {
         const dir = mkdtempSync(join(tmpdir(), "direct-owner-"));
-        t.after(() => rmSync(dir, { recursive: true, force: true }));
         writeFileSync(join(dir, "worker.mjs"), [
             'import { spawn } from "node:child_process";',
-            'import { writeFileSync } from "node:fs";',
+            'import { renameSync, writeFileSync } from "node:fs";',
             'const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { windowsHide: true });',
-            'writeFileSync("tree.json", JSON.stringify([process.pid, child.pid]));',
+            'writeFileSync("tree.tmp", JSON.stringify([process.pid, child.pid]));',
+            'renameSync("tree.tmp", "tree.json");',
         ].join("\n"));
         const owner = fork(new URL(import.meta.url), ["--owner-fixture", dir], { execArgv: ["--import", "tsx"], windowsHide: true });
-        t.after(() => owner.kill());
+        t.after(async () => {
+            if (owner.exitCode === null && owner.signalCode === null) {
+                const exit = once(owner, "exit");
+                owner.kill("SIGKILL");
+                await exit;
+            }
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        });
         const [{ pid }] = await once(owner, "message");
         const deadline = Date.now() + 10000;
         while (!existsSync(join(dir, "tree.json"))) {

@@ -1,5 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-subagents/direct-owner.ts. Do not edit directly.
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -88,7 +89,7 @@ export class DirectOwner {
         await Promise.allSettled(this.children.values());
         await Promise.allSettled(this.launches);
         if (this.root)
-            rmSync(this.root, { recursive: true, force: true });
+            await rm(this.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
         this.runs.clear();
     }
 }

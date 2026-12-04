@@ -1,4 +1,5 @@
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -85,7 +86,7 @@ export class DirectOwner {
         for (const id of this.children.keys()) stopDirectChild(id);
         await Promise.allSettled(this.children.values());
         await Promise.allSettled(this.launches);
-        if (this.root) rmSync(this.root, { recursive: true, force: true });
+        if (this.root) await rm(this.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
         this.runs.clear();
     }
 }
