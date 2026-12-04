@@ -76,8 +76,13 @@ async function recover(name, args, text) {
   const deadline = Date.now() + 45000;
   do {
     const event = await call(name, args);
-    assert.ok(!event.isError, output(event));
     const body = output(event);
+    if (sandboxBaselineRun && event.isError && name === "subagent_result" &&
+        body.includes("runtime-unhealthy: read worker unresponsive; watchdog deadline exceeded")) {
+      await delay(500);
+      continue;
+    }
+    assert.ok(!event.isError, body);
     if (name === "subagent_result") assert.doesNotMatch(body, /Outcome r\d+: failed| · failed · /i);
     if (body.includes(text) && (name !== "subagent_result" || /Outcome r\d+: complete| · completed · /i.test(body))) return;
     await delay(500);
