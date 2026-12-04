@@ -20,7 +20,7 @@ foreach ($mode in @('plain','restricted','without-world','world-desktop','privat
     if ([IO.File]::ReadAllText("$Root\private\marker") -ne 'private') { throw 'Private marker control failed' }
     $task = $folder.GetTask("$name-$mode")
     $run = $task.Run($null)
-    $deadline = (Get-Date).AddSeconds(35)
+    $deadline = (Get-Date).AddSeconds(80)
     do {
         Start-Sleep -Milliseconds 250
         $task = $folder.GetTask("$name-$mode")

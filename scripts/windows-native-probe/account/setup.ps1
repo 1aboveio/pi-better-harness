@@ -68,7 +68,7 @@ public static class ProbeBatchLogon {
     foreach ($mode in @('plain','restricted','without-world','world-desktop','private-desktop','no-console','tree')) {
         $taskName = "$name-$mode"
         $action = New-ScheduledTaskAction -Execute "$root\runtime\node.exe" -Argument ('"{0}\runtime\entry.cjs" "{0}" {1}' -f $root,$mode) -WorkingDirectory $root
-        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 90)
         Register-ScheduledTask -TaskName $taskName -User "$env:COMPUTERNAME\$name" -Password $pw -RunLevel Limited -Action $action -Settings $settings | Out-Null
         $taskNames += $taskName
         $folder.GetTask($taskName).SetSecurityDescriptor("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;$owner)",0)

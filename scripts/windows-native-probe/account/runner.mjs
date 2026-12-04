@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import koffi from "koffi";
 
@@ -48,6 +48,18 @@ if (mode === "tree") {
             const r = spawnSync(process.execPath, [join(root, "runtime", "launch.mjs"), cfg, "--", `"${exe}"`],
                 { encoding: "utf8", timeout: 7000 });
             console.log(name, mode, "exit", r.status, "marker", r.stdout === "entry", "error", r.error?.code, r.stderr);
+        }
+        const imports = join(root, "runtime", "node-imports.txt");
+        if (["restricted", "without-world"].includes(mode) && existsSync(imports)) {
+            for (const library of readFileSync(imports, "utf8").trim().split(/\r?\n/)) {
+                assert.match(library, /^[\w.-]+\.dll$/i);
+                const probe = spawnSync(process.execPath, [join(root, "runtime", "launch.mjs"), cfg, "--",
+                    `"${join(root, "runtime", "kernel.exe")}"`], {
+                    encoding: "utf8", timeout: 7000, env: { ...process.env, PI344_PROBE_SYSTEM_DLL: library },
+                });
+                console.log("system DLL", mode, library, "status", probe.status,
+                    "marker", probe.stdout === "entry", "error", probe.error?.code);
+            }
         }
     }
     const bytes = randomBytes(256 * 1024);

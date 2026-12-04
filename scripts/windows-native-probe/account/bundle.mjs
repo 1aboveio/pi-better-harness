@@ -6,7 +6,7 @@ const utf8 = text => Buffer.from(text).toString("base64");
 const files = ["entry.cjs", "runner.mjs", "payload.mjs", "owner.ps1", "launch.mjs"].map(name => [name, load(name)]);
 const artifacts = files.map(([name, text]) => [name, utf8(text)]);
 if (process.argv[2]) {
-    for (const name of ["kernel.exe", "user32.exe"]) {
+    for (const name of ["kernel.exe", "user32.exe", "node-imports.txt"]) {
         artifacts.push([name, readFileSync(join(process.argv[2], name)).toString("base64")]);
     }
 }

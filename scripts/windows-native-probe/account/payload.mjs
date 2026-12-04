@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
 
 const [mode, root] = process.argv.slice(2);
+process.stderr.write("PAYLOAD_ENTERED\n");
 const path = name => join(root, name);
 if (mode === "tree") {
     const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},45000)"], { stdio: "ignore" });

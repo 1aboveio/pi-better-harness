@@ -52,6 +52,12 @@ jobs:
             dumpbin /dependents kernel.exe user32.exe
           } finally { Pop-Location }
           .\scripts\winvm\bootstrap.ps1
+          $node = 'C:\Program Files\PiWinVM\node-v22.23.5-win-x64\node.exe'
+          $deps = dumpbin /nologo /dependents $node
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect the workload imports' }
+          $imports = @($deps | ForEach-Object { if ($_ -match '^\s*([\w.-]+\.dll)\s*$') { $Matches[1] } } | Sort-Object -Unique)
+          if (!$imports -or $imports.Count -gt 120) { throw 'Unexpected workload import table' }
+          $imports | Set-Content -Encoding Ascii "$env:RUNNER_TEMP\node-imports.txt"
           $setup = node scripts/windows-native-probe/account/bundle.mjs $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { throw 'Bundling failed' }
           & ([scriptblock]::Create(($setup -join "`n")))
