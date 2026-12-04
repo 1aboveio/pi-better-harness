@@ -2,7 +2,7 @@
 
 ## Decision
 
-First delivery is blocked on the two tested Windows Server images. MXC could not start a ProcessContainer, and the ordinary-user restricted-token launcher failed the workload and policy checks below. Keep required launches on the existing pre-execution refusal path. Reopen backend selection when an ordinary account can launch on a PSEC-capable host, or a native launcher change passes the failed controls. A separately provisioned account would require a product decision about administrator setup.
+First delivery is blocked on the two tested Windows Server images. MXC could not start a ProcessContainer. The restricted-token and per-user AppContainer launchers both failed nested Node pipes. Keep required launches on the existing pre-execution refusal path. Reopen backend selection when an ordinary account can launch on a PSEC-capable host, or a native launcher change passes the failed controls with stock Windows workloads. A separately provisioned account would require a product decision about administrator setup.
 
 A confined Windows command must execute as a Windows process with its native paths, argv and pipes. WSL 2 with Bubblewrap is reserved for an explicitly selected Linux workload. The previous WSL-first decision and its experiments are retained below. [Backend scope (#344)](https://github.com/1aboveio/pi-better-harness/issues/344)
 
@@ -34,6 +34,20 @@ The same ordinary user exercised the archived Harness launcher on both builds. E
 | Full token with a fresh SID granted access to objects it creates | Allowed | Both denied with `EPERM` | `EPERM` | Connected |
 
 All six launches returned the 256 KiB binary input unchanged through inherited pipes, consumed EOF, wrote diagnostics to stderr and exited 37. In a separate run for each variant, the observer saw a live task and grandchild before killing the launcher and found both gone one second later. The Job Object therefore provides a useful ownership mechanism. These tokens cannot enforce Network Off. The installed Main, Direct, Managed and Background enforcement matrix still needs a viable backend. [Server 2022 and 2025 results](https://github.com/1aboveio/pi-better-harness/actions/runs/47346149961)
+
+## Per-user Win32 AppContainer
+
+On both Server builds the ordinary user created and deleted a per-user AppContainer profile. The fixture launched stock x64 Node 24.21.0 with no network capabilities, a handle list for stdio and a kill-on-close Job Object. Only the disposable workspace received a package-specific modify grant and a low integrity label. Native file entry initially failed because Node's main-file resolution called `lstat` on the volume root. A second run loaded the same read-granted script through Node's eval entry point to isolate the kernel controls. [Normal script launch](https://github.com/1aboveio/pi-better-harness/actions/runs/47355991933) · [Win32 launch API](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer)
+
+| Control | Ordinary account | AppContainer on both images |
+| --- | --- | --- |
+| 256 KiB binary stdin, EOF, stderr and exit status | Bytes matched, stderr `EOF`, exit 37 | Same result |
+| Workspace write and protected sibling marker | Wrote workspace, read and overwrote marker | Wrote workspace. Both marker operations returned `EPERM` and the host verified the original content. |
+| Host loopback listener | Connected | `ETIMEDOUT`. External egress and ingress remain unqualified. |
+| Nested Node with piped stdio | Child echoed bytes | The outer fixture hit its 12 s deadline. |
+| Owner death with an inherited-stdio child | Observed from outside the job | Both task and grandchild were live before termination and gone one second later. |
+
+A separate Win32 program checked its token with `TokenIsAppContainer` and attempted a single pipe pair at each name. The ordinary account succeeded with both names. In AppContainer the libuv-style name returned Win32 error 5 (access denied) and the `LOCAL` name succeeded. The pinned Node build generates names under the former namespace and retries access-denied errors during server creation. Changing the launcher's own pipe name would leave that nested workload behavior intact. Installed-product enforcement, protected paths inside writable directories and the full network policy remain unqualified. [Paired Server results](https://github.com/1aboveio/pi-better-harness/actions/runs/47357619623) · [Node 24.21.0 libuv implementation](https://github.com/nodejs/node/blob/v24.21.0/deps/uv/src/win/pipe.c#L109)
 
 ## Earlier WSL experiments
 
