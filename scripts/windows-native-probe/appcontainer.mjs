@@ -25,6 +25,8 @@ try {
     console.log("per-user AppContainer profile created", sid);
     for (const dir of [runtime, workspace, join(root, "private")]) mkdirSync(dir);
     copyFileSync(process.execPath, exe);
+    const pipeFixture = join(runtime, "pipe-test.exe");
+    copyFileSync(fixture, pipeFixture);
     copyFileSync(join(here, "app-payload.mjs"), script);
     // All grants are confined to the disposable test tree.
     const acl = (dir, ...args) => execFileSync("icacls.exe", [dir, ...args], { stdio: "pipe" });
@@ -35,6 +37,13 @@ try {
     await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
     process.env.PROBE_PORT = String(listener.address().port);
     const argv = ["run", profile, exe, script];
+    const pipeCheck = (file, args) => JSON.parse(execFileSync(file, args, { cwd: workspace, timeout: 15000 }));
+    const hostPipes = pipeCheck(pipeFixture, ["pipe-test"]);
+    const confinedPipes = pipeCheck(fixture, ["run", profile, pipeFixture, "-", "pipe-test"]);
+    console.log("Win32 pipe pairs", JSON.stringify({ hostPipes, confinedPipes }));
+    assert.equal(hostPipes.appContainer, 0);
+    assert.equal(hostPipes.uvPipeError, 0);
+    assert.equal(confinedPipes.appContainer, 1);
     for (const confined of [false, true]) {
         writeFileSync(marker, "synthetic");
         const allowed = join(workspace, "allowed");

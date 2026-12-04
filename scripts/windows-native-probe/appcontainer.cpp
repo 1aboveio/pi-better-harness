@@ -14,7 +14,32 @@ static int fail(const char* api, DWORD error = GetLastError()) {
     return 125;
 }
 
+// A single kernel call at each name distinguishes a denied namespace from a slow child.
+static DWORD pipePair(const wchar_t* prefix) {
+    std::wstring name = std::wstring(prefix) + std::to_wstring(GetCurrentProcessId());
+    HANDLE server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE |
+        FILE_FLAG_OVERLAPPED | WRITE_DAC, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0, nullptr);
+    if (server == INVALID_HANDLE_VALUE) return GetLastError();
+    HANDLE client = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE | WRITE_DAC,
+        0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    DWORD error = client == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+    CloseHandle(server);
+    return error;
+}
+
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && wcscmp(argv[1], L"pipe-test") == 0) {
+        HANDLE token;
+        DWORD contained = 0, size = 0;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return fail("OpenProcessToken");
+        if (!GetTokenInformation(token, TokenIsAppContainer, &contained, sizeof contained, &size))
+            return fail("TokenIsAppContainer");
+        CloseHandle(token);
+        printf("{\"appContainer\":%lu,\"uvPipeError\":%lu,\"localPipeError\":%lu}\n", contained,
+            pipePair(L"\\\\?\\pipe\\uv\\harness-"), pipePair(L"\\\\.\\pipe\\LOCAL\\harness-"));
+        return 0;
+    }
     if (argc < 3) return 125;
     const wchar_t* profile = argv[2];
     PSID sid = nullptr;
@@ -71,6 +96,7 @@ int wmain(int argc, wchar_t** argv) {
         L"\" --input-type=module -e \"await import('data:text/javascript;base64,' + "
         L"(await import('node:fs')).readFileSync(process.argv[1]).toString('base64'))\" \"" +
         argv[4] + L"\" \"" + argv[5] + L"\"";
+    if (wcscmp(argv[5], L"pipe-test") == 0) command = L"\"" + std::wstring(argv[3]) + L"\" pipe-test";
     PROCESS_INFORMATION pi = {};
     BOOL ok = CreateProcessW(argv[3], &command[0], nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
                              nullptr, nullptr, &si.StartupInfo, &pi);
