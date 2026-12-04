@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -31,7 +32,7 @@ if (process.argv.includes("--owner-fixture")) {
                 owner.kill("SIGKILL");
                 await exit;
             }
-            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+            await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
         });
         const [{ pid }] = await once(owner, "message");
         const deadline = Date.now() + 10000;
