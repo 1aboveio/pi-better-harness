@@ -873,7 +873,7 @@ jobs:
   macos-sandbox:
     name: macos-sandbox
     needs: [changes, macos-lifecycle, macos-subagent, macos-confined-packages]
-    if: always()
+    if: always() && !inputs.windows_corporate
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -910,7 +910,7 @@ jobs:
     needs: changes
     # Always runs so this required name keeps reporting; an empty selector
     # output means "prove everything".
-    if: always()
+    if: always() && !inputs.windows_corporate
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
