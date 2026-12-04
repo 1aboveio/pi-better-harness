@@ -24,6 +24,7 @@ const logon = sid("/logonid"), user = sid("/user");
 const cfg = join(root, "run", "token.json");
 const restrictingSids = ["S-1-5-21-19-23-29-31", user, logon];
 if (["restricted", "tree", "world-desktop"].includes(mode)) restrictingSids.push("S-1-1-0");
+if (mode === "restricted-code") restrictingSids.push("S-1-5-12");
 writeFileSync(cfg, JSON.stringify({ restrictingSids,
     privateDesktop: mode.endsWith("-desktop") ? { user, rule: restrictingSids[0] } : undefined,
     noWindow: mode === "no-console",
