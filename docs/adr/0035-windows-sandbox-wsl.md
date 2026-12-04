@@ -1,25 +1,41 @@
-# Confined Windows tools run in WSL 2 with Bubblewrap
+# Native-first confinement for Windows workloads
 
-## Status
+## Decision
 
-Selected for [#344](https://github.com/1aboveio/pi-better-harness/issues/344). The product currently refuses required confinement on Windows. [#1020](https://github.com/1aboveio/pi-better-harness/issues/1020) tracks qualification through the installed product. The [native restricted-token spike](0034-windows-sandbox-native-spike.md) is historical.
+First delivery is blocked on the two tested Windows Server images. MXC could not start a ProcessContainer, and the ordinary-user restricted-token launcher failed the workload and policy checks below. Keep required launches on the existing pre-execution refusal path. Reopen backend selection when an ordinary account can launch on a PSEC-capable host, or a native launcher change passes the failed controls. A separately provisioned account would require a product decision about administrator setup.
 
-## Boundary and launch
+A confined Windows command must execute as a Windows process with its native paths, argv and pipes. WSL 2 with Bubblewrap is reserved for an explicitly selected Linux workload. The previous WSL-first decision and its experiments are retained below. [Backend scope (#344)](https://github.com/1aboveio/pi-better-harness/issues/344)
 
-Pi, including the trusted subagent child, runs on Windows. Each guarded file operation, shell command, direct application and Background task enters the same Linux boundary. A Windows process invokes the system `wsl.exe --distribution <distro> --cd <cwd> --exec <node> <launcher> <request>`. WSL runs the trusted launcher directly. The launcher compiles the existing Linux policy against the Linux filesystem, adds the WSL restrictions below and launches Bubblewrap. The file worker uses Linux Node, shell commands use the distro's Bash and direct applications retain literal argv and the shell policy.
+Admit a command only when the selected backend can enforce the entire Harness policy before payload execution. This includes project and outside permissions, protected credentials and runtime paths, network access and process ownership. In particular, a read/write directory grant alone cannot implement Write without delete. Refuse unsupported combinations. A refusal, command failure, cancellation or uncertain submission must never trigger a retry on a different backend or outside confinement.
 
-Pin the selected WSL 2 distribution and ordinary Linux identity for the launch. Default to the user's default distribution, with a distribution override in sandbox settings. Before admitting work, check the distro version, non-root identity, trusted Node (22.18+), root-owned Bubblewrap and usable namespaces. The trusted launcher, request and policy must be outside task write grants. Keep Windows environment values and loader options out of the launcher. Set the Linux task environment after confinement. Preserve pipes, binary data, exit status, cancellation and process ownership.
+Keep policy compilation in sandbox-core and preserve the existing Main, Direct, Managed and Background owners. A qualifying adapter must stream stdio, propagate the exit code and bind the process tree to its immediate owner. Foreground detach may leave a Background task running under its own supervisor. Supervisor death must release its tree. [Installed-product qualification (#1020)](https://github.com/1aboveio/pi-better-harness/issues/1020)
 
-## Permissions and paths
+## Ordinary-user MXC results
 
-- Apply [the Linux Bubblewrap contract](0008-write-without-delete.md) to the WSL home. **Project files = Write must refuse before payload execution.** Offer Read or Write & delete in the diagnostic. Outside project = Write uses the Linux broad-write profile. Unsupported combinations fail closed on every tool path.
-- Hide Windows profiles except for the granted workspace. A writable grant in WSL must never grant write access to the rest of a Windows volume. Use WSL-native private scratch and mask sources. Protect the Linux credential list, harness state, run controls and installed code.
-- Translate drive paths using the selected distro's actual automount root. Accept WSL UNC paths only for that distro. Refuse unsupported shares, device paths, and ambiguous filesystem identities. Check protected paths at the kernel boundary as well as in the tool adapter.
-- Prefer a WSL-native Git clone for a confined subagent. The Windows Pi child can address that checkout via the distro's UNC share. For an in-place Windows checkout, admit a grant only when the launcher can enforce all of its masks and protections across case aliases and reparse points. A read-only bind still requires proof of any read restrictions. Do not infer a junction target from Linux path spelling alone.
-- Network Off uses a private network namespace. Each launch must also prevent Windows process interop independently of the network switch. Mask WSL control and shared mounts, clear interop environment variables and filter host socket access with seccomp. Refuse configurations where the Windows host or another distribution remains reachable outside the grant. A dedicated distribution with interop disabled is the fallback if per-launch isolation cannot be established.
-- Windows has no recovery snapshot. Use the existing explicit unconfined policy when selected. Required confinement must never retry an unwrapped command.
+On 2026-12-04, the disposable local account `PiNativeTest` ran the V1 SDK probes and explicitly requested a `processcontainer` launch on both GitHub-hosted Server images. The fixture checked that the account lacked the Administrators group. Both runs used x64 Node 24.21.0 and `@microsoft/mxc-sdk@1.1.0`. The packaged x64 `mxc_ffi.dll` SHA-256 was `88909c26c793c7785bed67583202cd5f5d473bc1eb90b7a022f02a63201caf54`. [Probe source and workflow at 11120b5b](https://github.com/1aboveio/pi-better-harness/tree/11120b5b/scripts/windows-native-probe)
 
-## Windows Server evidence
+| Windows Server Datacenter x64 | Methods reported by discovery | Request probe and launch |
+| --- | --- | --- |
+| 2022, 20348.5870 | hyperlight | PSEC absent, no tier, filesystem deny capability false. Launch refused before the payload marker. |
+| 2025, 26100.33828 | hyperlight, wslc | PSEC absent, no tier, filesystem deny capability false. Launch refused before the payload marker. |
+
+Both SDK launches returned `MxcError backend_unavailable: Windows ProcessContainer is unavailable: PSEC is not enabled`. Neither reached stdio, filesystem, network or cleanup qualification. A prior attempt with Node 24.14.1 reached an SDK stdio version check before native launch. Use the run with the supported runtime for the backend decision. [Native launch logs](https://github.com/1aboveio/pi-better-harness/actions/runs/47343277263) · [Earlier runtime check](https://github.com/1aboveio/pi-better-harness/actions/runs/47342752799)
+
+## Legacy native runner
+
+Codex's elevated command runner opens its two named IPC channels under a provisioned sandbox identity, then derives a restricted token and supplies the child with pipe handles. That arrangement covers transport between the owner and its immediate child. A Node workload which spawns a subprocess with piped stdio must also be able to create and open its own pipes. Codex uses a write-restricted token and separate sandbox-account provisioning and network controls for its elevated path. Importing the transport alone supplies none of those permissions. [Command runner](https://github.com/openai/codex/blob/0192da5b9ba0973d6582a93de1a396e46d449cc4/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs) · [Token creation](https://github.com/openai/codex/blob/0192da5b9ba0973d6582a93de1a396e46d449cc4/codex-rs/windows-sandbox-rs/src/token.rs) · [Earlier Harness controls](0034-windows-sandbox-native-spike.md)
+
+The same ordinary user exercised the archived Harness launcher on both builds. Each variant used the same workspace grant, synthetic credential deny entry and kill-on-close Job Object. The host control first confirmed Node could spawn a piped child, read the marker, delete the test file and connect to the listener. [Reproducible fixture at c1ee28d5](https://github.com/1aboveio/pi-better-harness/tree/c1ee28d5/scripts/windows-native-probe)
+
+| Ordinary-user token | Workspace write | Credential read / forbidden delete | Nested Node pipes | Host loopback |
+| --- | --- | --- | --- | --- |
+| Full restricted token | Allowed | Both denied with `EPERM` | `EPERM` | Connected |
+| Write-restricted token | Allowed | Both allowed | `EPERM` | Connected |
+| Full token with a fresh SID granted access to objects it creates | Allowed | Both denied with `EPERM` | `EPERM` | Connected |
+
+All six launches returned the 256 KiB binary input unchanged through inherited pipes, consumed EOF, wrote diagnostics to stderr and exited 37. In a separate run for each variant, the observer saw a live task and grandchild before killing the launcher and found both gone one second later. The Job Object therefore provides a useful ownership mechanism. These tokens cannot enforce Network Off. The installed Main, Direct, Managed and Background enforcement matrix still needs a viable backend. [Server 2022 and 2025 results](https://github.com/1aboveio/pi-better-harness/actions/runs/47346149961)
+
+## Earlier WSL experiments
 
 | Environment or test | Observed outcome |
 | --- | --- |
@@ -27,6 +43,4 @@ Pin the selected WSL 2 distribution and ordinary Linux identity for the launch. 
 | GitHub-hosted Windows Server 2025 Datacenter x64 build 26100 | Ordinary Windows user `PiWslTest`, Debian WSL 2, Linux user `harness` (UID 1000), Node 24.14.1 and Bubblewrap 0.12.0. PID and network namespaces differed from the outer distro. [Runner log](https://github.com/1aboveio/pi-better-harness/actions/runs/47283714864) |
 | Windows Node → WSL → Linux Node → Bubblewrap | A 20 MiB binary input made the round trip unchanged through both a pipe and an inherited log handle. EOF and exit code 37 reached Windows. The observer saw the launcher, task and grandchild before termination. None remained after terminating the relay tree or the Windows owner in the attached-child fixture. [Transport and lifetime run](https://github.com/1aboveio/pi-better-harness/actions/runs/47287827218) |
 | Synthetic profile, workspace with spaces, NTFS junction, seccomp | The workspace control remained readable while the synthetic profile marker was hidden at its original path. The alternate-case filename existed. The Linux resolver did not return the Windows junction target. The interop directory was empty and socket allocation returned EPERM for AF_VSOCK. [Mount run](https://github.com/1aboveio/pi-better-harness/actions/runs/47289342965) |
-| Detached Windows child, as used by foreground command execution | Two seconds after terminating the Windows owner, the Linux launcher, task and grandchild were all still present. The fixture stopped them and verified cleanup. Both attached controls passed on the same runner. Bind the WSL relay lifetime to its immediate task owner. A durable Background supervisor may outlive the session, but its payload must exit when its owner dies. [Detached launch run](https://github.com/1aboveio/pi-better-harness/actions/runs/47289843744) |
-
-These probes exercise the proposed transport and selected kernel rules. Product qualification must use the Windows-installed registered foreground tools, managed subagents and Background tasks on a supported Windows Server. Verify allowed work, denied operations with unchanged synthetic data, host interop restrictions and process-tree cleanup through the actual launch adapters. Keep required sandboxing unavailable until the relevant checks pass. Windows desktop qualification is outside [#1020](https://github.com/1aboveio/pi-better-harness/issues/1020).
+| Detached Windows child, as used by foreground command execution | Two seconds after terminating the Windows owner, the Linux launcher, task and grandchild were all still present. The fixture stopped them and verified cleanup. Both attached controls passed on the same runner. [Detached launch run](https://github.com/1aboveio/pi-better-harness/actions/runs/47289843744) |
