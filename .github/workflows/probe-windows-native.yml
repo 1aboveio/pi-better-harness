@@ -1,0 +1,28 @@
+name: Windows native sandbox feasibility
+on:
+  workflow_dispatch:
+  push:
+    branches: [probe/native-sandbox-344]
+    paths:
+      - .github/workflows/probe-windows-native.yml
+      - scripts/windows-native-probe/**
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.1
+      - name: Probe ProcessContainer as a standard user
+        shell: powershell
+        run: .\scripts\windows-native-probe\run.ps1
