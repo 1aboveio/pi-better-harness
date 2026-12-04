@@ -82,6 +82,15 @@ try {
     await recover("subagent_result", { id: runId, all: true }, result);
     console.log("Recovered", runId, "after npm installation using the offline runtime.");
   } else {
+    if (process.platform === "win32") {
+      for (const name of ["pi-better-subagents", "pi-better-background-tasks"]) {
+        const cli = join(install, "node_modules", name, "runtime-client/src/runtime/status-cli.mjs");
+        const status = await execute(process.execPath, [cli], { cwd: workspace, env, windowsHide: true, timeout: 420000 })
+          .catch(error => { console.error(name, error.stderr); throw error; });
+        assert.ok(JSON.parse(status.stdout));
+        console.log(name, "runtime status", status.stdout.slice(0, 500));
+      }
+    }
     const id = randomUUID(), prompt = "Return " + id, result = "Recovered " + id;
     const evidence = `result-${id}.txt`;
     writeFileSync(join(workspace, evidence), result);

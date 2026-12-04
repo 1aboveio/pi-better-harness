@@ -59,6 +59,9 @@ export async function ensureRuntimeInBackground({ agentDir, serverDir = process.
   let start = starts.get(key);
   if (!start) {
     const worker = new Worker(new URL("./startup-worker.mjs", import.meta.url), {
+      // Windows workers have case-sensitive environment copies. Git Bash can
+      // supply SYSTEMROOT while the native DLL and tar loaders use SystemRoot.
+      ...(process.platform === "win32" ? { env: { ...process.env, SystemRoot: process.env.SystemRoot } } : {}),
       execArgv: [], workerData: { client: import.meta.url, options: { agentDir, serverDir, offline, timeoutMs: 120000 } },
     });
     worker.setMaxListeners(0);
