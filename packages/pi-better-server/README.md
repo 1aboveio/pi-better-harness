@@ -30,6 +30,12 @@ The directory is created with mode `0700` and tightened if it already exists.
 Each session's conversation is an ordinary Pi session JSONL in the usual
 `~/.pi/agent/sessions/` tree.
 
+### Managed Windows profiles
+
+Run `pi-subagents-runtime-status` as the user who runs Pi. The default agent directory and a fresh cache work below an ancestor that grants a corporate principal permission to create siblings, provided every checked component is secure. A rejection reports its path and access mask or the Windows operation that failed.
+
+For a **new registration**, set `$env:PI_SERVER_DIR = 'D:\PiPrivate\server'` in PowerShell to use an IT-provisioned local NTFS directory for transport and a new cache. An existing registration continues to reconnect to its recorded service. The agent directory, worker state and temporary directories must also pass verification. See the [Windows directory security decision](../../docs/adr/0034-windows-managed-runtime-directory.md) for ownership requirements, diagnostics and rollback.
+
 ### Session and daemon lifetime
 
 An active session is an open session, not a connected client or a currently

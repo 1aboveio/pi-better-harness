@@ -12,7 +12,8 @@ test("private managed state under corporate ancestor ACEs", { skip: process.plat
   function acl(path: string, rights?: string, inherit = false) {
     const script = `
       $ErrorActionPreference = 'Stop'
-      $acl = Get-Acl -LiteralPath $env:ACL_FIXTURE
+      $item = if ([IO.Directory]::Exists($env:ACL_FIXTURE)) { [IO.DirectoryInfo]::new($env:ACL_FIXTURE) } else { [IO.FileInfo]::new($env:ACL_FIXTURE) }
+      $acl = $item.GetAccessControl()
       if ($env:ACL_RIGHTS) {
         $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-5555')
         $acl.PurgeAccessRules($sid)
@@ -20,7 +21,7 @@ test("private managed state under corporate ancestor ACEs", { skip: process.plat
           $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid,$env:ACL_RIGHTS,$env:ACL_INHERIT,'None','Allow')
           $acl.AddAccessRule($rule)
         }
-        Set-Acl -LiteralPath $env:ACL_FIXTURE -AclObject $acl
+        $item.SetAccessControl($acl)
       }
       $acl.Sddl
     `;

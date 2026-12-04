@@ -13,7 +13,7 @@ import { stageLocalRuntime } from "../startup/stage-local.ts";
 import { inspectDaemonOwner } from "../daemon-owner.ts";
 import { decodeServerArtifact } from "../startup/artifact.ts";
 import type { RuntimePlatform, ServerArtifact } from "../startup/managed-types.ts";
-import { runtimeRoot } from "./root.ts";
+import { runtimeInstallRoot, runtimeRoot } from "./root.ts";
 import { socketPathFor } from "./socket.ts";
 export { WorkClient } from "./work-client.mjs";
 
@@ -144,8 +144,11 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   const recovered = await waitForRuntimeOwner(root.serverDir, query, timeoutMs, options.signal);
   if (recovered !== undefined) return recovered;
   let runtime;
-  try { runtime = await stageLocalRuntime({ artifact, installRoot: options.installRoot ?? join(root.agentDir, "managed-runtime"), signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
-  catch (error) { throw new Error(`runtime-unavailable: ${String(error)}. Connect to the network to cache the pinned runtime, or repair the reported corrupt cache; no fallback manager was started.`); }
+  try { runtime = await stageLocalRuntime({ artifact, installRoot: options.installRoot ?? runtimeInstallRoot(root), signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
+  catch (error) {
+    const guidance = error instanceof Error && error.message.startsWith("permission:") ? "" : " Connect to the network to cache the pinned runtime, or repair the reported corrupt cache.";
+    throw new Error(`runtime-unavailable: ${String(error)}.${guidance} No fallback manager was started.`, { cause: error });
+  }
   options.signal?.throwIfAborted();
   const logPath = join(root.serverDir, "daemon.log");
   if (process.platform === "win32" && lstatSync(logPath, { throwIfNoEntry: false })) checkWindowsFile(logPath);

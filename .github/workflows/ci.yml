@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ inputs.windows_corporate || false }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -40,6 +40,7 @@ jobs:
   # Selects the lanes a change has to prove. Every job below still runs so the
   # required check names keep reporting; only the expensive work is conditional.
   changes:
+    if: ${{ !inputs.windows_corporate }}
     name: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -186,7 +187,7 @@ jobs:
     name: windows-verify
     needs: changes
     # Keep the required check reporting. Run the native checks if the selector has no result.
-    if: always()
+    if: always() && !inputs.windows_corporate
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
