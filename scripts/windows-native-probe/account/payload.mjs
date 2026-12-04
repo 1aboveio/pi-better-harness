@@ -27,6 +27,8 @@ if (mode === "tree") {
         outsideRead: attempt(() => readFileSync(path("outside/public"))),
         outsideWrite: attempt(() => writeFileSync(path("outside/public"), "changed")),
         sharedWrite: attempt(() => writeFileSync(path("shared/public"), "changed")),
+        sharedDelete: attempt(() => unlinkSync(path("shared/keep"))),
+        sharedRename: attempt(() => renameSync(path("shared/from"), path("shared/to"))),
     };
     process.stderr.write("RESULT " + JSON.stringify(controls) + "\n");
     process.stdout.write(await buffer(process.stdin));

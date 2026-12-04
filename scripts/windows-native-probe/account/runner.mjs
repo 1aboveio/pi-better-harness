@@ -22,7 +22,9 @@ assert.equal(username, "pi344" + root.slice(-8).toLowerCase());
 assert.doesNotMatch(who("/groups"), /S-1-5-32-544/);
 const logon = sid("/logonid"), user = sid("/user");
 const cfg = join(root, "run", "token.json");
-writeFileSync(cfg, JSON.stringify({ restrictingSids: ["S-1-5-21-19-23-29-31", user, logon, "S-1-1-0"],
+const restrictingSids = ["S-1-5-21-19-23-29-31", user, logon];
+if (mode === "restricted") restrictingSids.push("S-1-1-0");
+writeFileSync(cfg, JSON.stringify({ restrictingSids,
     disableSids: [], defaultDaclSids: [logon], defaultDacl: true, writeRestricted: true, cwd: root }));
 const payload = join(root, "runtime", "payload.mjs");
 const args = mode === "plain" ? [payload, mode, root] :

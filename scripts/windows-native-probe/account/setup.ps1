@@ -60,15 +60,12 @@ public static class ProbeBatchLogon {
     Grant "$root\outside" 'S-1-5-32-545' '(OI)(CI)M'
     Grant "$root\shared" 'S-1-1-0' '(OI)(CI)M'
     [IO.File]::WriteAllText("$root\private\marker",'private')
-    Add-Type -AssemblyName System.Security
-    $cipher = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($pw),$null,'LocalMachine')
-    [IO.File]::WriteAllBytes("$root\owner\login.bin",$cipher)
     # FIXTURE_SOURCES
     $taskNames = @()
     $scheduler = New-Object -ComObject Schedule.Service
     $scheduler.Connect()
     $folder = $scheduler.GetFolder('\')
-    foreach ($mode in @('plain','restricted','tree')) {
+    foreach ($mode in @('plain','restricted','without-world','tree')) {
         $taskName = "$name-$mode"
         $action = New-ScheduledTaskAction -Execute "$root\runtime\node.exe" -Argument ('"{0}\runtime\entry.cjs" "{0}" {1}' -f $root,$mode) -WorkingDirectory $root
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 1)

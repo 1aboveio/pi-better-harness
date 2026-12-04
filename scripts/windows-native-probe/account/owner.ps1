@@ -2,13 +2,7 @@ param([string]$Root)
 $ErrorActionPreference = 'Stop'
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ($id.Name -notlike '*\PiWinTest' -or $id.Groups.Value -contains 'S-1-5-32-544') { throw 'Expected ordinary owner' }
-Add-Type -AssemblyName System.Security
-$cipher = [IO.File]::ReadAllBytes("$Root\owner\login.bin")
-$plain = [Security.Cryptography.ProtectedData]::Unprotect($cipher,$null,'LocalMachine')
-$pw = ConvertTo-SecureString ([Text.Encoding]::UTF8.GetString($plain)) -AsPlainText -Force
-[Array]::Clear($plain,0,$plain.Length)
 $name = 'Pi344' + $Root.Substring($Root.Length-8)
-$cred = [pscredential]::new("$env:COMPUTERNAME\$name",$pw)
 $node = "$Root\runtime\node.exe"
 Copy-Item (Get-Command node.exe).Source $node
 Push-Location "$Root\runtime"
@@ -16,28 +10,12 @@ try {
     npm.cmd install --ignore-scripts --no-audit --no-fund --no-save --cache "$Root\owner\cache" koffi@3.3.1
     if ($LASTEXITCODE -ne 0) { throw 'Fixture dependency install failed' }
 } finally { Pop-Location }
-function Start-Runner($mode) {
-    $start = New-Object Diagnostics.ProcessStartInfo
-    $start.FileName = $node
-    $start.Arguments = '"{0}\runtime\entry.cjs" "{0}" {1}' -f $Root,$mode
-    $start.WorkingDirectory = $Root
-    $start.UseShellExecute = $false
-    $start.UserName = $name
-    $start.Domain = $env:COMPUTERNAME
-    $start.Password = $cred.Password
-    $start.LoadUserProfile = $false
-    $start.CreateNoWindow = $true
-    [Diagnostics.Process]::Start($start)
-}
-$direct = Start-Runner 'plain'
-if (!$direct.WaitForExit(25000)) { $direct.Kill(); throw 'Direct runner timed out' }
-Write-Output "direct profile-free logon exit $($direct.ExitCode)"
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
 $folder = $scheduler.GetFolder('\')
-foreach ($mode in @('plain','restricted')) {
-    foreach ($f in @('work\keep','work\from','work\allowed','outside\public','shared\public')) { [IO.File]::WriteAllText("$Root\$f",'control') }
-    if (Test-Path "$Root\work\to") { Remove-Item "$Root\work\to" -Force }
+foreach ($mode in @('plain','restricted','without-world')) {
+    foreach ($f in @('work\keep','work\from','work\allowed','outside\public','shared\public','shared\keep','shared\from')) { [IO.File]::WriteAllText("$Root\$f",'control') }
+    foreach ($target in @('work\to','shared\to')) { if (Test-Path "$Root\$target") { Remove-Item "$Root\$target" -Force } }
     if ([IO.File]::ReadAllText("$Root\private\marker") -ne 'private') { throw 'Private marker control failed' }
     $task = $folder.GetTask("$name-$mode")
     $run = $task.Run($null)
@@ -50,6 +28,7 @@ foreach ($mode in @('plain','restricted')) {
     } while ($true)
     if (Test-Path "$Root\run\$mode.log") { Get-Content "$Root\run\$mode.log" }
     Write-Output "observer mode=$mode exit=$($task.LastTaskResult) keep=$(Test-Path "$Root\work\keep") from=$(Test-Path "$Root\work\from") outside=$([IO.File]::ReadAllText("$Root\outside\public")) shared=$([IO.File]::ReadAllText("$Root\shared\public"))"
+    Write-Output "shared mode=$mode keep=$(Test-Path "$Root\shared\keep") from=$(Test-Path "$Root\shared\from") to=$(Test-Path "$Root\shared\to")"
     if ($task.LastTaskResult -ne 0) { throw 'Binary transport control failed' }
 }
 $task = $folder.GetTask("$name-tree")
