@@ -180,9 +180,9 @@ need interactive confirmation. Full policy: [pi-better-sandbox](https://github.c
 
 ## Minimal Tool Output
 
-The bundled harness provides **Tool output** with **Normal** and **Compact** in
-`/harness-settings`. `/harness-settings tool-output minimal`, `/harness-settings tool-output normal`, and
-`/harness-settings tool-output` (toggle) remain compatibility shortcuts to the same preference.
+In the interactive TUI, **Tool output** defaults to **Compact**. Choose **Normal** in
+`/harness-settings` for ordinary tool output.
+
 Minimal mode folds each tool call into a single-line header, including running
 calls. The tool-specific icon and tool name share a state color: accent while
 running, muted when completed, and error-colored when failed. In fullscreen Pi, a soft highlight travels through the entire visible running tool name and its
@@ -213,7 +213,7 @@ tool icons sit centered in a three-column gutter. Click the disclosure again to 
 block; native expanded call/result clicks collapse individual details. Regular
 terminals keep mouse input for terminal selection and scrollback; Ctrl+O expands
 all original tool details in both modes and folds them again on the next toggle.
-`/harness-settings tool-output normal` restores ordinary rendering. Error result bodies are also
+Error result bodies are also
 hidden in minimal mode and remain available when expanded.
 
 Minimal mode also covers Harness tools: Subagents, Background Tasks, Goal, Todo,
@@ -223,7 +223,7 @@ bodies. Finished calls fold into the same disclosure blocks as built-in tools;
 expanding them restores their original package renderers. Goal and Todo widgets
 and the background-work navigator are independent UI surfaces and remain visible.
 
-Normal mode is the initial default. Changing tool output saves the choice in
+Changing tool output saves the choice in
 global `settings.json` under `piBetterHarness.toolOutput`, as well as the current
 session. New sessions inherit it; resumed branches retain their own saved choice.
 This is a version-sensitive internal TUI adapter,
