@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.66.1] - 2026-12-04
+
+### Changed
+
+- Pi starts the local task server in the background. You can enter a prompt while the server starts, and the first task reuses the connection.
+
+## [pi-better-server@0.11.11] - 2026-12-04
+
+### Changed
+
+- Verify and stage the pinned runtime in a worker thread when a Pi extension starts the server. Concurrent requests from Subagents and Background Tasks share the startup.
+
+## [pi-better-subagents@0.41.13] - 2026-12-04
+
+### Changed
+
+- Connect to the server after Pi opens and subscribe when a fresh session needs task updates. Restored sessions resume their subscriptions in the background.
+- Refresh the Navigator transcript when the conversation changes during a detail read.
+
+## [pi-better-background-tasks@0.21.20] - 2026-12-04
+
+### Changed
+
+- Join a cold server startup already in progress and run runtime installation off the foreground Pi thread.
+
 ## [pi-better-harness@0.66.0] - 2026-12-04
 
 ### Changed
