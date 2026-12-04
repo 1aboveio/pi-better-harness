@@ -21,6 +21,7 @@ let generation = 0;
 let connectionAbort = new AbortController();
 const details = new Map<string, any>();
 const pendingDetails = new Set<string>();
+let selectedDetail: { id: string; row?: any; stop: () => void } | undefined;
 let refresh = () => {};
 const observationListeners = new Set<() => void>();
 export function onWorkObservation(notify: () => void) {
@@ -262,6 +263,7 @@ export async function observedAssignment(id: string) {
 export async function observedList(scope: object) { return query(scope); }
 
 export function stopWorkObservation() {
+    selectedDetail?.stop();
     generation++; context = undefined;
     if (collectionRetry) clearTimeout(collectionRetry); collectionRetry = undefined;
     collectionFailures = 0;
@@ -275,7 +277,54 @@ export function stopWorkObservation() {
     details.clear(); pendingDetails.clear(); backoff = 100;
 }
 
+/** The runtime allows one subscription per socket. Only the open detail uses a second socket. */
+export function observeWorkDetail(id: string, changed: () => void) {
+    selectedDetail?.stop();
+    const controller = new AbortController();
+    let connection: WorkClient | undefined;
+    let retry: NodeJS.Timeout | undefined;
+    let delay = 100;
+    const view = { id, row: details.get(id)?.row, stop() {
+        if (selectedDetail !== view) return;
+        selectedDetail = undefined;
+        clearTimeout(retry);
+        controller.abort();
+        connection?.close();
+        details.delete(id);
+    } };
+    selectedDetail = view;
+    async function connect() {
+        try {
+            if (!context) throw new Error("Shared runtime observation is connecting.");
+            const candidate = await openTransport(context.agentDir, controller.signal);
+            if (selectedDetail !== view) { candidate.close(); return; }
+            connection = candidate;
+            candidate.onChange(value => {
+                if (selectedDetail !== view || connection !== candidate) return;
+                if (candidate.closed) { disconnected(value?.reason); return; }
+                view.row = value.status === "degraded" ? { observationError: value.reason } : value.rows[0];
+                delay = 100;
+                changed();
+            });
+            await candidate.subscribe({ id, detail: true, limit: 1 });
+        } catch (error) { disconnected(error); }
+    }
+    function disconnected(error: unknown) {
+        if (selectedDetail !== view || retry) return;
+        const previous = connection;
+        connection = undefined;
+        previous?.close();
+        view.row = { observationError: String(error) };
+        retry = setTimeout(() => { retry = undefined; void connect(); }, delay).unref();
+        delay = Math.min(delay * 2, 2000);
+        changed();
+    }
+    void connect();
+    return view.stop;
+}
+
 export function requestWorkDetail(id: string) {
+    if (selectedDetail?.id === id) return selectedDetail.row;
     const cached = details.get(id);
     const seq = snapshot?.seq;
     const instanceId = snapshot?.instanceId;

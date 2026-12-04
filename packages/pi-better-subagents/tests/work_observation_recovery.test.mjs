@@ -6,7 +6,51 @@ import { mkdtempSync, writeFileSync, rmSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { WorkClient } from "../shared-work-client.mjs";
-import { startWorkObservation, stopWorkObservation, workObservation } from "../work-observation.ts";
+import { startWorkObservation, stopWorkObservation, workObservation, observeWorkDetail, requestWorkDetail } from "../work-observation.ts";
+
+test("an open detail receives transcript-only changes without collecting the session list", async t => {
+    const root = realpathSync(mkdtempSync("/tmp/pi-transcript-"));
+    let detailSocket, transcript = "initial", listReads = 0, seq = 1;
+    const detail = () => ({ instanceId: "fixture", seq, status: "ready", rows: [{ meta: { id: "run" }, detail: { transcript } }] });
+    const server = createServer(socket => {
+        let buffer = "";
+        socket.on("close", () => { if (detailSocket === socket) detailSocket = undefined; });
+        socket.on("data", chunk => {
+            buffer += chunk;
+            while (buffer.includes("\n")) {
+                const end = buffer.indexOf("\n"), command = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
+                let data = { instanceId: "fixture", seq: 1, scopeRevision: "list", status: "ready", rows: [], totalMatching: 0 };
+                if (command.type === "hello") data = { capabilities: [] };
+                if (command.type === "runtime_get_snapshot") listReads++;
+                if (command.type === "runtime_subscribe" && command.scope.detail) {
+                    assert.equal(command.scope.id, "run");
+                    detailSocket = socket; data = detail();
+                }
+                socket.write(JSON.stringify({ id: command.id, success: true, data }) + "\n");
+            }
+        });
+    });
+    try {
+        server.listen(join(root, "pi-server.sock")); await once(server, "listening");
+        writeFileSync(join(root, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: root, serverDir: root }));
+        await startWorkObservation(root, { cwd: root, sessionId: "parent" }, () => {});
+        const stop = observeWorkDetail("run", () => {});
+        await t.waitFor(() => assert.equal(requestWorkDetail("run")?.detail?.transcript, "initial"));
+        const reads = listReads;
+        transcript = "appended"; seq++;
+        detailSocket.write(JSON.stringify({ type: "event", event: { type: "runtime_snapshot", snapshot: detail() } }) + "\n");
+        await t.waitFor(() => assert.equal(requestWorkDetail("run")?.detail?.transcript, "appended"));
+        stop();
+        await t.waitFor(() => assert.equal(detailSocket, undefined));
+        transcript = "written while closed"; seq++;
+        observeWorkDetail("run", () => {});
+        await t.waitFor(() => assert.equal(requestWorkDetail("run")?.detail?.transcript, transcript));
+        assert.equal(listReads, reads);
+        assert.equal(workObservation().seq, 1);
+    } finally {
+        stopWorkObservation(); server.close(); await once(server, "close"); rmSync(root, { recursive: true, force: true });
+    }
+});
 
 // An external query transport deterministically advances between bounded pages.
 // The collector must preserve its final notification, without another event.
