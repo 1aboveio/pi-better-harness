@@ -10,12 +10,6 @@ function ensureDirectory(path: string) {
   else mkdirSync(path, { recursive: true, mode: 0o700 });
 }
 
-/** An explicit Windows cache affects only staging. Registration still owns transport and identity. */
-export function runtimeInstallRoot({ agentDir }: { agentDir: string }): string {
-  if (process.platform === "win32" && process.env.PI_SERVER_INSTALL_ROOT) return process.env.PI_SERVER_INSTALL_ROOT;
-  return join(agentDir, "managed-runtime");
-}
-
 /** A cold daemon may recover tasks from all of these roots. The release cache
  * has its own verification immediately before executable reuse.
  */

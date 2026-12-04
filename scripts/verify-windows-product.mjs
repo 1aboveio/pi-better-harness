@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -28,10 +28,12 @@ const install = join(packages, "npm install");
 mkdirSync(install);
 const npm = join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js");
 const local = join(homedir, "AppData/Local"), temp = join(local, "Temp");
+const redirectedLocal = approvedCache && join(dirname(approvedCache), "LocalAppData");
+const defaultCache = redirectedLocal && join(redirectedLocal, "PiBetter", "managed-runtime");
 mkdirSync(temp, { recursive: true });
-const env = { ...process.env, USERPROFILE: homedir, LOCALAPPDATA: local, APPDATA: join(homedir, "AppData/Roaming"),
+const env = { ...process.env, USERPROFILE: homedir, LOCALAPPDATA: redirectedLocal || local, APPDATA: join(homedir, "AppData/Roaming"),
   TEMP: temp, TMP: temp, npm_config_cache: join(local, "npm-cache") };
-if (approvedCache) env.PI_SERVER_INSTALL_ROOT = approvedCache;
+delete env.PI_SERVER_RUNTIME_ROOT;
 const sdk = ["@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"];
 function npmRun(directory, args) {
   console.log("Running npm", args[0], "in", directory);
@@ -66,12 +68,14 @@ function verify(directory, recover = false) {
   }
   const flags = process.argv.includes("--batch-session") ? ["--batch-session"] : [];
   if (recover) flags.push("--recover");
+  const launchEnv = recover && defaultCache ? { ...env, LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: defaultCache } : env;
   execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...flags], {
-    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 840000,
+    cwd: directory, env: launchEnv, stdio: "inherit", windowsHide: true, timeout: 840000,
   });
 }
 try {
   npmRun(install, ["install", ...candidates, ...sdk]);
+  if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
   const manifest = join(install, "node_modules/pi-better-harness/package.json");
   const harness = JSON.parse(readFileSync(manifest));
   const installed = createRequire(manifest);
@@ -84,6 +88,10 @@ try {
   }
   if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
   verify(install);
+  if (defaultCache) {
+    assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache");
+    verify(install, true); // Same npm installation, with the runtime root set only for this launch.
+  }
   const reinstall = join(packages, "clean reinstall");
   mkdirSync(reinstall);
   npmRun(reinstall, ["install", ...candidates, ...sdk]);

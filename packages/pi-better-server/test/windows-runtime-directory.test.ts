@@ -5,6 +5,7 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { runtimeRoot } from "../src/runtime/root.ts";
+import { prepareLocalRuntimeRoot } from "../src/startup/stage-local.ts";
 import { checkWindowsContents, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../src/runtime/windows-directory.ts";
 
 test("private managed state under corporate ancestor ACEs", { skip: process.platform !== "win32" }, () => {
@@ -65,4 +66,34 @@ test("private managed state under corporate ancestor ACEs", { skip: process.plat
     symlinkSync(privateChild, junction, "junction");
     assert.throws(() => ensureWindowsDirectory(join(junction, "subdirectory")), /reparse point/);
   } finally { rmSync(ancestor, { recursive: true, force: true }); }
+});
+
+test("Windows selects the runtime cache from the Pi launch environment", { skip: process.platform !== "win32" }, () => {
+  const base = mkdtempSync(join(userInfo().homedir, "pi-runtime-default-"));
+  const agentDir = join(base, "agent"), local = join(base, "local"), legacy = join(agentDir, "managed-runtime");
+  const previous = { LOCALAPPDATA: process.env.LOCALAPPDATA, PI_SERVER_RUNTIME_ROOT: process.env.PI_SERVER_RUNTIME_ROOT };
+  try {
+    delete process.env.PI_SERVER_RUNTIME_ROOT;
+    process.env.LOCALAPPDATA = local;
+    assert.equal(prepareLocalRuntimeRoot({ agentDir }), join(local, "PiBetter", "managed-runtime"));
+    mkdirSync(legacy, { recursive: true });
+    assert.equal(prepareLocalRuntimeRoot({ agentDir }), legacy);
+    const override = join(base, "approved");
+    process.env.PI_SERVER_RUNTIME_ROOT = override;
+    assert.equal(prepareLocalRuntimeRoot({ agentDir }), override);
+    process.env.PI_SERVER_RUNTIME_ROOT = "relative";
+    assert.throws(() => prepareLocalRuntimeRoot({ agentDir }), /unsafe install root/);
+    delete process.env.PI_SERVER_RUNTIME_ROOT;
+    const junction = join(base, "redirect");
+    symlinkSync(local, junction, "junction");
+    process.env.LOCALAPPDATA = junction;
+    const otherAgent = join(base, "other");
+    assert.equal(prepareLocalRuntimeRoot({ agentDir: otherAgent }), join(otherAgent, "managed-runtime"));
+    assert.throws(() => prepareLocalRuntimeRoot({ agentDir: junction }), /no usable default Windows runtime root/);
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    rmSync(base, { recursive: true, force: true });
+  }
 });

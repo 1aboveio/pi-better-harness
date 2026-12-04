@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { checkWindowsContents, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -27,23 +27,47 @@ function checkDirectory(path: string, create: boolean): boolean {
   return true;
 }
 
+type LocalRoot = { installRoot: string; agentDir?: string } | { agentDir: string; installRoot?: string };
 
+function prepareRoot(path: string): string {
+  const root = resolve(path);
+  if (!isAbsolute(path) || root === parse(root).root || root.toLowerCase().split(sep).includes("node_modules") || /[\0\r\n]/.test(root))
+    throw new Error("permission: unsafe install root; supply an absolute, dedicated runtime directory");
+  if (windows) ensureWindowsCodeDirectory(path);
+  else checkDirectory(root, true);
+  if (realpathSync(root) !== root || (process.getuid && lstatSync(root).uid !== process.getuid())) throw new Error("permission: unsafe install root");
+  return root;
+}
 
-export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & { installRoot: string }): Promise<StagedRuntime> {
+export function prepareLocalRuntimeRoot(options: LocalRoot): string {
+  const requested = options.installRoot ?? (windows ? process.env.PI_SERVER_RUNTIME_ROOT || undefined : undefined);
+  if (requested !== undefined) return prepareRoot(requested);
+  const legacy = join(options.agentDir!, "managed-runtime");
+  if (!windows) return prepareRoot(legacy);
+  const local = process.env.LOCALAPPDATA;
+  const candidates = local && isAbsolute(local) ? [join(local, "PiBetter", "managed-runtime")] : [];
+  if (existsSync(legacy)) candidates.unshift(legacy);
+  else candidates.push(legacy);
+  const failures: string[] = [];
+  for (const path of new Set(candidates)) {
+    try { return prepareRoot(path); }
+    catch (error) { failures.push(`${path}: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+  throw new Error(`permission: no usable default Windows runtime root. ${failures.join("\n")}\nSet PI_SERVER_RUNTIME_ROOT to an approved private directory before starting pi.`);
+}
+
+export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot): Promise<StagedRuntime> {
   const { artifact, signal, onProgress } = options;
   signal?.throwIfAborted();
   const payload = decodeServerArtifact(artifact);
   onProgress?.("probe");
   if (process.env.PI_SERVER_COMMAND) throw new Error("Runtime staging: explicit PI_SERVER_COMMAND opts out of managed installation");
   if (artifact.build.platform !== `${process.platform}-${process.arch}`) throw new Error("Runtime staging: artifact platform does not match target");
-  const root = resolve(options.installRoot);
-  if (!isAbsolute(options.installRoot) || root === parse(root).root || root.toLowerCase().split(sep).includes("node_modules") || /[\0\r\n]/.test(root)) throw new Error("Runtime staging: unsafe install root");
+  const root = prepareLocalRuntimeRoot(options);
   if (windows) {
-    ensureWindowsCodeDirectory(options.installRoot);
     ensureWindowsDirectory(join(root, "locks"));
     ensureWindowsDirectory(join(root, "releases"));
-  } else checkDirectory(root, true);
-  if (realpathSync(root) !== root || (process.getuid && lstatSync(root).uid !== process.getuid())) throw new Error("permission: unsafe install root");
+  }
   const distribution = nodeDistribution(artifact.build.platform);
   const finalRoot = join(root, "releases", artifact.build.contentId);
   const work = mkdtempSync(join(root, ".stage-"));

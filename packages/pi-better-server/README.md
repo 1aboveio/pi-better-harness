@@ -32,9 +32,16 @@ Each session's conversation is an ordinary Pi session JSONL in the usual
 
 ### Managed Windows profiles
 
-Run `pi-subagents-runtime-status` as the user who runs Pi. A rejection reports the offending path and access mask or Windows operation.
+Install the package normally, then run `pi`. On first use the managed runtime selects a private executable cache. New setups prefer `%LOCALAPPDATA%\PiBetter\managed-runtime`. Upgrades reuse a verified `<agentDir>\managed-runtime` cache when present. If a default directory fails the Windows permission checks, Pi tries the other candidate.
 
-If your profile grants another principal write access, set `$env:PI_SERVER_INSTALL_ROOT = 'D:\PiPrivate\runtime'` to a dedicated cache on an IT-provisioned local NTFS volume. The cache and its code-search ancestors must be protected. Use the same setting for standalone and bundled clients. Keep your existing agent directory and transport registration to reconnect to the same service and results. See the [Windows directory security decision](../../docs/adr/0034-windows-managed-runtime-directory.md) for supported permissions and rollback.
+If both defaults are refused, ask IT for an approved private NTFS directory. Set the optional override in PowerShell **before starting Pi**:
+
+```powershell
+$env:PI_SERVER_RUNTIME_ROOT = 'D:\PiPrivate\runtime'
+pi
+```
+
+Both bundled and standalone clients honor the launch environment. Run `pi-subagents-runtime-status` in the same shell for diagnostics. See the [Windows directory security decision](../../docs/adr/0034-windows-managed-runtime-directory.md) for supported permissions and rollback.
 
 ### Session and daemon lifetime
 

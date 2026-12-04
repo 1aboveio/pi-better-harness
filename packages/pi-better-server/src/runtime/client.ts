@@ -13,7 +13,7 @@ import { stageLocalRuntime } from "../startup/stage-local.ts";
 import { inspectDaemonOwner } from "../daemon-owner.ts";
 import { decodeServerArtifact } from "../startup/artifact.ts";
 import type { RuntimePlatform, ServerArtifact } from "../startup/managed-types.ts";
-import { runtimeInstallRoot, runtimeRoot } from "./root.ts";
+import { runtimeRoot } from "./root.ts";
 import { socketPathFor } from "./socket.ts";
 export { WorkClient } from "./work-client.mjs";
 
@@ -55,13 +55,15 @@ export async function ensureRuntimeInBackground({ agentDir, serverDir = process.
   const pin = await readFile(new URL(`../../artifacts/${platform}.json`, import.meta.url), { encoding: "utf8", signal: deadline });
   deadline?.throwIfAborted();
   const offline = process.env.PI_OFFLINE === "1";
-  const key = JSON.stringify([agentDir, pin, offline]);
+  const windowsEnv = process.platform === "win32" ? { SystemRoot: process.env.SystemRoot, LOCALAPPDATA: process.env.LOCALAPPDATA ?? "",
+    PI_SERVER_RUNTIME_ROOT: process.env.PI_SERVER_RUNTIME_ROOT ?? "" } : undefined;
+  const key = JSON.stringify([agentDir, pin, offline, windowsEnv]);
   let start = starts.get(key);
   if (!start) {
     const worker = new Worker(new URL("./startup-worker.mjs", import.meta.url), {
       // Windows workers have case-sensitive environment copies. Git Bash can
       // supply SYSTEMROOT while the native DLL and tar loaders use SystemRoot.
-      ...(process.platform === "win32" ? { env: { ...process.env, SystemRoot: process.env.SystemRoot } } : {}),
+      ...(windowsEnv ? { env: { ...process.env, ...windowsEnv } } : {}),
       execArgv: [], workerData: { client: import.meta.url, options: { agentDir, serverDir, offline, timeoutMs: 120000 } },
     });
     worker.setMaxListeners(0);
@@ -147,7 +149,7 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   const recovered = await waitForRuntimeOwner(root.serverDir, query, timeoutMs, options.signal);
   if (recovered !== undefined) return recovered;
   let runtime;
-  try { runtime = await stageLocalRuntime({ artifact, installRoot: options.installRoot ?? runtimeInstallRoot(root), signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
+  try { runtime = await stageLocalRuntime({ artifact, agentDir: root.agentDir, installRoot: options.installRoot, signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
   catch (error) {
     const guidance = error instanceof Error && error.message.startsWith("permission:") ? "" : " Connect to the network to cache the pinned runtime, or repair the reported corrupt cache.";
     throw new Error(`runtime-unavailable: ${String(error)}.${guidance} No fallback manager was started.`, { cause: error });

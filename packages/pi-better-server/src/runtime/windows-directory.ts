@@ -4,7 +4,7 @@ import { userInfo } from "node:os";
 import { sidString, userSid, windowsApi } from "./windows-native.ts";
 
 const trustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-const remediation = "Use a private local NTFS directory. Set PI_SERVER_INSTALL_ROOT for the code cache, PI_SERVER_DIR for a new transport, or PI_CODING_AGENT_DIR for a new agent.";
+const remediation = "Use a private local NTFS directory. Set PI_SERVER_RUNTIME_ROOT before starting pi for the code cache, PI_SERVER_DIR for a new transport, or PI_CODING_AGENT_DIR for a new agent.";
 function unsafe(path: string, reason: string): never {
   throw new Error(`permission: unsafe directory or file at ${path}: ${reason}. ${remediation}`);
 }
@@ -94,7 +94,8 @@ function checkPath(path: string, directory: boolean, create: boolean, code = fal
       const out = Buffer.alloc(8);
       // A single component, relative to the already checked handle. OPEN_REPARSE_POINT
       // opens a link itself. FILE_OPEN_IF supplies the protected DACL at creation.
-      const status = os.openChild(out, 0x20080, attributes, Buffer.alloc(16), null, 0, 7, create ? 3 : 1,
+      const access = code && !ancestor ? 0x20086 : 0x20080; // A cache must allow adding files and directories.
+      const status = os.openChild(out, access, attributes, Buffer.alloc(16), null, 0, 7, create ? 3 : 1,
         0x00200000 | (ancestor || directory ? 1 : 0x40), null, 0);
       if (status < 0) unsafe(current, `cannot open verified component (NTSTATUS 0x${(status >>> 0).toString(16)})`);
       const child = out.readBigUInt64LE();
