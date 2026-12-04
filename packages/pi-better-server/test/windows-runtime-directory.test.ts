@@ -9,10 +9,28 @@ import { checkWindowsContents, ensureWindowsDirectory } from "../src/runtime/win
 
 test("private managed state under corporate ancestor ACEs", { skip: process.platform !== "win32" }, () => {
   const ancestor = mkdtempSync(join(userInfo().homedir, "pi-acl-"));
-  const sid = "*S-1-5-21-111111111-222222222-333333333-5555";
-  const acl = (path: string, ...args: string[]) => execFileSync("icacls.exe", [path, ...args], { encoding: "utf8" });
+  function acl(path: string, rights?: string, inherit = false) {
+    const script = `
+      $ErrorActionPreference = 'Stop'
+      $acl = Get-Acl -LiteralPath $env:ACL_FIXTURE
+      if ($env:ACL_RIGHTS) {
+        $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-5555')
+        $acl.PurgeAccessRules($sid)
+        if ($env:ACL_RIGHTS -ne 'remove') {
+          $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid,$env:ACL_RIGHTS,$env:ACL_INHERIT,'None','Allow')
+          $acl.AddAccessRule($rule)
+        }
+        Set-Acl -LiteralPath $env:ACL_FIXTURE -AclObject $acl
+      }
+      $acl.Sddl
+    `;
+    return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8", env: { ...process.env, ACL_FIXTURE: path, ACL_RIGHTS: rights ?? "",
+        ACL_INHERIT: inherit ? "ObjectInherit,ContainerInherit" : "None" },
+    });
+  }
   try {
-    acl(ancestor, "/grant", sid + ":(W,RX)");
+    acl(ancestor, "Write,ReadAndExecute");
     const before = acl(ancestor);
     const agent = join(ancestor, "agent");
     const root = runtimeRoot(agent, join(agent, "server"));
@@ -20,19 +38,19 @@ test("private managed state under corporate ancestor ACEs", { skip: process.plat
     assert.equal(acl(ancestor), before);
     const db = join(agent, "operation-coordinator.sqlite-wal");
     writeFileSync(db, "");
-    acl(db, "/grant", sid + ":(R)");
+    acl(db, "Read");
     assert.throws(() => checkWindowsContents(agent), /sqlite-wal.*untrusted Allow/);
-    acl(db, "/remove:g", sid);
+    acl(db, "remove");
     checkWindowsContents(agent);
     const registration = join(agent, "server-registration-v1.json");
-    acl(registration, "/grant", sid + ":(W)");
+    acl(registration, "Write");
     assert.throws(() => runtimeRoot(agent, root.serverDir), /registration-v1.json.*untrusted Allow/);
-    acl(registration, "/remove:g", sid);
-    for (const right of ["DC", "DE", "WDAC", "WO"]) {
-      acl(ancestor, "/grant:r", sid + ":(" + right + ")");
+    acl(registration, "remove");
+    for (const right of ["DeleteSubdirectoriesAndFiles", "Delete", "ChangePermissions", "TakeOwnership"]) {
+      acl(ancestor, right);
       assert.throws(() => ensureWindowsDirectory(agent), /untrusted Allow access mask/);
     }
-    acl(ancestor, "/grant:r", sid + ":(OI)(CI)(W)");
+    acl(ancestor, "Write", true);
     const inherited = join(ancestor, "inherited");
     mkdirSync(inherited);
     assert.throws(() => ensureWindowsDirectory(inherited), /untrusted Allow/);

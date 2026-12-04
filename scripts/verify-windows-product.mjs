@@ -20,7 +20,8 @@ if (registry) {
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
   assert.equal(candidates.length, 4);
 }
-const root = mkdtempSync(join(homedir, "Windows managed tools "));
+const ancestor = process.argv.includes("--corporate-profile") ? join(homedir, "managed-policy-fixture") : homedir;
+const root = mkdtempSync(join(ancestor, "Windows managed tools "));
 const install = join(root, "npm install");
 mkdirSync(install);
 const npm = join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js");

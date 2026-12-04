@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory,ParameterSetName='Provision')][string] $Packs,
     [Parameter(ParameterSetName='Provision')][switch] $Product,
+    [Parameter(ParameterSetName='Provision')][switch] $CorporateProfile,
     [Parameter(Mandatory,ParameterSetName='Peer')][string] $ObservePipeIn
 )
 $ErrorActionPreference = 'Stop'
@@ -46,6 +47,29 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the test rendezvous.' }
     $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
     if ($Product) {
+        $productArgs = @('scripts/verify-windows-product.mjs','packs')
+        if ($CorporateProfile) {
+            # Initialize only the disposable account's profile, then lock a synthetic ancestor.
+            $init = Start-Process "$env:WINDIR\System32\whoami.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru
+            if ($init.ExitCode -ne 0) { throw 'Could not initialize test profile.' }
+            $profilePath = (Get-CimInstance Win32_UserProfile | Where-Object SID -eq $user.SID.Value).LocalPath
+            if (!$profilePath) { throw 'Missing disposable profile.' }
+            $policy = New-Item -ItemType Directory -Path "$profilePath\managed-policy-fixture"
+            $acl = Get-Acl $policy.FullName
+            $acl.SetAccessRuleProtection($true,$false)
+            $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+            $acl.SetOwner($admins)
+            foreach ($principal in @($admins,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'))) {
+                $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($principal,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+            }
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user.SID,'ReadAndExecute,Write','Allow'))
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user.SID,'FullControl','ContainerInherit,ObjectInherit','InheritOnly','Allow'))
+            $unknown = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-5555')
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($unknown,'ReadAndExecute,Write','Allow'))
+            Set-Acl -LiteralPath $policy.FullName -AclObject $acl
+            $before = (Get-Acl $policy.FullName).Sddl
+            $productArgs += '--corporate-profile','--batch-session'
+        }
         Copy-Item "$PSScriptRoot/verify-windows-product.mjs" $scripts.FullName
         $fixtures = New-Item -ItemType Directory -Path "$scripts/fixtures"
         $support = New-Item -ItemType Directory -Path "$root/packages/pi-better-server/test/support" -Force
@@ -58,8 +82,9 @@ try {
         $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
         Copy-Item $npm "$($modules.FullName)/npm" -Recurse
         $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
-            -ArgumentList 'scripts/verify-windows-product.mjs','packs' -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+            -ArgumentList $productArgs -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
         if ($child.ExitCode -ne 0) { throw "Installed Windows public tools exited $($child.ExitCode)." }
+        if ($CorporateProfile -and (Get-Acl $policy.FullName).Sddl -ne $before) { throw 'Corporate ACL changed.' }
         return
     }
     $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -PassThru `
