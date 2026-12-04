@@ -74,9 +74,26 @@ test("real Pi registers only the requested Harness entries, with every enabled a
   await commands.get("harness-settings").handler("", { mode: "tui", sessionManager: { getBranch: () => [] }, ui: {
     notify(text) { assert.fail(text); },
     custom: build => new Promise(resolve => {
-      const page = build({ terminal: { rows: 90 } }, theme, {}, resolve);
-      for (let i = 0; i < 8; i++) {
-        tabs.push(page.render(120).join("\n"));
+      const terminal = { rows: 90 };
+      const page = build({ terminal }, theme, {}, resolve);
+      for (let i = 0; i < 10; i++) {
+        const lines = page.render(120);
+        assert.equal(lines.length, 60);
+        assert.equal(lines[2], "");
+        tabs.push(lines.join("\n"));
+        if (lines.some(line => line.includes("> Delegation mode"))) {
+          terminal.rows = 24;
+          const first = page.render(42);
+          assert.equal(first.length, 16);
+          assert.ok(first.every(line => !line.includes("Historical subagent waits")));
+          for (let i = 0; i < 30; i++) page.handleInput("\x1b[B");
+          const last = page.render(42);
+          assert.deepEqual(last.slice(0, 3), first.slice(0, 3));
+          assert.equal(last.length, first.length);
+          assert.ok(last.some(line => line.includes("> Historical subagent waits")));
+          for (let i = 0; i < 30; i++) page.handleInput("\x1b[A");
+          terminal.rows = 90;
+        }
         page.handleInput("\x1b[C");
       }
       page.handleInput("\x1b");
@@ -84,11 +101,13 @@ test("real Pi registers only the requested Harness entries, with every enabled a
   } });
   const expectedRows = [
     ["Current Todo", "Project ledgers", "Skill workflow", "Start or continue dynamic workflow"],
-    ["Agent catalog", "Manage agent definitions", "Sandbox activation", "Sandbox rules and diagnostics", "Historical subagent waits"],
+    ["Delegation mode", "Concurrent subagents", "Agent catalog", "Historical subagent waits"],
+    ["Sandbox settings", "Sandbox activation", "Sandbox rules and diagnostics"],
     ["Inspect current activity"], ["Tool output"], ["Recovery commitments"],
     ["Recap prompt", "Prompt manager", "Capture next response", "Capture task", "Load evaluation cases", "Export reviewed replay", "Case-based proposals"],
     ["Remote sessions", "Move session to host"], ["Read aloud", "Stop playback"],
   ];
+  assert.ok(tabs.every(screen => !screen.includes("Manage agent definitions")));
   for (const rows of expectedRows) {
     assert.ok(tabs.some(screen => rows.every(row => screen.includes(row))), `One tab must contain ${rows.join(", ")}`);
   }

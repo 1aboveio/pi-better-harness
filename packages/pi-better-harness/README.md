@@ -22,10 +22,11 @@ Both Harness install methods include the shared server for subagents and backgro
 
 ## Official Codex model prompts
 
-For a matching model on `openai` or `openai-codex`, Harness loads OpenAI's exact
+When **Model instruction (Beta)** is on for a matching model on `openai` or `openai-codex`, Harness loads OpenAI's exact
 `model_messages.instructions_template` alongside Pi's own instructions. Both
 foreground and isolated worker sessions use the packaged catalog. No local
 Codex installation, network request or Codex model cache is required.
+The switch under **OpenAI Optimization** in `/harness-settings` defaults to Off. Changes apply on the next prompt.
 In the Web console, open **Prompts → Model templates** to read the original
 template by release and model. Select a connected session under **Source** to
 read its loaded version. The viewer includes the upstream commit and SHA-256.
@@ -241,16 +242,18 @@ pi -e ./packages/pi-better-harness/extensions/minimal-output/index.ts
 
 Open `/harness-settings` or `/better-harness-settings` for the same menu.
 Use ←/→ or Tab/Shift+Tab to switch tabs, ↑/↓ to select a row, and Enter or Space to open or change it.
-Esc returns from a page to the row that opened it. The slash menu also offers `/goal` and `/subagents`.
+The navigation stays in place while the selection scrolls. Esc returns from a page to the row that opened it. The slash menu also offers `/goal` and `/subagents`.
 
 | Tab | Settings and actions |
 | --- | --- |
 | Goals | Goal execution, Todo display and actions, project ledgers, workflow ownership and dynamic workflows |
-| Agents | Subagent settings and history, agent catalog, sandbox permissions, protected paths and diagnostics |
+| Agents | Delegation, concurrency, run limits, skills, agent catalog and history |
+| Sandbox | Sandbox activation, permissions, protected paths and diagnostics |
 | Background | Current activity, wait reviews and completion delivery |
-| Display | Navigator layout, pinned panels, tool output and animation |
+| Display | Pinned panels, tool output and animation |
 | Supervision | Supervisor mode, scenarios and recovery commitments |
-| Prompts | Recaps, prompt editor, prompt experiments and native compaction |
+| OpenAI Optimization | Responses compaction and Model instruction (Beta) |
+| Prompts | Recaps, prompt editor and prompt experiments |
 | Remote | Connect to a host, pull a session or move it to a host |
 | Audio | Read a reply or selected text aloud and stop playback |
 
@@ -258,7 +261,8 @@ The menu shows actions from loaded extensions. Remote appears when remote sessio
 Audio appears when `pi-better-read-aloud` is installed. For scripts and direct access, both settings
 aliases accept an action and its arguments, for example `/harness-settings sandbox deny list`.
 
-**Navigator layout** selects **Flat list** (the default) or **Tree**. Flatten keeps the Subagents
+Click **Flat / Tree** at the right of the Navigator or press **v** while it has focus to switch layouts.
+**Flat** (the default) keeps the Subagents
 and Background Tasks groups and includes tasks launched by subagents. Tree puts
 Main and subagents at the same level, with each agent's background tasks indented
 beneath it. Switching applies immediately and saves `piBetterHarness.navigatorView`.
@@ -308,7 +312,7 @@ survive sessions and upgrades.
 
 ### OpenAI native compaction
 
-Turn on **OpenAI native compaction** under **Prompts** in `/harness-settings` to use the provider’s native compressor for manual `/compact` and automatic compaction. The switch defaults to Off and applies to future compactions. It supports GPT models on OpenAI Responses and Codex Responses routes. If the standalone endpoint is unavailable, Harness tries the Responses compaction trigger. Routes without either capability use Pi’s summary.
+**Responses compaction** under **OpenAI Optimization** defaults to On. Manual `/compact` and automatic compaction use the provider’s native compressor. Switching it off applies to future compactions. It supports GPT models on OpenAI Responses and Codex Responses routes. If the standalone endpoint is unavailable, Harness tries the Responses compaction trigger. Routes without either capability use Pi’s summary.
 
 Pi saves the complete compacted window in the session journal alongside the boundary of the recent messages it kept. Restarting before that write leaves the previous history available for retry. After the write, Pi can reopen the session and reuse the saved window. Switching to another route restores the original Pi history for that route.
 

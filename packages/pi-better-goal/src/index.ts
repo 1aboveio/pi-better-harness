@@ -1180,7 +1180,7 @@ function installGoal(pi: ExtensionAPI): void {
       await ctx.ui.custom<void>((tui, theme, _kb, done) => createGoalSettingsPage(theme, {
         get: () => ({ ...preferences }),
         change: (key, enabled) => changePreference(ctx, key, enabled),
-      }, () => tui.requestRender(), () => done()));
+      }, () => tui.requestRender(), () => done(), () => tui.terminal?.rows ?? 32));
     } else {
       ctx.ui.notify(`${formatPreferences(preferences)}\nPreferences: ${goalPreferencesPath()}`, "info");
     }

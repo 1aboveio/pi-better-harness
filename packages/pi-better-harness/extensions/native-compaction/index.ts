@@ -32,10 +32,12 @@ function archivedPrefix(branch: SessionEntry[], checkpoint: Checkpoint) {
     ...branch.slice(Math.max(0, start), cut).filter(entry => entry.type !== "compaction").flatMap(sessionEntryToContextMessages)];
 }
 
+const enabled = () => readHarnessSetting(key) !== false;
+
 export const nativeCompactionSetting = {
-  id: "native-compaction", label: "OpenAI native compaction", values: ["Off", "On"],
+  id: "native-compaction", label: "Responses compaction", values: ["Off", "On"],
   description: "Use native compaction for GPT models on supported Responses endpoints. Applies to future compactions.",
-  get: () => readHarnessSetting(key) === true ? "On" : "Off",
+  get: () => enabled() ? "On" : "Off",
   change: (value: string) => { updateHarnessSetting(key, () => value === "On"); },
 };
 
@@ -62,7 +64,7 @@ export default function registerNativeCompaction(pi: ExtensionAPI) {
       preparation.previousSummary = undefined;
     };
     try {
-      if (!supportsCompaction(model) || readHarnessSetting(key) !== true) {
+      if (!supportsCompaction(model) || !enabled()) {
         restoreForPi();
         return;
       }

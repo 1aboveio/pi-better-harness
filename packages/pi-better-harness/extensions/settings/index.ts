@@ -8,13 +8,16 @@ import { chooseHarnessSetting } from "./page.ts";
 import { createSettingsRegistry } from "./registry.ts";
 import { changeCallbackSetting, getCallbackSettings, saveCallbackDefault } from "pi-better-background-tasks/src/shared-callback-batcher.ts";
 
-import { getNavigatorView, loadNavigatorView, setNavigatorView } from "pi-better-background-tasks/src/shared-navigator.ts";
-
 export default function harnessSettingsExtension(pi: ExtensionAPI): void {
   registerNativeCompaction(pi);
   const registry = createSettingsRegistry(pi);
-  const view = { id: "navigator-view", label: "View", values: ["tree", "flatten"],
-    get: getNavigatorView, change: (value: string) => setNavigatorView(value) };
+  const templateKey = "openaiModelInstructionTemplate";
+  const modelInstructionTemplate = {
+    id: "model-instruction-template", label: "Model instruction (Beta)", values: ["Off", "On"],
+    description: "Include the official Codex instructions for matching OpenAI models. Changes apply on the next prompt.",
+    get: () => readHarnessSetting(templateKey) === true ? "On" : "Off",
+    change(value: string) { updateHarnessSetting(templateKey, () => value === "On"); },
+  };
   const supervisorMode = {
     id: "supervisor-mode", label: "Supervisor mode (Beta)", values: ["Off", "On"],
     description: "Run the selected scenarios for sessions sharing this agent directory. Turning the mode off keeps your selections.",
@@ -24,12 +27,10 @@ export default function harnessSettingsExtension(pi: ExtensionAPI): void {
     },
     change(value: string) { setSupervisorEnabled(value === "On"); },
   };
-  pi.on("session_start", () => { try { loadNavigatorView(); } catch { /* settings command reports read errors */ } });
   pi.on("session_start", () => registry.refresh());
   pi.on("session_shutdown", () => registry.dispose());
 
   harnessMenu(pi).open = async (ctx, actions) => {
-    loadNavigatorView();
     registry.refresh();
     let selected: string | undefined;
     const reported = new Set<string>();
@@ -56,7 +57,7 @@ export default function harnessSettingsExtension(pi: ExtensionAPI): void {
           get: readSettings,
           change: mode => changeCallbackSetting(pi, ctx, mode),
           save: () => saveCallbackDefault(readSettings().mode),
-        }, [...controls, nativeCompactionSetting, supervisorMode], view, [
+        }, [...controls, nativeCompactionSetting, modelInstructionTemplate, supervisorMode], [
           ...available,
           { id: "supervisor:scenarios", label: "Supervisor scenarios", kind: "page",
             description: "Choose which scenarios run when Supervisor mode is on." },

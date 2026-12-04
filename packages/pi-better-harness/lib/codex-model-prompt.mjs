@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { readHarnessDefaults } from "./install-settings.mjs";
 
 const section = "codex_model_instructions";
 const pinType = "pi-better-harness:official-codex-release";
@@ -37,7 +38,7 @@ export function readCodexTemplate(tag, model) {
 
 // One registration per session. The release pin survives reloads of the package
 // on disk, compaction and forks; an explicit Pi resource reload adopts updates.
-export default function registerCodexModelPrompt(pi) {
+export default function registerCodexModelPrompt(pi, enabled = () => readHarnessDefaults().openaiModelInstructionTemplate === true) {
   let tag;
   let loaded = null;
   function restore(ctx) {
@@ -62,6 +63,7 @@ export default function registerCodexModelPrompt(pi) {
     if (sections) delete sections[section];
     const model = ctx.model;
     if (model?.provider !== "openai" && model?.provider !== "openai-codex") return;
+    if (!enabled()) return;
     const snapshot = index();
     const release = snapshot.releases[tag ?? snapshot.active];
     if (!release) throw Error("Missing pinned official Codex release: " + tag);

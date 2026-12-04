@@ -1,6 +1,9 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
+import type { MenuPane, PaneOptions } from "./menu.ts";
+
 export interface SettingsLink {
+  createPane?(ctx: ExtensionCommandContext, options: PaneOptions): MenuPane;
   id: string;
   label: string;
   description?: string;

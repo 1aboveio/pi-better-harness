@@ -28,6 +28,16 @@ export function defaultAgentDir() {
   return dir.startsWith("file://") ? fileURLToPath(dir) : dir;
 }
 
+// Workers can read preferences even when their agent directory is read-only.
+export function readHarnessDefaults(agentDir = defaultAgentDir()) {
+  try {
+    return JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")).piBetterHarness ?? {};
+  } catch (error) {
+    if (error.code === "ENOENT") return {};
+    throw error;
+  }
+}
+
 function settingsPath(local, options) {
   if (options.path) return options.path;
   return local ? resolve(".pi/settings.json") : join(defaultAgentDir(), "settings.json");
