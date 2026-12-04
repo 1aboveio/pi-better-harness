@@ -54,9 +54,19 @@ The three 1080p60 comparisons replay the captured terminal screens in Pi’s bui
 
 [Read excerpts from all six sessions](images/package-gallery/compare/session-excerpts.txt) · [Native Pi CLI](https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/packages/coding-agent/README.md) · [Todo setup](../packages/pi-better-harness/docs/usage.md#goal--todo) · [Tool output settings](../packages/pi-better-harness/README.md#minimal-tool-output) · [Subagent tools](../packages/pi-better-subagents/docs/usage.md#tools) · [Background completion](../packages/pi-better-background-tasks/docs/usage.md#completion-callbacks)
 
+## CSV release check
+
+The homepage recording follows one interactive Pi 1.7.0 session with Harness 0.65.2. Pi tracks two Todo items, delegates a CSV quoting review to a subagent, and runs `npm test` as a background task. After a follow-up prompt, Pi closes both items and reports the results. All three tests passed. The reviewer found that the exporter leaves fields containing line breaks unquoted.
+
+The recording plays at 2× with waiting time shortened. The task timers show elapsed time from the live run.
+
+https://github.com/user-attachments/assets/ad510b24-52d3-4ca5-8ca7-3b5d04fa2683
+
+[Download the MP4 · 28s](images/package-gallery/csv-release-check.mp4)
+
 ## Standalone Todo demo
 
-The opening demo shows the Harness side of the Todo recording at 1.5× speed.
+This earlier demo shows the Harness side of the Todo comparison at 1.5× speed.
 
 https://github.com/user-attachments/assets/3fa7f73e-262c-4e1e-95af-4fb507dbae96
 
