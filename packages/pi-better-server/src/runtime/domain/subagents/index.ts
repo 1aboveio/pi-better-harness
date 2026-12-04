@@ -6,7 +6,8 @@ import { captureLaunchContext } from "./launch-context.ts";
 import { DirectOwner, ensureOwnedDirectory } from "./direct-owner.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { directStorage } from "./session-store.ts";
-import { executionMode, writeExecutionMode } from "./config.ts";
+import { executionMode, isExecutionMode, writeExecutionMode } from "./config.ts";
+import { ManagedRuntimeUnavailable } from "./shared-catalog.ts";
 /**
  * pi-better-subagents — Claude Code-style async subagents for pi.
  *
@@ -267,6 +268,7 @@ import { noteCatalogHostContext, closeCatalogHost } from "./catalog-host-admissi
 const SUBAGENT_MODE_ACTIONS: readonly AutocompleteItem[] = [
     { value: "execution direct", label: "execution direct", description: "Use foreground-owned workers for new launches" },
     { value: "execution managed", label: "execution managed", description: "Use the managed runtime for new launches" },
+    { value: "execution auto", label: "execution auto", description: "Try managed first, then direct if the runtime is unavailable" },
     { value: "history", label: "history", description: "Inspect or cancel waits from other sessions" },
     { value: "history dismiss", label: "history dismiss", description: "Dismiss unchanged historical attention notices" },
     { value: "settings", label: "settings", description: "Open delegation, concurrency, and timing settings" },
@@ -2454,6 +2456,7 @@ function discoveredSkillsFromContext(ctx: { getSystemPromptOptions?: () => { ski
 function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-port.ts").ManagedLaunchPort) {
     managementPort = managed;
     let foreground = new DirectOwner();
+    let lastAutoBackend: "managed" | "direct" = "managed";
     directNavigatorOwner = managed ? undefined : foreground;
     const directSelected = () => !managed && executionMode() === "direct";
     // A standalone Subagents install has no Harness extension, so the parent
@@ -2644,7 +2647,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     const effectiveSettings = () => {
         const timing = timingState();
         return effectiveSubagentSettings({
-            executionMode: directSelected() ? "direct" : "managed",
+            executionMode: managed ? "managed" : executionMode(),
             delegationMode: activeDelegationMode(), maxConcurrent: activeConcurrencyCap(),
             sources: { delegationMode: delegationOverride ? "session" : "config",
                 maxConcurrent: capOverride !== undefined ? "session" : "config" },
@@ -2821,21 +2824,42 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         } } : { ...definition, description: definition.description + " In Direct mode the foreground owns the child until exit. Durable continuation, workflow assignments and worker waits require Managed mode.", async execute(key, params, signal, onUpdate, ctx) {
             ctx = captureLaunchContext(ctx);
             catalogHostFrom(ctx);
-            if (directSelected()) {
+            const mode = executionMode();
+            const owner = foreground;
+            const launchDirect = () => {
                 signal?.throwIfAborted();
-                const request = params as { workflow?: unknown; session_id?: unknown; session_name?: unknown; jobs?: SpawnParams[] };
+                owner.assertOpen();
+                const request = params as SpawnParams & { workflow?: unknown; shared?: SpawnParams; jobs?: SpawnParams[] };
                 if (request.workflow) throw new Error("Durable workflow assignments require Managed execution.");
-                if ([request, ...(request.jobs ?? [])].some(job => job.session_id !== undefined || job.session_name !== undefined)) {
+                const jobs = [request, request.shared, ...(request.jobs ?? [])];
+                if (jobs.some(job => job?.session_id !== undefined || job?.session_name !== undefined)) {
                     throw new Error("Conversation continuation requires Managed execution.");
                 }
+                if (jobs.some(job => job?.allow_nested)) throw new Error("Nested delegation requires Managed execution.");
                 restoreDelegationMode(ctx);
-                return foreground.launch(signal, () => definition.execute(key, params, signal, onUpdate, ctx));
-            }
+                return owner.launch(signal, () => definition.execute(key, params, signal, onUpdate, ctx));
+            };
+            if (mode === "direct") return launchDirect();
             const { submitManagedLaunch } = await import("./managed-launch-client.ts");
             bindManagedObservation(ctx);
-            void activateWorkObservation();
+            if (mode === "managed") void activateWorkObservation();
             return launchWorkflowAssignment(pi, ctx, key, params, async args =>
-                await observeNavigatorLaunch(ctx, "subagents", key, "Subagent launch", () => submitManagedLaunch(pi, ctx, key, definition.name, args, signal)) as never);
+                await observeNavigatorLaunch(ctx, "subagents", key, "Subagent launch", async () => {
+                    try {
+                        const result = await submitManagedLaunch(pi, ctx, key, definition.name, args, signal);
+                        if (mode === "auto" && owner === foreground) {
+                            lastAutoBackend = "managed";
+                            void activateWorkObservation();
+                        }
+                        return result;
+                    } catch (error) {
+                        if (mode !== "auto" || !(error instanceof ManagedRuntimeUnavailable)) throw error;
+                        const result = await launchDirect();
+                        if (owner === foreground) lastAutoBackend = "direct";
+                        return { ...result, details: { ...result.details, executionMode: "direct" },
+                            content: [...result.content, { type: "text", text: "Auto used direct execution because the managed runtime was unavailable before submission. Keep this foreground session open." }] };
+                    }
+                }) as never);
         } });
     };
     announceExecutionAdapter(pi, {
@@ -4511,8 +4535,11 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     const localSession = { getActiveOrigin: toolSession.getActiveOrigin };
     function scopedTool(remote: ReturnType<typeof subagentResultTool>, local: typeof remote) {
         return { ...remote, async execute(...args: Parameters<typeof remote.execute>) {
-            const p = args[1] as {id?: string; disposition?: unknown; operation_id?: unknown};
-            const isLocal = p?.id ? foreground.runs.has(p.id) : directSelected();
+            const p = args[1] as {id?: string; source?: "managed" | "direct"; disposition?: unknown; operation_id?: unknown};
+            const source = remote.name === "subagent_list" ? p?.source : undefined;
+            if (source !== undefined && source !== "managed" && source !== "direct") throw new Error("List source must be managed or direct.");
+            const isLocal = p?.id ? foreground.runs.has(p.id) : !managed && (source ? source === "direct"
+                : directSelected() || (executionMode() === "auto" && lastAutoBackend === "direct"));
             if (isLocal) {
                 if (p?.disposition !== undefined || p?.operation_id !== undefined) throw new Error("Durable assignment outcomes require Managed execution.");
                 return foreground.run(() => local.execute(...args));
@@ -4573,6 +4600,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
 
     const agentOperations = createAgentOperations({
         get sharedCatalog() { return !directSelected(); },
+        get allowLocalDiscovery() { return !managed && executionMode() === "auto"; },
         projectConfigDirName,
         sessionSettings: agentSessionSettings,
         readSkillDefaults,
@@ -4644,7 +4672,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             const skillChoice = skills.mode === "inherit" ? "discovery"
                 : skills.mode === "none" ? "no skills" : `${skills.paths.length} selected skills`;
             const timing = timingState();
-            ctx.ui.notify(`Delegation mode: ${activeDelegationMode()}. Concurrent subagents: ${activeConcurrencyCap()}. Execution: ${executionMode()} (/subagents execution managed|direct). ` +
+            ctx.ui.notify(`Delegation mode: ${activeDelegationMode()}. Concurrent subagents: ${activeConcurrencyCap()}. Execution: ${executionMode()} (/subagents execution managed|direct|auto). ` +
                 `Run timeout: ${timing.maxMinutes ? timing.maxMinutes + " minutes" : "24 hours"}. Tool-wait alert: ${timing.toolWaitMinutes} min. ` +
                 `No-progress alert: ${timing.stuckMinutes} min. Skills: ${skillChoice}. ` +
                 `Use /subagents mode <mode>, cap <number>, tool-wait <minutes>, stuck <minutes>, or settings; /subagents save persists them.`, "info");
@@ -4756,7 +4784,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 } else if (tokens.length === 1 && tokens[0] === "reset") {
                     resetSettings();
                     ctx.ui.notify("Session subagent settings reset to saved defaults.", "info");
-                } else if (tokens.length === 2 && tokens[0] === "execution" && (requested === "direct" || requested === "managed")) {
+                } else if (tokens.length === 2 && tokens[0] === "execution" && isExecutionMode(requested)) {
                     writeExecutionMode(requested);
                     ctx.ui.notify(`New subagents use ${requested} execution.`, "info");
                 } else if (tokens.length === 2 && tokens[0] === "mode" && isDelegationMode(requested)) {
@@ -4879,6 +4907,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         pendingNavigatorDismissals.clear();
         await foreground.close();
         foreground = new DirectOwner();
+        lastAutoBackend = "managed";
         directNavigatorOwner = managed ? undefined : foreground;
         outcomeHost = createOutcomeHost();
         setCallbackBatchContext(pi, ctx);

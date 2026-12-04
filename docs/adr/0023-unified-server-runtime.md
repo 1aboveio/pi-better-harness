@@ -55,10 +55,13 @@ LaunchRecipe 保存子会话使用的 managed release 路径。server 更新后�
 现有安装器保留已发布 release，只删除本次安装的 staging。将来增加 release 清理时，必须把运行中、等待中及仍可恢复的 LaunchRecipe 引用纳入回收条件。保留版本文件不创建进程，也不阻止 server 空闲退出。
 
 Local staging uses the host Node process to verify the selected artifact and the official Node distribution. It invokes the system archive extractor by absolute path and starts the verified private Node with an argument array. On Windows x64 it reads the official ZIP and stages under the current user's profile. The same private installer checks the locked SDK, verifies an isolated server import and publishes the content-addressed release under the existing build lock. SSH staging retains its remote transport. Installed artifacts and end-to-end platform support have separate acceptance checks.
-### Explicit foreground execution (#1022)
+### Subagent execution modes (#1022)
 
-Managed execution remains the default. Only the operator can select Direct
-for new Subagents launches. A failed managed admission never selects Direct.
+Auto is the default for new Subagents launches. It tries Managed on every
+launch and falls back to Direct for eligible tasks if the runtime cannot start
+or connect before submission. A permission or policy refusal, cancellation, or
+uncertain launch receipt never triggers another submission. The operator can
+also select Managed or Direct to use that backend exclusively.
 The foreground calls the existing catalog resolver and launch implementation
 locally. It owns each worker through a private inherited process channel until
 exit. The worker reuses Pi CLI discovery, preflight and the task permission

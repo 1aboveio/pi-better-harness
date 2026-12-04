@@ -233,6 +233,7 @@ test("/subagents action completions expose complete mode selections with context
     assert.deepEqual(subagentsArgumentCompletions(""), [
         { value: "execution direct", label: "execution direct", description: "Use foreground-owned workers for new launches" },
         { value: "execution managed", label: "execution managed", description: "Use the managed runtime for new launches" },
+        { value: "execution auto", label: "execution auto", description: "Try managed first, then direct if the runtime is unavailable" },
         { value: "history", label: "history", description: "Inspect or cancel waits from other sessions" },
         { value: "history dismiss", label: "history dismiss", description: "Dismiss unchanged historical attention notices" },
         { value: "settings", label: "settings", description: "Open delegation, concurrency, and timing settings" },

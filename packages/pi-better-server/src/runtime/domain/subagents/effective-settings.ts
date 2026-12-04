@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ExecutionMode } from "./config.ts";
 import { delegationPrompt, type DelegationMode } from "./delegation.ts";
 import { DEFAULT_TIMING_MINUTES } from "./timing.ts";
 
@@ -19,7 +20,7 @@ export interface EffectiveTimingSettings {
 }
 
 export interface EffectiveSubagentSettings {
-    executionMode?: "managed" | "direct";
+    executionMode?: ExecutionMode;
     revision: string;
     delegationMode: DelegationMode;
     maxConcurrent: number;
@@ -40,7 +41,7 @@ export interface EffectiveSubagentSettings {
 export function effectiveSubagentSettings(
     settings: Pick<EffectiveSubagentSettings, "delegationMode" | "maxConcurrent" | "sources"> & {
         timing?: EffectiveTimingSettings;
-        executionMode?: "managed" | "direct";
+        executionMode?: ExecutionMode;
     },
     runningCount: number,
     pendingCount: number,
@@ -51,13 +52,13 @@ export function effectiveSubagentSettings(
         sources: { toolWaitMinutes: "default" as const, stuckMinutes: "default" as const },
     };
     const revision = createHash("sha256").update(JSON.stringify([
-        settings.executionMode ?? "managed", settings.delegationMode, settings.maxConcurrent, settings.sources.delegationMode, settings.sources.maxConcurrent,
+        settings.executionMode ?? "auto", settings.delegationMode, settings.maxConcurrent, settings.sources.delegationMode, settings.sources.maxConcurrent,
         timing.toolWaitMinutes, timing.stuckMinutes, timing.sources.toolWaitMinutes, timing.sources.stuckMinutes,
     ])).digest("hex").slice(0, 12);
     const occupiedSlots = runningCount + pendingCount;
     return {
         revision,
-        executionMode: settings.executionMode ?? "managed",
+        executionMode: settings.executionMode ?? "auto",
         delegationMode: settings.delegationMode,
         maxConcurrent: settings.maxConcurrent,
         sources: settings.sources,
@@ -85,7 +86,9 @@ export function formatSubagentSettings(settings: EffectiveSubagentSettings): str
     // spawn anyway; live counts stay available through the subagent_settings tool.
     return [
         `Subagent settings: revision ${settings.revision}`,
-        settings.executionMode === "direct" ? "Execution: direct (live parent only). Continuation, parking and durable assignment outcomes require managed execution." : "Execution: managed (requires the managed runtime).",
+        settings.executionMode === "direct" ? "Execution: direct (live parent only). Continuation, parking and durable assignment outcomes require managed execution."
+            : settings.executionMode === "managed" ? "Execution: managed (requires the managed runtime)."
+            : "Execution: auto (managed first, direct if the runtime is unavailable before submission). Direct workers require a live parent.",
         `Delegation: ${settings.delegationMode} (${settings.sources.delegationMode})`,
         `Concurrency limit: ${settings.maxConcurrent} (${settings.sources.maxConcurrent})`,
         `Timing alerts: tool wait ${alertMinutes(settings.toolWaitMinutes)} (${settings.timingSources.toolWaitMinutes}); ` +

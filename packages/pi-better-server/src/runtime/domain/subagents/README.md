@@ -211,10 +211,17 @@ reason. See the [projection contract](https://github.com/1aboveio/pi-better-harn
 ### Select an execution mode
 
 Open `/harness-settings` and go to **Agents → Delegation → Execution mode**.
-Press Enter or Space to switch between `managed` (the default) and `direct`.
+Press Enter or Space to cycle through `managed`, `direct` and `auto`.
+The default, `auto`, tries the managed runtime for each launch. If the runtime
+is unavailable before submission, eligible tasks run directly in the foreground.
+The launch receipt reports the fallback. Permission refusals, cancellation and
+missing receipts after submission never trigger another launch. Workflow
+assignments, nested delegation and saved-session continuation require managed execution.
 The menu saves your choice immediately in `piBetterHarness.subagents.executionMode`
 and applies it to new launches. Managed work
-keeps its original owner and can still be inspected by run ID.
+keeps its original owner and can still be inspected by run ID. In auto mode,
+`subagent_list` shows the backend used by the last launch; pass `source: "managed"`
+or `source: "direct"` to list runs from a specific backend.
 
 Direct runs use the foreground's Pi installation, role catalog, model and
 tool settings, preflight checks and sandbox permissions. Use `agents_catalog`,

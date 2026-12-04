@@ -5,6 +5,19 @@ import { catalogSnapshotFromWire, defaultUserRoot, type CatalogSnapshot } from "
 import type { AgentSessionOverrides } from "./agent-session-settings.ts";
 import { catalogHostAuthority } from "./catalog-host-admission.ts";
 
+/** Raised only during runtime startup or connection, before application requests. */
+export class ManagedRuntimeUnavailable extends Error {}
+
+export function classifyRuntimeConnectionError(error: unknown): never {
+    if (error instanceof Error && (
+        ["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT"].includes((error as NodeJS.ErrnoException).code ?? "")
+        || error.message.startsWith("runtime-unavailable:")
+        || error.message === "capability-mismatch: required runtime capability is unavailable"
+        || error.message === "runtime-unhealthy: hello timed out"
+    )) throw new ManagedRuntimeUnavailable(error.message, { cause: error });
+    throw error;
+}
+
 /** Short-lived catalog connection. No transcript or permission authority travels here. */
 export async function openSharedCatalog(cwd: string, userRoot = defaultUserRoot(), sessionId = "catalog", projectAccess?: boolean, signal?: AbortSignal, hostAuthority = catalogHostAuthority, observeOnly = false) {
     signal?.throwIfAborted();
@@ -14,13 +27,13 @@ export async function openSharedCatalog(cwd: string, userRoot = defaultUserRoot(
     catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         if (observeOnly) throw new Error("Catalog unavailable. Start the server to inspect this host.");
-        await waitForCatalogSetup(ensureCatalogRuntime(agentDir, undefined, undefined, signal), signal);
+        await waitForCatalogSetup(ensureCatalogRuntime(agentDir, undefined, undefined, signal), signal).catch(classifyRuntimeConnectionError);
         registration = JSON.parse(readFileSync(join(agentDir, "server-registration-v1.json"), "utf8"));
     }
     if (registration.version !== 1 || registration.agentDir !== agentDir) throw new Error("Invalid canonical runtime registration");
     const client = observeOnly
         ? await connectWorkClient(socketPathFor(registration.serverDir), agentDir, ["runtime-catalog-v1"], {timeoutMs:2500,signal})
-        : await connectCatalogClient(agentDir, registration.serverDir, undefined, signal);
+        : await connectCatalogClient(agentDir, registration.serverDir, undefined, signal).catch(classifyRuntimeConnectionError);
     const register = async (setupSignal?: AbortSignal) => {
         const authority = await hostAuthority(agentDir, cwd, socketPathFor(registration.serverDir));
         setupSignal?.throwIfAborted();

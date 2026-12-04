@@ -1,7 +1,7 @@
 import { settingsViewport, type MenuItem, type MenuPane, type PaneOptions } from "./shared-harness-menu.ts";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import * as Tui from "@earendil-works/pi-tui";
-import { isConcurrencyCap } from "./config.ts";
+import { EXECUTION_MODES, isConcurrencyCap, type ExecutionMode } from "./config.ts";
 import { DELEGATION_MODES, type DelegationMode } from "./delegation.ts";
 import type { SkillExposureMode } from "./skills.ts";
 import { createSkillPicker, type DiscoveredSkill } from "./skill-picker.ts";
@@ -10,7 +10,7 @@ import { isTimingMinutes, validatedTimingMinutes } from "./timing.ts";
 export type TimingSettingKey = "maxMinutes" | "toolWaitMinutes" | "stuckMinutes";
 
 export interface SubagentSettingsSnapshot {
-    executionMode?: "managed" | "direct";
+    executionMode?: ExecutionMode;
     mode: DelegationMode;
     gitWorkspace: "clone" | "worktree";
     maxConcurrent: number;
@@ -36,7 +36,7 @@ export interface SubagentSettingsSnapshot {
 }
 
 export interface SubagentSettingsHandlers {
-    changeExecutionMode?(mode: "managed" | "direct"): void;
+    changeExecutionMode?(mode: ExecutionMode): void;
     get(): SubagentSettingsSnapshot;
     changeWorkspace(mode: "clone" | "worktree"): void;
     changeMode(mode: DelegationMode): void;
@@ -97,7 +97,7 @@ function skillSource(settings: SubagentSettingsSnapshot): string {
 
 function settingValue(kind: SettingRow["kind"], s: SubagentSettingsSnapshot): string {
     switch (kind) {
-        case "execution": return s.executionMode ?? "managed";
+        case "execution": return s.executionMode ?? "auto";
         case "mode": return s.mode;
         case "cap": return String(s.maxConcurrent);
         case "workspace": return s.gitWorkspace === "worktree" ? "Worktree" : "Clone";
@@ -113,7 +113,7 @@ function settingValue(kind: SettingRow["kind"], s: SubagentSettingsSnapshot): st
 
 function description(kind: SettingRow["kind"], s: SubagentSettingsSnapshot): string {
     switch (kind) {
-        case "execution": return "Save the backend for new launches. Managed supports recovery. Direct requires a live foreground parent.";
+        case "execution": return "Auto tries managed first and uses direct if the runtime is unavailable before submission. Direct workers need this session to stay open.";
         case "mode": return {
             manual: "Delegate when you ask or when the active workflow requires it.",
             adaptive: "Delegate independent work when a suitable agent is available.",
@@ -259,7 +259,8 @@ export function createSubagentSettingsPage(
             // Defaults may have changed in a second Pi session since this page opened.
             settings = handlers.get();
             if (selected.kind === "execution") {
-                handlers.changeExecutionMode?.(settings.executionMode === "direct" ? "managed" : "direct");
+                const index = EXECUTION_MODES.indexOf(settings.executionMode ?? "auto");
+                handlers.changeExecutionMode?.(EXECUTION_MODES[(index + 1) % EXECUTION_MODES.length]!);
                 reportChange("Execution mode saved for new launches.");
             } else if (selected.kind === "workspace") {
                 handlers.changeWorkspace(settings.gitWorkspace === "worktree" ? "clone" : "worktree");

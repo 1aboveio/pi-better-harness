@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { createInterface } from "node:readline";
 import { userInfo } from "node:os";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
@@ -23,7 +24,30 @@ const serverDir = realpathSync(dir);
 const pipeHash = createHash("sha256").update(userInfo().homedir.toLowerCase()).update("\0").update(serverDir.toLowerCase()).digest("hex");
 const socketPath = process.platform === "win32" ? "\\\\.\\pipe\\pi-better-server-" + pipeHash : join(serverDir, "pi-server.sock");
 let managedConnections = 0;
-const probe = createServer(socket => { managedConnections++; socket.destroy(); });
+let runtime = "offline";
+let submissions = 0;
+const connections = new Set();
+const probe = createServer(socket => {
+    managedConnections++;
+    connections.add(socket);
+    socket.once("close", () => connections.delete(socket));
+    createInterface({ input: socket }).on("line", line => {
+        const { id, type, requiredCapabilities } = JSON.parse(line);
+        const reply = (data) => socket.write(JSON.stringify({ id, success: true, data }) + "\n");
+        const refuse = (error) => socket.write(JSON.stringify({ id, success: false, error }) + "\n");
+        if (type === "hello" && runtime === "offline") return refuse("runtime-unavailable: fixture offline");
+        if (type === "hello" && runtime === "catalog only" && requiredCapabilities.includes("runtime-subagent-launch-v1")) {
+            return refuse("capability-mismatch: required runtime capability is unavailable");
+        }
+        if (type === "hello") return reply({ instanceId: "smoke", capabilities: [] });
+        if (type === "runtime_bind_catalog_host" || type === "runtime_register_catalog") return reply({});
+        if (type !== "runtime_launch_subagent") return refuse("Unsupported fixture request");
+        submissions++;
+        if (runtime === "lost receipt") return socket.destroy();
+        if (runtime === "refused") return refuse("Launch denied by policy");
+        return reply({ content: [{type: "text", text: "Managed receipt"}], details: { launched: true, runId: "managed-fixture" } });
+    });
+});
 await new Promise((resolve, reject) => { probe.once("error", reject); probe.listen(socketPath, resolve); });
 const registration = join(agentDir, "server-registration-v1.json");
 writeFileSync(registration, JSON.stringify({ version: 1, agentDir: realpathSync(agentDir), serverDir }));
@@ -50,10 +74,10 @@ try {
     const runner = session.extensionRunner;
     const ctx = runner.createContext();
     assert.equal(session.model?.provider, "test");
-    const call = async (name, params) => {
+    const call = async (name, params, signal) => {
         const tool = runner.getAllRegisteredTools().find(item => item.definition.name === name)?.definition;
         assert.ok(tool, name);
-        const result = await tool.execute(randomUUID(), params, undefined, undefined, ctx);
+        const result = await tool.execute(randomUUID(), params, signal, undefined, ctx);
         assert.ok(!result.isError, JSON.stringify(result));
         return result;
     };
@@ -92,11 +116,46 @@ try {
     assert.equal((await call("subagent_settings", {})).details.executionMode, "managed");
     writeFileSync(registration, "{}");
     await assert.rejects(() => call("subagent_spawn", { ...options, prompt: "Refuse managed admission." }), /registration/i);
-    console.log("Direct registered tools, multi-role completion, live callback and cancellation passed:", extension);
+    delete saved.piBetterHarness.subagents.executionMode;
+    writeFileSync(settingsPath, JSON.stringify(saved));
+    assert.equal((await call("subagent_settings", {})).details.executionMode, "auto");
+    const spawn = () => call("subagent_spawn", { ...options, prompt: "Return the deterministic answer.", callback: false });
+    await assert.rejects(spawn, /registration/i);
+    writeFileSync(registration, JSON.stringify({ version: 1, agentDir: realpathSync(agentDir), serverDir }));
+    await assert.rejects(() => call("subagent_spawn", { ...options, session_id: "prior", prompt: "Resume." }), /continuation requires Managed/);
+    await assert.rejects(() => call("subagent_spawn", { ...options, prompt: "Cancelled." }, AbortSignal.abort()), /abort/i);
+    assert.match(JSON.stringify(await call("agents_catalog", { action: "list" })), /role\.explorer/);
+    const fallback = await spawn();
+    assert.equal(fallback.details.executionMode, "direct");
+    await waitFor(async () => (await call("subagent_result", { id: fallback.details.runId })).details.status === "completed");
+    assert.match((await call("subagent_list", {})).content[0].text, new RegExp(fallback.details.runId));
+    assert.equal(submissions, 0);
+    runtime = "catalog only";
+    const autoBatch = await call("subagent_spawn_batch", { shared: options, jobs: [
+        { role: "reviewer", prompt: "Return the deterministic answer." },
+        { role: "explorer", prompt: "Return the deterministic answer." },
+    ] });
+    assert.equal(autoBatch.details.executionMode, "direct");
+    assert.equal(autoBatch.details.launched.length, 2);
+    for (const {id} of autoBatch.details.launched) {
+        await waitFor(async () => (await call("subagent_result", { id })).details.status === "completed");
+    }
+    assert.equal(submissions, 0);
+    runtime = "online";
+    assert.equal((await spawn()).details.runId, "managed-fixture");
+    runtime = "refused";
+    await assert.rejects(spawn, /Launch denied by policy/);
+    runtime = "lost receipt";
+    await assert.rejects(spawn, /outcome_unknown/);
+    assert.equal(submissions, 3);
+    assert.equal((await call("subagent_result", { id: fallback.details.runId })).details.status, "completed");
+    assert.match((await call("subagent_list", { source: "direct" })).content[0].text, new RegExp(fallback.details.runId));
+    console.log("Direct workers and auto routing passed: single and batch fallback, recovery, policy refusal and lost receipt.", extension);
 } finally {
     await session?.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     session?.dispose();
     await model.close();
+    for (const socket of connections) socket.destroy();
     await new Promise(resolve => probe.close(resolve));
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 }

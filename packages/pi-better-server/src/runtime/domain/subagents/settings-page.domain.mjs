@@ -1,7 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-subagents/settings-page.ts. Do not edit directly.
 import { settingsViewport } from "./shared-harness-menu.domain.mjs";
 import * as Tui from "@earendil-works/pi-tui";
-import { isConcurrencyCap } from "./config.domain.mjs";
+import { EXECUTION_MODES, isConcurrencyCap } from "./config.domain.mjs";
 import { DELEGATION_MODES } from "./delegation.domain.mjs";
 import { createSkillPicker } from "./skill-picker.domain.mjs";
 import { isTimingMinutes, validatedTimingMinutes } from "./timing.domain.mjs";
@@ -43,7 +43,7 @@ function skillSource(settings) {
 }
 function settingValue(kind, s) {
     switch (kind) {
-        case "execution": return s.executionMode ?? "managed";
+        case "execution": return s.executionMode ?? "auto";
         case "mode": return s.mode;
         case "cap": return String(s.maxConcurrent);
         case "workspace": return s.gitWorkspace === "worktree" ? "Worktree" : "Clone";
@@ -61,7 +61,7 @@ function settingValue(kind, s) {
 }
 function description(kind, s) {
     switch (kind) {
-        case "execution": return "Save the backend for new launches. Managed supports recovery. Direct requires a live foreground parent.";
+        case "execution": return "Auto tries managed first and uses direct if the runtime is unavailable before submission. Direct workers need this session to stay open.";
         case "mode": return {
             manual: "Delegate when you ask or when the active workflow requires it.",
             adaptive: "Delegate independent work when a suitable agent is available.",
@@ -199,7 +199,8 @@ export function createSubagentSettingsPage(theme, handlers, requestRender, close
             // Defaults may have changed in a second Pi session since this page opened.
             settings = handlers.get();
             if (selected.kind === "execution") {
-                handlers.changeExecutionMode?.(settings.executionMode === "direct" ? "managed" : "direct");
+                const index = EXECUTION_MODES.indexOf(settings.executionMode ?? "auto");
+                handlers.changeExecutionMode?.(EXECUTION_MODES[(index + 1) % EXECUTION_MODES.length]);
                 reportChange("Execution mode saved for new launches.");
             }
             else if (selected.kind === "workspace") {

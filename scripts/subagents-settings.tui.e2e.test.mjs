@@ -104,7 +104,8 @@ export default function (pi) { setConfigPathForTests(${JSON.stringify(config)});
         assert.equal(saved.defaultTools, "read");
         assert.equal(saved.gitWorkspace, "worktree");
         assert.deepEqual(saved.defaultSkills, [skill]);
-        select("Execution mode"); wait(/> Execution mode\s+managed/); key("Enter");
+        select("Execution mode"); wait(/> Execution mode\s+auto/); key("Enter");
+        wait(/> Execution mode\s+managed/); key("Enter");
         wait(/> Execution mode\s+direct/);
         assert.deepEqual(JSON.parse(readFileSync(config, "utf8")).piBetterHarness.subagents, {
             ...saved, executionMode: "direct",
@@ -132,8 +133,8 @@ export default function (pi) { setConfigPathForTests(${JSON.stringify(config)});
         wait(/No-progress alert\s+12\.5 min/);
         wait(/Run timeout\s+24 hours/);
         select("Execution mode"); wait(/> Execution mode\s+direct/); key("Space");
-        wait(/> Execution mode\s+managed/);
-        assert.equal(JSON.parse(readFileSync(config, "utf8")).piBetterHarness.subagents.executionMode, "managed");
+        wait(/> Execution mode\s+auto/);
+        assert.equal(JSON.parse(readFileSync(config, "utf8")).piBetterHarness.subagents.executionMode, "auto");
         assert.equal(JSON.parse(readFileSync(config, "utf8")).piBetterHarness.subagents.maxConcurrent, 7, "an unsaved cap survives reload without changing defaults");
         tmux("resize-window", "-t", "settings", "-x", "40", "-y", "24");
         select("Concurrent subagents"); wait(/Concurrent subagents\s+6/);

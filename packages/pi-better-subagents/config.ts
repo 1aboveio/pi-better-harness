@@ -22,8 +22,14 @@ import { normalizeSkillExposure } from "./skills.ts";
 import { validatedTimingMinutes, type TimingSettings } from "./timing.ts";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.ts";
 
+export const EXECUTION_MODES = ["managed", "direct", "auto"] as const;
+export type ExecutionMode = typeof EXECUTION_MODES[number];
+export function isExecutionMode(value: unknown): value is ExecutionMode {
+    return EXECUTION_MODES.some(mode => mode === value);
+}
+
 export interface SubagentConfig extends TimingSettings {
-    executionMode?: "managed" | "direct";
+    executionMode?: ExecutionMode;
     /** Foreground delegation policy; /subagents mode overrides this for the current session. */
     delegationMode?: DelegationMode | null;
     gitWorkspace?: "clone" | "worktree";
@@ -194,11 +200,12 @@ export function writeDelegationMode(mode: DelegationMode, path = configPath()): 
     writeConfigSettings({ delegationMode: mode }, path);
 }
 
-export function executionMode(): "managed" | "direct" {
-    return loadConfig().executionMode === "direct" ? "direct" : "managed";
+export function executionMode(): ExecutionMode {
+    const mode = loadConfig().executionMode;
+    return isExecutionMode(mode) ? mode : "auto";
 }
 
-export function writeExecutionMode(mode: "managed" | "direct"): void {
+export function writeExecutionMode(mode: ExecutionMode): void {
     writeConfigSettings({ executionMode: mode }, configPath());
 }
 

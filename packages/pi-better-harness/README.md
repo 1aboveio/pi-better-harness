@@ -247,7 +247,7 @@ The navigation stays in place while the selection scrolls. Esc returns from a pa
 | Tab | Settings and actions |
 | --- | --- |
 | Goals | Goal execution, Todo display and actions, project ledgers, workflow ownership and dynamic workflows |
-| Agents | Delegation, execution mode (managed or direct), concurrency, run limits, skills, agent catalog and history |
+| Agents | Delegation, execution mode (auto by default, managed or direct), concurrency, run limits, skills, agent catalog and history |
 | Sandbox | Sandbox activation, permissions, protected paths and diagnostics |
 | Background | Current activity, wait reviews and completion delivery |
 | Display | Pinned panels, tool output and animation |
