@@ -66,7 +66,7 @@ test("grouped settings menu selects package links without opening or changing th
   assert.match(page.render(80).join("\n"), /Sandbox settings\s+›/);
   const narrow = page.render(24);
   assert.ok(narrow.every(line => visibleWidth(line) <= 24));
-  assert.match(narrow.join("\n"), /Agents\s+> Sandbox settings\s+›/);
+  assert.match(narrow.join("\n"), /Permissions\s+> Sandbox settings\s+›/);
   assert.match(narrow.join(" "), /to open/);
   assert.match(page.render(80).join("\n"), /You can also run \/harness-settings sandbox/);
   page.handleInput("\r");
@@ -99,10 +99,9 @@ test("Background contributes the review interval and the native selector saves i
 test("the selected setting explains its effect at narrow and wide terminal widths", async () => {
   let page;
   const ctx = { ui: { custom(build) { return new Promise(resolve => { page = build({}, theme, {}, resolve); }); } } };
-  const view = { id: "navigator-view", label: "View", values: ["tree", "flatten"], get: () => "flatten", change() {} };
   const links = [{ id: "subagents", label: "Subagents", command: "/subagents settings", open() {} }];
   const callbacks = { get: () => ({ mode: "hold", source: "default" }), change() {}, save() {} };
-  const opening = chooseHarnessSetting(ctx, links, "callbacks:while-busy", callbacks, [], view);
+  const opening = chooseHarnessSetting(ctx, links, "callbacks:while-busy", callbacks);
   for (const width of [48, 100]) {
     const lines = page.render(width);
     assert.ok(lines.every(line => visibleWidth(line) <= width));
@@ -112,11 +111,6 @@ test("the selected setting explains its effect at narrow and wide terminal width
     assert.doesNotMatch(text, /Tree groups related work/);
   }
   page.handleInput("\x1b[C");
-  const layout = page.render(48).join(" ");
-  assert.match(layout, /Navigator layout\s+Flat list/);
-  assert.match(layout, /Tree nests tasks under their\s+agent/);
-  assert.doesNotMatch(layout, /Ctrl\+S/);
-  page.handleInput("\x1b[C");
   assert.match(page.render(100).join("\n"), /Subagent settings\s+›/);
   assert.match(page.render(100).join("\n"), /You can also run \/subagents settings/);
   page.handleInput("\x1b");
@@ -125,7 +119,7 @@ test("the selected setting explains its effect at narrow and wide terminal width
 
 test("keyboard order groups controls with their package pages and keeps third-party contributions reachable", async () => {
   const controls = ["tool-animation", "extra-control", "background-review-interval",
-    "goal-auto-start", "tool-output", "navigator-sticky", "outcome-todo-ledger", "tool-call-guard", "navigator-view"]
+    "goal-auto-start", "tool-output", "navigator-sticky", "outcome-todo-ledger", "tool-call-guard"]
     .map(id => ({ id, label: id, values: ["Off", "On"], get: () => "Off", change() {} }));
   const links = ["agents", "extra-page", "sandbox", "subagents"]
     .map(id => ({ id, label: id, command: `/${id}`, open() {} }));
@@ -138,10 +132,10 @@ test("keyboard order groups controls with their package pages and keeps third-pa
     "Auto-start Goals", "Project work ledger",
     "Subagent settings", "Agent catalog", "Sandbox settings",
     "Foreground wait guard", "Background wait reviews", "Completion delivery",
-    "Navigator layout", "Pin work panels", "tool-output", "Tool progress animation",
+    "Pin work panels", "tool-output", "Tool progress animation",
     "extra-control", "extra-page",
   ];
-  const firstInTab = new Set(["Subagent settings", "Foreground wait guard", "Navigator layout", "extra-control"]);
+  const firstInTab = new Set(["Subagent settings", "Sandbox settings", "Foreground wait guard", "Pin work panels", "extra-control"]);
   for (const label of expected) {
     if (firstInTab.has(label)) page.handleInput("\x1b[C");
     assert.ok(page.render(80).some(line => line.startsWith(`> ${label}  `)), label);
@@ -158,14 +152,14 @@ test("selection restoration preserves ordering and rebound native navigation", a
   try {
     let page;
     const ctx = { ui: { custom(build) { return new Promise(resolve => { page = build({}, theme, {}, resolve); }); } } };
-    const links = ["sandbox", "subagents"].map(id => ({ id, label: id, command: `/${id} settings`, open() {} }));
+    const links = ["agents", "subagents"].map(id => ({ id, label: id, command: `/${id} settings`, open() {} }));
     const chosen = chooseHarnessSetting(ctx, links, "link:subagents");
     assert.equal(getKeybindings(), rebound, "restore never replaces the user's active bindings");
     const lines = page.render(80).join("\n");
     assert.match(lines, /> Subagent settings/);
-    assert.ok(lines.indexOf("Subagent settings") < lines.indexOf("Sandbox settings"));
+    assert.ok(lines.indexOf("Subagent settings") < lines.indexOf("Agent catalog"));
     page.handleInput("j");
-    assert.match(page.render(80).join("\n"), /> Sandbox settings/);
+    assert.match(page.render(80).join("\n"), /> Agent catalog/);
     page.handleInput("k");
     page.handleInput("\r");
     assert.equal(await chosen, "link:subagents");
@@ -312,7 +306,7 @@ test("an invalid callback default reports once, leaves package settings usable, 
       ui: { notify: (...args) => notifications.push(args), custom(build) {
         return new Promise(resolve => {
           const page = build({}, theme, {}, resolve);
-          assert.match(page.render(80).join("\n"), /Agents/);
+          assert.match(page.render(80).join("\n"), /Sandbox/);
           if (++pages === 1) { assert.match(page.render(80).join("\n"), /> Sandbox settings/); page.handleInput("\r"); }
           else {
             if (pages === 2) {
@@ -421,7 +415,7 @@ test("OpenAI Optimization saves Responses compaction and model templates indepen
   const assertRows = (compaction, template) => {
     const rows = page.render(100).join("\n");
     assert.match(rows, new RegExp(`Responses compaction\\s+${compaction}`));
-    assert.match(rows, new RegExp(`Model instruction template\\s+${template}`));
+    assert.match(rows, new RegExp(`Model instruction \\(Beta\\)\\s+${template}`));
   };
   async function toggle(label) {
     selectRow(page, label);
@@ -429,24 +423,24 @@ test("OpenAI Optimization saves Responses compaction and model templates indepen
   }
   let opening = open();
   openTab();
-  assertRows("Off", "On");
-  await toggle("Responses compaction");
-  assertRows("On", "On");
-  await toggle("Model instruction template");
   assertRows("On", "Off");
+  await toggle("Responses compaction");
+  assertRows("Off", "Off");
+  await toggle("Model instruction (Beta)");
+  assertRows("Off", "On");
   page.handleInput("\x1b");
   await opening;
 
   const saved = JSON.parse(readFileSync(join(isolatedAgentDir, "settings.json"), "utf8")).piBetterHarness;
-  assert.equal(saved.openaiNativeCompaction, true);
-  assert.equal(saved.openaiModelInstructionTemplate, false);
+  assert.equal(saved.openaiNativeCompaction, false);
+  assert.equal(saved.openaiModelInstructionTemplate, true);
   opening = open();
   openTab();
-  assertRows("On", "Off");
-  await toggle("Responses compaction");
-  assertRows("Off", "Off");
-  await toggle("Model instruction template");
   assertRows("Off", "On");
+  await toggle("Responses compaction");
+  assertRows("On", "On");
+  await toggle("Model instruction (Beta)");
+  assertRows("On", "Off");
   page.handleInput("\x1b");
   await opening;
   assert.deepEqual(errors, []);

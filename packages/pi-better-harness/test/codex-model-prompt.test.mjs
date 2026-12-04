@@ -140,6 +140,8 @@ test("named section keeps unrelated sections and chooses the exact provider and 
     assert.equal(sections.existing, "Keep me");
     return sections.codex_model_instructions;
   }
+  assert.equal(select("openai", idA), undefined);
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ piBetterHarness: { openaiModelInstructionTemplate: true } }));
   assert.equal(select("openai", idA), body(idA));
   assert.equal(inspect().sha256, models[idA]);
   assert.ok(!Object.hasOwn(inspect(), "text"));
@@ -200,8 +202,12 @@ test("recorded Pi requests use the official text through switch, compact, resume
     assert.ok(!prompt.includes("LOCAL_CACHE_TRAP"));
     for (const known of [idA, idB]) assert.equal(prompt.split(body(known)).length - 1, Number(known === id));
   }
+  const preference = enabled => writeFileSync(join(dir, "settings.json"),
+    JSON.stringify({ piBetterHarness: { openaiModelInstructionTemplate: enabled } }));
   const manager = SessionManager.create(dir, dir);
   const session = await open(manager, idA);
+  await check(session, undefined);
+  preference(true);
   await check(session, idA);
   const first = requests.at(-1).messages[0].content;
   await check(session, idA);
@@ -216,8 +222,6 @@ test("recorded Pi requests use the official text through switch, compact, resume
   await check(await open(SessionManager.open(path), idB), idB);
   const worker = await open(SessionManager.forkFrom(path, dir, dir), idB, true);
   await check(worker, idB);
-  const preference = enabled => writeFileSync(join(dir, "settings.json"),
-    JSON.stringify({ piBetterHarness: { openaiModelInstructionTemplate: enabled } }));
   preference(false);
   await check(session, undefined);
   await check(worker, undefined);

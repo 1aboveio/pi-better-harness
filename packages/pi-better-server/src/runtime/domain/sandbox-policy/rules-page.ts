@@ -16,6 +16,7 @@
  * silently applying a default answer.
  */
 
+import { chooseSettingsOption } from "./shared-harness-menu.ts";
 import { basename } from "node:path";
 
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
@@ -62,10 +63,13 @@ export async function openSandboxRulesPage(
                 inertReason: rule.reason,
             });
         }
-        const options = [...choices.keys(), ADD_ACTION, RESTORE_ACTION, CLOSE_ACTION];
+        const options = [
+            ...Array.from(choices.keys(), label => ({ label, group: "Protected paths" })),
+            ...[ADD_ACTION, RESTORE_ACTION, CLOSE_ACTION].map(label => ({ label, group: "Actions" })),
+        ];
 
         // Escape returns undefined, which closes the page the same way Close does.
-        const chosen = await ctx.ui.select(pageTitle(report), options);
+        const chosen = await chooseSettingsOption(ctx, pageTitle(report), options);
         if (chosen === undefined || chosen === CLOSE_ACTION) return;
 
         if (chosen === ADD_ACTION) {

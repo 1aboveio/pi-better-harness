@@ -1,4 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-sandbox/permissions-page.ts. Do not edit directly.
+import { settingsHeight, settingsViewport } from "./shared-harness-menu.domain.mjs";
 import { Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { defaultSandboxPermissions } from "./permissions.domain.mjs";
 export const DEFAULT_PERMISSION_SETTINGS = defaultSandboxPermissions();
@@ -61,12 +62,13 @@ function cell(text, width) {
     return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
 }
 /** Keyboard-driven resource permissions and tool inventory. */
-export function createPermissionsPage(theme, handlers, requestRender, close) {
+export function createPermissionsPage(theme, handlers, requestRender, close, terminalRows = () => process.stdout.rows ?? 32) {
     let settings;
     let section = "permissions";
     let loadingRows = [];
     let loadingOffset = 0;
-    const loadingWindow = 14;
+    const height = () => settingsHeight(terminalRows());
+    const loadingWindow = () => Math.max(1, height() - 5);
     function readLoading() {
         try {
             const inventory = handlers.toolLoading?.();
@@ -197,7 +199,7 @@ export function createPermissionsPage(theme, handlers, requestRender, close) {
                 if (matchesKey(data, Key.up))
                     loadingOffset = Math.max(0, loadingOffset - 1);
                 else if (matchesKey(data, Key.down))
-                    loadingOffset = Math.min(Math.max(0, loadingRows.length - loadingWindow), loadingOffset + 1);
+                    loadingOffset = Math.min(Math.max(0, loadingRows.length - loadingWindow()), loadingOffset + 1);
                 else
                     return;
                 requestRender();
@@ -232,9 +234,8 @@ export function createPermissionsPage(theme, handlers, requestRender, close) {
                 .map(title => title === activeTitle ? theme.inverse(` ${title} `) : ` ${title} `).join("  ");
             const heading = truncateToWidth((visibleWidth(tabs) <= w ? tabs : theme.inverse(activeTitle)) + "   Tab switch", w, "");
             if (section === "loading") {
-                return [heading, "", ...loadingRows.slice(loadingOffset, loadingOffset + loadingWindow),
-                    "", "Role, tool list and exclusions determine each worker's tools.",
-                    "↑↓ Scroll · Tab Use permissions · Esc Back"].map(text => truncateToWidth(text, w, ""));
+                const start = Math.min(loadingOffset, Math.max(0, loadingRows.length - loadingWindow()));
+                return settingsViewport(height(), [heading, ""], loadingRows.slice(start, start + loadingWindow()), 0, 1, ["", "Role, tool list and exclusions determine each worker's tools.", "↑↓ Scroll · Tab Use permissions · Esc Back"]).map(text => truncateToWidth(text, w, ""));
             }
             const prefix = w >= 20 ? 2 : 0;
             const gap = w >= 8 ? 1 : 0;
@@ -255,7 +256,9 @@ export function createPermissionsPage(theme, handlers, requestRender, close) {
                 return highlight(theme.fg(selected ? "accent" : "text", marker + labelPart) + " ".repeat(gap) +
                     cells.join(""), selected);
             };
-            const output = [heading, "", line("Sandbox permissions", ["Main", "Subagents", "Background tasks"], false), ""];
+            const header = [heading, "", line("Sandbox permissions", ["Main", "Subagents", "Background tasks"], false), ""];
+            const body = [];
+            let selected = 0;
             for (let i = 0; i < rows.length; i++) {
                 const entry = rows[i];
                 const value = (profile) => {
@@ -278,12 +281,14 @@ export function createPermissionsPage(theme, handlers, requestRender, close) {
                         return profile.processAccess === "read" ? "Read" : "Off";
                     return FILE_LABELS[profile[entry.key]];
                 };
-                output.push(line(entry.label, columns.map((profile) => settings ? value(settings[profile]) : "-"), row === i, columns.map((profile) => !settings || (i > 0 && !settings[profile].enabled) ||
+                if (i === row)
+                    selected = body.length;
+                body.push(line(entry.label, columns.map((profile) => settings ? value(settings[profile]) : "-"), row === i, columns.map((profile) => !settings || (i > 0 && !settings[profile].enabled) ||
                     ((entry.key === "shell" || entry.key === "commandTimeoutSeconds") && !settings[profile].commands))));
                 if (i === 0)
-                    output.push("");
+                    body.push("");
             }
-            output.push("");
+            const output = [""];
             const contextual = settings ? cellHint(rows[row].key, settings[columns[column]], columns[column]) : undefined;
             for (const hint of [
                 "↑↓ Select · ←→ Column · Space Toggle · ctrl+s Save default · Esc Back",
@@ -298,12 +303,12 @@ export function createPermissionsPage(theme, handlers, requestRender, close) {
                 for (const text of messages)
                     output.push(theme.fg(isError ? "error" : "muted", truncateToWidth(text, w, "")));
             }
-            return output;
+            return settingsViewport(height(), header, body, selected, selected + 1, output);
         },
     };
 }
 export async function openPermissionsPage(ctx, handlers) {
     if (ctx.mode !== "tui" || !ctx.hasUI)
         return;
-    await ctx.ui.custom((tui, theme, _keybindings, done) => createPermissionsPage(theme, handlers, () => tui.requestRender(), () => done(null)));
+    await ctx.ui.custom((tui, theme, _keybindings, done) => createPermissionsPage(theme, handlers, () => tui.requestRender(), () => done(null), () => tui.terminal?.rows ?? 32));
 }

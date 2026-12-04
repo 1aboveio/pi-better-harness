@@ -4,64 +4,71 @@ import type { MenuItem } from "./shared-harness-menu.ts";
 
 type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
 type Operation = [label: string, args: string, input?: string];
-type Feature = { name: string; tab: string; label: string; operations?: Operation[]; link?: string };
+type Feature = { name: string; tab: string; label: string; operations?: Record<string, Operation[]>; link?: string };
 
 export const settingsNames = ["harness-settings", "better-harness-settings"] as const;
 const features: Feature[] = [
-  { name: "goal", tab: "Goals", label: "Goal execution settings", link: "goal", operations: [["Execution settings", "settings"]] },
-  { name: "todo", tab: "Goals", label: "Current Todo", operations: [
+  { name: "goal", tab: "Goals", label: "Goal execution settings", link: "goal", operations: { "Execution": [["Execution settings", "settings"]] } },
+  { name: "todo", tab: "Goals", label: "Current Todo", operations: { "Display": [
     ["Show", "show"], ["Hide", "hide"], ["Expand", "expand"], ["Collapse", "collapse"],
-    ["Automatic pinning", "pin auto"], ["Pin", "pin on"], ["Unpin", "pin off"], ["Resize split", "split", "Left:right ratio"], ["Clear Todo", "clear"],
-  ] },
-  { name: "ledger", tab: "Goals", label: "Project ledgers", operations: [
-    ["List ledgers", "list"], ["Show attached ledger", "show"], ["Attach", "attach", "Ledger ID"],
+  ], "Pinning": [
+    ["Automatic pinning", "pin auto"], ["Pin", "pin on"], ["Unpin", "pin off"],
+  ], "Layout": [
+    ["Resize split", "split", "Left:right ratio"],
+  ], "Contents": [
+    ["Clear Todo", "clear"],
+  ] } },
+  { name: "ledger", tab: "Goals", label: "Project ledgers", operations: { "Ledgers": [
+    ["List ledgers", "list"], ["Show attached ledger", "show"],
+  ], "Attachment": [
+    ["Attach", "attach", "Ledger ID"],
     ["Switch", "switch", "Ledger ID"], ["Detach", "detach"],
-  ] },
-  { name: "workflow", tab: "Goals", label: "Skill workflow", operations: [["Inspect owner", ""], ["Clear ownership", "clear"]] },
-  { name: "dynamic-workflow", tab: "Goals", label: "Start or continue dynamic workflow", operations: [
+  ] } },
+  { name: "workflow", tab: "Goals", label: "Skill workflow", operations: { "Ownership": [["Inspect owner", ""], ["Clear ownership", "clear"]] } },
+  { name: "dynamic-workflow", tab: "Goals", label: "Start or continue dynamic workflow", operations: { "Task": [
     ["Use current task", ""], ["Give instructions", "", "Workflow instructions"],
-  ] },
-  { name: "subagents", tab: "Agents", label: "Subagent settings", link: "subagents", operations: [["Open settings", "settings"]] },
-  { name: "subagents", tab: "Agents", label: "Historical subagent waits", operations: [["Inspect historical waits", "history"]] },
+  ] } },
+  { name: "subagents", tab: "Agents", label: "Subagent settings", link: "subagents", operations: { "Settings": [["Open settings", "settings"]] } },
+  { name: "subagents", tab: "Agents", label: "Historical subagent waits", operations: { "History": [["Inspect historical waits", "history"]] } },
   { name: "agents", tab: "Agents", label: "Agent catalog", link: "agents" },
-  { name: "agents", tab: "Agents", label: "Manage agent definitions", operations: [
-    ["List definitions", "list"], ["Inspect definition", "show", "Agent ID"], ["Create definition", "create"],
-    ["Import from Codex", "import-codex"], ["Reload catalog", "reload"],
-  ] },
-  { name: "sandbox", tab: "Agents", label: "Sandbox settings", link: "sandbox" },
-  { name: "sandbox", tab: "Agents", label: "Sandbox activation", operations: [
+  { name: "sandbox", tab: "Sandbox", label: "Sandbox settings", link: "sandbox" },
+  { name: "sandbox", tab: "Sandbox", label: "Sandbox activation", operations: { "Session": [
     ["Show status", "status"], ["Enable for session", "on"], ["Disable for session", "off"],
+  ], "Defaults": [
     ["Enable by default", "default on"], ["Disable by default", "default off"],
-  ] },
-  { name: "sandbox", tab: "Agents", label: "Sandbox rules and diagnostics", operations: [
+  ] } },
+  { name: "sandbox", tab: "Sandbox", label: "Sandbox rules and diagnostics", operations: { "Protected paths": [
     ["Protected paths", "rules"], ["List protected paths", "deny list"], ["Protect path", "deny add", "Path"],
     ["Remove protected path", "deny remove", "Path"], ["Restore packaged rules", "deny reset"],
+  ], "Diagnostics": [
     ["Diagnostics status", "diagnostics status"], ["Diagnostics summary", "diagnostics summary"],
     ["Enable diagnostics", "diagnostics on"], ["Disable diagnostics", "diagnostics off"], ["Export diagnostics", "diagnostics export"],
-  ] },
+  ] } },
   { name: "better-activity", tab: "Background", label: "Inspect current activity" },
-  { name: "tool-output", tab: "Display", label: "Tool output", link: "tool-output", operations: [["Compact", "minimal"], ["Normal", "normal"]] },
-  { name: "supervisor-followup", tab: "Supervision", label: "Recovery commitments", operations: [
+  { name: "tool-output", tab: "Display", label: "Tool output", link: "tool-output", operations: { "Transcript": [["Compact", "minimal"], ["Normal", "normal"]] } },
+  { name: "supervisor-followup", tab: "Supervision", label: "Recovery commitments", operations: { "Commitments": [
     ["View commitments", ""], ["Schedule a reminder", "remind", "Commitment ID and minutes"],
-  ] },
+  ] } },
   { name: "recap-prompt", tab: "Prompts", label: "Recap prompt", link: "recap-prompt" },
   { name: "prompt-manager", tab: "Prompts", label: "Prompt manager", link: "prompt-manager" },
   { name: "prompt-capture", tab: "Prompts", label: "Capture next response" },
-  { name: "prompt-task-capture", tab: "Prompts", label: "Capture task", operations: [["Capture", "", "Task manifest path"]] },
-  { name: "prompt-import", tab: "Prompts", label: "Load evaluation cases", operations: [
+  { name: "prompt-task-capture", tab: "Prompts", label: "Capture task", operations: { "Capture": [["Capture", "", "Task manifest path"]] } },
+  { name: "prompt-import", tab: "Prompts", label: "Load evaluation cases", operations: { "Cases": [
     ["Load bundled cases", ""], ["Import reviewed suite", "", "Suite file path"],
-  ] },
-  { name: "prompt-export", tab: "Prompts", label: "Export reviewed replay", operations: [["Export", "", "New case file path"]] },
-  { name: "prompt-learning", tab: "Prompts", label: "Case-based proposals", operations: [
+  ] } },
+  { name: "prompt-export", tab: "Prompts", label: "Export reviewed replay", operations: { "Replay": [["Export", "", "New case file path"]] } },
+  { name: "prompt-learning", tab: "Prompts", label: "Case-based proposals", operations: { "Proposals": [
     ["Enable for this session", "on"], ["Disable", "off"], ["Discard pending proposal", "discard"],
-  ] },
-  { name: "remote", tab: "Remote", label: "Remote sessions", operations: [
-    ["Connect", "connect"], ["List hosts", "list"], ["Pull a session", "pull"],
-  ] },
-  { name: "detach", tab: "Remote", label: "Move session to host", operations: [["Move session", "", "SSH alias and optional destination flags"]] },
-  { name: "read-aloud", tab: "Audio", label: "Read aloud", operations: [
+  ] } },
+  { name: "remote", tab: "Remote", label: "Remote sessions", operations: { "Hosts": [
+    ["Connect", "connect"], ["List hosts", "list"],
+  ], "Sessions": [
+    ["Pull a session", "pull"],
+  ] } },
+  { name: "detach", tab: "Remote", label: "Move session to host", operations: { "Session": [["Move session", "", "SSH alias and optional destination flags"]] } },
+  { name: "read-aloud", tab: "Audio", label: "Read aloud", operations: { "Playback": [
     ["Read latest reply", ""], ["Read text", "", "Text to read"],
-  ] },
+  ] } },
   { name: "read-aloud-stop", tab: "Audio", label: "Stop playback" },
 ];
 
@@ -82,16 +89,19 @@ function menuActions(commands: Map<string, Command>): HarnessAction[] {
       async run(ctx: ExtensionCommandContext) {
         let args = "";
         if (feature.operations) {
-          const choices = feature.operations;
-          let operation: Operation | undefined = choices[0];
+          const choices = Object.entries(feature.operations).flatMap(([group, operations]) =>
+            operations.map(operation => ({ label: operation[0], group, operation })));
+          let selected: (typeof choices)[number] | undefined = choices[0];
           if (choices.length > 1) {
-            const label = await ctx.ui.select(feature.label, choices.map(([label]) => label));
-            operation = choices.find(choice => choice[0] === label);
+            const { chooseSettingsOption } = await import("./shared-harness-menu.ts");
+            const label = await chooseSettingsOption(ctx, feature.label, choices);
+            selected = choices.find(choice => choice.label === label);
           }
-          if (!operation) return false;
-          args = operation[1];
-          if (operation[2]) {
-            const text = (await ctx.ui.input(operation[2]))?.trim();
+          if (!selected) return false;
+          const [, argument, input] = selected.operation;
+          args = argument;
+          if (input) {
+            const text = (await ctx.ui.input(input))?.trim();
             if (!text) return false;
             args = [args, text].filter(Boolean).join(" ");
           }
@@ -159,7 +169,7 @@ export function harnessMenu(pi: ExtensionAPI): MenuHost {
           const links = registry.list();
           const controls = registry.controls();
           const available = availableActions(actions, links, controls);
-          selected = await chooseHarnessSetting(ctx, links, selected, undefined, controls, undefined, available);
+          selected = await chooseHarnessSetting(ctx, links, selected, undefined, controls, available);
           if (!selected) return;
           try {
             const action = available.find(item => item.id === selected);

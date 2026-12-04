@@ -1,4 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-subagents/settings-page.ts. Do not edit directly.
+import { settingsViewport } from "./shared-harness-menu.domain.mjs";
 import * as Tui from "@earendil-works/pi-tui";
 import { isConcurrencyCap } from "./config.domain.mjs";
 import { DELEGATION_MODES } from "./delegation.domain.mjs";
@@ -21,7 +22,6 @@ const skillModeRows = [
     { section: "Skill exposure", kind: "none", label: "Load no skills" },
     { section: "Skill exposure", kind: "explicit", label: "Load selected skills only" },
 ];
-const labelWidth = Math.max(...settingsRows.map(({ label }) => Tui.visibleWidth(label)));
 const MAX_TIMEOUT = "24 hours";
 function parseRunTimeout(input) {
     const text = input.trim();
@@ -93,27 +93,33 @@ function shortcuts(kind, editing, choosingMode) {
     const confirm = primaryKey(editing ? "tui.input.submit" : "tui.select.confirm", !editing);
     const change = confirm ? `${confirm}/Space` : "Space";
     const verb = choosingMode ? "select"
-        : kind === "agents" || kind === "choose" || kind === "skills" ? "open"
+        : kind === "external" || kind === "agents" || kind === "choose" || kind === "skills" ? "open"
             : kind === "reset" ? "restore" : "change";
     const actions = editing ? [confirm && `${confirm} to apply`]
         : kind === "timeout" ? ["Space for 24 hours", confirm && `${confirm} to edit minutes`]
             : [`${change} to ${verb}`];
+    if (!editing)
+        actions.unshift("↑/↓ scroll");
     if (!editing && !choosingMode)
         actions.push("Ctrl+S to save defaults");
     if (cancel)
         actions.push(`${cancel} to ${editing ? "cancel" : "go back"}`);
     return actions.filter(Boolean).join(" · ");
 }
-export function createSubagentSettingsPage(theme, handlers, requestRender, close, getHeight = () => process.stdout.rows ?? 30, selected) {
+export function createSubagentSettingsPage(theme, handlers, requestRender, close, getHeight = () => process.stdout.rows ?? 30, selected, pane) {
+    const mainRows = pane ? [
+        ...settingsRows.filter(entry => entry.kind !== "agents"),
+        ...pane.items.map(item => ({ kind: "external", section: item.group ?? "Agents", label: item.label, item })),
+    ] : settingsRows;
+    const labelWidth = Math.max(...mainRows.map(entry => Tui.visibleWidth(entry.label)));
     const input = new Tui.Input();
     let settings = handlers.get();
     let focused = false;
-    let rows = settingsRows;
-    let row = Math.max(0, rows.findIndex(entry => entry.kind === selected));
+    let rows = mainRows;
+    let row = Math.max(0, rows.findIndex(entry => entry.kind === "external" ? entry.item.id === pane?.selected : entry.kind === selected));
     let editing;
     let picker;
     let rememberedSkillPaths;
-    let viewportStart = 0;
     let message = "";
     let error = false;
     function report(text, failed = false) {
@@ -139,8 +145,8 @@ export function createSubagentSettingsPage(theme, handlers, requestRender, close
         reportChange(text);
     }
     function closeModeMenu() {
-        rows = settingsRows;
-        row = settingsRows.findIndex(entry => entry.kind === "skills");
+        rows = mainRows;
+        row = mainRows.findIndex(entry => entry.kind === "skills");
     }
     function openSkillPicker() {
         picker = createSkillPicker({
@@ -183,6 +189,10 @@ export function createSubagentSettingsPage(theme, handlers, requestRender, close
     }
     function action(selected, key) {
         try {
+            if (selected.kind === "external") {
+                pane?.activate(selected.item);
+                return;
+            }
             // Defaults may have changed in a second Pi session since this page opened.
             settings = handlers.get();
             if (selected.kind === "workspace") {
@@ -278,6 +288,7 @@ export function createSubagentSettingsPage(theme, handlers, requestRender, close
         report("Edit cancelled.");
     };
     return {
+        get editing() { return !!(editing || picker || rows === skillModeRows); },
         get focused() { return focused; },
         set focused(value) {
             focused = value;
@@ -317,7 +328,7 @@ export function createSubagentSettingsPage(theme, handlers, requestRender, close
             }
             else if (keys.matches(data, "tui.select.confirm") || data === " ")
                 action(selected, data);
-            else if (rows === settingsRows && Tui.matchesKey(data, "ctrl+s")) {
+            else if (rows === mainRows && Tui.matchesKey(data, "ctrl+s")) {
                 const result = handlers.save();
                 if (result.ok) {
                     rememberedSkillPaths = settings.skillsMode === "explicit" ? [...settings.skillsPaths] : undefined;
@@ -345,7 +356,7 @@ export function createSubagentSettingsPage(theme, handlers, requestRender, close
                     body.push(theme.fg("muted", theme.bold(entry.section)));
                 }
                 const active = index === row;
-                const value = settingValue(entry.kind, settings);
+                const value = entry.kind === "external" ? [entry.item.value, "›"].filter(Boolean).join(" ") : settingValue(entry.kind, settings);
                 const stacked = valueColumn + Math.max(Tui.visibleWidth(value), editing?.kind === entry.kind ? 8 : 0) > w;
                 const column = stacked ? Math.min(4, Math.max(0, w - 1)) : valueColumn;
                 const valueText = editing?.kind === entry.kind
@@ -367,17 +378,17 @@ export function createSubagentSettingsPage(theme, handlers, requestRender, close
                 if (active)
                     selectedEnd = body.length;
             }
-            const selected = rows[row].kind;
-            const hint = shortcuts(selected, editing !== undefined, rows === skillModeRows);
+            const selected = rows[row];
+            const hint = (pane && !editing && rows === mainRows ? "←/→ tab · " : "") + shortcuts(selected.kind, editing !== undefined, rows === skillModeRows);
             const wrap = (text, color) => Tui.wrapTextWithAnsi(text, Math.max(1, w - 2)).map(line => "  " + theme.fg(color, line));
-            const help = wrap(description(selected, settings), "text");
+            const help = wrap(selected.kind === "external" ? selected.item.description ?? "" : description(selected.kind, settings), "text");
             const feedback = [
                 ...(settings.timingError ? wrap(settings.timingError, "error") : []),
                 ...(settings.skillsError ? wrap(`Config error: ${settings.skillsError}`, "error") : []),
                 ...(message ? wrap(message, error ? "error" : "muted") : []),
             ];
             const title = theme.bold(theme.fg("text", "Subagent settings"));
-            const header = height >= 6 ? [title, ""] : [];
+            const header = !pane && height >= 6 ? [title, ""] : [];
             // Reserve space for the focused control and validation before its help or shortcuts.
             const footerRoom = Math.max(0, height - header.length - (selectedEnd - selectedStart));
             const status = feedback.slice(0, footerRoom);
@@ -386,13 +397,7 @@ export function createSubagentSettingsPage(theme, handlers, requestRender, close
             const budget = footerRoom - status.length;
             const visibleHelp = footer.length + 1 <= budget ? ["", ...footer]
                 : editing ? hints.slice(0, budget) : help.slice(0, Math.min(budget, 2));
-            const room = Math.max(1, height - header.length - visibleHelp.length - status.length);
-            viewportStart = Math.max(0, Math.min(viewportStart, body.length - room));
-            if (selectedEnd > viewportStart + room)
-                viewportStart = selectedEnd - room;
-            if (selectedStart < viewportStart)
-                viewportStart = selectedStart;
-            return [...header, ...body.slice(viewportStart, viewportStart + room), ...visibleHelp, ...status]
+            return settingsViewport(height, header, body, selectedStart, selectedEnd, [...visibleHelp, ...status])
                 .map(line => Tui.truncateToWidth(line, w, ""));
         },
     };

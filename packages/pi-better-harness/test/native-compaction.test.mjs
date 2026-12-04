@@ -115,8 +115,7 @@ test("interrupted compaction leaves the journal intact and committed output surv
   const server = await provider(t);
   const open = await fixture(t, server.baseUrl, "gpt-test", "fixture");
   let pi = await open();
-  assert.equal(pi.toggle, "Off");
-  assert.equal((await pi.send({ toggle: "On" })).toggle, "On");
+  assert.equal(pi.toggle, "On");
   await pi.send({ prompt: first });
   await pi.send({ prompt: recent });
   const before = await readFile(pi.file, "utf8");
@@ -155,7 +154,6 @@ test("Pi's automatic threshold uses native compaction and unsupported routes fal
   const server = await provider(t);
   const open = await fixture(t, server.baseUrl, "gpt-test", "fixture", 12_000);
   const pi = await open("", true);
-  await pi.send({ toggle: "On" });
   await pi.send({ prompt: first });
   server.inputs = 11_500;
   await pi.send({ prompt: recent });
@@ -171,7 +169,6 @@ test("a partial trigger stream cannot replace history, and another model reads t
   const server = await provider(t);
   const open = await fixture(t, server.baseUrl, "gpt-test", "fixture");
   let pi = await open();
-  await pi.send({ toggle: "On" });
   await pi.send({ prompt: first });
   await pi.send({ prompt: recent });
   server.mode = "truncated";
@@ -184,7 +181,6 @@ test("a partial trigger stream cannot replace history, and another model reads t
   await pi.stop();
   const other = await fixture(t, server.baseUrl, "another-model", "fixture");
   pi = await other(file);
-  await pi.send({ toggle: "On" });
   await pi.send({ prompt: "What did we decide?" });
   const input = JSON.stringify(server.requests.at(-1).body.input);
   assert.match(input, /SAPPHIRE/);
@@ -201,7 +197,6 @@ test("live GPT follow-ups each reuse more than 95% of input tokens across a rest
   const model = process.env.PI_NATIVE_COMPACTION_MODEL || "gpt-6.2-sol";
   const open = await fixture(t, process.env.OPENAI_BASE_URL || "https://api.openai.com/v1", model, "$OPENAI_API_KEY", 128_000, true);
   let pi = await open();
-  await pi.send({ toggle: "On" });
   await pi.send({ prompt: "The release codename is SAPPHIRE. Remember it. Reply only OK." });
   // Exercise the default Pi keepRecentTokens window with a synthetic release inventory.
   const records = Array.from({ length: 2048 }, (_, i) => `Record ${i}: revision ${(i * 17) % 199}, owner team ${i % 13}, batch ${i % 31}.`);

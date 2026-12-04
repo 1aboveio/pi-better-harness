@@ -20,9 +20,8 @@ async function firstAction(prompt, candidate) {
   const args = ["--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files",
     "--no-mcp", "--no-session", "--no-builtin-tools", "--no-approve", "--model", model, "--thinking", "high",
     "-e", path("./fixtures/codex-model-action-probe.mjs")];
-  if (candidate) args.push("-e", path("../packages/pi-better-harness/extensions/codex-model-prompt/index.ts"));
   args.push("--mode", "json", "--print", prompt);
-  const child = spawn("pi", args, { cwd: dir, stdio: ["ignore", "pipe", "inherit"], timeout: 120000 });
+  const child = spawn("pi", args, { cwd: dir, env: { ...process.env, PI_CODEX_PROBE_TEMPLATE: candidate ? "on" : "off" }, stdio: ["ignore", "pipe", "inherit"], timeout: 120000 });
   const exit = new Promise((resolve, reject) => {
     child.once("error", reject);
     child.once("close", resolve);
