@@ -56,7 +56,15 @@ public static class ProbeBatchLogon {
     Grant "$root\runtime" $sid '(OI)(CI)RX'
     Grant "$root\run" $sid '(OI)(CI)M'
     Grant "$root\work" $sid '(OI)(CI)(RX,W)'
-    Grant "$root\work" 'S-1-5-21-19-23-29-31' '(OI)(CI)(RX,W)'
+    $ruleSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-19-23-29-31')
+    $workAcl = [IO.Directory]::GetAccessControl("$root\work")
+    $workAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $ruleSid, [Security.AccessControl.FileSystemRights]'ReadAndExecute,Write',
+        [Security.AccessControl.InheritanceFlags]'ObjectInherit,ContainerInherit',
+        [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow))
+    [IO.Directory]::SetAccessControl("$root\work",$workAcl)
+    $applied = [IO.Directory]::GetAccessControl("$root\work").GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])
+    if (!($applied | Where-Object { $_.IdentityReference.Value -eq $ruleSid.Value })) { throw 'Missing workspace SID grant' }
     # Represent a sibling tree with a pre-existing ordinary Users grant.
     Grant "$root\outside" 'S-1-5-32-545' '(OI)(CI)M'
     Grant "$root\shared" 'S-1-1-0' '(OI)(CI)M'
