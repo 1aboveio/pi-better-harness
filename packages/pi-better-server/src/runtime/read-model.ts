@@ -96,7 +96,7 @@ export class WorkReadModel {
     assignmentChanges?: Map<string, string>; assignmentGeneration: string;
   };
   private healthRevision = "";
-  private details = new Map<string, { revision: string; value: WorkDetail }>();
+  private details = new Map<string, { revision: string; value: WorkDetail | null }>();
   private watchers = new Map<string, FSWatcher>();
   private rootParents = new Map<string, { path: string; identity: string; watcher: FSWatcher }>();
   private rootWatchIdentities = new Map<string, string>();
@@ -1206,10 +1206,11 @@ export class WorkReadModel {
     if (signature() !== expectedLog) return undefined;
     const value = { parsed: parseRun(id, { logPath }), transcript: readRunTranscript(id, { logPath }) };
     if (signature() !== expectedLog) return undefined;
-    if (Buffer.byteLength(JSON.stringify(value)) > 3 * 1024 * 1024) throw new Error("state-degraded: detail exceeds the bounded snapshot allowance");
-    this.details.set(id, { revision: expectedLog, value });
+    // Cache oversized logs by revision so a subscription can recover on the next edit.
+    const bounded = Buffer.byteLength(JSON.stringify(value)) > 3 * 1024 * 1024 ? null : value;
+    this.details.set(id, { revision: expectedLog, value: bounded });
     if (this.details.size > 16) this.details.delete(this.details.keys().next().value!);
-    return value;
+    return bounded;
   }
 
   snapshot(scope: WorkScope = {}, published = false): WorkSnapshot {
@@ -1284,6 +1285,9 @@ export class WorkReadModel {
       activity: { active }, nextDeadline: deadlines.length ? Math.min(...deadlines) : null };
     if (scope.detail && scope.id && snapshot.rows.length) {
       const detail = this.indexedDetail(scope.id);
+      if (detail === null) {
+        return { ...snapshot, status: "degraded", reason: "state-degraded: detail exceeds the bounded snapshot allowance" };
+      }
       if (detail === undefined) {
         // The shared log watcher advances this run's revision. Exact-ID reads
         // already retry an empty rebuilding snapshot and subscriptions stay attached.

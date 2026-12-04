@@ -351,6 +351,10 @@ export function stopWorkObservation() {
     pendingDetails.clear();
     backoff = 100;
 }
+function detailRow(value) {
+    const row = value.rows[0];
+    return value.status === "degraded" ? { ...row, observationError: value.reason } : row;
+}
 /** The runtime allows one subscription per socket. Only the open detail uses a second socket. */
 export function observeWorkDetail(id, changed) {
     selectedDetail?.stop();
@@ -385,11 +389,23 @@ export function observeWorkDetail(id, changed) {
                     disconnected(value?.reason);
                     return;
                 }
-                view.row = value.status === "degraded" ? { observationError: value.reason } : value.rows[0];
+                view.row = detailRow(value);
                 delay = 100;
                 changed();
             });
-            await candidate.subscribe({ id, detail: true, limit: 1 });
+            try {
+                await candidate.subscribe({ id, detail: true, limit: 1 });
+            }
+            catch (error) {
+                if (connection !== candidate || selectedDetail !== view)
+                    return;
+                if (candidate.closed || /runtime-(?:unavailable|timeout|overloaded|unhealthy)/.test(String(error)))
+                    throw error;
+                connection = undefined;
+                candidate.close();
+                view.row = { ...view.row, observationError: String(error) };
+                changed();
+            }
         }
         catch (error) {
             disconnected(error);
@@ -422,7 +438,7 @@ export function requestWorkDetail(id) {
     void query({ id, detail: true, limit: 1 }).then(value => {
         if (current !== generation)
             return;
-        details.set(id, { seq, instanceId, row: value.rows[0] });
+        details.set(id, { seq, instanceId, row: detailRow(value) });
         if (details.size > 16)
             details.delete(details.keys().next().value);
     }).catch(error => {

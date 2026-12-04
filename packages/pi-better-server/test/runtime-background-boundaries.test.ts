@@ -114,7 +114,7 @@ test("Background fences replaced or removed coordinator connections", () => {
   } finally { observation.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-for (const unrelated of [1, 16]) test(`one task change with ${unrelated} unrelated workspaces skips alias resolution`, async () => {
+for (const unrelated of [1, 16]) test(`one task change with ${unrelated} unrelated workspaces skips alias resolution`, async t => {
   const root = mkdtempSync("/tmp/background-alias-");
   const writer = openStore({ path: join(root, "operation-coordinator.sqlite") });
   const observation = new BackgroundObservation(root);
@@ -125,9 +125,11 @@ for (const unrelated of [1, 16]) test(`one task change with ${unrelated} unrelat
     observation.read(healthy);
     observation.retain(healthy);
     observation.retain(broken);
+    observation.retain({ ...healthy, sessionId: "shared-directory" });
     for (let i = 0; i < unrelated; i++) {
       const cwd = join(root, String(i)); mkdirSync(cwd);
       observation.read({ cwd, sessionId: String(i) });
+      observation.retain({ cwd, sessionId: String(i) });
     }
     unlinkSync(alias); symlinkSync(alias, alias);
     const owner = { kind: "parent-session", workspace: healthy.cwd, sessionId: healthy.sessionId };
@@ -136,13 +138,16 @@ for (const unrelated of [1, 16]) test(`one task change with ${unrelated} unrelat
     observation.refresh({ pollLegacy: false });
     assert.equal(observation.metrics.workspaceResolutions, before);
     observation.refresh({ pollLegacy: true });
-    assert.equal(observation.metrics.workspaceResolutions - before, 2, "only retained workspace bindings are polled");
-    assert.match(observation.workspaceIssue(broken, true) ?? "", /ELOOP/);
+    assert.equal(observation.metrics.workspaceResolutions - before, 2, "at most two asynchronous resolutions start together");
+    observation.refresh({ pollLegacy: true });
+    assert.equal(observation.metrics.workspaceResolutions - before, 2, "the next tick cannot overlap a pending pass");
+    await t.waitFor(() => assert.match(observation.workspaceIssue(broken, true) ?? "", /ELOOP/));
+    await t.waitFor(() => assert.equal(observation.metrics.workspaceResolutions - before, unrelated + 2));
     assert.equal(observation.status, "ready");
     assert.ok(observation.read(healthy).some(row => row.operationId === "one"));
     unlinkSync(alias); symlinkSync(healthy.cwd, alias);
     observation.refresh();
-    assert.equal(observation.workspaceIssue(broken, true), undefined);
+    await t.waitFor(() => { observation.refresh(); assert.equal(observation.workspaceIssue(broken, true), undefined); });
   } finally { await observation.close(); writer.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

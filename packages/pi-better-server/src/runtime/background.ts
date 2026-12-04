@@ -1,5 +1,6 @@
 import { processMatchesStart } from "../daemon-owner.ts";
 import { createRequire } from "node:module";
+import { realpath } from "node:fs/promises";
 import { readFileSync, realpathSync, statSync, mkdirSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -18,6 +19,11 @@ import { AssignmentInbox } from "./domain/assignment-inbox.mjs";
 
 type LegacyActivity = { rows: any[]; deadline: number | null; signature: string; index: string };
 type BackgroundOrigin = { cwd: string; sessionId?: string };
+type WorkspaceTarget = { path: string; issue?: string };
+function unresolvedWorkspace(cwd: string, error: unknown): WorkspaceTarget {
+  return ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")
+    ? { path: cwd } : { path: cwd, issue: String(error) };
+}
 type BackgroundScope = { origin: BackgroundOrigin; durableWorkspace: string; durableKey: string; workspaceIssue?: string; bindingDirty?: boolean; rows: any[]; references: number;
   version: number; signature: string; local?: LegacyActivity; workspace?: LegacyActivity; legacyDeadline: number | null; recentDeadline?: number; recentDirty?: boolean; legacyDirty?: boolean;
   pending: any[]; pendingRevision?: number; recent: any[]; recentRevision?: number };
@@ -70,6 +76,8 @@ export class BackgroundObservation {
   private allRequested = false;
   private history?: BackgroundHistory;
   private legacy = new Map<string, BackgroundScope>();
+  private pollingWorkspaces = false;
+  private resolvedWorkspaces = new WeakMap<BackgroundScope, WorkspaceTarget>();
   private retainedParentKeys?: Set<string>;
   private legacyIndexState?: { roots: string; missing: Set<string> };
   private recentRevision?: number;
@@ -368,17 +376,13 @@ export class BackgroundObservation {
       const scan = this.legacy.size && (pollLegacy || this.status !== "ready") ? beginOriginIndexScan(this.legacyIndexState) : undefined;
       const origins = new Map<string, LegacyActivity>();
       let changed = changedParents.size > 0 || this.status !== "ready";
-      const resolved = new Map<string, ReturnType<typeof this.resolveWorkspace>>();
+      if (pollLegacy) void this.pollWorkspaces();
       for (const [key, retained] of this.legacy) {
         let entry = retained;
-        if (pollLegacy && entry.references > 0) {
-          const cwd = entry.origin.cwd;
-          const target = resolved.get(cwd) ?? this.resolveWorkspace(cwd);
-          resolved.set(cwd, target);
-          if (target.path !== entry.durableWorkspace || target.issue !== entry.workspaceIssue) {
-            saveScope(key, entry);
-            entry = this.replaceWorkspace(key, entry.origin, target, entry.references);
-          }
+        const target = entry.references && this.resolvedWorkspaces.get(entry);
+        if (target) {
+          saveScope(key, entry);
+          entry = this.replaceWorkspace(key, entry.origin, target, entry.references);
         }
         if (entry.bindingDirty) {
           saveScope(key, entry);
@@ -657,13 +661,41 @@ export class BackgroundObservation {
     entry.legacyDeadline = Number.isFinite(deadline) ? deadline : null;
   }
   // Legacy registry keys retain the session's spelling. Managed owners use the physical workspace.
-  private resolveWorkspace(cwd: string): {path: string; issue?: string} {
+  private async pollWorkspaces() {
+    if (this.pollingWorkspaces) return;
+    this.pollingWorkspaces = true;
+    try {
+      const retained = new Map<string, BackgroundScope[]>();
+      for (const entry of this.legacy.values()) {
+        if (!entry.references) continue;
+        const group = retained.get(entry.origin.cwd);
+        if (group) group.push(entry);
+        else retained.set(entry.origin.cwd, [entry]);
+      }
+      const remaining = retained.entries();
+      const poll = async () => {
+        for (const [cwd, entries] of remaining) {
+          if (this.closed) return;
+          this.metrics.workspaceResolutions++;
+          let target: WorkspaceTarget;
+          try { target = { path: await realpath(cwd) }; }
+          catch (error) { target = unresolvedWorkspace(cwd, error); }
+          if (this.closed) return;
+          for (const entry of entries) {
+            if (!entry.references || (target.path === entry.durableWorkspace && target.issue === entry.workspaceIssue)) continue;
+            if (this.legacy.get(JSON.stringify([cwd, entry.origin.sessionId])) !== entry) continue;
+            this.resolvedWorkspaces.set(entry, target);
+            this.schedule();
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(2, retained.size) }, poll));
+    } finally { this.pollingWorkspaces = false; }
+  }
+  private resolveWorkspace(cwd: string): WorkspaceTarget {
     this.metrics.workspaceResolutions++;
     try { return {path: realpathSync(cwd)}; }
-    catch (error) {
-      if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return {path: cwd};
-      return {path: cwd, issue: String(error)};
-    }
+    catch (error) { return unresolvedWorkspace(cwd, error); }
   }
   private replaceWorkspace(key: string, origin: BackgroundOrigin, target: {path: string; issue?: string}, references: number) {
     this.retainedParentKeys = undefined;
@@ -678,6 +710,7 @@ export class BackgroundObservation {
     const key = JSON.stringify([scope.cwd, scope.sessionId]);
     let entry = this.legacy.get(key);
     if (!entry || verify) {
+      if (entry) this.resolvedWorkspaces.delete(entry);
       const target = this.resolveWorkspace(scope.cwd);
       if (!entry || target.path !== entry.durableWorkspace || target.issue !== entry.workspaceIssue) {
         if (!entry && this.legacy.size >= 128) {
