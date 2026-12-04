@@ -159,7 +159,10 @@ function observationClient(pi, scope) {
                 return client;
             };
             return connect();
-        })();
+        })().catch(error => {
+            checkOpen();
+            throw error;
+        });
         clients.set(pi, pending);
         pending.catch(() => { if (clients.get(pi) === pending)
             clients.delete(pi); });
