@@ -87,6 +87,6 @@ export function waitForCatalogSetup<T>(pending: Promise<T>, signal?: AbortSignal
 
 async function ensureCatalogRuntime(agentDir: string, serverDir?: string, timeoutMs?: number, signal?: AbortSignal): Promise<void> {
     const path = "./runtime-client/src/runtime/client.mjs";
-    const { ensureRuntime } = await import(path);
-    await ensureRuntime({ agentDir, serverDir, timeoutMs, signal });
+    const { ensureRuntimeInBackground } = await import(path);
+    await ensureRuntimeInBackground({ agentDir, serverDir, timeoutMs, signal });
 }

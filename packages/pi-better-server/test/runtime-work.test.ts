@@ -230,6 +230,11 @@ test("one real daemon shares unchanged scope observations across 1, 5 and 10 soc
       assert.equal(detail.status, "completed");
       assert.match(detail.evidence.text, /done/);
       assert.equal(detail.metadata.find((item: any) => item.label === "revision").value, result.details.assignment.revision);
+      appendFileSync(join(runs, "sa_shared_0", "output.log"), JSON.stringify({
+        type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "transcript-only update" }] },
+      }) + "\n");
+      await t.waitFor(() => assert.match(hooks.renderDetail("sa_shared_0").detail.evidence.text, /transcript-only update/),
+        { timeout: 5000 });
       const registryPath = new URL("../../pi-better-subagents/registry.ts", import.meta.url).href;
       const registryIo = await import(registryPath);
       registryIo.resetRegistryIoMetrics();

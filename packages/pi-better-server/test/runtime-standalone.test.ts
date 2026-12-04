@@ -109,14 +109,22 @@ test("packed standalone packages use one pinned socket runtime, including cached
     const readyActivity=(context=ctx)=>goalActivityWhenReady(provider,context,value=>backgroundGoalObservation(pi,value));
   `;
   const coldScript = entryScript + `
+    const observation=await jiti.import(pathToFileURL(${JSON.stringify(join(dirname(clients[0]!), "../../../work-observation.ts"))}).href);
+    let startupWorkers=0;
+    process.on('worker',()=>startupWorkers++);
     try {
       registerTools(pi); registerBackgroundTasksGoalProvider(pi);
+      observation.configureWorkObservation(process.env.PI_CODING_AGENT_DIR,{cwd:ctx.cwd,sessionId:'parent'},()=>{});
+      observation.warmWorkRuntime();
       const listed=await tools.get('bg_task_list').execute('cold',{},undefined,undefined,ctx);
+      await observation.activateWorkObservation();
+      assert.equal(observation.workObservation()?.status,'ready');
+      assert.equal(startupWorkers,1,'Subagents and Background share one cold-start worker');
       assert.match(listed.content[0].text,/No background tasks found \\(current session\\)/);
       const activity=await readyActivity(); assert.deepEqual(activity.items,[]);
       const foreign=await readyActivity({...ctx,sessionManager:{getSessionId:()=> 'foreign'}}); assert.deepEqual(foreign.items,[]);
       console.log(JSON.stringify({list:listed,activity,foreign}));
-    } finally {closeBackgroundObservation(pi)}
+    } finally {observation.stopWorkObservation();closeBackgroundObservation(pi)}
   `;
   const cold = await execute(process.execPath, ["--input-type=module", "-e", coldScript], workspace, env, t.signal);
   writeFileSync(join(evidence, "cold-background-entry.log"), cold.stdout + cold.stderr);

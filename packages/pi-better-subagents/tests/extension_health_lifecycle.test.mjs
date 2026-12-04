@@ -1608,11 +1608,14 @@ describe("registered tools fail closed on unverifiable ownership (#312)", () => 
             assert.doesNotMatch(legacyText, /LEGACY_EVIDENCE/);
             const ownText = toolText(await h.tools.get("subagent_result").execute("tc", { id: own }, undefined, undefined, sessionless));
             assert.match(ownText, /OWN_SESSIONLESS_EVIDENCE/);
-            const listed = toolText(await h.tools.get("subagent_list").execute("tc", { limit: 100, maxBytes: 4096 }, undefined, undefined, sessionless));
+            const listed = await waitFor(async () => {
+                const text = toolText(await h.tools.get("subagent_list").execute("tc", { limit: 100, maxBytes: 4096 }, undefined, undefined, sessionless));
+                return text.includes(legacy) && text;
+            });
             // List is folder-scoped: the legacy run is discoverable without a
             // session identity, but only as a row. Reading its evidence still
             // needs verified ownership (asserted above).
-            assert.match(listed, new RegExp(legacy));
+            assert.ok(listed, "the folder index publishes the legacy run");
             assert.doesNotMatch(listed, /LEGACY_EVIDENCE/);
             assert.doesNotMatch(listed, /OWN_SESSIONLESS_EVIDENCE/);
         } finally {
@@ -2193,7 +2196,7 @@ describe("#65 — orphaned/lost health callbacks via health ticker", () => {
                 assert.equal(msgs[0].options.deliverAs, "followUp");
                 assert.equal(msgs[0].options.triggerTurn, true);
                 assert.match(msgs[0].message.content, /ATTENTION/i);
-                assert.ok(readMeta(id).lostCallbackSentAt > 0, "marker written only after successful handoff");
+                assert.ok(await waitFor(() => readMeta(id)?.lostCallbackSentAt > 0), "the recipient commits the receipt after successful handoff");
 
                 // Further reload/ticks stay at exactly one.
                 await handlers.get("session_start")({}, ctx);

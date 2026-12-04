@@ -97,6 +97,6 @@ export function waitForCatalogSetup(pending, signal) {
 }
 async function ensureCatalogRuntime(agentDir, serverDir, timeoutMs, signal) {
     const path = "./runtime-client/src/runtime/client.mjs";
-    const { ensureRuntime } = await import(path);
-    await ensureRuntime({ agentDir, serverDir, timeoutMs, signal });
+    const { ensureRuntimeInBackground } = await import(path);
+    await ensureRuntimeInBackground({ agentDir, serverDir, timeoutMs, signal });
 }

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { mkdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { socketPathFor, WorkClient, connectWorkClient } from "./shared-work-client.mjs";
@@ -7,6 +7,7 @@ export const TERMINAL_NAVIGATOR_RETENTION_MS = 30_000;
 let client: WorkClient | undefined;
 let snapshot: any;
 let context: { agentDir: string; origin: { cwd: string; sessionId?: string } } | undefined;
+let transport: Promise<WorkClient> | undefined;
 let connecting: Promise<void> | undefined;
 let collecting: Promise<void> | undefined;
 let collectingClient: WorkClient | undefined;
@@ -138,31 +139,49 @@ async function collect(candidate: WorkClient, current: number) {
     return collecting;
 }
 
-async function connectObservation(current: number) {
-    const saved = context!;
-    const signal = connectionAbort.signal;
-    mkdirSync(saved.agentDir, { recursive: true, mode: 0o700 });
-    saved.agentDir = realpathSync(saved.agentDir);
+async function openTransport(agentDir: string, signal: AbortSignal) {
+    await mkdir(agentDir, { recursive: true, mode: 0o700 });
+    const root = await realpath(agentDir);
+    const readRegistration = async () => JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal }));
+    const ensure = async (serverDir?: string, timeoutMs?: number, startupSignal = signal) => {
+        const path = "./runtime-client/src/runtime/client.mjs";
+        const { ensureRuntimeInBackground } = await import(path);
+        await ensureRuntimeInBackground({ agentDir: root, serverDir, timeoutMs, signal: startupSignal });
+    };
     let registration;
-    try { registration = JSON.parse(readFileSync(join(saved.agentDir, "server-registration-v1.json"), "utf8")); }
+    try { registration = await readRegistration(); }
     catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        const path = "./runtime-client/src/runtime/client.mjs";
-        const { ensureRuntime } = await import(path);
-        await ensureRuntime({ agentDir: saved.agentDir, signal });
-        registration = JSON.parse(readFileSync(join(saved.agentDir, "server-registration-v1.json"), "utf8"));
+        await ensure();
+        registration = await readRegistration();
     }
-    if (current !== generation) return;
-    if (registration.version !== 1 || registration.agentDir !== saved.agentDir) throw new Error("Invalid canonical runtime registration");
-    client?.close();
-    const candidate = await connectWorkClient(socketPathFor(registration.serverDir), saved.agentDir, [], {
-        signal,
-        recover: async ({ timeoutMs, signal }) => {
-            const path = "./runtime-client/src/runtime/client.mjs";
-            const { ensureRuntime } = await import(path);
-            await ensureRuntime({ agentDir: saved.agentDir, serverDir: registration.serverDir, timeoutMs, signal });
-        },
+    if (registration.version !== 1 || registration.agentDir !== root) throw new Error("Invalid canonical runtime registration");
+    return connectWorkClient(socketPathFor(registration.serverDir), root, [], {
+        signal, recover: ({ timeoutMs, signal }) => ensure(registration.serverDir, timeoutMs, signal),
     });
+}
+
+function getTransport() {
+    if (transport) return transport;
+    const pending = openTransport(context!.agentDir, connectionAbort.signal);
+    transport = pending;
+    const forget = () => { if (transport === pending) transport = undefined; };
+    void pending.then(candidate => {
+        if (transport !== pending) { candidate.close(); return; }
+        candidate.onChange(() => { if (candidate.closed) forget(); });
+        if (candidate.closed) forget();
+    }, forget);
+    return pending;
+}
+
+// Fresh sessions warm only the socket. Task tools and Navigator activate the subscription.
+export function warmWorkRuntime() {
+    if (context) void getTransport().catch(() => {});
+}
+
+async function connectObservation(current: number) {
+    const saved = context!;
+    const candidate = await getTransport();
     if (current !== generation) { candidate.close(); return; }
     client = candidate;
     candidate.onChange(() => {
@@ -248,6 +267,9 @@ export function stopWorkObservation() {
     collectionFailures = 0;
     connectionAbort.abort(); connectionAbort = new AbortController();
     if (retry) clearTimeout(retry); retry = undefined;
+    const pending = transport;
+    transport = undefined;
+    void pending?.then(candidate => candidate.close(), () => {});
     client?.close(); client = undefined; snapshot = undefined;
     connecting = undefined; collecting = undefined; collectingClient = undefined; dirty = false;
     details.clear(); pendingDetails.clear(); backoff = 100;
@@ -255,19 +277,23 @@ export function stopWorkObservation() {
 
 export function requestWorkDetail(id: string) {
     const cached = details.get(id);
-    if ((cached?.seq === snapshot?.seq && cached?.instanceId === snapshot?.instanceId) || pendingDetails.has(id) || !client) return cached?.row;
+    const seq = snapshot?.seq;
+    const instanceId = snapshot?.instanceId;
+    if ((cached && cached.seq === seq && cached.instanceId === instanceId) || pendingDetails.has(id) || !client) return cached?.row;
     pendingDetails.add(id);
     const current = generation;
     void query({ id, detail: true, limit: 1 }).then(value => {
         if (current !== generation) return;
-        details.set(id, { seq: value.seq, instanceId: value.instanceId, row: value.rows[0] });
+        details.set(id, { seq, instanceId, row: value.rows[0] });
         if (details.size > 16) details.delete(details.keys().next().value!);
-        refresh();
     }).catch(error => {
         if (current !== generation) return;
         failure = String(error);
-        details.set(id, { seq: snapshot?.seq, instanceId: snapshot?.instanceId, row: { ...cached?.row, observationError: failure } });
+        details.set(id, { seq, instanceId, row: { ...cached?.row, observationError: failure } });
+    }).finally(() => {
+        if (current !== generation) return;
+        pendingDetails.delete(id);
         refresh();
-    }).finally(() => { if (current === generation) pendingDetails.delete(id); });
+    });
     return cached?.row;
 }
