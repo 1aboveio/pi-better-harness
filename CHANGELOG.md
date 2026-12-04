@@ -42,6 +42,12 @@ All notable changes to this project are documented in this file. The format is b
 
 - Use the shared Web prompt settings entry. The Windows tests exercise sandbox admission through registered tools.
 
+## [pi-better-harness@0.67.3] - 2026-12-04
+
+### Fixed
+
+- Play the Todo demo in the Pi gallery or select any of the three animated README previews to watch its full recording.
+
 ## [pi-better-harness@0.67.2] - 2026-12-04
 
 ### Changed
