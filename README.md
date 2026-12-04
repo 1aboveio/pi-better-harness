@@ -3,24 +3,24 @@
 <p align="center">Track each step in <a href="https://pi.dev">Pi</a> and keep using the prompt while tests run or a second Pi reviews your code.</p>
 
 <p align="center">
-  <a href="#core-features">Features</a> ·
+  <a href="#features">Features</a> ·
   <strong><a href="#installation">Install</a></strong> ·
   <a href="docs/extension-comparison.md" title="Compare Pi extensions">Compare</a> ·
   <a href="llms.txt" title="Feature index for agents">For agents</a>
 </p>
 
 <p align="center">
-  <a href="docs/native-pi-comparison.md#standalone-todo-demo">
+  <a href="docs/native-pi-comparison.md#csv-release-check">
     <picture>
-      <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/todo-harness-poster.webp">
-      <img src="docs/images/package-gallery/todo-harness.webp" width="560" alt="Watch the Todo demo. Pi takes a prompt, tracks two steps, runs the tests, and folds eight tool calls.">
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/csv-release-check-poster.webp">
+      <img src="docs/images/package-gallery/csv-release-check.webp" width="1000" alt="Watch Pi track two todos. Tree view shows npm test under the main agent while a subagent reviews CSV quoting.">
     </picture>
   </a>
 </p>
 
-<a name="watch-native-pi-and-harness-side-by-side"></a>
+<a name="watch-native-pi-and-harness-side-by-side"></a><a name="core-features"></a>
 
-## Core features
+## Features
 
 Each recording uses the same CSV exporter project. **Native Pi** is on the left and **Pi Better Harness** is on the right.
 

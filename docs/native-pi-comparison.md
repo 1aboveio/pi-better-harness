@@ -54,9 +54,19 @@ The three 1080p60 comparisons replay the captured terminal screens in Pi’s bui
 
 [Read excerpts from all six sessions](images/package-gallery/compare/session-excerpts.txt) · [Native Pi CLI](https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/packages/coding-agent/README.md) · [Todo setup](../packages/pi-better-harness/docs/usage.md#goal--todo) · [Tool output settings](../packages/pi-better-harness/README.md#minimal-tool-output) · [Subagent tools](../packages/pi-better-subagents/docs/usage.md#tools) · [Background completion](../packages/pi-better-background-tasks/docs/usage.md#completion-callbacks)
 
+## CSV release check
+
+The homepage follows one prompt in Pi 1.7.0 with Harness 0.65.2. The Todo checklist tracks a CSV quoting review and a test run. In **Tree** view, the background `npm test` appears under `main`, alongside a separate row for the reviewer. All three tests pass, and the reviewer finds a missing case for fields containing line breaks.
+
+Around 0:11, the task tree shows the reviewer and the background test running together. Playback speeds up during the waits and slows for the final report. To use the same layout, open `/harness-settings` and choose **Display → Navigator layout → Tree**.
+
+https://github.com/user-attachments/assets/471dac81-d94e-4088-8738-e98c2dd5d682
+
+[Download the 1080p MP4 · 31s](images/package-gallery/csv-release-check.mp4)
+
 ## Standalone Todo demo
 
-The opening demo shows the Harness side of the Todo recording at 1.5× speed.
+This earlier demo shows the Harness side of the Todo comparison at 1.5× speed.
 
 https://github.com/user-attachments/assets/3fa7f73e-262c-4e1e-95af-4fb507dbae96
 
