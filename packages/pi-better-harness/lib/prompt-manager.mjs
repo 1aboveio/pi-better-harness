@@ -69,7 +69,7 @@ export async function managerAction(dir, args, session) {
   }
   if (action === "recommend_fork") return session ? session.run(args) : [];
   if (action === "replay" || action === "evaluate" || action === "fork") {
-    if (!session) throw Error("No Pi session connected. Enable the connection in Prompt manager in Pi.");
+    if (!session) throw Error("No Pi session connected. Open Manage prompts in Pi and connect its session.");
     readRevision(dir, base);
     readRevision(dir, candidate);
     const result = await session.run(args);

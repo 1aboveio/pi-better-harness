@@ -54,6 +54,12 @@ test("Web viewer reads the selected official bytes and contacts only the selecte
   } });
   t.after(() => idle.close());
   const catalog = await api({ action:"codex_template_catalog" });
+  assert.equal(catalog.enabled, false);
+  assert.equal(await api({action:"set_codex_templates", enabled:true}), true);
+  assert.equal((await api({action:"codex_template_catalog"})).enabled, true);
+  assert.equal(JSON.parse(readFileSync(join(dir,"settings.json"))).piBetterHarness.openaiModelInstructionTemplate, true);
+  await assert.rejects(api({action:"set_codex_templates", enabled:"false"}), /boolean/);
+  await api({action:"set_codex_templates", enabled:false});
   const pinnedId = catalog.sessions.find(s => s.name === "Pinned session").id;
   const idleId = catalog.sessions.find(s => s.name === "Idle session").id;
   assert.ok(catalog.releases.some(r => r.tag === snapshot.active && r.models.includes(idB)));
@@ -73,6 +79,11 @@ test("Web viewer reads the selected official bytes and contacts only the selecte
   try {
     await browser("open", origin + "/prompts/templates#" + web.token);
     await browser("wait", "--fn", "!document.querySelector('#template-result').hidden");
+    await browser("check", "#template-enabled");
+    await browser("wait", "--text", "Applies on the next prompt.");
+    assert.equal((await api({action:"codex_template_catalog"})).enabled, true);
+    await browser("reload");
+    await browser("wait", "--fn", "document.querySelector('#template-enabled').checked");
     await browser("select", "#template-model", idB);
     await browser("wait", "--text", models[idB]);
     assert.equal(sha(JSON.parse(await browser("eval", "document.querySelector('#template-text').textContent"))), models[idB]);

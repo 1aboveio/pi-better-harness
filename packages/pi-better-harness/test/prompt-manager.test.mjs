@@ -96,7 +96,7 @@ test("ownership, exact package validation, legacy provenance and upgrade choices
   assert.equal(orderedModules(legacy)[0].enabled,false);
 });
 
-test("settings TUI saves a module without a provider, standalone Web publishes, Pi reloads and TUI rolls back", async t => {
+test("Web saves, publishes and rolls back a revision without a provider, and Pi loads it on reload", async t => {
   const root = await mkdtemp(join(tmpdir(), "pi-manager-"));
   const dir = join(root, "agent");
   const previous = process.env.PI_CODING_AGENT_DIR;
@@ -118,22 +118,6 @@ test("settings TUI saves a module without a provider, standalone Web publishes, 
     modelsPath:join(dir,"models.json"), modelsStorePath:join(dir,"models-store.json") });
   const { session } = await createAgentSession({ agentDir:dir,cwd:root,settingsManager,resourceLoader,modelRuntime:runtime,sessionManager:SessionManager.inMemory(root) });
   t.after(() => session.dispose());
-  const queue = ["Modules","bundled:verification","Turn off","Add module","user:verification","Edit text","Save candidate","Close"];
-  let menuVisits = 0;
-  const errors = [];
-  await session.bindExtensions({ mode:"tui", uiContext: {
-    custom: async () => menuVisits++ === 0 ? "link:prompt-manager" : undefined,
-    select: async (_, items) => {
-      const wanted = queue.shift();
-      if (wanted === "latest") return items[0];
-      if (wanted && !items.includes(wanted)) errors.push("Missing option " + wanted);
-      return wanted;
-    }, input:async () => "verification", editor: async () => "State the pending check first.", confirm: async () => true,
-    notify(message, level) { if (level === "error") errors.push(message); },
-  } });
-  await session.prompt("/harness-settings");
-  assert.deepEqual(errors, []);
-  assert.deepEqual(queue, []);
   const web = await browser(t);
   assert.match(await (await fetch(web.origin)).text(), /Prompt manager/);
   assert.equal((await web.send({action:"state"}, {origin:"http://example.invalid"})).status,403);
@@ -141,7 +125,9 @@ test("settings TUI saves a module without a provider, standalone Web publishes, 
   const state = await web.api({ action:"state" });
   assert.equal(state.active, active);
   assert.equal(state.session, null);
-  const draft = state.records.find(r => r.id !== active).id;
+  const draft = await web.api({action:"save", candidate:active,
+    modules:state.modules.map(row => row.id === "bundled:verification" ? {...row, enabled:false} : row)
+      .concat({id:"user:verification", origin:"user", text:"State the pending check first."})});
   const review = await web.api({ action:"state", candidate:draft });
   assert.equal(review.parent, active);
   assert.match(review.diff, /State the pending check first/);
@@ -154,10 +140,7 @@ test("settings TUI saves a module without a provider, standalone Web publishes, 
   assert.ok(!session.extensionRunner.createContext().getSystemPrompt().includes("State the pending check first."));
   await session.reload();
   assert.ok(session.extensionRunner.createContext().getSystemPrompt().includes("State the pending check first."));
-  queue.push("History and rollback", "latest", "Close");
-  await session.prompt("/harness-settings prompt-manager");
-  assert.deepEqual(queue, []);
-  assert.deepEqual(errors, []);
+  await web.api({action:"rollback", base:draft, candidate:active, confirmed:true});
   assert.deepEqual(await readFile(join(dir,"APPEND_SYSTEM.md")), original);
   assert.deepEqual((await web.api({action:"state"})).history.map(h => h.action), ["manual","rollback"]);
   const modules = review.modules.map(r => r.id === "bundled:verification" ? { ...r, enabled:true } : r)
@@ -165,6 +148,14 @@ test("settings TUI saves a module without a provider, standalone Web publishes, 
   const next = await web.api({action:"save",candidate:draft,modules});
   assert.deepEqual((await web.api({action:"state",candidate:next})).modules, modules);
   assert.ok((await web.api({action:"state",candidate:next})).rendered.includes(modules.find(r => r.id === "bundled:verification").text));
+  await web.api({action:"save_instructions_text", previous:currentInstructions(dir), text:"Custom instructions."});
+  await assert.rejects(web.api({action:"save_instructions_text", previous:"stale", text:"Wrong."}), /changed/);
+  await web.api({action:"set_instructions_enabled", enabled:false});
+  assert.equal(currentInstructions(dir), undefined);
+  await web.api({action:"set_instructions_enabled", enabled:true});
+  assert.equal(currentInstructions(dir), "Custom instructions.");
+  await web.api({action:"clear_instructions_text", previous:"Custom instructions."});
+  assert.deepEqual(await readFile(join(dir,"APPEND_SYSTEM.md")), original);
   for (const [setting, source] of [[{instructionsPrompt:"Override"},"saved prompt"], [{instructionsFile:"custom.md"},"custom file"], [{instructionsFile:false},"off"]]) {
     await writeFile(join(dir,"settings.json"), JSON.stringify({piBetterHarness:setting}));
     await writeFile(join(dir,"custom.md"), "Custom");

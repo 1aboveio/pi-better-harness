@@ -21,14 +21,14 @@ test("Agents and Prompts open the local editors and save scoped model and effort
   const shutdown = () => Promise.all(hooks.listeners("session_shutdown").map(fn => fn()));
   t.after(shutdown);
   registry.refresh();
-  assert.deepEqual(registry.list().map(x => x.id), ["prompt-manager"]);
+  assert.deepEqual(registry.list().map(x => x.id), []);
   process.env.PI_HARNESS_WEB_UI = "1";
   registry.refresh();
   const links = registry.list();
   const urls = [];
   let menu;
   const theme = {fg:(_key, text) => text, bold:text => text, inverse:text => text};
-  const ctx = {cwd:env.cwd, scopedModels:[{model:{provider:"local", id:"reviewer"}}],
+  const ctx = {getSystemPrompt:() => "", cwd:env.cwd, scopedModels:[{model:{provider:"local", id:"reviewer"}}],
     modelRegistry:{getAvailable:() => [{provider:"other", id:"model"}]}, ui:{
       custom:build => new Promise(resolve => { menu = build({}, theme, {}, resolve); }),
       notify:line => urls.push(new URL(line))
@@ -42,7 +42,7 @@ test("Agents and Prompts open the local editors and save scoped model and effort
     await links.find(link => "link:" + link.id === id).open(ctx);
     return urls.at(-1);
   }
-  const prompt = await enter("\x1b[C", "Edit prompt modules");
+  const prompt = await enter("\x1b[C", "Manage prompts");
   assert.equal(prompt.pathname, "/prompts/edit");
   assert.match(await (await fetch(prompt)).text(), /Prompt manager/);
   const api = async (action, fields) => {
@@ -53,6 +53,14 @@ test("Agents and Prompts open the local editors and save scoped model and effort
     if (!response.ok) throw Error(result.error);
     return result.result;
   };
+  assert.ok(!links.some(link => link.id === "prompt-manager"));
+  assert.deepEqual((await api("codex_template_catalog")).connection, {connected:false});
+  await Promise.all([api("set_prompt_connection", {enabled:true}), api("set_prompt_connection", {enabled:true})]);
+  const connected = await api("codex_template_catalog");
+  assert.deepEqual(connected.connection, {connected:true});
+  assert.equal(connected.sessions.length, 1);
+  await api("set_prompt_connection", {enabled:false});
+  assert.deepEqual((await api("codex_template_catalog")).sessions, []);
   await assert.rejects(api("save_personal_defaults", {}), /Open the agent editor/);
   const agents = await enter(undefined, "Edit agent defaults");
   assert.equal(agents.pathname, "/catalog");

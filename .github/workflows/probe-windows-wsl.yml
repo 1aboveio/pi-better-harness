@@ -1,0 +1,19 @@
+name: Windows Server WSL 2 feasibility
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run ordinary-user WSL 2 and Bubblewrap probe
+        shell: powershell
+        run: .\scripts\ci-windows-wsl.ps1
