@@ -113,6 +113,10 @@ jobs:
           tar -xzf "$package_dir/pi-better-server-$version.tgz" -C "$package_dir"
           echo "PI_RUNTIME_SERVER_PACKAGE_DIR=$package_dir/package" >> "$GITHUB_ENV"
 
+      - name: Use the repository homepage as the published Harness README
+        if: inputs.package == 'pi-better-harness'
+        run: cp README.md packages/pi-better-harness/README.md
+
       - name: Prepare and verify the documentation-only Harness tarball
         if: inputs.harness_docs_base != ''
         env:

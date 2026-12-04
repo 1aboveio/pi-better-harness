@@ -358,6 +358,12 @@ manifest for the package being released. When a component package changes, bump
 `pi-better-harness` separately only if the meta package should bundle that new
 component version. Release changed components before releasing the meta package.
 
+The Harness publish workflow copies the repository's root `README.md` into the
+npm package before packing. Edit that file for the GitHub homepage, npm and
+pi.dev. Use absolute links for repository files and images so all three sites
+can open them. The README in `packages/pi-better-harness/` is the detailed guide
+linked from the homepage.
+
 Start from a clean, up-to-date `main` branch:
 
 ```sh
