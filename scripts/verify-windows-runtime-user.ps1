@@ -109,6 +109,7 @@ try {
     }
     $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -PassThru `
         -ArgumentList 'scripts/verify-windows-managed-artifact.mjs','packs' -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+    $null = $child.Handle
     $deadline = (Get-Date).AddMinutes(7)
     while (!$child.HasExited -and !(Test-Path "$exchange/pipe.txt") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
     if (Test-Path "$exchange/pipe.txt") {

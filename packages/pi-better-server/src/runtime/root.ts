@@ -2,7 +2,7 @@ import { lstatSync, linkSync, mkdirSync, readFileSync, realpathSync, unlinkSync,
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { checkWindowsContents, checkWindowsFile, ensureWindowsDirectory } from "./windows-directory.ts";
+import { checkWindowsContents, checkWindowsFile, ensureWindowsDirectory, verifiedWindowsTemp } from "./windows-directory.ts";
 import { socketPathFor } from "./socket.ts";
 
 function ensureDirectory(path: string) {
@@ -23,9 +23,12 @@ export function verifyWindowsRuntimeState({ agentDir, serverDir }: { agentDir: s
   const releaseCache = join(agentDir, "managed-runtime");
   checkWindowsContents(agentDir, releaseCache);
   if (!serverDir.startsWith(agentDir + "\\")) checkWindowsContents(serverDir, releaseCache);
-  ensureWindowsDirectory(tmpdir(), false);
+  // Windows can supply an 8.3 profile name in TEMP. Use the long name from the
+  // verified handle in the daemon and in workers inheriting its environment.
+  const temp = verifiedWindowsTemp(tmpdir());
+  process.env.TEMP = process.env.TMP = temp;
   for (const name of ["pi-better-background-tasks", "pi-better-subagents", "pi-better-subagent-workspaces"]) {
-    const path = join(tmpdir(), name);
+    const path = join(temp, name);
     ensureWindowsDirectory(path);
     checkWindowsContents(path);
   }

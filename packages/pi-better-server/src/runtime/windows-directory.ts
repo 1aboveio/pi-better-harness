@@ -59,7 +59,7 @@ function checkObject(handle: bigint, path: string, ancestor: boolean, directory:
   } finally { os.free(descriptor.readBigUInt64LE()); }
 }
 
-function checkPath(path: string, directory: boolean, create: boolean, code = false) {
+function checkPath(path: string, directory: boolean, create: boolean, code = false, expandShortName = false) {
   const os = api(), root = win32.parse(path).root;
   if (!/^[A-Za-z]:\\$/.test(root) || path === root || win32.normalize(path) !== path || os.driveType(root) !== 3)
     unsafe(path, "expected a canonical path on a local fixed volume");
@@ -75,7 +75,7 @@ function checkPath(path: string, directory: boolean, create: boolean, code = fal
   if (!handle || BigInt.asIntN(64, handle) === -1n) unsafe(root, "cannot open volume root");
   const handles = [handle], descriptor = Buffer.alloc(8);
   try {
-    const fs = Buffer.alloc(64), final = Buffer.alloc((path.length + 8) * 2);
+    const fs = Buffer.alloc(64), final = Buffer.alloc((expandShortName ? 32768 : path.length + 8) * 2);
     const capacity = final.length / 2;
     if (!os.volume(handle, null, 0, null, null, null, fs, 32) || fs.toString("utf16le").split("\0")[0] !== "NTFS")
       unsafe(root, "expected NTFS");
@@ -111,8 +111,10 @@ function checkPath(path: string, directory: boolean, create: boolean, code = fal
     }
     // Catch drive aliases, short names and native/Win32 normalization differences.
     const result = os.finalPath(handles.at(-1), final, capacity, 0);
-    if (!result || result >= capacity || final.toString("utf16le", 0, result * 2).slice(4).toLowerCase() !== path.toLowerCase())
-      unsafe(path, "noncanonical path");
+    if (!result || result >= capacity) unsafe(path, "cannot resolve verified handle");
+    const canonical = final.toString("utf16le", 0, result * 2).slice(4);
+    if (!expandShortName && canonical.toLowerCase() !== path.toLowerCase()) unsafe(path, "noncanonical path");
+    return canonical;
   } finally {
     for (const opened of handles.reverse()) os.close(opened);
     if (descriptor.readBigUInt64LE()) os.free(descriptor.readBigUInt64LE());
@@ -120,6 +122,7 @@ function checkPath(path: string, directory: boolean, create: boolean, code = fal
 }
 
 export function ensureWindowsDirectory(path: string, create = true) { checkPath(path, true, create); }
+export function verifiedWindowsTemp(path: string): string { return checkPath(path, true, false, false, true); }
 export function ensureWindowsCodeDirectory(path: string) { checkPath(path, true, true, true); }
 export function checkWindowsFile(path: string) { checkPath(path, false, false); }
 

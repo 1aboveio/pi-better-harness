@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, s
 import { createRequire } from "node:module";
 import { userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const platform = "win32-x64";
 assert.equal(`${process.platform}-${process.arch}`, platform);
@@ -19,9 +19,7 @@ assert.match(profile.homedir, /Pi (?:Runtime|Product) Test/i);
 const groups = execFileSync("whoami.exe", ["/groups", "/fo", "csv"], { encoding: "utf8" });
 assert.doesNotMatch(groups, /S-1-5-32-544/);
 console.log(`Verifying installed packages as ordinary user ${profile.username} under ${profile.homedir}`);
-const staging = mkdtempSync(join(profile.homedir, "pi Windows runtime "));
-
-try {
+async function verify(staging) {
   // This fixture extracts tarballs by hand. Install the same optional native
   // binding npm supplies to the real Windows clients before invoking staging.
   const packedServer = join(packs, `pi-better-server-${pins["pi-better-server"]}.tgz`);
@@ -100,6 +98,18 @@ try {
   writeFileSync(archive, "damaged");
   await assert.rejects(stageLocalRuntime(cached));
   console.log(`Verified ${runtime.node} ${version}, isolated SDK/server import, concurrent offline reuse, cancellation, junction and cache integrity checks.`);
-} finally {
-  rmSync(staging, { recursive: true, force: true });
+}
+
+if (process.argv[4]) {
+  await verify(process.argv[4]);
+} else {
+  const staging = mkdtempSync(join(profile.homedir, "pi Windows runtime "));
+  try {
+    // Windows holds a loaded .node file until process exit.
+    execFileSync(process.execPath, [fileURLToPath(import.meta.url), packs, resolve(process.argv[3] ?? "exchange"), staging], {
+      stdio: "inherit", windowsHide: true,
+    });
+  } finally {
+    rmSync(staging, { recursive: true, force: true, maxRetries: 5 });
+  }
 }
