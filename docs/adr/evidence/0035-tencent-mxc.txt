@@ -1,0 +1,8 @@
+PiWinTest non-admin; Windows Server 2022 Datacenter 20348.5499
+mxc_ffi.dll SHA256 88909C26C793C7785BED67583202CD5F5D473BC1EB90B7A022F02A63201CAF54
+runtime v24.21.0 x64 MXC 1.1.0 {"isSupported":false,"reason":"No supported Windows containment backend is available; ProcessContainer requires PSEC","availableMethods":[],"uiCapabilities":{"canBlockClipboardRead":true,"canBlockClipboardWrite":true,"canBlockInputInjection":false,"canBlockInputMethodChanges":false,"canBlockExternalUiObjects":true,"canBlockGlobalUiNamespace":true,"canBlockDesktopSwitching":true,"canBlockLogoffOrShutdown":true,"canBlockSystemParameterChanges":true,"canBlockDisplaySettingsChanges":true}}
+probe {"warnings":[],"probes":{"baseContainerApiPresent":false,"nativeCaptureAvailable":false,"guardedCaptureAvailable":false,"bfscfgPresent":false,"bfsCompiledIn":false,"baseContainerSupportsDenyPaths":false,"baseContainerSupportsEnumeratePaths":false,"baseContainerSupportsIngressHostLoopbackAllow":false,"baseContainerSupportsIdentitylessLoopbackProxy":false,"isolationSessionAvailable":false,"hyperlightAvailable":false,"uiCapabilities":{"canBlockClipboardRead":true,"canBlockClipboardWrite":true,"canBlockInputInjection":false,"canBlockInputMethodChanges":false,"canBlockExternalUiObjects":true,"canBlockGlobalUiNamespace":true,"canBlockDesktopSwitching":true,"canBlockLogoffOrShutdown":true,"canBlockSystemParameterChanges":true,"canBlockDisplaySettingsChanges":true}},"error":"Windows ProcessContainer is unavailable: PSEC is not enabled"}
+launch refused MxcError backend_unavailable Windows ProcessContainer is unavailable: PSEC is not enabled
+UNAVAILABLE: PSEC absent, confined controls could not start
+probe exit 22
+Removed per-test temporary directory
