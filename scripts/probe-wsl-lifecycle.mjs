@@ -38,7 +38,7 @@ if (mode === "task") {
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline && !existsSync(join(directory, "stop"))) await delay(100);
 } else if (mode === "owner") {
-  const relay = spawn(operation, rest, { stdio: "ignore" });
+  const relay = spawn(operation, rest, { stdio: "ignore", detached: process.env.PROBE_DETACHED === "yes" });
   writeFileSync(join(directory, "relay"), String(relay.pid));
 } else if (mode === "inspect") {
   // Inspect from the distro's outer PID namespace. Match complete arguments and
@@ -87,14 +87,14 @@ if (mode === "task") {
     }
     assert.ok(input.equals(readFileSync(log)), "redirected file differs");
     console.log("20 MiB binary stdin/EOF, stdout, log handle and exit 37 passed.");
-    for (const target of ["relay", "owner"]) {
+    for (const target of ["relay", "owner", "detached-owner"]) {
       const owner = spawn(process.execPath, [self, "owner", root, wsl, ...node, "launcher", linux, "task"],
-        { stdio: "ignore" });
+        { stdio: "ignore", env: { ...process.env, PROBE_DETACHED: target === "detached-owner" ? "yes" : "no" } });
       try {
         const deadline = Date.now() + 15000;
         while (!existsSync(join(root, "ready")) && Date.now() < deadline) await delay(100);
         assert.deepEqual(inspect(), ["launcher", "leaf", "task"]);
-        const pid = target === "owner" ? owner.pid : Number(readFileSync(join(root, "relay"), "utf8"));
+        const pid = target === "relay" ? Number(readFileSync(join(root, "relay"), "utf8")) : owner.pid;
         const args = ["/PID", String(pid), "/F"];
         if (target === "relay") args.push("/T");
         run(join(system, "taskkill.exe"), args);
@@ -112,5 +112,5 @@ if (mode === "task") {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-  assert.deepEqual(survivors, { relay: [], owner: [] }, "cross-OS cancellation gate");
+  assert.deepEqual(survivors, { relay: [], owner: [], "detached-owner": [] }, "cross-OS cancellation gate");
 }
