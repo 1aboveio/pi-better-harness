@@ -46,6 +46,9 @@ try {
     icacls.exe $exchange.FullName /grant ("*{0}:(OI)(CI)M" -f $user.SID.Value) | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the test rendezvous.' }
     $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
+    $modules = New-Item -ItemType Directory -Path "$root/node_modules"
+    $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
+    Copy-Item $npm "$($modules.FullName)/npm" -Recurse
     if ($Product) {
         $productArgs = @('scripts/verify-windows-product.mjs','packs')
         if ($CorporateProfile) {
@@ -98,9 +101,6 @@ try {
         Copy-Item "$PSScriptRoot/smoke-subagent-bootstrap.mjs" $scripts.FullName
         Copy-Item "$PSScriptRoot/fixtures/subagent-console.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/package.json" "$root/packages/pi-better-server"
-        $modules = New-Item -ItemType Directory -Path "$root/node_modules"
-        $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
-        Copy-Item $npm "$($modules.FullName)/npm" -Recurse
         $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
             -ArgumentList $productArgs -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
         if ($child.ExitCode -ne 0) { throw "Installed Windows public tools exited $($child.ExitCode)." }

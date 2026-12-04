@@ -37,6 +37,9 @@ jobs:
           npm.cmd pack --silent --pack-destination runtime-packs -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs -Product -CorporateProfile
+      - name: Verify packaged staging, concurrent reuse and cross-user IPC
+        shell: powershell
+        run: .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs
   # Selects the lanes a change has to prove. Every job below still runs so the
   # required check names keep reporting; only the expensive work is conditional.
   changes:

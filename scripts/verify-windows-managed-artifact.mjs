@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { userInfo } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const platform = "win32-x64";
@@ -22,6 +22,14 @@ console.log(`Verifying installed packages as ordinary user ${profile.username} u
 const staging = mkdtempSync(join(profile.homedir, "pi Windows runtime "));
 
 try {
+  // This fixture extracts tarballs by hand. Install the same optional native
+  // binding npm supplies to the real Windows clients before invoking staging.
+  const packedServer = join(packs, `pi-better-server-${pins["pi-better-server"]}.tgz`);
+  const serverPackage = JSON.parse(execFileSync("tar.exe", ["-xOf", packedServer, "package/package.json"], { encoding: "utf8" }));
+  const binding = "@koromix/koffi-win32-x64";
+  execFileSync(process.execPath, [join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js"),
+    "install", "--prefix", staging, "--no-save", "--ignore-scripts", "--no-audit", "--no-fund",
+    binding + "@" + serverPackage.optionalDependencies[binding]], { stdio: "inherit", windowsHide: true });
   const modules = join(staging, "node_modules");
   for (const name of ["pi-better-server", ...consumers]) {
     const target = join(modules, name);
