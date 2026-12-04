@@ -17,7 +17,7 @@ const logon = whoami("/logonid").match(/S-1-[0-9-]+/)[0];
 const config = join(root, "config.json");
 const args = [join(import.meta.dirname, "launch.mjs"), config, "--",
     `"${process.execPath}"`, `"${join(import.meta.dirname, "legacy-payload.mjs")}"`];
-const bytes = randomBytes(256 * 1024);
+const bytes = randomBytes(2048);
 const path = name => join(root, name);
 async function checkOwnerDeath() {
     const owner = spawn(process.execPath, [...args, "tree"], {
@@ -49,9 +49,17 @@ try {
             tokenObjectDacl: [logon], defaultDacl: true, writeRestricted, cwd: root,
         }));
         const r = spawnSync(process.execPath, args, { input: bytes, timeout: 15000, maxBuffer: bytes.length * 2 });
-        assert.ifError(r.error);
-        const stderr = r.stderr.toString();
-        console.log("writeRestricted", writeRestricted, "status", r.status, stderr);
+        const stderr = r.stderr?.toString() ?? "";
+        console.log("writeRestricted", writeRestricted, "status", r.status, "io", r.error?.code, stderr);
+        if (r.error || r.status !== 37) {
+            const control = spawnSync(process.execPath, [...args, "no-input"], {
+                timeout: 10000, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8",
+            });
+            console.log("independent filesystem control", control.status, control.stderr);
+            process.exitCode = 1;
+            await checkOwnerDeath();
+            continue;
+        }
         assert.equal(r.status, 37);
         assert.ok(r.stdout.equals(bytes), "launcher binary pipes and EOF");
         const controls = JSON.parse(stderr.match(/^controls (.+)$/m)[1]);

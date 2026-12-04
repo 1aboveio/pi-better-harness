@@ -10,7 +10,7 @@ if (process.argv[2] === "tree") {
     const attempt = op => {
         try { op(); return "ok"; } catch (e) { return e.code; }
     };
-    const bytes = await buffer(process.stdin);
+    const bytes = process.argv[2] === "no-input" ? Buffer.alloc(0) : await buffer(process.stdin);
     const nested = spawnSync(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], {
         input: bytes, timeout: 5000, maxBuffer: bytes.length * 2,
     });
