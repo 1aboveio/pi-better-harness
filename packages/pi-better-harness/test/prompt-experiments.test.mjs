@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
+import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -51,8 +52,14 @@ async function fixture(t, respond, sharedDir) {
   const ctx = { cwd, hasUI: true, model, ui: { confirm: async () => true, notify() {} },
     getSystemPrompt: () => system.content, modelRegistry: { find: () => model, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test" }) } };
   const tools = new Map(), commands = new Map(), events = new Map();
-  const open = () => register({ registerTool: tool => tools.set(tool.name, tool), registerCommand: (name, cmd) => commands.set(name, cmd),
+  const links = new Map();
+  const open = () => {
+    const bus = new EventEmitter();
+    bus.on("harness-settings:register", link => links.set(link.id, link));
+    register({ events:bus, registerTool: tool => tools.set(tool.name, tool), registerCommand: (name, cmd) => commands.set(name, cmd),
     on: (name, handler) => events.set(name, handler) });
+    bus.emit("harness-settings:request");
+  };
   open();
   const call = async (name, args, signal) => (await tools.get("prompt_" + name).execute("id", args, signal, undefined, ctx)).details;
   const command = (name, arg = "") => commands.get("prompt-" + name).handler(arg, ctx);
@@ -60,7 +67,18 @@ async function fixture(t, respond, sharedDir) {
   const request = messages => event("before_provider_request", { payload: { stream: true, model: "local", messages: [system, ...messages] } });
   const reference = () => event("message_end", { message: { ...text([{ type: "text", text: "Original answer" }]), stopReason: "stop" } });
   const { id: candidate } = await call("edit", { base: active, module: "user:communication", text: edited });
-  return { dir, cwd, calls, ctx, active, candidate, open, event, call, command, request, reference };
+  async function connect() {
+    let url;
+    const notify = ctx.ui.notify;
+    ctx.ui.notify = message => { url = new URL(message); };
+    try { await links.get("prompts-web").open(ctx); } finally { ctx.ui.notify = notify; }
+    assert.equal(url.pathname, "/prompts/edit");
+    const response = await fetch(url.origin + "/api", {method:"POST",
+      headers:{origin:url.origin, "content-type":"application/json", authorization:"Bearer " + url.hash.slice(1)},
+      body:JSON.stringify({action:"set_prompt_connection", enabled:true})});
+    assert.deepEqual(await response.json(), {result:{connected:true}});
+  }
+  return { dir, cwd, calls, commands, connect, ctx, active, candidate, open, event, call, command, request, reference };
 }
 
 test("paired tool and task replay retain traces, restore dirty input and run independent checks", async t => {
@@ -135,22 +153,18 @@ test("cancellation preserves the partial tool trace", async () => {
   assert.equal(result.trace.at(-1).content, "recorded result");
 });
 
-test("the default Prompt manager hides browser actions and neither web listener can start", async t => {
+test("the terminal manager is removed and disabled web listeners cannot start", async t => {
   const env = { ...process.env };
   delete env.PI_HARNESS_WEB_UI;
   t.mock.property(process, "env", env);
   const f = await fixture(t, () => "unused");
-  let actions;
-  f.ctx.ui.select = async (_, items) => { actions = items; return "Close"; };
-  await f.command("manager");
-  assert.ok(actions.includes("Modules"));
-  assert.ok(!actions.some(action => action.includes("browser")));
+  assert.equal(f.commands.has("prompt-manager"), false);
   await assert.rejects(startPromptWeb(f.dir), /PI_HARNESS_WEB_UI=1/);
   await assert.rejects(shareSession(f.dir, "fixture", {}), /PI_HARNESS_WEB_UI=1/);
 });
 
 test("Web evaluates a recommended set of complete sessions against their predeclared file checks", async t => {
-  t.mock.property(process, "env", { ...process.env, PI_HARNESS_WEB_UI: "1" });
+  t.mock.property(process, "env", { ...process.env, PI_HARNESS_WEB_UI: "1", BROWSER: "none" });
   const sessions = [];
   for (const [name, expected] of [["status","pending"],["handoff","reviewed"],["external","published"]]) {
     const f = await fixture(t, body => {
@@ -171,8 +185,7 @@ test("Web evaluates a recommended set of complete sessions against their predecl
     const spec = {turns:2,independentTurns:[2],required:["result.txt"],checks:[{path:"result.txt",equals:expected}]};
     await writeFile(join(f.cwd,"acceptance.json"),JSON.stringify(spec));
     await f.command("task-capture","acceptance.json");
-    const queue = ["Connect browser","Close"]; f.ctx.ui.select = async()=>queue.shift();
-    await f.command("manager");
+    await f.connect();
     const initial = user("Review the " + name + " decision.");
     const next = user("Actually, update the " + name + " record.");
     branch.push({type:"message",id:"decision-"+name,message:initial});
@@ -258,8 +271,8 @@ test("Web evaluates a recommended set of complete sessions against their predecl
   }
 });
 
-test("browser replays a named session capture and TUI evaluates the selected revision; evidence survives restart", async t => {
-  t.mock.property(process, "env", { ...process.env, PI_HARNESS_WEB_UI: "1" });
+test("Web replays a named session capture, evaluates a revision and preserves evidence across restarts", async t => {
+  t.mock.property(process, "env", { ...process.env, PI_HARNESS_WEB_UI: "1", BROWSER: "none" });
   const f = await fixture(t, body => body.messages[0].content.includes(edited) ? "Passed." : "Passed. Deployment pending.");
   const web = await startPromptWeb(f.dir);
   t.after(() => web.close());
@@ -271,40 +284,8 @@ test("browser replays a named session capture and TUI evaluates the selected rev
     if (!res.ok) throw Error(response.error);
     return response.result;
   };
-  const notifications = [];
-  const displays = [];
-  let queue = [];
-  f.ctx.ui.notify = (msg, level) => { if (level === "error") notifications.push(msg); };
-  f.ctx.ui.select = async (title, choices) => {
-    const next = queue.shift();
-    if (next === "candidate") return choices.find(v => v.includes(f.candidate.slice(0,10)));
-    if (next === "first") return choices[0];
-    if (next?.includes("browser")) assert.ok(choices.includes(next));
-    return next;
-  };
-  f.ctx.ui.input = async () => "1";
-  f.ctx.ui.editor = async (_, value) => { displays.push(value); };
-  const originalBrowser = process.env.BROWSER;
-  process.env.BROWSER = "none";
-  try {
-    let address;
-    const notify = f.ctx.ui.notify;
-    f.ctx.ui.notify = (message,level) => {
-      if (message.startsWith("http://")) address = new URL(message);
-      else notify(message,level);
-    };
-    queue = ["Open in browser","Close"];
-    await f.command("manager");
-    assert.equal(address.pathname,"/prompts/edit");
-    assert.equal((await fetch(address)).status,200);
-    assert.deepEqual((await api({action:"state"})).connections,[]);
-    f.ctx.ui.notify = notify;
-  } finally {
-    if (originalBrowser === undefined) delete process.env.BROWSER;
-    else process.env.BROWSER = originalBrowser;
-  }
-  queue = ["Connect browser", "Close"];
-  await f.command("manager");
+  assert.deepEqual((await api({action:"state"})).connections, []);
+  await f.connect();
   const session = (await api({ action:"state" })).connections[0].id;
   const pair = {session,base:f.active,candidate:f.candidate};
   await assert.rejects(api({action:"replay", ...pair}), /Missing pre-answer/);
@@ -392,25 +373,21 @@ test("browser replays a named session capture and TUI evaluates the selected rev
   await assert.rejects(api({action:"fork",...pair,entry:points[1].id,prefixDigest:points[0].prefixDigest}),/prefix is unavailable/);
   await assert.rejects(api({action:"promote",...pair,evidence:toggledEvidence,confirmed:true}),/completed comparison/);
   await api({action:"judge", ...pair, evidence:replay.evidenceId, judgment:"Direct answer."});
-  queue = ["Choose revision","candidate","Evaluate a case suite","first","first","Close"];
-  await f.command("manager");
-  assert.deepEqual(notifications,[]);
-  assert.ok(displays.at(-1).includes("Samples per case: 1"));
+  await api({action:"evaluate", ...pair, suite:"bundled", model:"fixture/local", samples:1});
   const suite = (await api({action:"state", ...pair})).evidence.find(e => e.results);
   assert.equal(suite.results.length,3); assert.equal(suite.model,"fixture/local");
   assert.equal(suite.active,f.active); assert.equal(suite.candidate,f.candidate);
-  f.event("session_shutdown",{}); f.open();
+  await f.event("session_shutdown",{}); f.open();
   await assert.rejects(api({action:"replay", ...pair, caseId}), /disconnected/);
   const state = await api({action:"state", ...pair});
   assert.equal(state.active,f.active); assert.match(state.problem,/disconnected/);
   assert.ok(state.evidence.some(e => e.judgment === "Direct answer."));
-  queue = ["Choose revision","candidate","Evidence","first",undefined,"Close"];
-  await f.command("manager");
-  assert.ok(displays.at(-1).includes(f.candidate));
+  assert.ok(state.evidence.some(entry => entry.candidate === f.candidate && entry.results));
   f.ctx.model.api = "unsupported";
-  queue = ["Choose revision","candidate","Evaluate a case suite","Close"];
-  await f.command("manager");
-  assert.match(notifications.at(-1),/No supported/);
+  await f.connect();
+  t.after(() => f.event("session_shutdown", {}));
+  const [source] = await api({action:"replay_sources"});
+  assert.deepEqual(source.models, []);
 });
 
 test("reviewed case export, portable evaluation, repeated failures and explicit proposal promotion", async t => {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -153,8 +153,7 @@ export function preflightHarnessInstall(local, options = {}) {
   };
 }
 
-export function configureHarnessResources(local, options = {}) {
-  const path = settingsPath(local, options);
+function mutateSettings(path, allowMissing, mutate) {
   const destination = writeDestination(path);
   let release;
   try {
@@ -167,7 +166,34 @@ export function configureHarnessResources(local, options = {}) {
   try {
     // Read inside the lock and replace atomically so concurrent Pi writes are
     // never clobbered by a stale snapshot.
-    const settings = readSettings(path);
+    const settings = readSettings(path, { allowMissing }) ?? {};
+    const result = mutate(settings);
+    temp = join(dirname(destination), `.settings-${randomUUID()}.tmp`);
+    writeFileSync(temp, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    renameSync(temp, destination);
+    return result;
+  } finally {
+    if (temp) rmSync(temp, { force: true });
+    release();
+  }
+}
+
+export function updateHarnessDefault(dir, key, update) {
+  mkdirSync(dir, { recursive: true });
+  return mutateSettings(join(dir, "settings.json"), true, settings => {
+    if (!Object.hasOwn(settings, "piBetterHarness")) settings.piBetterHarness = {};
+    const values = settings.piBetterHarness;
+    if (!values || typeof values !== "object" || Array.isArray(values)) throw Error("Expected piBetterHarness to be an object.");
+    const next = update(values[key]);
+    if (next === undefined) delete values[key];
+    else values[key] = next;
+    return next;
+  });
+}
+
+export function configureHarnessResources(local, options = {}) {
+  const path = settingsPath(local, options);
+  mutateSettings(path, false, settings => {
     const packages = settings.packages ?? [];
     const harness = packages.find((entry) => matchesPackage(entry, HARNESS_PACKAGE));
     if (!harness) throw new Error("Pi did not register pi-better-harness");
@@ -189,12 +215,5 @@ export function configureHarnessResources(local, options = {}) {
       ),
       filteredHarness,
     ];
-
-    temp = join(dirname(destination), `.settings-${randomUUID()}.tmp`);
-    writeFileSync(temp, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-    renameSync(temp, destination);
-  } finally {
-    if (temp) rmSync(temp, { force: true });
-    release();
-  }
+  });
 }
