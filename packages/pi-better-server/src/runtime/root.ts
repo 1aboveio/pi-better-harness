@@ -10,21 +10,17 @@ function ensureDirectory(path: string) {
   else mkdirSync(path, { recursive: true, mode: 0o700 });
 }
 
-/** Existing caches remain authoritative. A new installation with an explicitly
- * registered Windows transport can keep pinned code below the same private root.
- */
-export function runtimeInstallRoot({ agentDir, serverDir }: { agentDir: string; serverDir: string }): string {
-  const legacy = join(agentDir, "managed-runtime");
-  if (process.platform !== "win32" || serverDir.toLowerCase() === join(agentDir, "server").toLowerCase()
-    || lstatSync(legacy, { throwIfNoEntry: false })) return legacy;
-  return join(serverDir, "managed-runtime");
+/** An explicit Windows cache affects only staging. Registration still owns transport and identity. */
+export function runtimeInstallRoot({ agentDir }: { agentDir: string }): string {
+  if (process.platform === "win32" && process.env.PI_SERVER_INSTALL_ROOT) return process.env.PI_SERVER_INSTALL_ROOT;
+  return join(agentDir, "managed-runtime");
 }
 
 /** A cold daemon may recover tasks from all of these roots. The release cache
  * has its own verification immediately before executable reuse.
  */
 export function verifyWindowsRuntimeState({ agentDir, serverDir }: { agentDir: string; serverDir: string }) {
-  const releaseCache = runtimeInstallRoot({ agentDir, serverDir });
+  const releaseCache = join(agentDir, "managed-runtime");
   checkWindowsContents(agentDir, releaseCache);
   if (!serverDir.startsWith(agentDir + "\\")) checkWindowsContents(serverDir, releaseCache);
   ensureWindowsDirectory(tmpdir(), false);

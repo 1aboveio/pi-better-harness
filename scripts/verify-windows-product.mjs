@@ -22,13 +22,16 @@ if (registry) {
 }
 const ancestor = process.argv.includes("--corporate-profile") ? join(homedir, "managed-policy-fixture") : homedir;
 const root = mkdtempSync(join(ancestor, "Windows managed tools "));
-const install = join(root, "npm install");
+const approvedCache = process.argv.includes("--corporate-profile") ? readFileSync("corporate-cache.txt", "utf8") : undefined;
+const packages = approvedCache ? mkdtempSync(join(dirname(approvedCache), "packages-")) : root;
+const install = join(packages, "npm install");
 mkdirSync(install);
 const npm = join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js");
 const local = join(homedir, "AppData/Local"), temp = join(local, "Temp");
 mkdirSync(temp, { recursive: true });
 const env = { ...process.env, USERPROFILE: homedir, LOCALAPPDATA: local, APPDATA: join(homedir, "AppData/Roaming"),
   TEMP: temp, TMP: temp, npm_config_cache: join(local, "npm-cache") };
+if (approvedCache) env.PI_SERVER_INSTALL_ROOT = approvedCache;
 const sdk = ["@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"];
 function npmRun(directory, args) {
   console.log("Running npm", args[0], "in", directory);
@@ -81,12 +84,12 @@ try {
   }
   if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
   verify(install);
-  const reinstall = join(root, "clean reinstall");
+  const reinstall = join(packages, "clean reinstall");
   mkdirSync(reinstall);
   npmRun(reinstall, ["install", ...candidates, ...sdk]);
   verify(reinstall, true);
 
-  const upgrade = join(root, "registry upgrade");
+  const upgrade = join(packages, "registry upgrade");
   mkdirSync(upgrade);
   npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
   npmRun(upgrade, ["install", ...candidates]);
@@ -97,4 +100,5 @@ try {
 } finally {
   // The service releases its logs and SQLite handles after the idle timeout.
   rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 });
+  if (packages !== root) rmSync(packages, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 });
 }

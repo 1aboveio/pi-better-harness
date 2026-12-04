@@ -5,7 +5,7 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { runtimeRoot } from "../src/runtime/root.ts";
-import { checkWindowsContents, ensureWindowsDirectory } from "../src/runtime/windows-directory.ts";
+import { checkWindowsContents, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../src/runtime/windows-directory.ts";
 
 test("private managed state under corporate ancestor ACEs", { skip: process.platform !== "win32" }, () => {
   const ancestor = mkdtempSync(join(userInfo().homedir, "pi-acl-"));
@@ -33,6 +33,7 @@ test("private managed state under corporate ancestor ACEs", { skip: process.plat
   try {
     acl(ancestor, "Write,ReadAndExecute");
     const before = acl(ancestor);
+    assert.throws(() => ensureWindowsCodeDirectory(join(ancestor, "code")), /untrusted Allow access mask/);
     const agent = join(ancestor, "agent");
     const root = runtimeRoot(agent, join(agent, "server"));
     assert.deepEqual(runtimeRoot(agent, join(ancestor, "other-server")), root);

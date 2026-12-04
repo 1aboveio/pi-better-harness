@@ -1,6 +1,6 @@
 # Private managed runtime directories on Windows
 
-The canonical Pi agent directory identifies a session and its service in the hello handshake. Subagents and Background Tasks share its version-1 registration. Keep the registration, admission records, coordinator and SQLite sidecars with that identity. Keep the server socket name, owner records and server database at the registered transport directory. A new Windows installation with a custom transport caches its pinned code, dependencies and staging files below that transport. The default and existing installations keep the cache under the agent directory.
+The canonical Pi agent directory identifies a session and its service in the hello handshake. Subagents and Background Tasks share its version-1 registration. Keep the registration, admission records, coordinator and SQLite sidecars with that identity. Keep the server socket name, owner records and server database at the registered transport directory. The default executable cache remains in the agent directory. Windows clients can select a separate cache with `PI_SERVER_INSTALL_ROOT`.
 
 ## Directory authority
 
@@ -14,7 +14,9 @@ Check the agent and server trees, the temporary worker registries, workspace dir
 
 ## Installation and recovery
 
-Use the default agent directory on a verified volume. For a new Pi identity an operator may provision a private directory outside the profile and set `PI_CODING_AGENT_DIR`. For the same identity an operator may specify `PI_SERVER_DIR` before its first registration. LocalAppData and temporary directories are subject to the same checks. A registered agent keeps its existing transport even if different clients supply different defaults.
+By default code lives in `<agentDir>/managed-runtime`. Node can search its ancestors for package metadata or dependencies. Code staging therefore retains the write restriction from the profile through the cache. For an external cache the restriction applies all the way from the fixed NTFS volume root. Even rights to add siblings are refused on those code ancestors. A redirected LocalAppData path can be selected only when it meets these checks. The operating system's namespace above a normal user profile retains its existing trust assumption.
+
+Set `PI_SERVER_INSTALL_ROOT` to an absolute, dedicated cache location on every client for this user. Retain the same agent directory and registered transport. Drain running work before switching cache locations, install fresh from the pinned package, and keep the old cache for rollback. Existing clients reconnect to a live matching owner. Changing the cache location neither creates another registration nor transfers secrets. `PI_SERVER_DIR` selects transport before the first registration.
 
 For an existing identity, upgrading in place retains results and owner fencing. The first writer publishes the registration atomically. Cache installs serialize per build. A change of agent directory creates a different identity. Changing the environment of a live session is not an in-place migration. To roll back an opt-in installation, drain its work, stop its clients and service, and restore the original package and environment. Retain the original registration and results. Never seed a new root with owner records, activation permits or admission credentials from an unverifiable directory.
 

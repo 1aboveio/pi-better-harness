@@ -1,9 +1,10 @@
 import { lstatSync, readdirSync } from "node:fs";
 import { join, win32 } from "node:path";
+import { userInfo } from "node:os";
 import { sidString, userSid, windowsApi } from "./windows-native.ts";
 
 const trustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-const remediation = "Use a private local NTFS directory. IT can provision PI_CODING_AGENT_DIR for a new agent or PI_SERVER_DIR for its transport.";
+const remediation = "Use a private local NTFS directory. Set PI_SERVER_INSTALL_ROOT for the code cache, PI_SERVER_DIR for a new transport, or PI_CODING_AGENT_DIR for a new agent.";
 function unsafe(path: string, reason: string): never {
   throw new Error(`permission: unsafe directory or file at ${path}: ${reason}. ${remediation}`);
 }
@@ -27,7 +28,7 @@ function loadBindings() {
 let bindings: ReturnType<typeof loadBindings> | undefined;
 const api = () => bindings ??= loadBindings();
 
-function checkObject(handle: bigint, path: string, ancestor: boolean, directory: boolean) {
+function checkObject(handle: bigint, path: string, ancestor: boolean, directory: boolean, codeAncestor = false) {
   const os = api(), info = Buffer.alloc(8);
   if (!os.info(handle, 9 /* FileAttributeTagInfo */, info, info.length)) unsafe(path, "unreadable file attributes");
   const flags = info.readUInt32LE();
@@ -51,16 +52,22 @@ function checkObject(handle: bigint, path: string, ancestor: boolean, directory:
       const mask = os.decode.uint32(ace + 4n);
       // Existing protected children cannot be displaced by grants to add siblings.
       // NTFS permits setting a directory reparse point only while it is empty.
-      const allowed = ancestor ? 0x1201bf : 0; // read, traverse, add, EA, attributes, synchronize
+      // The Node loader also searches code ancestors for dependencies and package metadata.
+      const allowed = codeAncestor ? 0x1200a9 : ancestor ? 0x1201bf : 0;
       if ((mask & ~allowed) !== 0) unsafe(path, `untrusted Allow access mask 0x${mask.toString(16)}`);
     }
   } finally { os.free(descriptor.readBigUInt64LE()); }
 }
 
-function checkPath(path: string, directory: boolean, create: boolean) {
+function checkPath(path: string, directory: boolean, create: boolean, code = false) {
   const os = api(), root = win32.parse(path).root;
   if (!/^[A-Za-z]:\\$/.test(root) || path === root || win32.normalize(path) !== path || os.driveType(root) !== 3)
     unsafe(path, "expected a canonical path on a local fixed volume");
+  // Preserve the original system-managed namespace above the OS profile for
+  // profile installations. External caches must prove code ancestry to the volume.
+  const profile = code ? userInfo().homedir.toLowerCase() : "";
+  const inProfile = path.toLowerCase().startsWith(profile + "\\");
+  const codeAncestor = (component: string) => code && (!inProfile || component.length >= profile.length);
   const names = path.slice(root.length).split("\\");
   if (names.some(name => !name || /[:<>|"?*\x00-\x1f]|[. ]$/.test(name) || /^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³])(?:\.|$)/i.test(name)))
     unsafe(path, "ambiguous Windows path");
@@ -75,7 +82,7 @@ function checkPath(path: string, directory: boolean, create: boolean) {
     const size = os.finalPath(handle, final, capacity, 0);
     if (!size || size >= capacity || final.toString("utf16le", 0, size * 2).slice(4).toLowerCase() !== root.toLowerCase())
       unsafe(root, "redirected drive root");
-    checkObject(handle, root, true, true);
+    checkObject(handle, root, true, true, codeAncestor(root));
     if (create && !os.descriptor(`D:P(A;OICI;FA;;;${userSid()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`, 1, descriptor, null))
       unsafe(path, "cannot prepare private DACL");
     let current = root;
@@ -92,7 +99,7 @@ function checkPath(path: string, directory: boolean, create: boolean) {
       if (status < 0) unsafe(current, `cannot open verified component (NTSTATUS 0x${(status >>> 0).toString(16)})`);
       const child = out.readBigUInt64LE();
       handles.push(child);
-      checkObject(child, current, ancestor, ancestor || directory);
+      checkObject(child, current, ancestor, ancestor || directory, ancestor && codeAncestor(current));
     }
     // A shared ancestor could have been empty when opened. Once its verified
     // child exists and cannot be deleted by peers, NTFS prevents retagging it.
@@ -113,6 +120,7 @@ function checkPath(path: string, directory: boolean, create: boolean) {
 }
 
 export function ensureWindowsDirectory(path: string, create = true) { checkPath(path, true, create); }
+export function ensureWindowsCodeDirectory(path: string) { checkPath(path, true, true, true); }
 export function checkWindowsFile(path: string) { checkPath(path, false, false); }
 
 /** Called on cold admission, inside a verified private directory, before reuse.

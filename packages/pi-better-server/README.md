@@ -32,9 +32,9 @@ Each session's conversation is an ordinary Pi session JSONL in the usual
 
 ### Managed Windows profiles
 
-Run `pi-subagents-runtime-status` as the user who runs Pi. The default agent directory and a fresh cache work below an ancestor that grants a corporate principal permission to create siblings, provided every checked component is secure. A rejection reports its path and access mask or the Windows operation that failed.
+Run `pi-subagents-runtime-status` as the user who runs Pi. A rejection reports the offending path and access mask or Windows operation.
 
-For a **new registration**, set `$env:PI_SERVER_DIR = 'D:\PiPrivate\server'` in PowerShell to use an IT-provisioned local NTFS directory for transport and a new cache. An existing registration continues to reconnect to its recorded service. The agent directory, worker state and temporary directories must also pass verification. See the [Windows directory security decision](../../docs/adr/0034-windows-managed-runtime-directory.md) for ownership requirements, diagnostics and rollback.
+If your profile grants another principal write access, set `$env:PI_SERVER_INSTALL_ROOT = 'D:\PiPrivate\runtime'` to a dedicated cache on an IT-provisioned local NTFS volume. The cache and its code-search ancestors must be protected. Use the same setting for standalone and bundled clients. Keep your existing agent directory and transport registration to reconnect to the same service and results. See the [Windows directory security decision](../../docs/adr/0034-windows-managed-runtime-directory.md) for supported permissions and rollback.
 
 ### Session and daemon lifetime
 

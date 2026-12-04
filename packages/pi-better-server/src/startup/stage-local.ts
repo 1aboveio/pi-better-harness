@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { checkWindowsContents, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
+import { checkWindowsContents, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { digest, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
@@ -39,7 +39,7 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
   const root = resolve(options.installRoot);
   if (!isAbsolute(options.installRoot) || root === parse(root).root || root.toLowerCase().split(sep).includes("node_modules") || /[\0\r\n]/.test(root)) throw new Error("Runtime staging: unsafe install root");
   if (windows) {
-    ensureWindowsDirectory(options.installRoot);
+    ensureWindowsCodeDirectory(options.installRoot);
     ensureWindowsDirectory(join(root, "locks"));
     ensureWindowsDirectory(join(root, "releases"));
   } else checkDirectory(root, true);

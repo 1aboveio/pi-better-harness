@@ -49,6 +49,26 @@ try {
     if ($Product) {
         $productArgs = @('scripts/verify-windows-product.mjs','packs')
         if ($CorporateProfile) {
+            $image = Join-Path $env:TEMP ("pi-runtime-" + [guid]::NewGuid() + ".vhdx")
+            $diskScript = $image + '.txt'
+            @("create vdisk file=`"$image`" maximum=6144 type=expandable","attach vdisk") | Set-Content -Encoding ASCII $diskScript
+            diskpart.exe /s $diskScript
+            if ($LASTEXITCODE -ne 0) { throw 'Could not create disposable test disk.' }
+            $disk = Get-DiskImage -ImagePath $image | Get-Disk
+            if (!$disk -or $disk.IsBoot -or $disk.IsSystem -or $disk.PartitionStyle -ne 'RAW') { throw 'Expected an empty test disk.' }
+            $partition = $disk | Initialize-Disk -PartitionStyle GPT -PassThru | New-Partition -UseMaximumSize -AssignDriveLetter
+            $volume = $partition | Format-Volume -FileSystem NTFS -Confirm:$false
+            if (!$volume.DriveLetter -or $partition.DiskNumber -ne $disk.Number) { throw 'Missing isolated test volume.' }
+            $volumeRoot = "$($volume.DriveLetter):\"
+            $volumeAcl = [Security.AccessControl.DirectorySecurity]::new()
+            $volumeAcl.SetAccessRuleProtection($true,$false)
+            foreach ($principal in @('S-1-5-32-544','S-1-5-18',$user.SID.Value)) {
+                $id = [Security.Principal.SecurityIdentifier]::new($principal)
+                $volumeAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+            }
+            $volumeAcl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+            Set-Acl -LiteralPath $volumeRoot -AclObject $volumeAcl
+            [IO.File]::WriteAllText("$root/corporate-cache.txt",(Join-Path $volumeRoot 'runtime'))
             # Initialize only the disposable account's profile, then lock a synthetic ancestor.
             $init = Start-Process "$env:WINDIR\System32\whoami.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru
             if ($init.ExitCode -ne 0) { throw 'Could not initialize test profile.' }
@@ -110,5 +130,10 @@ try {
     if (Test-Path "$root/out.log") { Get-Content "$root/out.log" }
     if (Test-Path "$root/err.log") { Get-Content "$root/err.log" }
     Remove-LocalUser -SID $user.SID
+    if ($image -and (Test-Path -LiteralPath $image)) {
+        if ((Get-DiskImage -ImagePath $image).Attached) { Dismount-DiskImage -ImagePath $image }
+        Remove-Item -LiteralPath $image
+    }
+    if ($diskScript -and (Test-Path -LiteralPath $diskScript)) { Remove-Item -LiteralPath $diskScript }
     if ($root -and (Test-Path $root)) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Continue }
 }
