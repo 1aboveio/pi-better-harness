@@ -1,0 +1,49 @@
+import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { test } from "node:test";
+
+if (process.argv.includes("--owner-fixture")) {
+    const { spawnDetached } = await import("../spawn.ts");
+    const dir = process.argv.at(-1);
+    const child = spawnDetached({ foregroundOwned: true, file: process.execPath, fileArgs: [join(dir, "worker.mjs")],
+        logPath: join(dir, "worker.log"), cwd: dir });
+    process.send({ pid: child.pid });
+    process.on("message", () => {});
+} else {
+    test("loss of the foreground closes its Direct worker tree", { timeout: 20000 }, async t => {
+        const dir = mkdtempSync(join(tmpdir(), "direct-owner-"));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        writeFileSync(join(dir, "worker.mjs"), [
+            'import { spawn } from "node:child_process";',
+            'import { writeFileSync } from "node:fs";',
+            'const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { windowsHide: true });',
+            'writeFileSync("tree.json", JSON.stringify([process.pid, child.pid]));',
+        ].join("\n"));
+        const owner = fork(new URL(import.meta.url), ["--owner-fixture", dir], { execArgv: ["--import", "tsx"], windowsHide: true });
+        t.after(() => owner.kill());
+        const [{ pid }] = await once(owner, "message");
+        const deadline = Date.now() + 10000;
+        while (!existsSync(join(dir, "tree.json"))) {
+            assert.ok(Date.now() < deadline, "Worker startup timed out");
+            await delay(20);
+        }
+        const tree = [pid, ...JSON.parse(readFileSync(join(dir, "tree.json")))];
+        const exit = once(owner, "exit");
+        owner.kill("SIGKILL");
+        await exit;
+        for (const id of tree) {
+            while (true) {
+                try { process.kill(id, 0); }
+                catch (error) { assert.equal(error.code, "ESRCH"); break; }
+                assert.ok(Date.now() < deadline, `Owned worker ${id} outlived its foreground`);
+                await delay(20);
+            }
+        }
+        process.kill(process.pid, 0);
+    });
+}

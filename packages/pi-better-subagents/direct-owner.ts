@@ -1,4 +1,5 @@
-import { lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { directStorage } from "./session-store.ts";
@@ -6,10 +7,22 @@ import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import type { SpawnResult } from "./spawn.ts";
 
 const activeChildren = new Map<string, SpawnResult>();
+const launchSignal = new AsyncLocalStorage<AbortSignal | undefined>();
 export function stopDirectChild(id: string) {
     const child = activeChildren.get(id);
     if (!child) throw new Error("Direct worker ownership is unavailable.");
     child.stopOwnedChild!();
+}
+
+// Shared POSIX temp directories can be traversable. Their owner must still
+// control every name beneath them. Individual Direct roots are owner-only.
+export function ensureOwnedDirectory(path: string) {
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(path);
+    if (!stat.isDirectory() || (process.platform === "win32" ? !isPrivateRuntimePath(path, stat)
+        : stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0)) {
+        throw new Error(`Direct execution needs a user-owned temporary directory protected against other writers: ${path}`);
+    }
 }
 
 /** A session owns capabilities (open pipes), never PIDs read from a run record. */
@@ -20,15 +33,19 @@ export class DirectOwner {
     private timer?: NodeJS.Timeout;
     private launches = new Set<Promise<unknown>>();
     readonly runs = new Set<string>();
+    get runningCount(): number { return this.children.size; }
 
     assertOpen(): void {
         if (this.closed) throw new Error("The foreground session ended during Direct launch.");
+        launchSignal.getStore()?.throwIfAborted();
     }
 
     run<T>(fn: () => T): T {
         this.assertOpen();
         if (!this.root) {
-            const path = mkdtempSync(join(realpathSync(tmpdir()), "pi-direct-"));
+            const parent = join(realpathSync(tmpdir()), "pi-better-subagents");
+            ensureOwnedDirectory(parent);
+            const path = mkdtempSync(join(parent, "direct-"));
             if (!isPrivateRuntimePath(path, lstatSync(path))) {
                 rmSync(path, { recursive: true });
                 throw new Error("Direct execution needs a private temporary directory. Set the OS temp directory to a location accessible only to your account.");
@@ -38,8 +55,8 @@ export class DirectOwner {
         return directStorage.run(this.root, fn);
     }
 
-    async launch<T>(fn: () => Promise<T>): Promise<T> {
-        const pending = this.run(fn);
+    async launch<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+        const pending = this.run(() => launchSignal.run(signal, fn));
         this.launches.add(pending);
         try { return await pending; }
         finally { this.launches.delete(pending); }

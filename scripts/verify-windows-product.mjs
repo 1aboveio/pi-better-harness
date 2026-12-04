@@ -67,7 +67,7 @@ function verify(directory, recover = false) {
   });
 }
 function verifyDirect(directory, entry) {
-  for (const path of ["scripts/smoke-direct-subagents.mjs", "packages/pi-better-server/test/support/subagent-offline-model.ts"]) {
+  for (const path of ["scripts/smoke-direct-subagents.mjs", "packages/pi-better-server/package.json", "packages/pi-better-server/test/support/subagent-offline-model.ts"]) {
     const dest = join(directory, path);
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(fileURLToPath(new URL("../" + path, import.meta.url)), dest);
