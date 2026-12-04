@@ -13,7 +13,7 @@
   <a href="docs/native-pi-comparison.md#csv-release-check">
     <picture>
       <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/csv-release-check-poster.webp">
-      <img src="docs/images/package-gallery/csv-release-check.webp" width="1000" alt="Watch a CSV release check in Pi. Two todos track a subagent’s review and a background test run.">
+      <img src="docs/images/package-gallery/csv-release-check.webp" width="1000" alt="Watch Pi track two todos. Tree view shows npm test under the main agent while a subagent reviews CSV quoting.">
     </picture>
   </a>
 </p>

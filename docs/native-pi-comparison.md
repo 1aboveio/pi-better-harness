@@ -56,13 +56,13 @@ The three 1080p60 comparisons replay the captured terminal screens in Pi’s bui
 
 ## CSV release check
 
-The homepage recording follows one interactive Pi 1.7.0 session with Harness 0.65.2. Pi tracks two Todo items, delegates a CSV quoting review to a subagent, and runs `npm test` as a background task. After a follow-up prompt, Pi closes both items and reports the results. All three tests passed. The reviewer found that the exporter leaves fields containing line breaks unquoted.
+The homepage follows one prompt in Pi 1.7.0 with Harness 0.65.2. The Todo checklist tracks a CSV quoting review and a test run. In **Tree** view, the background `npm test` appears under `main`, alongside a separate row for the reviewer. All three tests pass, and the reviewer finds a missing case for fields containing line breaks.
 
-The recording plays at 2× with waiting time shortened. The task timers show elapsed time from the live run.
+The recording plays continuously at 2× from prompt entry to the completed checklist. To use the same layout, open `/harness-settings` and choose **Display → Navigator layout → Tree**.
 
-https://github.com/user-attachments/assets/ad510b24-52d3-4ca5-8ca7-3b5d04fa2683
+https://github.com/user-attachments/assets/01d26db2-22ef-4432-b67a-e214d8e255f1
 
-[Download the MP4 · 28s](images/package-gallery/csv-release-check.mp4)
+[Download the 1080p MP4 · 1m 25s](images/package-gallery/csv-release-check.mp4)
 
 ## Standalone Todo demo
 
