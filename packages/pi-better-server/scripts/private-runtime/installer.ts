@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { gunzipSync } from "node:zlib";
@@ -17,9 +17,10 @@ function plainDirectory(path: string) {
   if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) throw new Error(`permission: unsafe directory ${path}`);
   mkdirSync(path, { recursive: true, mode: 0o700 });
 }
-function inventory(root: string): Record<string, string> {
+async function inventory(root: string): Promise<Record<string, string>> {
   const result: Record<string, string> = {};
-  function visit(path: string) {
+  function* files(path: string): Generator<{ rel: string; full: string; mode: number; size: number }> {
+    cancelled();
     for (const name of readdirSync(join(root, path)).sort()) {
       const rel = path ? `${path}/${name}` : name;
       if (rel === "integrity.json") continue;
@@ -30,12 +31,29 @@ function inventory(root: string): Record<string, string> {
         const relTarget = relative(realpathSync(root), target);
         if (relTarget === ".." || relTarget.startsWith(`..${sep}`) || isAbsolute(relTarget)) throw new Error(`corrupt cache: symlink escape ${rel}`);
         result[rel] = `link:${readlinkSync(full)}`;
-      } else if (stat.isDirectory()) visit(rel);
-      else if (stat.isFile()) result[rel] = `${stat.mode & 0o111}:${digest(readFileSync(full))}`;
+      } else if (stat.isDirectory()) yield* files(rel);
+      else if (stat.isFile()) yield { rel, full, mode: stat.mode & 0o111, size: stat.size };
       else throw new Error(`corrupt cache: special file ${rel}`);
     }
   }
-  visit("");
+  let batch: Array<{ rel: string; full: string; mode: number; size: number }> = [];
+  let bytes = 0;
+  async function hashBatch() {
+    cancelled();
+    const reads = await Promise.allSettled(batch.map(async file => {
+      result[file.rel] = `${file.mode}:${digest(await readFile(file.full))}`;
+    }));
+    for (const read of reads) if (read.status === "rejected") throw read.reason;
+    batch = [];
+    bytes = 0;
+  }
+  // Overlap small reads on cold disks. Verify a large file in its own batch.
+  for (const file of files("")) {
+    if (batch.length && (batch.length >= 16 || bytes + file.size > 8 * 1024 * 1024)) await hashBatch();
+    batch.push(file);
+    bytes += file.size;
+  }
+  await hashBatch();
   return result;
 }
 function seal(root: string) {
@@ -82,16 +100,23 @@ try {
   let reportedWait = false;
   for (;;) {
     cancelled();
-    try { mkdirSync(lock, { mode: 0o700 }); acquired = true; break; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (lstatSync(lock).isSymbolicLink()) throw new Error("permission: unsafe build lock");
-      if (!reportedWait) { process.stderr.write("Waiting for runtime build owner; the lock will not be reclaimed by age.\n"); reportedWait = true; }
-      if (Date.now() >= deadline) throw new Error("build lock busy: owner was not reclaimed");
-      await delay(200);
+    // Published releases are immutable. A verifier can wait for an active
+    // publisher without leaving a writer lock if the verifier is terminated.
+    if (mode !== "reuse-only") {
+      try { mkdirSync(lock, { mode: 0o700 }); acquired = true; break; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     }
+    const owner = lstatSync(lock, { throwIfNoEntry: false });
+    if (!owner) {
+      if (mode === "reuse-only") break;
+      continue;
+    }
+    if (!owner.isDirectory() || owner.isSymbolicLink()) throw new Error("permission: unsafe build lock");
+    if (!reportedWait) { process.stderr.write("Waiting for runtime build owner; the lock will not be reclaimed by age.\n"); reportedWait = true; }
+    if (Date.now() >= deadline) throw new Error("build lock busy: owner was not reclaimed");
+    await delay(200);
   }
-  writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, work }), { flag: "wx", mode: 0o600 });
+  if (acquired) writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, work }), { flag: "wx", mode: 0o600 });
   const distribution = nodeDistribution(payload.build.platform);
   const runtime = validateStaged({ format: 1, build: payload.build, root: finalRoot, node: join(finalRoot, distribution.nodePath), entrypoint: join(finalRoot, "src/cli.ts"), manifestPath: join(finalRoot, "runtime.json"), installRoot });
   const release = lstatSync(finalRoot, { throwIfNoEntry: false });
@@ -101,9 +126,10 @@ try {
     for (const path of [runtime.manifestPath, join(finalRoot, "integrity.json"), ...payload.files.map((file) => join(finalRoot, file.path))]) {
       if (!existsSync(path) || !lstatSync(path).isFile() || lstatSync(path).isSymbolicLink()) throw new Error(`corrupt cache: expected regular file ${path}`);
     }
-    if (stable(inventory(finalRoot)) !== stable(JSON.parse(readFileSync(join(finalRoot, "integrity.json"), "utf8")))) throw new Error("corrupt cache: runtime closure integrity mismatch");
+    const verified = await inventory(finalRoot);
+    if (stable(verified) !== stable(JSON.parse(readFileSync(join(finalRoot, "integrity.json"), "utf8")))) throw new Error("corrupt cache: runtime closure integrity mismatch");
     if (stable(JSON.parse(readFileSync(runtime.manifestPath, "utf8"))) !== stable(runtime)) throw new Error("corrupt cache: manifest mismatch");
-    for (const file of payload.files) if (!readFileSync(join(finalRoot, file.path)).equals(Buffer.from(file.data, "base64"))) throw new Error(`corrupt cache: source mismatch ${file.path}`);
+    for (const file of payload.files) if (verified[file.path]?.split(":")[1] !== digest(Buffer.from(file.data, "base64"))) throw new Error(`corrupt cache: source mismatch ${file.path}`);
     cancelled();
     process.stdout.write(JSON.stringify(runtime));
   } else {
@@ -156,7 +182,7 @@ try {
       seal(candidate);
       // macOS requires write permission on a directory while renaming it.
       chmodSync(candidate, 0o700);
-      writeFileSync(join(candidate, "integrity.json"), stable(inventory(candidate)), { mode: 0o400 });
+      writeFileSync(join(candidate, "integrity.json"), stable(await inventory(candidate)), { mode: 0o400 });
       cancelled();
       renameSync(candidate, finalRoot);
       candidate = undefined;

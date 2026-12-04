@@ -351,6 +351,27 @@ for (const state of ["missing", "directory", "not-executable"] as const) {
   });
 }
 
+test("interrupted verification of a published runtime leaves the build available offline", async t => {
+  const setup = await cachedFixture(t);
+  const work = setup.work("interrupted-reader");
+  const hook = join(work, "interrupt-verification.mjs");
+  writeFileSync(hook, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const read = fs.readFileSync;
+fs.readFileSync = function(path, ...args) {
+  if (path === ${JSON.stringify(join(setup.runtime.root, "integrity.json"))}) process.exit(37);
+  return read.call(this, path, ...args);
+};
+syncBuiltinESMExports();`);
+  const result = await execute(join(work, "node/bin/node"), ["--import", hook, join(work, "installer.ts"),
+    work, setup.root, setup.artifact.sha256, "reuse-only", setup.artifact.build.contentId], { HOME: setup.home, PATH: process.env.PATH });
+  assert.equal(result.exitCode, 37, result.stderr);
+  assert.deepEqual(readdirSync(join(setup.root, "locks")), []);
+  const retry = await setup.install(setup.work("next-reader"), undefined, "reuse-only");
+  assert.equal(retry.exitCode, 0, retry.stderr);
+  assert.deepEqual(JSON.parse(retry.stdout), setup.runtime);
+});
+
 test("cached stageRuntime waits on the existing build lock and cancellation keeps its owner intact", { timeout: 15_000 }, async t => {
   const setup = await cachedFixture(t);
   const lock = join(setup.root, "locks", setup.artifact.build.contentId); mkdirSync(lock);
