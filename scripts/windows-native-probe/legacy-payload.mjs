@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { buffer } from "node:stream/consumers";
 
 if (process.argv[2] === "tree") {
@@ -19,6 +20,13 @@ if (process.argv[2] === "tree") {
         allowedWrite: attempt(() => writeFileSync("workspace", "updated")),
         credentialRead: attempt(() => readFileSync("private")),
         forbiddenDelete: attempt(() => rmSync("keep")),
+        loopback: await new Promise(resolve => {
+            const socket = connect(Number(process.env.PROBE_PORT), "127.0.0.1");
+            const finish = value => { socket.destroy(); resolve(value); };
+            socket.once("connect", () => finish("connected"));
+            socket.once("error", e => finish(e.code));
+            socket.setTimeout(3000, () => finish("timeout"));
+        }),
     };
     process.stderr.write("controls " + JSON.stringify(controls) + "\n");
     process.stdout.write(bytes);

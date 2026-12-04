@@ -3,6 +3,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes, randomInt } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -17,7 +18,7 @@ const logon = whoami("/logonid").match(/S-1-[0-9-]+/)[0];
 const config = join(root, "config.json");
 const args = [join(import.meta.dirname, "launch.mjs"), config, "--",
     `"${process.execPath}"`, `"${join(import.meta.dirname, "legacy-payload.mjs")}"`];
-const bytes = randomBytes(2048);
+const bytes = randomBytes(256 * 1024);
 const path = name => join(root, name);
 async function checkOwnerDeath() {
     const owner = spawn(process.execPath, [...args, "tree"], {
@@ -35,22 +36,37 @@ async function checkOwnerDeath() {
         console.log("PASS: owner death removed the observed task and grandchild", pids);
     } finally { owner.kill(); lines.close(); }
 }
+const listener = createServer(socket => socket.end());
 try {
+    await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
+    process.env.PROBE_PORT = String(listener.address().port);
     setAce(root, allow, MASK.rx | MASK.w, MODE.grant, INHERIT.tree);
     writeFileSync(path("private"), "synthetic");
     setAce(path("private"), deny, MASK.all, MODE.deny, INHERIT.none);
     assert.equal(readFileSync(path("private"), "utf8"), "synthetic");
-    for (const writeRestricted of [false, true]) {
+    writeFileSync(path("keep"), "keep");
+    const host = spawnSync(process.execPath, [join(import.meta.dirname, "legacy-payload.mjs")], {
+        input: bytes, cwd: root, timeout: 15000, maxBuffer: bytes.length * 2,
+    });
+    assert.equal(host.status, 37, host.stderr?.toString());
+    assert.ok(host.stdout.equals(bytes));
+    const baseline = JSON.parse(host.stderr.toString().match(/^controls (.+)$/m)[1]);
+    assert.deepEqual(baseline, { nestedPipe: "ok", allowedWrite: "ok", credentialRead: "ok",
+        forbiddenDelete: "ok", loopback: "connected" });
+    console.log("ordinary-user control", baseline);
+    for (const variant of ["full", "write-restricted", "full-private-objects"]) {
+        const objectSids = variant === "full-private-objects" ? [ruleSid()] : [];
+        const writeRestricted = variant === "write-restricted";
         writeFileSync(path("workspace"), "control");
         writeFileSync(path("keep"), "keep");
         writeFileSync(config, JSON.stringify({
-            restrictingSids: [allow, deny, "S-1-1-0", "S-1-5-32-545", "S-1-5-12", logon],
-            defaultDaclSids: [user, logon, "S-1-5-18"], disableSids: ["S-1-5-32-544"],
+            restrictingSids: [allow, deny, "S-1-1-0", "S-1-5-32-545", "S-1-5-12", logon, ...objectSids],
+            defaultDaclSids: [user, logon, "S-1-5-18", ...objectSids], disableSids: ["S-1-5-32-544"],
             tokenObjectDacl: [logon], defaultDacl: true, writeRestricted, cwd: root,
         }));
         const r = spawnSync(process.execPath, args, { input: bytes, timeout: 15000, maxBuffer: bytes.length * 2 });
         const stderr = r.stderr?.toString() ?? "";
-        console.log("writeRestricted", writeRestricted, "status", r.status, "io", r.error?.code, stderr);
+        console.log("variant", variant, "status", r.status, "io", r.error?.code, stderr);
         if (r.error || r.status !== 37) {
             const control = spawnSync(process.execPath, [...args, "no-input"], {
                 timeout: 10000, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8",
@@ -70,4 +86,4 @@ try {
             ["EPERM","EACCES"].includes(controls.forbiddenDelete) ? "candidate" : "unavailable");
         await checkOwnerDeath();
     }
-} finally { rmSync(root, { recursive: true, force: true }); }
+} finally { listener.close(); rmSync(root, { recursive: true, force: true }); }
