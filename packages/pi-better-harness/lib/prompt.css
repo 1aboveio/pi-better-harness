@@ -177,3 +177,5 @@ mark { background: #d3eecf; color: var(--ink) }
   .module-list h3 { grid-column: 1/-1 } .workspace > section { padding: 14px }
   .filters,.panel-head,.panel-foot { padding-inline: 12px } .panel-head h2 { font-size: 18px }
 }
+.prompt-toggle { display: flex; flex-direction: row; align-items: center; gap: .5rem; margin-block: 1rem; }
+.prompt-toggle input { width: auto; }

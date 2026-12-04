@@ -122,14 +122,12 @@ export default function(pi){
     const optimization = screen();
     assert.match(optimization, /OpenAI Optimization/);
     assert.match(optimization, /Responses compaction\s+On/);
-    assert.match(optimization, /Model instruction \(Beta\)\s+Off/);
+    assert.doesNotMatch(optimization, /Model instruction/);
     key("Space");
     wait(pane => /Responses compaction\s+Off/.test(pane));
-    select("Model instruction \\(Beta\\)"); key("Space");
-    wait(pane => /Model instruction \(Beta\)\s+On/.test(pane));
     const defaults = JSON.parse(readFileSync(preferences, "utf8")).piBetterHarness;
     assert.equal(defaults.openaiNativeCompaction, false);
-    assert.equal(defaults.openaiModelInstructionTemplate, true);
+    assert.equal(defaults.openaiModelInstructionTemplate, undefined);
     select("Pin work panels");
     wait(pane => /^> Pin work panels\s+On/m.test(pane) && pane.includes("Keeps the work panels above the editor"));
     tmux("resize-window", "-t", "test", "-x", "48", "-y", "28");

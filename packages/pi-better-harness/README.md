@@ -22,13 +22,11 @@ Both Harness install methods include the shared server for subagents and backgro
 
 ## Official Codex model prompts
 
-When **Model instruction (Beta)** is on for a matching model on `openai` or `openai-codex`, Harness loads OpenAI's exact
+When **Use model instruction templates for matching OpenAI models** is on for a matching model on `openai` or `openai-codex`, Harness loads OpenAI's exact
 `model_messages.instructions_template` alongside Pi's own instructions. Both
 foreground and isolated worker sessions use the packaged catalog. No local
 Codex installation, network request or Codex model cache is required.
-The switch under **OpenAI Optimization** in `/harness-settings` defaults to Off. Changes apply on the next prompt.
-In the Web console, open **Prompts → Model templates** to read the original
-template by release and model. Select a connected session under **Source** to
+Open **Prompts → Model instruction templates** in the Web console to toggle the setting or read the original template by release and model. It defaults to Off and changes apply on the next prompt. Select a connected session under **Source** to
 read its loaded version. The viewer includes the upstream commit and SHA-256.
 Sessions pin the release on first use and retain it across resume and fork.
 Use `/reload` after upgrading Harness to adopt a newer packaged release.
@@ -252,7 +250,7 @@ The navigation stays in place while the selection scrolls. Esc returns from a pa
 | Background | Current activity, wait reviews and completion delivery |
 | Display | Pinned panels, tool output and animation |
 | Supervision | Supervisor mode, scenarios and recovery commitments |
-| OpenAI Optimization | Responses compaction and Model instruction (Beta) |
+| OpenAI Optimization | Responses compaction |
 | Prompts | Recaps, prompt editor and prompt experiments |
 | Remote | Connect to a host, pull a session or move it to a host |
 | Audio | Read a reply or selected text aloud and stop playback |
@@ -328,8 +326,7 @@ Recap waits for the foreground turn and queued messages to settle and for the se
 
 ### Harness instructions
 
-Open `/harness-settings` and toggle **Harness instructions** from **Off** to
-**On**. Choose **Instructions prompt → Edit** to edit the current Markdown.
+In the Web console, open **Prompts → Edit → Harness instructions**. Enable the block to edit its full-text override.
 Saving updates the Harness block and stores the text in the global Pi settings
 under `piBetterHarness.instructionsPrompt`. Turning the switch off removes the
 block. Turning it back on restores the saved text. Changes apply on the next
@@ -348,7 +345,7 @@ including blocks owned by other extensions. To use your own Markdown, set
 `piBetterHarness.instructionsFile` in the global Pi `settings.json` to an
 absolute path or a path relative to the agent directory (normally
 `~/.pi/agent`), then run `instructions sync`. A prompt saved in the editor takes precedence
-over this file. Remove `instructionsPrompt` and sync to use the file again.
+over this file. Choose **Remove override** to restore the configured file or modular revision.
 
 | Command | Effect |
 | --- | --- |
@@ -378,7 +375,7 @@ To open either editor from Pi, start `PI_HARNESS_WEB_UI=1 pi`, run
 `/harness-settings` or `/better-harness-settings`, and press Enter on the
 first row of **Agents** or **Prompts**. **Edit agent defaults** saves the
 model and reasoning effort for a personal role or named agent. It uses
-the models available to the current Pi session. **Edit prompt modules**
+the models available to the current Pi session. **Manage prompts**
 opens the prompt revision editor. The standalone web console opens the
 catalog in view-only mode. All use the current Pi agent directory
 (`PI_CODING_AGENT_DIR`). The CLI prints a
@@ -425,12 +422,10 @@ one, or when the reviewed manifest explicitly lists that turn in
 any unscored session.
 
 To compare a candidate on one response, capture it with `/harness-settings prompt-capture` or load
-a reviewed suite with `/harness-settings prompt-import`. The TUI can use its current session
-directly. For browser replay, choose **Connect browser** in the TUI that owns
-the capture or suite. The connection lasts until disconnect, reload or session
+a reviewed suite with `/harness-settings prompt-import`. Open **Prompts → Manage prompts** in the owning Pi session and choose **Connect this Pi session** in the browser. The connection lasts until disconnect, reload or session
 shutdown. Select a captured request or a suite and model
 in **Replay** and choose the two saved revisions. Results and judgments stay in the agent directory and
-can be reopened from either interface. Promotion requires a reviewed result
+can be reopened in the Web console. Promotion requires a reviewed result
 for the displayed baseline and candidate.
 
 Enable the modular instructions and reload Pi. For existing overrides, remove

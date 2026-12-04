@@ -62,7 +62,7 @@ test("real Pi registers only the requested Harness entries, with every enabled a
     const entry = commands.get(name);
     const routes = (await entry.getArgumentCompletions("")).map(item => item.value);
     assert.deepEqual(routes, ["agents", "better-activity", "detach", "dynamic-workflow", "goal", "ledger", "prompt-capture",
-      "prompt-export", "prompt-import", "prompt-learning", "prompt-manager", "prompt-task-capture", "read-aloud", "read-aloud-stop",
+      "prompt-export", "prompt-import", "prompt-learning", "prompt-task-capture", "read-aloud", "read-aloud-stop",
       "recap-prompt", "remote", "sandbox", "subagents", "supervisor-followup", "todo", "tool-output", "workflow"]);
     assert.deepEqual((await entry.getArgumentCompletions("todo pi")).map(item => item.value), ["todo pin auto", "todo pin on", "todo pin off"]);
     assert.equal(await entry.getArgumentCompletions("sandbox"), null, "Enter runs a complete action");
@@ -99,12 +99,13 @@ test("real Pi registers only the requested Harness entries, with every enabled a
       page.handleInput("\x1b");
     }),
   } });
+  assert.ok(tabs.every(screen => !screen.includes("Prompt manager")));
   const expectedRows = [
     ["Current Todo", "Project ledgers", "Skill workflow", "Start or continue dynamic workflow"],
     ["Delegation mode", "Concurrent subagents", "Agent catalog", "Historical subagent waits"],
     ["Sandbox settings", "Sandbox activation", "Sandbox rules and diagnostics"],
     ["Inspect current activity"], ["Tool output"], ["Recovery commitments"],
-    ["Recap prompt", "Prompt manager", "Capture next response", "Capture task", "Load evaluation cases", "Export reviewed replay", "Case-based proposals"],
+    ["Recap prompt", "Capture next response", "Capture task", "Load evaluation cases", "Export reviewed replay", "Case-based proposals"],
     ["Remote sessions", "Move session to host"], ["Read aloud", "Stop playback"],
   ];
   assert.ok(tabs.every(screen => !screen.includes("Manage agent definitions")));

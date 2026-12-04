@@ -49,7 +49,6 @@ const features: Feature[] = [
     ["View commitments", ""], ["Schedule a reminder", "remind", "Commitment ID and minutes"],
   ] } },
   { name: "recap-prompt", tab: "Prompts", label: "Recap prompt", link: "recap-prompt" },
-  { name: "prompt-manager", tab: "Prompts", label: "Prompt manager", link: "prompt-manager" },
   { name: "prompt-capture", tab: "Prompts", label: "Capture next response" },
   { name: "prompt-task-capture", tab: "Prompts", label: "Capture task", operations: { "Capture": [["Capture", "", "Task manifest path"]] } },
   { name: "prompt-import", tab: "Prompts", label: "Load evaluation cases", operations: { "Cases": [

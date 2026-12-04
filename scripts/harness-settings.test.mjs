@@ -345,59 +345,7 @@ function selectRow(page, label) {
   assert.fail(`Could not select ${label}`);
 }
 
-test("Harness instructions start Off, allow editing while On, and keep the draft across toggles", async () => {
-  const path = join(isolatedAgentDir, "APPEND_SYSTEM.md");
-  const original = "<!-- another plugin -->\nExisting instructions";
-  writeFileSync(path, original);
-  const pi = eventApi();
-  let command;
-  pi.on = () => {};
-  pi.registerCommand = (_name, options) => { command = options.handler; };
-  harnessSettings(pi);
-
-  const customPrompt = "Use project conventions.\nCheck the tests.";
-  const edits = [undefined, customPrompt];
-  const pages = [
-    page => {
-      page.handleInput("\x1b[D");
-      assert.match(page.render(80).join("\n"), /Harness instructions \(Beta\)\s+Off/);
-      assert.doesNotMatch(page.render(80).join("\n"), /Instructions prompt/);
-      selectRow(page, "Harness instructions (Beta)");
-    },
-    page => selectRow(page, "Instructions prompt"),
-    page => {
-      assert.ok(!readFileSync(path, "utf8").includes(customPrompt));
-      selectRow(page, "Instructions prompt");
-    },
-    page => {
-      assert.ok(readFileSync(path, "utf8").includes(customPrompt));
-      selectRow(page, "Harness instructions (Beta)");
-    },
-    page => {
-      assert.equal(readFileSync(path, "utf8"), original);
-      selectRow(page, "Harness instructions (Beta)");
-    },
-    page => {
-      assert.ok(readFileSync(path, "utf8").includes(customPrompt));
-      assert.match(page.render(80).join("\n"), /Harness instructions \(Beta\)\s+On/);
-      page.handleInput("\x1b");
-    },
-  ];
-  const errors = [];
-  await command("", { mode: "tui", isIdle: () => true, sessionManager: { getBranch: () => [] }, ui: {
-    notify: message => errors.push(message),
-    editor: async (_title, value) => {
-      assert.match(value, /Harness defaults/);
-      return edits.shift();
-    },
-    custom: build => new Promise(resolve => pages.shift()(build({}, theme, {}, resolve))),
-  } });
-  assert.deepEqual(errors, []);
-  assert.equal(pages.length, 0);
-  assert.equal(edits.length, 0);
-});
-
-test("OpenAI Optimization saves Responses compaction and model templates independently", async () => {
+test("OpenAI Optimization saves Responses compaction", async () => {
   const pi = eventApi();
   let command;
   pi.on = () => {};
@@ -412,10 +360,10 @@ test("OpenAI Optimization saves Responses compaction and model templates indepen
     for (let i = 0; i < 8 && !page.render(100)[1].includes("[OpenAI Optimization]"); i++) page.handleInput("\x1b[C");
     assert.match(page.render(100)[1], /\[OpenAI Optimization\]/);
   }
-  const assertRows = (compaction, template) => {
+  const assertRows = compaction => {
     const rows = page.render(100).join("\n");
     assert.match(rows, new RegExp(`Responses compaction\\s+${compaction}`));
-    assert.match(rows, new RegExp(`Model instruction \\(Beta\\)\\s+${template}`));
+    assert.doesNotMatch(rows, /Model instruction/);
   };
   async function toggle(label) {
     selectRow(page, label);
@@ -423,24 +371,20 @@ test("OpenAI Optimization saves Responses compaction and model templates indepen
   }
   let opening = open();
   openTab();
-  assertRows("On", "Off");
+  assertRows("On");
   await toggle("Responses compaction");
-  assertRows("Off", "Off");
-  await toggle("Model instruction (Beta)");
-  assertRows("Off", "On");
+  assertRows("Off");
   page.handleInput("\x1b");
   await opening;
 
   const saved = JSON.parse(readFileSync(join(isolatedAgentDir, "settings.json"), "utf8")).piBetterHarness;
   assert.equal(saved.openaiNativeCompaction, false);
-  assert.equal(saved.openaiModelInstructionTemplate, true);
+  assert.equal(saved.openaiModelInstructionTemplate, undefined);
   opening = open();
   openTab();
-  assertRows("Off", "On");
+  assertRows("Off");
   await toggle("Responses compaction");
-  assertRows("On", "On");
-  await toggle("Model instruction (Beta)");
-  assertRows("On", "Off");
+  assertRows("On");
   page.handleInput("\x1b");
   await opening;
   assert.deepEqual(errors, []);
