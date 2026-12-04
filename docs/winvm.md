@@ -120,6 +120,28 @@ npm run winvm -- down
 npm run winvm -- status
 ```
 
+## Qualify Windows sandbox changes
+
+For changes to Windows sandbox admission or enforcement, use the existing Windows Server 2022 or 2025 x64 test scope. Request the operator's approval for the quote and TTL before allocating the CVM. Run the commands below as the existing limited `PiWinTest` user through `winvm exec`. No desktop sign-in is needed.
+
+Start from a clean candidate checkout. Record `git rev-parse HEAD`, the region, instance type and image, and the SHA-256 printed by sync. Use the four candidate tarballs prepared above, then run both checks and pull both logs, including when a check fails.
+
+```sh
+npm run winvm -- sync --packs .winvm/packs
+npm run winvm -- exec 'cmd.exe /d /c "node scripts\probe-windows-wsl.mjs > sandbox-wsl.log 2>&1"'
+npm run winvm -- pull sandbox-wsl.log
+npm run winvm -- exec --timeout 1500 'cmd.exe /d /c "node scripts\verify-windows-product.mjs runtime-packs --sandbox-baseline > sandbox-product.log 2>&1"'
+npm run winvm -- pull sandbox-product.log
+npm run winvm -- down
+npm run winvm -- status
+```
+
+The product check records package hashes, versions, host Node and ordinary-user identity. With Main enabled it attempts a registered write and shell command. Independent Background and Subagents checks request real work and check the refusal, remedy, absent launch receipt and missing payload marker. With confinement explicitly off, the same tools must write files, return task logs and recover a worker result. Record both exit codes, review the logs for identifiers before sharing, and record verified teardown.
+
+The WSL inventory records the OS build, guest CPU virtualization flags, distro versions and probe errors. For each WSL 2 distro it checks the default non-root user, Linux Node and Bubblewrap with fresh PID and network namespaces. Set `$env:WINVM_WSL_USER` inside the guest command to test a preconfigured ordinary distro user. Preserve exact failures for #344. Guest CPU flags alone cannot establish a provider-wide nested virtualization limitation.
+
+Current native Windows supports Main, Subagents and Background with confinement off. Requiring confinement refuses launch for all project/outside access levels. The proposed WSL 2 backend remains under review in [#352](https://github.com/1aboveio/pi-better-harness/pull/352). Keep [#1020](https://github.com/1aboveio/pi-better-harness/issues/1020) open until the installed Windows tools satisfy the approved permission matrix. At that point rerun the applicable [sandbox golden paths](tests/sandbox-compatibility.smoke.manifest.json) through those tools, including managed child stdio, protected state, Windows path aliases, cancellation and process cleanup. A passing unavailable-backend baseline or WSL capability probe qualifies only the behavior it exercised.
+
 ## Recover and clean up
 
 `.winvm/session.json` contains the account, region, test resources, instance ID, session UUID and expiry. Keep the journal after an interrupted command. Reuse the same worktree for recovery. A local lock rejects overlapping invocations. After a killed CLI its lock can take one minute to clear.

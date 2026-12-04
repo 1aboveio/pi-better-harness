@@ -70,7 +70,8 @@ after(() => rmSync(fixtures, { recursive: true, force: true }));
 // Redirecting that directory into a disposable fixture is what keeps every test
 // below off the developer's real ~/.pi state, including the ones that drive pi's
 // own extension loader.
-const agentDir = realpathSync(mkdtempSync(join(realpathSync(process.env.PI_SANDBOX_TEST_TMPDIR ?? "/var/tmp"), "pi-better-sandbox-agent-")));
+const agentTemp = process.env.PI_SANDBOX_TEST_TMPDIR ?? (process.platform === "win32" ? tmpdir() : "/var/tmp");
+const agentDir = realpathSync(mkdtempSync(join(realpathSync(agentTemp), "pi-better-sandbox-agent-")));
 // The name pi's own `getAgentDir()` reads (`ENV_AGENT_DIR` in its config module,
 // which is not re-exported from the package entry point).
 process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -256,6 +257,26 @@ async function startSession(
     if (activate) await recorded.commands.get("harness-settings")?.handler("sandbox on", started.ctx);
     return started;
 }
+
+nodeTest("Windows Main sandbox admission through the registered write tool", { skip: process.platform !== "win32" }, async () => {
+    const root = project("Windows sandbox admission");
+    const target = join(root, "marker.txt");
+    const settings = defaultSandboxPermissions();
+    for (const enabled of [false, true]) {
+        settings.main.enabled = enabled;
+        const recorded = record([sessionEntry({ version: 1, permissions: settings })]);
+        piBetterSandbox(recorded.pi);
+        await startSession(recorded, root, "startup", false);
+        const write = recorded.tools.get("write")!;
+        if (enabled) {
+            assert.equal(recorded.published.at(-1)?.state, "unavailable");
+            await assert.rejects(() => writeThrough(write, target, "refused"), /unsupported on win32.*\/harness-settings sandbox/i);
+        } else {
+            await writeThrough(write, target, "allowed");
+        }
+        assert.equal(readFileSync(target, "utf8"), "allowed");
+    }
+});
 
 test("the extension registers the built-in overrides, user_bash routing, and the sandbox command", () => {
     const recorded = record();
