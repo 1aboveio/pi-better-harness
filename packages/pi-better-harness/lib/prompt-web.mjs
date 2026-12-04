@@ -4,6 +4,8 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { hostInventories, mcpAuthenticator } from "./console-inventory.mjs";
+import { currentInstructions, manageInstructions, validateInstructionsPrompt } from "./instructions.mjs";
+import { readHarnessDefaults, updateHarnessDefault } from "./install-settings.mjs";
 import { managerAction } from "./prompt-manager.mjs";
 import { codexTemplateCatalog, readCodexTemplate } from "./codex-model-prompt.mjs";
 import { evaluateSessions, sessionSelection } from "./prompt-sessions.mjs";
@@ -92,7 +94,7 @@ function connections(dir, id) {
     catch (e) { if (e.code !== "ENOENT") throw e; return []; }
   });
 }
-export async function startPromptWeb(dir, catalogContext) {
+export async function startPromptWeb(dir, catalogContext, promptConnection) {
   const inventory = hostInventories(dir);
   const authenticate = mcpAuthenticator(dir);
   return listen(async args => {
@@ -106,8 +108,32 @@ export async function startPromptWeb(dir, catalogContext) {
       if (args.action === "save_personal_defaults") throw Error("Open the agent editor from the Agents tab in Pi.");
     }
     if (args.action === "host_inventory") return inventory(args.inventory);
-    if (args.action === "codex_template_catalog") return { ...codexTemplateCatalog(), sessions: connections(dir).map(({id, name}) => ({id, name})) };
-    if (args.action === "host_prompt_state") return {...await managerAction(dir,{...args,action:"state"},null),agentDir:dir};
+    if (args.action === "set_prompt_connection") {
+      if (!promptConnection || typeof args.enabled !== "boolean") throw Error("Open Manage prompts in the owning Pi session.");
+      return promptConnection.set(args.enabled);
+    }
+    if (["set_codex_templates", "set_instructions_enabled", "save_instructions_text", "clear_instructions_text"].includes(args.action)) {
+      if (args.action === "save_instructions_text" || args.action === "clear_instructions_text") {
+        const clear = args.action === "clear_instructions_text";
+        if (typeof args.previous !== "string" || (!clear && typeof args.text !== "string")) throw Error("Expected instruction text.");
+        const next = clear ? undefined : validateInstructionsPrompt(args.text);
+        return manageInstructions("sync", dir, { previous: args.previous,
+          saveSource: () => updateHarnessDefault(dir, "instructionsPrompt", () => next) });
+      }
+      if (typeof args.enabled !== "boolean") throw Error("Expected a boolean setting.");
+      if (args.action === "set_codex_templates") {
+        return updateHarnessDefault(dir, "openaiModelInstructionTemplate", () => args.enabled);
+      }
+      if (args.enabled && readHarnessDefaults(dir).instructionsFile === false) {
+        updateHarnessDefault(dir, "instructionsFile", current => current === false ? undefined : current);
+      }
+      manageInstructions(args.enabled ? "enable" : "disable", dir);
+      return currentInstructions(dir) !== undefined;
+    }
+    if (args.action === "codex_template_catalog") return { ...codexTemplateCatalog(),
+      enabled: readHarnessDefaults(dir).openaiModelInstructionTemplate === true, connection: promptConnection?.status() ?? null,
+      sessions: connections(dir).map(({id, name}) => ({id, name})) };
+    if (args.action === "host_prompt_state") return {...await managerAction(dir,{...args,action:"state"},null),agentDir:dir, connection:promptConnection?.status() ?? null};
     if (["console_status","console_start","console_frame","console_inventory"].includes(args.action)) {
       const {consoleDaemon} = await import("./console-daemon.mjs");
       return consoleDaemon(dir,args);
@@ -116,12 +142,12 @@ export async function startPromptWeb(dir, catalogContext) {
     const list = needsPeer ? connections(dir, args.action === "codex_template" ? args.session : undefined) : [];
     const selected = list.find(s => s.id === args.session);
     const send = async (request, peer = selected) => {
-      if (!peer) throw Error("Pi session disconnected. Reconnect from Prompt manager in Pi.");
+      if (!peer) throw Error("Pi session disconnected. Open Manage prompts in Pi and connect its session.");
       const origin = "http://127.0.0.1:" + Number(peer.port);
       let response;
       try { response = await fetch(origin + "/api", { method: "POST", redirect: "error",
         headers: { "content-type": "application/json", origin, authorization: "Bearer " + peer.token }, body: JSON.stringify(request) }); }
-      catch { throw Error("Pi session closed. Reconnect from Prompt manager in Pi."); }
+      catch { throw Error("Pi session closed. Open Manage prompts in Pi and connect its session."); }
       if (response.status === 403) throw Error("Pi session connection expired.");
       const data = await response.json();
       if (!response.ok) throw Error(data.error);

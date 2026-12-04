@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release, userInfo } from "node:os";
@@ -11,6 +12,7 @@ const { homedir, username } = userInfo();
 assert.ok(["pi product test", "piwintest"].includes(username.toLowerCase()), "Expected a disposable ordinary test account");
 assert.doesNotMatch(execFileSync("whoami.exe", ["/groups", "/fo", "csv"], { encoding: "utf8" }), /S-1-5-32-544/);
 const registry = process.argv[2] === "--registry";
+const sandboxBaseline = process.argv.includes("--sandbox-baseline");
 let candidates;
 if (registry) {
   assert.match(process.argv[3] ?? "", /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "Expected a published Harness version");
@@ -19,6 +21,9 @@ if (registry) {
   const packs = resolve(process.argv[2]);
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
   assert.equal(candidates.length, 4);
+  if (sandboxBaseline) {
+    for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
+  }
 }
 const ancestor = process.argv.includes("--corporate-profile") ? join(homedir, "managed-policy-fixture") : homedir;
 const root = mkdtempSync(join(ancestor, "Windows managed tools "));
@@ -67,6 +72,7 @@ function verify(directory, mode = "fresh") {
     copyFileSync(fileURLToPath(new URL(source, import.meta.url)), join(directory, name));
   }
   const flags = process.argv.includes("--batch-session") ? ["--batch-session"] : [];
+  if (sandboxBaseline) flags.push("--sandbox-baseline");
   if (mode !== "fresh") flags.push("--recover");
   if (mode === "switch-cache") flags.push("--switch-cache");
   const launchEnv = mode !== "fresh" && approvedCache ? { ...env, LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: approvedCache } : env;
@@ -87,24 +93,30 @@ try {
     assert.equal(dependency.version, harness.dependencies[name]);
     console.log(name, dependency.version);
   }
-  if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
-  verify(install);
-  if (defaultCache) {
-    assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache");
-    assert.equal(existsSync(join(approvedCache, "releases")), false);
-    verify(install, "switch-cache");
-    assert.ok(readdirSync(join(approvedCache, "releases")).length, "cold start did not populate the override cache");
-  }
-  const reinstall = join(packages, "clean reinstall");
-  mkdirSync(reinstall);
-  npmRun(reinstall, ["install", ...candidates, ...sdk]);
-  verify(reinstall, "offline");
+  if (sandboxBaseline) {
+    const pi = JSON.parse(readFileSync(join(install, "node_modules/@earendil-works/pi-coding-agent/package.json")));
+    console.log("Host Node", process.version, process.arch, "Pi", pi.version);
+    verify(install);
+  } else {
+    if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
+    verify(install);
+    if (defaultCache) {
+      assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache");
+      assert.equal(existsSync(join(approvedCache, "releases")), false);
+      verify(install, "switch-cache");
+      assert.ok(readdirSync(join(approvedCache, "releases")).length, "cold start did not populate the override cache");
+    }
+    const reinstall = join(packages, "clean reinstall");
+    mkdirSync(reinstall);
+    npmRun(reinstall, ["install", ...candidates, ...sdk]);
+    verify(reinstall, "offline");
 
-  const upgrade = join(packages, "registry upgrade");
-  mkdirSync(upgrade);
-  npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
-  npmRun(upgrade, ["install", ...candidates]);
-  verify(upgrade, "offline");
+    const upgrade = join(packages, "registry upgrade");
+    mkdirSync(upgrade);
+    npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
+    npmRun(upgrade, ["install", ...candidates]);
+    verify(upgrade, "offline");
+  }
 } catch (error) {
   console.error("Installed-package acceptance failed", error);
   throw error;

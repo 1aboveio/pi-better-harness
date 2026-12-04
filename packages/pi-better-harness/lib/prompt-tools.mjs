@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Type } from "@sinclair/typebox";
 import { loadedBlock } from "./prompt-manager.mjs";
-import { openPromptManager } from "./prompt-tui.mjs";
 import { webUiEnabled } from "./web-ui-flag.mjs";
 import { readFile, writeFile } from "node:fs/promises";
 import { relative, resolve } from "node:path";
@@ -75,13 +74,15 @@ export default function registerPromptTools(pi) {
   const codexModelPrompt = registerCodexModelPrompt(pi);
   const dir = defaultAgentDir();
   registerLocalSessions(pi, dir);
-  let shared;
+  let promptContext;
+  let sharing;
   let consoleWeb;
   let catalogContext;
   async function openWeb(ctx, path) {
+    if (path.startsWith("/prompts/")) promptContext = ctx;
     if (path === "/catalog") catalogContext = ctx;
     const module = import("./prompt-web.mjs");
-    const opening = consoleWeb ??= module.then(({startPromptWeb}) => startPromptWeb(dir, () => catalogContext));
+    const opening = consoleWeb ??= module.then(({startPromptWeb}) => startPromptWeb(dir, () => catalogContext, promptConnection));
     try {
       const [{openConsolePage}, web] = await Promise.all([module, opening]);
       if (consoleWeb === opening) openConsolePage(web, path, { write: line => ctx.ui.notify(line.trim(), "info") });
@@ -159,28 +160,40 @@ export default function registerPromptTools(pi) {
       },
     };
   };
-  const openManager = ctx => {
-    const session = connection(ctx);
-    return openPromptManager(dir, ctx.ui, session, async () => {
-      if (shared) { shared.close(); shared = undefined; forks = undefined; return "Browser connection closed."; }
-      const { shareSession } = await import("./prompt-web.mjs");
-      shared = await shareSession(dir, session.describe().name, session);
-      forks = new SessionForks();
-      return "Session available in the browser connection selector.";
-    }, () => Boolean(shared), () => openWeb(ctx, "/prompts/edit"));
+  const promptConnection = {
+    status: () => promptContext ? { connected: Boolean(sharing) } : null,
+    async set(enabled) {
+      if (!promptContext) throw Error("Open Manage prompts from the Pi session you want to connect.");
+      if (!enabled) {
+        const pending = sharing;
+        sharing = undefined;
+        forks = undefined;
+        (await pending)?.close();
+      } else if (!sharing) {
+        const session = connection(promptContext);
+        const pending = import("./prompt-web.mjs").then(({ shareSession }) =>
+          shareSession(dir, session.describe().name, session));
+        sharing = pending;
+        try {
+          await pending;
+          if (sharing === pending) forks = new SessionForks();
+        } catch (error) {
+          if (sharing === pending) sharing = undefined;
+          throw error;
+        }
+      } else await sharing;
+      return this.status();
+    },
   };
   const browserLinks = [
     { id: "catalog-web", label: "Edit agent defaults", target: "browser",
       description: "Choose a model and reasoning effort for personal roles and named agents.", open: ctx => openWeb(ctx, "/catalog") },
-    { id: "prompts-web", label: "Edit prompt modules", target: "browser",
-      description: "Edit Harness prompt modules, preview a draft and publish a revision.", open: ctx => openWeb(ctx, "/prompts/edit") },
+    { id: "prompts-web", label: "Manage prompts", target: "browser",
+      description: "Manage Harness instructions, prompt revisions and model instruction templates.", open: ctx => openWeb(ctx, "/prompts/edit") },
   ];
   pi.events?.on("harness-settings:request", () => {
-    pi.events.emit("harness-settings:register",
-      { id: "prompt-manager", label: "Prompt manager", command: "/harness-settings prompt-manager", open: openManager });
     if (webUiEnabled()) for (const link of browserLinks) pi.events.emit("harness-settings:register", link);
   });
-  pi.registerCommand("prompt-manager", { description: "Manage Harness prompt revisions", handler: (_, ctx) => openManager(ctx) });
   let capture;
   let run;
   let cases = writingCases;
@@ -192,8 +205,10 @@ export default function registerPromptTools(pi) {
     const opening = consoleWeb;
     consoleWeb = undefined;
     catalogContext = undefined;
-    shared?.close();
-    shared = undefined;
+    promptContext = undefined;
+    const pending = sharing;
+    sharing = undefined;
+    (await pending?.catch(() => undefined))?.close();
     forks = undefined;
     task?.snapshot.dispose();
     task = undefined;

@@ -208,6 +208,13 @@ async function refresh(preferredEvidence) {
   const previous = state?.selected;
   state = await api("host_prompt_state"); selected = state.selected;
   agentDirectory(state.agentDir);
+  showConnection(state.connection);
+  const enabled = state.installed !== null;
+  el("instructions-enabled").checked = enabled;
+  el("instructions-enabled").disabled = false;
+  el("instructions-override").hidden = !enabled;
+  el("instructions-text").value = state.installed ?? "";
+  el("clear-instructions").hidden = state.source !== "saved prompt";
   el("active-id").textContent = state.active?.slice(0,12) || state.source;
   el("active-id").title = state.active || "";
   if (previous !== selected) { rows = structuredClone(state.modules); focused = rows[0]; }
@@ -319,6 +326,39 @@ async function refreshPair(preferredEvidence) {
   showEvidence();
   await refreshReplay();
 }
+function showConnection(connection) {
+  const button = el("prompt-connection");
+  button.hidden = !connection;
+  if (!connection) return;
+  button.textContent = connection.connected ? "Disconnect this Pi session" : "Connect this Pi session";
+  button.onclick = handle(async () => {
+    showConnection(await api("set_prompt_connection", { enabled: !connection.connected }));
+    if (!el("templates").hidden) await showTemplate(true);
+    else await refreshReplay();
+  });
+}
+el("instructions-enabled").onchange = handle(async () => {
+  const control = el("instructions-enabled");
+  try { await api("set_instructions_enabled", { enabled: control.checked }); }
+  catch (error) { control.checked = state.installed !== null; throw error; }
+  await refresh();
+});
+el("save-instructions").onclick = handle(async () => {
+  await api("save_instructions_text", { previous: state.installed, text: el("instructions-text").value });
+  await refresh();
+  el("notice").textContent = "Override saved. Reload Pi to use it.";
+});
+el("clear-instructions").onclick = handle(async () => {
+  await api("clear_instructions_text", {previous:state.installed});
+  await refresh();
+  el("notice").textContent = "Override removed. Reload Pi to use the restored instructions.";
+});
+el("template-enabled").onchange = handle(async () => {
+  const control = el("template-enabled");
+  try { templateCatalog.enabled = await api("set_codex_templates", { enabled: control.checked }); }
+  finally { control.checked = templateCatalog.enabled; }
+  el("notice").textContent = "Saved. Applies on the next prompt.";
+});
 let templateCatalog, templateRequest = 0;
 async function showTemplate(reloadCatalog = false) {
   const request = ++templateRequest;
@@ -328,9 +368,13 @@ async function showTemplate(reloadCatalog = false) {
   message.textContent = "Loading template…";
   try {
     if (reloadCatalog || !templateCatalog) {
+      el("template-enabled").disabled = true;
       const catalog = await api("codex_template_catalog");
       if (request !== templateRequest) return;
       templateCatalog = catalog;
+      showConnection(catalog.connection);
+      el("template-enabled").checked = catalog.enabled;
+      el("template-enabled").disabled = false;
       const previous = source.value;
       const releases = node("optgroup"); releases.label = "Packaged releases";
       for (const release of catalog.releases) releases.append(new Option(release.tag, release.tag));

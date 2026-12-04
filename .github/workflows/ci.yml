@@ -258,6 +258,11 @@ jobs:
         working-directory: packages/pi-better-background-tasks
         run: npx vitest run src/observed-waits.test.ts -t "routes spawn, status, log, wait and acknowledge through the durable host" --reporter=verbose
 
+      - name: Windows foreground sandbox admission
+        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: packages/pi-better-sandbox
+        run: node --import tsx --test --test-name-pattern="Windows Main sandbox admission" test/extension.test.ts
+
       - name: Subagent sandbox policy and Windows launch diagnostics
         if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-subagents
