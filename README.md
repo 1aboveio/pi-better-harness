@@ -1,85 +1,74 @@
-# Pi Better Harness
+<h1 align="center"><picture><source media="(prefers-color-scheme: light)" srcset="docs/images/brand/logo-on-charcoal.webp"><img src="docs/images/brand/logo.png" alt="" width="34" height="34" align="absmiddle"></picture> Pi Better Harness</h1>
 
-`pi-better-harness` is a Pi extension bundle for an opt-in foreground write sandbox, delegated subagents, durable background shell tasks, synchronous SSH commands, goal tracking, and structured plans.
+<p align="center">Track each step in <a href="https://pi.dev">Pi</a> and keep using the prompt while tests run or a second Pi reviews your code.</p>
 
-## Quick Answer
+<p align="center">
+  <a href="#features">Features</a> ·
+  <strong><a href="#installation">Install</a></strong> ·
+  <a href="docs/extension-comparison.md" title="Compare Pi extensions">Compare</a> ·
+  <a href="llms.txt" title="Feature index for agents">For agents</a>
+</p>
 
-Use Pi Better Harness when a Pi session needs to keep moving while related work runs elsewhere. Install every harness extension as a standalone Pi package with `npx pi-better-harness install`, or install only the individual extension you need.
+<p align="center">
+  <a href="docs/native-pi-comparison.md#csv-release-check">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/package-gallery/csv-release-check-poster.webp">
+      <img src="docs/images/package-gallery/csv-release-check.webp" width="1000" alt="Watch Pi track two todos. Tree view shows npm test under the main agent while a subagent reviews CSV quoting.">
+    </picture>
+  </a>
+</p>
 
-## Install The Whole Harness
+<a name="watch-native-pi-and-harness-side-by-side"></a><a name="core-features"></a>
 
-Install every harness extension with a standalone package identity:
+## Features
+
+Each recording uses the same CSV exporter project. **Native Pi** is on the left and **Pi Better Harness** is on the right.
+
+### Todo and tool call folding
+
+Watch the checklist go from **0/2 to 2/2** as Pi inspects the exporter and runs its tests. When Pi finishes, Harness folds the eight tool calls into one line by default.
+
+https://github.com/user-attachments/assets/daf84108-38c7-4402-81f2-7a563221036f
+
+[Todo setup](packages/pi-better-harness/docs/usage.md#goal--todo) · [Tool output settings](packages/pi-better-harness/README.md#minimal-tool-output) · [MP4 · 18s](docs/images/package-gallery/compare/todo.mp4)
+
+### Subagents
+
+Ask a second Pi to review how the exporter handles commas. **The main prompt is ready** while the reviewer works. Its findings come back to the same conversation.
+
+https://github.com/user-attachments/assets/c00b4ac0-9070-4831-b3de-b22c1b626bba
+
+[Subagent tools](packages/pi-better-subagents/docs/usage.md#tools) · [MP4 · 21s](docs/images/package-gallery/compare/subagent.mp4)
+
+### Background tasks
+
+Ask Pi a question while `npm test` runs. The task row shows elapsed time, and **Pi reports the result** when all three tests pass. An active Goal can check that result against its acceptance criteria.
+
+https://github.com/user-attachments/assets/44f54db3-6573-4859-8c30-ee8573c3d6a8
+
+[Background task tools](packages/pi-better-background-tasks/docs/usage.md#tools) · [Completion callbacks](packages/pi-better-background-tasks/docs/usage.md#completion-callbacks) · [MP4 · 37s](docs/images/package-gallery/compare/background-task.mp4)
+
+<a name="try-it"></a><a name="install-the-whole-harness"></a>
+
+## Installation
+
+With Pi installed, run these commands in your project.
 
 ```sh
 npx pi-better-harness install
+pi
 ```
 
-Remove them all with `npx pi-better-harness uninstall`. Add `--local` to either command for project-local Pi settings.
+In a project with tests, try this prompt.
 
-Install only one part:
+> Run npm test in the background. Tell me when it starts so I can ask a question.
 
-```sh
-pi install npm:pi-better-sandbox
-pi install npm:pi-better-subagents
-pi install npm:pi-better-background-tasks
-pi install npm:pi-better-ssh
-pi install npm:pi-better-goal
-pi install npm:pi-better-plan
-```
+[More installation options](packages/pi-better-harness/docs/usage.md#install) · [Settings](packages/pi-better-harness/README.md#harness-settings) · [Platform support](packages/pi-better-harness/README.md#compatibility)
 
-The backward-compatible bundled installation remains available:
+## Resources
 
-```sh
-pi install npm:pi-better-harness
-```
+- **Compare** · [Pi extensions](docs/extension-comparison.md) · [Recording notes and session excerpts](docs/native-pi-comparison.md)
+- **For agents** · [Tools and slash commands by package](llms.txt)
+- **Development** · [Build and release](docs/development-and-release.md#development) · [Architecture decisions](docs/adr/README.md) · [License](LICENSE)
 
-## When To Use
-
-Use this repo when you want Pi to delegate independent work, supervise long shell commands, or keep an explicit objective open until background work has drained.
-
-Do not use the bundle when you only need one extension; install that package directly instead.
-
-## Packages
-
-- `pi-better-sandbox`: an opt-in write sandbox for Pi's foreground tools.
-- `pi-better-subagents`: detached, sandboxed subagent runs.
-- `pi-better-background-tasks`: durable shell tasks, watchers, logs, and status inspection.
-- `pi-better-ssh`: safe synchronous remote commands over reusable SSH connections.
-- `pi-better-goal`: objective tracking with background-aware continuation.
-- `pi-better-plan`: persistent structured execution plans with explicit progress.
-
-`pi-better-read-aloud` lives in this repo but is not published or included in the meta package yet.
-
-## Compatibility
-
-| Requirement | Support |
-|-------------|---------|
-| Pi | Required |
-| Install method | `pi install npm:...` |
-| Development runtime | Node.js 22+ |
-
-## Development
-
-Use Node.js 22 or newer.
-
-```sh
-npm install
-npm run verify
-```
-
-Load this checkout directly in Pi while developing:
-
-```sh
-pi -e .
-```
-
-## Docs
-
-- [Development and release notes](docs/development-and-release.md)
-- [Write sandbox details](packages/pi-better-sandbox/README.md)
-- [Subagents details](packages/pi-better-subagents/docs/usage.md)
-- [Background tasks details](packages/pi-better-background-tasks/docs/usage.md)
-- [SSH details](packages/pi-better-ssh/README.md)
-- [Goal details](packages/pi-better-goal/docs/usage.md)
-- [Plan details](packages/pi-better-plan/README.md)
-- [License](LICENSE)
+<!-- Document new features in the owning package and link them from llms.txt so this page stays a quick first run. -->

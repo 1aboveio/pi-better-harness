@@ -1,12 +1,14 @@
 /** Kernel-confined operations for Pi's built-in file tools. */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { access, mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { constants, realpathSync } from "node:fs";
+import { access, lstat, mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import type { ReadOperations, WriteOperations, EditOperations } from "@earendil-works/pi-coding-agent";
+import type { SandboxDiagnostics, DiagnosticResource } from "../sandbox-diagnostics/index.ts";
 import {
-    canonicalizePath, compileWritePolicy, evaluateReadAccess, evaluateWriteAccess, maybeBuildSandboxCommand,
-    type SandboxWritePolicy,
+    canonicalizePath, compileWritePolicy, evaluateDeleteAccess, evaluateReadAccess, evaluateWriteAccess, maybeBuildSandboxCommand,
+    type CompiledSandboxWritePolicy, type SandboxSeams, type SandboxWritePolicy, type WriteAccessDecision,
 } from "../sandbox-core/index.ts";
 
 export interface TaskFileController {
@@ -72,6 +74,9 @@ process.stdin.on('end', async () => {
         if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > MAX)
           throw Object.assign(new Error('File exceeds 8 MiB operation limit'), {code:'EFBIG'});
         await fs.writeFile(path, content, 'utf8'); break;
+      case 'unlink':
+        if ((await fs.lstat(path)).isDirectory()) throw Object.assign(new Error('Refusing to remove a directory'), {code:'EISDIR'});
+        await fs.unlink(path); break;
       default: throw new Error('Unknown file operation');
     }
     process.stdout.write(JSON.stringify({ok:true, data}));
@@ -81,7 +86,48 @@ process.stdin.on('end', async () => {
   }
 });`;
 
-type Operation = "read" | "mime" | "access-read" | "access-edit" | "mkdir" | "existing-directory" | "write";
+type Operation = "read" | "mime" | "access-read" | "access-edit" | "mkdir" | "existing-directory" | "write" | "unlink";
+
+/** Guarded removal of one file (never a directory). Follows the same launch policy as writes. */
+export interface TaskRemoveOperations {
+    remove(path: string): Promise<void>;
+}
+
+/**
+ * Policy pre-checks with no I/O, so a multi-file tool can validate a whole
+ * request before changing anything. Each throws the same refusal the operation
+ * itself would; unconfined plans allow everything.
+ */
+export interface TaskAccessChecks {
+    write(path: string): void;
+    remove(path: string): void;
+}
+
+function refusal(verb: string, decision: WriteAccessDecision): Error {
+    const detail = !decision.allowed && decision.deniedBy ? ` (protected by ${decision.deniedBy})` : "";
+    return new Error(`Task sandbox refused to ${verb} ${decision.path}: ${decision.allowed ? "" : decision.reason}${detail}.`);
+}
+
+/**
+ * Removing an entry is judged on both its resolved target and its own directory
+ * entry, so a link can neither remove a protected file nor hide a protected entry.
+ * The entry is evaluated without following its final component: the parent is
+ * canonicalized, the leaf is taken literally. Otherwise a link planted in
+ * `~/.ssh` or a sibling repository would be judged by its (deletable) target.
+ */
+export function removeDecision(path: string, policy: CompiledSandboxWritePolicy): WriteAccessDecision {
+    const target = evaluateDeleteAccess(path, policy);
+    if (!target.allowed) return target;
+    const entry = join(canonicalizePath(dirname(path)), basename(path));
+    if (entry === target.path) return target;
+    const literalLeaf: SandboxSeams = {
+        canonicalize: (candidate) => {
+            if (candidate === entry) throw new Error("the leaf entry is judged literally");
+            return realpathSync.native(candidate);
+        },
+    };
+    return evaluateDeleteAccess(entry, policy, literalLeaf);
+}
 
 function mimeType(data: Buffer): string | null {
     const ascii = (at: number, text: string) => data.toString("ascii", at, at + text.length) === text;
@@ -115,10 +161,29 @@ function mimeType(data: Buffer): string | null {
     return null;
 }
 
-export function createTaskFileOperations(controller: TaskFileController): {
-    read: ReadOperations; write: WriteOperations; edit: EditOperations;
+export function createTaskFileOperations(controller: TaskFileController, diagnostics?: Pick<SandboxDiagnostics, "observe">, toolOverride?: string): {
+    read: ReadOperations; write: WriteOperations; edit: EditOperations; remove: TaskRemoveOperations; check: TaskAccessChecks;
 } {
-    async function run(operation: Operation, path: string, content?: string): Promise<Buffer | void> {
+    function resource(path: string, policy: CompiledSandboxWritePolicy): DiagnosticResource {
+        path = canonicalizePath(path);
+        const inside = (root: string) => path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`);
+        if (policy.credentialPaths?.some(inside)) return "credential-files";
+        return inside(policy.writableRoot) ? "project-files" : "outside-project-files";
+    }
+    const observe = (tool: string, operation: Operation | "remove", path: string, policy: CompiledSandboxWritePolicy,
+        basis: "policy-refusal" | "os-permission-error", outcome: "denied" | "succeeded") =>
+        { try { diagnostics?.observe({ tool, operation: { operation, path }, resource: resource(path, policy), basis, outcome }); }
+          catch { /* Diagnostics must never change the operation's outcome. */ } };
+
+    async function run(operation: Operation, path: string, content?: string, tool = "read"): Promise<Buffer | void> {
+        tool = toolOverride ?? tool;
+        const result = await perform(operation, path, content, tool);
+        try { diagnostics?.observe({ tool, operation: { operation, path }, resource: "unknown",
+            basis: "os-permission-error", outcome: "succeeded" }); } catch { /* Observation is nonfatal. */ }
+        return result;
+    }
+
+    async function perform(operation: Operation, path: string, content?: string, tool = "read"): Promise<Buffer | void> {
         const plan = controller.requireLaunchPlan();
         if (!plan.confined) {
             switch (operation) {
@@ -138,24 +203,38 @@ export function createTaskFileOperations(controller: TaskFileController): {
                     return;
                 case "mkdir": await mkdir(path, { recursive: true }); return;
                 case "write": return writeFile(path, content!, "utf8");
+                case "unlink":
+                    if ((await lstat(path)).isDirectory()) throw Object.assign(new Error("Refusing to remove a directory"), { code: "EISDIR" });
+                    return unlink(path);
             }
         }
 
         const policy = compileWritePolicy(plan.policy);
-        const writing = operation === "write" || operation === "mkdir" || operation === "access-edit";
+        if (operation === "unlink") {
+            const decision = removeDecision(path, policy);
+            if (!decision.allowed) {
+                observe(tool, operation, path, policy, "policy-refusal", "denied");
+                throw refusal("remove", decision);
+            }
+        }
+        const writing = operation === "write" || operation === "mkdir" || operation === "access-edit" || operation === "unlink";
         const decision = writing ? evaluateWriteAccess(path, policy) : evaluateReadAccess(path, policy);
         if (!decision.allowed && operation !== "existing-directory") {
             if (operation === "mkdir" && decision.reason === "permission-denied") {
                 // SDK write prepares the parent even when it already exists.
                 // Confirm that no-op inside confinement; never grant mkdir.
-                try { await run("existing-directory", path); return; } catch { /* Preserve the original refusal. */ }
+                try { await run("existing-directory", path, undefined, tool); return; } catch { /* Preserve the original refusal. */ }
             }
             const detail = "deniedBy" in decision ? ` (protected by ${decision.deniedBy})` : "";
+            observe(tool, operation, path, policy, "policy-refusal", "denied");
             throw new Error(`Task sandbox refused to ${writing ? "write" : "read"} ${decision.path}: ${decision.reason}${detail}.`);
         }
         if (operation === "access-edit") {
             const readable = evaluateReadAccess(path, policy);
-            if (!readable.allowed) throw new Error(`Task sandbox refused to read ${readable.path}: ${readable.reason}.`);
+            if (!readable.allowed) {
+                observe(tool, operation, path, policy, "policy-refusal", "denied");
+                throw new Error(`Task sandbox refused to read ${readable.path}: ${readable.reason}.`);
+            }
         }
         if (content !== undefined && Buffer.byteLength(content, "utf8") > MAX_FILE_BYTES) {
             throw new Error("File exceeds 8 MiB operation limit");
@@ -203,6 +282,9 @@ export function createTaskFileOperations(controller: TaskFileController): {
             child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-2048); });
             child.stdin.on("error", () => {}); // An early sandbox failure may close stdin.
             child.on("error", (error) => {
+                if (["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+                    observe(tool, operation, path, policy, "os-permission-error", "denied");
+                }
                 if (!finished) { finished = true; clearTimeout(timer); void unlink(profilePath).catch(() => {}); reject(error); }
             });
             child.on("close", (code) => {
@@ -217,6 +299,7 @@ export function createTaskFileOperations(controller: TaskFileController): {
                 if (!result.ok) {
                     const error = new Error(result.error ?? `Task file sandbox failed (${code})`) as NodeJS.ErrnoException;
                     error.code = result.code;
+                    if (["EACCES", "EPERM"].includes(result.code ?? "")) observe(tool, operation, path, policy, "os-permission-error", "denied");
                     return reject(error);
                 }
                 if (code !== 0) return reject(new Error(`Task file sandbox exited ${code}: ${stderr}`));
@@ -226,20 +309,33 @@ export function createTaskFileOperations(controller: TaskFileController): {
         });
     }
 
+    const check = (verb: "write" | "remove") => (path: string) => {
+        const plan = controller.requireLaunchPlan();
+        if (!plan.confined) return;
+        const policy = compileWritePolicy(plan.policy);
+        const decision = verb === "write" ? evaluateWriteAccess(path, policy) : removeDecision(path, policy);
+        if (!decision.allowed) {
+            observe("apply_patch", verb === "remove" ? "unlink" : "write", path, policy, "policy-refusal", "denied");
+            throw refusal(verb, decision);
+        }
+    };
+
     return {
+        remove: { remove: (path) => run("unlink", path, undefined, "apply_patch") as Promise<void> },
+        check: { write: check("write"), remove: check("remove") },
         read: {
             readFile: (path) => run("read", path) as Promise<Buffer>,
             access: (path) => run("access-read", path) as Promise<void>,
             detectImageMimeType: async (path) => mimeType(await run("mime", path) as Buffer),
         },
         write: {
-            mkdir: (path) => run("mkdir", path) as Promise<void>,
-            writeFile: (path, content) => run("write", path, content) as Promise<void>,
+            mkdir: (path) => run("mkdir", path, undefined, "write") as Promise<void>,
+            writeFile: (path, content) => run("write", path, content, "write") as Promise<void>,
         },
         edit: {
-            readFile: (path) => run("read", path) as Promise<Buffer>,
-            access: (path) => run("access-edit", path) as Promise<void>,
-            writeFile: (path, content) => run("write", path, content) as Promise<void>,
+            readFile: (path) => run("read", path, undefined, "edit") as Promise<Buffer>,
+            access: (path) => run("access-edit", path, undefined, "edit") as Promise<void>,
+            writeFile: (path, content) => run("write", path, content, "edit") as Promise<void>,
         },
     };
 }

@@ -4,9 +4,13 @@
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync, readFileSync, readdirSync, existsSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspectDaemonOwner } from "../../pi-better-server/src/daemon-owner.ts";
+import { removeOwnedFixture, stopOwnedRuntime } from "../../../scripts/test-support/remove-owned-fixture.mjs";
+import { startWorkRuntimeFixture } from "./work-runtime-fixture.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "catalog-lifecycle-"));
 const runtimeTmp = join(root, "tmp");
@@ -22,15 +26,18 @@ const {
     loadLaunchSnapshot,
     noteCatalogHost,
     prepareCatalogJob,
+    catalogDefaultNote,
     roleSlug,
     tiersForLaunch,
 } = await import("../catalog-runtime.ts");
+const { SANDBOX_POLICY_CHANNEL, SANDBOX_POLICY_REQUEST_CHANNEL } = await import("../permission-policy.ts");
 const { configureTierPolicy } = await import("../tier-policy.ts");
 const { setConfigForTests } = await import("../config.ts");
 const { buildDetailLines, buildNavigatorDetail } = await import("../navigator.mjs");
 const { mergeJobOptions } = await import("../batch.mjs");
 const { baseDir, readMeta, writeMeta } = await import("../registry.ts");
 const { CATALOG_LABEL_DIRECTORY } = await import("../catalog-identity.ts");
+let releaseRegisteredForeground;
 
 function model(provider, id, extra = {}) {
     return { provider, id, reasoning: true, ...extra };
@@ -56,10 +63,10 @@ function fixture() {
                 foregroundModel: "openai/gpt-6-luna",
                 configuredDefaultModel: null,
                 registry: registryOf(
-                    model("openai", "gpt-6-sol"),
+                    model("openai", "gpt-6.1-sol"),
                     model("openai", "gpt-6-luna"),
                     model("openai", "gpt-6-astra"),
-                    model("openai", "gpt-6-sol-backup"),
+                    model("openai", "gpt-6.1-sol-backup"),
                 ),
                 ...extra,
             };
@@ -86,6 +93,46 @@ ${body}
 
 describe("catalog runtime", () => {
     after(() => setConfigForTests(undefined));
+
+    it("compares only the default fields a definition sets", () => {
+        const record = (kind, model, effort, modelSource = "invocation", adjusted = false) => ({
+            kind,
+            effective: {
+                model: { value: model, source: "role-default", explicit: false },
+                effort: { value: effort, source: "role-default", explicit: false },
+                tier: { value: null, source: "absent", explicit: false },
+            },
+            modelSelection: { source: modelSource },
+            effortSelection: { adjusted },
+        });
+        assert.equal(catalogDefaultNote(undefined, "openai/gpt-6-astra", "high"), undefined);
+        assert.equal(catalogDefaultNote(record("role", null, null), "openai/gpt-6-astra", "high"), undefined);
+        assert.equal(catalogDefaultNote(record("role", "openai/gpt-6.1-sol", "high"), "openai/gpt-6.1-sol", "high"), undefined);
+        // A providerless default matches its resolved provider/id, including a nested id.
+        assert.equal(catalogDefaultNote(record("role", "gpt-6.1-sol", null), "openai/gpt-6.1-sol", "low"), undefined);
+        assert.equal(catalogDefaultNote(record("role", "gpt-6.1-sol", null), "openrouter/openai/gpt-6.1-sol", "low"), undefined);
+        assert.equal(catalogDefaultNote(record("role", "gpt-6.1-sol", null, "role-default"), "openrouter/openai/gpt-6.1-sol", undefined), undefined);
+        assert.equal(
+            catalogDefaultNote(record("role", "openai/gpt-6.1-sol", "high", "tier-candidate"), "openai/gpt-6.1-sol-backup", "high"),
+            "model openai/gpt-6.1-sol-backup@high (role default openai/gpt-6.1-sol@high unavailable; same-tier fallback)",
+        );
+        assert.equal(
+            catalogDefaultNote(record("role", "openai/gpt-6.1-sol", "xhigh", "role-default", true), "openai/gpt-6.1-sol", "high"),
+            "model openai/gpt-6.1-sol@high (role default openai/gpt-6.1-sol@xhigh; effort capped at high by the model)",
+        );
+        assert.equal(
+            catalogDefaultNote(record("agent", "openai/gpt-6.1-sol", "xhigh", "configured-default", true), "openai/gpt-6-luna", "high"),
+            "model openai/gpt-6-luna@high (agent default openai/gpt-6.1-sol@xhigh unavailable; configured-default fallback; effort capped at high by the model)",
+        );
+        assert.equal(
+            catalogDefaultNote(record("agent", "openai/gpt-6.1-sol", null), "openai/gpt-6-astra", undefined),
+            "model openai/gpt-6-astra (agent default openai/gpt-6.1-sol)",
+        );
+        assert.equal(
+            catalogDefaultNote(record("role", null, "high"), "openai/gpt-6-astra", "low"),
+            "model openai/gpt-6-astra@low (role default effort high)",
+        );
+    });
 
     it("resolves a named agent before launch and keeps the defined name", async () => {
         const fx = fixture();
@@ -135,14 +182,14 @@ describe("catalog runtime", () => {
         writeFileSync(reviewPath, readFileSync(reviewPath, "utf8").replace("name: Payments Developer", "name: Review Agent"));
         const h = fx.host();
         const first = loadLaunchSnapshot(h);
-        const developer = await prepareCatalogJob(first, { prompt: "Implement.", agent: "agent.payments", model: "openai/gpt-6-sol", thinking: "high" }, h);
+        const developer = await prepareCatalogJob(first, { prompt: "Implement.", agent: "agent.payments", model: "openai/gpt-6.1-sol", thinking: "high" }, h);
         const reviewer = await prepareCatalogJob(first, { prompt: "Review.", agent: "agent.review", model: "openai/gpt-6-astra", thinking: "medium" }, h);
         assert.equal(developer.status, "ready", developer.message);
         assert.equal(reviewer.status, "ready", reviewer.message);
         assert.equal(developer.assign.catalog.snapshotDigest, reviewer.assign.catalog.snapshotDigest);
         assert.equal(developer.assign.name, "Payments Developer");
         assert.equal(reviewer.assign.name, "Review Agent");
-        assert.equal(developer.assign.model, "openai/gpt-6-sol");
+        assert.equal(developer.assign.model, "openai/gpt-6.1-sol");
         assert.equal(reviewer.assign.model, "openai/gpt-6-astra");
         const roleFile = join(fx.userRoot, "agents", "roles", "role.developer.md");
         mkdirSync(join(roleFile, ".."), { recursive: true });
@@ -153,7 +200,7 @@ id: role.developer
 name: Developer
 description: Edited after admission.
 defaults:
-  model: openai/gpt-6-sol
+  model: openai/gpt-6.1-sol
   effort: low
   tier: balanced
 ---
@@ -191,6 +238,24 @@ Edited instructions.
         assert.deepEqual(distinct.jobs.map((job) => job.role), ["role.developer", "role.reviewer"]);
     });
 
+    it("keeps saved conversation selectors out of catalog clarification and expansion", async () => {
+        const continued = { prompt: "Follow up.", session_id: "saved-native-session",
+            agent: "agent.payments", role: ["role.developer", "role.reviewer"] };
+        const named = { prompt: "Named follow up.", session_name: "worker", role: ["role.reviewer", "role.explorer"] };
+        const result = await clarifyCatalogRequest([
+            continued,
+            { prompt: "Fresh work.", role: "role.developer" },
+            named,
+        ], { hasUI: false });
+        assert.equal(result.status, "resolved");
+        assert.equal(result.jobs.length, 3);
+        assert.deepEqual(result.jobs[0].role, continued.role);
+        assert.equal(result.jobs[0].agent, continued.agent);
+        assert.equal(result.jobs[0].session_id, continued.session_id);
+        assert.equal(result.jobs[2].session_name, named.session_name);
+        assert.deepEqual(result.jobs[2].role, named.role);
+    });
+
     it("splits one ambiguous run into single-role jobs and keeps the other job", async () => {
         const result = await clarifyCatalogRequest([
             { prompt: "Both.", role: ["role.developer", "role.reviewer"] },
@@ -222,27 +287,27 @@ Edited instructions.
         const policy = tiersForLaunch({
             tierPolicy: {
                 balanced: {
-                    members: ["openai/gpt-6-sol", "openai/gpt-6-sol-backup"],
-                    candidates: ["openai/gpt-6-sol-backup"],
+                    members: ["openai/gpt-6.1-sol", "openai/gpt-6.1-sol-backup"],
+                    candidates: ["openai/gpt-6.1-sol-backup"],
                 },
             },
         });
         assert.deepEqual(policy, configureTierPolicy({
             balanced: {
-                members: ["openai/gpt-6-sol", "openai/gpt-6-sol-backup"],
-                candidates: ["openai/gpt-6-sol-backup"],
+                members: ["openai/gpt-6.1-sol", "openai/gpt-6.1-sol-backup"],
+                candidates: ["openai/gpt-6.1-sol-backup"],
             },
         }));
         const fx = fixture();
         writeAgent(fx.userRoot, "agent.payments", "role.developer", "Look at payments.");
         const h = fx.host({
             tiers: policy,
-            registry: registryOf(model("openai", "gpt-6-luna"), model("openai", "gpt-6-sol-backup")),
+            registry: registryOf(model("openai", "gpt-6-luna"), model("openai", "gpt-6.1-sol-backup")),
         });
         const snapshot = loadCatalog({ cwd: h.cwd, projectTrusted: true, userRoot: h.userRoot });
         const prepared = await prepareCatalogJob(snapshot, { prompt: "Fallback.", agent: "agent.payments" }, h);
         assert.equal(prepared.status, "ready", prepared.message);
-        assert.equal(prepared.assign.model, "openai/gpt-6-sol-backup");
+        assert.equal(prepared.assign.model, "openai/gpt-6.1-sol-backup");
         assert.equal(prepared.assign.catalog.modelSelection.source, "tier-candidate");
         assert.equal(prepared.assign.catalog.effortSelection.actual, "high");
     });
@@ -264,7 +329,7 @@ Edited instructions.
             snapshotDigest: snapshot.digest,
         });
         assert.equal(developer.launchable, true);
-        assert.equal(developer.actualModel, "openai/gpt-6-sol");
+        assert.equal(developer.actualModel, "openai/gpt-6.1-sol");
         assert.equal(developer.capabilities.grantedByCatalog, false);
         assert.ok(developer.capabilities.enforcedExistingControls.includes("tool selection"));
         assert.equal(enrich({
@@ -279,10 +344,10 @@ Edited instructions.
     });
 
     it("re-reads registry availability and tool config on every inspection", () => {
-        const models = [model("openai", "gpt-6-sol")];
+        const models = [model("openai", "gpt-6.1-sol")];
         const h = fixture().host({
             registry: { getAvailable: () => models, find: () => undefined },
-            foregroundModel: "openai/gpt-6-sol",
+            foregroundModel: "openai/gpt-6.1-sol",
             configuredDefaultModel: null,
         });
         noteCatalogHost(h);
@@ -306,6 +371,29 @@ Edited instructions.
         assert.equal(retiled.capabilities.effective.nesting.allowNested, false);
         assert.equal(retiled.capabilities.effective.extensions.providerExtensions, "unknown");
         assert.notDeepEqual(first.capabilities.effective, retiled.capabilities.effective);
+    });
+
+    it("keeps sandbox capability inspection scoped to its Pi event bus", () => {
+        const h = fixture().host();
+        noteCatalogHost(h);
+        setConfigForTests({ defaultModel: null, tierPolicy: null });
+        const snapshot = loadLaunchSnapshot(h);
+        const input = { inspection: { id: "role.developer", found: true }, snapshotDigest: snapshot.digest };
+        const events = new EventEmitter();
+        const permissions = { enabled: true, projectFiles: "write", outsideProject: "read",
+            storedCredentials: "off", commands: true, network: false };
+        events.on(SANDBOX_POLICY_REQUEST_CHANNEL, () => events.emit(SANDBOX_POLICY_CHANNEL, {
+            state: "disabled", subagentPermissions: permissions,
+        }));
+        const enabled = createLaunchEnricher({ events });
+        const fresh = createLaunchEnricher({ events: new EventEmitter() });
+        assert.equal(enabled(input).capabilities.effective.sandbox.enabled, true);
+        assert.deepEqual(fresh(input).capabilities.effective.sandbox, {
+            enabled: false, applied: false, writes: "unconfined",
+        });
+        assert.deepEqual(enabled(input).capabilities.effective.sandbox.permissions, permissions);
+        assert.equal(enabled(input).capabilities.effective.workspace.cwd, h.cwd);
+        assert.equal(enabled(input).capabilities.grantedByCatalog, false);
     });
 
     it("applies each ambiguous job's choice only to that job", async () => {
@@ -358,12 +446,12 @@ Edited instructions.
             now: 2_000,
         });
         assert.equal(detail.name, "Payments Developer");
-        assert.equal(detail.role, "role.developer");
+        assert.equal(detail.role, "developer");
         assert.equal(detail.model, "openai/gpt-6-astra");
         assert.equal(detail.effort, "high");
         const text = buildDetailLines(detail, { width: 100, truncate: (line) => line }).join("\n");
         assert.match(text, /sa_catalog/);
-        assert.match(text, /role\.developer/);
+        assert.match(text, /^   role +developer$/m);
         assert.match(text, /gpt-6-astra/);
         assert.match(text, /high/);
         assert.equal(roleSlug("role.developer"), "developer");
@@ -402,6 +490,7 @@ Edited instructions.
 
 describe("registered catalog spawn", { concurrency: false }, () => {
     let tools;
+    let lastContext, catalogHost;
     const fx = fixture();
 
     before(async () => {
@@ -419,7 +508,9 @@ while [[ $# -gt 0 ]]; do
     *) shift ;;
   esac
 done
-base=$(dirname "$sess")
+// Native sessions now live in the durable Pi agent directory, so the fake child
+// is told the volatile registry root explicitly instead of deriving it.
+base="$PI_SUBAGENTS_TEST_REGISTRY"
 mkdir -p "$base/runs/$id"
 printf '%s\\n' "\${args[@]}" > "$base/runs/$id/argv.txt"
 printf '%s\\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"done"}]}]}' > "$base/runs/$id/output.log"
@@ -429,32 +520,50 @@ fi
 `);
         chmodSync(piPath, 0o755);
         process.env.PATH = `${binDir}:${process.env.PATH}`;
+        process.env.PI_SUBAGENTS_TEST_REGISTRY = baseDir();
         process.env.PI_CODING_AGENT_DIR = fx.userRoot;
+        const stopRuntime = await startWorkRuntimeFixture();
+        catalogHost = await import("../catalog-host-admission.ts");
         writeAgent(fx.userRoot, "agent.payments", "role.developer", "Look at payments.");
         const extension = await import(`../index.ts?catalog-lifecycle=${Date.now()}`);
         tools = {};
+        const shutdownHandlers = [];
+        releaseRegisteredForeground = async () => {
+            await waitForNoRunning();
+            const serverDir = join(fx.userRoot, "server");
+            const owner = inspectDaemonOwner(serverDir);
+            for (const handler of shutdownHandlers) {
+                await handler({ type: "session_shutdown", reason: "shutdown" }, lastContext);
+            }
+            await stopOwnedRuntime(serverDir, owner.status === "live" ? owner.owner : undefined);
+            catalogHost.closeCatalogHost();
+            await stopRuntime();
+        };
+        const { managedDomainPort } = await import("./managed-domain-port.mjs");
         extension.default({
             registerTool(def) { tools[def.name] = def; },
             registerCommand() {},
-            on() {},
+            on(event, handler) { if (event === "session_shutdown") shutdownHandlers.push(handler); },
             sendMessage() {},
-        });
+        }, managedDomainPort());
     });
 
     function ctx() {
-        return {
+        lastContext = {
             cwd: fx.cwd,
             hasUI: false,
             mode: "tui",
             model: { provider: "openai", id: "gpt-6-luna" },
             modelRegistry: registryOf(
-                model("openai", "gpt-6-sol"),
+                model("openai", "gpt-6.1-sol"),
                 model("openai", "gpt-6-luna"),
                 model("openai", "gpt-6-astra"),
             ),
             isProjectTrusted: () => true,
             ui: { setWidget() {}, notify() {}, select: async () => undefined },
         };
+        catalogHost.noteCatalogHostContext(lastContext, () => ({}));
+        return lastContext;
     }
 
     function textOf(result) {
@@ -472,6 +581,7 @@ fi
         }, null, null, ctx());
         const text = textOf(result);
         assert.match(text, /Payments Developer/);
+        assert.match(text, /^Model openai\/gpt-6-astra@high \(agent default openai\/gpt-6\.1-sol@high\)\.$/m);
         const id = text.match(/id=(sa_\S+)/)[1];
         const run = join(runtimeTmp, "pi-better-subagents", "runs", id);
         const meta = JSON.parse(readFileSync(join(run, "meta.json"), "utf8"));
@@ -482,16 +592,9 @@ fi
         assert.equal(meta.catalog.roleId, "role.developer");
         assert.equal(meta.catalog.modelSelection.source, "invocation");
         assert.equal(meta.catalog.capabilities.grantedByCatalog, false);
-        let argv = "";
-        for (let attempt = 0; attempt < 40; attempt++) {
-            try {
-                argv = readFileSync(join(run, "argv.txt"), "utf8");
-                if (argv.includes("--model\nopenai/gpt-6-astra") && argv.includes("--thinking\nhigh")) break;
-            } catch {
-                // The child may not have created its argument capture yet.
-            }
-            await new Promise((resolve) => setTimeout(resolve, 25));
-        }
+        // The fake child writes argv.txt before it exits; the exit is the signal it is there.
+        await settledMeta(id);
+        const argv = readFileSync(join(run, "argv.txt"), "utf8");
         assert.match(argv, /--model\nopenai\/gpt-6-astra/);
         assert.match(argv, /--thinking\nhigh/);
         assert.match(readFileSync(join(run, "prompt.md"), "utf8"), /Look at payments\./);
@@ -517,6 +620,9 @@ fi
 
         const namedId = runIdFrom(namedResult);
         const roleId = runIdFrom(roleResult);
+        // A fallback is worded as a fallback, so the parent does not mistake it for an override to undo.
+        assert.match(textOf(namedResult), /^Model xai\/grok-4\.7@high \(agent default openai\/gpt-6\.1-sol@high unavailable; foreground fallback\)\.$/m);
+        assert.match(textOf(roleResult), /^Model xai\/grok-4\.7@high \(role developer default openai\/gpt-6\.1-sol@high unavailable; foreground fallback\)\.$/m);
         const named = metaOf(namedId);
         const role = metaOf(roleId);
         const roleInstructions = loadCatalog({
@@ -530,7 +636,7 @@ fi
         assert.equal(named.catalog.roleId, "role.developer");
         assert.equal(named.model, "xai/grok-4.7");
         assert.equal(named.effort, "high");
-        assert.equal(named.catalog.modelSelection.requested, "openai/gpt-6-sol");
+        assert.equal(named.catalog.modelSelection.requested, "openai/gpt-6.1-sol");
         assert.equal(named.catalog.modelSelection.requestedSource, "role-default");
         assert.equal(named.catalog.modelSelection.source, "foreground");
         assert.equal(named.catalog.effortSelection.source, "role-default");
@@ -540,7 +646,7 @@ fi
         assert.equal(role.catalog.roleId, "role.developer");
         assert.equal(role.model, "xai/grok-4.7");
         assert.equal(role.effort, "high");
-        assert.equal(role.catalog.modelSelection.requested, "openai/gpt-6-sol");
+        assert.equal(role.catalog.modelSelection.requested, "openai/gpt-6.1-sol");
         assert.equal(role.catalog.modelSelection.requestedSource, "role-default");
         assert.equal(role.catalog.modelSelection.source, "foreground");
         assert.equal(role.catalog.effortSelection.source, "role-default");
@@ -567,6 +673,7 @@ fi
             tools: "read,bash",
             sandbox: false,
         }, null, null, ctx());
+        assert.doesNotMatch(textOf(result), /default/);
         const id = textOf(result).match(/id=(sa_\S+)/)[1];
         const meta = JSON.parse(readFileSync(join(runtimeTmp, "pi-better-subagents", "runs", id, "meta.json"), "utf8"));
         assert.equal(meta.name, "legacy-name");
@@ -598,21 +705,73 @@ fi
         writeFileSync(reviewPath, readFileSync(reviewPath, "utf8").replace("name: Payments Developer", "name: Review Agent"));
         const result = await tools.subagent_spawn_batch.execute("tc", {
             jobs: [
-                { prompt: "Implement.", agent: "agent.payments", model: "openai/gpt-6-sol", thinking: "high" },
+                { prompt: "Implement.", agent: "agent.payments", model: "openai/gpt-6.1-sol", thinking: "high" },
                 { prompt: "Review.", agent: "agent.review", model: "openai/gpt-6-astra", thinking: "medium" },
             ],
             shared: { tools: "read,bash", sandbox: false },
         }, null, null, ctx());
         const text = textOf(result);
-        const ids = [...text.matchAll(/sa_[a-z0-9_]+/g)].map((match) => match[0]);
+        const ids = [...text.matchAll(/\bsa_[a-z0-9_]+/g)].map((match) => match[0]);
         assert.equal(ids.length, 2);
+        // Both jobs name their own defaults explicitly, so neither launch line carries a note.
+        assert.match(text, /• Payments Developer → sa_[a-z0-9_]+$/m);
+        assert.match(text, /• Review Agent → sa_[a-z0-9_]+$/m);
         const metas = ids.map((id) => JSON.parse(readFileSync(join(runtimeTmp, "pi-better-subagents", "runs", id, "meta.json"), "utf8")));
         assert.equal(metas[0].catalog.snapshotDigest, metas[1].catalog.snapshotDigest);
-        assert.equal(metas[0].model, "openai/gpt-6-sol");
+        assert.equal(metas[0].model, "openai/gpt-6.1-sol");
         assert.equal(metas[1].model, "openai/gpt-6-astra");
         assert.equal(metas[0].effort, "high");
         assert.equal(metas[1].effort, "medium");
         assert.notEqual(metas[0].catalog.id, metas[1].catalog.id);
+    });
+
+    it("adds no model note when a role launch uses its default", async (t) => {
+        setConfigForTests({ defaultModel: null, maxConcurrent: 64, tierPolicy: null });
+        t.after(() => setConfigForTests(undefined));
+        const result = await tools.subagent_spawn.execute("tc", {
+            prompt: "Build on the default.",
+            role: "role.developer",
+            tools: "read,bash",
+            sandbox: false,
+        }, null, null, ctx());
+        const text = textOf(result);
+        assert.doesNotMatch(text, /default openai/);
+        const meta = metaOf(runIdFrom(result));
+        assert.equal(meta.model, "openai/gpt-6.1-sol");
+        assert.equal(meta.effort, "high");
+    });
+
+    it("notes an effort-only override against the role default", async (t) => {
+        setConfigForTests({ defaultModel: null, maxConcurrent: 64, tierPolicy: null });
+        t.after(() => setConfigForTests(undefined));
+        const result = await tools.subagent_spawn.execute("tc", {
+            prompt: "Build lighter.",
+            role: "role.developer",
+            thinking: "low",
+            tools: "read,bash",
+            sandbox: false,
+        }, null, null, ctx());
+        assert.match(textOf(result), /^Model openai\/gpt-6\.1-sol@low \(role developer default openai\/gpt-6\.1-sol@high\)\.$/m);
+    });
+
+    it("notes a batch shared model override on every job it changes", async (t) => {
+        setConfigForTests({ defaultModel: null, maxConcurrent: 64, tierPolicy: null });
+        t.after(() => setConfigForTests(undefined));
+        const result = await tools.subagent_spawn_batch.execute("tc", {
+            jobs: [
+                { prompt: "Implement A.", alias: "dev-a" },
+                { prompt: "Implement B.", alias: "dev-b" },
+                { prompt: "Review.", role: "role.reviewer", alias: "rev" },
+            ],
+            shared: { role: "role.developer", model: "openai/gpt-6-astra", tools: "read,bash", sandbox: false },
+        }, null, null, ctx());
+        const text = textOf(result);
+        const lines = text.split("\n").filter((line) => line.startsWith("• "));
+        assert.equal(lines.length, 3, text);
+        assert.match(lines[0], /^• \S*dev-a\S* → sa_[a-z0-9_]+ · model openai\/gpt-6-astra@high \(role developer default openai\/gpt-6\.1-sol@high\)$/);
+        assert.match(lines[1], /^• \S*dev-b\S* → sa_[a-z0-9_]+ · model openai\/gpt-6-astra@high \(role developer default openai\/gpt-6\.1-sol@high\)$/);
+        // The reviewer default is astra@medium, so the shared model changes nothing there.
+        assert.match(lines[2], /^• \S*rev\S* → sa_[a-z0-9_]+$/);
     });
 
     it("treats a blocked catalog job as a batch failure and does not start that child", async () => {
@@ -638,8 +797,9 @@ fi
         assert.equal(typeof tools.agents_catalog.execute, "function");
     });
 
+    // \b: a batch id such as batch_xxxsa_5 must not match as a run id.
     function runIdFrom(result) {
-        const match = textOf(result).match(/sa_[a-z0-9_]+/);
+        const match = textOf(result).match(/\bsa_[a-z0-9_]+/);
         assert.ok(match, textOf(result));
         return match[0];
     }
@@ -648,13 +808,17 @@ fi
         return JSON.parse(readFileSync(join(baseDir(), "runs", id, "meta.json"), "utf8"));
     }
 
+    // Wait for the child's exit to be recorded; a slow host is bounded by the test runner, not a poll count.
     async function settledMeta(id) {
-        for (let attempt = 0; attempt < 40; attempt++) {
-            const meta = metaOf(id);
-            if (meta.status !== "running") return meta;
+        for (;;) {
+            try {
+                const meta = metaOf(id);
+                if (meta.status !== "running") return meta;
+            } catch (error) {
+                if (error?.code !== "ENOENT") throw error;
+            }
             await new Promise((resolve) => setTimeout(resolve, 25));
         }
-        return metaOf(id);
     }
 
     it("spawns direct-role numeric and alias labels through the registered tool", async () => {
@@ -688,7 +852,7 @@ fi
         for (const meta of metas) {
             assert.equal(meta.catalog.identity.label, meta.name);
             assert.equal(meta.catalog.roleId, "role.developer");
-            assert.equal(meta.model, "openai/gpt-6-sol");
+            assert.equal(meta.model, "openai/gpt-6.1-sol");
             assert.equal(meta.effort, "high");
             assert.equal(meta.catalog.modelSelection.source, "role-default");
             assert.equal(meta.catalog.effortSelection.actual, "high");
@@ -702,7 +866,7 @@ fi
         assert.notEqual(finished.status, "running");
         assert.equal(finished.name, metas[0].name);
         assert.equal(finished.catalog.identity.label, metas[0].name);
-        assert.equal(finished.catalog.modelSelection.actual, "openai/gpt-6-sol");
+        assert.equal(finished.catalog.modelSelection.actual, "openai/gpt-6.1-sol");
         const stale = readMeta(ids[0]);
         stale.name = "job-1";
         stale.catalog = { identity: { label: "stale" }, modelSelection: { actual: "stale" } };
@@ -712,7 +876,7 @@ fi
         assert.equal(kept.name, metas[0].name);
         assert.equal(kept.status, "failed");
         assert.equal(kept.catalog.identity.label, metas[0].name);
-        assert.equal(kept.catalog.modelSelection.actual, "openai/gpt-6-sol");
+        assert.equal(kept.catalog.modelSelection.actual, "openai/gpt-6.1-sol");
         const dropped = readMeta(ids[0]);
         delete dropped.name;
         delete dropped.catalog;
@@ -731,13 +895,13 @@ fi
         });
         assert.equal(detail.id, ids[1]);
         assert.equal(detail.name, metas[1].name);
-        assert.equal(detail.role, "role.developer");
-        assert.equal(detail.model, "openai/gpt-6-sol");
+        assert.equal(detail.role, "developer");
+        assert.equal(detail.model, "openai/gpt-6.1-sol");
         assert.equal(detail.effort, "high");
         const lines = buildDetailLines(detail, { width: 120, truncate: (line) => line }).join("\n");
         assert.match(lines, new RegExp(ids[1]));
-        assert.match(lines, /role\.developer/);
-        assert.match(lines, /gpt-6-sol/);
+        assert.match(lines, /^   role +developer$/m);
+        assert.match(lines, /gpt-6\.1-sol/);
         assert.match(lines, /high/);
     });
 
@@ -752,7 +916,7 @@ fi
         }, null, null, ctx());
         const text = textOf(result);
         assert.doesNotMatch(text, /job-1|job-2|job-3/);
-        const ids = [...text.matchAll(/sa_[a-z0-9_]+/g)].map((match) => match[0]);
+        const ids = [...text.matchAll(/\bsa_[a-z0-9_]+/g)].map((match) => match[0]);
         assert.equal(ids.length, 3);
         const metas = ids.map(metaOf);
         assert.equal(metas[0].catalog.snapshotDigest, metas[1].catalog.snapshotDigest);
@@ -761,8 +925,8 @@ fi
         assert.match(metas[1].name, /^developer-\d+$/);
         assert.notEqual(metas[0].name, metas[1].name);
         assert.match(metas[2].name, /^reviewer-/);
-        assert.equal(metas[0].model, "openai/gpt-6-sol");
-        assert.equal(metas[1].model, "openai/gpt-6-sol");
+        assert.equal(metas[0].model, "openai/gpt-6.1-sol");
+        assert.equal(metas[1].model, "openai/gpt-6.1-sol");
         assert.equal(metas[2].model, "openai/gpt-6-astra");
         assert.equal(metas[0].effort, "high");
         assert.equal(metas[2].effort, "medium");
@@ -787,7 +951,7 @@ fi
             sandbox: false,
         }, null, null, ctx());
         const meta = metaOf(runIdFrom(result));
-        assert.equal(meta.model, "openai/gpt-6-sol");
+        assert.equal(meta.model, "openai/gpt-6.1-sol");
         assert.equal(meta.effort, "high");
         assert.equal(meta.catalog.modelSelection.source, "role-default");
     });
@@ -798,22 +962,23 @@ fi
             maxConcurrent: 8,
             tierPolicy: {
                 balanced: {
-                    members: ["openai/gpt-6-sol", "openai/gpt-6-sol-backup"],
-                    candidates: ["openai/gpt-6-sol-backup"],
+                    members: ["openai/gpt-6.1-sol", "openai/gpt-6.1-sol-backup"],
+                    candidates: ["openai/gpt-6.1-sol-backup"],
                 },
             },
         });
         try {
             const host = ctx();
-            host.modelRegistry = registryOf(model("openai", "gpt-6-luna"), model("openai", "gpt-6-sol-backup"));
+            host.modelRegistry = registryOf(model("openai", "gpt-6-luna"), model("openai", "gpt-6.1-sol-backup"));
             const result = await tools.subagent_spawn.execute("tc", {
                 prompt: "Fallback through config.",
                 role: "role.developer",
                 tools: "read,bash",
                 sandbox: false,
             }, null, null, host);
+            assert.match(textOf(result), /^Model openai\/gpt-6\.1-sol-backup@high \(role developer default openai\/gpt-6\.1-sol@high unavailable; same-tier fallback\)\.$/m);
             const meta = metaOf(runIdFrom(result));
-            assert.equal(meta.model, "openai/gpt-6-sol-backup");
+            assert.equal(meta.model, "openai/gpt-6.1-sol-backup");
             assert.equal(meta.effort, "high");
             assert.equal(meta.catalog.modelSelection.source, "tier-candidate");
             assert.equal(meta.catalog.effortSelection.actual, "high");
@@ -828,10 +993,207 @@ fi
             id: "role.developer",
         }, null, null, ctx());
         assert.equal(inspected.details.view.launchable, true);
-        assert.equal(inspected.details.view.actualModel, "openai/gpt-6-sol");
+        assert.equal(inspected.details.view.actualModel, "openai/gpt-6.1-sol");
         assert.equal(inspected.details.view.actualEffort, "high");
+        assert.deepEqual(inspected.details.view.defaults, { model: "openai/gpt-6.1-sol", effort: "high", label: "openai/gpt-6.1-sol@high" });
+        assert.match(inspected.content[0].text.split("\n")[0], / default openai\/gpt-6\.1-sol@high$/);
+        const listed = await tools.agents_catalog.execute("tc", { action: "list" }, null, null, ctx());
+        const agentLine = listed.content[0].text.split("\n").find((line) => line.startsWith("agent agent.payments "));
+        assert.ok(agentLine?.endsWith(" default openai/gpt-6.1-sol@high"), agentLine);
+        const agentEntry = listed.details.entries.find((entry) => entry.id === "agent.payments");
+        assert.equal(agentEntry.defaults.label, "openai/gpt-6.1-sol@high");
         assert.equal(inspected.details.view.capabilities.grantedByCatalog, false);
         assert.equal(inspected.details.wrote, false);
+    });
+
+    describe("short role names (#370)", () => {
+        const VALID = "Valid roles: architect, developer, explorer, product-manager, researcher, reviewer, supervisor, writer.";
+
+        function newRuns(before) {
+            const runsDir = join(runtimeTmp, "pi-better-subagents", "runs");
+            return (existsSync(runsDir) ? readdirSync(runsDir) : []).filter((id) => !before.has(id));
+        }
+
+        function runsNow() {
+            const runsDir = join(runtimeTmp, "pi-better-subagents", "runs");
+            return new Set(existsSync(runsDir) ? readdirSync(runsDir) : []);
+        }
+
+        it("launches a bare, trimmed, mixed-case role name as the stored role id", async (t) => {
+            setConfigForTests({ defaultModel: null, maxConcurrent: 64, tierPolicy: null });
+            t.after(() => setConfigForTests(undefined));
+            for (const role of ["developer", "  Developer ", "ROLE.developer", "role.developer"]) {
+                const result = await tools.subagent_spawn.execute("tc", {
+                    prompt: "Build it.",
+                    role,
+                    tools: "read,bash",
+                    sandbox: false,
+                }, null, null, ctx());
+                // Let each run finish so later tests keep their capacity.
+                const meta = await settledMeta(runIdFrom(result));
+                assert.equal(meta.catalog.kind, "role", role);
+                assert.equal(meta.catalog.id, "role.developer", role);
+                assert.equal(meta.catalog.roleId, "role.developer", role);
+                assert.equal(meta.model, "openai/gpt-6.1-sol", role);
+                assert.equal(meta.effort, "high", role);
+            }
+        });
+
+        it("rejects an unknown bare name, lists the valid short names, and starts no child", async (t) => {
+            setConfigForTests({ defaultModel: null, maxConcurrent: 64, tierPolicy: null });
+            t.after(() => setConfigForTests(undefined));
+            const before = runsNow();
+            await assert.rejects(
+                tools.subagent_spawn.execute("tc", { prompt: "x", role: "devloper", tools: "read,bash", sandbox: false }, null, null, ctx()),
+                (error) => {
+                    assert.match(error.message, /^Unknown role devloper\. /);
+                    assert.ok(error.message.includes(VALID), error.message);
+                    assert.doesNotMatch(error.message, /role\.developer/);
+                    return true;
+                },
+            );
+            assert.deepEqual(newRuns(before), []);
+        });
+
+        it("never resolves a role field to a named agent, bare or prefixed", async (t) => {
+            setConfigForTests({ defaultModel: null, maxConcurrent: 64, tierPolicy: null });
+            t.after(() => setConfigForTests(undefined));
+            const before = runsNow();
+            for (const role of ["payments", "agent.payments"]) {
+                await assert.rejects(
+                    tools.subagent_spawn.execute("tc", { prompt: "x", role, tools: "read,bash", sandbox: false }, null, null, ctx()),
+                    (error) => {
+                        assert.match(error.message, /^Unknown role /);
+                        assert.ok(error.message.includes(VALID), error.message);
+                        return true;
+                    },
+                    role,
+                );
+            }
+            assert.deepEqual(newRuns(before), []);
+            // The same name still works where it belongs: the agent field.
+            const agent = await tools.subagent_spawn.execute("tc", {
+                prompt: "x", agent: "agent.payments", tools: "read,bash", sandbox: false,
+            }, null, null, ctx());
+            assert.equal((await settledMeta(runIdFrom(agent))).catalog.id, "agent.payments");
+        });
+
+        it("resolves a shared bare role and a per-job bare role in one batch", async (t) => {
+            setConfigForTests({ defaultModel: null, maxConcurrent: 64, tierPolicy: null });
+            t.after(() => setConfigForTests(undefined));
+            const result = await tools.subagent_spawn_batch.execute("tc", {
+                jobs: [
+                    { prompt: "Review." },
+                    { prompt: "Build.", role: " DEVELOPER " },
+                ],
+                shared: { role: "reviewer", tools: "read,bash", sandbox: false },
+            }, null, null, ctx());
+            const ids = [...textOf(result).matchAll(/\bsa_[a-z0-9_]+/g)].map((match) => match[0]);
+            assert.equal(ids.length, 2, textOf(result));
+            const metas = await Promise.all(ids.map(settledMeta));
+            assert.deepEqual(metas.map((meta) => meta.catalog.roleId), ["role.reviewer", "role.developer"]);
+            assert.deepEqual(metas.map((meta) => meta.model), ["openai/gpt-6-astra", "openai/gpt-6.1-sol"]);
+            // A per-job override names the short role in its default note.
+            const noted = await tools.subagent_spawn_batch.execute("tc", {
+                jobs: [{ prompt: "Build.", role: "developer", model: "openai/gpt-6-astra@high", name: "noted" }],
+                shared: { tools: "read,bash", sandbox: false },
+            }, null, null, ctx());
+            assert.match(textOf(noted), /· model openai\/gpt-6-astra@high \(role developer default openai\/gpt-6\.1-sol@high\)$/m);
+            await settledMeta(runIdFrom(noted));
+        });
+
+        it("rejects an unknown bare role in a batch job without starting it", async (t) => {
+            setConfigForTests({ defaultModel: null, maxConcurrent: 64, tierPolicy: null });
+            t.after(() => setConfigForTests(undefined));
+            const before = runsNow();
+            const result = await tools.subagent_spawn_batch.execute("tc", {
+                jobs: [{ prompt: "x", role: "payments" }],
+                shared: { tools: "read,bash", sandbox: false },
+            }, null, null, ctx());
+            assert.match(textOf(result), /Unknown role payments\./);
+            assert.ok(textOf(result).includes(VALID), textOf(result));
+            assert.deepEqual(newRuns(before), []);
+        });
+
+        it("lowercases and trims a named agent id in the agent field and in inspect", async (t) => {
+            setConfigForTests({ defaultModel: null, maxConcurrent: 64, tierPolicy: null });
+            t.after(() => setConfigForTests(undefined));
+            const spawned = await tools.subagent_spawn.execute("tc", {
+                prompt: "x", agent: "  Agent.Payments ", tools: "read,bash", sandbox: false,
+            }, null, null, ctx());
+            assert.equal((await settledMeta(runIdFrom(spawned))).catalog.id, "agent.payments");
+            const batch = await tools.subagent_spawn_batch.execute("tc", {
+                jobs: [{ prompt: "x" }],
+                shared: { agent: "AGENT.PAYMENTS", tools: "read,bash", sandbox: false },
+            }, null, null, ctx());
+            assert.equal((await settledMeta(runIdFrom(batch))).catalog.id, "agent.payments");
+
+            const inspected = await tools.agents_catalog.execute("tc", { action: "inspect", id: " Agent.Payments " }, null, null, ctx());
+            assert.equal(inspected.isError, undefined);
+            assert.equal(inspected.details.view.id, "agent.payments");
+            const missing = await tools.agents_catalog.execute("tc", { action: "inspect", id: "AGENT.Missing" }, null, null, ctx());
+            assert.equal(missing.isError, true);
+            assert.match(missing.content[0].text, /No catalog definition has id agent\.missing\./);
+            assert.doesNotMatch(missing.content[0].text, /No role named/);
+        });
+
+        it("rejects a present-but-blank role or agent and starts no child", async (t) => {
+            setConfigForTests({ defaultModel: null, maxConcurrent: 64, tierPolicy: null });
+            t.after(() => setConfigForTests(undefined));
+            const before = runsNow();
+            const spawnCases = [
+                [{ role: "  " }, /: role is blank\. /],
+                [{ role: "" }, /: role is blank\. /],
+                [{ role: ["developer", " "] }, /: role is blank\. /],
+                [{ agent: "   " }, /: agent is blank\. /],
+            ];
+            for (const [selector, pattern] of spawnCases) {
+                await assert.rejects(
+                    tools.subagent_spawn.execute("tc", { prompt: "x", tools: "read,bash", sandbox: false, ...selector }, null, null, ctx()),
+                    pattern,
+                    JSON.stringify(selector),
+                );
+            }
+            await assert.rejects(
+                tools.subagent_spawn_batch.execute("tc", {
+                    jobs: [{ prompt: "x" }],
+                    shared: { role: " ", tools: "read,bash", sandbox: false },
+                }, null, null, ctx()),
+                /: shared\.role is blank\. /,
+            );
+            await assert.rejects(
+                tools.subagent_spawn_batch.execute("tc", {
+                    jobs: [{ prompt: "ok", role: "developer" }, { prompt: "x", agent: "" }],
+                    shared: { tools: "read,bash", sandbox: false },
+                }, null, null, ctx()),
+                /: jobs\[1\]\.agent is blank\. /,
+            );
+            assert.deepEqual(newRuns(before), []);
+        });
+
+        it("lists roles by short name and inspects by short name with the full id in details", async () => {
+            const listed = await tools.agents_catalog.execute("tc", { action: "list" }, null, null, ctx());
+            const lines = listed.content[0].text.split("\n");
+            assert.ok(lines.some((line) => line.startsWith('role developer "Developer" ') && line.endsWith(" default openai/gpt-6.1-sol@high")), listed.content[0].text);
+            assert.equal(lines.some((line) => /^role role\./.test(line)), false);
+            assert.ok(lines.some((line) => line.startsWith("agent agent.payments ")));
+            assert.ok(listed.details.entries.some((entry) => entry.id === "role.developer" && entry.identity.id === "role.developer"));
+
+            for (const id of ["developer", " Developer ", "role.developer"]) {
+                const inspected = await tools.agents_catalog.execute("tc", { action: "inspect", id }, null, null, ctx());
+                assert.equal(inspected.isError, undefined, id);
+                assert.equal(inspected.details.view.id, "role.developer", id);
+                assert.match(inspected.content[0].text.split("\n")[0], /^role role\.developer "Developer" /);
+            }
+            const agent = await tools.agents_catalog.execute("tc", { action: "inspect", id: "agent.payments" }, null, null, ctx());
+            assert.equal(agent.details.view.id, "agent.payments");
+
+            const bareAgent = await tools.agents_catalog.execute("tc", { action: "inspect", id: "payments" }, null, null, ctx());
+            assert.equal(bareAgent.isError, true);
+            assert.equal(bareAgent.details.view.found, false);
+            assert.match(bareAgent.content[0].text, /No role named payments\. /);
+            assert.ok(bareAgent.content[0].text.includes(VALID), bareAgent.content[0].text);
+        });
     });
 
     it("stops the sibling when one catalog job is blocked and still launches the other when capacity allows", async () => {
@@ -863,7 +1225,7 @@ fi
 
     async function waitForNoRunning() {
         const dir = join(baseDir(), "runs");
-        for (let attempt = 0; attempt < 40; attempt++) {
+        for (;;) {
             const ids = existsSync(dir) ? readdirSync(dir) : [];
             const running = ids.some((id) => {
                 try {
@@ -928,4 +1290,8 @@ fi
     });
 });
 
-after(() => rmSync(root, { recursive: true, force: true }));
+after(async () => {
+    // The registered foreground owns a real observation even without session_start.
+    await releaseRegisteredForeground?.();
+    removeOwnedFixture(root);
+});

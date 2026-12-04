@@ -12,7 +12,7 @@ A passing resolver or `tool.execute()` test can show that the runtime does not s
 
 Isolated `PI_CODING_AGENT_DIR`, `TMPDIR`, and session files stay under `.acceptance-sandbox/` (gitignored). The built-in xAI catalog stops at grok-4.6, and the process `XAI_API_KEY` is rejected by the public xAI host. The test symlinks the existing `models.json` and `models-store.json` so the already configured xAI route and `grok-4.7` stay available. It does not copy those files, `auth.json`, or `settings.json` into the repository.
 
-`/agents` create and Codex import confirmation use RPC `extension_ui_response` (`confirm` / `select`), which is the headless UI path documented in Pi's `docs/rpc.md`. `ctx.hasUI` is true in RPC mode. RPC does not mount the navigator (`mode === "tui"` is required). There is no `/subagents` command. The registered surfaces are `/agents`, the shared navigator provider, and `subagent_result`.
+`/harness-settings agents` create and Codex import confirmation use RPC `extension_ui_response` (`confirm` / `select`), which is the headless UI path documented in Pi's `docs/rpc.md`. `ctx.hasUI` is true in RPC mode. RPC does not mount the navigator (`mode === "tui"` is required). There is no `/subagents` command. The registered surfaces are `/harness-settings agents`, the shared navigator provider, and `subagent_result`.
 
 For the duration of the process only, the test writes `tierPolicy` and `maxConcurrent` into `packages/pi-better-subagents/config.json`, then restores the original bytes. That is how a real extension process loads tier candidates. It is not a permanent policy change.
 
@@ -29,13 +29,13 @@ Without `PI_CATALOG_REAL_PI=1` the test skips and default `npm test` does not ca
 
 | ID | Executable-path tests (not coordinator reasoning) | Real Pi in this harness |
 | --- | --- | --- |
-| T01 | `catalog.test.mjs` six bundled defaults | `/agents list` must show all six role ids |
+| T01 | `catalog.test.mjs` bundled defaults | `/harness-settings agents list` must show all bundled role ids |
 | T02 | `catalog.test.mjs` two agents, role unchanged | one personal create; not a second independent agent |
 | T03 | `catalog-lifecycle.test.mjs` navigator detail fields | `catalog-navigator-live-row.acceptance.test.mjs`: same-parent running row for `Live Row Agent` |
 | T04 | `catalog-identity.test.mjs` concurrent numeric labels | one fresh registry numeric label; not a second process |
 | T05 | identity + lifecycle alias collision | one `developer-checkout` label; collision suffix not repeated |
 | T06 | lifecycle repeated runs / rename snapshot | not re-run here |
-| T07 | `model-resolution.test.mjs` six defaults | not launched (would call gpt-6) |
+| T07 | `model-resolution.test.mjs` bundled defaults | not launched (would call gpt-6) |
 | T08 | model-resolution precedence | not a separate real launch |
 | T09 | model-resolution same-tier | real role `role.acceptance-same-tier` if the coordinator omits model |
 | T10 | model-resolution foreground | real role `role.acceptance-foreground` if the coordinator omits model |

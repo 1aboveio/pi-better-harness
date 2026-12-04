@@ -1,6 +1,6 @@
 # Agent model resolution
 
-Resolver for DEV-23 model and effort choices. `model-resolution.ts` and `tier-policy.ts` do not spawn a child and do not edit the catalog. Lifecycle calls them before `spawnSubagentRun`.
+Resolver for DEV-23 model and effort choices. `model-resolution-core.ts` owns portable resolution; `model-resolution.ts` supplies Pi's effort-support helper. Neither spawns a child or edits the catalog. Lifecycle calls the Pi adapter before `spawnSubagentRun`. Skills on other hosts use the [shared worker catalog](worker-catalog.md).
 
 Normative rules are R3, R4, R8, and the resolver half of R10. Prose parsing and real Pi delegation stay with the acceptance unit.
 
@@ -10,7 +10,7 @@ Normative rules are R3, R4, R8, and the resolver half of R10. Prose parsing and 
 - It does not grant tools, sandbox modes, extensions, or presets. Inspection copies the catalog `capabilities` object (`grantedByCatalog: false`).
 - It does not call a provider. Availability is one `getAvailable()` snapshot from the foreground registry. `find()` only explains that a known model is outside that set.
 - It does not retry, and it does not substitute after a child has started. `automaticRetry` and `substitutionAfterStart` are false. `startupFailure.action` is `surface-error-no-retry-no-substitution`. A later provider initialization failure is a lifecycle error.
-- It does not invent tier candidates. Built-in tiers name the approved models and have empty candidate lists. `openai/gpt-6-sol`, `openai/gpt-6-luna`, and `openai/gpt-6-astra` are not substitutes.
+- It does not invent tier candidates. Built-in tiers name the approved models and have empty candidate lists. `openai/gpt-6.1-sol`, `openai/gpt-6-luna`, and `openai/gpt-6-astra` are not substitutes.
 
 ## Precedence
 
@@ -82,4 +82,4 @@ Persist `modelSelection` and `effortSelection` (`requested`, `actual`, `source`,
 
 `assessSelection` and `assessCatalog` attach default-launch availability to a snapshot. They do not apply invocation overrides. `schemaLaunchable` false stays `availability: "catalog-blocked"` and does not fall back to a model. A schema-valid role whose preferred model is missing can still be `launchable` when a candidate or the foreground model resolves. `capabilities` is the catalog object, not a new grant.
 
-`/agents` and `agents_catalog` can show `launchable`, `availability`, `preferredModelAvailable`, and the decision's requested/actual/source/reason beside the existing inherited-versus-override fields.
+`/harness-settings agents` and `agents_catalog` can show `launchable`, `availability`, `preferredModelAvailable`, and the decision's requested/actual/source/reason beside the existing inherited-versus-override fields.

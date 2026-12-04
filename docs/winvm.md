@@ -1,0 +1,135 @@
+# Debug a worktree on Windows Server x64
+
+Run `npm run winvm -- <command>` from a local macOS or Linux checkout. Each session uses one pay-as-you-go Tencent Cloud CVM. You can edit and sync the same worktree repeatedly until the session expires. GitHub Actions continues to run the required `windows-verify` check.
+
+## Set up a test scope
+
+Install Git, tar, Node.js 22.19+ and the optional local cloud SDKs with `npm ci --prefix scripts/winvm`. Normal workspace installation and tests use no cloud credentials.
+
+Have the test account administrator prepare these resources in Hong Kong or Singapore.
+
+- A dedicated non-default VPC and subnet. Tag both `managed-by=pi-harness-winvm`. Reserve IPv4 address **subnet base + 6** for the VM. All clients in a scope request this same primary address, so competing allocations cannot take two different addresses. Keep production workloads and peering out of this VPC.
+- A security group with empty ingress or explicit drop rules for all ingress. The default `private` egress requests zero public bandwidth and no public address. For an isolated subnet without NAT, set `"egress": "instance"` to use a CVM-bound ordinary IPv4 address with fixed 2 Mbps hourly bandwidth and the same deny-all ingress. The instance and bandwidth are both quoted before launch. Allow DNS and outbound HTTPS through the selected egress to TAT, the regional COS endpoint, nodejs.org, GitHub release assets and the npm registry. The subnet route table accepts local and NAT routes. Allow the TAT notification channel on TCP 8186 and instance metadata over HTTP. Check the separate cost of running a NAT gateway before setting up a new test network.
+- A private standard COS bucket in the same region. Keep versioning off, leave the bucket policy unset, and grant the operator access through CAM. Add an enabled lifecycle rule with prefix `winvm/` and expiration after **one day**. Each transfer uses a unique object and a signed GET or PUT URL valid for at most five minutes. The local COS client times out after 60 seconds of socket inactivity. A failed sync can be retried on the same VM. Successful transfers delete their objects. Lifecycle expiry bounds retention after an interruption, subject to COS lifecycle processing.
+- A dedicated CAM sub-user or temporary STS role. Inject its credentials through the local credential manager using `TENCENTCLOUD_SECRET_ID`, `TENCENTCLOUD_SECRET_KEY`, and `TENCENTCLOUD_SESSION_TOKEN` for temporary credentials. The CLI verifies the caller's account and rejects root. Keep credentials out of the worktree, command arguments and Windows guest.
+
+Grant the following actions within the verification account. Scope resource-level grants to the test region, network, image and tagged instances wherever the service supports it. Keep query actions that require a wildcard separate from grants to allocate, execute or terminate. Restrict TAT to the test CVMs. Use a dedicated test account if your CAM policy cannot enforce that boundary.
+
+| Service | Actions |
+| --- | --- |
+| STS | `GetCallerIdentity` |
+| VPC | `DescribeVpcs`, `DescribeSubnets`, `DescribeRouteTables`, `DescribeSecurityGroupPolicies`, and `DescribeAddresses` for instance-bound egress. The regional APIs can require the legacy CAM actions `cvm:DescribeSecurityGroupPolicys` and `cvm:DescribeAddresses`. |
+| CVM | `DescribeImages`, `InquiryPriceRunInstances`, `RunInstances` with tags at launch and CAM payment permission `finance:trade`, `DescribeInstances`, `DescribeInstancesActionTimer`, `TerminateInstances` |
+| TAT | Grant `DescribeAutomationAgentStatus` and `RunCommand` on the tagged CVMs. Polling also needs `DescribeInvocationTasks` on the regional TAT `command/*` resource. |
+| CBS | `DescribeDisks` uses the CAM action `cvm:DescribeDisks`. |
+| COS | Read the bucket ACL, policy, versioning and lifecycle. Allow listing restricted to `winvm/` and GetObject, PutObject and DeleteObject under that prefix. |
+
+Create `.winvm/config.json` at the worktree root. Replace the example identifiers with the approved account UIN and test resources.
+
+```json
+{
+  "account": "123456789",
+  "region": "ap-hongkong",
+  "vpc": "vpc-example",
+  "subnet": "subnet-example",
+  "securityGroup": "sg-example",
+  "bucket": "pi-winvm-1234567890",
+  "image": "img-9tzezztj",
+  "instanceType": "SA5.LARGE8"
+}
+```
+
+The CLI checks the selected regional image at each new allocation. The default is the English Windows Server 2022 x64 public image. Another official Windows Server 2022 or 2025 x64 image can be selected. Both allowed instance types, `SA5.LARGE8` and `S5.LARGE8`, have 4 vCPU and 8 GB RAM. The system disk is fixed at 80 GB (balanced SSD, `CLOUD_BSSD`). The TTL defaults to two hours and accepts 30 through 120 minutes inclusive.
+
+## Run a debugging session
+
+```sh
+npm run winvm -- up --ttl 2h
+# After the operator approves the account, quote and budget in its billing currency:
+npm run winvm -- up --ttl 2h --approve-cost 5
+npm run winvm -- status
+npm run winvm -- files
+npm run winvm -- sync
+npm run winvm -- exec --timeout 900 'npm ci'
+npm run winvm -- exec 'whoami; (Get-CimInstance Win32_OperatingSystem).Caption; node -p "process.arch"; node --version; .\node_modules\.bin\pi.cmd --version'
+```
+
+The first `up` prints the CVM quote. The approved invocation requests a fresh quote and rejects an estimate above the supplied ceiling. The amount covers the quoted CVM configuration and any instance-bound hourly bandwidth for the requested TTL. COS requests, storage and NAT traffic have separate charges. An existing session keeps its original deadline when reused.
+
+CVM receives a scheduled termination in the original creation request. The CLI reads back the exact instance, action, UTC expiry and pending status before bootstrap. Windows setup installs checksum-pinned Node 22/npm and PortableGit with Git Bash. TAT invokes a fixed launcher. Windows Task Scheduler starts each product command under the local `PiWinTest` account with a limited token. Bootstrap preserves existing batch-logon rights and adds the test user. Windows DPAPI protects the generated local password under SYSTEM, in a directory accessible only to SYSTEM and administrators. The launcher keeps its script in Program Files, grants the user write access to the output file, and removes the task when it finishes. The command verifies its own identity before accessing the workspace.
+
+To exercise two edits, modify a tracked file and create an untracked source file in the worktree. Sync before each run. This example runs a Windows contract from the existing Windows CI lane and saves its output.
+
+```sh
+npm run winvm -- sync
+npm run winvm -- exec 'Set-Location packages/pi-better-background-tasks; & ..\..\node_modules\.bin\vitest.cmd run src/windows-paths.test.ts *> ..\..\result.txt; exit $LASTEXITCODE'
+npm run winvm -- pull result.txt
+# Make the second edit locally.
+npm run winvm -- sync
+npm run winvm -- exec 'Set-Location packages/pi-better-background-tasks; & ..\..\node_modules\.bin\vitest.cmd run src/windows-paths.test.ts *> ..\..\result.txt; exit $LASTEXITCODE'
+npm run winvm -- pull result.txt
+npm run winvm -- exec 'exit 37'
+npm run winvm -- down
+```
+
+`files` lists the local paths selected for transfer. Sync reads current tracked files and non-ignored untracked source, documentation and fixtures with supported extensions. It excludes credentials and key files, local state, dependency and build directories, links and untracked dot directories outside `.github`. Inspect the list and keep secrets out of source code. The snapshot includes at most 128 MiB of files. Each sync replaces the remote source tree and retains its root `node_modules`. Rerun `npm ci` after dependency changes. Pull results before the next sync or teardown. Files up to 64 MiB are checksum-verified and saved under `.winvm/evidence/<session>/`.
+
+TAT combines stdout and stderr. `exec` defaults to 300 seconds and accepts 1 through 1800 seconds, capped at the remaining session lifetime. A remote nonzero exit reaches the caller. TAT timeout, missing exit status or dropped output also fails the command. Redirect verbose output to a file and pull it separately. The CLI displays the exact remote exit value if the local shell cannot represent it.
+
+## Accept a Windows release candidate
+
+Use the same VM for the packaged runtime and the installed public tools. Start the session using the quote, budget and TTL above. From the candidate checkout, prepare the four release tarballs or use the four artifacts from the release build. `sync --packs` adds these exact files to the verified source snapshot under `runtime-packs/`.
+
+```sh
+mkdir -p .winvm/packs
+npm pack --silent --pack-destination "$PWD/.winvm/packs" -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
+npm run winvm -- sync --packs .winvm/packs
+```
+
+Have the VM administrator create an ordinary local account named `Pi Product Test` and the directory `C:\Users\Public\Pi VM acceptance`. Give this account and `PiWinTest` Modify access to the directory and its children. Keep the default read access to the synced source. Sign in as `Pi Product Test` using the Tencent CVM VNC console. Keep the desktop unlocked for the visible-window control. The VM security group can keep denying all incoming connections.
+
+Choose a new result directory for each attempt. From the operator checkout start the peer check below, then run the desktop command while the peer is waiting. The two users check whether Windows refuses access from a different account to the service's named pipe.
+
+```sh
+npm run winvm -- exec --timeout 900 '& .\scripts\verify-windows-runtime-user.ps1 -ObservePipeIn "$env:PUBLIC\Pi VM acceptance\candidate-1\exchange"'
+```
+
+On the signed-in Windows desktop, open **Windows PowerShell** (5.1) from Start and run the following command. This loads the built-in Windows modules used to hash the four tarballs.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\winvm-work\source\scripts\verify-windows-vm.ps1 -Results "$env:PUBLIC\Pi VM acceptance\candidate-1"
+```
+
+The desktop command records the OS, session, tools and package hashes. It checks cold and offline staging, two-client reconnection and shutdown, the installed bootstrap and SDK CLI, and the public Git Bash task lifecycle. It verifies visibility with a real control window, checks stop and log retrieval, then reads the same receipt after a clean install and after upgrading from Harness 0.63.6, the last registry release before Windows support.
+
+After the desktop command exits, copy its four logs into the synced workspace and pull them. Preserve any failing logs before syncing again. `result.txt` reports the exit codes of both suites.
+
+```sh
+npm run winvm -- exec 'Copy-Item "$env:PUBLIC\Pi VM acceptance\candidate-1\*.log","$env:PUBLIC\Pi VM acceptance\candidate-1\result.txt" -Destination .'
+for file in environment.log service.log product.log result.txt; do
+  npm run winvm -- pull "$file" || exit 1
+done
+```
+
+Record the candidate commit, four hashes, Windows version, desktop observations, test outcomes and verified cleanup in the PR or release issue. After publishing, collect each of the four published versions with `npm pack <name>@<version>` in a fresh directory and sync them with `--packs`. Repeat the peer and desktop commands with a fresh result directory, adding `-RegistryVersion <published Harness version>` to the desktop command. The service suite checks the published tarballs. The product suite installs Harness by version alongside its host SDK and lets npm resolve the product dependencies. Pull the four new logs.
+
+After each acceptance session, run the following commands from the operator checkout and verify the reported cleanup.
+
+```sh
+npm run winvm -- down
+npm run winvm -- status
+```
+
+## Recover and clean up
+
+`.winvm/session.json` contains the account, region, test resources, instance ID, session UUID and expiry. Keep the journal after an interrupted command. Reuse the same worktree for recovery. A local lock rejects overlapping invocations. After a killed CLI its lock can take one minute to clear.
+
+- If `up` reports that the reserved VPC IP is in use, check for an active session in the subnet. After teardown, Tencent can take a moment to release the private address. Retry after it is free.
+- Run `status` to see the instance state and its provider-side timer. If bootstrap stopped partway, run `down` before starting another session. A VM that has expired can still need local reconciliation.
+- Run `down` again if CVM or CBS is still releasing resources. It verifies ownership, waits for the exact VM, system disk and any recorded ordinary public address to disappear, and checks the session's COS prefix is empty. A lost create response is recovered by UUID tag. While its outcome is ambiguous the CLI retains the journal. The CLI creates no independent data disk, EIP, NAT gateway or bucket.
+- For emergency cleanup, open CVM in the journal's account and region. Match the instance ID, subnet and both `managed-by=pi-harness-winvm` and `winvm-session=<UUID>` tags before terminating that instance. Verify its recorded disk in CBS and check the bucket's `winvm/<UUID>/` prefix. Preserve pulled evidence. If the local journal was lost, reconcile these identifiers against the creation activity before removing anything.
+- For a PR, record versions and identity from the normal user, both sync hashes, test and intentional failure exits, pulled result hashes, the termination timer and verified cleanup. Redact account, resource IDs and signed URLs. Record the blocker if live verification could not run.
+
+Run offline checks with `node --test scripts/winvm.test.mjs`. The tests exercise provider contracts and transfers without a Tencent Cloud account.
+
+Provider contracts for [CVM creation](https://cloud.tencent.com/document/api/213/15730), [scheduled termination lookup](https://cloud.tencent.com/document/api/213/103950), [hourly pricing](https://cloud.tencent.com/document/api/213/15726), [pay-as-you-go termination](https://cloud.tencent.com/document/api/213/15723) and [TAT execution](https://www.tencentcloud.com/document/product/1147/46686).

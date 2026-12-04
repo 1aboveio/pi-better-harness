@@ -1,0 +1,299 @@
+import { mkdir, readFile, realpath } from "node:fs/promises";
+import { join } from "node:path";
+import { homedir } from "node:os";
+import { socketPathFor, WorkClient, connectWorkClient } from "./shared-work-client.mjs";
+export const TERMINAL_NAVIGATOR_RETENTION_MS = 30_000;
+
+let client: WorkClient | undefined;
+let snapshot: any;
+let context: { agentDir: string; origin: { cwd: string; sessionId?: string } } | undefined;
+let transport: Promise<WorkClient> | undefined;
+let connecting: Promise<void> | undefined;
+let collecting: Promise<void> | undefined;
+let collectingClient: WorkClient | undefined;
+let collectionRetry: ReturnType<typeof setTimeout> | undefined;
+let collectionFailures = 0;
+let dirty = false;
+let retry: ReturnType<typeof setTimeout> | undefined;
+let backoff = 100;
+let failure = "Shared runtime observation is connecting.";
+let generation = 0;
+let connectionAbort = new AbortController();
+const details = new Map<string, any>();
+const pendingDetails = new Set<string>();
+let refresh = () => {};
+const observationListeners = new Set<() => void>();
+export function onWorkObservation(notify: () => void) {
+    observationListeners.add(notify);
+    return () => { observationListeners.delete(notify); };
+}
+
+export function workObservation() { return snapshot; }
+export function hasWorkObservationContext() { return context !== undefined; }
+export function workObservationStarted() { return Boolean(connecting || client || retry || snapshot); }
+export function workObservationFailure() { return snapshot?.reason ?? failure; }
+
+function degraded(error: unknown) {
+    failure = String(error);
+    snapshot = { ...snapshot, status: "degraded", reason: failure, rows: snapshot?.rows ?? [] };
+    refresh();
+}
+
+function reconnectLater(current: number) {
+    if (retry || !context || current !== generation) return;
+    retry = setTimeout(() => {
+        retry = undefined;
+        void ensureObservation().catch(error => { if (current === generation) { degraded(error); reconnectLater(current); } });
+    }, backoff);
+    retry.unref?.();
+    backoff = Math.min(2000, backoff * 2);
+}
+
+// Every page is bounded; a conversation anchor fences collection across filtered queries.
+async function collect(candidate: WorkClient, current: number) {
+    if (collectionRetry) clearTimeout(collectionRetry); collectionRetry = undefined;
+    dirty = true;
+    if (collecting && collectingClient === candidate) return collecting;
+    collectingClient = candidate;
+    const scope = { ...context!.origin, active: true, limit: 200 };
+    collecting = (async () => {
+        do {
+            dirty = false;
+            let completed = false;
+            for (let attempt = 0; attempt < 2 && !completed; attempt++) {
+                try {
+                    const anchorScope = { ...context!.origin, limit: 1 };
+                    const anchor = await candidate.get(anchorScope);
+                    const first = await candidate.get(scope);
+                    if (current !== generation || candidate !== client) return;
+                    if (first.status === "rebuilding") {
+                        snapshot = { ...first, rows: snapshot?.rows ?? [] }; refresh();
+                        // A newer publication may already be owed while this page
+                        // was in flight. Drain that demand, but never poll for it.
+                        break;
+                    }
+                    const rows = [...first.rows];
+                    let cursor = first.nextCursor;
+                    while (cursor) {
+                        const page = await candidate.get({ ...scope, cursor });
+                        if (page.scopeRevision !== first.scopeRevision || page.instanceId !== first.instanceId) throw new Error("resync_required: active pages changed");
+                        rows.push(...page.rows); cursor = page.nextCursor;
+                    }
+                    // Cover the disconnect interval, not merely the last 30 s of
+                    // worker time. The navigator starts its own visibility clock.
+                    const endedAfter = Math.min(Date.now() - TERMINAL_NAVIGATOR_RETENTION_MS, snapshot?.observedAtLocal ?? Date.now());
+                    const history = await candidate.get({ ...context!.origin, active: false, endedAfter, limit: 200 });
+                    if (history.instanceId !== first.instanceId) throw new Error("resync_required: history changed");
+                    if (current !== generation || candidate !== client) return;
+                    const owed = [];
+                    let owedCursor: string | undefined;
+                    do {
+                        const page = await candidate.get({ ...context!.origin, pendingRecipient: true, limit: 200, ...(owedCursor ? { cursor: owedCursor } : {}) });
+                        if (page.instanceId !== first.instanceId) throw new Error("resync_required: recipient page changed");
+                        owed.push(...page.rows); owedCursor = page.nextCursor;
+                    } while (owedCursor);
+                    if (current !== generation || candidate !== client) return;
+                    const historyRows = [...history.rows];
+                    let historyCursor = history.nextCursor;
+                    while (historyCursor) {
+                        const page = await candidate.get({ ...context!.origin, active: false, endedAfter, limit: 200, cursor: historyCursor });
+                        if (page.scopeRevision !== history.scopeRevision || page.instanceId !== first.instanceId) throw new Error("resync_required: history pages changed");
+                        historyRows.push(...page.rows); historyCursor = page.nextCursor;
+                    }
+                    if (current !== generation || candidate !== client) return;
+                    const confirmed = await candidate.get(anchorScope);
+                    if (current !== generation || candidate !== client) return;
+                    if (confirmed.instanceId !== anchor.instanceId || confirmed.scopeRevision !== anchor.scopeRevision) throw new Error("resync_required: conversation changed during collection");
+                    const allRows = [...new Map([...rows, ...historyRows, ...owed].map(row => [row.meta.id, row])).values()];
+                    snapshot = { ...first, seq: anchor.seq, observedRevisionVector: anchor.observedRevisionVector, rows: allRows, nextCursor: undefined,
+                        observedAtLocal: Date.now(),
+                        totalMatching: first.totalMatching + history.totalMatching, activity: { active: rows.length } };
+                    collectionFailures = 0;
+                    completed = true; refresh();
+                } catch (error) {
+                    if (current !== generation || candidate !== client) return;
+                    if (attempt === 1 || candidate.closed) {
+                        degraded(error);
+                        if (current !== generation || candidate !== client || candidate.closed) return;
+                        // Retry the outstanding notification after transient transport or
+                        // consistency failures, even when the terminal source sends no more events.
+                        const message = error instanceof Error ? error.message : String(error);
+                        if (!dirty && /^(?:runtime-(?:timeout|overloaded|unhealthy)|resync_required):/.test(message) && collectionFailures < 3) {
+                            const wait = 100 * 2 ** collectionFailures++;
+                            collectionRetry = setTimeout(() => {
+                                collectionRetry = undefined;
+                                if (current === generation && candidate === client && !candidate.closed)
+                                    void collect(candidate, current).catch(error => { if (current === generation && candidate === client) degraded(error); });
+                            }, wait);
+                            collectionRetry.unref?.();
+                        }
+                        // A notification received during these page reads is
+                        // still owed a coherent collection. Drain only that
+                        // demand through the outer loop; do not start a poller.
+                        break;
+                    }
+                }
+            }
+        } while (dirty && current === generation && candidate === client && !candidate.closed);
+    })().finally(() => { if (current === generation && collectingClient === candidate) collecting = undefined; });
+    return collecting;
+}
+
+async function openTransport(agentDir: string, signal: AbortSignal) {
+    await mkdir(agentDir, { recursive: true, mode: 0o700 });
+    const root = await realpath(agentDir);
+    const readRegistration = async () => JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal }));
+    const ensure = async (serverDir?: string, timeoutMs?: number, startupSignal = signal) => {
+        const path = "./runtime-client/src/runtime/client.mjs";
+        const { ensureRuntimeInBackground } = await import(path);
+        await ensureRuntimeInBackground({ agentDir: root, serverDir, timeoutMs, signal: startupSignal });
+    };
+    let registration;
+    try { registration = await readRegistration(); }
+    catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        await ensure();
+        registration = await readRegistration();
+    }
+    if (registration.version !== 1 || registration.agentDir !== root) throw new Error("Invalid canonical runtime registration");
+    return connectWorkClient(socketPathFor(registration.serverDir), root, [], {
+        signal, recover: ({ timeoutMs, signal }) => ensure(registration.serverDir, timeoutMs, signal),
+    });
+}
+
+function getTransport() {
+    if (transport) return transport;
+    const pending = openTransport(context!.agentDir, connectionAbort.signal);
+    transport = pending;
+    const forget = () => { if (transport === pending) transport = undefined; };
+    void pending.then(candidate => {
+        if (transport !== pending) { candidate.close(); return; }
+        candidate.onChange(() => { if (candidate.closed) forget(); });
+        if (candidate.closed) forget();
+    }, forget);
+    return pending;
+}
+
+// Fresh sessions warm only the socket. Task tools and Navigator activate the subscription.
+export function warmWorkRuntime() {
+    if (context) void getTransport().catch(() => {});
+}
+
+async function connectObservation(current: number) {
+    const saved = context!;
+    const candidate = await getTransport();
+    if (current !== generation) { candidate.close(); return; }
+    client = candidate;
+    candidate.onChange(() => {
+        if (current !== generation || candidate !== client) return;
+        collectionFailures = 0;
+        if (candidate.closed) {
+            details.clear(); pendingDetails.clear();
+            degraded(candidate.snapshot?.reason ?? "runtime-unavailable: disconnected; resync required");
+            reconnectLater(current);
+        } else void collect(candidate, current).catch(error => { if (current === generation) degraded(error); });
+    });
+    try {
+        await candidate.subscribe({ ...saved.origin, limit: 200 });
+    } catch (error) {
+        if (client === candidate) client = undefined;
+        candidate.close();
+        throw error;
+    }
+    if (candidate.snapshot?.status === "rebuilding") await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => { stop(); reject(new Error("Runtime scope is still rebuilding; retry the observation.")); }, 5000);
+        const stop = candidate.onChange(value => {
+            if (value.status !== "rebuilding") { stop(); clearTimeout(timer); resolve(); }
+        });
+    });
+    await collect(candidate, current);
+    if (candidate.closed) throw new Error("runtime-unavailable: disconnected; resync required");
+    if (current === generation) { backoff = 100; if (retry) clearTimeout(retry); retry = undefined; }
+}
+
+export function configureWorkObservation(agentDir: string, origin: { cwd: string; sessionId?: string }, changed: () => void) {
+    stopWorkObservation();
+    context = { agentDir, origin }; refresh = () => {
+        changed();
+        for (const notify of observationListeners) notify();
+    };
+}
+
+export async function activateWorkObservation() {
+    if (!context) return;
+    const current = generation;
+    try { await ensureObservation(); }
+    catch (error) { if (current === generation) { degraded(error); reconnectLater(current); } }
+}
+
+export async function startWorkObservation(agentDir: string, origin: { cwd: string; sessionId?: string }, changed: () => void) {
+    configureWorkObservation(agentDir, origin, changed);
+    await activateWorkObservation();
+}
+
+async function ensureObservation() {
+    if (connecting) return connecting;
+    if (client && !client.closed) return;
+    context ??= { agentDir: process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"), origin: { cwd: process.cwd() } };
+    const current = generation;
+    connecting = connectObservation(current).finally(() => { if (current === generation) connecting = undefined; });
+    return connecting;
+}
+
+async function query(scope: object) {
+    const current = generation;
+    for (let attempt = 0; ; attempt++) {
+        try {
+            await ensureObservation();
+            if (current !== generation) throw new Error("runtime-unavailable: observation closed");
+            return await client!.get(scope);
+        }
+        catch (error) { if (current !== generation || (client && !client.closed) || attempt === 1) throw error; }
+    }
+}
+
+export async function observedAssignment(id: string) {
+    const observation = await query({ id, limit: 1 });
+    const row = observation.rows[0];
+    if (!row) throw new Error(observation.status === "ready" ? `No shared observation for ${id}` : observation.reason);
+    return { assignment: row.assignment, snapshot: observation };
+}
+
+export async function observedList(scope: object) { return query(scope); }
+
+export function stopWorkObservation() {
+    generation++; context = undefined;
+    if (collectionRetry) clearTimeout(collectionRetry); collectionRetry = undefined;
+    collectionFailures = 0;
+    connectionAbort.abort(); connectionAbort = new AbortController();
+    if (retry) clearTimeout(retry); retry = undefined;
+    const pending = transport;
+    transport = undefined;
+    void pending?.then(candidate => candidate.close(), () => {});
+    client?.close(); client = undefined; snapshot = undefined;
+    connecting = undefined; collecting = undefined; collectingClient = undefined; dirty = false;
+    details.clear(); pendingDetails.clear(); backoff = 100;
+}
+
+export function requestWorkDetail(id: string) {
+    const cached = details.get(id);
+    const seq = snapshot?.seq;
+    const instanceId = snapshot?.instanceId;
+    if ((cached && cached.seq === seq && cached.instanceId === instanceId) || pendingDetails.has(id) || !client) return cached?.row;
+    pendingDetails.add(id);
+    const current = generation;
+    void query({ id, detail: true, limit: 1 }).then(value => {
+        if (current !== generation) return;
+        details.set(id, { seq, instanceId, row: value.rows[0] });
+        if (details.size > 16) details.delete(details.keys().next().value!);
+    }).catch(error => {
+        if (current !== generation) return;
+        failure = String(error);
+        details.set(id, { seq, instanceId, row: { ...cached?.row, observationError: failure } });
+    }).finally(() => {
+        if (current !== generation) return;
+        pendingDetails.delete(id);
+        refresh();
+    });
+    return cached?.row;
+}

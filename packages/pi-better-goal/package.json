@@ -1,6 +1,6 @@
 {
   "name": "pi-better-goal",
-  "version": "0.4.1",
+  "version": "0.18.6",
   "description": "Pi extension for goal tracking with background-aware continuation.",
   "license": "MIT",
   "type": "module",
@@ -37,7 +37,7 @@
   "scripts": {
     "pretest": "node ../../scripts/sync-shared-log-utils.mjs",
     "prepack": "node ../../scripts/sync-shared-log-utils.mjs",
-    "test": "node --import tsx --test test/*.test.ts",
+    "test": "node --import tsx --import ../../scripts/isolate-registry.mjs --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "verify": "npm run typecheck && npm test"
   },
@@ -69,6 +69,7 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
+    "proper-lockfile": "^4.1.2",
     "yaml": "^2.9.1"
   }
 }

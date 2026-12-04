@@ -2,9 +2,11 @@
  * Real-kernel proof that locally launched background tasks honor the foreground
  * sandbox policy.
  *
- * Every case here drives the actual extension through its registered tools,
+ * Every case here drives the canonical mechanical runtime through its registered tools,
  * spawns real processes, and checks the real filesystem. Nothing about the
  * sandbox mechanism, the task runtime, or the process layer is stubbed; the only
+ * These are manager-domain kernel tests; native frontend acceptance lives in
+ * server/test/runtime-background-frontend.test.ts. The
  * stand-in is the publishing half of the `pi.events` policy contract, which
  * belongs to `pi-better-sandbox`.
  *
@@ -19,16 +21,23 @@
  * masquerade as enforcement.
  */
 
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { startWorkRuntime } from "./test-support/work-runtime.js";
+
+let stopRuntime: () => Promise<void>;
+beforeAll(async () => { stopRuntime = await startWorkRuntime(); });
+afterAll(async () => { await stopRuntime(); });
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import backgroundTasksExtension from "./index.js";
+import { registerTools } from "./tools.js";
 import { baseDir, metaPathFor, readMeta, sandboxProfilePathFor, writeMeta } from "./registry.js";
-import { resumeRunningTask, stopTask } from "./runtime.js";
+import { createBackgroundTaskRuntime, resumeRunningTask, stopTask } from "./runtime.js";
 import {
+  observeForegroundSandboxPolicy,
   FOREGROUND_SANDBOX_POLICY_CHANNEL,
   FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL,
 } from "./sandbox.js";
@@ -181,7 +190,10 @@ function createHarness(options: { announceBeforeLoad?: Record<string, unknown> }
     sendMessage() {},
   } as unknown as ExtensionAPI;
 
-  backgroundTasksExtension(pi);
+  // Explicit manager-domain fixture: no native frontend owns this runtime.
+  const runtime = createBackgroundTaskRuntime();
+  observeForegroundSandboxPolicy(pi);
+  registerTools(pi, runtime, () => undefined, { resumeLocal: false });
 
   return {
     pi,
@@ -220,26 +232,70 @@ async function waitForMeta(
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function processAlive(pid: number): boolean {
-  // A Linux zombie awaiting its reaper cannot run; it counts as gone.
+/** The kernel's view of a process: `ps` state letters, or undefined when it no longer exists. */
+function processState(pid: number): string | undefined {
   if (process.platform === "linux") {
     try {
-      if (/\) Z /.test(readFileSync(`/proc/${pid}/stat`, "utf8"))) return false;
+      return readFileSync(`/proc/${pid}/stat`, "utf8").match(/\) (\S) /)?.[1];
     } catch {
-      return false;
+      return undefined;
     }
   }
+  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  const state = ps.status === 0 ? ps.stdout.trim() : "";
+  if (state) return state;
+  // ps found nothing (or could not run): fall back to a signal-0 probe.
   try {
     process.kill(pid, 0);
-    return true;
+    return "?";
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-async function waitForCondition(done: () => boolean, timeoutMs = 10_000) {
+/** The process group the kernel reports for a live pid (not what the product recorded). */
+function processGroupOf(pid: number): number | undefined {
+  if (process.platform === "linux") {
+    try {
+      // Fields after the parenthesised command: state ppid pgrp ...
+      const fields = readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").split(" ");
+      return Number(fields[2]) || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const ps = spawnSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" });
+  return ps.status === 0 ? Number(ps.stdout.trim()) || undefined : undefined;
+}
+
+function processGroupGone(pgid: number | undefined): boolean {
+  if (!pgid || pgid <= 1) return false;
+  try {
+    process.kill(-pgid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+/**
+ * Whether a stopped task's process can still run. A zombie awaiting its reaper
+ * cannot (on macOS an orphan waits for launchd, and signal 0 still succeeds on
+ * it), and neither can anything in a process group that no longer exists.
+ */
+function processAlive(pid: number, pgid?: number): boolean {
+  if (processGroupGone(pgid)) return false;
+  const state = processState(pid);
+  return state !== undefined && !state.startsWith("Z");
+}
+
+/** Polls until done() or the deadline; throws with `describe()` so a timeout says what was still true. */
+async function waitForCondition(done: () => boolean, describe: () => string, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline && !done()) await sleep(25);
+  while (!done()) {
+    if (Date.now() >= deadline) throw new Error(`timed out after ${timeoutMs} ms: ${describe()}`);
+    await sleep(25);
+  }
 }
 
 describe.skipIf(!support.supported)(
@@ -247,8 +303,8 @@ describe.skipIf(!support.supported)(
   () => {
     // @covers background-task.sandbox-local-spawn
     // @level integration
-    it("confines a spawned task's writes while leaving reads alone", async () => {
-      const harness = createHarness({ announceBeforeLoad: enabledPolicy() });
+    it("confines a spawned task's writes while Main is off and Background tasks is on", async () => {
+      const harness = createHarness({ announceBeforeLoad: { ...disabledPolicy(), background: enabledPolicy() } });
 
       const id = taskIdIn(await harness.execute("bg_task_spawn", {
         command: probeCommand(),
@@ -263,6 +319,7 @@ describe.skipIf(!support.supported)(
       expect(existsSync(outsideProbe)).toBe(false);
       expectDenialsHeld();
       expect(meta.launchArgv?.[0]).toBe(support.executable);
+      expect(meta.sandbox).toMatchObject({ confinement: "confined", policySource: "background", backend: support.backend, changesAffectTask: false });
     });
 
     // @covers background-task.sandbox-local-spawn
@@ -361,15 +418,41 @@ describe.skipIf(!support.supported)(
         callback: false,
       }));
       await waitForMeta(id, () => existsSync(marker));
-      const childPid = Number(readFileSync(marker, "utf8").trim());
-      expect(processAlive(childPid)).toBe(true);
+      // The shell creates the file with its redirect before `printf` writes the pid to
+      // it, so an existing marker can still be empty, and the pid it names is not
+      // necessarily resolvable on the first look. Wait for a pid that really is alive
+      // instead of sampling once.
+      const readChildPid = () => {
+        try {
+          const pid = Number(readFileSync(marker, "utf8").trim());
+          return Number.isInteger(pid) && pid > 1 ? pid : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+      await waitForCondition(
+        () => {
+          const pid = readChildPid();
+          return pid !== undefined && processAlive(pid);
+        },
+        () => `child.pid ${JSON.stringify(existsSync(marker) ? readFileSync(marker, "utf8") : null)} never named a live process`,
+      );
+      const childPid = readChildPid()!;
+      // The kernel's group for the child, read before the stop: a vanished group only
+      // proves the child stopped if it is the group the child really belonged to.
+      const childPgid = processGroupOf(childPid);
+      expect(childPgid).toBeGreaterThan(1);
 
       expect(await harness.execute("bg_task_stop", { id })).toContain(id);
-      await waitForMeta(id, (current) => current?.status === "cancelled");
-      await waitForCondition(() => !processAlive(childPid));
+      const stopped = await waitForMeta(id, (current) => current?.status === "cancelled");
+      expect(stopped.pgid).toBe(childPgid);
+      await waitForCondition(
+        () => !processAlive(childPid, childPgid),
+        () => `pid ${childPid} state ${processState(childPid) ?? "gone"}, pgid ${childPgid} ${processGroupGone(childPgid) ? "gone" : "present"}`,
+      );
 
-      expect(processAlive(childPid)).toBe(false);
-    }, 20_000);
+      expect(processAlive(childPid, childPgid)).toBe(false);
+    }, 30_000);
 
     // @covers background-task.sandbox-lifecycle-compat
     // @level integration

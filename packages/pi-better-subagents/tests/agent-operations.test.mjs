@@ -105,8 +105,16 @@ describe("agent operations", () => {
             const ui = scripted([]);
             let rendered;
             ui.custom = async (factory, options) => {
-                assert.deepEqual(options, { overlay: true });
+                assert.equal(options.overlay, true);
+                assert.equal(options.overlayOptions.width, "100%");
+                assert.equal(options.overlayOptions.maxHeight, "100%");
+                assert.equal(options.overlayOptions.anchor, "top-left");
+                assert.equal(options.overlayOptions.margin, 0);
                 rendered = factory({ requestRender() {} }, { fg: (_tone, text) => text }, {}, () => {});
+                options.overlayOptions.visible(100, 40);
+                assert.equal(rendered.render(100).length, 40);
+                options.overlayOptions.visible(40, 24);
+                assert.equal(rendered.render(40).length, 24);
             };
             ui.setWidget = (key, value) => {
                 assert.equal(key, "agents-catalog");
@@ -146,7 +154,9 @@ describe("agent operations", () => {
             const winner = listed.data.entries.find((entry) => entry.id === "agent.personal-dev");
             assert.equal(winner.identity.scope, "project");
             assert.equal(winner.shadowed.some((item) => item.scope === "user"), true);
-            assert.match(listed.message, /role\.developer/);
+            // Roles are listed by short name; the structured entry keeps the stored id.
+            assert.match(listed.message, /^role developer "Developer" /m);
+            assert.equal(listed.data.entries.some((entry) => entry.id === "role.developer"), true);
             assert.match(listed.message, /not required/);
             const inspected = await executeAgentsCommand("inspect agent.personal-dev", host(ctx, scripted([]), { hasUI: false }), deps(ctx));
             assert.equal(inspected.status, "ok");
@@ -228,7 +238,7 @@ id: role.locked-reader
 name: Read Only
 description: The name says read-only and that is not enforcement.
 defaults:
-  model: openai/gpt-6-sol
+  model: openai/gpt-6.1-sol
   effort: medium
   tier: balanced
 ---
@@ -471,8 +481,8 @@ You only have read-only access.
                 ...deps(ctx),
                 enrich: () => ({
                     availability: "available",
-                    requestedModel: "openai/gpt-6-sol",
-                    actualModel: "openai/gpt-6-sol",
+                    requestedModel: "openai/gpt-6.1-sol",
+                    actualModel: "openai/gpt-6.1-sol",
                     requestedEffort: "high",
                     actualEffort: "high",
                     launchable: true,
@@ -490,7 +500,7 @@ You only have read-only access.
                 isProjectTrusted: () => true,
             });
             assert.equal(open.details.view.launchable, true);
-            assert.equal(open.details.view.actualModel, "openai/gpt-6-sol");
+            assert.equal(open.details.view.actualModel, "openai/gpt-6.1-sol");
             assert.equal(open.details.view.actualEffort, "high");
             assert.notEqual(open.details.view.definitionValid, open.details.view.launchable && false);
             const secret = join(ctx.cwd, "secret.toml");
@@ -537,11 +547,11 @@ You only have read-only access.
             assert.equal(restriction.honored, false);
             assert.equal(def.metadata?.codexCosmetic?.web_search, undefined);
             assert.equal(def.metadata?.codexCosmetic?.nickname, "reader");
-            const registry = { getAvailable: () => [{ provider: "openai", id: "gpt-6-sol", reasoning: true }] };
+            const registry = { getAvailable: () => [{ provider: "openai", id: "gpt-6.1-sol", reasoning: true }] };
             const prepared = await prepareCatalogJob(
                 loadCatalog({ cwd: ctx.cwd, userRoot: ctx.userRoot, projectTrusted: true }),
                 { prompt: "Check", agent: "agent.web-reader" },
-                { cwd: ctx.cwd, userRoot: ctx.userRoot, projectTrusted: true, registry, foregroundModel: "openai/gpt-6-sol" },
+                { cwd: ctx.cwd, userRoot: ctx.userRoot, projectTrusted: true, registry, foregroundModel: "openai/gpt-6.1-sol" },
             );
             assert.equal(prepared.status, "blocked");
             const sibling = await executeAgentsCommand("show role.developer", host(ctx, scripted([]), { hasUI: false }), deps(ctx));
@@ -633,15 +643,17 @@ You only have read-only access.
                 isProjectTrusted: () => true,
                 ui,
             });
-            assert.match(ui.calls.find((call) => call.type === "notify").message, /role\.developer/);
+            assert.match(ui.calls.find((call) => call.type === "notify").message, /^role developer "Developer" /m);
+            // --role takes the short name the list shows; the file stores the full id.
             const created = await executeAgentsCommand(
-                'create --role role.developer --name "Payments" --model openai/gpt-6-luna --instructions "Look at payments."',
+                'create --role Developer --name "Payments" --model openai/gpt-6-luna --instructions "Look at payments."',
                 host(ctx, scripted([]), { hasUI: false }),
                 deps(ctx),
             );
             assert.equal(created.wrote, true, created.message);
             const definition = parseDefinition(readFileSync(created.path, "utf8")).definition;
             assert.deepEqual(definition.overrides, { model: "openai/gpt-6-luna" });
+            assert.equal(definition.roleId, "role.developer");
             assert.equal(definition.instructionMode, "add");
             assert.equal(created.data.fields.model.explicit, true);
             assert.equal(created.data.fields.effort.source, "role-default");

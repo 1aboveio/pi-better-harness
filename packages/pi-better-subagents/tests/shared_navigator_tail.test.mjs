@@ -7,20 +7,25 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { startWorkRuntimeFixture } from "./work-runtime-fixture.mjs";
+import { requestWorkDetail, workObservation } from "../work-observation.ts";
 
 register(new URL("./pi_host_stub_hooks.mjs", import.meta.url));
 
 const tempDir = mkdtempSync(join(tmpdir(), "subagent-shared-tail-"));
 process.env.TMPDIR = tempDir;
+const stopRuntime = await startWorkRuntimeFixture();
 
 const { default: betterSubagents } = await import("../index.ts");
 const { disposeBackgroundWorkNavigator } = await import("../shared-navigator.ts");
+const { setConfigPathForTests, setConfigForTests } = await import("../config.ts");
 const { logPathFor, runDir, writeMeta } = await import("../registry.ts");
 
-after(() => rmSync(tempDir, { recursive: true, force: true }));
+after(async () => { await stopRuntime(); rmSync(tempDir, { recursive: true, force: true }); });
 
 test("subagent details render a structured Pi-style transcript", async () => {
     const id = `sa_shared_tail_${Date.now()}`;
@@ -84,11 +89,15 @@ test("subagent details render a structured Pi-style transcript", async () => {
         registerTool() {},
         on(event, handler) { handlers.set(event, handler); },
         sendMessage() {},
+        appendEntry() {},
     };
 
     betterSubagents(pi);
     try {
         await handlers.get("session_start")({}, ctx);
+        for (let attempt = 0; attempt < 250 && (!requestWorkDetail(id)?.detail || workObservation()?.status !== "ready" || !workObservation()?.rows.some(row => row.meta.id === id)); attempt++) await delay(20);
+        assert.ok(requestWorkDetail(id)?.detail, "shared detail must be observed before opening the transcript");
+        assert.equal(workObservation()?.status, "ready", "main-list snapshot must finish separately from the detail request");
         const renderMainList = (width = 120) => mainListWidget({ requestRender() {} }, ui.theme).render(width).join("\n");
         let mainList = renderMainList();
         assert.match(mainList, /·\s+main\s+test high · 109\.3k tok\s+idle/);
@@ -98,7 +107,8 @@ test("subagent details render a structured Pi-style transcript", async () => {
         await handlers.get("agent_start")({}, ctx);
         await handlers.get("tool_execution_start")({ toolCallId: "main-tool-1", toolName: "read" }, ctx);
         mainList = renderMainList();
-        assert.match(mainList, /●\s+main\s+test high · tool read · 109\.3k tok/);
+        assert.match(mainList, /●\s+main\s+test high · read · 109\.3k tok/);
+        assert.doesNotMatch(mainList, /\btool read\b/);
 
         const editor = ui.factory({}, {}, {});
         editor.handleInput("<left>");
@@ -117,7 +127,29 @@ test("subagent details render a structured Pi-style transcript", async () => {
         rendered = narrowLines.join("\n");
         assert.match(rendered, /shared-navigator\.ts/);
         assert.ok(narrowLines.every((line) => line.length <= 54), rendered);
+
+        component.handleInput("up");
+        let mainSheet = component.render(120).join("\n");
+        assert.match(mainSheet, /m mode/);
+        assert.match(mainSheet, /adaptive · config/);
+        component.handleInput("m");
+        mainSheet = component.render(120).join("\n");
+        assert.match(mainSheet, /coordinator · session/);
+        assert.match(mainSheet, /m cycles this session/);
+        assert.match(mainSheet, /ctrl\+s saves that mode/);
+        const configPath = join(tempDir, "settings.json");
+        writeFileSync(configPath, JSON.stringify({ piBetterHarness: { subagents: { defaultTools: "read", delegationMode: "adaptive" } } }));
+        setConfigPathForTests(configPath);
+        component.handleInput("\x13");
+        const saved = JSON.parse(readFileSync(configPath, "utf8")).piBetterHarness.subagents;
+        assert.equal(saved.delegationMode, "coordinator");
+        assert.equal(saved.defaultTools, "read");
+        component.handleInput("x");
+        assert.match(component.render(120).join("\n"), /coordinator · config/, "x does not leave the main sheet");
     } finally {
+        setConfigPathForTests(undefined);
+        setConfigForTests(undefined);
+        await handlers.get("session_shutdown")?.({}, ctx);
         disposeBackgroundWorkNavigator(ctx);
     }
 });

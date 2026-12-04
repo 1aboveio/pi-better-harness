@@ -8,7 +8,7 @@ import { emptyFailureState, reduceFailure, activeFailures, formatFailureSummary,
   formatIncidentSummary, failureRevision, incidentVerbatimPage, incidentPageHeading, incidentResource, failureJournalFingerprint,
   observeFailures, readFailureState, markFailureAttentionDelivered, failureAttentionHandled, type FailureEvent,
   disposeIncidents, failureCounts, failureHistory, formatPendingAttention, formatTerminalFailureFacts, validateDisposition,
-  formatTerminalIncidentSummary, CORRECTNESS_NOTE, readCommandIntent, COMPACT_EXCERPT_BYTES, unwrapToolResultText, shortEvidence,
+  formatTerminalIncidentSummary, CORRECTNESS_NOTE, readCommandIntent, withoutAbsentIntent, COMPACT_EXCERPT_BYTES, unwrapToolResultText, shortEvidence,
   incidentCursorScope, scopedFailures } from "./index.ts";
 
 const failed: FailureEvent = { id: "call-1:end", operation: "cwd:project:tsc", kind: "failure",
@@ -575,9 +575,37 @@ test("#325 one command-intent validator for subagents and background tasks, with
   const names = { operationId: "operation_id", expectedExitCodes: "expected_exit_codes" };
   assert.match(readCommandIntent({ expectedExitCodes: [1, 1] }, names).error!, /^expected_exit_codes must be 1-16 distinct integers/);
   assert.match(readCommandIntent({ operationId: "has space" }, names).error!, /^operation_id must match/);
-  for (const bad of [[0], [256], [], [1.5], Array.from({ length: 17 }, (_, i) => i + 1)]) {
+  for (const bad of [[256], [-1], [], [1.5], ["x"], [0, 1, 1], 1, Array.from({ length: 17 }, (_, i) => i + 1)]) {
     assert.ok(readCommandIntent({ expectedExitCodes: bad }).error, JSON.stringify(bad));
   }
+});
+
+test("#332 a declared exit code 0 is a no-op, not a refusal: it is dropped, and a zero-only list declares nothing", () => {
+  assert.deepEqual(readCommandIntent({ expectedExitCodes: [0, 1] }), { intent: { expectedExitCodes: [1] } });
+  assert.deepEqual(readCommandIntent({ expectedExitCodes: [0] }), { intent: {} });
+  assert.deepEqual(readCommandIntent({ expectedExitCodes: [0, 0] }), { intent: {} });
+  // Sixteen real codes plus a 0 still fit: the cap counts declared codes.
+  const sixteen = Array.from({ length: 16 }, (_, i) => i + 1);
+  assert.deepEqual(readCommandIntent({ expectedExitCodes: [0, ...sixteen] }).intent.expectedExitCodes, sixteen);
+  assert.match(readCommandIntent({ expectedExitCodes: [] }).error!, /0 is allowed and ignored/);
+});
+
+test("#332 the validator mirrors Pi's argument coercion, so the raw logged arguments read as the executed ones", () => {
+  assert.deepEqual(readCommandIntent({ expectedExitCodes: ["1", " 2 "] }).intent, { expectedExitCodes: [1, 2] });
+  assert.deepEqual(readCommandIntent({ operationId: 42 }).intent, { operationId: "42" });
+  assert.ok(readCommandIntent({ expectedExitCodes: ["one"] }).error, "what Pi cannot coerce is still refused");
+  // Pi turns a scalar 0 / "" / false exit-code value and an empty id into null, and the command runs.
+  for (const absent of [0, "", false]) assert.deepEqual(readCommandIntent({ expectedExitCodes: absent }), { intent: {} }, JSON.stringify(absent));
+  assert.deepEqual(readCommandIntent({ operationId: "", attemptId: "" }), { intent: {} });
+  assert.ok(readCommandIntent({ expectedExitCodes: 5 }).error, "a non-zero scalar is still refused");
+});
+
+test("#332 withoutAbsentIntent normalizes what the validator accepts, so exact identity matches it", () => {
+  assert.deepEqual(withoutAbsentIntent({ command: "x", expectedExitCodes: [0] }), { command: "x" });
+  assert.deepEqual(withoutAbsentIntent({ command: "x", expectedExitCodes: [0, "1"], operationId: 7 }), { command: "x", expectedExitCodes: [1], operationId: "7" });
+  assert.deepEqual(withoutAbsentIntent({ command: "x", expectedExitCodes: null, attemptId: "" }), { command: "x" });
+  const untouched = { command: "x", expectedExitCodes: [1] };
+  assert.equal(withoutAbsentIntent(untouched), untouched);
 });
 
 // ---- quiet history: only what needs action is active; history is explicit --------------
@@ -707,4 +735,138 @@ test("an incident cursor from before scope and detail existed resets instead of 
   const v = (cursor: string) => JSON.parse(Buffer.from(cursor.slice(3), "base64url").toString("utf8")).v;
   assert.notEqual(v(compact.nextCursor), v(full.nextCursor));
   assert.notEqual(v(compact.nextCursor), v(pageFailureIncidents(state, { maxBytes: 150, resource, scope: "all" }).nextCursor));
+});
+
+/** A single base64url character changed, with the payload still parsing (#617). */
+function miscopyIncidentCursor(cursor: string, accept: (payload: Record<string, any>, original: Record<string, any>) => boolean): string {
+  const body = cursor.slice(3);
+  const original = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+  for (let index = 0; index < body.length; index += 1) {
+    for (const replacement of "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") {
+      if (replacement === body[index]) continue;
+      const candidate = `${cursor.slice(0, 3)}${body.slice(0, index)}${replacement}${body.slice(index + 1)}`;
+      let payload: Record<string, any>;
+      try {
+        payload = JSON.parse(Buffer.from(candidate.slice(3), "base64url").toString("utf8"));
+      } catch {
+        continue;
+      }
+      if (accept(payload, original)) return candidate;
+    }
+  }
+  throw new Error("no single-character miscopy of this cursor satisfied the expectation");
+}
+
+function changedField(payload: Record<string, any>, original: Record<string, any>, field: string): boolean {
+  return typeof payload[field] === "string" && payload[field] !== original[field];
+}
+
+function incidentState(count: number): ReturnType<typeof emptyFailureState> {
+  let state = emptyFailureState();
+  for (let i = 0; i < count; i++) state = reduceFailure(state, { id: `x${i}`, operation: `exit-${i}`, kind: "failure", category: "exit",
+    summary: `Child check ${i} exited 1 ${"z".repeat(200)}`, evidence: `output.log#byte=${100 * i}` }, 1000 + i);
+  return state;
+}
+
+test("a miscopied incident cursor is reported as corrupt and resumes on an unchanged page set (#617)", () => {
+  const state = incidentState(6);
+  const resource = "incidents:s:sa_1";
+  const lines = formatFailureLines(state, { detail: "full" });
+  const first = pageFailureIncidents(state, { maxBytes: 300, resource, detail: "full" });
+  assert.equal(first.hasMore, true);
+  const clean = pageFailureIncidents(state, { cursor: first.nextCursor, maxBytes: 300, resource, detail: "full" });
+
+  // The reported near-miss: one base64url character, still parseable, only the
+  // digest field moved. It used to reset as `source-replaced` and mint the
+  // identical first-page cursor again — an endless replay.
+  const miscopied = miscopyIncidentCursor(first.nextCursor, (payload, from) => changedField(payload, from, "v") && payload.o === from.o);
+  const next = pageFailureIncidents(state, { cursor: miscopied, maxBytes: 300, resource, detail: "full" });
+  assert.equal(next.reset, "cursor-corrupt");
+  assert.equal(next.text, clean.text, "the damaged cursor resumes at the same position a clean one does");
+  assert.notEqual(next.text, first.text, "the corrupt cursor must not replay the first page");
+  assert.notEqual(next.nextCursor, first.nextCursor, "nor mint the first-page cursor again");
+
+  // The second witness keeps a cursor usable when the first digest is the damaged one.
+  const damagedWitness = miscopyIncidentCursor(first.nextCursor, (payload, from) => changedField(payload, from, "w") && payload.o === from.o);
+  const viaDigest = pageFailureIncidents(state, { cursor: damagedWitness, maxBytes: 300, resource, detail: "full" });
+  assert.equal(viaDigest.reset, "cursor-corrupt");
+  assert.equal(viaDigest.text, clean.text, "the position digest alone proves the offset");
+
+  // The rest of the rows still concatenate onto the page already delivered.
+  let rest = next.text;
+  let page = next;
+  let cursor = next.nextCursor;
+  while (page.hasMore) {
+    page = pageFailureIncidents(state, { cursor, maxBytes: 300, resource, detail: "full" });
+    assert.equal(page.reset, undefined);
+    rest += (rest && !page.startsPartial ? "\n" : "") + page.text;
+    cursor = page.nextCursor;
+  }
+  assert.equal(lines.join("\n").endsWith(rest), true);
+
+  const damagedScope = miscopyIncidentCursor(first.nextCursor, (payload, from) => changedField(payload, from, "r") && payload.o === from.o);
+  assert.equal(pageFailureIncidents(state, { cursor: damagedScope, maxBytes: 300, resource, detail: "full" }).reset, "cursor-corrupt",
+    "a damaged scope tag is corruption, not a cursor from another scope");
+});
+
+test("a damaged incident cursor never resumes past a failure inserted ahead of it (#617 R1)", () => {
+  const state = incidentState(6);
+  const resource = "incidents:s:sa_1";
+  const first = pageFailureIncidents(state, { maxBytes: 300, resource, detail: "full" });
+  assert.equal(first.text.includes("NEWEST"), false);
+  // A newly reported failure sorts ahead of the cursor's row.
+  const grown = reduceFailure(state, { id: "newest", operation: "exit-new", kind: "failure", category: "exit",
+    summary: `NEWEST ${"z".repeat(200)}`, evidence: "output.log#byte=new" }, 5000);
+  const cleanContinuation = pageFailureIncidents(grown, { cursor: first.nextCursor, maxBytes: 300, resource, detail: "full" });
+  assert.equal(cleanContinuation.reset, "source-replaced", "an intact cursor over a changed page set still says the source changed");
+
+  for (const field of ["q", "v", "w", "o"]) {
+    const damaged = miscopyIncidentCursor(first.nextCursor, (payload, from) => field === "o"
+      ? payload.o === from.o + 1
+      : changedField(payload, from, field) && payload.o === from.o);
+    const page = pageFailureIncidents(grown, { cursor: damaged, maxBytes: 300, resource, detail: "full" });
+    assert.equal(page.reset, "cursor-corrupt", `damaged ${field} must be reported as corruption`);
+    assert.equal(page.text.includes("NEWEST"), true, `damaged ${field} must not skip the newly inserted failure`);
+  }
+
+  // On the unchanged page set the same damaged offsets restart too, so a
+  // shifted row is never presented as a continuation.
+  for (const field of ["o", "b"]) {
+    const damaged = miscopyIncidentCursor(first.nextCursor, (payload, from) => field === "o"
+      ? payload.o === from.o + 1
+      : payload.b === (from.b ?? 0) + 7);
+    const page = pageFailureIncidents(state, { cursor: damaged, maxBytes: 300, resource, detail: "full" });
+    assert.equal(page.reset, "cursor-corrupt");
+    assert.equal(page.text, first.text, `a damaged ${field} restarts at the first row`);
+  }
+});
+
+test("#332 the journal's 400-unit cut never leaves half of a surrogate pair", () => {
+  // 399 ASCII units, then an emoji (two UTF-16 units) straddling the cut.
+  const summary = `${"x".repeat(399)}😀 and more`;
+  const state = reduceFailure(emptyFailureState(), { ...failed, summary }, 1);
+  const kept = activeFailures(state)[0]!.summary;
+  assert.equal(kept, "x".repeat(399), "the split pair is dropped whole");
+  assert.doesNotMatch(kept, /[\uD800-\uDFFF]/);
+  const full = formatFailureLines(state, { detail: "full" })[0]!;
+  assert.ok(!full.includes("�") && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(full), full.slice(-20));
+  // A pair that fits whole is kept.
+  const whole = reduceFailure(emptyFailureState(), { ...failed, summary: `${"x".repeat(398)}😀tail` }, 1);
+  assert.equal(activeFailures(whole)[0]!.summary, `${"x".repeat(398)}😀`);
+});
+
+test("#332 an incident page too small for the next code point returns nothing and a retry cursor, like pageVerbatimText", () => {
+  const state = reduceFailure(emptyFailureState(), { ...failed, summary: "😀 four-byte lead" }, 1);
+  // Page up to the emoji, then ask for 1-3 bytes at it.
+  const rows = formatFailureLines(state);
+  const lead = Buffer.byteLength(rows[0]!.slice(0, rows[0]!.indexOf("😀")));
+  const upTo = pageFailureIncidents(state, { maxBytes: lead });
+  for (const maxBytes of [1, 2, 3]) {
+    const page = pageFailureIncidents(state, { cursor: upTo.nextCursor, maxBytes });
+    assert.equal(page.text, "");
+    assert.equal(page.hasMore, true);
+    assert.equal(page.nextCursor, page.cursor, "the cursor stays put so a larger page can retry");
+  }
+  const retry = pageFailureIncidents(state, { cursor: upTo.nextCursor, maxBytes: 4 });
+  assert.equal(retry.text, "😀");
 });

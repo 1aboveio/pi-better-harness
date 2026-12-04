@@ -190,8 +190,11 @@ remote shells, PTY or tmux attach UX, `screen` / `systemd-run` / `nohup`
 fallback ladders, guaranteed remote kill in direct mode, a remote IDE mode, or
 a first-class Windows OpenSSH matrix.
 
+## Completion callbacks
+
 Callbacks are terminal-only by default. Ordinary callback-enabled terminal
-transitions accumulate for 100 ms and produce one compact follow-up, shared with
+transitions accumulate while the foreground agent is busy, then produce one
+compact follow-up after a 100 ms idle window, shared with
 subagent completions loaded in the same Pi host. Every row includes source, id,
 label, terminal status, and its durable status/result tool. `callback:false`
 never enters the batch and sends no model follow-up.
@@ -204,8 +207,34 @@ still fire callbacks.
 
 Set `PI_BETTER_CALLBACK_BATCH_MS` to `0` through `5000` milliseconds to tune the
 accumulation window; invalid values use 100 ms. A single event flushes when that
-bounded window expires. Failed sends leave all affected events unmarked and
+bounded window expires while Pi is idle. During a foreground run, ordinary
+completions stay in the harness queue without sending Pi follow-ups. After
+`agent_settled`, pending completions share one bounded aggregate and one model
+run. A handoff guard prevents additional sends while Pi defers that run during
+settlement. Availability is rechecked on a lightweight timer while events are
+pending, so manual compaction does not strand them. New completions and overflow
+wait for the next available boundary while
+that run is active. Failed sends leave all affected events unmarked and
 retryable; ownership is rechecked at flush so another cwd/session is suppressed.
+
+In `/harness-settings`, set **Completion delivery** to **During run** to
+opt into ordinary completion delivery during foreground work. Changes autosave
+to the current session branch and apply immediately; **Ctrl+S** saves the
+choice as the user default for future sessions, including standalone callback
+packages. **When idle** is the default. The former
+`PI_BETTER_CALLBACK_WHILE_BUSY` environment variable is no longer supported.
+Completions spanning multiple
+accumulation windows during one tool call stay queued until the final active
+tool ends, then share one compact `steer` notification with subagent completions.
+Both extensions track parallel and nested tools together. Busy delivery uses
+`{ deliverAs: "steer", triggerTurn: true }`, which steers the existing busy run;
+while busy with no active tool, the normal accumulation window applies.
+Manual compaction and branch summarization hold callbacks until an agent run
+starts or Pi becomes idle; they are not busy steering opportunities. Idle
+delivery remains `{ deliverAs: "followUp", triggerTurn: true }`. Byte bounds, queued
+overflow, dedupe, delivery receipts, retries, ownership checks, and
+`callback:false` apply in both modes. A completion handed off by steer is not
+sent again at idle. Urgent failure alerts retain their existing behavior.
 
 Each row's `status` is the lifecycle status, plus an attention count when
 incidents are pending (for example `failed; 2 incidents need attention`); the
@@ -227,10 +256,10 @@ status and list responses also carry a `statusCursor` that returns a small
 no-change response until lifecycle, log, or failure facts change. See
 `docs/issue-312-output.md`.
 
-Pi's optional `followUpMode: all` still helps when a later completion arrives
-after an earlier 100 ms aggregate has already flushed: Pi can consume queued
-follow-ups together in one later agent turn. This extension does not change Pi
-core or Pi's default follow-up mode.
+Ordinary batching does not depend on Pi's `followUpMode`: the extension holds
+events until availability rather than preloading follow-ups while Pi is busy.
+Urgent failure alerts retain their existing immediate follow-up behavior.
+This extension does not change Pi core or Pi's default follow-up mode.
 
 ## Write Sandbox
 
@@ -279,8 +308,21 @@ progress redraws such as `rsync --progress` are collapsed to their latest
 visible state, leaving subsequent error lines readable.
 
 Command watchers default to a 15 minute timeout when `timeout_seconds` is
-omitted. Pass `timeout_seconds: 0` to disable the watcher timeout explicitly.
-Spawned processes do not get a default timeout.
+omitted. All tasks have a 24-hour limit measured from creation. Pass `timeout_seconds: 0`
+to use that maximum. Shorter task and command timeouts still apply.
+
+`bg_task_watch` and `bg_task` `action: "watch"` wait up to 15 seconds for the
+first check and return its exit code with the newest stderr and stdout lines
+(stdout is cut first), or say at once that the check is still running when the
+wait ends, Esc is pressed, or the session shuts down. A watch whose checks exit
+0 and write stderr without matching either condition `blind_checks` times in a
+row (default 3, `0` turns it off) records one incident that needs action with
+the latest stderr line and how to silence expected stderr (`2>/dev/null` or
+`blind_checks: 0`), and wakes the parent once. The watch keeps running. The
+incident recovers on a check with empty stderr, whatever its exit code, or on a
+matched condition; a non-zero check with stderr leaves it open. Do not end
+a check with `exit 0` or `|| true`, and map an unknown state to a non-zero
+exit; see "Writing a watch check" in the README.
 
 ## Declared intent: retries and expected exits
 
@@ -294,7 +336,7 @@ validated before launch (a malformed value starts nothing):
   failures of earlier tasks that failed before it started are recovered. Use it
   when a retry changes the command, scope, or timeout.
 - `expected_exit_codes`: distinct non-zero exit codes (1-255) that are
-  intentional, such as `[1]` for a `grep`/`rg` no-match or `git diff
+  intentional (a `0` is ignored, since exit 0 is already success), such as `[1]` for a `grep`/`rg` no-match or `git diff
   --exit-code` probe. A matching process exit or watch poll is recorded as an
   expected failure, not one needing action. The task's status still reports the
   exit; signals and timeouts are never expected.
@@ -302,6 +344,35 @@ validated before launch (a malformed value starts nothing):
 ```json
 { "command": "npm test -- src/scoped.test.ts", "operation_id": "unit-tests", "timeout_seconds": 600 }
 ```
+
+## Chained commands and the step gate
+
+Ordinary shell semantics report the exit status of the last command in a chain,
+so `ctest; write-summary` passes when the summary exits 0 even though `ctest`
+failed. `bg_task_spawn` and `bg_task` accept `require_successful_steps: true` to
+opt into a step gate for a shell command:
+
+- the command runs under bash errexit (`set -e`), so its first unhandled failing
+  step ends the task with that step's exit code; later steps do not run. The
+  rule applies in the same list, inside shell functions and subshells;
+- a failure the command handles itself (`|| true`, `if`/`while`/`until`
+  conditions, `!`, `&&`/`||` lists) is not a gate failure, and neither is a
+  process substitution whose status bash discards;
+- status reports the real process exit with `(step gate)` and the failing step
+  (`the shell stopped at that step`, or the shell's own exit when the command
+  disabled errexit). Metadata keeps the failing step (bounded) and the command
+  the operator actually wrote, never the wrapper.
+
+`require_successful_steps` is refused, before any task state exists, for
+`shell:false` (argv already reports the real exit code), for structured `ssh`
+(remote semantics are not observable locally), and for watch checks (a check is
+one polled command whose own exit code is the outcome). Limits inherited from
+bash's own errexit rules: assignment builtins such as `local` and `export` mask
+a command substitution's status. Bash also clears errexit inside command
+substitutions by default, so `x=$(false; echo summary)` can still succeed.
+Disabling errexit and clearing the ERR trap bypasses the gate, and `exec`
+replaces the shell before the gate decides.
+`expected_exit_codes` applies to the reported exit.
 
 ## Observable Progress
 
@@ -318,6 +389,21 @@ Override either threshold in milliseconds for all installed harness extensions:
 PI_BETTER_STALL_QUIET_MS=120000
 PI_BETTER_STALL_MS=600000
 ```
+
+## Navigator redraw behavior
+
+The background-work navigator reuses an unchanged durable projection instead of
+re-reading the operation database for every host redraw. The query is scoped to
+the active parent session and workspace before rows are decoded, so historical
+operations from other sessions or branches are not materialized. A local
+launch, terminal outcome, dismissal or stop invalidates the projection
+immediately. Another Pi process is observed by the existing 250 ms reconcile
+pass, which invalidates the projection when it discovers a new task or terminal
+revision for the active parent session. Changes owned by another session or
+workspace do not evict the active projection or request a repaint. A
+five-second fallback refresh covers a missed notification; it is not a render
+cadence. Compact tool headers are reused until their arguments, partial/final
+result, expansion, width or theme changes.
 
 ## Examples
 

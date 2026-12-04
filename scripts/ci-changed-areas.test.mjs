@@ -1,0 +1,153 @@
+/**
+ * Guards the conditional-CI mapping: a path that no area claims, or a shared
+ * file, must select every lane rather than silently reducing coverage.
+ */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { AREA_NAMES, selectAreas } from "./ci-changed-areas.mjs";
+
+const selected = (files) => AREA_NAMES.filter((name) => selectAreas(files)[name]);
+
+test("official model prompt Markdown is executable input", () => {
+  assert.ok(selectAreas(["packages/pi-better-harness/lib/codex-models/texts/digest.md"]).workspace);
+  assert.ok(selectAreas(["packages/pi-better-harness/lib/codex-models/texts/digest.md"]).extensions);
+});
+
+test("prose and local state select no lane", () => {
+  assert.deepEqual(selected(["README.md", "docs/adr/0001-example.md", ".pi/settings.json"]), []);
+});
+
+test("no changed files selects no lane", () => {
+  assert.deepEqual(selectAreas([]), Object.fromEntries(AREA_NAMES.map((n) => [n, false])));
+});
+
+test("an ordinary package edit selects only the workspace lane", () => {
+  assert.deepEqual(selected(["packages/pi-better-read-aloud/src/index.ts"]), ["workspace"]);
+});
+
+test("a sandbox edit exercises sandbox and installed Windows policy checks", () => {
+  assert.deepEqual(selected(["packages/pi-better-sandbox/src/index.ts"]).sort(), [
+    "resources",
+    "sandbox",
+    "windows",
+    "workspace",
+  ]);
+});
+
+test("a background-task edit adds sandbox, windows and extensions", () => {
+  assert.deepEqual(selected(["packages/pi-better-background-tasks/src/task.ts"]).sort(), [
+    "extensions",
+    "resources",
+    "sandbox",
+    "windows",
+    "workspace",
+  ]);
+});
+
+test("Windows checks follow their packages, shared sources and generation scripts", () => {
+  for (const path of [
+    "packages/ssh-core/src/index.ts",
+    "packages/pi-better-ssh/src/native-windows.test.ts",
+    "packages/operation-coordinator/src/validate.ts",
+    "packages/pi-better-subagents/index.ts",
+    "packages/pi-better-subagents/spawn.ts",
+    "packages/pi-better-subagents/child-runtime.mjs",
+    "packages/pi-better-harness/extensions/subagents/index.ts",
+    "packages/pi-better-server/src/runtime/domain/subagents/spawn.domain.mjs",
+    "packages/pi-better-server/src/runtime/guardian.ts",
+    "packages/pi-better-harness/extensions/background-tasks/index.ts",
+    "scripts/stage-harness-dependencies.mjs",
+    "scripts/sync-runtime-domain.mjs",
+    "packages/sandbox-core/index.ts",
+    "packages/task-sandbox/exec.ts",
+    "packages/pi-better-server/scripts/private-runtime/format.ts",
+    "packages/pi-better-server/src/startup/artifact.ts",
+    "packages/pi-better-server/src/startup/install.ts",
+    "packages/pi-better-server/src/startup/stage-local.ts",
+    "packages/pi-better-server/src/startup/managed-types.ts",
+    "scripts/sync-runtime-domain.mjs",
+    "packages/pi-better-server/src/runtime/client.ts",
+    "packages/pi-better-server/src/runtime/status-cli.ts",
+    "scripts/sync-operation-coordinator.mjs",
+    "scripts/sync-runtime-client.mjs",
+    "scripts/sync-shared-sandbox-core.mjs",
+    "scripts/sync-task-sandbox.mjs",
+    "scripts/sync-shared-ssh-core.mjs",
+  ]) assert.equal(selectAreas([path]).windows, true, path);
+
+  for (const path of [
+    "packages/pi-better-server/src/remote/context.ts", "CONTRIBUTING.md",
+    "packages/pi-better-server/test/support/subagent-offline-model.ts",
+    "scripts/smoke-subagent-bootstrap.mjs",
+    "scripts/fixtures/windows-public-tools.mjs",
+    "scripts/verify-windows-product.mjs",
+    "scripts/fixtures/subagent-console.ps1",
+    "scripts/fixtures/subagent-console.mjs",
+    "scripts/verify-windows-managed-artifact.mjs",
+    "scripts/verify-windows-runtime-user.ps1",
+    "scripts/verify-windows-runtime-service.mjs",
+    "scripts/verify-windows-vm.ps1",
+  ]) {
+    assert.equal(selectAreas([path]).windows, false, path);
+  }
+});
+
+test("resource measurements follow their runtime, fixtures and packaging inputs", () => {
+  for (const path of [
+    "packages/pi-better-server/src/runtime/work-client.mjs",
+    "packages/pi-better-server/test/runtime-standalone.test.ts",
+    "packages/pi-better-server/test/support/subagent-offline-model.ts",
+    "packages/pi-better-server/scripts/measure-full-runtime/probe.mjs",
+    "scripts/sync-runtime-client.mjs",
+  ]) assert.equal(selectAreas([path]).resources, true, path);
+  for (const path of [
+    "packages/pi-better-server/test/work-budget.test.ts",
+    "packages/pi-better-model-router/src/index.ts",
+  ]) {
+    const areas = selectAreas([path]);
+    assert.equal(areas.server, true, path);
+    assert.equal(areas.resources, false, path);
+  }
+});
+
+test("the lockfile selects every lane", () => {
+  assert.deepEqual(selected(["package-lock.json"]), [...AREA_NAMES]);
+});
+
+test("this workflow selects every lane", () => {
+  assert.deepEqual(selected([".github/workflows/ci.yml"]), [...AREA_NAMES]);
+});
+
+test("editing a catalog role selects the workspace catalog check", () => {
+  assert.ok(selected(["packages/pi-better-subagents/roles/role.developer.md"]).includes("workspace"));
+});
+
+test("a path no area claims selects every lane", () => {
+  assert.deepEqual(selected(["vitest.shared.config.ts"]), [...AREA_NAMES]);
+});
+
+test("a workspace manifest selects every lane", () => {
+  assert.deepEqual(selected(["packages/pi-better-ssh/package.json"]), [...AREA_NAMES]);
+});
+
+test("a shared test driver selects every lane", () => {
+  assert.deepEqual(selected(["scripts/isolate-registry.mjs"]), [...AREA_NAMES]);
+});
+
+test("the sandbox manifest is treated as sandbox code", () => {
+  assert.deepEqual(selected(["docs/tests/sandbox-compatibility.smoke.manifest.json"]), ["sandbox"]);
+});
+
+test("sandbox contract and acceptance inputs select the sandbox checks", () => {
+  for (const path of [
+    "docs/adr/0027-sandbox-tools-and-permissions.md",
+    "scripts/sandbox-permissions.tui.e2e.test.mjs",
+    "packages/pi-better-server/test/support/subagent-offline-model.ts",
+    "packages/pi-better-server/test/support/subagent-launch-sdk.mjs",
+    "packages/pi-better-server/test/runtime-subagent-park-fixture.ts",
+    "packages/pi-better-server/test/runtime-subagent-park-resume.test.ts",
+    "packages/pi-better-subagents/tests/continuation.test.mjs",
+  ]) assert.ok(selected([path]).includes("sandbox"), path);
+});

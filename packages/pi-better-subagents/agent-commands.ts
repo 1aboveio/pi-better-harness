@@ -1,5 +1,5 @@
 /**
- * `/agents` list, show/inspect, create, reload, and import-codex.
+ * `/harness-settings agents` list, show/inspect, create, reload, and import-codex.
  *
  * Lifecycle registers `registerAgentCommands`. This module does not edit the
  * extension entry and does not launch children. Import and ambiguous choices
@@ -9,13 +9,17 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { presentCatalog, presentCatalogEntry, type LaunchEnricher, type OperationView } from "./agent-inspection.ts";
+import { presentCatalog, presentCatalogEntry, type LaunchEnricher, type OperationView, type ReadSkillDefaults } from "./agent-inspection.ts";
 import { createCatalogComponent } from "./catalog-ui.ts";
+import type { ScopedModelLike } from "./catalog-editor.ts";
 import {
     CATALOG_SCHEMA_VERSION,
     DiagnosticCodes,
     EFFORT_LEVELS,
+    canonicalRoleId,
     parseDefinition,
+    serializeDefinition,
+    shortRoleName,
     type AgentDefinition,
     type Diagnostic,
     type InstructionMode,
@@ -24,10 +28,13 @@ import {
 } from "./catalog-schema.ts";
 import {
     createDefinition,
+    catalogSnapshotFromWire,
     defaultUserRoot,
     loadCatalog,
     projectCatalogPaths,
     refreshCatalog,
+    resetRuntimeToBundled,
+    resetUserDefinition,
     saveDefinition,
     userCatalogPaths,
     type CatalogSnapshot,
@@ -45,27 +52,43 @@ import {
     type CodexDocument,
 } from "./codex-import.ts";
 import { resolveRoleAssignment } from "./role-assignment.ts";
+import { saveAgentSessionDefaults, withAgentSessionSettings, type AgentSessionOverrides, type AgentSessionSettings } from "./agent-session-settings.ts";
+import { saveSkillExposure } from "./catalog-skill-edits.ts";
+import type { DiscoveredSkill } from "./skill-picker.ts";
+import { openSharedCatalog } from "./shared-catalog.ts";
 
 const MODEL_PATTERN = /^[a-z0-9][a-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const TIER_PATTERN = /^[a-z][a-z0-9-]{0,32}$/;
 const KNOWN_FLAGS = new Set(["role", "scope", "name", "id", "mode", "description", "instructions", "model", "effort", "tier", "help"]);
 const USAGE = [
-    "/agents list",
-    "/agents show <id>    (inspect is the same command)",
-    "/agents create [--role <role-id>] [--name <name>] [--scope user|project] [--mode add|replace] [--instructions <text>] [--model <provider/model>] [--effort <level>] [--tier <label>]",
-    "/agents reload",
-    "/agents import-codex <file.toml> [--scope user|project] [--role <role-id>]",
+    "/harness-settings agents list",
+    "/harness-settings agents show <id>    (inspect is the same command)",
+    "/harness-settings agents create [--role <role>] [--name <name>] [--scope user|project] [--mode add|replace] [--instructions <text>] [--model <provider/model>] [--effort <level>] [--tier <label>]",
+    "/harness-settings agents reload",
+    "/harness-settings agents import-codex <file.toml> [--scope user|project] [--role <role>]",
     "Create and import write to the personal catalog unless --scope project is set.",
     "Import confirms one base role and replace mode. It does not scan .codex/agents.",
 ].join("\n");
 
 export interface AgentCommandDeps {
+    sharedCatalog?: boolean;
+    /** Invocation-local server state; never reused across workspaces or branches. */
+    sharedState?: { snapshot: CatalogSnapshot; edit: (edit: Record<string, unknown>) => Promise<any>; scopedAgents: (scope: "user" | "project") => Promise<ReturnType<typeof listScopeAgents>>; beginEdit?: (id: string) => void; onChange?: (changed: () => void) => void; revoked?: boolean };
     userRoot?: string;
     bundledRoot?: string;
     projectConfigDirName?: string;
     now?: () => string;
     /** Resolution unit injects availability, actual model/effort, and launchability. */
     enrich?: LaunchEnricher;
+    /** Live session/config default skill choice; absent keeps the legacy config read. */
+    readSkillDefaults?: ReadSkillDefaults;
+    /** Read loaded Pi skill metadata for the checkbox picker. */
+    discoverSkills?: (ctx: ExtensionCommandContext) => readonly DiscoveredSkill[];
+    /** Snapshot captured for this invocation. */
+    discoveredSkills?: readonly DiscoveredSkill[];
+    sessionSettings?: AgentSessionSettings;
+    /** Available foreground registry models, as provider/id. */
+    editableModels?: () => readonly string[];
     /**
      * Live slash-command context, before list/inspect/create/reload/import.
      * Lifecycle refreshes the foreground model and settings here. Direct
@@ -81,7 +104,7 @@ export interface AgentCommandUi {
     editor(title: string, prefill?: string): Promise<string | undefined>;
     notify(message: string, type?: "info" | "warning" | "error"): void;
     setWidget?(key: string, content: string[] | undefined): void;
-    custom?<T>(factory: (tui: { requestRender(): void }, theme: { fg(color: string, text: string): string }, keybindings: unknown, done: (value: T) => void) => unknown, options?: { overlay: boolean }): Promise<T>;
+    custom?<T>(factory: (tui: { requestRender(): void }, theme: { fg(color: string, text: string): string }, keybindings: unknown, done: (value: T) => void) => unknown, options?: { overlay: boolean; overlayOptions?: import("@earendil-works/pi-tui").OverlayOptions }): Promise<T>;
 }
 
 export interface AgentCommandHost {
@@ -89,6 +112,11 @@ export interface AgentCommandHost {
     hasUI: boolean;
     mode?: "tui" | "rpc" | "json" | "print";
     isProjectTrusted(): boolean;
+    /**
+     * Session model scope from `ctx.scopedModels`. Empty or absent means no
+     * scope, which Pi treats as "all available models are usable".
+     */
+    scopedModels?: readonly ScopedModelLike[];
     ui: AgentCommandUi;
 }
 
@@ -105,11 +133,13 @@ export interface AgentCommandResult {
 }
 
 interface CatalogLocation {
+    snapshot?: CatalogSnapshot;
     cwd: string;
     userRoot: string;
     projectTrusted: boolean;
     projectConfigDirName?: string;
     bundledRoot?: string;
+    sessionSettings?: AgentSessionOverrides;
 }
 
 interface ParsedArgs {
@@ -121,7 +151,7 @@ interface ParsedArgs {
 
 export function registerAgentCommands(pi: Pick<ExtensionAPI, "registerCommand">, deps: AgentCommandDeps = {}): void {
     pi.registerCommand("agents", {
-        description: "List, inspect, create, reload, or import Codex agent definitions",
+        description: "[list|show|create|reload|import-codex] — List, inspect, create, reload, or import agent definitions",
         getArgumentCompletions(prefix: string) {
             const commands = ["list", "inspect", "show", "create", "reload", "import-codex", "help"];
             const first = prefix.trim().split(/\s+/)[0] ?? "";
@@ -130,23 +160,37 @@ export function registerAgentCommands(pi: Pick<ExtensionAPI, "registerCommand">,
             return items.length > 0 ? items : null;
         },
         async handler(args: string, ctx: ExtensionCommandContext) {
-            // Every invocation, including help and a dismissed picker. The
-            // context argument is the current session, not the one captured
-            // when the command was registered.
-            deps.propagateCommandContext?.(ctx);
-            return executeAgentsCommand(args, {
-                cwd: ctx.cwd,
-                hasUI: ctx.hasUI,
-                mode: ctx.mode,
-                isProjectTrusted: () => ctx.isProjectTrusted(),
-                ui: ctx.ui,
-            }, deps);
+            return executeAgentsCommandContext(args, ctx, deps);
         },
     });
 }
 
+/** Slash commands and settings shortcuts must resolve against the same live context. */
+export function executeAgentsCommandContext(args: string, ctx: ExtensionCommandContext, deps: AgentCommandDeps = {}): Promise<AgentCommandResult> {
+    deps.propagateCommandContext?.(ctx);
+    const discoveredSkills = deps.discoverSkills?.(ctx) ?? deps.discoveredSkills;
+    return executeAgentsCommand(args, {
+        cwd: ctx.cwd,
+        hasUI: ctx.hasUI,
+        mode: ctx.mode,
+        isProjectTrusted: () => ctx.isProjectTrusted(),
+        scopedModels: scopedModelsFromContext(ctx),
+        ui: ctx.ui,
+    }, discoveredSkills ? { ...deps, discoveredSkills } : deps);
+}
+
+/**
+ * Older Pi versions do not expose `ctx.scopedModels`, so they retain the
+ * unscoped picker. Current hosts use an empty array when no scope is configured.
+ */
+function scopedModelsFromContext(ctx: ExtensionCommandContext): readonly ScopedModelLike[] {
+    const scoped = (ctx as unknown as { scopedModels?: unknown }).scopedModels;
+    return Array.isArray(scoped) ? scoped as readonly ScopedModelLike[] : [];
+}
+
 export async function executeAgentsCommand(args: string, host: AgentCommandHost, deps: AgentCommandDeps = {}): Promise<AgentCommandResult> {
     const parsed = parseCommandArgs(args);
+    if (parsed.positionals.length === 0 && parsed.flags.size === 0 && host.mode === "tui" && host.hasUI && host.ui.custom) parsed.positionals.push("list");
     if (parsed.unknown.length > 0 || parsed.missing.length > 0) {
         const detail = [
             ...parsed.unknown.map((flag) => `Unknown flag --${flag}.`),
@@ -158,13 +202,49 @@ export async function executeAgentsCommand(args: string, host: AgentCommandHost,
         return finish(host, result("ok", "help", false, USAGE));
     }
     const command = parsed.positionals[0]!;
+    if ((deps.sharedCatalog ?? !deps.userRoot) && !deps.sharedState) {
+        const loc = location(host, deps);
+        const remote = await openSharedCatalog(host.cwd, loc.userRoot, "agents-command", loc.projectTrusted);
+        const writes = new Set<Promise<unknown>>();
+        const listeners = new Set<() => void>();
+        const editRevisions = new Map<string, string>();
+        try {
+            const state = { snapshot: await remote.get(), revoked: false, scopedAgents: remote.scopedAgents, beginEdit(id: string) { editRevisions.set(id, state.snapshot.revision); }, onChange(changed: () => void) { listeners.add(changed); }, edit(edit: Record<string, unknown>) {
+                if (state.revoked) return Promise.reject(new Error("catalog-host-revoked: reopen the catalog"));
+                const write = (async () => {
+                    const result = await remote.edit({ expectedRevision: editRevisions.get(edit.catalogId as string) ?? state.snapshot.revision, ...edit });
+                    if (result.ok) editRevisions.delete(edit.catalogId as string);
+                    state.snapshot = await remote.get();
+                    return result;
+                })();
+                writes.add(write);
+                void write.then(() => writes.delete(write), () => writes.delete(write));
+                return write;
+            } };
+            let subscriptionChanged = false;
+            const initialSnapshot = await remote.subscribe(snapshot => {
+                subscriptionChanged = true;
+                if (snapshot) { state.snapshot = snapshot; state.revoked = false; }
+                else {
+                    state.revoked = true;
+                    state.snapshot = catalogSnapshotFromWire({ schema: state.snapshot.schema, revision: "revoked", digest: "revoked", loadedAt: new Date().toISOString(),
+                        roles: [], agents: [], blocked: [], diagnostics: [diagnostic("catalog-host-revoked", "Catalog access changed. Reopen the catalog.")] });
+                }
+                for (const changed of listeners) changed();
+            });
+            // A queued update or revocation can arrive before subscribe resolves.
+            if (!subscriptionChanged) state.snapshot = initialSnapshot;
+            return await executeAgentsCommand(args, host, { ...deps, sharedState: state });
+        }
+        finally { await Promise.allSettled(writes); remote.close(); }
+    }
     const loc = location(host, deps);
-    if (command === "list") return finishInspection(host, await runList(parsed, loc, deps));
-    if (command === "show" || command === "inspect") return finishInspection(host, await runShow(command, parsed, host, loc, deps));
+    if (command === "list") return finishInspection(host, await runList(parsed, loc, deps), deps);
+    if (command === "show" || command === "inspect") return finishInspection(host, await runShow(command, parsed, host, loc, deps), deps);
     if (command === "reload") return finish(host, await runReload(parsed, loc, deps));
     if (command === "create") return finish(host, await runCreate(parsed, host, loc, deps));
     if (command === "import-codex") return finish(host, await runImport(parsed, host, loc, deps));
-    return finish(host, result("error", command, false, `Unknown /agents command ${JSON.stringify(command)}.\n${USAGE}`));
+    return finish(host, result("error", command, false, `Unknown /harness-settings agents command ${JSON.stringify(command)}.\n${USAGE}`));
 }
 
 export function parseCommandArgs(input: string): ParsedArgs {
@@ -202,10 +282,10 @@ export function parseCommandArgs(input: string): ParsedArgs {
 }
 
 async function runList(parsed: ParsedArgs, loc: CatalogLocation, deps: AgentCommandDeps): Promise<AgentCommandResult> {
-    if (parsed.positionals.length > 1) return result("error", "list", false, "list does not take extra arguments. Use /agents show <id> to inspect one definition.");
-    const listed = presentCatalog(readCatalog(loc), deps.enrich);
+    if (parsed.positionals.length > 1) return result("error", "list", false, "list does not take extra arguments. Use /harness-settings agents show <id> to inspect one definition.");
+    const listed = presentCatalog(readCatalog(loc), deps.enrich, deps.readSkillDefaults);
     return {
-        ...result("ok", "list", false, `Listed from a fresh catalog read. File edits show up on the next list or launch; /agents reload is not required for that.\n${listed.text}`),
+        ...result("ok", "list", false, `Listed from a fresh catalog read. File edits show up on the next list or launch; /harness-settings agents reload is not required for that.\n${listed.text}`),
         diagnostics: listed.diagnostics,
         data: listed,
     };
@@ -213,7 +293,7 @@ async function runList(parsed: ParsedArgs, loc: CatalogLocation, deps: AgentComm
 
 async function runReload(parsed: ParsedArgs, loc: CatalogLocation, deps: AgentCommandDeps): Promise<AgentCommandResult> {
     if (parsed.positionals.length > 1) return result("error", "reload", false, "reload does not take extra arguments.");
-    const listed = presentCatalog(refreshCatalog(loc), deps.enrich);
+    const listed = presentCatalog(loc.snapshot ?? withAgentSessionSettings(refreshCatalog(loc), loc.sessionSettings), deps.enrich, deps.readSkillDefaults);
     return {
         ...result("ok", "reload", false, `Reloaded revision ${listed.revision} for inspection. The next launch reads the files again on its own; this command is not a prerequisite.\n${listed.text}`),
         diagnostics: listed.diagnostics,
@@ -232,10 +312,10 @@ async function runShow(
     let id = parsed.positionals[1];
     if (!id) {
         if (!host.hasUI) {
-            return clarification(command, `${command} needs an id. UI is unavailable, so none was selected. Run /agents list and pass the id. Nothing was written.`);
+            return clarification(command, `${command} needs an id. UI is unavailable, so none was selected. Run /harness-settings agents list and pass the id. Nothing was written.`);
         }
         if (host.mode === "tui" && host.ui.custom) {
-            const listed = presentCatalog(readCatalog(loc), deps.enrich);
+            const listed = presentCatalog(readCatalog(loc), deps.enrich, deps.readSkillDefaults);
             return { ...result("ok", command, false, listed.text), diagnostics: listed.diagnostics, data: listed };
         }
         const ids = listCatalog(readCatalog(loc)).map((entry) => entry.id);
@@ -244,7 +324,7 @@ async function runShow(
         if (!selected) return clarification(command, "Inspect was dismissed. Nothing was written.");
         id = selected;
     }
-    const view = presentCatalogEntry(readCatalog(loc), id, deps.enrich);
+    const view = presentCatalogEntry(readCatalog(loc), id, deps.enrich, deps.readSkillDefaults);
     return {
         ok: view.found,
         status: view.found ? "ok" : "error",
@@ -263,14 +343,14 @@ async function runCreate(
     deps: AgentCommandDeps,
 ): Promise<AgentCommandResult> {
     if (parsed.positionals.length > 1) {
-        return result("error", "create", false, "create takes flags, not a bare role name. Use --role <role-id>. Nothing was written.");
+        return result("error", "create", false, "create takes flags, not a bare role name. Use --role <role>. Nothing was written.");
     }
     const scope = readScope(parsed.flags);
     if (scope.error) return result("error", "create", false, `${scope.error} Nothing was written.`);
     if (scope.value === "project" && !loc.projectTrusted) return untrusted("create");
     const snapshot = readCatalog(loc);
     const roles = catalogRoles(snapshot);
-    let roleIds = [...(parsed.flags.get("role") ?? [])];
+    let roleIds = (parsed.flags.get("role") ?? []).map(canonicalRoleId);
     if (roleIds.length > 1) {
         const decision = await resolveRoleAssignment(roleIds.map((roleId) => ({ roleId })), {
             hasUI: host.hasUI,
@@ -284,7 +364,7 @@ async function runCreate(
     let roleId = roleIds[0];
     if (!roleId) {
         if (!host.hasUI) {
-            return clarification("create", `create needs --role <role-id>. UI is unavailable, so no role was chosen. Roles: ${roles.map((role) => role.id).join(", ") || "none"}. Nothing was written.`);
+            return clarification("create", `create needs --role <role>. UI is unavailable, so no role was chosen. Roles: ${roles.map((role) => shortRoleName(role.id)).join(", ") || "none"}. Nothing was written.`);
         }
         if (roles.length === 0) return result("error", "create", false, "No roles are available to use as a base. Nothing was written.");
         const selected = await host.ui.select("Choose one base role", roles.map(roleOption));
@@ -292,7 +372,7 @@ async function runCreate(
         roleId = selected.split(" ")[0];
     }
     if (!roleId || !roles.some((role) => role.id === roleId)) {
-        return result("error", "create", false, `Unknown role ${roleId ?? ""}. Nothing was written. Use /agents list and pass one role id.`);
+        return result("error", "create", false, `Unknown role ${shortRoleName(roleId ?? "")}. Valid roles: ${roles.map((role) => shortRoleName(role.id)).join(", ") || "none"}. Nothing was written.`);
     }
     let name = parsed.flags.get("name")?.[0];
     if (!name?.trim()) {
@@ -343,11 +423,13 @@ async function runCreate(
         provenance: { origin: "local" },
         body: instructions ?? "",
     };
-    const saved = createDefinition({ ...loc, definition, scope: scope.value, replace: false });
+    const saved = deps.sharedState ? await deps.sharedState.edit({ action: "definition", catalogId: definition.id, markdown: serializeDefinition(definition).markdown, scope: scope.value, replace: false })
+        : createDefinition({ ...loc, definition, scope: scope.value, replace: false });
+    if (deps.sharedState) loc.snapshot = withAgentSessionSettings(deps.sharedState.snapshot, loc.sessionSettings);
     if (!saved.ok || !saved.path) {
         return { ...result("error", "create", false, saved.diagnostics.map((item) => item.message).join("\n") || "Create did not write a file."), diagnostics: saved.diagnostics };
     }
-    const view = presentCatalogEntry(readCatalog(loc), id, deps.enrich);
+    const view = presentCatalogEntry(readCatalog(loc), id, deps.enrich, deps.readSkillDefaults);
     return {
         ok: true,
         status: "ok",
@@ -376,7 +458,7 @@ async function runImport(
     let filePath = parsed.positionals[1];
     if (!filePath) {
         if (!host.hasUI) {
-            return clarification("import-codex", "import-codex needs a TOML file path. UI is unavailable, so no path was chosen and .codex/agents was not scanned. Example: /agents import-codex .codex/agents/reviewer.toml. Nothing was imported.");
+            return clarification("import-codex", "import-codex needs a TOML file path. UI is unavailable, so no path was chosen and .codex/agents was not scanned. Example: /harness-settings agents import-codex .codex/agents/reviewer.toml. Nothing was imported.");
         }
         const entered = await host.ui.input("Codex TOML file", ".codex/agents/name.toml");
         if (!entered?.trim()) return clarification("import-codex", "Import path was dismissed. Nothing was imported.");
@@ -407,7 +489,7 @@ async function runImport(
     const roles = catalogRoles(snapshot);
     if (roles.length === 0) return result("error", "import-codex", false, "No roles are available to use as the one base role. Nothing was imported.");
     const suggestion = suggestBaseRoles(`${document.name}\n${document.description}\n${document.developerInstructions}`, roles);
-    const requestedRoles = [...(parsed.flags.get("role") ?? [])];
+    const requestedRoles = (parsed.flags.get("role") ?? []).map(canonicalRoleId);
     if (requestedRoles.length > 1) {
         const decision = await resolveRoleAssignment(requestedRoles.map((roleId) => ({ roleId })), {
             hasUI: host.hasUI,
@@ -420,10 +502,11 @@ async function runImport(
     }
     let roleId = requestedRoles[0];
     if (roleId && !roles.some((role) => role.id === roleId)) {
-        return result("error", "import-codex", false, `Unknown role ${roleId}. Nothing was imported.`);
+        return result("error", "import-codex", false, `Unknown role ${shortRoleName(roleId)}. Valid roles: ${roles.map((role) => shortRoleName(role.id)).join(", ")}. Nothing was imported.`);
     }
     const sourceRef = codexSourceRef(resolved);
-    const existingLookup = matchExisting(listScopeAgents(loc, scope.value).agents, document.proposedId, sourceRef);
+    const scoped = deps.sharedState ? await deps.sharedState.scopedAgents(scope.value) : listScopeAgents(loc, scope.value);
+    const existingLookup = matchExisting(scoped.agents, document.proposedId, sourceRef);
     if (existingLookup.conflict) return clarification("import-codex", `${existingLookup.conflict} Nothing was imported.`);
     if (!roleId) {
         if (!host.hasUI) {
@@ -491,13 +574,14 @@ async function runImport(
             return clarification("import-codex", `${preview.text}\nReplacement was not confirmed. The existing definition was left unchanged.`);
         }
     }
-    const saved = existingLookup.match
+    const saved = deps.sharedState ? await deps.sharedState.edit({ action: "definition", catalogId: built.definition.id, markdown: serializeDefinition(built.definition).markdown, scope: scope.value, replace: !!existingLookup.match }) : existingLookup.match
         ? saveDefinition({ ...loc, definition: built.definition, scope: scope.value, replace: true })
         : createDefinition({ ...loc, definition: built.definition, scope: scope.value, replace: false });
+    if (deps.sharedState) loc.snapshot = withAgentSessionSettings(deps.sharedState.snapshot, loc.sessionSettings);
     if (!saved.ok || !saved.path) {
         return { ...result("error", "import-codex", false, saved.diagnostics.map((item) => item.message).join("\n") || "Import did not write a file."), diagnostics: [...parsedSource.diagnostics, ...built.diagnostics, ...saved.diagnostics] };
     }
-    const view = presentCatalogEntry(readCatalog(loc), built.definition.id, deps.enrich);
+    const view = presentCatalogEntry(readCatalog(loc), built.definition.id, deps.enrich, deps.readSkillDefaults);
     const launchNote = view.catalogLaunchable
         ? "Catalog validation passed. Definition validity is not launchability."
         : "The file was saved and is not launchable.";
@@ -655,16 +739,19 @@ function scopeLabel(scope: "user" | "project"): string {
 
 function location(host: AgentCommandHost, deps: AgentCommandDeps): CatalogLocation {
     return {
+        snapshot: deps.sharedState ? withAgentSessionSettings(deps.sharedState.snapshot, deps.sessionSettings?.snapshot()) : undefined,
         cwd: host.cwd,
         userRoot: deps.userRoot ?? defaultUserRoot(),
         projectTrusted: host.isProjectTrusted(),
         projectConfigDirName: deps.projectConfigDirName,
         bundledRoot: deps.bundledRoot,
+        sessionSettings: deps.sessionSettings?.snapshot(),
     };
 }
 
 function readCatalog(loc: CatalogLocation): CatalogSnapshot {
-    return loadCatalog(loc);
+    if (loc.snapshot) return loc.snapshot;
+    return withAgentSessionSettings(loadCatalog(loc), loc.sessionSettings);
 }
 
 function untrusted(command: string): AgentCommandResult {
@@ -705,16 +792,104 @@ function finish(host: AgentCommandHost, commandResult: AgentCommandResult): Agen
     return commandResult;
 }
 
-async function finishInspection(host: AgentCommandHost, commandResult: AgentCommandResult): Promise<AgentCommandResult> {
+async function finishInspection(host: AgentCommandHost, commandResult: AgentCommandResult, deps: AgentCommandDeps): Promise<AgentCommandResult> {
     if (commandResult.ok && host.mode === "tui" && host.hasUI && host.ui.custom) {
         const catalog = commandResult.data && typeof commandResult.data === "object" && "entries" in commandResult.data
             ? commandResult.data as ReturnType<typeof presentCatalog> : undefined;
         const view = catalog ? undefined : commandResult.data as OperationView;
-        const entries = catalog ?? { entries: [view], diagnostics: commandResult.diagnostics, revision: "", text: "" };
+        const entries = catalog ?? { entries: [view!], diagnostics: commandResult.diagnostics, revision: "", text: "" };
         try {
             host.ui.setWidget?.("agents-catalog", undefined);
+            let viewportHeight = 30;
             await host.ui.custom<void>((tui, theme, _keys, done) =>
-                createCatalogComponent(entries, theme, () => tui.requestRender(), () => done(), view?.id), { overlay: true });
+                createCatalogComponent(entries, theme, () => tui.requestRender(), () => done(), view?.id, deps.sessionSettings ? {
+                    onChange: deps.sharedState?.onChange,
+                    beginEdit: deps.sharedState?.beginEdit,
+                    get: () => presentCatalog(readCatalog(location(host, deps)), deps.enrich, deps.readSkillDefaults),
+                    models: () => deps.editableModels?.() ?? [],
+                    scopedModels: () => host.scopedModels ?? [],
+                    settings: () => deps.sessionSettings!.snapshot(),
+                    change: (id, key, value) => deps.sessionSettings!.change(id, key, value),
+                    changeSkills(entry, edit) {
+                        if (deps.sharedState) return deps.sharedState.edit({ action: "skills", catalogId: entry.id, edit }).then(saved => {
+                            if (saved.ok && saved.path) { commandResult.wrote = true; commandResult.path = saved.path; commandResult.scope = saved.scope; }
+                            return { ok: saved.ok, message: saved.message };
+                        });
+                        const result = saveSkillExposure({ ...location(host, deps), entry }, edit);
+                        if (result.ok && result.path) {
+                            commandResult.wrote = true;
+                            commandResult.path = result.path;
+                            commandResult.scope = result.scope;
+                        }
+                        return { ok: result.ok, message: result.message };
+                    },
+                    discoverSkills: () => deps.discoveredSkills ?? [],
+                    save(id) {
+                        if (deps.sharedState) return deps.sharedState.edit({ action: "preferences", catalogId: id, preferences: deps.sessionSettings!.snapshot()[id] ?? {} }).then(saved => {
+                            if (saved.ok) { commandResult.wrote = true; commandResult.path = saved.path; commandResult.scope = saved.scope; }
+                            return { ok: saved.ok, message: saved.ok ? `Defaults saved (${saved.scope}): ${id}.` : saved.diagnostics.map((item: Diagnostic) => item.message).join(" ") };
+                        });
+                        const loc = location(host, deps);
+                        const saved = saveAgentSessionDefaults(loadCatalog(loc), id, deps.sessionSettings!.snapshot(), loc);
+                        if (saved.ok) {
+                            commandResult.wrote = true;
+                            commandResult.path = saved.path;
+                            commandResult.scope = saved.scope;
+                        }
+                        return { ok: saved.ok, message: saved.ok ? `Defaults saved (${saved.scope}): ${id}.` : saved.diagnostics.map((item) => item.message).join(" ") };
+                    },
+                    resetToBundled(entry) {
+                        if (deps.sharedState) return deps.sharedState.edit({ action: "reset-runtime", catalogId: entry.id }).then(saved => {
+                            if (saved.ok) { commandResult.wrote = true; commandResult.path = saved.path; commandResult.scope = saved.scope; deps.sessionSettings!.reset(entry.id); }
+                            return { ok: saved.ok, message: saved.ok ? `Bundled model/effort restored: ${entry.id}. Role instructions unchanged.` : saved.diagnostics.map((item: Diagnostic) => item.message).join(" ") };
+                        });
+                        const source = entry.winningSource;
+                        if (!source) return { ok: false, message: "The definition source is unavailable. Reopen its settings." };
+                        const reset = resetRuntimeToBundled({ ...location(host, deps), id: entry.id, expectedPath: source.path, expectedDigest: source.contentDigest });
+                        if (reset.ok) {
+                            commandResult.wrote = true;
+                            commandResult.path = reset.path;
+                            commandResult.scope = "user";
+                            try { deps.sessionSettings!.reset(entry.id); }
+                            catch (error) {
+                                return { ok: false, message: `Saved defaults reset for ${entry.id}, but current-session overrides remain active: ${error instanceof Error ? error.message : String(error)}. Retry Reset to bundled to clear them.` };
+                            }
+                        }
+                        return { ok: reset.ok, message: reset.ok
+                            ? `Bundled model/effort restored: ${entry.id}. Role instructions unchanged.`
+                            : reset.diagnostics.map(item => item.message).join(" ") };
+                    },
+                    resetDefinition(entry) {
+                        if (deps.sharedState) return deps.sharedState.edit({ action: "reset-definition", catalogId: entry.id }).then(saved => {
+                            if (saved.ok) { commandResult.wrote = true; commandResult.path = saved.path; commandResult.scope = saved.scope; }
+                            return { ok: saved.ok, message: saved.ok ? `Bundled instructions restored: ${entry.id}. Model/effort kept. Backup: ${saved.backupPath}.` : saved.diagnostics.map((item: Diagnostic) => item.message).join(" ") };
+                        });
+                        if (entry.identity.scope === "bundled") return { ok: true, message: `Already using bundled instructions: ${entry.id}. Model/effort unchanged.` };
+                        const source = entry.winningSource;
+                        if (!source) return { ok: false, message: "The definition source is unavailable. Reopen its settings." };
+                        const reset = resetUserDefinition({ ...location(host, deps), id: entry.id, expectedPath: source.path, expectedDigest: source.contentDigest });
+                        if (reset.ok) {
+                            commandResult.wrote = true;
+                            commandResult.path = reset.path;
+                            commandResult.scope = "user";
+                        }
+                        return { ok: reset.ok, message: reset.ok
+                            ? `Bundled instructions restored: ${entry.id}. Model/effort kept. Backup: ${reset.backupPath}.`
+                            : reset.diagnostics.map(item => item.message).join(" ") };
+                    },
+                } : undefined, () => viewportHeight), {
+                    overlay: true,
+                    overlayOptions: {
+                        anchor: "top-left", width: "100%", maxHeight: "100%", margin: 0,
+                        visible: (_width, height) => { viewportHeight = height; return true; },
+                    },
+                });
+            if (deps.sessionSettings) {
+                const current = readCatalog(location(host, deps));
+                const refreshed = view ? presentCatalogEntry(current, view.id, deps.enrich, deps.readSkillDefaults) : presentCatalog(current, deps.enrich, deps.readSkillDefaults);
+                commandResult.data = refreshed;
+                commandResult.message = refreshed.text;
+            }
             return commandResult;
         } catch {
             // A non-interactive host may expose custom() without supporting overlays.

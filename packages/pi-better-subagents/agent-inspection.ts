@@ -8,21 +8,21 @@
  * and a catalog block stays not launchable even if enrichment disagrees.
  */
 import { inspectCatalog, listCatalog, type CatalogInspection } from "./catalog-resolver.ts";
-import { formatDiagnostic, type Diagnostic } from "./catalog-schema.ts";
+import { formatDiagnostic, shortRoleName, type Diagnostic } from "./catalog-schema.ts";
 import type { CatalogSnapshot } from "./catalog-store.ts";
 import { loadConfig, normalizeTools, SAFE_DEFAULT_TOOLS, type SubagentConfig } from "./config.ts";
 import { resolveExtensions } from "./extensions.ts";
-import { sandboxSupported } from "./sandbox.ts";
+import { configuredSkillExposure } from "./skills.ts";
+import type { PermissionProfile } from "./permission-policy.ts";
 
 export const LEGACY_CAPABILITY_CONTROLS = [
     "tool selection",
     "extension loading",
-    "skills setup",
     "sandbox and workspace",
     "nested delegation",
 ] as const;
 
-export const CAPABILITY_NOTE = "Tool selection, extension loading, skills setup, sandbox and workspace, and nested delegation stay on the existing spawn path. The catalog grants no extra tools or permissions. A role name or instruction that says read-only is not enforcement.";
+export const CAPABILITY_NOTE = "Tool selection, extension loading, sandbox and workspace, and nested delegation stay on the existing spawn path. Skill exposure is the one launch value a definition carries (`defaults.skills` / `overrides.skills`) because the launcher reproduces it exactly; like those controls it grants no extra tools or permissions, it only narrows which skills the child can see. A role name or instruction that says read-only is not enforcement.";
 
 /** Existing spawn defaults a catalog launch uses when the caller does not override them. Not grants. */
 export interface EffectiveLaunchCapabilities {
@@ -35,11 +35,13 @@ export interface EffectiveLaunchCapabilities {
         providerExtensions: "resolved" | "unknown";
     };
     sandbox: {
-        /** Default spawn policy. A caller can still pass sandbox:false. */
-        enabled: true;
-        /** Whether this platform would actually confine writes. Never claimed when the probe fails. */
+        /** Current default spawn policy; sandbox:true can also request confinement. */
+        enabled: boolean;
+        /** Unknown for an enabled profile until launch verifies confinement. */
         applied: boolean | "unknown";
         writes: "working-directory" | "unconfined" | "unknown";
+        /** Published human profile, including retained details while disabled. Not catalog grants. */
+        permissions?: PermissionProfile;
     };
     workspace: {
         cwd: string | "unknown";
@@ -71,13 +73,41 @@ export interface LaunchEnrichment {
 export type LaunchEnricher = (input: {
     inspection: CatalogInspection;
     snapshotDigest: string;
+    snapshot?: CatalogSnapshot;
 }) => LaunchEnrichment | undefined;
+
+/** The active default a launch would use when the definition chooses nothing. */
+export interface SkillDefaultsSnapshot {
+    /** Explicit session discovery is `undefined`; none is `[]`. */
+    value?: readonly string[] | null;
+    source: "session" | "config" | "default";
+    error?: string;
+}
+
+export type ReadSkillDefaults = () => SkillDefaultsSnapshot;
 
 export interface OperationField {
     value: string | null;
     source: "agent-override" | "role-default" | "absent";
     explicit: boolean;
     inherited: boolean;
+}
+
+export interface DefinitionDefaults {
+    model: string | null;
+    effort: string | null;
+    /** Compact `model@effort` form, as shown in the catalog list and launch notes. */
+    label: string;
+}
+
+/** `model@effort`, `model`, or `effort <level>` when only an effort is set. Undefined when neither is set. */
+export function formatModelEffort(model: string | null | undefined, effort: string | null | undefined): string | undefined {
+    const m = typeof model === "string" && model.trim() !== "" ? model : undefined;
+    const e = typeof effort === "string" && effort.trim() !== "" ? effort : undefined;
+    if (m && e) return `${m}@${e}`;
+    if (m) return m;
+    if (e) return `effort ${e}`;
+    return undefined;
 }
 
 export interface OperationCapabilities {
@@ -111,8 +141,27 @@ export interface OperationView {
     winningSource?: { scope: string; path: string; contentDigest: string; id: string };
     shadowed: { scope: string; path: string; contentDigest: string; reason: string }[];
     instructionMode?: string;
+    preferenceSources?: Partial<Record<"model" | "effort", { scope: "user" | "project"; path: string; bundled?: boolean }>>;
     instructions?: string;
     fields?: { model: OperationField; effort: OperationField; tier: OperationField };
+    /** Skill exposure the definition resolves to; absent is discovery. */
+    skills?: {
+        value: string[] | null;
+        source: OperationField["source"];
+        explicit: boolean;
+        inherited: boolean;
+        /** Global `defaultSkills`; null when the current config sets none. */
+        global: string[] | null;
+        /** What a launch with no `skills` option would use for this definition. */
+        effective: {
+            mode: "discovery" | "none" | "explicit" | "error";
+            paths: string[];
+            source: "agent-override" | "role-default" | "session" | "global" | "discovery";
+            error?: string;
+        };
+    };
+    /** The definition's own default model and effort (role default, or the agent's override or inherited value). Null when neither is set. */
+    defaults: DefinitionDefaults | null;
     requestedModel: string | null;
     requestedEffort: string | null;
     actualModel: string | null;
@@ -152,12 +201,13 @@ const STATIC_CAPABILITIES = {
 /**
  * Values `spawnSubagentRun` uses when a catalog launch omits tools, sandbox,
  * workspace, and nesting. A missing model does not invent provider extensions.
- * A failed sandbox probe stays unknown rather than enforced.
+ * Without a published profile, sandboxing defaults to off.
  */
 export function describeDefaultLaunchCapabilities(input: {
     config: SubagentConfig;
     model?: string | null;
     cwd?: string;
+    sandboxPermissions?: PermissionProfile;
 }): EffectiveLaunchCapabilities {
     const rawTools = input.config.defaultTools ?? SAFE_DEFAULT_TOOLS;
     const toolAllowlist = typeof rawTools === "string" ? normalizeTools(rawTools) : "unknown";
@@ -180,42 +230,52 @@ export function describeDefaultLaunchCapabilities(input: {
             providerExtensions: model ? "resolved" : "unknown",
         };
     }
-    let applied: boolean | "unknown" = "unknown";
-    try {
-        applied = sandboxSupported();
-    } catch {
-        applied = "unknown";
-    }
-    const writes = applied === true ? "working-directory" : applied === false ? "unconfined" : "unknown";
     const cwd = typeof input.cwd === "string" && input.cwd.trim() !== "" ? input.cwd : "unknown";
+    const permissions = input.sandboxPermissions;
+    const enabled = permissions?.enabled ?? false;
     return {
         toolAllowlist,
         extensions,
-        sandbox: { enabled: true, applied, writes },
+        sandbox: {
+            enabled,
+            applied: enabled ? "unknown" : false,
+            // Profiles can permit outside writes or disallow project writes.
+            writes: enabled ? "unknown" : "unconfined",
+            ...(permissions ? { permissions } : {}),
+        },
         workspace: {
             cwd,
             gitClone: false,
-            sandboxRoot: applied === true ? cwd : applied === false ? null : "unknown",
+            sandboxRoot: enabled ? cwd : null,
         },
         nesting: { allowNested: false },
     };
 }
 
-export function presentCatalog(snapshot: CatalogSnapshot, enrich?: LaunchEnricher): OperationList {
-    const entries = listCatalog(snapshot).map((entry) => presentCatalogEntry(snapshot, entry.id, enrich));
+export function presentCatalog(
+    snapshot: CatalogSnapshot,
+    enrich?: LaunchEnricher,
+    readSkillDefaults?: ReadSkillDefaults,
+): OperationList {
+    const entries = listCatalog(snapshot).map((entry) => presentCatalogEntry(snapshot, entry.id, enrich, readSkillDefaults));
     const lines = [
         `Catalog revision ${snapshot.digest}.`,
         "Definition validity is not launchability. Model availability is decided only by the injected resolver.",
         ...snapshot.diagnostics.map((diagnostic) => formatDiagnostic(diagnostic)),
         ...entries.flatMap((entry) => [
-            entry.text.split("\n")[0] ?? entry.id,
+            renderCatalogListLine(entry),
             `  description: ${JSON.stringify(entry.identity.description ?? "")}`,
         ]),
     ];
     return { revision: snapshot.digest, entries, diagnostics: [...snapshot.diagnostics], text: lines.join("\n") };
 }
 
-export function presentCatalogEntry(snapshot: CatalogSnapshot, id: string, enrich?: LaunchEnricher): OperationView {
+export function presentCatalogEntry(
+    snapshot: CatalogSnapshot,
+    id: string,
+    enrich?: LaunchEnricher,
+    readSkillDefaults?: ReadSkillDefaults,
+): OperationView {
     const inspection = inspectCatalog(snapshot, id);
     const entry = snapshot.roles.get(id) ?? snapshot.agents.get(id) ?? snapshot.blocked.find((item) => item.id === id);
     const definitionValid = Boolean(entry?.structurallyValid && entry.definition);
@@ -231,7 +291,7 @@ export function presentCatalogEntry(snapshot: CatalogSnapshot, id: string, enric
     let enrichmentFailed = false;
     if (enrich && inspection.found) {
         try {
-            enrichment = enrich({ inspection, snapshotDigest: snapshot.digest });
+            enrichment = enrich({ inspection, snapshotDigest: snapshot.digest, snapshot });
         } catch (error) {
             enrichmentFailed = true;
             validation.push({
@@ -285,6 +345,9 @@ export function presentCatalogEntry(snapshot: CatalogSnapshot, id: string, enric
     const metadata = entry?.definition && "metadata" in entry.definition ? entry.definition.metadata : undefined;
     const codex = metadata && typeof metadata === "object" ? (metadata as { codex?: { model?: unknown } }).codex : undefined;
     const codexProvenanceModel = typeof codex?.model === "string" ? codex.model : null;
+    const skillDefaults = readSkillDefaults?.() ?? configuredSkillDefaults();
+    const globalSkills = skillDefaults.value === undefined || skillDefaults.value === null
+        ? null : [...skillDefaults.value];
     const view: OperationView = {
         id,
         found: inspection.found,
@@ -309,8 +372,22 @@ export function presentCatalogEntry(snapshot: CatalogSnapshot, id: string, enric
         winningSource: inspection.winningSource,
         shadowed: inspection.shadowed.map((item) => ({ ...item })),
         instructionMode: inspection.instructionMode,
+        preferenceSources: Object.fromEntries((["model", "effort"] as const).flatMap(key => {
+            const owner = inspection.kind === "agent" && fields?.[key].inherited ? inspection.roleId : id;
+            const source = owner ? snapshot.preferenceSources?.[owner]?.[key] : undefined;
+            return source ? [[key, source]] : [];
+        })),
         instructions: inspection.instructions,
         fields,
+        skills: inspection.skills ? {
+            value: inspection.skills.value ? [...inspection.skills.value] : null,
+            source: inspection.skills.source,
+            explicit: inspection.skills.explicit,
+            inherited: inspection.skills.source === "role-default",
+            global: globalSkills,
+            effective: effectiveSkillExposure(inspection.skills, skillDefaults),
+        } : undefined,
+        defaults: definitionDefaults(fields),
         requestedModel: enrichment?.requestedModel ?? fields?.model.value ?? null,
         requestedEffort: enrichment?.requestedEffort ?? (fields?.effort.value ?? null),
         actualModel: enrichment?.actualModel ?? null,
@@ -341,16 +418,30 @@ export function presentCatalogEntry(snapshot: CatalogSnapshot, id: string, enric
     return view;
 }
 
-export function renderOperationView(view: OperationView): string {
-    const header = [
+function renderHeader(view: OperationView, shownId: string): string {
+    return [
         view.identity.kind ?? "missing",
-        view.id,
+        shownId,
         view.identity.name ? JSON.stringify(view.identity.name) : "unnamed",
         `scope=${view.identity.scope ?? "none"}`,
         `definitionValid=${yesNo(view.definitionValid)}`,
         `catalogLaunchable=${yesNo(view.catalogLaunchable)}`,
         `launchable=${view.launchable === null ? "unknown" : yesNo(view.launchable)}`,
+        ...(view.defaults ? [`default ${view.defaults.label}`] : []),
     ].join(" ");
+}
+
+/**
+ * One `agents_catalog` list line. A role shows its short name (`role developer
+ * "Developer" …`), which is what the `role` field accepts; a named agent keeps
+ * its full id. Inspect output and structured details keep the full id.
+ */
+export function renderCatalogListLine(view: OperationView): string {
+    return renderHeader(view, view.identity.kind === "role" ? shortRoleName(view.id) : view.id);
+}
+
+export function renderOperationView(view: OperationView): string {
+    const header = renderHeader(view, view.id);
     const lines = [
         header,
         `identity: id=${view.id} kind=${view.identity.kind ?? "unknown"} name=${JSON.stringify(view.identity.name ?? "")} description=${JSON.stringify(view.identity.description ?? "")}`,
@@ -367,6 +458,13 @@ export function renderOperationView(view: OperationView): string {
             const fieldValue = view.fields[key];
             lines.push(`${key}: value=${JSON.stringify(fieldValue.value)} source=${fieldValue.source} explicit=${yesNo(fieldValue.explicit)} inherited=${yesNo(fieldValue.inherited)}`);
         }
+    }
+    lines.push(view.skills
+        ? `skills: value=${JSON.stringify(view.skills.value)} mode=${skillMode(view.skills.value)} source=${view.skills.source} explicit=${yesNo(view.skills.explicit)} inherited=${yesNo(view.skills.inherited)}`
+        : "skills: mode=discovery source=default");
+    if (view.skills) {
+        lines.push(`skills effective: mode=${view.skills.effective.mode} source=${view.skills.effective.source} paths=${JSON.stringify(view.skills.effective.paths)}${view.skills.effective.error ? ` error=${JSON.stringify(view.skills.effective.error)}` : ""}`);
+        lines.push(`skills default: ${view.skills.global === null ? "not set" : JSON.stringify(view.skills.global)}`);
     }
     lines.push(`requested model: ${JSON.stringify(view.requestedModel)}`);
     lines.push(`actual model: ${JSON.stringify(view.actualModel)}`);
@@ -397,6 +495,13 @@ export function renderOperationView(view: OperationView): string {
     return lines.join("\n");
 }
 
+function definitionDefaults(fields: OperationView["fields"]): DefinitionDefaults | null {
+    const model = fields?.model.value ?? null;
+    const effort = fields?.effort.value ?? null;
+    const label = formatModelEffort(model, effort);
+    return label ? { model, effort, label } : null;
+}
+
 function field(value: { value: string | null; source: OperationField["source"]; explicit: boolean }): OperationField {
     return {
         value: value.value,
@@ -404,6 +509,64 @@ function field(value: { value: string | null; source: OperationField["source"]; 
         explicit: value.explicit,
         inherited: value.source === "role-default",
     };
+}
+
+/** The child's observable skill modes: discovery, none, or exactly these paths. */
+function skillMode(value: string[] | null): "discovery" | "none" | "explicit" {
+    if (value === null) return "discovery";
+    return value.length === 0 ? "none" : "explicit";
+}
+
+/** Saved global `defaultSkills`; a malformed or unreadable config stays visible as an error. */
+function configuredSkillDefaults(): SkillDefaultsSnapshot {
+    try {
+        const exposure = configuredSkillExposure(loadConfig().defaultSkills);
+        return {
+            value: exposure.mode === "inherit" ? null : exposure.paths,
+            source: exposure.source,
+        };
+    } catch (error) {
+        return {
+            source: "config",
+            error: error instanceof Error ? error.message : String(error),
+        };
+    }
+}
+
+/** Where the active default resolves: session choice, saved global config, or discovery. */
+function defaultSkillSource(defaults: SkillDefaultsSnapshot): NonNullable<OperationView["skills"]>["effective"]["source"] {
+    if (defaults.source === "session") return "session";
+    if (defaults.source === "config" && (defaults.error || (defaults.value !== undefined && defaults.value !== null))) return "global";
+    return "discovery";
+}
+
+/**
+ * The exposure a launch with no `skills` option would resolve for this
+ * definition. A definition's own list wins; otherwise an explicit null or an
+ * absent key falls to the active default and then discovery. A session choice
+ * that means discovery stays a session source, not a false discovery fallback.
+ */
+function effectiveSkillExposure(
+    field: { value: readonly string[] | null; source: OperationField["source"] },
+    defaults: SkillDefaultsSnapshot,
+): NonNullable<OperationView["skills"]>["effective"] {
+    if (field.value !== null) {
+        const paths = [...field.value];
+        return {
+            mode: paths.length === 0 ? "none" : "explicit",
+            paths,
+            source: field.source === "agent-override" ? "agent-override" : "role-default",
+        };
+    }
+    const source = defaultSkillSource(defaults);
+    if (defaults.error) {
+        return { mode: "error", paths: [], source, error: defaults.error };
+    }
+    if (defaults.value === undefined || defaults.value === null) {
+        return { mode: "discovery", paths: [], source };
+    }
+    const paths = [...defaults.value];
+    return { mode: paths.length === 0 ? "none" : "explicit", paths, source };
 }
 
 function yesNo(value: boolean): "yes" | "no" {

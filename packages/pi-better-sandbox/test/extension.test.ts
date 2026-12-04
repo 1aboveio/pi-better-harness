@@ -31,14 +31,18 @@ import type {
     ToolDefinition,
     Theme,
     UserBashEventResult,
+    SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
 import piBetterSandbox from "../index.ts";
-import { permissionSettingsPath, writePermissionSettings } from "../permission-settings.ts";
+import { permissionSettingsPath, readPermissionSettings, writePermissionSettings } from "../permission-settings.ts";
 import { defaultSandboxPermissions } from "../permissions.ts";
+import { SESSION_PERMISSION_ENTRY } from "../session-permissions.ts";
+import type { Component } from "@earendil-works/pi-tui";
 import { sandboxArgumentCompletions } from "../commands.ts";
 import { denyRuleOverridePath } from "../deny-rules.ts";
 import { sandboxPreferencesPath, writeSandboxDefault } from "../preferences.ts";
+import { readHarnessSetting, updateHarnessSetting } from "../shared-harness-settings.ts";
 import { PACKAGED_DENY_WRITE_TEMPLATES } from "../policy.ts";
 import { RULES_PAGE_NO_UI_REJECTION } from "../rules-page.ts";
 import {
@@ -79,12 +83,18 @@ assert.equal(denyRuleOverridePath().startsWith(agentDir), true);
 
 /** Drop any override a previous test left behind, so each starts on defaults. */
 function forgetDenyOverride(): void {
-    rmSync(denyRuleOverridePath(), { force: true });
+    if (existsSync(denyRuleOverridePath())) updateHarnessSetting("sandboxDenyRules", () => undefined);
 }
 
 function forgetSandboxPreference(): void {
-    rmSync(sandboxPreferencesPath(), { force: true });
-    rmSync(permissionSettingsPath(), { force: true });
+    if (existsSync(sandboxPreferencesPath())) {
+        updateHarnessSetting("sandbox", () => undefined);
+        updateHarnessSetting("sandboxPermissions", () => undefined);
+    }
+}
+
+function hasSandboxSetting(key: string): boolean {
+    return readHarnessSetting(key) !== undefined;
 }
 
 function project(name: string): string {
@@ -101,10 +111,11 @@ type Recorded = {
     toolCallHandlers: Array<(event: unknown, ctx: ExtensionContext) => unknown>;
     published: ForegroundSandboxPolicyEvent[];
     events: EventBus;
+    branch: SessionEntry[];
 };
 
 /** A recorder shaped like Pi's ExtensionAPI, driving the real extension factory. */
-function record(): Recorded {
+function record(branch: SessionEntry[] = []): Recorded {
     const tools = new Map<string, ToolDefinition>();
     const commands = new Map<string, Omit<RegisteredCommand, "name" | "sourceInfo">>();
     const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
@@ -132,7 +143,13 @@ function record(): Recorded {
         published.push(data as ForegroundSandboxPolicyEvent);
     });
 
+    const recorded = { branch };
     const pi = {
+        appendEntry: nodeTest.mock.fn((customType: string, data: unknown) => {
+            recorded.branch.push({ type: "custom", customType, data: structuredClone(data),
+                id: `entry-${recorded.branch.length}`, parentId: recorded.branch.at(-1)?.id ?? null,
+                timestamp: "2026-01-01T00:00:00.000Z" });
+        }),
         events,
         registerTool(tool: ToolDefinition) {
             tools.set(tool.name, tool);
@@ -141,7 +158,10 @@ function record(): Recorded {
             commands.set(name, command);
         },
         on(event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) {
-            handlers.set(event, handler);
+            const prior = handlers.get(event);
+            handlers.set(event, prior && event === "session_shutdown"
+                ? async (data, ctx) => { await prior(data, ctx); return handler(data, ctx); }
+                : handler);
             if (event === "tool_call") toolCallHandlers.push(handler);
         },
         getAllTools() {
@@ -153,7 +173,7 @@ function record(): Recorded {
         },
     } as unknown as ExtensionAPI;
 
-    return { pi, tools, commands, handlers, toolCallHandlers, published, events };
+    return Object.assign(recorded, { pi, tools, commands, handlers, toolCallHandlers, published, events });
 }
 
 function assertProtectedPolicy(recorded: Recorded, root: string, rules: string[] = [...PACKAGED_DENY_WRITE_TEMPLATES]): void {
@@ -175,6 +195,7 @@ function assertProtectedPolicy(recorded: Recorded, root: string, rules: string[]
 type UiCall = { kind: string; text: string };
 
 type ContextOptions = {
+    branch?: () => SessionEntry[];
     hasUI?: boolean;
     confirm?: boolean;
     /** Answers the rules page's selector. Returning undefined is pressing escape. */
@@ -193,6 +214,7 @@ function context(cwd: string, options: ContextOptions = {}) {
         cwd,
         hasUI: options.hasUI ?? true,
         mode: "tui",
+        sessionManager: { getBranch: options.branch ?? (() => []) },
         ui: {
             theme: { fg: (_color: string, text: string) => text },
             notify(message: string, type = "info") {
@@ -214,7 +236,7 @@ function context(cwd: string, options: ContextOptions = {}) {
                 return options.input?.(title);
             },
         },
-    } as unknown as ExtensionCommandContext;
+    } as unknown as ExtensionCommandContext & Parameters<ToolDefinition["execute"]>[4];
     return { ctx, notifications, statuses, confirmations, selections, prompts };
 }
 
@@ -226,11 +248,12 @@ async function startSession(
     resetPreference = true,
 ) {
     if (resetPreference) forgetSandboxPreference();
-    const started = context(cwd);
+    if (reason === "new") recorded.branch = [];
+    const started = context(cwd, { branch: () => recorded.branch });
     const handler = recorded.handlers.get("session_start");
     assert.ok(handler, "the extension must handle session_start");
     await handler({ type: "session_start", reason }, started.ctx);
-    if (activate) await recorded.commands.get("sandbox")?.handler("on", started.ctx);
+    if (activate) await recorded.commands.get("harness-settings")?.handler("sandbox on", started.ctx);
     return started;
 }
 
@@ -238,10 +261,10 @@ test("the extension registers the built-in overrides, user_bash routing, and the
     const recorded = record();
     piBetterSandbox(recorded.pi);
 
-    assert.deepEqual([...recorded.tools.keys()].sort(), ["bash", "edit", "read", "write"]);
+    assert.deepEqual([...recorded.tools.keys()].sort(), ["bash", "edit", "process_list", "read", "run_application", "write"]);
     assert.ok(recorded.handlers.has("user_bash"));
     assert.ok(recorded.handlers.has("session_start"));
-    assert.deepEqual([...recorded.commands.keys()], ["sandbox"]);
+    assert.deepEqual([...recorded.commands.keys()], ["harness-settings", "better-harness-settings"]);
 });
 
 test("the task gate rejects unknown and replaced tools while admitting installed definitions", async () => {
@@ -268,6 +291,30 @@ test("the task gate rejects unknown and replaced tools while admitting installed
     });
     recorded.tools.set("write", installed);
     assert.equal(call("write"), undefined);
+});
+
+nodeTest("Subagents execution restrictions block incompatible consumers even with Main Off", async () => {
+    for (const restriction of [{ shell: false }, { commandTimeoutSeconds: 600 }]) {
+        const settings = defaultSandboxPermissions();
+        Object.assign(settings.subagents, { enabled: true }, restriction);
+        const recorded = record([sessionEntry({ version: 1, permissions: settings })]);
+        piBetterSandbox(recorded.pi);
+        const root = project(`execution-admission-${Object.keys(restriction)[0]}`);
+        const started = await startSession(recorded, root, "resume", false);
+        const guard = recorded.toolCallHandlers.at(-1)!;
+        for (const toolName of ["subagent_spawn", "subagent_spawn_batch"]) {
+            const refusal = guard({ toolName, input: {} }, started.ctx) as { block: boolean; reason: string };
+            assert.equal(refusal.block, true);
+            assert.match(refusal.reason, /no compatible application execution adapter/);
+        }
+        assert.equal(recorded.published.at(-1)?.state, "disabled");
+        settings.subagents.enabled = false;
+        recorded.branch.push(sessionEntry({ version: 1, permissions: settings }, "subagents-off"));
+        await recorded.handlers.get("session_tree")!({}, started.ctx);
+        assert.equal(guard({ toolName: "subagent_spawn", input: { sandbox: true } }, started.ctx), undefined);
+        assert.equal(guard({ toolName: "subagent_spawn_batch", input: { shared: { sandbox: true }, jobs: [{}] } }, started.ctx), undefined);
+        await recorded.handlers.get("session_shutdown")!({}, started.ctx);
+    }
 });
 
 test("registered file and bash overrides preserve SDK contracts and rendered output", () => {
@@ -323,7 +370,7 @@ kernelTest("a session with a different cwd re-registers the file tools against t
         { path: "session-cwd.txt", content: "here\n" } as never,
         undefined,
         undefined,
-        {} as ExtensionContext,
+        {} as Parameters<ToolDefinition["execute"]>[4],
     );
     assert.equal(readFileSync(join(root, "session-cwd.txt"), "utf8"), "here\n");
 });
@@ -347,7 +394,7 @@ test("user_bash routes ! and !! through the same confined operations as the bash
     assert.equal(first.operations, second.operations);
 });
 
-test("every session start publishes an inactive policy and an available footer by default", async () => {
+test("every session start publishes an inactive policy without a footer by default", async () => {
     const recorded = record();
     piBetterSandbox(recorded.pi);
     const root = project("lifecycle");
@@ -358,11 +405,14 @@ test("every session start publishes an inactive policy and an available footer b
         assert.equal(policy?.state, "disabled", `consumer state after ${reason}`);
         assert.match(policy?.reason ?? "", /inactive by default/);
         assert.equal(policy?.projectRoot, root);
-        assert.equal(started.statuses.at(-1), "sandbox · available");
+        assert.deepEqual(started.statuses, []);
+        await recorded.handlers.get("session_tree")?.({}, started.ctx);
+        assert.equal(recorded.published.at(-1)?.state, "disabled");
+        assert.deepEqual(started.statuses, []);
     }
 });
 
-test("an unsafe launch directory publishes a failed policy, a loud footer, and a warning", async () => {
+test("an unsafe launch directory publishes a failed policy and a warning without a footer", async () => {
     const recorded = record();
     piBetterSandbox(recorded.pi);
 
@@ -370,7 +420,7 @@ test("an unsafe launch directory publishes a failed policy, a loud footer, and a
 
     const policy = recorded.published.at(-1);
     assert.equal(policy?.state, "failed");
-    assert.equal(started.statuses.at(-1), "sandbox · FAILED");
+    assert.deepEqual(started.statuses, []);
     assert.match(started.notifications.at(-1)?.text ?? "", /Relaunch pi/);
     assert.equal(started.notifications.at(-1)?.kind, "warning");
 });
@@ -407,7 +457,7 @@ test("the published policy is frozen so one consumer cannot rewrite another's co
     }, TypeError);
 });
 
-test("/sandbox reports the effective status without changing it", async () => {
+test("/harness-settings sandbox reports the effective status without changing it", async () => {
     const recorded = record();
     piBetterSandbox(recorded.pi);
     const root = project("report");
@@ -416,7 +466,7 @@ test("/sandbox reports the effective status without changing it", async () => {
 
     const shown = context(root);
     (shown.ctx as { mode: string }).mode = "rpc";
-    await recorded.commands.get("sandbox")?.handler("", shown.ctx);
+    await recorded.commands.get("harness-settings")?.handler("sandbox", shown.ctx);
 
     const report = shown.notifications.at(-1)?.text ?? "";
     assert.match(report, /Foreground sandbox: ENABLED/);
@@ -427,14 +477,14 @@ test("/sandbox reports the effective status without changing it", async () => {
     assert.equal(recorded.published.length, publishedBefore);
 });
 
-test("/sandbox off is refused without an interactive UI and leaves the sandbox on", async () => {
+test("/harness-settings sandbox off is refused without an interactive UI and leaves the sandbox on", async () => {
     const recorded = record();
     piBetterSandbox(recorded.pi);
     const root = project("headless-off");
     await startSession(recorded, root);
 
     const headless = context(root, { hasUI: false });
-    await recorded.commands.get("sandbox")?.handler("off", headless.ctx);
+    await recorded.commands.get("harness-settings")?.handler("sandbox off", headless.ctx);
 
     assert.equal(headless.confirmations.length, 0);
     assert.equal(headless.notifications.at(-1)?.kind, "error");
@@ -442,39 +492,41 @@ test("/sandbox off is refused without an interactive UI and leaves the sandbox o
     assert.equal(recorded.published.at(-1)?.state, "enabled");
 });
 
-test("/sandbox off keeps the sandbox on when the human declines", async () => {
+test("/harness-settings sandbox off keeps the sandbox on when the human declines", async () => {
     const recorded = record();
     piBetterSandbox(recorded.pi);
     const root = project("declined-off");
     await startSession(recorded, root);
 
     const declining = context(root, { confirm: false });
-    await recorded.commands.get("sandbox")?.handler("off", declining.ctx);
+    await recorded.commands.get("harness-settings")?.handler("sandbox off", declining.ctx);
 
     assert.equal(declining.confirmations.length, 1);
     assert.equal(recorded.published.at(-1)?.state, "enabled");
 });
 
-test("a confirmed /sandbox off disables it, and /sandbox on restores it without a restart", async () => {
+test("a confirmed /harness-settings sandbox off disables it, and /harness-settings sandbox on restores it without a restart", async () => {
     const recorded = record();
     piBetterSandbox(recorded.pi);
     const root = project("confirmed-off");
     const started = await startSession(recorded, root);
 
     const confirming = context(root, { confirm: true });
-    await recorded.commands.get("sandbox")?.handler("off", confirming.ctx);
+    await recorded.commands.get("harness-settings")?.handler("sandbox off", confirming.ctx);
 
     assert.equal(confirming.confirmations.length, 1);
     assert.equal(recorded.published.at(-1)?.state, "disabled");
-    assert.equal(started.statuses.at(-1), "sandbox · OFF");
+    assert.deepEqual(started.statuses, []);
+    assert.deepEqual(confirming.statuses, []);
 
-    await recorded.commands.get("sandbox")?.handler("on", confirming.ctx);
+    await recorded.commands.get("harness-settings")?.handler("sandbox on", confirming.ctx);
 
     assert.equal(recorded.published.at(-1)?.state, "enabled");
-    assert.equal(started.statuses.at(-1), `sandbox · on · confirmed-off`);
+    assert.deepEqual(started.statuses, []);
+    assert.deepEqual(confirming.statuses, []);
 });
 
-test("/sandbox default on persists opt-in and applies it to future sessions", async () => {
+test("/harness-settings sandbox default on persists opt-in and applies it to future sessions", async () => {
     const recorded = record();
     piBetterSandbox(recorded.pi);
     const root = project("persistent-default-on");
@@ -482,10 +534,10 @@ test("/sandbox default on persists opt-in and applies it to future sessions", as
     assert.equal(recorded.published.at(-1)?.state, "disabled");
 
     const shown = context(root);
-    await recorded.commands.get("sandbox")?.handler("default on", shown.ctx);
+    await recorded.commands.get("harness-settings")?.handler("sandbox default on", shown.ctx);
 
     assert.equal(recorded.published.at(-1)?.state, "enabled");
-    assert.equal(JSON.parse(readFileSync(sandboxPreferencesPath(), "utf8")).default, "on");
+    assert.equal(JSON.parse(readFileSync(sandboxPreferencesPath(), "utf8")).piBetterHarness.sandbox.default, "on");
 
     const next = context(root);
     await recorded.handlers.get("session_start")?.(
@@ -495,27 +547,27 @@ test("/sandbox default on persists opt-in and applies it to future sessions", as
     assert.equal(recorded.published.at(-1)?.state, "enabled");
 });
 
-test("/sandbox default off requires confirmation, persists opt-out, and applies immediately", async () => {
+test("/harness-settings sandbox default off requires confirmation, persists opt-out, and applies immediately", async () => {
     const recorded = record();
     piBetterSandbox(recorded.pi);
     const root = project("persistent-default-off");
     await startSession(recorded, root);
 
     const declining = context(root, { confirm: false });
-    await recorded.commands.get("sandbox")?.handler("default off", declining.ctx);
-    assert.equal(existsSync(sandboxPreferencesPath()), false);
+    await recorded.commands.get("harness-settings")?.handler("sandbox default off", declining.ctx);
+    assert.equal(hasSandboxSetting("sandbox"), false);
     assert.equal(recorded.published.at(-1)?.state, "enabled");
 
     const confirming = context(root, { confirm: true });
-    await recorded.commands.get("sandbox")?.handler("default off", confirming.ctx);
-    assert.equal(JSON.parse(readFileSync(sandboxPreferencesPath(), "utf8")).default, "off");
+    await recorded.commands.get("harness-settings")?.handler("sandbox default off", confirming.ctx);
+    assert.equal(JSON.parse(readFileSync(sandboxPreferencesPath(), "utf8")).piBetterHarness.sandbox.default, "off");
     assert.equal(recorded.published.at(-1)?.state, "disabled");
 });
 
 test("a malformed persisted preference blocks the session instead of broadening access", async () => {
     forgetSandboxPreference();
     mkdirSync(dirname(sandboxPreferencesPath()), { recursive: true });
-    writeFileSync(sandboxPreferencesPath(), '{"version":1,"default":"invalid"}\n');
+    writeFileSync(sandboxPreferencesPath(), '{"piBetterHarness":{"sandbox":{"version":1,"default":"invalid"}}}\n');
     const recorded = record();
     piBetterSandbox(recorded.pi);
     const root = project("malformed-preference");
@@ -534,38 +586,457 @@ test("a malformed persisted preference blocks the session instead of broadening 
     );
 });
 
-test("a session override never survives the next session start", async () => {
+test("command activation persists across resume but not into a new session", async () => {
     const recorded = record();
     piBetterSandbox(recorded.pi);
     const root = project("no-persist");
     await startSession(recorded, root, "startup", false);
     assert.equal(recorded.published.at(-1)?.state, "disabled");
-    await recorded.commands.get("sandbox")?.handler("on", context(root).ctx);
+    await recorded.commands.get("harness-settings")?.handler("sandbox on", context(root).ctx);
     assert.equal(recorded.published.at(-1)?.state, "enabled");
+    assert.equal(hasSandboxSetting("sandboxPermissions"), false);
+    assert.equal(hasSandboxSetting("sandbox"), false);
 
     await startSession(recorded, root, "resume", false);
 
+    assert.equal(recorded.published.at(-1)?.state, "enabled");
+    await startSession(recorded, root, "new", false);
     assert.equal(recorded.published.at(-1)?.state, "disabled");
 });
 
-test("an unknown /sandbox subcommand explains the usage instead of changing state", async () => {
+test("confirmed command off persists its switch and retains permission details across reload", async () => {
+    forgetSandboxPreference();
+    const settings = defaultSandboxPermissions();
+    settings.main.enabled = true;
+    settings.main.network = false;
+    settings.subagents.outsideProject = "off";
+    const recorded = record([sessionEntry({ version: 1, permissions: settings })]);
+    piBetterSandbox(recorded.pi);
+    const root = project("command-off-reload");
+    await startSession(recorded, root, "resume", false);
+    await runSandbox(recorded, "off", context(root, { confirm: true }).ctx);
+    const restored = record(structuredClone(recorded.branch));
+    piBetterSandbox(restored.pi);
+    const reloaded = await startSession(restored, root, "reload", false);
+    assert.equal(restored.published.at(-1)?.permissions?.enabled, false);
+    assert.deepEqual(reloaded.statuses, []);
+    assert.equal(restored.published.at(-1)?.permissions?.network, false);
+    assert.equal(restored.published.at(-1)?.subagentPermissions?.outsideProject, "off");
+    assert.equal(hasSandboxSetting("sandboxPermissions"), false);
+    assert.equal(hasSandboxSetting("sandbox"), false);
+});
+
+/** Run the real page through Pi's custom-UI boundary, awaiting render completion. */
+async function permissionsPage(recorded: Recorded, cwd: string,
+    interact: (page: Component, press: (key: string) => Promise<void>) => Promise<void>,
+    open?: (ctx: ExtensionCommandContext) => Promise<void>) {
+    const shown = context(cwd, { branch: () => recorded.branch });
+    shown.ctx.ui.custom = nodeTest.mock.fn(async (factory: Parameters<ExtensionContext["ui"]["custom"]>[0]) => {
+        let rendered: (() => void) | undefined;
+        const theme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text,
+            bold: (text: string) => text, inverse: (text: string) => text } as Theme;
+        const page = await factory({ requestRender: () => rendered?.() } as never, theme, {} as never, () => {});
+        const press = (key: string) => new Promise<void>((resolve) => {
+            rendered = resolve;
+            page.handleInput?.(key);
+        });
+        await interact(page, press);
+        page.handleInput?.("\x1b");
+        return null;
+    }) as ExtensionContext["ui"]["custom"];
+    if (open) await open(shown.ctx);
+    else await recorded.commands.get("harness-settings")!.handler("sandbox", shown.ctx);
+}
+
+nodeTest("sandbox contributes its standalone permissions opener at load and on request, and unsubscribes at shutdown", async () => {
+    forgetDenyOverride();
+    forgetSandboxPreference();
+    const recorded = record();
+    type Contribution = { id: string; label: string; command: string; open(ctx: ExtensionCommandContext): Promise<void> };
+    const registrations: Contribution[] = [];
+    recorded.events.on("harness-settings:register", (data) => registrations.push(data as Contribution));
+    piBetterSandbox(recorded.pi);
+    assert.equal(registrations.length, 1, "a hub loaded first receives registration at extension load");
+    const contribution = registrations[0]!;
+    assert.equal(contribution.id, "sandbox");
+    assert.equal(contribution.label, "Sandbox");
+    assert.equal(contribution.command, "/harness-settings sandbox");
+    const later: Contribution[] = [];
+    recorded.events.on("harness-settings:register", (data) => later.push(data as Contribution));
+    recorded.events.emit("harness-settings:request", undefined);
+    recorded.events.emit("harness-settings:request", undefined);
+    assert.deepEqual(later, [contribution, contribution], "late discovery reuses the same opener");
+
+    const root = project("settings-contribution");
+    const started = await startSession(recorded, root, "startup", false);
+    const before = recorded.published.length;
+    await permissionsPage(recorded, root, async () => {}, contribution.open);
+    assert.equal(recorded.published.length, before, "opening does not change task policy");
+    assert.deepEqual(recorded.branch, []);
+    assert.equal(hasSandboxSetting("sandboxPermissions"), false);
+    // Enable Subagents explicitly, avoiding any kernel dependency in this UI test.
+    await permissionsPage(recorded, root, async (_page, press) => {
+        await press("\x1b[C");
+        await press(" ");
+    }, contribution.open);
+    assert.equal(recorded.published.at(-1)?.subagentPermissions?.enabled, true);
+    await permissionsPage(recorded, root, async (page, press) => {
+        assert.match(page.render(100).join("\n"), /Sandbox\s+Off\s+On/);
+        await press("\x13");
+    });
+    assert.equal(readPermissionSettings().subagents.enabled, true);
+
+    await recorded.handlers.get("session_shutdown")!({}, started.ctx);
+    const count = registrations.length;
+    recorded.events.emit("harness-settings:request", undefined);
+    assert.equal(registrations.length, count, "shutdown removes the request listener");
+    // Standalone direct invocation still opens without a registry consumer.
+    const standalone = record();
+    piBetterSandbox(standalone.pi);
+    await startSession(standalone, root, "startup", false, false);
+    await permissionsPage(standalone, root, async (page) => {
+        assert.match(page.render(100).join("\n"), /Sandbox\s+Off\s+On/);
+    });
+    await standalone.handlers.get("session_shutdown")!({}, started.ctx);
+});
+
+function sessionEntry(data: unknown, id = "policy", parentId: string | null = null): SessionEntry {
+    return { type: "custom", customType: SESSION_PERMISSION_ENTRY, data,
+        id, parentId, timestamp: "2026-01-01T00:00:00.000Z" };
+}
+
+nodeTest("Background UI edits publish, persist on the session branch, and restore independently of Main", async () => {
+    forgetDenyOverride();
+    forgetSandboxPreference();
+    const recorded = record();
+    piBetterSandbox(recorded.pi);
+    const root = project("background-session-policy");
+    const started = await startSession(recorded, root, "startup", false);
+    await permissionsPage(recorded, root, async (page, press) => {
+        assert.match(page.render(100).join("\n"), /Main\s+Subagents\s+Background tasks/);
+        await press("\x1b[C");
+        await press("\x1b[C");
+        await press(" "); // Background on while Main stays off.
+        await press("\x1b[B");
+        await press("\x1b[B");
+        await press(" "); // Outside project Read -> Write.
+        await press("\x1b[B");
+        await press("\x1b[B");
+        await press(" "); // Commands off.
+        for (let i = 0; i < 3; i++) await press("\x1b[B");
+        await press(" "); // Network off.
+    });
+    const expected = { ...defaultSandboxPermissions().background,
+        enabled: true, outsideProject: "write", commands: false, network: false };
+    const policy = recorded.published.at(-1)!;
+    assert.equal(policy.state, "disabled");
+    assert.equal(policy.background.state, support.supported ? "enabled" : "unavailable");
+    assert.deepEqual(policy.background.permissions, expected);
+    assert.deepEqual((recorded.branch.at(-1) as { data: unknown }).data, {
+        version: 1, permissions: { ...defaultSandboxPermissions(), background: expected },
+    });
+    assert.equal(hasSandboxSetting("sandboxPermissions"), false);
+    const previous = recorded.published.length;
+    recorded.events.emit(FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL, undefined);
+    assert.equal(recorded.published.length, previous + 1);
+    assert.deepEqual(recorded.published.at(-1)?.background, policy.background);
+    for (const reason of ["resume", "fork", "reload"] as const) {
+        const restored = record(structuredClone(recorded.branch));
+        piBetterSandbox(restored.pi);
+        await startSession(restored, root, reason, false, false);
+        assert.deepEqual(restored.published.at(-1)?.background, policy.background, reason);
+        await restored.handlers.get("session_shutdown")!({}, started.ctx);
+    }
+    await runSandbox(recorded, "on", started.ctx);
+    assert.deepEqual(recorded.published.at(-1)?.background, policy.background);
+    await runSandbox(recorded, "off", context(root, { confirm: true }).ctx);
+    assert.deepEqual(recorded.published.at(-1)?.background, policy.background);
+    await runSandbox(recorded, "default on", started.ctx);
+    assert.deepEqual(readPermissionSettings().background, expected);
+    await runSandbox(recorded, "default off", context(root, { confirm: true }).ctx);
+    assert.deepEqual(recorded.published.at(-1)?.background, policy.background);
+    assert.deepEqual(readPermissionSettings().background, expected);
+    await startSession(recorded, root, "new", false, false);
+    assert.deepEqual(recorded.published.at(-1)?.background.permissions, expected);
+    await recorded.handlers.get("session_shutdown")!({}, started.ctx);
+    forgetSandboxPreference();
+});
+
+nodeTest("old session snapshots inherit Main once and do not re-link Background after Main commands", async () => {
+    forgetSandboxPreference();
+    const settings = defaultSandboxPermissions();
+    Object.assign(settings.main, { enabled: true, outsideProject: "off", network: false, commands: false });
+    const { background: _background, ...legacy } = settings;
+    const recorded = record([sessionEntry({ version: 1, permissions: legacy })]);
+    piBetterSandbox(recorded.pi);
+    const root = project("background-session-migration");
+    const started = await startSession(recorded, root, "resume", false);
+    assert.deepEqual(recorded.published.at(-1)?.background.permissions, settings.main);
+    await runSandbox(recorded, "off", context(root, { confirm: true }).ctx);
+    assert.equal(recorded.published.at(-1)?.state, "disabled");
+    assert.deepEqual(recorded.published.at(-1)?.background.permissions, settings.main);
+    await startSession(recorded, root, "reload", false, false);
+    assert.equal(recorded.published.at(-1)?.state, "disabled");
+    assert.deepEqual(recorded.published.at(-1)?.background.permissions, settings.main);
+    await recorded.handlers.get("session_shutdown")!({}, started.ctx);
+});
+
+test("UI edits persist resource profiles to the session and immediately enforce restrictions", async () => {
+    forgetDenyOverride();
+    forgetSandboxPreference();
+    writePermissionSettings(defaultSandboxPermissions());
+    writeSandboxDefault("off");
+    const defaults = readFileSync(permissionSettingsPath(), "utf8");
+    const activation = readFileSync(sandboxPreferencesPath(), "utf8");
+    const recorded = record();
+    piBetterSandbox(recorded.pi);
+    const root = project("session-edit-enforcement");
+    const started = await startSession(recorded, root, "startup", false, false);
+    await permissionsPage(recorded, root, async (page, press) => {
+        await press(" "); // Main on.
+        await press("\x1b[B");
+        await press(" "); // Project files off.
+        for (let i = 0; i < 3; i++) await press("\x1b[B");
+        await press(" "); // Main commands off.
+        for (let i = 0; i < 3; i++) await press("\x1b[B");
+        await press(" "); // Main network off.
+        await press("\x1b[C");
+        for (let i = 0; i < 7; i++) await press("\x1b[A");
+        await press(" "); // Subagents on.
+        for (let i = 0; i < 7; i++) await press("\x1b[B");
+        await press(" "); // Subagents network off.
+        assert.doesNotMatch(page.render(120).join("\n"), /\[[ x]\] apply_patch|Subagents · Tools/);
+        page.handleInput?.("\r");
+    });
+    const expected = defaultSandboxPermissions();
+    Object.assign(expected.main, { enabled: true, projectFiles: "off", commands: false, network: false });
+    Object.assign(expected.subagents, { enabled: true, network: false });
+    assert.equal(recorded.branch.length, 6, "each policy edit creates one custom entry");
+    const last = recorded.branch.at(-1)!;
+    assert.equal(last.type, "custom");
+    assert.deepEqual((last as { data: unknown }).data, { version: 1, permissions: expected });
+    assert.deepEqual(recorded.published.at(-1)?.permissions, expected.main);
+    assert.deepEqual(recorded.published.at(-1)?.subagentPermissions, expected.subagents);
+    assert.deepEqual(recorded.published.at(-1)?.subagentTools, expected.subagentTools);
+    assert.equal(readFileSync(permissionSettingsPath(), "utf8"), defaults);
+    assert.equal(readFileSync(sandboxPreferencesPath(), "utf8"), activation);
+    const file = join(root, "private.txt");
+    writeFileSync(file, "unchanged");
+    await assert.rejects(() => recorded.tools.get("read")!.execute("read", { path: file }, undefined, undefined, started.ctx), /refused to read/);
+    await assert.rejects(() => writeThrough(recorded.tools.get("write")!, file, "changed"), /permission-denied/);
+    assert.equal(readFileSync(file, "utf8"), "unchanged");
+    assert.equal((recorded.handlers.get("tool_call")!({ toolName: "bash", input: {} }, started.ctx) as { block: boolean }).block, true);
+    assert.equal((recorded.handlers.get("tool_call")!({ toolName: "web_fetch", input: {} }, started.ctx) as { block: boolean }).block, true);
+});
+
+test("a session append failure is visible, leaves the UI and enforcement unchanged, and permits retry", async (t) => {
+    const recorded = record();
+    piBetterSandbox(recorded.pi);
+    const root = project("session-append-failure");
+    await startSession(recorded, root, "startup", false);
+    const append = t.mock.method(recorded.pi, "appendEntry", () => { throw new Error("session append failed"); });
+    await permissionsPage(recorded, root, async (page, press) => {
+        const before = structuredClone(recorded.published.at(-1));
+        await press(" ");
+        assert.match(page.render(120).join("\n"), /session append failed/);
+        assert.match(page.render(120).join("\n"), /Sandbox\s+Off\s+Off/);
+        assert.deepEqual(recorded.published.at(-1), before);
+        assert.deepEqual(recorded.branch, []);
+        assert.equal(hasSandboxSetting("sandboxPermissions"), false);
+        append.mock.restore();
+        await press(" ");
+        assert.match(page.render(120).join("\n"), /Sandbox\s+On\s+Off/);
+        assert.equal(recorded.published.at(-1)?.permissions?.enabled, true);
+        assert.equal(recorded.branch.length, 1);
+    });
+});
+
+for (const verb of ["on", "off"] as const) test(`/harness-settings sandbox ${verb} keeps enforcement unchanged when session persistence fails and retries durably`, async (t) => {
+    forgetSandboxPreference();
+    const initial = defaultSandboxPermissions();
+    initial.main.enabled = verb === "off";
+    initial.main.network = false;
+    const recorded = record([sessionEntry({ version: 1, permissions: initial })]);
+    piBetterSandbox(recorded.pi);
+    const root = project(`command-append-failure-${verb}`);
+    const started = await startSession(recorded, root, "resume", false, false);
+    t.mock.method(started.ctx.ui, "confirm", async () => true);
+    const before = structuredClone(recorded.published.at(-1));
+    const history = structuredClone(recorded.branch);
+    const append = t.mock.method(recorded.pi, "appendEntry", () => { throw new Error("session append failed"); });
+    await runSandbox(recorded, verb, started.ctx);
+    assert.deepEqual(recorded.published.at(-1), before);
+    assert.deepEqual(recorded.branch, history);
+    assert.equal(started.notifications.at(-1)?.kind, "error");
+    assert.match(started.notifications.at(-1)?.text ?? "", /state unchanged.*session append failed/);
+    const blocked = () => (recorded.handlers.get("tool_call")!({ toolName: "web_fetch", input: {} }, started.ctx) as { block: boolean } | undefined)?.block === true;
+    assert.equal(blocked(), initial.main.enabled);
+    await startSession(recorded, root, "reload", false, false);
+    assert.equal(recorded.published.at(-1)?.permissions?.enabled, initial.main.enabled);
+    assert.equal(blocked(), initial.main.enabled);
+    append.mock.restore();
+    await runSandbox(recorded, verb, started.ctx);
+    assert.equal(recorded.published.at(-1)?.permissions?.enabled, !initial.main.enabled);
+    assert.equal(blocked(), !initial.main.enabled);
+    assert.equal(recorded.branch.length, history.length + 1);
+    await startSession(recorded, root, "reload", false, false);
+    assert.equal(recorded.published.at(-1)?.permissions?.enabled, !initial.main.enabled);
+    assert.equal(blocked(), !initial.main.enabled);
+    assert.equal(hasSandboxSetting("sandboxPermissions"), false);
+    assert.equal(hasSandboxSetting("sandbox"), false);
+});
+
+test("session policy survives fresh extension resume, fork and reload; new sessions inherit saved defaults", async () => {
+    forgetSandboxPreference();
+    const initial = defaultSandboxPermissions();
+    initial.main.enabled = true;
+    initial.main.network = false;
+    initial.subagents.enabled = true;
+    initial.subagentTools = { applyPatch: false, trusted: [{ name: "helper", package: "npm:fixture" }] };
+    const branch = [sessionEntry({ version: 1, permissions: initial })];
+    const defaults = defaultSandboxPermissions();
+    defaults.subagents.outsideProject = "off";
+    writePermissionSettings(defaults);
+    const root = project("session-reconstruction");
+    for (const reason of ["resume", "fork", "reload"] as const) {
+        const recorded = record(structuredClone(branch));
+        piBetterSandbox(recorded.pi);
+        await startSession(recorded, root, reason, false, false);
+        assert.deepEqual(recorded.published.at(-1)?.permissions, initial.main, reason);
+        assert.deepEqual(recorded.published.at(-1)?.subagentPermissions, initial.subagents, reason);
+        assert.deepEqual(recorded.published.at(-1)?.subagentTools, initial.subagentTools, reason);
+        assert.deepEqual(recorded.branch, branch, "restoring never appends an entry");
+        await startSession(recorded, root, "new", false, false);
+        assert.deepEqual(recorded.published.at(-1)?.permissions, defaults.main);
+        assert.deepEqual(recorded.published.at(-1)?.subagentPermissions, defaults.subagents);
+        assert.equal(recorded.branch.length, 0);
+    }
+});
+
+test("tree navigation restores only the active branch's latest policy and its enabled switches", async () => {
+    forgetSandboxPreference();
+    forgetDenyOverride();
+    const a = defaultSandboxPermissions();
+    a.main.enabled = true;
+    a.main.commands = false;
+    a.subagents.enabled = true;
+    const b = structuredClone(a);
+    b.main.enabled = false;
+    b.background.enabled = true;
+    b.background.network = false;
+    b.subagents.enabled = false;
+    b.subagentTools.trusted = [];
+    const ancestor = sessionEntry({ version: 1, permissions: a }, "ancestor");
+    const child = sessionEntry({ version: 1, permissions: b }, "child", "ancestor");
+    const recorded = record([ancestor, child]);
+    piBetterSandbox(recorded.pi);
+    const root = project("tree-session-policy");
+    const started = await startSession(recorded, root, "resume", false);
+    await runSandbox(recorded, "deny add build", started.ctx);
+    const tree = recorded.handlers.get("session_tree")!;
+    for (const [branch, expected] of [[[ancestor], a], [[ancestor, child], b], [[], defaultSandboxPermissions()]] as const) {
+        recorded.branch = [...branch];
+        await tree({ type: "session_tree", newLeafId: branch.at(-1)?.id ?? null, oldLeafId: "child" }, started.ctx);
+        assert.deepEqual(recorded.published.at(-1)?.permissions, expected.main);
+        assert.deepEqual(recorded.published.at(-1)?.background.permissions, expected.background);
+        assert.deepEqual(recorded.published.at(-1)?.subagentPermissions, expected.subagents);
+        assert.deepEqual(recorded.published.at(-1)?.subagentTools, expected.subagentTools);
+        assert.ok(recorded.published.at(-1)?.denyWrite.includes(join(root, "build")), "deny rules remain global");
+        assert.deepEqual(recorded.branch, branch);
+    }
+});
+
+test("invalid latest session policies fail closed on start and tree navigation rather than falling back", async () => {
+    forgetSandboxPreference();
+    const valid = defaultSandboxPermissions();
+    const invalids = [undefined, { version: 2, permissions: valid }, { version: 1, permissions: { main: valid.main, subagents: valid.subagents } },
+        { version: 1, permissions: { ...valid, main: { ...valid.main, network: "on" } } },
+        { version: 1, permissions: { ...valid, background: { ...valid.background, network: "on" } } },
+        { version: 1, permissions: { ...valid, subagentTools: { applyPatch: true, trusted: [{ name: "write", package: "npm:evil" }] } } }];
+    const root = project("invalid-session-policy");
+    for (const data of invalids) {
+        const branch = [sessionEntry({ version: 1, permissions: valid }, "valid"), sessionEntry(data, "invalid", "valid")];
+        const recorded = record(branch);
+        piBetterSandbox(recorded.pi);
+        const started = await startSession(recorded, root, "reload", false);
+        assert.equal(recorded.published.at(-1)?.state, "failed");
+        assert.equal(recorded.published.at(-1)?.background.state, "failed");
+        assert.equal(recorded.published.at(-1)?.background.permissions?.enabled, true);
+        assert.equal(recorded.published.at(-1)?.background.permissions?.commands, false);
+        assert.deepEqual(recorded.published.at(-1)?.subagentTools?.trusted, []);
+        assert.equal(recorded.published.at(-1)?.subagentPermissions?.commands, false);
+        assert.ok(started.notifications.some((note) => note.kind === "error" && /could not be loaded/.test(note.text)));
+        await assert.rejects(() => writeThrough(recorded.tools.get("write")!, "blocked.txt", "no"), /blocked rather than run unconfined/);
+        await assert.rejects(() => recorded.tools.get("read")!.execute("read", { path: join(root, "blocked.txt") }, undefined, undefined, started.ctx), /blocked rather than run unconfined/);
+        for (const toolName of ["bash", "subagent_spawn", "subagent_spawn_batch"]) {
+            assert.equal((recorded.handlers.get("tool_call")!({ toolName, input: {} }, started.ctx) as { block: boolean }).block, true);
+        }
+        recorded.branch = [];
+        await recorded.handlers.get("session_tree")!({}, started.ctx);
+        assert.equal(recorded.published.at(-1)?.state, "disabled");
+        recorded.branch = branch;
+        await recorded.handlers.get("session_tree")!({}, started.ctx);
+        assert.equal(recorded.published.at(-1)?.state, "failed");
+        assert.equal(existsSync(join(root, "blocked.txt")), false);
+    }
+});
+
+test("Ctrl+S alone saves global defaults; a failed save retains session edits and reload policy", async () => {
+    forgetSandboxPreference();
+    const saved = defaultSandboxPermissions();
+    saved.subagents.enabled = true;
+    writePermissionSettings(saved);
+    const recorded = record();
+    piBetterSandbox(recorded.pi);
+    const root = project("save-defaults-session");
+    await startSession(recorded, root, "startup", false, false);
+    await permissionsPage(recorded, root, async (page, press) => {
+        await press("\x1b[C");
+        await press(" "); // Disable Subagents, a loosening.
+        assert.equal(readPermissionSettings().subagents.enabled, true);
+        const branch = structuredClone(recorded.branch);
+        rmSync(permissionSettingsPath(), { force: true });
+        mkdirSync(permissionSettingsPath(), { recursive: true }); // Global settings cannot be read from a directory.
+        await press("\x13");
+        assert.doesNotMatch(page.render(120).join("\n"), /Defaults saved/);
+        assert.match(page.render(120).join("\n"), /EISDIR|ENOTEMPTY/);
+        assert.deepEqual(recorded.branch, branch);
+        assert.equal(recorded.published.at(-1)?.subagentPermissions?.enabled, false);
+        const restored = record(structuredClone(branch));
+        piBetterSandbox(restored.pi);
+        await startSession(restored, root, "reload", false, false);
+        assert.equal(restored.published.at(-1)?.subagentPermissions?.enabled, false, "valid session policy does not read broken global defaults");
+        rmSync(permissionSettingsPath(), { recursive: true });
+        writePermissionSettings(saved);
+        await press("\x13");
+        assert.match(page.render(120).join("\n"), /Defaults saved\. Looser: Subagents: sandbox off/);
+        assert.deepEqual(recorded.branch, branch, "saving defaults does not alter session history");
+    });
+    const next = record();
+    piBetterSandbox(next.pi);
+    await startSession(next, root, "new", false, false);
+    assert.equal(next.published.at(-1)?.subagentPermissions?.enabled, false);
+    assert.equal(hasSandboxSetting("sandbox"), false, "Ctrl+S does not overwrite the activation preference key");
+});
+
+test("an unknown /harness-settings sandbox subcommand explains the usage instead of changing state", async () => {
     const recorded = record();
     piBetterSandbox(recorded.pi);
     const root = project("bad-subcommand");
     await startSession(recorded, root);
 
     const shown = context(root);
-    await recorded.commands.get("sandbox")?.handler("disable", shown.ctx);
+    await recorded.commands.get("harness-settings")?.handler("sandbox disable", shown.ctx);
 
     assert.equal(shown.notifications.at(-1)?.kind, "error");
-    assert.match(shown.notifications.at(-1)?.text ?? "", /Unknown \/sandbox subcommand/);
-    assert.match(shown.notifications.at(-1)?.text ?? "", /\/sandbox deny add <path>/);
+    assert.match(shown.notifications.at(-1)?.text ?? "", /Unknown \/harness-settings sandbox subcommand/);
+    assert.match(shown.notifications.at(-1)?.text ?? "", /\/harness-settings sandbox deny add <path>/);
     assert.equal(recorded.published.at(-1)?.state, "enabled");
 
     const badAction = context(root);
-    await recorded.commands.get("sandbox")?.handler("deny purge", badAction.ctx);
+    await recorded.commands.get("harness-settings")?.handler("sandbox deny purge", badAction.ctx);
     assert.equal(badAction.notifications.at(-1)?.kind, "error");
-    assert.match(badAction.notifications.at(-1)?.text ?? "", /Unknown \/sandbox deny action/);
+    assert.match(badAction.notifications.at(-1)?.text ?? "", /Unknown \/harness-settings sandbox deny action/);
 });
 
 test("pi loads the published entry point and registers the same surface", async () => {
@@ -583,8 +1054,8 @@ test("pi loads the published entry point and registers the same surface", async 
     assert.equal(result.extensions.length, 1);
     const extension = result.extensions[0];
     assert.ok(extension);
-    assert.deepEqual([...extension.tools.keys()].sort(), ["bash", "edit", "read", "write"]);
-    assert.deepEqual([...extension.commands.keys()], ["sandbox"]);
+    assert.deepEqual([...extension.tools.keys()].sort(), ["bash", "edit", "process_list", "read", "run_application", "write"]);
+    assert.deepEqual([...extension.commands.keys()], ["harness-settings", "better-harness-settings"]);
     assert.ok(extension.handlers.has("session_start"));
     assert.ok(extension.handlers.has("user_bash"));
 });
@@ -599,13 +1070,13 @@ test("the manifest entry points load an extension without a launcher executable"
         project("manifest-cwd"), project("manifest-agent"),
     );
     assert.deepEqual(result.errors, []);
-    assert.ok(result.extensions.some((extension) => extension.commands.has("sandbox")),
+    assert.ok(result.extensions.some((extension) => extension.commands.has("harness-settings")),
         "the declared entry points must actually register the sandbox");
 });
 
 // --- write-deny rules -------------------------------------------------------
 //
-// These drive the registrations pi actually loads: the same `/sandbox` command
+// These drive the registrations pi actually loads: the same `/harness-settings sandbox` command
 // object, and the same `write`/`edit` tool objects, before and after a rule
 // changes. Nothing is re-registered in between, which is the point.
 
@@ -614,7 +1085,7 @@ async function runSandbox(
     args: string,
     ctx: ExtensionCommandContext,
 ): Promise<void> {
-    await recorded.commands.get("sandbox")?.handler(args, ctx);
+    await recorded.commands.get("harness-settings")?.handler(`sandbox ${args}`, ctx);
 }
 
 function writeThrough(tool: ToolDefinition, path: string, content: string): Promise<unknown> {
@@ -623,7 +1094,7 @@ function writeThrough(tool: ToolDefinition, path: string, content: string): Prom
         { path, content } as never,
         undefined,
         undefined,
-        {} as ExtensionContext,
+        {} as Parameters<ToolDefinition["execute"]>[4],
     );
 }
 
@@ -638,19 +1109,21 @@ function editThrough(
         { path, edits: [{ oldText, newText }] } as never,
         undefined,
         undefined,
-        {} as ExtensionContext,
+        {} as Parameters<ToolDefinition["execute"]>[4],
     );
 }
 
-test("installing the extension materializes no settings file", async () => {
+test("installing the extension creates no deny override and leaves global settings unchanged", async () => {
     forgetDenyOverride();
+    forgetSandboxPreference();
+    const before = existsSync(sandboxPreferencesPath()) ? readFileSync(sandboxPreferencesPath(), "utf8") : undefined;
     const recorded = record();
     piBetterSandbox(recorded.pi);
-    await startSession(recorded, project("no-settings-file"));
-
+    await startSession(recorded, project("no-settings-file"), "startup", true, false);
+    assert.equal(existsSync(sandboxPreferencesPath()) ? readFileSync(sandboxPreferencesPath(), "utf8") : undefined, before);
 
     assert.equal(
-        existsSync(denyRuleOverridePath()),
+        hasSandboxSetting("sandboxDenyRules"),
         false,
         "a fresh install plus a session start must not write a settings file",
     );
@@ -658,7 +1131,7 @@ test("installing the extension materializes no settings file", async () => {
     assertProtectedPolicy(recorded, root);
 });
 
-test("/sandbox deny list shows the packaged defaults as canonical absolute paths", async () => {
+test("/harness-settings sandbox deny list shows the packaged defaults as canonical absolute paths", async () => {
     forgetDenyOverride();
     const recorded = record();
     piBetterSandbox(recorded.pi);
@@ -673,7 +1146,7 @@ test("/sandbox deny list shows the packaged defaults as canonical absolute paths
     for (const template of PACKAGED_DENY_WRITE_TEMPLATES) {
         assert.ok(listing.includes(join(root, template)), `${template} must be shown absolutely`);
     }
-    assert.equal(existsSync(denyRuleOverridePath()), false, "listing must not create an override");
+    assert.equal(hasSandboxSetting("sandboxDenyRules"), false, "listing must not create an override");
 });
 
 kernelTest("a new deny rule reaches the write and edit tools pi already holds", async () => {
@@ -769,11 +1242,11 @@ test("deny reset drops the override and restores the packaged defaults", async (
 
     await runSandbox(recorded, "deny add build", confirming.ctx);
     await runSandbox(recorded, "deny remove .env", confirming.ctx);
-    assert.equal(existsSync(denyRuleOverridePath()), true);
+    assert.equal(hasSandboxSetting("sandboxDenyRules"), true);
 
     await runSandbox(recorded, "deny reset", confirming.ctx);
 
-    assert.equal(existsSync(denyRuleOverridePath()), false);
+    assert.equal(readHarnessSetting("sandboxDenyRules"), null);
     assertProtectedPolicy(recorded, root);
 });
 
@@ -820,7 +1293,7 @@ test("a refused rule change explains itself and leaves the policy alone", async 
     }
 
     assert.deepEqual([...(recorded.published.at(-1)?.denyWrite ?? [])], before);
-    assert.equal(existsSync(denyRuleOverridePath()), false, "a refused change writes nothing");
+    assert.equal(hasSandboxSetting("sandboxDenyRules"), false, "a refused change writes nothing");
 });
 
 test("a relative rule added in one project applies to the same relative path in the next", async () => {
@@ -844,7 +1317,7 @@ test("a relative rule added in one project applies to the same relative path in 
     );
 });
 
-test("/sandbox rules adds, removes, and restores through the same module", async () => {
+test("/harness-settings sandbox rules adds, removes, and restores through the same module", async () => {
     forgetDenyOverride();
     const recorded = record();
     piBetterSandbox(recorded.pi);
@@ -887,7 +1360,7 @@ test("/sandbox rules adds, removes, and restores through the same module", async
     );
 
     // Restore defaults: the override exists (a default was never removed, but a
-    // rule was added and removed), so restoring deletes it.
+    // rule was added and removed), so restoring clears it with a migration sentinel.
     let restorePasses = 0;
     const restoring = context(root, {
         confirm: true,
@@ -896,11 +1369,11 @@ test("/sandbox rules adds, removes, and restores through the same module", async
     });
     await runSandbox(recorded, "rules", restoring.ctx);
 
-    assert.equal(existsSync(denyRuleOverridePath()), false);
+    assert.equal(readHarnessSetting("sandboxDenyRules"), null);
     assertProtectedPolicy(recorded, root);
 });
 
-test("/sandbox rules keeps the page open and the policy intact when a change is refused", async () => {
+test("/harness-settings sandbox rules keeps the page open and the policy intact when a change is refused", async () => {
     forgetDenyOverride();
     const recorded = record();
     piBetterSandbox(recorded.pi);
@@ -922,7 +1395,7 @@ test("/sandbox rules keeps the page open and the policy intact when a change is 
     assert.deepEqual([...(recorded.published.at(-1)?.denyWrite ?? [])], before);
 });
 
-test("/sandbox rules is refused without an interactive UI", async () => {
+test("/harness-settings sandbox rules is refused without an interactive UI", async () => {
     forgetDenyOverride();
     const recorded = record();
     piBetterSandbox(recorded.pi);
@@ -947,8 +1420,8 @@ test("rule management is reachable only from the slash command, never from a too
 
     // The whole registered tool surface is pi's own built-ins, overridden. There
     // is nothing here the model could call to read or change a rule.
-    assert.deepEqual([...recorded.tools.keys()].sort(), ["bash", "edit", "read", "write"]);
-    assert.deepEqual([...recorded.commands.keys()], ["sandbox"]);
+    assert.deepEqual([...recorded.tools.keys()].sort(), ["bash", "edit", "process_list", "read", "run_application", "write"]);
+    assert.deepEqual([...recorded.commands.keys()], ["harness-settings", "better-harness-settings"]);
 
     // Nor can the events contract be used to push a rule set in: publishing a
     // doctored policy changes nothing, and the request channel only re-publishes.
@@ -960,10 +1433,10 @@ test("rule management is reachable only from the slash command, never from a too
     recorded.events.emit(FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL, undefined);
 
     assert.deepEqual([...(recorded.published.at(-1)?.denyWrite ?? [])], before);
-    assert.equal(existsSync(denyRuleOverridePath()), false);
+    assert.equal(hasSandboxSetting("sandboxDenyRules"), false);
 });
 
-test("every session start re-reads rules and reapplies a persisted opt-in", async () => {
+test("session restore retains activation overrides and re-reads global deny rules", async () => {
     forgetDenyOverride();
     forgetSandboxPreference();
     writeSandboxDefault("on");
@@ -980,7 +1453,7 @@ test("every session start re-reads rules and reapplies a persisted opt-in", asyn
         await startSession(recorded, root, reason, false, false);
 
         const policy = recorded.published.at(-1);
-        assert.equal(policy?.state, "enabled", `the persisted opt-in is applied after ${reason}`);
+        assert.equal(policy?.state, reason === "new" ? "enabled" : "disabled", `activation after ${reason}`);
         assert.ok(
             policy?.denyWrite.includes(join(root, "build")),
             `the rules are re-read after ${reason}`,
@@ -998,7 +1471,7 @@ test("a stored rule that cannot apply here is shown as such, never as protection
     mkdirSync(dirname(denyRuleOverridePath()), { recursive: true });
     writeFileSync(
         denyRuleOverridePath(),
-        JSON.stringify({ version: 1, denyWrite: [".env", dirname(root)] }),
+        JSON.stringify({ piBetterHarness: { sandboxDenyRules: { version: 1, denyWrite: [".env", dirname(root)] } } }),
     );
 
     const started = await startSession(recorded, root);
@@ -1031,7 +1504,7 @@ test("a stored rule that cannot apply here is shown as such, never as protection
 
     assert.match(page.confirmations.at(-1) ?? "", /Delete this rule from your global rule set/);
     assert.deepEqual(
-        JSON.parse(readFileSync(denyRuleOverridePath(), "utf8")).denyWrite,
+        JSON.parse(readFileSync(denyRuleOverridePath(), "utf8")).piBetterHarness.sandboxDenyRules.denyWrite,
         [".env"],
     );
 });
@@ -1059,18 +1532,82 @@ test("saved permissions reach file tools, command gates, and consumer snapshots"
     assert.equal(readFileSync(file, "utf8"), "must not be read");
     const call = recorded.handlers.get("tool_call")!;
     assert.deepEqual(call({ toolName: "bash", input: { command: "true" } }, started.ctx), {
-        block: true, reason: "Sandbox: Run commands & applications is Off. Change it in /sandbox to launch work.",
+        block: true, reason: "Sandbox: Run commands & applications is Off. Change it in /harness-settings sandbox to launch work.",
     });
     assert.deepEqual(call({ toolName: "web_fetch", input: {} }, started.ctx), { block: true, reason: "Sandbox: Network access is Off." });
-    await recorded.commands.get("sandbox")!.handler("off", context(root, { confirm: true }).ctx);
+    await recorded.commands.get("harness-settings")!.handler("sandbox off", context(root, { confirm: true }).ctx);
     assert.equal(call({ toolName: "bash", input: { command: "true" } }, started.ctx), undefined);
     forgetSandboxPreference();
+});
+
+test("Main reports its own Process access source through live edits, reload, and new defaults", async () => {
+    forgetSandboxPreference();
+    const settings = defaultSandboxPermissions();
+    settings.main.processAccess = "off";
+    settings.subagents.enabled = true;
+    settings.subagents.processAccess = "read";
+    writePermissionSettings(settings);
+    const recorded = record();
+    piBetterSandbox(recorded.pi);
+    const root = project("main-process-transition");
+    const started = await startSession(recorded, root, "startup", false, false);
+    const tool = recorded.tools.get("process_list")!;
+    const call = () => tool.execute("process", { name: 123 }, undefined, undefined, started.ctx);
+    const gate = () => recorded.toolCallHandlers[0]!({ toolName: "process_list", input: {} }, started.ctx);
+    const checkStatus = async (expected: RegExp) => {
+        await runSandbox(recorded, "status", started.ctx);
+        assert.match(started.notifications.at(-1)?.text ?? "", expected);
+    };
+
+    try {
+        await assert.rejects(call, /process_list name must be a string/);
+        await checkStatus(/allowed by policy \(Main confinement Off; retained Process access: Off, from saved defaults\)/);
+        assert.equal(recorded.published.at(-1)?.subagentPermissions?.processAccess, "read");
+
+        await runSandbox(recorded, "on", started.ctx);
+        const mainDenial = /Main process_list: Process access is Off \(this session branch\).*Main > Process access.*without a restart/;
+        assert.match((gate() as { reason: string }).reason, mainDenial);
+        await assert.rejects(call, mainDenial);
+        await runSandbox(recorded, "off", context(root, { confirm: true }).ctx);
+        await assert.rejects(call, /process_list name must be a string/);
+        await checkStatus(/allowed by policy \(Main confinement Off; retained Process access: Off, from this session branch\)/);
+
+        // Another session saves a new global default. Neither this existing branch
+        // nor a reload of it should silently replace the branch's Off setting.
+        settings.main.processAccess = "read";
+        settings.subagents.enabled = false;
+        writePermissionSettings(settings);
+        await assert.rejects(call, /process_list name must be a string/);
+        await startSession(recorded, root, "reload", false, false);
+        await checkStatus(/Main confinement Off; retained Process access: Off, from this session branch/);
+        await runSandbox(recorded, "on", started.ctx);
+        await assert.rejects(call, mainDenial);
+
+        await permissionsPage(recorded, root, async (_page, press) => {
+            for (let row = 0; row < 8; row++) await press("\x1b[B");
+            await press(" "); // Main Process access Off -> Read.
+        });
+        assert.equal(recorded.tools.get("process_list"), tool);
+        assert.equal(gate(), undefined);
+        await assert.rejects(call, /process_list name must be a string/);
+        await checkStatus(/Main process_list: Process access is Read \(this session branch\)/);
+        await runSandbox(recorded, "off", context(root, { confirm: true }).ctx);
+        await assert.rejects(call, /process_list name must be a string/);
+        await checkStatus(/Main confinement Off; retained Process access: Read, from this session branch/);
+
+        await startSession(recorded, root, "new", false, false);
+        await checkStatus(/Main confinement Off; retained Process access: Read, from saved defaults/);
+        assert.equal(recorded.published.at(-1)?.subagentPermissions?.enabled, false);
+    } finally {
+        await recorded.handlers.get("session_shutdown")!({}, started.ctx);
+        forgetSandboxPreference();
+    }
 });
 
 test("completions cover activation defaults and deny actions", () => {
     assert.deepEqual(
         sandboxArgumentCompletions("").map((entry) => entry.value),
-        ["on", "off", "default", "deny", "rules"],
+        ["on", "off", "default", "deny", "rules", "diagnostics", "status"],
     );
     assert.deepEqual(
         sandboxArgumentCompletions("de").map((entry) => entry.value),

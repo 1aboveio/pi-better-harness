@@ -13,12 +13,12 @@ on:
           - pi-better-ssh
           - pi-better-subagents
           - pi-better-goal
-          - pi-better-plan
+          - pi-better-server
+          - pi-better-model-router
           - pi-better-harness
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: npm-publish-${{ inputs.package }}
@@ -27,19 +27,37 @@ concurrency:
 jobs:
   publish:
     name: publish ${{ inputs.package }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     environment: npm-publish
-
+    permissions:
+      contents: write
+      id-token: write
+      actions: read
     steps:
-      - uses: actions/checkout@v4
+      - name: Require the selected green main SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/main && "$GITHUB_REF" != "refs/tags/green/$GITHUB_SHA" ]]; then
+            echo "::error::Select main or the green tag for the release SHA."
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-green.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&status=success" |
+            jq -e '.total_count > 0' || { echo "::error::No successful green run for $GITHUB_SHA."; exit 1; }
 
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          node-version: 24
+          ref: ${{ github.sha }}
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.14.1
           registry-url: https://registry.npmjs.org
 
-      - name: Install latest npm with trusted publishing support
-        run: npm install --global npm@latest
+      - name: Install pinned npm with trusted publishing support
+        run: npm install --global npm@11.19.0
 
       - name: Show toolchain
         run: |
@@ -51,15 +69,6 @@ jobs:
         # npm 11 defaults allow-remote=none, so allow committed lockfile URLs
         # during install while publish still targets registry.npmjs.org below.
         run: npm ci --allow-remote=all
-
-      - name: Install TUI test dependency
-        run: sudo apt-get update && sudo apt-get install --yes tmux
-
-      - name: Verify workspace
-        run: npm run verify
-
-      - name: Verify transcript in real Pi TUI
-        run: npm run test:tui-e2e
 
       - name: Resolve package
         id: package
@@ -73,7 +82,8 @@ jobs:
             pi-better-ssh) WORKSPACE="packages/pi-better-ssh" ;;
             pi-better-subagents) WORKSPACE="packages/pi-better-subagents" ;;
             pi-better-goal) WORKSPACE="packages/pi-better-goal" ;;
-            pi-better-plan) WORKSPACE="packages/pi-better-plan" ;;
+            pi-better-server) WORKSPACE="packages/pi-better-server" ;;
+            pi-better-model-router) WORKSPACE="packages/pi-better-model-router" ;;
             pi-better-harness) WORKSPACE="packages/pi-better-harness" ;;
             *) echo "Unsupported package: $PACKAGE" >&2; exit 1 ;;
           esac
@@ -87,43 +97,17 @@ jobs:
             echo "tag=$TAG"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Check published version
-        id: registry
+      - name: Read the published Server archives pinned by the client
+        if: contains(fromJSON('["pi-better-subagents","pi-better-background-tasks","pi-better-harness"]'), inputs.package)
         env:
-          PACKAGE: ${{ steps.package.outputs.name }}
-          VERSION: ${{ steps.package.outputs.version }}
-        run: |
-          if npm view "${PACKAGE}@${VERSION}" version --registry=https://registry.npmjs.org/ >/dev/null 2>&1; then
-            echo "${PACKAGE}@${VERSION} is already published; npm publish will be skipped."
-            echo "published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "${PACKAGE}@${VERSION} is not published yet."
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Verify existing package provenance
-        if: steps.registry.outputs.published == 'true'
-        env:
-          PACKAGE: ${{ steps.package.outputs.name }}
-          VERSION: ${{ steps.package.outputs.version }}
+          WORKSPACE: ${{ steps.package.outputs.workspace }}
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error \
-            "https://registry.npmjs.org/-/npm/v1/attestations/${PACKAGE}@${VERSION}" \
-            > /tmp/attestations.json
-          node -e '
-            const { attestations = [] } = require("/tmp/attestations.json");
-            const expected = process.env.GITHUB_SHA;
-            const matches = attestations.some(({ bundle }) => {
-              const encoded = bundle?.dsseEnvelope?.payload;
-              if (!encoded) return false;
-              const statement = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
-              return statement.predicate?.buildDefinition?.resolvedDependencies?.some(
-                ({ digest }) => digest?.gitCommit === expected,
-              );
-            });
-            if (!matches) throw new Error("published package provenance does not match " + expected);
-          '
+          version=$(node -p "require('./$WORKSPACE/package.json').dependencies['pi-better-server']")
+          package_dir=$(mktemp -d)
+          npm pack "pi-better-server@$version" --ignore-scripts --registry=https://registry.npmjs.org/ --pack-destination "$package_dir"
+          tar -xzf "$package_dir/pi-better-server-$version.tgz" -C "$package_dir"
+          echo "PI_RUNTIME_SERVER_PACKAGE_DIR=$package_dir/package" >> "$GITHUB_ENV"
 
       - name: Pack dry run
         env:
@@ -141,14 +125,24 @@ jobs:
             pi-better-background-tasks)
               check_pack_file /tmp/package-pack.json src/shared-navigator.ts
               check_pack_file /tmp/package-pack.json src/shared-sandbox-core.ts
+              check_pack_file /tmp/package-pack.json src/shared-sandbox-diagnostics.ts
               check_pack_file /tmp/package-pack.json src/shared-failure-observations.ts
               check_pack_file /tmp/package-pack.json src/shared-callback-batcher.ts
+              check_pack_file /tmp/package-pack.json src/shared-execution-policy.ts
+              check_pack_file /tmp/package-pack.json src/shared-operation-coordinator/index.ts
+              check_pack_file /tmp/package-pack.json src/observed-waits.ts
+              check_pack_file /tmp/package-pack.json src/supervisor/generated/runner.mjs
+              check_pack_file /tmp/package-pack.json src/supervisor/generated/store.mjs
               ;;
             pi-better-sandbox)
               check_pack_file /tmp/package-pack.json index.ts
               check_pack_file /tmp/package-pack.json shared-sandbox-core.ts
+              check_pack_file /tmp/package-pack.json shared-sandbox-diagnostics.ts
+              check_pack_file /tmp/package-pack.json diagnostics-command.ts
               check_pack_file /tmp/package-pack.json shared-task-sandbox.ts
               check_pack_file /tmp/package-pack.json shared-task-files.ts
+              check_pack_file /tmp/package-pack.json shared-task-exec.ts
+              check_pack_file /tmp/package-pack.json shared-task-application.ts
               # This extension deliberately ships no launcher; ordinary `pi` loads it.
               node -e 'const data=require("/tmp/package-pack.json"); const p=Array.isArray(data)?data[0]:Object.values(data)[0]; const launcher=p.files.find((f)=>f.path.startsWith("bin/")); if (launcher) throw new Error("pi-better-sandbox must ship no launcher, found " + launcher.path);'
               ;;
@@ -159,19 +153,46 @@ jobs:
             pi-better-subagents)
               check_pack_file /tmp/package-pack.json shared-navigator.ts
               check_pack_file /tmp/package-pack.json shared-sandbox-core.ts
+              check_pack_file /tmp/package-pack.json shared-sandbox-diagnostics.ts
               check_pack_file /tmp/package-pack.json shared-task-sandbox.ts
               check_pack_file /tmp/package-pack.json shared-task-files.ts
+              check_pack_file /tmp/package-pack.json shared-task-exec.ts
+              check_pack_file /tmp/package-pack.json shared-task-application.ts
               check_pack_file /tmp/package-pack.json task-runtime.mjs
               check_pack_file /tmp/package-pack.json task-guard.ts
               check_pack_file /tmp/package-pack.json task-policy.ts
               check_pack_file /tmp/package-pack.json shared-failure-observations.ts
               check_pack_file /tmp/package-pack.json shared-callback-batcher.ts
+              check_pack_file /tmp/package-pack.json shared-execution-policy.ts
+              check_pack_file /tmp/package-pack.json shared-operation-coordinator/index.ts
+              check_pack_file /tmp/package-pack.json child-operations.ts
+              check_pack_file /tmp/package-pack.json worker-waits.ts
               ;;
             pi-better-goal)
               check_pack_file /tmp/package-pack.json src/index.ts
               ;;
-            pi-better-plan)
+            pi-better-model-router)
               check_pack_file /tmp/package-pack.json src/index.ts
+              check_pack_file /tmp/package-pack.json node_modules/pi-ollama-cloud/index.ts
+              ;;
+            pi-better-server)
+              for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+                check_pack_file /tmp/package-pack.json "runtime-artifacts/$platform.gz"
+              done
+              check_pack_file /tmp/package-pack.json bin/pi-remote.mjs
+              check_pack_file /tmp/package-pack.json bin/pi-sdk-loader.mjs
+              check_pack_file /tmp/package-pack.json src/index.ts
+              check_pack_file /tmp/package-pack.json src/cli.ts
+              check_pack_file /tmp/package-pack.json src/remote-cli.ts
+              check_pack_file /tmp/package-pack.json src/remote-client/extension.ts
+              check_pack_file /tmp/package-pack.json src/remote-client/session-browser.ts
+              check_pack_file /tmp/package-pack.json src/remote-client/folder-browser.ts
+              check_pack_file /tmp/package-pack.json src/remote-client/remote-progress.ts
+              check_pack_file /tmp/package-pack.json src/shared-ssh-core/index.ts
+              check_pack_file /tmp/package-pack.json scripts/private-runtime/format.ts
+              check_pack_file /tmp/package-pack.json scripts/private-runtime/installer.ts
+              check_pack_file /tmp/package-pack.json scripts/private-runtime/package.json
+              check_pack_file /tmp/package-pack.json scripts/private-runtime/package-lock.json
               ;;
             pi-better-harness)
               for required in \
@@ -181,32 +202,97 @@ jobs:
                 extensions/subagents/index.ts \
                 extensions/background-tasks/index.ts \
                 extensions/ssh/index.ts \
+                extensions/server/remote.ts \
+                extensions/server/detach.ts \
+                bin/pi-remote.mjs \
                 extensions/goal/index.ts \
-                extensions/plan/index.ts \
+                extensions/task-context/index.ts \
+                extensions/project-context/index.ts \
+                extensions/worktree-context.ts \
+                extensions/minimal-output/index.ts \
+                extensions/tool-call-guard/index.ts \
+                extensions/tool-call-guard/waits.ts \
+                extensions/recap/index.ts \
+                extensions/supervisor/index.ts \
+                node_modules/pi-better-subagents/supervisor-client.mjs \
+                extensions/recap/summary.ts \
+                extensions/settings/index.ts \
+                extensions/harness-instructions/index.ts \
+                extensions/harness-instructions/AGENTS.md \
+                extensions/harness-instructions/modules/communication.md \
+                extensions/harness-instructions/modules/decisions.md \
+                extensions/harness-instructions/modules/engineering.md \
+                extensions/harness-instructions/modules/ownership.md \
+                extensions/harness-instructions/modules/verification.md \
+                extensions/harness-instructions/modules/collaboration.md \
+                extensions/execution-policy.ts \
                 node_modules/pi-better-sandbox/index.ts \
                 node_modules/pi-better-sandbox/shared-sandbox-core.ts \
+                node_modules/pi-better-sandbox/shared-sandbox-diagnostics.ts \
+                node_modules/pi-better-sandbox/diagnostics-command.ts \
                 node_modules/pi-better-sandbox/shared-task-sandbox.ts \
                 node_modules/pi-better-sandbox/shared-task-files.ts \
+                node_modules/pi-better-sandbox/shared-task-exec.ts \
+                node_modules/pi-better-sandbox/shared-task-application.ts \
                 node_modules/pi-better-subagents/index.ts \
                 node_modules/pi-better-subagents/shared-sandbox-core.ts \
+                node_modules/pi-better-subagents/shared-sandbox-diagnostics.ts \
                 node_modules/pi-better-subagents/shared-task-sandbox.ts \
                 node_modules/pi-better-subagents/shared-task-files.ts \
+                node_modules/pi-better-subagents/shared-task-exec.ts \
+                node_modules/pi-better-subagents/shared-task-application.ts \
                 node_modules/pi-better-subagents/task-runtime.mjs \
                 node_modules/pi-better-subagents/task-guard.ts \
                 node_modules/pi-better-subagents/task-policy.ts \
                 node_modules/pi-better-subagents/shared-failure-observations.ts \
                 node_modules/pi-better-subagents/shared-callback-batcher.ts \
+                node_modules/pi-better-subagents/shared-execution-policy.ts \
+                node_modules/pi-better-subagents/shared-worktree-context.ts \
+                node_modules/pi-better-subagents/shared-operation-coordinator/index.ts \
+                node_modules/pi-better-subagents/child-operations.ts \
+                node_modules/pi-better-subagents/worker-waits.ts \
                 node_modules/pi-better-background-tasks/src/index.ts \
                 node_modules/pi-better-background-tasks/src/shared-sandbox-core.ts \
+                node_modules/pi-better-background-tasks/src/shared-sandbox-diagnostics.ts \
                 node_modules/pi-better-background-tasks/src/shared-failure-observations.ts \
                 node_modules/pi-better-background-tasks/src/shared-callback-batcher.ts \
+                node_modules/pi-better-background-tasks/src/shared-execution-policy.ts \
+                node_modules/pi-better-background-tasks/src/shared-operation-coordinator/index.ts \
+                node_modules/pi-better-background-tasks/src/observed-waits.ts \
+                node_modules/pi-better-background-tasks/src/supervisor/generated/runner.mjs \
+                node_modules/pi-better-background-tasks/src/supervisor/generated/store.mjs \
                 node_modules/pi-better-ssh/src/index.ts \
                 node_modules/pi-better-ssh/src/shared-ssh-core/index.ts \
-                node_modules/pi-better-goal/src/index.ts \
-                node_modules/pi-better-plan/src/index.ts
+                node_modules/pi-better-goal/src/index.ts
               do
                 check_pack_file /tmp/package-pack.json "$required"
               done
+              # Presence is not version: a stale staged component would ship a bundle that
+              # declares one version and carries another. Compare the Harness manifest and the
+              # packed tree against each workspace manifest.
+              # JavaScript template literals must reach Node without shell expansion.
+              # shellcheck disable=SC2016
+              node -e '
+                const { readFileSync } = require("node:fs");
+                const harness = JSON.parse(readFileSync("packages/pi-better-harness/package.json", "utf8"));
+                for (const name of harness.bundledDependencies) {
+                  const workspace = JSON.parse(readFileSync(`packages/${name}/package.json`, "utf8")).version;
+                  const declared = harness.dependencies?.[name];
+                  if (declared !== workspace) {
+                    throw new Error(`${name}: Harness declares ${declared}, workspace is ${workspace}`);
+                  }
+                  let staged;
+                  try {
+                    staged = JSON.parse(readFileSync(`packages/pi-better-harness/node_modules/${name}/package.json`, "utf8")).version;
+                  } catch {
+                    throw new Error(`${name}: not staged into packages/pi-better-harness/node_modules`);
+                  }
+                  if (staged !== workspace) {
+                    throw new Error(`${name}: staged ${staged} is not the workspace ${workspace}`);
+                  }
+                }
+                console.log("bundled component versions match their workspaces");
+              '
               ;;
           esac
 
@@ -217,32 +303,50 @@ jobs:
           WORKSPACE: ${{ steps.package.outputs.workspace }}
         run: |
           set -euo pipefail
-          if npm view "${PACKAGE}@${VERSION}" version --registry=https://registry.npmjs.org/ >/dev/null 2>&1; then
+          # The registry's version document, not only `npm view`, whose cache can lag a
+          # publish by minutes: a rerun after a slow publish must skip, not republish.
+          if node scripts/npm-version-visible.mjs "$PACKAGE" "$VERSION"; then
             echo "Skipping ${PACKAGE}@${VERSION}; already published."
           else
             npm publish -w "$WORKSPACE" --registry=https://registry.npmjs.org/
           fi
 
       - name: Verify npm version
+        # Up to 10 minutes, backing off 5 s -> 60 s, checking the registry's version
+        # document first so a slow-but-successful publish still gets its tag and release.
+        timeout-minutes: 15
+        env:
+          PACKAGE: ${{ steps.package.outputs.name }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: node scripts/npm-version-visible.mjs "$PACKAGE" "$VERSION" --wait-seconds 600
+
+      - name: Verify existing package provenance
+        # Check every visible version, including a version found on a rerun.
+        # Attestations can become visible after the version document.
+        timeout-minutes: 3
         env:
           PACKAGE: ${{ steps.package.outputs.name }}
           VERSION: ${{ steps.package.outputs.version }}
         run: |
           set -euo pipefail
-          for attempt in {1..12}; do
-            if npm view "${PACKAGE}@${VERSION}" version --registry=https://registry.npmjs.org/ >/tmp/npm-version.txt 2>/tmp/npm-version.err; then
-              actual="$(cat /tmp/npm-version.txt)"
-              if [ "$actual" = "$VERSION" ]; then
-                echo "$PACKAGE@$actual"
-                exit 0
-              fi
-            fi
-            echo "Waiting for ${PACKAGE}@${VERSION} to be visible on npm (attempt ${attempt}/12)."
-            sleep 10
-          done
-          cat /tmp/npm-version.err >&2 || true
-          echo "${PACKAGE}@${VERSION} did not become visible on npm." >&2
-          exit 1
+          curl --fail --silent --show-error \
+            --retry 12 --retry-all-errors --retry-delay 5 \
+            --retry-max-time 120 --connect-timeout 10 --max-time 15 \
+            "https://registry.npmjs.org/-/npm/v1/attestations/${PACKAGE}@${VERSION}" \
+            > /tmp/attestations.json
+          node -e '
+            const { attestations = [] } = require("/tmp/attestations.json");
+            const expected = process.env.GITHUB_SHA;
+            const matches = attestations.some(({ bundle }) => {
+              const encoded = bundle?.dsseEnvelope?.payload;
+              if (!encoded) return false;
+              const statement = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+              return statement.predicate?.buildDefinition?.resolvedDependencies?.some(
+                ({ digest }) => digest?.gitCommit === expected,
+              );
+            });
+            if (!matches) throw new Error("published package provenance does not match " + expected);
+          '
 
       - name: Create GitHub release
         env:

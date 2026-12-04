@@ -76,7 +76,10 @@ export function buildSandboxedShellCommand(
     // `exec` stays unquoted so the outer shell replaces itself with the wrapper:
     // the process pi tracks, signals, and kills is the sandboxed one.
     const argv = [sandboxCommand.file, ...sandboxCommand.fileArgs].map(quoteForPosixShell);
-    return `exec ${argv.join(" ")}`;
+    // A notice (such as a placeholder left in the user's files) is printed by
+    // the outer, unconfined shell, once, before it becomes the wrapper.
+    const notices = (sandboxCommand.notices ?? []).map((line) => `printf '%s\\n' ${quoteForPosixShell(line)} >&2; `).join("");
+    return `${notices}exec ${argv.join(" ")}`;
 }
 
 export type SandboxedBashOperationsOptions = ForegroundShellSeams & {
@@ -90,7 +93,7 @@ export type SandboxedBashOperationsOptions = ForegroundShellSeams & {
 /**
  * Pluggable bash operations that confine every command they run.
  *
- * The launch decision is taken per command, so `/sandbox on` and `/sandbox off`
+ * The launch decision is taken per command, so `/harness-settings sandbox on` and `/harness-settings sandbox off`
  * affect operations started after the toggle while already-running commands
  * keep the policy they launched with.
  */

@@ -8,12 +8,11 @@
  * `operationId` or the exact tool/arguments/cwd hash; expected exits require a code
  * declared on the attempt before it ran and a structured exit code from the tool.
  */
-import { failureIdentity, findIncident, validateDisposition, INCIDENT_DISPOSITIONS, INTENT_ID_PATTERN, MAX_EXPECTED_EXIT_CODES,
+import { failureIdentity, findIncident, validateDisposition, INCIDENT_DISPOSITIONS,
     REJECTED_INTENT_CATEGORY, readCommandIntent, withoutAbsentIntent, type CommandIntent, type FailureEvent, type FailureState, type IncidentDisposition } from "./shared-failure-observations.ts";
+import { isPermissionResource, type PermissionBlocker, type PermissionResource } from "./shared-permission-blocker.ts";
 
 export const DISPOSITION_TOOL = "failure_disposition";
-// The intent validator is shared with background tasks through the vendored failure-observations module (#325).
-export { INTENT_ID_PATTERN, MAX_EXPECTED_EXIT_CODES, readCommandIntent, withoutAbsentIntent, type CommandIntent };
 
 function stable(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(stable);
@@ -77,6 +76,7 @@ interface Finished extends Attempt {
 export interface IncidentModel {
     /** Honour operationId / attemptId / expectedExitCodes / dispositions (confined runtime only). */
     structuredIntent: boolean;
+    runId?: string;
     sequence: number;
     open: Map<string, Attempt>;
     finished: Map<string, Finished>;
@@ -98,8 +98,8 @@ export interface IncidentModel {
  * (intent bash + failure_disposition). Anywhere else the intent fields and disposition
  * requests are ignored and the exact-retry identity rule applies.
  */
-export function newIncidentModel(structuredIntent = false): IncidentModel {
-    return { structuredIntent, sequence: 0, open: new Map(), finished: new Map(), attemptIds: new Map(), namedAttempts: new Set(), operationIds: new Map(),
+export function newIncidentModel(structuredIntent = false, runId?: string): IncidentModel {
+    return { structuredIntent, ...(runId ? { runId } : {}), sequence: 0, open: new Map(), finished: new Map(), attemptIds: new Map(), namedAttempts: new Set(), operationIds: new Map(),
         failed: new Map(), incidentSequence: new Map(), pendingDispositions: new Map() };
 }
 export interface IncidentSink {
@@ -116,8 +116,11 @@ export interface DispositionRequest {
     targets: string[];
     reason: string;
     evidence?: string;
+    permissionResource?: PermissionResource;
 }
 export function readDispositionRequest(args: unknown): { request?: DispositionRequest; error?: string } {
+    if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).some(key =>
+        !["disposition", "targets", "reason", "evidence", "permissionResource"].includes(key))) return { error: "Unknown disposition fields" };
     const input = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
     const disposition = input.disposition;
     if (typeof disposition !== "string" || !INCIDENT_DISPOSITIONS.includes(disposition as IncidentDisposition)) {
@@ -128,9 +131,16 @@ export function readDispositionRequest(args: unknown): { request?: DispositionRe
         return { error: "targets must name 1-20 incidents, attempt ids, or operation ids" };
     }
     if (typeof input.reason !== "string" || !input.reason.trim()) return { error: "reason is required" };
-    if (input.evidence !== undefined && (typeof input.evidence !== "string" || !input.evidence.trim())) return { error: "evidence must be an attempt id" };
+    // The SDK may drop optional nulls; the session/process log retains them. Both mean absent.
+    const evidence = input.evidence ?? undefined;
+    const permissionResource = input.permissionResource ?? undefined;
+    if (evidence !== undefined && (typeof evidence !== "string" || !evidence.trim())) return { error: "evidence must be an attempt id" };
+    if (permissionResource !== undefined && (disposition !== "open" || !isPermissionResource(permissionResource))) {
+        return { error: "permissionResource requires open and a supported permission resource" };
+    }
     return { request: { disposition: disposition as IncidentDisposition, targets: [...targets] as string[], reason: input.reason.trim(),
-        ...(typeof input.evidence === "string" ? { evidence: input.evidence.trim() } : {}) } };
+        ...(permissionResource !== undefined ? { permissionResource: permissionResource as PermissionResource } : {}),
+        ...(typeof evidence === "string" ? { evidence: evidence.trim() } : {}) } };
 }
 
 function attemptRef(model: IncidentModel, ref: string): Finished | undefined {
@@ -148,6 +158,9 @@ function attemptLabel(attempt: Finished): string {
  * recovery additionally needs the same operation. Everything else fails closed.
  */
 export function resolveDisposition(model: IncidentModel, state: FailureState, request: DispositionRequest, requestId: string): { event?: FailureEvent; error?: string } {
+    if (request.permissionResource !== undefined && (!model.structuredIntent || request.disposition !== "open" || !isPermissionResource(request.permissionResource))) {
+        return { error: "Permission reports require trusted worker open dispositions" };
+    }
     const incidents: string[] = [];
     for (const target of request.targets) {
         let id: string | undefined;
@@ -191,6 +204,11 @@ export function resolveDisposition(model: IncidentModel, state: FailureState, re
     }
     const event: FailureEvent = { id: `disposition:${requestId}`, operation: "incident-disposition", kind: "disposition",
         disposition: request.disposition, incidents, reason: request.reason, ...(evidence ? { evidence } : {}) };
+    if (request.permissionResource !== undefined) {
+        event.permissionBlockers = incidents.map(id => ({ version: 1, kind: "permission-blocker", context: "worker",
+            resource: request.permissionResource!, basis: "agent-reported", operation: findIncident(state, id)?.operation ?? "unknown",
+            remoteOutcome: "unknown", incidentId: id, ...(model.runId ? { runId: model.runId } : {}) } satisfies PermissionBlocker));
+    }
     const error = validateDisposition(state, event);
     return error ? { error } : { event };
 }
@@ -202,15 +220,19 @@ export function foldToolStart(model: IncidentModel, row: any, cwd: string, sink:
     const seq = ++model.sequence;
     if (!model.structuredIntent) {
         // Unconfined: intent-looking fields are ordinary arguments; exact identity only.
-        model.open.set(toolCallId, { toolCallId, toolName, operation: toolOperation(toolName, row.args, cwd), intent: {}, startSequence: seq });
+        // An explicit-null intent-named field is still normalized away, as on the confined path, so
+        // `{command, expectedExitCodes: null}` and `{command}` are one command (#332).
+        model.open.set(toolCallId, { toolCallId, toolName, operation: toolOperation(toolName, withoutAbsentIntent(row.args), cwd), intent: {}, startSequence: seq });
         return;
     }
     const parsed = toolName === "bash" ? readCommandIntent(row.args) : { intent: {} as CommandIntent };
     const intent = parsed.intent;
-    // Mirrors the child's check: any earlier bash start that named this attemptId, valid or not.
-    const rawAttemptId = toolName === "bash" && typeof row.args?.attemptId === "string" ? row.args.attemptId as string : undefined;
-    const reused = rawAttemptId !== undefined && model.namedAttempts.has(rawAttemptId);
-    if (rawAttemptId !== undefined) model.namedAttempts.add(rawAttemptId);
+    // Mirrors the child's check: any earlier bash start that named this attemptId, valid or not. The name
+    // is read after the same normalization the child applies, so `attemptId: ""` or `null` names nothing (#332).
+    const namedArgs = toolName === "bash" ? withoutAbsentIntent(row.args) : undefined;
+    const namedAttemptId = typeof namedArgs?.attemptId === "string" ? namedArgs.attemptId as string : undefined;
+    const reused = namedAttemptId !== undefined && model.namedAttempts.has(namedAttemptId);
+    if (namedAttemptId !== undefined) model.namedAttempts.add(namedAttemptId);
     const predictedRejection = parsed.error ?? (reused ? `attemptId ${intent.attemptId} was already used` : undefined);
     // A predicted refusal falls back to exact identity: if the child ran the command after all, it is
     // an ordinary failure of exactly that command, never a failure of the operation it named.
@@ -238,8 +260,13 @@ export function foldToolStart(model: IncidentModel, row: any, cwd: string, sink:
 
 /** The confined intent bash's own pre-run refusal (child-incidents.ts), matched as the whole result text. */
 const INTENT_REFUSAL = /^Invalid command intent: ([\s\S]+)\. The command was not run\.$/;
-/** Pi's pre-execution schema rejection; it names the tool, and nothing ran. */
-const SCHEMA_REFUSAL = /^Validation failed for tool "/;
+/**
+ * Pi's pre-execution schema rejection of the bash call (pi-ai `validateToolArguments`), matched as its
+ * whole shape: the header, one or more `  - path: message` lines, and the received arguments as
+ * pretty-printed JSON ending the text, so a command that ran (and ends "Command exited with code N")
+ * can never match. Nothing ran.
+ */
+const SCHEMA_REFUSAL = /^Validation failed for tool "bash":\n(?:  - [^\n]*\n)+\nReceived arguments:\n(?:\{\}|\{(?:\n {2,}[^\n]*)*\n\})$/;
 
 /**
  * Why the child refused this bash call before running it, read from the end row the child
@@ -266,7 +293,7 @@ export function foldToolEnd(model: IncidentModel, row: any, cwd: string, evidenc
     const attempt = model.open.get(toolCallId);
     if (attempt) model.open.delete(toolCallId);
     const intent = attempt?.intent ?? {};
-    const operation = attempt?.operation ?? toolOperation(toolName, row.args, cwd);
+    const operation = attempt?.operation ?? toolOperation(toolName, withoutAbsentIntent(row.args), cwd);
     const details = row.result?.details;
     const declaredExit = row.isError === false && details?.expectedExit === true && typeof details.exitCode === "number" &&
         (intent.expectedExitCodes ?? []).includes(details.exitCode) ? details.exitCode as number : undefined;

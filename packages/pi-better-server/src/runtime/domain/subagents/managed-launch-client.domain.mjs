@@ -1,0 +1,110 @@
+// Generated fixed launch domain from packages/pi-better-subagents/managed-launch-client.ts. Do not edit directly.
+import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
+import { nativeBackgroundCapability } from "./managed-background-capability.domain.mjs";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { currentSandboxPermissions } from "./permission-policy.domain.mjs";
+import { ownerBindingFromContext, getWorkerOperationService, resolveProductionSchemas, DEFAULT_WORKER_BRIDGE_TOOLS } from "./worker-waits.domain.mjs";
+import { processStartToken } from "./registry.domain.mjs";
+import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
+import { catalogHostAuthority } from "./catalog-host-admission.domain.mjs";
+import { openSharedCatalog, waitForCatalogSetup } from "./shared-catalog.domain.mjs";
+import { SANDBOX_POLICY_CHANNEL } from "./permission-policy.domain.mjs";
+import { canonicalJson } from "./operation-bridge-types.domain.mjs";
+import { activeChildProviders } from "./config.domain.mjs";
+import { captureLaunchContext } from "./launch-context.domain.mjs";
+/** The fixed Pi host issues execution grants. Catalog registration grants no execution. */
+export async function submitManagedLaunch(pi, ctx, key, tool, params, signal) {
+    signal?.throwIfAborted();
+    ctx = captureLaunchContext(ctx);
+    mkdirSync(getAgentDir(), { recursive: true });
+    const root = realpathSync(getAgentDir());
+    const catalog = await openSharedCatalog(ctx.cwd, root, undefined, undefined, signal);
+    catalog.close();
+    signal?.throwIfAborted();
+    const registration = JSON.parse(readFileSync(join(root, "server-registration-v1.json"), "utf8"));
+    if (registration.agentDir !== root || registration.version !== 1)
+        throw new Error("Invalid runtime registration");
+    const directory = join(root, "subagent-launch-admission");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(directory);
+    if (!stat.isDirectory() || !isPrivateRuntimePath(directory, stat))
+        throw new Error("Unsafe launch admission directory");
+    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-subagent-launch-v1"], { signal });
+    const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(directory, `${id}.json`);
+    let unsubscribe;
+    let dispatched = false;
+    const revoke = () => {
+        // Retry removal in the launch promise, where an I/O error can reach the caller.
+        try {
+            rmSync(path, { force: true });
+        }
+        catch {
+            client.close();
+        }
+    };
+    const cancel = () => { revoke(); client.close(); };
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+        signal?.throwIfAborted();
+        const hello = await client.ready;
+        const catalogAuthority = await waitForCatalogSetup(catalogHostAuthority(root, ctx.cwd, socketPathFor(registration.serverDir)), signal);
+        signal?.throwIfAborted();
+        const owner = ownerBindingFromContext(ctx);
+        if (!owner.sessionId)
+            throw new Error("Launch requires a registered parent session");
+        // Only branch-local settings travel to the mechanical host, never the transcript.
+        const settings = ctx.sessionManager.getBranch().filter(entry => entry.type === "custom" && entry.customType.startsWith("pi-better-subagents-"));
+        const payload = { version: 1, id, secretHash: createHash("sha256").update(secret).digest("hex"), instanceId: hello.instanceId,
+            owner, pid: process.pid, start: processStartToken(process.pid), projectTrusted: ctx.isProjectTrusted(),
+            background: { available: getWorkerOperationService(pi)?.assignmentContinuation === 1 || nativeBackgroundCapability(pi), tools: [...resolveProductionSchemas(pi, DEFAULT_WORKER_BRIDGE_TOOLS).schemas.keys()] },
+            activeProviders: activeChildProviders(pi), permissions: currentSandboxPermissions(pi) ?? {}, settings, model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+            catalogAuthority, key, tool, params };
+        const staging = `${path}.tmp`;
+        writeFileSync(staging, JSON.stringify(payload), { flag: "wx", mode: 0o600 });
+        renameSync(staging, path);
+        let checking = false;
+        unsubscribe = pi.events.on(SANDBOX_POLICY_CHANNEL, () => {
+            if (checking)
+                return;
+            checking = true;
+            try {
+                if (canonicalJson(currentSandboxPermissions(pi) ?? {}) !== canonicalJson(payload.permissions))
+                    revoke();
+            }
+            catch {
+                revoke();
+            }
+            finally {
+                checking = false;
+            }
+        });
+        signal?.throwIfAborted();
+        dispatched = true;
+        return await client.request("runtime_launch_subagent", { authority: { id, secret } });
+    }
+    catch (error) {
+        if (!dispatched)
+            signal?.throwIfAborted();
+        if (error?.code === "LAUNCH_OUTCOME_UNKNOWN") {
+            return { isError: true, details: { status: "outcome_unknown" }, content: [{ type: "text",
+                        text: "Launch receipt unavailable. Check subagent_list in this session before retrying. One or more workers may already be running." }] };
+        }
+        throw error;
+    }
+    finally {
+        signal?.removeEventListener("abort", cancel);
+        if (typeof unsubscribe === "function")
+            unsubscribe();
+        client.close();
+        try {
+            rmSync(path, { force: true });
+        }
+        catch (error) {
+            throw new Error("Cannot remove the subagent launch grant." +
+                (dispatched ? " Check subagent_list in this session before retrying. One or more workers may already be running." : ""), { cause: error });
+        }
+    }
+}

@@ -47,9 +47,11 @@ Automatic recovery still requires an exact retry: the same tool name, arguments,
 
 Sandboxed children (the task runtime) get two structured additions. The parent honours them only for runs it launched on the task runtime: `meta.taskRuntime` and a parent-authored provenance record written before the child starts, outside the run directory, where the confined child cannot write. For any other run, intent-looking arguments are ordinary arguments and `failure_disposition` calls are ignored. If the metadata cannot be read for a moment, the parent waits and reads it again rather than falling back to the exact rule for the rest of the run. The wait is bounded: when the run ends, or after 30 seconds, the log is scanned under the exact-retry rule so real failures stay visible, with an `Observation incomplete` note that the metadata could not be read.
 
+Trust is decided once per scan, when the scan begins. A running trusted run whose metadata later becomes unreadable (a corrupt `meta.json`, say) keeps its trusted scan for as long as the parent keeps that scan in memory. Only after a parent restart, a `/reload`, or an eviction from the scan cache does the bounded wait apply again, and the scan after it uses the exact-retry rule with the same note. When the metadata is readable again, a later trusted scan closes the note once the incidents that the exact-rule scan left unresolved are resolved. Failures from the trusted period never hold it open, however often the scan is rebuilt.
+
 - `bash` accepts optional `operationId`, `attemptId`, and `expectedExitCodes`, validated before the command runs.
   - `operationId` names one logical operation across modified retries. A later success with the same `operationId` (a changed scope, timeout, or flag) recovers the earlier failure automatically. Without it, the exact rule applies. `attemptId` names one execution for use as evidence and never changes operation identity.
-  - `expectedExitCodes` (distinct integers 1–255) declares intentional non-zero exits, such as `[1]` for an `rg`/`grep` no-match or a `git diff --exit-code` probe. Only the final shell exit code is classified, taken from the tool's structured result, never from output text. Timeouts, aborts, and undeclared codes stay ordinary failures.
+  - `expectedExitCodes` (distinct integers 1–255; a `0` is ignored, since exit 0 is already success) declares intentional non-zero exits, such as `[1]` for an `rg`/`grep` no-match or a `git diff --exit-code` probe. Only the final shell exit code is classified, taken from the tool's structured result, never from output text. Timeouts, aborts, and undeclared codes stay ordinary failures.
 - `failure_disposition({ disposition, targets, reason, evidence? })` records an explicit classification of the child's own incidents:
   - `recovered`: the same operation later passed. Evidence must be a successful attempt of that operation that started after the failure.
   - `superseded`: a different verification or remediation established the outcome, such as resolving a merge conflict and continuing. Evidence must be a successful attempt that started after the failure.
@@ -63,6 +65,40 @@ Sandboxed children (the task runtime) get two structured additions. The parent h
   Targets may be incident ids, the `attemptId` or `operationId` the child declared, or tool call ids. Unknown, already-disposed, evidence-free, or partially invalid requests are rejected whole, with the open incidents listed, and nothing is written. The parent replays the same validation from the child's log before it appends the disposition to the journal, so dispositions survive reload and replay exactly once.
 
 Unconfined children keep the exact-retry rule, and this is intentional: an unconfined child can rewrite its own log and metadata, so the parent cannot trust intent or dispositions it reports. Background tasks, which the parent agent launches itself, accept `operation_id` and `expected_exit_codes` directly (see the background-tasks README).
+
+## Permission Blockers
+
+A trusted worker can attach `permissionResource` to an `open` disposition of
+an unresolved failed tool attempt. Supported categories include
+`credential-files`, `process-inspection`, `project-files`,
+`outside-project-files`, `runtime-control-files`, `command-execution`,
+`network-access`, and `unknown`. For example:
+
+```json
+{
+  "disposition": "open",
+  "targets": ["failed-attempt-id"],
+  "reason": "Local credential-cache access needs human review",
+  "permissionResource": "credential-files"
+}
+```
+
+The parent validates the failed-attempt reference and worker provenance before
+exposing actionable reports in `subagent_result` and `subagent_output` details.
+The report is explicitly **agent-reported**, with **remote outcome unknown**.
+It does not prove sandbox causation, expired login, an IAM denial, a foreground
+restriction, or successful validation. Raw `EPERM` output is not classified
+into this contract. Failed attempts remain failed and history is retained after
+later recovery.
+
+Inspecting an actionable report can permission-hold the active goal. Ordinary
+questions, unrelated completions, and settings changes do not release the hold.
+The human's `/goal resume` or resume shortcut confirms one same-operation,
+same-scope retry; it does not grant additional access or authorize product tests
+or mutations. Changed worker settings require a fresh worker because running
+workers retain their launch policy. See
+[ADR 0012](../../../docs/adr/0012-actionable-permission-blockers.md) for the
+transport limitations and bounded-turn recovery contract.
 
 ## Evidence health
 

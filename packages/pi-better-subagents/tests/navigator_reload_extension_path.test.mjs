@@ -24,13 +24,27 @@ import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { describe, it, before, after } from "node:test";
+import { describe, it, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { startWorkRuntimeFixture } from "./work-runtime-fixture.mjs";
+import { requestWorkDetail } from "../work-observation.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = dirname(__dirname);
 const RUNTIME = mkdtempSync(join(tmpdir(), "nav-reload-ext-"));
 process.env.TMPDIR = RUNTIME;
+process.env.PI_CODING_AGENT_DIR = join(RUNTIME, "agent");
+process.env.PI_SUBAGENT_DURABLE_DIR = join(RUNTIME, "durable");
+const navigators = [];
+let stopRuntime;
+
+async function eventually(predicate) {
+    const deadline = Date.now() + 5000;
+    while (!predicate()) {
+        assert.ok(Date.now() < deadline, "shared runtime detail did not arrive");
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
+}
 
 const STUBS_DIR = mkdtempSync(join(RUNTIME, "stubs-"));
 const CHECKOUT_NODE_MODULES = join(REPO_ROOT, "node_modules");
@@ -76,6 +90,7 @@ export function getSupportedThinkingLevels(model) {
     });
     writeStubPackage("@earendil-works/pi-coding-agent", {
         "index.js": `
+export function getAgentDir() { return process.env.PI_CODING_AGENT_DIR || ${JSON.stringify(join(RUNTIME, "agent"))}; }
 export class CustomEditor {
     constructor() { this._text = ""; }
     getText() { return this._text; }
@@ -99,6 +114,9 @@ export function getMarkdownTheme() { return {}; }
     });
     writeStubPackage("@earendil-works/pi-tui", {
         "index.js": `
+export class Input {}
+export class SelectList {}
+export function wrapTextWithAnsi(text) { return [text]; }
 export const Key = { left: "left", x: "x", X: "X", up: "up", down: "down", enter: "enter", escape: "escape" };
 export function matchesKey(data, key) {
     if (data == null || key == null) return false;
@@ -161,7 +179,8 @@ function assertCheckoutNodeModulesUntouched() {
 
 /**
  * Track production overlay timers that index.ts does not inject (real
- * setTimeout/setInterval). Excludes the test harness's own waits.
+ * setTimeout/setInterval). RPC deadlines belong to the observation transport,
+ * so they must not be counted as UI reload deadlines.
  */
 function installTimerSpies() {
     const liveTimeouts = new Set();
@@ -176,7 +195,7 @@ function installTimerSpies() {
             liveTimeouts.delete(id);
             fn(...a);
         }, ms, ...args);
-        liveTimeouts.add(id);
+        if (ms !== 5000) liveTimeouts.add(id);
         return id;
     };
     globalThis.clearTimeout = (id) => {
@@ -195,7 +214,9 @@ function installTimerSpies() {
 
     return {
         pendingTimeouts: () => liveTimeouts.size,
+        timeoutIds: () => [...liveTimeouts],
         pendingIntervals: () => liveIntervals.size,
+        intervalIds: () => [...liveIntervals],
         restore() {
             globalThis.setTimeout = realSetTimeout;
             globalThis.clearTimeout = realClearTimeout;
@@ -214,6 +235,7 @@ function installTimerSpies() {
  * session_start handler so reload can be fired a second time.
  */
 function bootRegisteredNavigator(mod, { writeMeta, metaBase }) {
+    const seededIds = [];
     const handlers = {};
     const statusCalls = [];
     const widgetCalls = [];
@@ -248,8 +270,10 @@ function bootRegisteredNavigator(mod, { writeMeta, metaBase }) {
     const ctx = {
         mode: "tui",
         hasUI: true,
+        isIdle: () => true,
         ui,
         cwd: RUNTIME,
+        sessionManager: { getSessionId: () => "reload-recipient" },
         model: { provider: "test", id: "model" },
     };
 
@@ -262,7 +286,7 @@ function bootRegisteredNavigator(mod, { writeMeta, metaBase }) {
     mod.default(pi);
     assert.equal(typeof handlers.session_start, "function", "extension must register session_start");
 
-    return {
+    const navigator = {
         handlers,
         statusCalls,
         widgetCalls,
@@ -272,6 +296,7 @@ function bootRegisteredNavigator(mod, { writeMeta, metaBase }) {
         get overlayComponent() { return overlayComponent; },
         async start() {
             await handlers.session_start({}, ctx);
+            await eventually(() => seededIds.every(id => requestWorkDetail(id)?.detail));
             assert.ok(ui.factory, "session_start must install the navigator editor factory");
             editor = ui.factory("tui", "theme", "kb");
             assert.equal(typeof editor.handleInput, "function");
@@ -281,7 +306,9 @@ function bootRegisteredNavigator(mod, { writeMeta, metaBase }) {
         async reload() {
             // Host reload / session switch without a guaranteed shutdown first.
             await handlers.session_start({}, ctx);
+            await eventually(() => seededIds.every(id => requestWorkDetail(id)?.detail));
         },
+        async shutdown() { await handlers.session_shutdown?.({}, ctx); },
         focusViaLeftKey() {
             editor.handleInput("left");
         },
@@ -326,9 +353,12 @@ function bootRegisteredNavigator(mod, { writeMeta, metaBase }) {
                 id,
                 ...overrides,
             });
+            seededIds.push(id);
             return id;
         },
     };
+    navigators.push(navigator);
+    return navigator;
 }
 
 describe("registered extension path: session_start reload cleanup", () => {
@@ -338,6 +368,7 @@ describe("registered extension path: session_start reload cleanup", () => {
     let timerSpies;
 
     before(async () => {
+        stopRuntime = await startWorkRuntimeFixture();
         setupStubs();
         assertCheckoutNodeModulesUntouched();
         mod = await import("../index.ts");
@@ -347,6 +378,7 @@ describe("registered extension path: session_start reload cleanup", () => {
             pid: 0,
             spawnPid: THIS_PID,
             cwd: RUNTIME,
+            callbackOrigin: { cwd: RUNTIME, sessionId: "reload-recipient" },
             promptPreview: "reload-ext",
             startedAt: 1,
             logPath: join(RUNTIME, "reload.log"),
@@ -355,8 +387,14 @@ describe("registered extension path: session_start reload cleanup", () => {
         assertCheckoutNodeModulesUntouched();
     });
 
-    after(() => {
+    afterEach(async () => {
+        for (const navigator of navigators.splice(0)) await navigator.shutdown();
+        timerSpies?.restore(); timerSpies = undefined;
+    });
+
+    after(async () => {
         try { timerSpies?.restore(); } catch { /* best-effort */ }
+        await stopRuntime?.();
         for (const id of diskIds) {
             try { rmSync(registry.runDir(id), { recursive: true, force: true }); } catch { /* best-effort */ }
         }
@@ -377,7 +415,7 @@ describe("registered extension path: session_start reload cleanup", () => {
 
         await nav.start();
 
-        assert.equal(nav.lastStatus("background-work-nav"), undefined, "terminal-only runs clear the footer hint");
+        assert.deepEqual(nav.statusCalls, []);
         assert.equal(
             nav.widgetCalls.some((c) => c[0] === "subagents" && Array.isArray(c[1]) && c[1].some((line) => line.includes("← background work"))),
             false,
@@ -387,7 +425,7 @@ describe("registered extension path: session_start reload cleanup", () => {
 
     // @covers navigator.hardening
     // @level integration
-    it("second session_start disposes live detail/arm timers, clears confirm, does not stack editor, republishes running-only affordance", async () => {
+    it("second session_start disposes live detail/arm timers, clears confirm, does not stack editor, keeps the persistent footer clear", async () => {
         timerSpies = installTimerSpies();
         const nav = bootRegisteredNavigator(mod, { writeMeta: registry.writeMeta, metaBase });
         const runningId = nav.seedRun({
@@ -405,15 +443,12 @@ describe("registered extension path: session_start reload cleanup", () => {
             startedAt: 50,
             endedAt: 90,
         });
-        const runningHint = "← work · 1";
-
-        // 1) First session_start installs the empty-editor wrapper + running-only footer.
+        // 1) First session_start installs the empty-editor wrapper without a persistent footer.
         await nav.start();
         assert.equal(nav.setEditorCount, 1, "first session_start installs editor once");
         assert.equal(nav.ui.factory?.__piBetterHarnessNavigatorFactory, true, "factory is marked");
-        const footerAfterStart = nav.lastStatus("background-work-nav");
         const widgetAfterStart = nav.lastWidget("subagents");
-        assert.equal(footerAfterStart, runningHint, "first session_start publishes running-only count footer");
+        assert.deepEqual(nav.statusCalls, []);
         assert.equal(widgetAfterStart, undefined, "running session_start clears the retired legacy subagent widget");
         assert.ok(
             nav.widgetCalls.some((c) => c[0] === "subagents" && c[1] === undefined),
@@ -424,22 +459,18 @@ describe("registered extension path: session_start reload cleanup", () => {
         nav.focusViaLeftKey();
 
         // 3) Main is selected by default; Down selects the run, then Enter opens
-        // detail and x arms close confirmation. Health remains the
-        // only interval; UI refresh and arm expiry are cancellable one-shots.
+        // detail and x arms close confirmation. Domain health and assignment
+        // reconciliation have intervals; UI deadlines remain one-shots.
         nav.pressEditor("down");
         const component = await nav.openDetailViaEnter();
         nav.press("x");
-        assert.equal(timerSpies.pendingIntervals(), 1, "health is the only live interval");
-        assert.equal(timerSpies.pendingTimeouts(), 2, "detail refresh and close-arm deadlines are live");
-        const confirmAfterArm = nav.lastStatus("background-work-close");
-        assert.equal(
-            typeof confirmAfterArm,
-            "string",
-            "arm publishes close-confirm status",
-        );
-        assert.match(String(confirmAfterArm), /reload-job|x again/i);
+        assert.equal(timerSpies.pendingIntervals(), 1, "foreground retains only recipient reconciliation");
+        const intervalsBeforeReload = new Set(timerSpies.intervalIds());
+        assert.equal(timerSpies.pendingTimeouts(), 3, "main-list polling, detail refresh and close-arm deadlines are live");
+        const deadlinesBeforeReload = new Set(timerSpies.timeoutIds());
+        assert.match(component.render(120).join("\n"), /x again to stop reload-job/);
+        assert.deepEqual(nav.statusCalls, []);
 
-        const statusLenBeforeReload = nav.statusCalls.length;
         const widgetLenBeforeReload = nav.widgetCalls.length;
         const editorBefore = nav.ui.factory;
 
@@ -447,15 +478,13 @@ describe("registered extension path: session_start reload cleanup", () => {
         await nav.reload();
 
         // 5a) Prior overlay timers + confirmation cleared by the registered
-        // session_start path (disposeBackgroundWorkNavigator + CLOSE_CONFIRM clear).
-        assert.equal(timerSpies.pendingIntervals(), 1, "reload keeps only the domain health interval");
-        assert.equal(timerSpies.pendingTimeouts(), 0, "reload clears detail refresh and close-arm deadlines");
-        const confirmAfterReload = nav.lastStatus("background-work-close");
-        assert.equal(confirmAfterReload, undefined, "reload clears CLOSE_CONFIRM_STATUS_KEY");
-        assert.ok(
-            nav.statusCalls.slice(statusLenBeforeReload).some((c) => c[0] === "background-work-close" && c[1] === undefined),
-            "reload path must invoke setStatus(close-confirm, undefined)",
-        );
+        // session_start path (disposeBackgroundWorkNavigator).
+        assert.equal(timerSpies.pendingIntervals(), 1, "reload keeps exactly recipient reconciliation");
+        assert.equal(timerSpies.intervalIds().filter((id) => intervalsBeforeReload.has(id)).length, 0,
+            "reload replaces the prior recipient reconciliation interval");
+        assert.equal(timerSpies.pendingTimeouts(), 1, "reload keeps only the new session's main-list poll");
+        assert.ok(timerSpies.timeoutIds().every(id => !deadlinesBeforeReload.has(id)), "reload clears every old session deadline");
+        assert.deepEqual(nav.statusCalls, []);
         // Dispose clears arm/detail state; the host would drop the focused
         // overlay on session switch. We only assert the production cleanup
         // side effects above (timers + confirm), not host focus teardown.
@@ -466,15 +495,10 @@ describe("registered extension path: session_start reload cleanup", () => {
         assert.equal(nav.ui.factory, editorBefore, "same marked factory remains installed");
         assert.equal(nav.ui.factory?.__piBetterHarnessNavigatorFactory, true);
 
-        // 5c) Footer count is republished after lastNavigatorHint reset.
-        const footerAfterReload = nav.lastStatus("background-work-nav");
+        // 5c) Reload keeps the retired widget cleared without status writes.
         const widgetAfterReload = nav.lastWidget("subagents");
-        assert.equal(footerAfterReload, runningHint, "reload republishes running-only navigator count footer");
+        assert.deepEqual(nav.statusCalls, []);
         assert.equal(widgetAfterReload, undefined, "reload keeps the retired legacy subagent widget cleared");
-        assert.ok(
-            nav.statusCalls.slice(statusLenBeforeReload).some((c) => c[0] === "background-work-nav" && typeof c[1] === "string"),
-            "reload path must re-invoke setStatus for the running count footer",
-        );
         assert.ok(
             nav.widgetCalls.slice(widgetLenBeforeReload).some((c) => c[0] === "subagents" && c[1] === undefined),
             "reload path must clear the retired legacy subagent widget instead of repainting it",
@@ -486,7 +510,5 @@ describe("registered extension path: session_start reload cleanup", () => {
             "reload must not dismiss the open run",
         );
 
-        timerSpies.restore();
-        timerSpies = undefined;
     });
 });

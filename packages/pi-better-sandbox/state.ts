@@ -6,9 +6,8 @@
  * the *effective* status derived from live runtime evidence (which backend this
  * platform actually resolves, not what the package intended).
  *
- * Session overrides are deliberately in-memory only. Every session start —
- * startup, new, resume, fork, reload — calls `beginSession` with the persisted
- * default and clears the previous override.
+ * The extension persists permission snapshots in Pi custom entries and restores
+ * the active branch after `beginSession` resets this in-memory controller.
  */
 
 import { getAgentDir, getPackageDir } from "@earendil-works/pi-coding-agent";
@@ -19,7 +18,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createTaskScratch, ensureHarnessRuntimeDirectories, harnessRuntimeDirectories, runtimeCodeRoot, writableRuntimeAlias } from "./shared-task-sandbox.ts";
 
-import { parseSandboxPermissions, type SandboxPermissionSettings, type SandboxPermissionProfile } from "./permissions.ts";
+import { parseSandboxPermissions, type SandboxPermissionSettings, type SandboxPermissionProfile, type SubagentToolSettings } from "./permissions.ts";
 import {
     canonicalizePath,
     describeSandboxSupport,
@@ -47,7 +46,7 @@ export type ForegroundSandboxState = "inactive" | "enabled" | "disabled" | "unav
 
 /**
  * The immutable effective-policy snapshot published to first-party consumers
- * and rendered by `/sandbox` and the footer. Everything in it is evidence, not
+ * and rendered by `/harness-settings sandbox` and the footer. Everything in it is evidence, not
  * intent: `backend` and `executable` come from backend resolution, not config.
  */
 export type ForegroundSandboxStatus = {
@@ -67,6 +66,8 @@ export type ForegroundSandboxStatus = {
     readonly networkPolicy: "unrestricted" | "blocked";
     readonly permissions?: Readonly<SandboxPermissionProfile>;
     readonly subagentPermissions?: Readonly<SandboxPermissionProfile>;
+    /** Extension tools a confined subagent may use (ADR 0009). */
+    readonly subagentTools?: Readonly<SubagentToolSettings>;
     /** Human-readable evidence for why `state` is what it is. */
     readonly reason: string;
 };
@@ -105,7 +106,7 @@ export type ForegroundSandboxSeams = PolicySeams & {
  * only lever on a session is the slash command.
  */
 export const FOREGROUND_SANDBOX_REMEDY =
-    "Run unconfined on purpose with /sandbox off, or work in a session that has a backend.";
+    "Run unconfined on purpose with /harness-settings sandbox off, or work in a session that has a backend.";
 
 const NO_SESSION_REASON =
     "No session has started yet, so no canonical project root has been captured.";
@@ -130,7 +131,7 @@ export class ForegroundSandboxController {
 
     /**
      * Capture the canonical launch directory and apply the persisted default.
-     * A session override never survives a new, resumed, forked, or reloaded session.
+     * The extension then restores any permissions on the active session branch.
      */
     beginSession(cwd: string, defaultEnabled = false): ForegroundSandboxStatus {
         const projectRoot = canonicalizePath(cwd, this.#seams);
@@ -154,7 +155,7 @@ export class ForegroundSandboxController {
         return this.status();
     }
 
-    /** Turn protection off for this session only. Never persisted. */
+    /** Turn protection off for this session; persistence belongs to the extension. */
     disable(): ForegroundSandboxStatus {
         this.#sessionOverride = false;
         this.#policyProblem = undefined;
@@ -221,7 +222,18 @@ export class ForegroundSandboxController {
 
     /** The current effective status, recomputed from live runtime evidence. */
     status(): ForegroundSandboxStatus {
+        return this.#status("main");
+    }
+
+    /** Background launches use their own switch and the same safety checks as Main. */
+    backgroundStatus(): ForegroundSandboxStatus {
+        return this.#status("background");
+    }
+
+    #status(profile: "main" | "background"): ForegroundSandboxStatus {
         const support = describeSandboxSupport(this.#seams);
+        const permissions = this.#permissions?.[profile];
+        const enabled = profile === "main" ? this.isUserEnabled() : permissions?.enabled ?? this.isUserEnabled();
         const base = {
             projectRoot: this.#projectRoot,
             denyWrite: this.#permissions
@@ -231,11 +243,13 @@ export class ForegroundSandboxController {
                     ...(this.#projectRoot ? [join(this.#projectRoot, ".pi")] : []), ...this.#runtimePaths])
                 : this.#denyWrite,
             platform: support.platform,
-            readPolicy: this.isUserEnabled() && this.#permissions && (this.#permissions.main.projectFiles === "off" || this.#permissions.main.outsideProject === "off" || this.#permissions.main.storedCredentials === "off") ? "restricted" as const : "unrestricted" as const,
-            networkPolicy: this.isUserEnabled() && this.#permissions?.main.network === false ? "blocked" as const : "unrestricted" as const,
+            readPolicy: enabled && permissions && (permissions.projectFiles === "off" || permissions.outsideProject === "off" || permissions.storedCredentials === "off") ? "restricted" as const : "unrestricted" as const,
+            networkPolicy: enabled && permissions?.network === false ? "blocked" as const : "unrestricted" as const,
             ...(this.#permissions ? {
-                permissions: Object.freeze({ ...this.#permissions.main, enabled: this.isUserEnabled() }),
+                permissions: Object.freeze({ ...this.#permissions[profile], enabled }),
                 subagentPermissions: Object.freeze({ ...this.#permissions.subagents }),
+                subagentTools: Object.freeze({ applyPatch: this.#permissions.subagentTools.applyPatch,
+                    trusted: Object.freeze(this.#permissions.subagentTools.trusted.map((tool) => Object.freeze({ ...tool }))) }) as Readonly<SubagentToolSettings>,
             } : {}),
         } as const;
 
@@ -257,18 +271,20 @@ export class ForegroundSandboxController {
             });
         }
 
-        if (!this.isUserEnabled()) {
-            const explicitlyDisabled = this.#sessionOverride === false;
+        if (!enabled) {
+            const explicitlyDisabled = profile === "background" || this.#sessionOverride === false;
             return Object.freeze({
                 ...base,
                 state: explicitlyDisabled ? "disabled" : "inactive",
                 writableRoot: undefined,
                 backend: support.supported ? support.backend : undefined,
                 executable: support.supported ? support.executable : undefined,
-                reason: explicitlyDisabled
-                    ? "A human turned the foreground sandbox off for this session with /sandbox off."
+                reason: profile === "background"
+                    ? "The Background tasks sandbox is off. Change it in /harness-settings sandbox."
+                    : explicitlyDisabled
+                    ? "A human turned the foreground sandbox off for this session with /harness-settings sandbox off."
                     : support.supported
-                      ? "The foreground sandbox is available but inactive by default. Use /sandbox on for this session or /sandbox default on to persist opt-in."
+                      ? "The foreground sandbox is available but inactive by default. Use /harness-settings sandbox on for this session or /harness-settings sandbox default on to persist opt-in."
                       : `The foreground sandbox is inactive by default, and no backend is available: ${support.reason}`,
             });
         }
@@ -280,7 +296,6 @@ export class ForegroundSandboxController {
                 reason: this.#unsafeRootReason });
         }
         const projectRoot = this.#projectRoot;
-        const permissions = this.#permissions?.main;
         let runtimeAlias: string | undefined;
         try {
             runtimeAlias = permissions && [getAgentDir(), tmpdir(), getPackageDir()]
@@ -305,7 +320,8 @@ export class ForegroundSandboxController {
                 writableRoot: undefined,
                 backend: undefined,
                 executable: undefined,
-                reason: `${support.reason} ${FOREGROUND_SANDBOX_REMEDY}`,
+                reason: `${support.reason} ${profile === "main" ? FOREGROUND_SANDBOX_REMEDY
+                    : "Turn Background tasks off in /harness-settings sandbox to run unconfined, or use a session that has a backend."}`,
             });
         }
 

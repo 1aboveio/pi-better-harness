@@ -8,6 +8,9 @@ node_modules/
 dist/
 coverage/
 
+# Generated from the canonical root changelog during Harness prepack.
+/packages/pi-better-harness/CHANGELOG.md
+
 # pi local state
 .pi/
 
@@ -19,3 +22,13 @@ coverage/
 .broad-fixture-*
 pi-task-runtime-*
 pi-compat-golden-*
+
+# pi-better-server Pi-version compatibility runs (scripts/test-on-pi.sh)
+.pi-compat/
+packages/pi-better-server/runtime-artifacts/
+packages/pi-better-subagents/runtime-client/
+packages/pi-better-background-tasks/runtime-client/
+.work/
+
+# Local Windows verification configuration, session journal and evidence
+.winvm/

@@ -1,10 +1,13 @@
 /**
  * Read-only `agents_catalog` tool. List and inspect are the only actions.
- * Creation, import, and reload stay on `/agents`, where confirmation can be
+ * Creation, import, and reload stay on `/harness-settings agents`, where confirmation can be
  * collected. This module does not write files.
  */
-import { presentCatalog, presentCatalogEntry, type LaunchEnricher } from "./agent-inspection.ts";
+import { presentCatalog, presentCatalogEntry, type LaunchEnricher, type ReadSkillDefaults } from "./agent-inspection.ts";
+import { canonicalCatalogId } from "./catalog-schema.ts";
 import { defaultUserRoot, loadCatalog } from "./catalog-store.ts";
+import { withAgentSessionSettings, type AgentSessionOverrides, type AgentSessionSettings } from "./agent-session-settings.ts";
+import { openSharedCatalog } from "./shared-catalog.ts";
 
 type TypeModule = {
     Object: (value: unknown) => unknown;
@@ -18,13 +21,18 @@ export interface DiscoveryHost {
     userRoot: string;
     projectConfigDirName?: string;
     bundledRoot?: string;
+    sessionSettings?: AgentSessionOverrides;
 }
 
 export interface DiscoveryDeps {
+    sharedCatalog?: boolean;
     userRoot?: string;
     bundledRoot?: string;
     projectConfigDirName?: string;
     enrich?: LaunchEnricher;
+    /** Live session/config default skill choice; absent keeps the legacy config read. */
+    readSkillDefaults?: ReadSkillDefaults;
+    sessionSettings?: AgentSessionSettings;
     resolveHost?: (ctx: { cwd: string; isProjectTrusted(): boolean }) => DiscoveryHost;
 }
 
@@ -37,19 +45,21 @@ export function agentsCatalogTool(Type: TypeModule, deps: DiscoveryDeps = {}) {
     return {
         name: "agents_catalog" as const,
         label: "Agents catalog",
-        description: "List or inspect role and named-agent definitions, including inheritance, diagnostics, restrictions, and whether launchability is actually known. This tool does not create, import, or edit definitions.",
+        description: "List or inspect role and named-agent definitions, including inheritance, default model and effort, diagnostics, restrictions, and whether launchability is actually known. This tool does not create, import, or edit definitions.",
         promptSnippet: "List and inspect catalog roles and named agents, including inheritance and whether launchability is known.",
         promptGuidelines: [
             "Use agents_catalog to discover roles and named agents before subagent_spawn. It is read-only.",
+            "Roles are listed by short name. Pass that name as role (role: \"developer\"). Pass a named agent by its full id (agent: \"agent.payments\").",
             "Do not treat a valid definition as launchable. definitionValid and catalogLaunchable do not select a model or start a child.",
             "A role name or instruction that says read-only is not enforcement. Unsupported execution restrictions stay blocking.",
-            "Ask the user to run /agents create or /agents import-codex for writes. Those commands confirm role, scope, and import replacement.",
+            "Ask the user to run /harness-settings agents create or /harness-settings agents import-codex for writes. Those commands confirm role, scope, and import replacement.",
             "Launch with the existing subagent_spawn or batch tool. Pass one agent or one role, not both. Two roles for one run need the user to choose one or split the work.",
             "Put an authoritative model or effort on the structured invocation. Do not rely on copying a model name into the child prompt. Explicit invocation and workflow choices override definition defaults.",
+            "Each entry shows its default model@effort when set. Omit model and thinking on the spawn to use it; name one only for a stated reason.",
         ],
         parameters: Type.Object({
             action: Type.String({ description: "list or inspect. No other action is accepted." }),
-            id: Type.Optional(Type.String({ description: "Role or agent id for inspect. Display names and filenames are not ids." })),
+            id: Type.Optional(Type.String({ description: "What to inspect: a role's short name (developer) or a named agent's id (agent.payments). The prefixed role id (role.developer) also works. Display names and filenames are not ids." })),
         }),
         async execute(
             _toolCallId: string,
@@ -64,15 +74,21 @@ export function agentsCatalogTool(Type: TypeModule, deps: DiscoveryDeps = {}) {
                 return toolError(`agents_catalog action must be list or inspect, got ${JSON.stringify(action ?? "")}. It does not create, import, reload, or launch. Nothing was written.`);
             }
             const host = resolveHost(ctx, deps);
+            const remote = (deps.sharedCatalog ?? !deps.userRoot) ? await openSharedCatalog(host.cwd, host.userRoot, "catalog-tool", host.projectTrusted) : undefined;
+            let snapshot;
+            try {
+                snapshot = remote ? await remote.get(host.sessionSettings ?? deps.sessionSettings?.snapshot())
+                    : withAgentSessionSettings(loadCatalog(host), host.sessionSettings ?? deps.sessionSettings?.snapshot());
+            } finally { remote?.close(); }
             if (action === "list") {
-                const listed = presentCatalog(loadCatalog(host), deps.enrich);
+                const listed = presentCatalog(snapshot, deps.enrich, deps.readSkillDefaults);
                 return {
                     content: [{ type: "text" as const, text: listed.text }],
                     details: { action, wrote: false, revision: listed.revision, entries: listed.entries, diagnostics: listed.diagnostics },
                 };
             }
-            if (!params.id?.trim()) return toolError("inspect needs an id. Call agents_catalog with action list to see ids. Nothing was written.");
-            const view = presentCatalogEntry(loadCatalog(host), params.id.trim(), deps.enrich);
+            if (!params.id?.trim()) return toolError("inspect needs a role name or agent id. Call agents_catalog with action list to see them. Nothing was written.");
+            const view = presentCatalogEntry(snapshot, canonicalCatalogId(params.id), deps.enrich, deps.readSkillDefaults);
             return {
                 content: [{ type: "text" as const, text: view.text }],
                 details: { action, wrote: false, view },

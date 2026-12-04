@@ -1,7 +1,7 @@
 /**
  * How the effective sandbox status is shown to a human.
  *
- * Both surfaces read the same snapshot, so the footer chip and the `/sandbox`
+ * Both surfaces read the same snapshot, so the footer chip and the `/harness-settings sandbox`
  * report can never disagree, and neither can present configured intent as
  * active kernel enforcement: every line below is rendered from evidence the
  * controller collected at call time.
@@ -49,7 +49,7 @@ export function formatFooterStatus(
     return paint(tone, "sandbox · FAILED");
 }
 
-/** The full `/sandbox` report. */
+/** The full `/harness-settings sandbox` report. */
 export function formatSandboxReport(status: ForegroundSandboxStatus): string {
     const lines = [
         `Foreground sandbox: ${status.state.toUpperCase()}`,
@@ -69,7 +69,7 @@ export function formatSandboxReport(status: ForegroundSandboxStatus): string {
 
     lines.push(
         "",
-        "Confined: the built-in bash, write, and edit tools, and user-entered ! / !! commands.",
+        "Confined: run_application, the built-in bash, write, and edit tools, and user-entered ! / !! commands.",
         "Not confined: pi's own process, pi.exec calls, and unrelated extension code.",
     );
     return lines.join("\n");

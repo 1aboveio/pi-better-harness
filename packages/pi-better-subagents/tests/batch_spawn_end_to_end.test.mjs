@@ -1,5 +1,6 @@
 /**
- * End-to-end batch spawn test using a fake `pi` binary.
+ * Legacy batch fixtures use a fake `pi` binary; the concurrent batch/single
+ * capacity witness below uses real registered SDK actors and managed workers.
  *
  * This exercises the real index.ts spawn path without a model: a fake `pi`
  * executable is placed on PATH, the extension is loaded with a stubbed
@@ -33,12 +34,20 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { describe, it, before, beforeEach, after } from "node:test";
+import { startWorkRuntimeFixture } from "./work-runtime-fixture.mjs";
+import { continuationFixture } from "./managed-continuation-fixture.mjs";
 import assert from "node:assert/strict";
+import { inspectDaemonOwner } from "../../pi-better-server/src/daemon-owner.ts";
+import { removeOwnedFixture, stopOwnedRuntime } from "../../../scripts/test-support/remove-owned-fixture.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = dirname(__dirname);
 const RUNTIME = mkdtempSync(join(tmpdir(), "batch-spawn-e2e-"));
 process.env.TMPDIR = RUNTIME;
+const AGENT_DIR = join(RUNTIME, "agent");
+process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
+const foregrounds = [];
+let domainPort;
 
 // All stub packages live under a temp root. Checkout node_modules is never touched.
 const STUBS_DIR = mkdtempSync(join(RUNTIME, "stubs-"));
@@ -78,11 +87,17 @@ export function getSupportedThinkingLevels(model) {
 `,
     });
     writeStubPackage("@earendil-works/pi-coding-agent", {
-        "index.js": "// Type-only stub\nexport class CustomEditor {}\n",
+        "index.js": `
+export function getAgentDir() { return process.env.PI_CODING_AGENT_DIR || ${JSON.stringify(join(RUNTIME, "agent"))}; }
+export class CustomEditor {}
+`,
     });
     writeStubPackage("@earendil-works/pi-tui", {
         "index.js": `
 export const Key = { left: "left" };
+export class Input {}
+export class SelectList {}
+export function wrapTextWithAnsi(text) { return [text]; }
 export function matchesKey() { return false; }
 export function visibleWidth(s) { return String(s ?? "").length; }
 export function truncateToWidth(s) { return s; }
@@ -148,9 +163,15 @@ function assertCheckoutNodeModulesUntouched() {
 function clearRuns() {
     const registryDir = join(RUNTIME, "pi-better-subagents");
     rmSync(registryDir, { recursive: true, force: true });
+    // Completed attempts also publish a durable record under the isolated
+    // PI_SUBAGENT_DURABLE_DIR; clear it with the volatile registry so one test's
+    // archived records do not leak into the next test's run counts.
+    if (process.env.PI_SUBAGENT_DURABLE_DIR) {
+        rmSync(process.env.PI_SUBAGENT_DURABLE_DIR, { recursive: true, force: true });
+    }
 }
 
-function writeRunningMeta({ writeMeta, nextRunId }, name) {
+function writeRunningMeta({ writeMeta, nextRunId, processStartToken }, name) {
     const id = nextRunId();
     const startedAt = Date.now();
     writeMeta({
@@ -159,6 +180,7 @@ function writeRunningMeta({ writeMeta, nextRunId }, name) {
         status: "running",
         pid: process.pid,
         spawnPid: process.pid,
+        spawnPidStartTime: processStartToken(process.pid),
         cwd: RUNTIME,
         promptPreview: "fake",
         startedAt,
@@ -171,6 +193,9 @@ function writeRunningMeta({ writeMeta, nextRunId }, name) {
 function fakePiScript() {
     return `#!/bin/bash
 original_args=("$@")
+if [ -n "$PI_CHILD_WAIT_FIFO" ]; then
+  read -r release < "$PI_CHILD_WAIT_FIFO"
+fi
 if [ -n "$PI_SLEEP_SECONDS" ]; then
   sleep "$PI_SLEEP_SECONDS"
 fi
@@ -188,7 +213,10 @@ if [[ "$sess" == */"$id" ]]; then
   printf '%s\\n' '{"type":"agent_settled"}' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"done"}]}]}'
   exit 0
 fi
-base=$(dirname "$sess")
+// The fake child reports into the VOLATILE registry, which is no longer derived
+// from the session dir: native sessions now live in the durable Pi agent
+// directory. The test hands the child the registry root explicitly.
+base="$PI_SUBAGENTS_TEST_REGISTRY"
 log="$base/runs/$id/output.log"
 mkdir -p "$(dirname "$log")"
 printf '%s\\n' "\${original_args[@]}" > "$base/runs/$id/argv.txt"
@@ -217,19 +245,68 @@ function loadExtension(mod, permissionSnapshot) {
     const events = new EventEmitter();
     if (permissionSnapshot) events.on("pi-better-sandbox:policy-request", () => events.emit("pi-better-sandbox:policy", permissionSnapshot));
     const tools = {};
+    const commands = {};
+    const handlers = {};
+    const entries = [];
     const messages = [];
     const pi = {
         events,
         registerTool(def) {
             tools[def.name] = def;
         },
-        on() {},
+        registerCommand(name, command) {
+            commands[name] = command;
+        },
+        appendEntry(customType, data) {
+            entries.push({ type: "custom", customType, data });
+        },
+        on(name, handler) {
+            handlers[name] = handler;
+        },
         sendMessage(msg, opts) {
             messages.push({ msg, opts });
         },
     };
-    mod.default(pi);
-    return { tools, messages };
+    mod.default(pi, domainPort());
+    const foreground = { tools, commands, handlers, entries, events, messages };
+    foregrounds.push(foreground);
+    return foreground;
+}
+
+function sessionHarness(mod) {
+    const harness = loadExtension(mod);
+    const ctx = makeCtx();
+    ctx.sessionManager = { getBranch: () => harness.entries };
+    harness.ctx = ctx;
+    return harness;
+}
+
+async function withHeldChildren(registry, tools, ctx, run) {
+    const fifo = join(mkdtempSync(join(RUNTIME, "held-children-")), "release");
+    const created = spawnSync("mkfifo", [fifo], { encoding: "utf8" });
+    assert.equal(created.status, 0, created.stderr);
+    const original = process.env.PI_CHILD_WAIT_FIFO;
+    process.env.PI_CHILD_WAIT_FIFO = fifo;
+    try {
+        await run();
+    } finally {
+        if (original === undefined) delete process.env.PI_CHILD_WAIT_FIFO;
+        else process.env.PI_CHILD_WAIT_FIFO = original;
+        // Stop the real children even when an admission assertion fails.
+        for (const meta of registry.listMetas().filter((meta) =>
+            meta.pid !== process.pid && registry.effectiveStatus(meta) === "running")) {
+            await tools.subagent_stop.execute(`cleanup-${meta.id}`, { id: meta.id }, null, null, ctx);
+        }
+    }
+}
+
+async function assertBothCapacityBlocked({ tools, ctx }, label, cap) {
+    await assert.rejects(() => tools.subagent_spawn.execute(`${label}-single`, {
+        prompt: "must not launch", tools: "read,bash", sandbox: false,
+    }, null, null, ctx), new RegExp(`Max concurrent subagents \\(${cap}\\)`));
+    await assert.rejects(() => tools.subagent_spawn_batch.execute(`${label}-batch`, {
+        shared: { tools: "read,bash", sandbox: false }, jobs: [{ prompt: "must not launch" }],
+    }, null, null, ctx), new RegExp(`Batch of 1 jobs exceeds available capacity \\(0/${cap} subagent slots free\\)`));
 }
 
 function countOwnedRunning(listMetas, effectiveStatus, ownedByThisParent) {
@@ -250,16 +327,25 @@ describe("subagent_spawn_batch end-to-end", () => {
     let mod;
     let registry;
     let capacity;
+    let config;
+    let stopRuntime;
+    let originalAgentDir;
 
     before(async () => {
         origPath = process.env.PATH;
         setupStubs();
+        originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+        process.env.PI_CODING_AGENT_DIR = join(RUNTIME, "agent");
+        stopRuntime = await startWorkRuntimeFixture();
         assertCheckoutNodeModulesUntouched();
         const binDir = makeMockPi();
         process.env.PATH = `${binDir}:${origPath}`;
         mod = await import("../index.ts");
+        ({ managedDomainPort: domainPort } = await import("./managed-domain-port.mjs"));
         registry = await import("../registry.ts");
+        process.env.PI_SUBAGENTS_TEST_REGISTRY = registry.baseDir();
         capacity = await import("../capacity.mjs");
+        config = await import("../config.ts");
         assertCheckoutNodeModulesUntouched();
     });
 
@@ -271,6 +357,9 @@ describe("subagent_spawn_batch end-to-end", () => {
             .map((meta) => waitForFinished(registry.readMeta, meta.id)));
         clearRuns();
         capacity._resetSharedCapacityGateForTests();
+        config.setConfigForTests(undefined);
+        // Capacity scenarios use four slots; fallback tests override this fixture.
+        config.setConfigForTests({ ...config.loadConfig(), maxConcurrent: 4 });
     });
 
     after(async () => {
@@ -278,8 +367,19 @@ describe("subagent_spawn_batch end-to-end", () => {
             .filter((meta) => meta.status === "running" && meta.pid !== process.pid)
             .map((meta) => waitForFinished(registry.readMeta, meta.id)));
         process.env.PATH = origPath;
-        // Cleanup owns only the temp RUNTIME tree created by this suite.
-        rmSync(RUNTIME, { recursive: true, force: true });
+        config.setConfigForTests(undefined);
+        // Result reads can open the shared observation without session_start.
+        // Close every real foreground before its runtime and sealed fixture.
+        const serverDir = join(AGENT_DIR, "server");
+        const owner = inspectDaemonOwner(serverDir);
+        for (const foreground of foregrounds) {
+            await foreground.handlers.session_shutdown?.({ reason: "shutdown" }, foreground.ctx ?? makeCtx());
+        }
+        await stopOwnedRuntime(serverDir, owner.status === "live" ? owner.owner : undefined);
+        await stopRuntime?.();
+        if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+        removeOwnedFixture(RUNTIME);
         assertCheckoutNodeModulesUntouched();
     });
 
@@ -301,15 +401,25 @@ describe("subagent_spawn_batch end-to-end", () => {
         assert.ok(tools.subagent_spawn.promptGuidelines.some((line) => line.includes("after a completion or attention callback")));
     });
 
-    it("launches multiple jobs and records batchId/batchName in each meta", async () => {
-        const { tools } = loadExtension(mod);
-        const ctx = makeCtx();
+    it("launches multiple jobs and records batchId/batchName in each meta", async (t) => {
+        const root = join(RUNTIME, "managed-batch"); mkdirSync(root, { recursive: true });
+        const artifacts = join(root, "children"); mkdirSync(artifacts);
+        const prior = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_SUBAGENT_DURABLE_DIR", "PI_CONTINUATION_SLEEP_MS"].map(key => [key, process.env[key]]));
+        process.env.PI_CONTINUATION_SLEEP_MS = "30000";
+        const fixture = await continuationFixture({ root, artifacts, workspace: RUNTIME });
+        const h = fixture.makeHarness(); await h.ready;
+        const tools = Object.fromEntries(h.tools), ctx = h.ctx;
+        t.after(async () => {
+            for (const meta of registry.listMetas().filter(meta => meta.callbackOrigin?.sessionId === ctx.sessionManager.getSessionId() && ["running", "orphaned"].includes(meta.status))) await tools.subagent_stop.execute("cleanup", { id: meta.id });
+            await h.shutdown(); await fixture.close();
+            for (const [key, value] of Object.entries(prior)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+        });
 
         const res = await tools.subagent_spawn_batch.execute(
             "tc1",
             {
                 batchName: "reviewers",
-                shared: { model: "test/model", tools: "read,bash", sandbox: false },
+                shared: { model: "test/model", tools: "read,bash" },
                 jobs: [
                     { prompt: "say hello" },
                     { prompt: "say world" },
@@ -326,13 +436,26 @@ describe("subagent_spawn_batch end-to-end", () => {
         assert.equal(ids.length, 2);
         assert.notEqual(ids[0], ids[1]);
 
+        const receipt = res.structuredContent;
+        assert.equal(receipt.status, "launched");
+        assert.equal(receipt.batchName, "reviewers");
+        assert.deepEqual(receipt.launched.map(({ job, id }) => ({ job, id })), [
+            { job: 1, id: ids[0] }, { job: 2, id: ids[1] },
+        ]);
+        assert.deepEqual(receipt.failed, []);
+        assert.deepEqual(receipt.skipped, []);
+        assert.deepEqual(res.details, receipt);
+
         for (const id of ids) {
             const meta = registry.readMeta(id);
             assert.ok(meta, `meta for ${id} should exist`);
             assert.ok(meta.batchId, `meta.batchId should be set for ${id}`);
+            assert.equal(meta.batchId, receipt.batchId);
             assert.equal(meta.batchName, "reviewers");
             assert.equal(meta.status, "running");
             assert.equal(meta.model, "test/model");
+            assert.equal(meta.taskRuntime, false);
+            assert.equal(meta.sandbox, undefined);
         }
     });
 
@@ -358,24 +481,207 @@ describe("subagent_spawn_batch end-to-end", () => {
         );
     });
 
-    it("reject-mode batch + concurrent single-spawn never exceeds maxConcurrent", async () => {
+    it("session cap immediately governs single and batch admission and survives branch restoration", async () => {
+        const h = sessionHarness(mod);
+        await withHeldChildren(registry, h.tools, h.ctx, async () => {
+            await h.commands.subagents.handler("cap 2", h.ctx);
+            const single = await h.tools.subagent_spawn.execute("cap-single", {
+                prompt: "hold single", tools: "read,bash", sandbox: false,
+            }, null, null, h.ctx);
+            const singleId = single.content[0].text.match(/id=(sa_[a-z0-9_]+)/)?.[1];
+            assert.ok(singleId, "the first slot must admit a single launch");
+            const batch = await h.tools.subagent_spawn_batch.execute("cap-batch", {
+                shared: { tools: "read,bash", sandbox: false }, jobs: [{ prompt: "hold batch" }],
+            }, null, null, h.ctx);
+            assert.equal(batch.structuredContent.status, "launched");
+            assert.equal(batch.structuredContent.launched.length, 1);
+            const ids = [singleId, batch.structuredContent.launched[0].id];
+            assert.notEqual(ids[0], ids[1]);
+            await assertBothCapacityBlocked(h, "immediate-cap", 2);
+            assert.deepEqual(registry.listMetas().map(({ id }) => id).sort(), ids.sort());
+
+            const restored = sessionHarness(mod);
+            restored.ctx.sessionManager.getBranch = () => h.entries;
+            await restored.handlers.session_tree({ reason: "branch-change" }, restored.ctx);
+            await assertBothCapacityBlocked(restored, "restored-cap", 2);
+            assert.deepEqual(registry.listMetas().map(({ id }) => id).sort(), ids);
+        });
+    });
+
+    it("managed launch kernel freezes session catalog model and effort after branch restoration", async () => {
+        const h = sessionHarness(mod);
+        h.ctx.isProjectTrusted = () => false;
+        h.ctx.modelRegistry = { getAvailable: () => [{ provider: "test", id: "model", reasoning: true }], find: () => undefined };
+        h.entries.push(
+            { type: "custom", customType: "pi-better-subagents-agent-settings", data: { version: 1, id: "role.developer", key: "model", value: "test/model" } },
+            { type: "custom", customType: "pi-better-subagents-agent-settings", data: { version: 1, id: "role.developer", key: "effort", value: "low" } },
+        );
+        await h.handlers.session_tree({}, h.ctx);
+        // Catalog transport/discovery is covered by real registered Catalog hosts.
+        // This trusted adapter fixture verifies the frozen launch snapshot only.
+        await withHeldChildren(registry, h.tools, h.ctx, async () => {
+            const single = await h.tools.subagent_spawn.execute("session-model", {
+                role: "developer", prompt: "use session preferences", tools: "read,bash", sandbox: false,
+            }, null, null, h.ctx);
+            const id = single.content[0].text.match(/id=(sa_[a-z0-9_]+)/)?.[1];
+            assert.ok(id);
+            const meta = registry.readMeta(id);
+            assert.equal(meta.model, "test/model");
+            assert.equal(meta.effort, "low");
+            const batch = await h.tools.subagent_spawn_batch.execute("session-batch", {
+                shared: { role: "developer", tools: "read,bash", sandbox: false }, jobs: [{ prompt: "also use session preferences" }],
+            }, null, null, h.ctx);
+            const batchMeta = registry.readMeta(batch.structuredContent.launched[0].id);
+            assert.equal(batchMeta.model, "test/model");
+            assert.equal(batchMeta.effort, "low");
+        });
+        h.entries.length = 0;
+        await h.handlers.session_tree({}, h.ctx);
+        await withHeldChildren(registry, h.tools, h.ctx, async () => {
+            const baseline = await h.tools.subagent_spawn.execute("baseline-launch", {
+                role: "developer", prompt: "restored defaults", tools: "read,bash", sandbox: false,
+            }, null, null, h.ctx);
+            const id = baseline.content[0].text.match(/id=(sa_[a-z0-9_]+)/)?.[1];
+            assert.ok(id);
+            assert.notEqual(registry.readMeta(id).catalog.effective.model.value, "test/model");
+        });
+    });
+
+    it("launch-available rechecks a lowered cap before reserving later jobs", async () => {
+        const h = sessionHarness(mod);
+        await withHeldChildren(registry, h.tools, h.ctx, async () => {
+            await h.commands.subagents.handler("cap 4", h.ctx);
+            let changed;
+            h.events.once("pi-better-sandbox:policy-request", () => {
+                changed = h.commands.subagents.handler("cap 1", h.ctx);
+            });
+            const batch = await h.tools.subagent_spawn_batch.execute("mid-launch-cap", {
+                shared: { tools: "read,bash", sandbox: false },
+                jobs: [{ prompt: "reserved before change" }, { prompt: "not yet reserved" }],
+                onCapacity: "launch-available",
+            }, null, null, h.ctx);
+            await changed;
+            assert.equal(batch.structuredContent.launched.length, 1);
+            assert.deepEqual(batch.structuredContent.skipped.map(({ job }) => job), [2]);
+            assert.equal(countOwnedRunning(registry.listMetas, registry.effectiveStatus, registry.ownedByThisParent), 1);
+        });
+    });
+
+    it("reject batch reads the new cap after asynchronous catalog clarification", async () => {
+        const h = sessionHarness(mod);
+        let answer;
+        let started;
+        const selecting = new Promise((resolve) => { started = resolve; });
+        h.ctx.hasUI = true;
+        h.ctx.ui.select = async (_title, choices) => {
+            started();
+            return new Promise((resolve) => { answer = () => resolve(choices[0]); });
+        };
+        await h.commands.subagents.handler("cap 4", h.ctx);
+        const batch = h.tools.subagent_spawn_batch.execute("clarification-cap", {
+            shared: { tools: "read,bash", sandbox: false },
+            jobs: [{ prompt: "choose role", role: ["developer", "reviewer"] }, { prompt: "plain job" }],
+        }, null, null, h.ctx);
+        await selecting;
+        await h.commands.subagents.handler("cap 1", h.ctx);
+        const rejected = assert.rejects(batch, /Batch of 2 jobs exceeds available capacity \(1\/1 subagent slots free\)/);
+        answer();
+        await rejected;
+        assert.equal(registry.listMetas().length, 0);
+    });
+
+    it("lowering session cap preserves running children and blocks both tools until a raise admits a launch", async () => {
+        const h = sessionHarness(mod);
+        await withHeldChildren(registry, h.tools, h.ctx, async () => {
+            await h.commands.subagents.handler("cap 3", h.ctx);
+            const batch = await h.tools.subagent_spawn_batch.execute("lower-start", {
+                shared: { tools: "read,bash", sandbox: false },
+                jobs: [{ prompt: "hold a" }, { prompt: "hold b" }, { prompt: "hold c" }],
+            }, null, null, h.ctx);
+            assert.equal(batch.structuredContent.status, "launched");
+            assert.equal(batch.structuredContent.launched.length, 3);
+            const before = batch.structuredContent.launched.map(({ id }) => registry.readMeta(id));
+            for (const meta of before) {
+                assert.equal(meta.status, "running");
+                process.kill(meta.pid, 0);
+            }
+
+            await h.commands.subagents.handler("cap 1", h.ctx);
+            await assertBothCapacityBlocked(h, "lowered-cap", 1);
+            assert.deepEqual(registry.listMetas().map(({ id }) => id).sort(), before.map(({ id }) => id).sort());
+            for (const original of before) {
+                const current = registry.readMeta(original.id);
+                assert.equal(current.status, "running", "lowering a cap must not mark running work terminal");
+                assert.equal(current.pid, original.pid, "lowering a cap must preserve the launched process");
+                process.kill(current.pid, 0);
+            }
+
+            await h.commands.subagents.handler("cap 4", h.ctx);
+            const admitted = await h.tools.subagent_spawn.execute("raised-cap", {
+                prompt: "newly available slot", tools: "read,bash", sandbox: false,
+            }, null, null, h.ctx);
+            const id = admitted.content[0].text.match(/id=(sa_[a-z0-9_]+)/)?.[1];
+            assert.ok(id, "raising the session cap must immediately admit a launch");
+            assert.equal(registry.readMeta(id).status, "running");
+            assert.equal(countOwnedRunning(registry.listMetas, registry.effectiveStatus, registry.ownedByThisParent), 4);
+        });
+    });
+
+    for (const configuredCap of [2, undefined]) {
+        const expectedCap = configuredCap ?? 6;
+        it(`reset restores configured mode and ${configuredCap === undefined ? "fallback" : "configured"} cap ${expectedCap} for both tools`, async () => {
+            config.setConfigForTests({ delegationMode: "manual", maxConcurrent: configuredCap });
+            const h = sessionHarness(mod);
+            for (let i = 0; i < expectedCap - 1; i++) writeRunningMeta(registry, `reset-prefill-${i}`);
+            await withHeldChildren(registry, h.tools, h.ctx, async () => {
+                await h.commands.subagents.handler("mode coordinator", h.ctx);
+                await h.commands.subagents.handler("cap 1", h.ctx);
+                await assertBothCapacityBlocked(h, "before-reset", 1);
+                await h.commands.subagents.handler("reset", h.ctx);
+                const request = {};
+                h.events.emit("pi-better-subagents:delegation-mode-request", request);
+                assert.equal(request.mode, "manual", "reset must clear the mode override together with the cap");
+                const batch = await h.tools.subagent_spawn_batch.execute("after-reset", {
+                    shared: { tools: "read,bash", sandbox: false }, jobs: [{ prompt: "reset slot" }],
+                }, null, null, h.ctx);
+                assert.equal(batch.structuredContent.status, "launched");
+                assert.equal(batch.structuredContent.launched.length, 1);
+                assert.equal(registry.readMeta(batch.structuredContent.launched[0].id).status, "running");
+                assert.equal(countOwnedRunning(registry.listMetas, registry.effectiveStatus, registry.ownedByThisParent), expectedCap);
+                await assertBothCapacityBlocked(h, "reset-default-full", expectedCap);
+            });
+        });
+    }
+
+    it("reject-mode batch + concurrent single-spawn never exceeds maxConcurrent", async (t) => {
         // Class counterexample: maxConcurrent free slots = 2. A two-job reject
         // batch and a concurrent single spawn race. Without shared reservation,
         // batch launches job 1, yields, single takes a slot, batch launches job 2
         // → 3 new runs (plus the 2 pre-filled = 5 > 4). With reservation, either
         // the batch takes both free slots or the single takes one and the batch
         // is rejected wholesale — never oversubscribe.
-        const { tools } = loadExtension(mod);
-        const ctx = makeCtx();
-
+        const root = join(RUNTIME, "managed-race"); mkdirSync(root, { recursive: true });
+        const artifacts = join(root, "children"); mkdirSync(artifacts);
+        const prior = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_SUBAGENT_DURABLE_DIR", "PI_CONTINUATION_SLEEP_MS"].map(key => [key, process.env[key]]));
+        process.env.PI_CONTINUATION_SLEEP_MS = "30000";
+        const fixture = await continuationFixture({ root, artifacts, workspace: RUNTIME });
+        writeFileSync(join(root, "agent/settings.json"), JSON.stringify({ piBetterHarness: { subagents: { defaultTools: "read,bash", maxConcurrent: 4 } } }));
+        const h = fixture.makeHarness(); await h.ready;
+        const tools = Object.fromEntries(h.tools), ctx = h.ctx;
+        let owner;
+        t.after(async () => {
+            for (const meta of registry.listMetas().filter(meta => meta.spawnPid === owner && ["running", "orphaned"].includes(meta.status))) {
+                await tools.subagent_stop.execute("cleanup", { id: meta.id });
+            }
+            await h.shutdown(); await fixture.close();
+            for (const [key, value] of Object.entries(prior)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+        });
         for (let i = 0; i < 2; i++) {
-            writeRunningMeta(registry, `prefill-${i}`);
+            const result = await tools.subagent_spawn.execute(`prefill-${i}`, { prompt: `prefill-${i}`, clean: true, sandbox: false, tools: "read,bash" });
+            owner = registry.readMeta(result.details.runId).spawnPid;
         }
-        const before = countOwnedRunning(
-            registry.listMetas,
-            registry.effectiveStatus,
-            registry.ownedByThisParent,
-        );
+        const ownedRunning = () => registry.listMetas().filter(meta => meta.spawnPid === owner && registry.effectiveStatus(meta) === "running").length;
+        const before = ownedRunning();
         assert.equal(before, 2);
 
         const batchP = tools.subagent_spawn_batch.execute(
@@ -410,11 +716,7 @@ describe("subagent_spawn_batch end-to-end", () => {
             singleP,
         ]);
 
-        const after = countOwnedRunning(
-            registry.listMetas,
-            registry.effectiveStatus,
-            registry.ownedByThisParent,
-        );
+        const after = ownedRunning();
         assert.ok(
             after <= 4,
             `owned running must not exceed maxConcurrent=4; got ${after} ` +
@@ -442,6 +744,21 @@ describe("subagent_spawn_batch end-to-end", () => {
         }
     });
 
+    it("returns a no-launch receipt when launch-available has no capacity", async () => {
+        const { tools } = loadExtension(mod);
+        for (let i = 0; i < 4; i++) writeRunningMeta(registry, `runner-${i}`);
+        const before = registry.listMetas().map(({ id }) => id).sort();
+        const res = await tools.subagent_spawn_batch.execute("tc-full", {
+            jobs: [{ prompt: "no capacity", name: "waiting" }],
+            onCapacity: "launch-available",
+        }, null, null, makeCtx());
+        assert.equal(res.structuredContent.status, "not-launched");
+        assert.deepEqual(res.structuredContent.launched, []);
+        assert.deepEqual(res.structuredContent.failed, []);
+        assert.deepEqual(res.structuredContent.skipped, [{ job: 1, name: "waiting" }]);
+        assert.deepEqual(registry.listMetas().map(({ id }) => id).sort(), before);
+    });
+
     it("launch-available partial launch reports skipped jobs", async () => {
         const { tools } = loadExtension(mod);
         const ctx = makeCtx();
@@ -466,6 +783,9 @@ describe("subagent_spawn_batch end-to-end", () => {
         const text = res.content[0].text;
         assert.match(text, /launched 1 subagent\(s\):/i);
         assert.match(text, /Skipped \(capacity\): job-2/);
+        assert.equal(res.structuredContent.status, "partial");
+        assert.deepEqual(res.structuredContent.skipped, [{ job: 2, name: "job-2" }]);
+        assert.equal(registry.readMeta(res.structuredContent.launched[0].id).batchId, res.structuredContent.batchId);
     });
 
     it("launch-available reports per-job launch failures without stopping successful launches", async () => {
@@ -501,6 +821,10 @@ describe("subagent_spawn_batch end-to-end", () => {
             assert.ok(launchedId);
             const meta = registry.readMeta(launchedId);
             assert.equal(meta.status, "running");
+            assert.equal(res.structuredContent.status, "partial");
+            assert.deepEqual(res.structuredContent.launched.map(({ job, id }) => ({ job, id })), [{ job: 1, id: launchedId }]);
+            assert.deepEqual(res.structuredContent.failed.map(({ job, name }) => ({ job, name })), [{ job: 2, name: "job-2" }]);
+            assert.match(res.structuredContent.failed[0].reason, /@juicesharp\/rpiv-web-tools/);
         } finally {
             if (origAgentDir === undefined) {
                 delete process.env.PI_CODING_AGENT_DIR;
@@ -630,17 +954,50 @@ describe("subagent_spawn_batch end-to-end", () => {
         assert.doesNotMatch(batch.content[0].text, /→ sa_[a-z0-9_]+/);
     });
 
-    it("single subagent_spawn still works and leaves batch fields empty", async () => {
+    it("explicit true without published settings rejects an unsupported runtime instead of launching unconfined", async () => {
+        const { tools } = loadExtension(mod);
+        const ctx = makeCtx();
+        await assert.rejects(tools.subagent_spawn.execute("explicit-single", {
+            prompt: "probe", model: "test/model", sandbox: true,
+        }, null, null, ctx), /Task sandbox requires a supported active Pi SDK/);
+        const batch = await tools.subagent_spawn_batch.execute("explicit-batch", {
+            shared: { model: "test/model", sandbox: true }, jobs: [{ prompt: "probe" }],
+        }, null, null, ctx);
+        assert.match(JSON.stringify(batch), /Task sandbox requires a supported active Pi SDK/);
+        assert.doesNotMatch(batch.content[0].text, /→ sa_[a-z0-9_]+/);
+        assert.ok(registry.listMetas().every((meta) => meta.status !== "running"));
+    });
+
+    it("single subagent_spawn defaults unconfined without published settings and leaves batch fields empty", async () => {
         const { tools } = loadExtension(mod);
         const ctx = makeCtx();
 
-        const res = await tools.subagent_spawn.execute("tc", { prompt: "solo", tools: "read,bash", sandbox: false }, null, null, ctx);
+        const res = await tools.subagent_spawn.execute("tc", { prompt: "solo", tools: "read,bash" }, null, null, ctx);
         const text = res.content[0].text;
         const match = text.match(/id=(sa_[a-z0-9_]+)/);
         assert.ok(match);
         const meta = registry.readMeta(match[1]);
         assert.equal(meta.batchId, undefined);
         assert.equal(meta.batchName, undefined);
+        assert.equal(meta.taskRuntime, false);
+        assert.equal(meta.sandbox, undefined);
+    });
+
+    it("starts new single and batch conversations when both optional session selectors are blank", async () => {
+        const { tools } = loadExtension(mod);
+        const ctx = makeCtx();
+        const blank = { session_id: "", session_name: " \t " };
+        const single = await tools.subagent_spawn.execute("blank-single", { prompt: "solo", tools: "read", ...blank }, null, null, ctx);
+        const batch = await tools.subagent_spawn_batch.execute("blank-batch", {
+            shared: { model: "test/model", tools: "read" }, jobs: [{ prompt: "batch", ...blank }],
+        }, null, null, ctx);
+        assert.match(single.content[0].text, /id=sa_[a-z0-9_]+/);
+        assert.equal(batch.structuredContent.launched.length, 1);
+        assert.equal(batch.structuredContent.launched[0].continuedFrom, undefined);
+        assert.equal(registry.readMeta(batch.structuredContent.launched[0].id).model, "test/model");
+        await assert.rejects(tools.subagent_spawn.execute("ambiguous-single", {
+            prompt: "ambiguous", session_id: "saved-id", session_name: "saved name",
+        }, null, null, ctx), /Pass either session_id or session_name/);
     });
 
     it("parses model@effort and records the resolved effort for the navigator", async () => {
@@ -685,6 +1042,121 @@ describe("subagent_spawn_batch end-to-end", () => {
             /thinking must be one of: off, minimal, low, medium, high, xhigh, max/,
         );
         assert.equal(registry.listMetas().length, 0);
+    });
+
+    /**
+     * Skill exposure through the REAL launch path (#664).
+     *
+     * The fake child records the argv it received, so these assertions read what
+     * pi would actually be asked to do rather than what the recipe claims. A
+     * launch that keeps discovery must add no flag at all: that is what makes
+     * every existing launch byte-identical.
+     */
+    async function spawnAndReadArgv(tools, ctx, params) {
+        const res = await tools.subagent_spawn.execute("tc-skills", {
+            prompt: "probe skills", tools: "read,bash", sandbox: false, ...params,
+        }, null, null, ctx);
+        const id = res.content[0].text.match(/id=(sa_[a-z0-9_]+)/)?.[1];
+        assert.ok(id, `launch must return a run id, got: ${res.content[0].text}`);
+        const meta = await waitForFinished(registry.readMeta, id);
+        const argv = readFileSync(join(RUNTIME, "pi-better-subagents", "runs", id, "argv.txt"), "utf8")
+            .trim().split("\n");
+        return { id, meta, argv, text: res.content[0].text };
+    }
+
+    it("leaves a discovery launch with no skill flag and records the default source", async () => {
+        const { tools } = loadExtension(mod);
+        const { meta, argv } = await spawnAndReadArgv(tools, makeCtx(), {});
+        assert.equal(argv.includes("--no-skills"), false, "an opting-out-free launch must not change argv");
+        assert.equal(argv.includes("--skill"), false);
+        assert.equal(meta.skills, undefined, "discovery is recorded by absence");
+        assert.equal(meta.skillsSource, "default");
+        assert.equal(meta.recipe.skills, undefined);
+    });
+
+    it("launches with --no-skills for an empty list and freezes none in the recipe", async () => {
+        const { tools } = loadExtension(mod);
+        const { meta, argv, text } = await spawnAndReadArgv(tools, makeCtx(), { skills: [] });
+        assert.equal(argv.filter((arg) => arg === "--no-skills").length, 1);
+        assert.equal(argv.includes("--skill"), false, "no explicit path means no --skill");
+        assert.deepEqual(meta.skills, []);
+        assert.equal(meta.skillsSource, "launch");
+        assert.deepEqual(meta.recipe.skills, [], "[] must survive in the recipe, not collapse to absent");
+        assert.match(text, /Skills: none \(--no-skills\) · source launch/);
+    });
+
+    it("loads exactly the explicit skills, resolving a relative path against the workspace", async () => {
+        const { tools } = loadExtension(mod);
+        const absolute = join(RUNTIME, "skills", "review", "SKILL.md");
+        const relative = "skills/test-quality/SKILL.md";
+        const { meta, argv } = await spawnAndReadArgv(tools, makeCtx(), { skills: [absolute, relative] });
+        const pairs = argv.flatMap((arg, index) => arg === "--skill" ? [[argv[index + 1]]] : []);
+        assert.deepEqual(pairs.flat(), [absolute, join(RUNTIME, relative)],
+            "each --skill carries one absolute path, resolved against the child workspace");
+        assert.equal(argv.includes("--no-skills"), true, "explicit paths always disable discovery first");
+        assert.deepEqual(meta.skills, [absolute, join(RUNTIME, relative)]);
+        assert.deepEqual(meta.recipe.skills, meta.skills, "the recipe freezes what the child received");
+    });
+
+    it("falls back to config defaultSkills, and a launch choice still wins", async () => {
+        const { tools } = loadExtension(mod);
+        const configured = join(RUNTIME, "skills", "from-config", "SKILL.md");
+        const override = join(RUNTIME, "skills", "from-launch", "SKILL.md");
+        const original = config.loadConfig();
+        config.setConfigForTests({ ...original, defaultSkills: [configured] });
+        try {
+            const inherited = await spawnAndReadArgv(tools, makeCtx(), {});
+            assert.deepEqual(inherited.meta.skills, [configured]);
+            assert.equal(inherited.meta.skillsSource, "config");
+            assert.equal(inherited.argv.includes("--no-skills"), true);
+
+            const overridden = await spawnAndReadArgv(tools, makeCtx(), { skills: [override] });
+            assert.deepEqual(overridden.meta.skills, [override], "the launch value, not the config default");
+            assert.equal(overridden.meta.skillsSource, "launch");
+        } finally {
+            config.setConfigForTests(original);
+        }
+    });
+
+    it("rejects a malformed skills value before any run is recorded", async () => {
+        const { tools } = loadExtension(mod);
+        const before = registry.listMetas().length;
+        await assert.rejects(
+            () => tools.subagent_spawn.execute("tc-bad-skills", {
+                prompt: "probe", tools: "read,bash", sandbox: false, skills: "review",
+            }, null, null, makeCtx()),
+            /skills must be an array of absolute paths/,
+        );
+        assert.equal(registry.listMetas().length, before, "a caller mistake launches nothing");
+    });
+
+    it("applies shared skills to every job and lets one job choose its own", async () => {
+        const { tools } = loadExtension(mod);
+        const ctx = makeCtx();
+        const sharedPath = join(RUNTIME, "skills", "shared", "SKILL.md");
+        const jobPath = join(RUNTIME, "skills", "job", "SKILL.md");
+        const res = await tools.subagent_spawn_batch.execute("tc-skills-batch", {
+            shared: { tools: "read,bash", sandbox: false, skills: [sharedPath] },
+            jobs: [{ prompt: "uses shared" }, { prompt: "uses own", skills: [jobPath] }, { prompt: "uses none", skills: [] }],
+        }, null, null, ctx);
+        const ids = res.details.launched.map((row) => row.id);
+        assert.equal(ids.length, 3, res.content[0].text);
+        const stored = ids.map((id) => registry.readMeta(id));
+        assert.deepEqual(stored.map((meta) => meta.skills), [[sharedPath], [jobPath], []]);
+        assert.deepEqual(stored.map((meta) => meta.skillsSource), ["launch", "launch", "launch"]);
+    });
+
+    it("rejects a batch job with a malformed skills value before launching any job", async () => {
+        const { tools } = loadExtension(mod);
+        const before = registry.listMetas().length;
+        await assert.rejects(
+            () => tools.subagent_spawn_batch.execute("tc-bad-skills-batch", {
+                shared: { tools: "read,bash", sandbox: false },
+                jobs: [{ prompt: "fine" }, { prompt: "bad", skills: [""] }],
+            }, null, null, makeCtx()),
+            /job 2 \(2\) skills\[0\] must be a non-empty path/,
+        );
+        assert.equal(registry.listMetas().length, before, "a bad job must not leave a half-launched batch");
     });
 
     it("batch-launched run ids work with subagent_output", async () => {

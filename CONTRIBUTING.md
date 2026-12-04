@@ -1,0 +1,15 @@
+# Contributing
+
+## Editing the project homepage
+
+Keep the root README focused on a first visit. It opens with the logo and a widescreen recording of a single Harness session, followed by the three feature comparisons, installation and resources. Document new commands, settings and release details in the owning package. Add a link to [the agent index](llms.txt) when it helps readers find them.
+
+Change the homepage when a first-time reader would otherwise see an inaccurate demo or instruction, or when a maintainer asks for a homepage change. In the PR, explain what changes for that reader. Include a rendered preview for layout or media changes.
+
+## Windows compatibility
+
+Include a regression test with each Windows bug fix. Prefer a portable package test. When the failure depends on how Windows starts processes or handles paths and files, run the test on the native `windows-verify` job in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+
+Qualify Windows release candidates on a disposable Tencent Cloud VM with a standard Windows account. Record the candidate commit, package versions, results and cleanup in the PR or release issue. Use the [winvm runbook](docs/winvm.md#accept-a-windows-release-candidate) for the installed-package lifecycle and desktop checks.
+
+Include the affected packages and shared sources in [the CI area selector](scripts/ci-changed-areas.mjs) and cover those paths in its tests. Keep failures visible. An unconditional skip or a silent reduction in functionality or sandbox protection leaves the regression unresolved.

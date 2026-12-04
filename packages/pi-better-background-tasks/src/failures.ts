@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
-  activeFailures, failureAttentionHandled, failureIdentity, formatFailureSummary, markFailureAttentionDelivered,
+  actionableFailures, activeFailures, failureAttentionHandled, failureIdentity, formatFailureSummary, markFailureAttentionDelivered,
   observeFailures, pendingAttentionNote, pendingAttentionRows, pendingFailureAttention, readCommandIntent, readFailureState,
   type FailureEvent, type FailureState,
 } from "./shared-failure-observations.js";
@@ -12,6 +12,14 @@ import type { BackgroundTaskMeta } from "./types.js";
 
 export const failurePath = (id: string): string => join(taskDir(id), "failures.jsonl");
 export const failureSummary = (id: string): string => formatFailureSummary(readFailureState(failurePath(id)));
+/**
+ * The failure summary plus whether anything needs action. A navigator row leads with failure text
+ * only when something does; the quiet history line never displaces the command (#332).
+ */
+export function failureView(id: string): { text: string; actionable: boolean } {
+  const state = readFailureState(failurePath(id));
+  return { text: formatFailureSummary(state), actionable: actionableFailures(state).length > 0 };
+}
 
 export function recordFailure(meta: BackgroundTaskMeta, operation: string, summary: string, eventKey: unknown,
   options: { category?: string; expected?: boolean; incomplete?: boolean; evidence?: string; at?: number } = {}): void {
@@ -95,18 +103,19 @@ export function recoverDeclaredOperation(meta: BackgroundTaskMeta, at = Date.now
   }
 }
 
+export function createFailureAttention(deliverUrgent?: (origin: BackgroundTaskMeta["callbackOrigin"], event: Parameters<ReturnType<typeof getCallbackBatcher>["deliverUrgent"]>[0]) => boolean | Promise<boolean>) {
 const attentionTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let attentionSuspended = false;
 /** Session shutdown: stop this instance's attention timers; the next session_start reschedules (#324). */
-export function suspendFailureAttention(): void {
+function suspendFailureAttention(): void {
   attentionSuspended = true;
   for (const timer of attentionTimers.values()) clearTimeout(timer);
   attentionTimers.clear();
 }
-export function resumeFailureAttention(): void {
+function resumeFailureAttention(): void {
   attentionSuspended = false;
 }
-export function stopFailureAttention(id: string): void {
+function stopFailureAttention(id: string): void {
   const timer = attentionTimers.get(id);
   if (timer) clearTimeout(timer);
   attentionTimers.delete(id);
@@ -117,7 +126,7 @@ export function stopFailureAttention(id: string): void {
  * identity is per incident set; the inspect target is the real task id.
  * Only the pending incidents are rows; earlier deliveries are counted, never repeated (#315).
  */
-export function failureAttentionFields(meta: BackgroundTaskMeta, state: FailureState, pending: { key: string; incidents: string[] }) {
+function failureAttentionFields(meta: BackgroundTaskMeta, state: FailureState, pending: { key: string; incidents: string[] }) {
   const rows = pendingAttentionRows(state, pending.incidents);
   const note = pendingAttentionNote(state, pending.incidents);
   const due = pending.incidents.length;
@@ -136,7 +145,7 @@ export function failureAttentionFields(meta: BackgroundTaskMeta, state: FailureS
 }
 
 /** Running incidents get one grace wake. Terminal incidents ride the completion callback. */
-export function scheduleFailureAttention(pi: ExtensionAPI, id: string, getActiveSession?: ActiveSessionProvider): void {
+function scheduleFailureAttention(pi: ExtensionAPI, id: string, getActiveSession?: ActiveSessionProvider): void {
   stopFailureAttention(id);
   if (attentionSuspended) return;
   const meta = readMeta(id);
@@ -150,7 +159,9 @@ export function scheduleFailureAttention(pi: ExtensionAPI, id: string, getActive
   const state = readFailureState(failurePath(id));
   const pending = pendingFailureAttention(state, Date.now());
   if (pending) {
-    const delivery = getCallbackBatcher(pi).deliverUrgent({
+    const deliver = (event: Parameters<ReturnType<typeof getCallbackBatcher>["deliverUrgent"]>[0]) => deliverUrgent ? deliverUrgent(meta.callbackOrigin,event) : getCallbackBatcher(pi).deliverUrgent(event);
+    const delivery = deliver({
+      receiptId: `background-failure:${meta.id}:${pending.key}`,
       ...failureAttentionFields(meta, state, pending),
       isDelivered: () => {
         const current = readMeta(id);
@@ -159,6 +170,7 @@ export function scheduleFailureAttention(pi: ExtensionAPI, id: string, getActive
         return current.status !== "running" || failureAttentionHandled(now, pending.incidents);
       },
       getSuppressionReason: () => {
+        if (attentionSuspended) throw new Error("Failure attention instance is suspended; defer notification");
         const current = readMeta(id);
         if (!current) throw new Error("Task metadata is unavailable; defer failure notification");
         if (current.status !== "running" || current.callback === false || current.stopRequestedAt) return "task is no longer running";
@@ -171,7 +183,7 @@ export function scheduleFailureAttention(pi: ExtensionAPI, id: string, getActive
       onDelivered: (at) => { markFailureAttentionDelivered(failurePath(id), pending, at); },
     });
     void Promise.resolve(delivery).then((sent) => {
-      if (!sent && (!readMeta(id) || readMeta(id)?.status === "running")) {
+      if (!sent && !attentionSuspended && (!readMeta(id) || readMeta(id)?.status === "running")) {
         const timer = setTimeout(() => scheduleFailureAttention(pi, id, getActiveSession), 1_000);
         timer.unref();
         attentionTimers.set(id, timer);
@@ -188,6 +200,12 @@ export function scheduleFailureAttention(pi: ExtensionAPI, id: string, getActive
     attentionTimers.set(id, timer);
   }
 }
+
+return { suspendFailureAttention, resumeFailureAttention, stopFailureAttention, scheduleFailureAttention, failureAttentionFields };
+}
+/** Shared by the compatibility exports here and the legacy background runtime. */
+export const defaultAttention = createFailureAttention();
+export const { suspendFailureAttention, resumeFailureAttention, stopFailureAttention, scheduleFailureAttention, failureAttentionFields } = defaultAttention;
 
 export function terminalFailureAttention(id: string) {
   return pendingFailureAttention(readFailureState(failurePath(id)), Date.now(), { terminal: true });

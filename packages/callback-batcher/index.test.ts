@@ -2,13 +2,23 @@
 // @level unit
 // @fails-without-fix background-callback.batch
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 
 import {
   CALLBACK_BATCH_BUDGET_BYTES,
   CALLBACK_BATCH_MAX_BYTES,
+  CALLBACK_SETTINGS_ENTRY,
   callbackBatchBudget,
+  changeCallbackSetting,
   createCallbackBatcher,
+  getCallbackBatcher,
+  getCallbackSettings,
+  saveCallbackDefault,
+  setCallbackBatchContext,
   formatCallbackBatch,
   formatUrgentCallback,
   packCallbackBatch,
@@ -45,6 +55,900 @@ function recordingHost() {
   return { host, messages };
 }
 
+for (const urgent of [false, true]) for (const succeeds of [false, true]) {
+  test(`cancelled canonical batcher awaits ${urgent ? "urgent" : "ordinary"} ${succeeds ? "accepted" : "refused"} in-flight handoff`, async () => {
+    let accept!: () => void, refuse!: (error: Error) => void;
+    const handoff = new Promise<void>((resolve, reject) => { accept = resolve; refuse = reject; });
+    let sends = 0, receipts = 0;
+    const batcher = createCallbackBatcher({ sendMessage() { sends++; return handoff; } });
+    const notification = event("owned", { onDelivered: () => { receipts++; } });
+    let pending: boolean | Promise<boolean>;
+    if (urgent) pending = batcher.deliverUrgent({ ...notification, customType: "health", content: "attention" });
+    else { batcher.enqueue(notification); pending = batcher.flush(); }
+    assert.equal(sends, 1);
+    batcher.cancel();
+    let quiescent = false;
+    const completion = batcher.settled().then(() => { quiescent = true; });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(quiescent, false, "cancel and a released owner cannot overtake a started handoff");
+    assert.equal(receipts, 0, "receipt cannot precede actual handoff acceptance");
+    if (succeeds) accept(); else refuse(new Error("recipient refused"));
+    assert.equal(await pending, succeeds);
+    await completion;
+    assert.equal(quiescent, true);
+    assert.equal(receipts, succeeds ? 1 : 0, "refused handoff cannot manufacture a receipt");
+    batcher.cancel();
+    await batcher.settled();
+    assert.equal(sends, 1, "settlement is observation, not a retry or fresh delivery");
+  });
+}
+
+function preferencesFixture(t: { after(fn: () => void): void }) {
+  const dir = mkdtempSync(join(tmpdir(), "callback-settings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const seams = { agentDir: () => dir };
+  const path = join(dir, "settings.json");
+  const legacyPath = join(dir, "extensions", "pi-better-callback-preferences.json");
+  const write = (text: string) => {
+    writeFileSync(path, text);
+  };
+  const writePreferences = (callbacks: unknown) => write(JSON.stringify({ piBetterHarness: { callbacks } }));
+  const writeLegacy = (text: string) => {
+    mkdirSync(join(dir, "extensions"), { recursive: true });
+    writeFileSync(legacyPath, text);
+  };
+  const branch: unknown[] = [];
+  const ctx = { isIdle: () => false, sessionManager: { getBranch: () => branch } };
+  const { host: base, messages } = recordingHost();
+  const host = { ...base, appendEntry(customType: string, data: unknown) {
+    branch.push({ type: "custom", customType, data });
+  } };
+  return { seams, path, legacyPath, write, writePreferences, writeLegacy, branch, ctx, host, messages };
+}
+
+function settingEntry(mode: string, version = 1) {
+  return { type: "custom", customType: CALLBACK_SETTINGS_ENTRY, data: { version, mode } };
+}
+
+test("latest valid current-branch setting wins without reading even a corrupt user default", (t) => {
+  const f = preferencesFixture(t);
+  f.write("not JSON");
+  const invalid = [null, [], {}, { version: 2, mode: "steer" }, { version: 1, mode: "STEER" },
+    { version: 1, mode: " steer " }, { version: 1, mode: "hold", extra: true }];
+  f.branch.push(settingEntry("hold"), settingEntry("steer"),
+    { type: "message", customType: CALLBACK_SETTINGS_ENTRY, data: { version: 1, mode: "hold" } },
+    { type: "custom", customType: "unrelated", data: { version: 1, mode: "hold" } },
+    ...invalid.map((data) => ({ type: "custom", customType: CALLBACK_SETTINGS_ENTRY, data })));
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "steer", source: "session" });
+  assert.deepEqual(getCallbackSettings(f.ctx, { agentDir() { throw new Error("must not read default"); } }),
+    { mode: "steer", source: "session" });
+  f.branch.splice(1);
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "hold", source: "session" });
+  f.branch.length = 0;
+  assert.throws(() => getCallbackSettings(f.ctx, f.seams), /Invalid callback default/);
+});
+
+test("missing defaults fall back to hold; invalid branch entries fall back to the saved default", (t) => {
+  const f = preferencesFixture(t);
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "hold", source: "default" });
+  saveCallbackDefault("steer", f.seams);
+  f.branch.push(settingEntry("hold", 2), settingEntry("bad"));
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "hold", source: "default" });
+  assert.deepEqual(getCallbackSettings({ sessionManager: { getBranch: () => f.branch } }, f.seams), { mode: "steer", source: "default" });
+  f.branch.push(settingEntry("hold"));
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "hold", source: "session" });
+});
+
+test("saved defaults require an exact versioned callbacks payload and surface read errors", (t) => {
+  const f = preferencesFixture(t);
+  for (const value of [null, false, 0, "", [], {}, { mode: "steer" }, { version: 1 },
+    { version: "1", mode: "steer" }, { version: 2, mode: "steer" },
+    { version: 1, mode: "invalid" }, { version: 1, mode: "STEER" },
+    { version: 1, mode: " steer " }, { version: 1, mode: "steer", extra: true }]) {
+    f.writePreferences(value);
+    assert.throws(() => getCallbackSettings(f.ctx, f.seams), (error: Error) => {
+      assert.match(error.message, /Invalid callback default/);
+      assert.ok(error.message.includes(f.path), "error identifies the file to repair");
+      return true;
+    });
+  }
+  rmSync(f.path);
+  mkdirSync(f.path);
+  assert.throws(() => getCallbackSettings(f.ctx, f.seams), /Cannot read callback default/);
+});
+
+test("legacy defaults migrate on first read into global settings while preserving unrelated settings", (t) => {
+  const f = preferencesFixture(t);
+  const legacy = '{"version":1,"mode":"steer"}';
+  f.writeLegacy(legacy);
+  f.write(JSON.stringify({ theme: "light", piBetterHarness: { other: { enabled: true } } }));
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "steer", source: "default" });
+  assert.deepEqual(JSON.parse(readFileSync(f.path, "utf8")), {
+    theme: "light", piBetterHarness: { other: { enabled: true }, callbacks: { version: 1, mode: "steer" } },
+  });
+  assert.equal(readFileSync(f.legacyPath, "utf8"), legacy, "migration leaves the legacy file untouched");
+  f.writeLegacy('{"version":1,"mode":"hold"}');
+  assert.deepEqual(getCallbackSettings({}, f.seams), { mode: "steer", source: "default" });
+  saveCallbackDefault("hold", f.seams);
+  assert.deepEqual(JSON.parse(readFileSync(f.path, "utf8")), {
+    theme: "light", piBetterHarness: { other: { enabled: true }, callbacks: { version: 1, mode: "hold" } },
+  });
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "steer", source: "default" },
+    "migration captures the session's initial default");
+});
+
+test("an existing global callbacks key is authoritative even when invalid; saves can repair its payload", (t) => {
+  const f = preferencesFixture(t);
+  f.writeLegacy("malformed legacy JSON");
+  for (const mode of ["hold", "steer"]) {
+    f.writePreferences({ version: 1, mode });
+    assert.deepEqual(getCallbackSettings({}, f.seams), { mode, source: "default" });
+  }
+  f.writeLegacy('{"version":1,"mode":"steer"}');
+  const unrelated = { theme: "light", piBetterHarness: { other: { enabled: true }, callbacks: null } };
+  f.write(JSON.stringify(unrelated));
+  const before = readFileSync(f.path, "utf8");
+  assert.throws(() => getCallbackSettings(f.ctx, f.seams), /Invalid callback default/);
+  assert.equal(readFileSync(f.path, "utf8"), before, "invalid global payload cannot fall back to legacy");
+  saveCallbackDefault("hold", f.seams);
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "hold", source: "default" });
+  assert.deepEqual(JSON.parse(readFileSync(f.path, "utf8")), {
+    ...unrelated, piBetterHarness: { ...unrelated.piBetterHarness, callbacks: { version: 1, mode: "hold" } },
+  });
+  assert.equal(readFileSync(f.legacyPath, "utf8"), '{"version":1,"mode":"steer"}');
+});
+
+test("invalid legacy defaults are never migrated; a save bypasses and leaves invalid legacy data untouched", (t) => {
+  const f = preferencesFixture(t);
+  for (const text of ["{", "null", "[]", "{}", '{"version":2,"mode":"steer"}',
+    '{"version":1,"mode":"STEER"}', '{"version":1,"mode":"steer","extra":true}']) {
+    f.writeLegacy(text);
+    assert.throws(() => getCallbackSettings(f.ctx, f.seams), /Invalid callback default/);
+    assert.equal(existsSync(f.path), false, "failed validation cannot create a global setting");
+  }
+  const before = readFileSync(f.legacyPath, "utf8");
+  saveCallbackDefault("hold", f.seams);
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "hold", source: "default" });
+  assert.equal(readFileSync(f.legacyPath, "utf8"), before);
+});
+
+test("failed migration and default saves preserve global settings and allow a later first-read retry", (t) => {
+  const f = preferencesFixture(t);
+  f.writeLegacy('{"version":1,"mode":"steer"}');
+  f.write('{"theme":"light","piBetterHarness":{"other":true}}');
+  const before = readFileSync(f.path, "utf8");
+  const lock = `${f.path}.lock`;
+  mkdirSync(lock);
+  assert.throws(() => getCallbackSettings(f.ctx, f.seams), /Cannot read callback default/);
+  assert.throws(() => saveCallbackDefault("hold", f.seams), /Cannot save callback default/);
+  assert.equal(readFileSync(f.path, "utf8"), before);
+  assert.deepEqual(readdirSync(f.seams.agentDir()).sort(), ["extensions", "settings.json", "settings.json.lock"]);
+  rmSync(lock, { recursive: true });
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "steer", source: "default" },
+    "failed migration must not cache a fallback default");
+  assert.deepEqual(JSON.parse(readFileSync(f.path, "utf8")), {
+    theme: "light", piBetterHarness: { other: true, callbacks: { version: 1, mode: "steer" } },
+  });
+});
+
+test("malformed global JSON and non-object roots reject reads and saves without overwriting the file", (t) => {
+  const f = preferencesFixture(t);
+  f.writeLegacy('{"version":1,"mode":"steer"}');
+  for (const text of ["{", "null", "[]", "false", "0", '"settings"']) {
+    f.write(text);
+    assert.throws(() => getCallbackSettings(f.ctx, f.seams), /Invalid callback default/);
+    assert.throws(() => saveCallbackDefault("hold", f.seams), /Cannot save callback default/);
+    assert.equal(readFileSync(f.path, "utf8"), text, "failed save must retain the invalid global root");
+    assert.deepEqual(readdirSync(f.seams.agentDir()).sort(), ["extensions", "settings.json"]);
+  }
+  assert.equal(readFileSync(f.legacyPath, "utf8"), '{"version":1,"mode":"steer"}');
+});
+
+test("session changes autosave only the branch; explicit default saves survive a fresh session", async (t) => {
+  const f = preferencesFixture(t);
+  const batcher = getCallbackBatcher(f.host, { windowMs: 10_000 });
+  t.after(() => batcher.cancel());
+  setCallbackBatchContext(f.host, f.ctx, f.seams);
+  batcher.setForegroundRunning(true);
+  batcher.enqueue(event("session_only"));
+  changeCallbackSetting(f.host, f.ctx, "steer");
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "steer", source: "session" });
+  assert.deepEqual(getCallbackSettings({}, f.seams), { mode: "hold", source: "default" });
+  assert.equal(await batcher.flush(), true);
+  assert.deepEqual(f.messages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+
+  saveCallbackDefault("steer", f.seams);
+  changeCallbackSetting(f.host, f.ctx, "hold");
+  batcher.enqueue(event("current_still_hold"));
+  saveCallbackDefault("steer", f.seams);
+  assert.equal(await batcher.flush(), false, "saving a default cannot change current-session delivery");
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "hold", source: "session" });
+  const fresh = recordingHost();
+  const freshCtx = { isIdle: () => false, sessionManager: { getBranch: () => [] } };
+  setCallbackBatchContext(fresh.host, freshCtx, f.seams);
+  const restarted = getCallbackBatcher(fresh.host);
+  t.after(() => restarted.cancel());
+  restarted.setForegroundRunning(true);
+  restarted.enqueue(event("future_session"));
+  assert.deepEqual(getCallbackSettings(freshCtx, f.seams), { mode: "steer", source: "default" });
+  assert.equal(await restarted.flush(), true);
+  assert.deepEqual(fresh.messages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+});
+
+test("settings restore from the real SDK branch and survive session file reopen", (t) => {
+  const f = preferencesFixture(t);
+  const dir = f.seams.agentDir();
+  const sessionManager = SessionManager.create(dir, join(dir, "sessions"));
+  const ctx = { ...f.ctx, sessionManager };
+  const host = { ...f.host, appendEntry(customType: string, data: unknown) {
+    sessionManager.appendCustomEntry(customType, data);
+  } };
+  changeCallbackSetting(host, ctx, "hold");
+  const root = sessionManager.getLeafId()!;
+  // Pi flushes its first session file when the first assistant message arrives.
+  sessionManager.appendMessage({ role: "assistant", content: [{ type: "text", text: "ready" }],
+    api: "anthropic-messages", provider: "test", model: "test", stopReason: "stop", timestamp: 0,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+  changeCallbackSetting(host, ctx, "steer");
+  const abandoned = sessionManager.getLeafId()!;
+  sessionManager.branch(root);
+  assert.deepEqual(getCallbackSettings(ctx, f.seams), { mode: "hold", source: "session" });
+  changeCallbackSetting(host, ctx, "hold");
+  const reopened = SessionManager.open(sessionManager.getSessionFile()!);
+  assert.ok(reopened.getEntries().some((entry) => entry.id === abandoned), "abandoned setting remains in history");
+  assert.deepEqual(getCallbackSettings({ sessionManager: reopened }, f.seams), { mode: "hold", source: "session" });
+  reopened.branch(abandoned);
+  assert.deepEqual(getCallbackSettings({ sessionManager: reopened }, f.seams), { mode: "steer", source: "session" });
+  t.after(() => getCallbackBatcher(host).cancel());
+});
+
+test("a real SDK disk failure cannot restore the rejected in-memory setting", async (t) => {
+  const f = preferencesFixture(t);
+  const dir = f.seams.agentDir();
+  const sessionManager = SessionManager.create(dir, join(dir, "sessions"));
+  sessionManager.appendMessage({ role: "assistant", content: [{ type: "text", text: "ready" }],
+    api: "anthropic-messages", provider: "test", model: "test", stopReason: "stop", timestamp: 0,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+  const ctx = { ...f.ctx, sessionManager };
+  const host = { ...f.host, appendEntry(customType: string, data: unknown) {
+    sessionManager.appendCustomEntry(customType, data);
+  } };
+  setCallbackBatchContext(host, ctx, f.seams);
+  const batcher = getCallbackBatcher(host);
+  t.after(() => batcher.cancel());
+  batcher.setForegroundRunning(true);
+  batcher.enqueue(event("must_stay_held"));
+  const previousLeaf = sessionManager.getLeafId();
+  const file = sessionManager.getSessionFile()!;
+  rmSync(file);
+  mkdirSync(file);
+  assert.throws(() => changeCallbackSetting(host, ctx, "steer"), /EISDIR/);
+  assert.notEqual(sessionManager.getLeafId(), previousLeaf, "the SDK really advanced its in-memory branch before the failure");
+  assert.deepEqual(getCallbackSettings(ctx, f.seams), { mode: "hold", source: "default" });
+  setCallbackBatchContext(host, ctx, f.seams);
+  assert.equal(await batcher.flush(), false);
+  assert.equal(f.messages.length, 0, "a failed edit cannot enable steering on a later lifecycle event");
+});
+
+test("a future-session default does not leak into an already-open session without an override", async (t) => {
+  const f = preferencesFixture(t);
+  setCallbackBatchContext(f.host, f.ctx, f.seams);
+  const batcher = getCallbackBatcher(f.host);
+  t.after(() => batcher.cancel());
+  batcher.setForegroundRunning(true);
+  saveCallbackDefault("steer", f.seams);
+  setCallbackBatchContext(f.host, f.ctx, f.seams);
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "hold", source: "default" });
+  batcher.enqueue(event("existing_session"));
+  assert.equal(await batcher.flush(), false);
+  assert.equal(f.messages.length, 0);
+  const freshCtx = { isIdle: () => false, sessionManager: { getBranch: () => [] } };
+  const fresh = recordingHost();
+  setCallbackBatchContext(fresh.host, freshCtx, f.seams);
+  const future = getCallbackBatcher(fresh.host);
+  t.after(() => future.cancel());
+  future.setForegroundRunning(true);
+  future.enqueue(event("future_session"));
+  assert.deepEqual(getCallbackSettings(freshCtx, f.seams), { mode: "steer", source: "default" });
+  assert.equal(await future.flush(), true);
+  assert.equal(fresh.messages.length, 1);
+  assert.deepEqual(fresh.messages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+});
+
+test("returning from an overridden branch retains the original session default", (t) => {
+  const f = preferencesFixture(t);
+  saveCallbackDefault("steer", f.seams);
+  f.branch.push(settingEntry("hold"));
+  setCallbackBatchContext(f.host, f.ctx, f.seams);
+  t.after(() => getCallbackBatcher(f.host).cancel());
+  saveCallbackDefault("hold", f.seams);
+  f.branch.length = 0;
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "steer", source: "default" });
+  const fresh = { sessionManager: { getBranch: () => [] } };
+  assert.deepEqual(getCallbackSettings(fresh, f.seams), { mode: "hold", source: "default" });
+});
+
+test("a reused manager captures a new default when its session identity changes", (t) => {
+  const f = preferencesFixture(t);
+  let id = "first";
+  const ctx = { sessionManager: { getBranch: () => [], getSessionId: () => id } };
+  assert.deepEqual(getCallbackSettings(ctx, f.seams), { mode: "hold", source: "default" });
+  saveCallbackDefault("steer", f.seams);
+  assert.deepEqual(getCallbackSettings(ctx, f.seams), { mode: "hold", source: "default" });
+  id = "second";
+  assert.deepEqual(getCallbackSettings(ctx, f.seams), { mode: "steer", source: "default" });
+});
+
+test("Harness package-specifier settings changes update both producers' live shared singleton", async (t) => {
+  const f = preferencesFixture(t);
+  const subagents = await import("../pi-better-subagents/shared-callback-batcher.ts");
+  const harness = await import("pi-better-background-tasks/src/shared-callback-batcher.ts");
+  const background = await import("../pi-better-background-tasks/src/shared-callback-batcher.ts");
+  f.branch.push(settingEntry("hold"));
+  const subagentHost = { ...f.host, events: {} };
+  const backgroundHost = { ...f.host, events: {} };
+  const harnessHost = { ...f.host, events: {} };
+  subagents.setCallbackBatchContext(subagentHost, f.ctx, f.seams);
+  background.setCallbackBatchContext(backgroundHost, f.ctx, f.seams);
+  const batcher = subagents.getCallbackBatcher(subagentHost);
+  t.after(() => batcher.cancel());
+  batcher.setForegroundRunning(true);
+  batcher.toolStarted("tool");
+  batcher.enqueue(event("subagent"));
+  background.getCallbackBatcher(backgroundHost).enqueue(event("background", {
+    source: "background-task", detailTool: "bg_task_status",
+  }));
+  harness.changeCallbackSetting(harnessHost, f.ctx, "steer");
+  assert.equal(harness.getCallbackBatcher(harnessHost), batcher);
+  assert.equal(background.getCallbackBatcher(backgroundHost), batcher);
+  assert.deepEqual(subagents.getCallbackSettings(f.ctx, f.seams), { mode: "steer", source: "session" });
+  assert.equal(await batcher.flush(), false, "changing mode cannot clear producer tool IDs");
+  await background.getCallbackBatcher(backgroundHost).toolEnded("tool");
+  assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0]!.message.content, /^2 background completions are ready:/);
+  assert.deepEqual(f.messages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+  harness.changeCallbackSetting(harnessHost, f.ctx, "hold");
+  batcher.enqueue(event("held"));
+  assert.equal(await background.getCallbackBatcher(backgroundHost).flush(), false);
+  assert.equal(f.messages.length, 1);
+});
+
+test("failed appends and invalid modes leave the branch, pending timer, and live mode untouched", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = preferencesFixture(t);
+  const batcher = getCallbackBatcher(f.host, { windowMs: 25, isAvailable: () => false });
+  t.after(() => batcher.cancel());
+  setCallbackBatchContext(f.host, f.ctx, f.seams);
+  batcher.setForegroundRunning(true);
+  changeCallbackSetting(f.host, f.ctx, "steer");
+  batcher.enqueue(event("pending"));
+  const before = [...f.branch];
+  let appends = 0;
+  const failingHost = { ...f.host, appendEntry() { appends++; throw new Error("disk full"); } };
+  assert.throws(() => changeCallbackSetting(failingHost, f.ctx, "hold"), /disk full/);
+  assert.throws(() => changeCallbackSetting(failingHost, f.ctx, "invalid" as never), /Invalid callback delivery mode/);
+  assert.throws(() => batcher.setWhileBusy("invalid" as never), /Invalid callback delivery mode/);
+  assert.equal(appends, 1, "validation happens before append");
+  assert.deepEqual(f.branch, before);
+  t.mock.timers.tick(25);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(f.messages.length, 1);
+  assert.deepEqual(f.messages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+});
+
+test("live hold/steer switches replace pending retry/debounce timers and retain dedupe", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let idle = false;
+  const { host, messages } = recordingHost();
+  const batcher = createCallbackBatcher(host, { windowMs: 25, retryMs: 100, isAvailable: () => idle });
+  t.after(() => batcher.cancel());
+  batcher.setForegroundRunning(true);
+  const item = event("switch");
+  batcher.enqueue(item);
+  t.mock.timers.tick(10);
+  batcher.setWhileBusy("steer");
+  assert.equal(batcher.enqueue(item), false);
+  t.mock.timers.tick(24);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(messages.length, 0);
+  batcher.setWhileBusy("hold");
+  t.mock.timers.tick(100);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(messages.length, 0, "an obsolete steer timer cannot send after switching to hold");
+  assert.equal(batcher.pendingCount(), 1);
+  batcher.setWhileBusy("steer");
+  t.mock.timers.tick(25);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(messages.length, 1, "switching to steer must not wait for the old retry deadline");
+  assert.deepEqual(messages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+  batcher.setWhileBusy("hold");
+  batcher.enqueue(item);
+  idle = true;
+  batcher.setAvailability(() => idle);
+  await batcher.flush();
+  assert.equal(messages.length, 1, "changing modes cannot discard handoff dedupe");
+});
+
+test("branch/context restore preserves active tools, foreground state, and failed receipt handoffs", async (t) => {
+  const f = preferencesFixture(t);
+  const batcher = getCallbackBatcher(f.host, { windowMs: 10_000 });
+  t.after(() => batcher.cancel());
+  f.branch.push(settingEntry("steer"));
+  setCallbackBatchContext(f.host, f.ctx, f.seams);
+  batcher.setForegroundRunning(true);
+  let writable = false;
+  let receipts = 0;
+  batcher.enqueue(event("receipt", { onDelivered() {
+    if (!writable) throw new Error("receipt unavailable");
+    receipts++;
+  } }));
+  assert.equal(await batcher.flush(), false);
+  assert.equal(f.messages.length, 1);
+  batcher.toolStarted("outer");
+  batcher.toolStarted("outer/1");
+  batcher.enqueue(event("pending"));
+  f.branch.splice(0, f.branch.length, settingEntry("hold"));
+  setCallbackBatchContext(f.host, f.ctx, f.seams);
+  await batcher.toolEnded("outer/1");
+  assert.equal(await batcher.flush(), false);
+  f.branch.splice(0, f.branch.length, settingEntry("steer"));
+  setCallbackBatchContext(f.host, f.ctx, f.seams);
+  assert.equal(await batcher.flush(), false, "branch navigation must not clear the active outer tool");
+  writable = true;
+  await batcher.toolEnded("outer");
+  assert.equal(f.messages.length, 2, "restored foreground state permits the final tool's steer");
+  assert.equal(receipts, 1);
+  assert.match(f.messages[1]!.message.content, /id=pending/);
+  assert.doesNotMatch(f.messages[1]!.message.content, /id=receipt/);
+});
+
+test("corrupt defaults and unreadable branch restores fail closed instead of leaking prior session steer", async (t) => {
+  const f = preferencesFixture(t);
+  const batcher = getCallbackBatcher(f.host, { windowMs: 10_000 });
+  t.after(() => batcher.cancel());
+  f.branch.push(settingEntry("steer"));
+  setCallbackBatchContext(f.host, f.ctx, f.seams);
+  batcher.setForegroundRunning(true);
+  batcher.enqueue(event("queued"));
+  f.writePreferences({ version: 2, mode: "steer" });
+  const notices: Array<[string, string]> = [];
+  const ctx = { isIdle: () => false, sessionManager: { getBranch: () => [] },
+    ui: { notify(message: string, type: string) { notices.push([message, type]); } } };
+  assert.throws(() => getCallbackSettings(ctx, f.seams), /Invalid callback default/);
+  setCallbackBatchContext(f.host, ctx, f.seams);
+  assert.equal(await batcher.flush(), false);
+  assert.equal(f.messages.length, 0);
+  assert.equal(batcher.pendingCount(), 1);
+  assert.match(notices[0]![0], /restored to hold.*Invalid callback default/);
+  assert.equal(notices[0]![1], "error");
+
+  setCallbackBatchContext(f.host, f.ctx, f.seams);
+  saveCallbackDefault("steer", f.seams);
+  const unreadable = { ...ctx, sessionManager: { getBranch(): unknown[] { throw new Error("branch unreadable"); } } };
+  assert.throws(() => getCallbackSettings(unreadable, f.seams), /branch unreadable/);
+  setCallbackBatchContext(f.host, unreadable, f.seams);
+  assert.equal(await batcher.flush(), false, "an unreadable branch cannot enable the saved steer default");
+  assert.match(notices[1]![0], /branch unreadable/);
+  setCallbackBatchContext(f.host, f.ctx, f.seams);
+  f.write("bad again");
+  setCallbackBatchContext(f.host, { ...ctx, ui: { notify() { throw new Error("UI unavailable"); } } }, f.seams);
+  assert.equal(await batcher.flush(), false, "notification failure cannot prevent fail-closed restoration");
+});
+
+test("live mode changes cannot bypass the deferred idle-run guard", async (t) => {
+  const { host, messages } = recordingHost();
+  const batcher = createCallbackBatcher(host, { windowMs: 10_000, isAvailable: () => true });
+  t.after(() => batcher.cancel());
+  batcher.setForegroundRunning(true);
+  batcher.enqueue(event("idle"));
+  await batcher.flush();
+  batcher.enqueue(event("awaiting_run"));
+  batcher.setWhileBusy("steer");
+  batcher.setWhileBusy("hold");
+  batcher.setWhileBusy("steer");
+  assert.equal(await batcher.flush(), false);
+  assert.equal(messages.length, 1);
+});
+
+test("switching to hold during an in-flight steer retains receipts and holds later callbacks", async (t) => {
+  let finish!: () => void;
+  const { host, messages } = recordingHost();
+  const batcher = createCallbackBatcher({ sendMessage(message, options) {
+    host.sendMessage(message, options);
+    return new Promise<void>((resolve) => { finish = resolve; });
+  } }, { windowMs: 10_000, whileBusy: "steer", isAvailable: () => false });
+  t.after(() => batcher.cancel());
+  batcher.setForegroundRunning(true);
+  let receipts = 0;
+  const item = event("in_flight", { onDelivered: () => { receipts++; } });
+  batcher.enqueue(item);
+  const flush = batcher.flush();
+  batcher.setWhileBusy("hold");
+  assert.equal(batcher.enqueue(item), false);
+  batcher.enqueue(event("later"));
+  finish();
+  assert.equal(await flush, true);
+  assert.equal(receipts, 1);
+  assert.equal(await batcher.flush(), false);
+  assert.equal(messages.length, 1);
+  assert.equal(batcher.pendingCount(), 1);
+});
+
+test("default saves use only global settings and failed writes leave the target and live settings untouched", async (t) => {
+  const f = preferencesFixture(t);
+  saveCallbackDefault("steer", f.seams);
+  saveCallbackDefault("hold", f.seams);
+  assert.equal(existsSync(f.legacyPath), false, "saving must not create a legacy preferences file");
+  assert.deepEqual(getCallbackSettings({}, f.seams), { mode: "hold", source: "default" });
+  const before = readFileSync(f.path, "utf8");
+  assert.throws(() => saveCallbackDefault("bad" as never, f.seams), /Invalid callback delivery mode/);
+  assert.equal(readFileSync(f.path, "utf8"), before);
+  const batcher = getCallbackBatcher(f.host, { windowMs: 10_000 });
+  t.after(() => batcher.cancel());
+  changeCallbackSetting(f.host, f.ctx, "steer");
+  batcher.setForegroundRunning(true);
+  batcher.enqueue(event("unchanged"));
+  rmSync(f.path);
+  mkdirSync(f.path);
+  const sentinel = join(f.path, "do-not-remove");
+  writeFileSync(sentinel, "existing target");
+  assert.throws(() => saveCallbackDefault("hold", f.seams), /Cannot save callback default/);
+  assert.equal(readFileSync(sentinel, "utf8"), "existing target");
+  assert.deepEqual(readdirSync(f.seams.agentDir()), ["settings.json"], "failed save leaves no temporary or lock files");
+  assert.deepEqual(getCallbackSettings(f.ctx, f.seams), { mode: "steer", source: "session" });
+  assert.equal(await batcher.flush(), true);
+  assert.deepEqual(f.messages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+});
+
+test("removed busy-mode environment values cannot enable steering; idle delivery is unchanged", async () => {
+  const env = "PI_BETTER_CALLBACK_WHILE_BUSY";
+  const previous = process.env[env];
+  try {
+    for (const value of [undefined, "", "invalid", "STEER", " steer ", "steer"]) {
+      if (value === undefined) delete process.env[env];
+      else process.env[env] = value;
+      let idle = false;
+      const { host, messages } = recordingHost();
+      const batcher = createCallbackBatcher(host, { windowMs: 10_000, isAvailable: () => idle });
+      batcher.setForegroundRunning(true);
+      try {
+        batcher.toolStarted("foreground");
+        batcher.enqueue(event("busy"));
+        assert.equal(await batcher.flush(), false, `active tool must hold callbacks (${value})`);
+        await batcher.toolEnded("foreground");
+        assert.equal(messages.length, 0, `environment must not enable busy handoff (${value})`);
+        idle = true;
+        batcher.setAvailability(() => idle);
+        await batcher.flush();
+        assert.equal(messages.length, 1, "idle must not repeat a busy handoff");
+        batcher.enqueue(event("idle"));
+        // Reset the idle awaitingRun guard after the preceding idle follow-up.
+        idle = false;
+        batcher.setAvailability(() => idle);
+        idle = true;
+        batcher.setAvailability(() => idle);
+        await batcher.flush();
+        assert.equal(messages.length, 2);
+        assert.deepEqual(messages[1]!.options, { deliverAs: "followUp", triggerTurn: true });
+      } finally { batcher.cancel(); }
+    }
+  } finally {
+    if (previous === undefined) delete process.env[env];
+    else process.env[env] = previous;
+  }
+});
+
+test("#425 time-separated mixed completions form one steer at the last parallel/nested tool end", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let idle = false;
+  const { host, messages } = recordingHost();
+  const delivered: string[] = [];
+  const batcher = createCallbackBatcher(host, { windowMs: 25, retryMs: 50, whileBusy: "steer", isAvailable: () => idle });
+  batcher.setForegroundRunning(true);
+  try {
+    for (const id of ["parent", "parallel", "parent/1"]) {
+      batcher.toolStarted(id);
+      batcher.toolStarted(id);
+    }
+    for (const id of ["sa_first", "bg_second", "sa_third"]) {
+      const item = event(id, {
+        ...(id.startsWith("bg") ? { source: "background-task", detailTool: "bg_task_status" } as const : {}),
+        onDelivered: () => delivered.push(id),
+      });
+      assert.equal(batcher.enqueue(item), true);
+      assert.equal(batcher.enqueue(item), false);
+      t.mock.timers.tick(200);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(messages.length, 0, "debounce/retry windows must not split an active tool batch");
+    }
+    assert.equal(batcher.enqueue(event("quiet", { callback: false })), false);
+    await batcher.toolEnded("unknown");
+    await batcher.toolEnded("parallel");
+    await batcher.toolEnded("parallel");
+    await batcher.toolEnded("parent/1");
+    assert.equal(messages.length, 0, "nested and parallel ends cannot release an active parent");
+    assert.deepEqual(delivered, []);
+    await batcher.toolEnded("parent");
+    await batcher.toolEnded("parent");
+    assert.equal(messages.length, 1);
+    assert.deepEqual(messages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+    assert.equal(messages[0]!.message.customType, "background-completion-batch");
+    assert.match(messages[0]!.message.content, /^3 background completions are ready:/);
+    assert.match(messages[0]!.message.content, /bg_task_status id=bg_second/);
+    assert.match(messages[0]!.message.content, /subagent_result id="sa_first"/);
+    assert.doesNotMatch(messages[0]!.message.content, /quiet/);
+    assert.ok(utf8ByteLength(messages[0]!.message.content) <= CALLBACK_BATCH_BUDGET_BYTES);
+    assert.deepEqual(delivered, ["sa_first", "bg_second", "sa_third"]);
+    idle = true;
+    batcher.setAvailability(() => idle);
+    await batcher.flush();
+    assert.equal(messages.length, 1);
+  } finally { batcher.cancel(); }
+});
+
+test("#425 compaction and branch summary unavailability hold callbacks until an agent run or idle", async () => {
+  let idle = false;
+  const { host, messages } = recordingHost();
+  const batcher = createCallbackBatcher(host, { windowMs: 10_000, whileBusy: "steer", isAvailable: () => idle });
+  try {
+    batcher.enqueue(event("during_compaction"));
+    assert.equal(await batcher.flush(), false);
+    assert.equal(messages.length, 0, "non-idle without an active agent must not request a run");
+    batcher.setForegroundRunning(true);
+    assert.equal(await batcher.flush(), true);
+    assert.deepEqual(messages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+    batcher.setForegroundRunning(false);
+    batcher.enqueue(event("during_branch_summary"));
+    assert.equal(await batcher.flush(), false);
+    assert.equal(messages.length, 1, "agent_end must close the busy steering opportunity");
+    idle = true;
+    assert.equal(await batcher.flush(), true);
+    assert.deepEqual(messages[1]!.options, { deliverAs: "followUp", triggerTurn: true });
+  } finally { batcher.cancel(); }
+});
+
+test("#425 a busy agent with no active tool uses the accumulation window", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { host, messages } = recordingHost();
+  const batcher = createCallbackBatcher(host, { windowMs: 25, whileBusy: "steer", isAvailable: () => false });
+  batcher.setForegroundRunning(true);
+  try {
+    batcher.enqueue(event("between_tools"));
+    t.mock.timers.tick(24);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(messages.length, 0);
+    t.mock.timers.tick(1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(messages.length, 1);
+    assert.deepEqual(messages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+  } finally { batcher.cancel(); }
+});
+
+test("#425 final tool end awaits handoff and receipts even after an in-flight deferred flush", async () => {
+  let finishHandoff!: () => void;
+  let receipted = false;
+  const batcher = createCallbackBatcher({ sendMessage() {
+    return new Promise<void>((resolve) => { finishHandoff = resolve; });
+  } }, { windowMs: 10_000, whileBusy: "steer", isAvailable: () => false });
+  batcher.setForegroundRunning(true);
+  try {
+    batcher.toolStarted("tool");
+    batcher.enqueue(event("awaited", { onDelivered: () => { receipted = true; } }));
+    const deferred = batcher.flush();
+    let ended = false;
+    const boundary = batcher.toolEnded("tool").then(() => { ended = true; });
+    assert.equal(await deferred, false);
+    assert.equal(typeof finishHandoff, "function", "final end must send without waiting for a timer");
+    assert.equal(ended, false);
+    assert.equal(receipted, false);
+    finishHandoff();
+    await boundary;
+    assert.equal(ended, true);
+    assert.equal(receipted, true);
+    assert.equal(batcher.pendingCount(), 0);
+  } finally { batcher.cancel(); }
+});
+
+test("#425 default-mode tool notifications do not wait on an in-flight idle handoff", async () => {
+  let finishHandoff!: () => void;
+  const batcher = createCallbackBatcher({ sendMessage() {
+    return new Promise<void>((resolve) => { finishHandoff = resolve; });
+  } }, { windowMs: 10_000, whileBusy: "hold" });
+  batcher.enqueue(event("idle_handoff"));
+  const flush = batcher.flush();
+  try {
+    batcher.toolStarted("new_run_tool");
+    let ended = false;
+    void batcher.toolEnded("new_run_tool").then(() => { ended = true; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(ended, true, "default-mode tools cannot wait on the handoff that started their run");
+  } finally {
+    finishHandoff();
+    await flush;
+    batcher.cancel();
+  }
+});
+
+test("#425 busy steering retains send retry, receipt retry, and late suppression", async () => {
+  const { host, messages } = recordingHost();
+  let failSend = true;
+  let failReceipt = true;
+  let suppressed = false;
+  const delivered: string[] = [];
+  const suppressions: string[] = [];
+  const batcher = createCallbackBatcher({ sendMessage(message, options) {
+    if (failSend) throw new Error("handoff unavailable");
+    return host.sendMessage(message, options);
+  } }, { windowMs: 10_000, whileBusy: "steer", isAvailable: () => false });
+  batcher.setForegroundRunning(true);
+  try {
+    batcher.toolStarted("tool");
+    batcher.enqueue(event("retry", { onDelivered: () => {
+      if (failReceipt) throw new Error("receipt unavailable");
+      delivered.push("retry");
+    } }));
+    batcher.enqueue(event("cancelled", {
+      getSuppressionReason: () => suppressed ? "owner changed while busy" : undefined,
+      onSuppressed: (reason) => suppressions.push(reason),
+    }));
+    suppressed = true;
+    assert.equal(await batcher.toolEnded("tool"), false);
+    assert.equal(messages.length, 0);
+    assert.deepEqual(delivered, []);
+    assert.deepEqual(suppressions, ["owner changed while busy"]);
+    assert.equal(batcher.pendingCount(), 1);
+    failSend = false;
+    assert.equal(await batcher.flush(), false);
+    assert.equal(messages.length, 1);
+    assert.deepEqual(messages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+    assert.doesNotMatch(messages[0]!.message.content, /cancelled/);
+    failReceipt = false;
+    assert.equal(await batcher.flush(), true);
+    assert.equal(messages.length, 1, "receipt retry must not send another steer");
+    assert.deepEqual(delivered, ["retry"]);
+  } finally { batcher.cancel(); }
+});
+
+test("#425 opt-in cannot bypass unreadable availability or the idle awaitingRun guard", async () => {
+  let unreadable = true;
+  let idle = true;
+  const { host, messages } = recordingHost();
+  const batcher = createCallbackBatcher(host, { windowMs: 10_000, whileBusy: "steer", isAvailable: () => {
+    if (unreadable) throw new Error("availability unavailable");
+    return idle;
+  } });
+  batcher.setForegroundRunning(true);
+  try {
+    batcher.enqueue(event("first"));
+    assert.equal(await batcher.flush(), false);
+    assert.equal(messages.length, 0);
+    unreadable = false;
+    assert.equal(await batcher.flush(), true);
+    batcher.enqueue(event("next"));
+    batcher.setAvailability(() => idle);
+    assert.equal(await batcher.flush(), false);
+    assert.equal(messages.length, 1, "a deferred idle run is not a busy steering opportunity");
+    idle = false;
+    batcher.setAvailability(() => idle);
+    assert.equal(await batcher.flush(), true);
+    assert.equal(messages.length, 2);
+    assert.deepEqual(messages[1]!.options, { deliverAs: "steer", triggerTurn: true });
+  } finally { batcher.cancel(); }
+});
+
+test("#425 bounded busy overflow is unreceipted and waits through the next active tool", async () => {
+  const { host, messages } = recordingHost();
+  const delivered: string[] = [];
+  const batcher = createCallbackBatcher(host, { windowMs: 10_000, maxBytes: 700, whileBusy: "steer", isAvailable: () => false });
+  batcher.setForegroundRunning(true);
+  try {
+    batcher.toolStarted("first_tool");
+    for (const id of ["first", "overflow", "last"]) {
+      batcher.enqueue(event(id, { label: "x".repeat(160), onDelivered: () => delivered.push(id) }));
+    }
+    await batcher.toolEnded("first_tool");
+    assert.equal(messages.length, 1);
+    assert.match(messages[0]!.message.content, /not receipted; still queued/);
+    assert.equal(batcher.pendingCount(), 3 - delivered.length);
+    assert.ok(batcher.pendingCount() > 0);
+    batcher.toolStarted("next_tool");
+    assert.equal(await batcher.flush(), false);
+    assert.equal(messages.length, 1);
+    await batcher.toolEnded("next_tool");
+    while (batcher.pendingCount()) await batcher.flush();
+    assert.deepEqual(delivered, ["first", "overflow", "last"]);
+    for (const { message, options } of messages) {
+      assert.ok(utf8ByteLength(message.content) <= 700);
+      assert.deepEqual(options, { deliverAs: "steer", triggerTurn: true });
+    }
+  } finally { batcher.cancel(); }
+});
+
+test("#425 both vendored copies share tool IDs across distinct wrappers and host refresh", async () => {
+  const subagents = await import("../pi-better-subagents/shared-callback-batcher.ts");
+  const background = await import("../pi-better-background-tasks/src/shared-callback-batcher.ts");
+  const { host, messages } = recordingHost();
+  const sessionManager = { getBranch: () => [{ type: "custom", customType: CALLBACK_SETTINGS_ENTRY, data: { version: 1, mode: "steer" } }] };
+  const ctx = { isIdle: () => false, sessionManager };
+  const first = getCallbackBatcher(host, { windowMs: 10_000, whileBusy: "steer" });
+  first.setForegroundRunning(true);
+  setCallbackBatchContext(host, ctx);
+  const subagentHost = { ...host, events: {} };
+  const backgroundHost = { ...host, events: {} };
+  subagents.setCallbackBatchContext(subagentHost, ctx);
+  background.setCallbackBatchContext(backgroundHost, ctx);
+  const second = subagents.getCallbackBatcher(subagentHost);
+  const third = background.getCallbackBatcher(backgroundHost);
+  assert.equal(second, first);
+  assert.equal(third, first);
+  try {
+    second.toolStarted("shared_tool");
+    third.toolStarted("shared_tool");
+    first.enqueue(event("shared_completion"));
+    const refreshed = { ...host, events: {} };
+    background.setCallbackBatchContext(refreshed, ctx);
+    assert.equal(await first.flush(), false, "context refresh retains the active Set");
+    await background.getCallbackBatcher(refreshed).toolEnded("shared_tool");
+    await second.toolEnded("shared_tool");
+    assert.equal(messages.length, 1, "duplicate ends from both consumers release one batch");
+    assert.deepEqual(messages[0]!.options, { deliverAs: "steer", triggerTurn: true });
+  } finally { first.cancel(); }
+});
+
+test("#425 shutdown cancels busy steering and clears tools but preserves handoff receipts on resume", async () => {
+  const { host, messages } = recordingHost();
+  let writable = false;
+  let receipts = 0;
+  const item = event("delivered", { onDelivered: () => {
+    if (!writable) throw new Error("receipt unavailable");
+    receipts++;
+  } });
+  const batcher = createCallbackBatcher(host, { windowMs: 10_000, whileBusy: "steer", isAvailable: () => false });
+  batcher.setForegroundRunning(true);
+  try {
+    batcher.enqueue(item);
+    assert.equal(await batcher.flush(), false);
+    assert.equal(messages.length, 1);
+    batcher.toolStarted("abandoned_tool");
+    batcher.enqueue(event("abandoned"));
+    batcher.cancel();
+    batcher.enqueue(event("late_old_context"));
+    assert.equal(await batcher.flush(), false);
+    assert.equal(messages.length, 1, "a shutdown cannot turn unavailability into busy steering");
+    batcher.cancel();
+    batcher.setAvailability(() => false);
+    batcher.setForegroundRunning(true);
+    writable = true;
+    batcher.enqueue(item);
+    batcher.enqueue(event("resumed"));
+    assert.equal(await batcher.flush(), true, "abandoned tool IDs cannot strand resumed work");
+    assert.equal(receipts, 1);
+    assert.equal(messages.length, 2);
+    assert.match(messages[1]!.message.content, /id=resumed/);
+    assert.doesNotMatch(messages[1]!.message.content, /id=delivered|abandoned|late_old_context/);
+  } finally { batcher.cancel(); }
+});
+
+test("#425 opt-in leaves urgent health delivery on its immediate follow-up path", async () => {
+  const { host, messages } = recordingHost();
+  const batcher = createCallbackBatcher(host, { windowMs: 10_000, whileBusy: "steer", isAvailable: () => false });
+  batcher.setForegroundRunning(true);
+  try {
+    batcher.toolStarted("tool");
+    batcher.enqueue(event("ordinary"));
+    assert.equal(await batcher.deliverUrgent({ source: "subagent", id: "health", label: "worker",
+      status: "orphaned", customType: "subagent-health", content: "Needs attention" }), true);
+    assert.equal(messages.length, 1);
+    assert.deepEqual(messages[0]!.options, { deliverAs: "followUp", triggerTurn: true });
+    assert.equal(batcher.pendingCount(), 1);
+    await batcher.toolEnded("tool");
+    assert.equal(messages.length, 2);
+    assert.deepEqual(messages[1]!.options, { deliverAs: "steer", triggerTurn: true });
+  } finally { batcher.cancel(); }
+});
+
 test("successful handoffs retry failed receipt hooks without sending again", async () => {
   const { host, messages } = recordingHost();
   const batcher = createCallbackBatcher(host, { windowMs: 10000 });
@@ -69,6 +973,47 @@ test("successful handoffs retry failed receipt hooks without sending again", asy
   assert.equal(receipts, 2, "the urgent receipt is persisted after storage recovers");
   assert.equal(messages.length, 2);
   batcher.cancel();
+});
+
+test("one ordinary completion per run id, even when the status snapshot changes before delivery (#624)", async () => {
+  const { host, messages } = recordingHost();
+  const delivered: string[] = [];
+  const batcher = createCallbackBatcher(host, { windowMs: 25, retryMs: 50 });
+
+  // The status is a snapshot of the enqueue moment (failure notes, observation gaps).
+  assert.equal(batcher.enqueue(event("sa_once", { status: "completed", onDelivered: () => delivered.push("first") })), true);
+  assert.equal(
+    batcher.enqueue(event("sa_once", { status: "completed; observation incomplete", onDelivered: () => delivered.push("second") })),
+    false,
+    "the same run id cannot be queued twice",
+  );
+  assert.equal(batcher.pendingCount(), 1);
+
+  assert.equal(await batcher.flush(), true);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]!.message.content.match(/id=sa_once \|/g)?.length, 1);
+  assert.match(messages[0]!.message.content, /^1 background completion is ready:/);
+  assert.deepEqual(delivered, ["first"]);
+
+  // A delivered run id stays receipted for every later status wording.
+  batcher.enqueue(event("sa_once", { status: "completed; action required" }));
+  assert.equal(await batcher.flush(), true);
+  assert.equal(messages.length, 1, "a delivered completion is never restated");
+});
+
+test("urgent notifications keep their transition in the identity key", async () => {
+  const { host, messages } = recordingHost();
+  const batcher = createCallbackBatcher(host, { windowMs: 25, retryMs: 50 });
+  const urgent = (status: string) => ({
+    source: "subagent" as const, id: "sa_states", label: "worker", status,
+    customType: "subagent-health", content: `${status} transition`,
+  });
+
+  assert.equal(await batcher.deliverUrgent(urgent("orphaned")), true);
+  assert.equal(await batcher.deliverUrgent(urgent("lost")), true);
+  assert.equal(messages.length, 2, "distinct transitions of one run are distinct notifications");
+  assert.equal(await batcher.deliverUrgent(urgent("orphaned")), true);
+  assert.equal(messages.length, 2, "a repeated transition is receipted, not re-sent");
 });
 
 test("coalesces callback-enabled completions in stable enqueue order", async () => {
@@ -112,6 +1057,166 @@ test("debounces a single completion and flushes it after the bounded window", as
   assert.equal(messages.length, 1);
   assert.match(messages[0]!.message.content, /^1 background completion is ready:/);
   assert.deepEqual(delivered, ["sa_single"]);
+});
+
+test("busy completions wait for availability and aggregate across debounce windows (#409)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let idle = false;
+  const { host, messages } = recordingHost();
+  const delivered: string[] = [];
+  const batcher = createCallbackBatcher(host, { windowMs: 25, isAvailable: () => idle });
+  try {
+    for (const id of ["sa_first", "sa_second", "sa_third"]) {
+      batcher.enqueue(event(id, { onDelivered: () => delivered.push(id) }));
+      t.mock.timers.tick(100);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    assert.equal(await batcher.flush(), false, "explicit flush cannot bypass foreground availability");
+    assert.equal(messages.length, 0);
+    assert.deepEqual(delivered, []);
+    assert.equal(batcher.pendingCount(), 3);
+
+    idle = true;
+    batcher.setAvailability(() => idle);
+    assert.equal(messages.length, 0, "availability notification must not start a reentrant model run");
+    t.mock.timers.tick(25);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(messages.length, 1);
+    assert.match(messages[0]!.message.content, /^3 background completions are ready:/);
+    assert.deepEqual(delivered, ["sa_first", "sa_second", "sa_third"]);
+    assert.equal(batcher.pendingCount(), 0);
+  } finally { batcher.cancel(); }
+});
+
+test("arrivals and overflow during a completion-driven run wait for the next availability (#409)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let idle = false;
+  const messages: string[] = [];
+  const delivered: string[] = [];
+  const batcher = createCallbackBatcher({ sendMessage(message) {
+    messages.push(message.content);
+    idle = false;
+  } }, { windowMs: 25, maxBytes: 700, isAvailable: () => idle });
+  try {
+    for (const id of ["sa_a", "sa_b", "sa_c", "sa_d"]) {
+      batcher.enqueue(event(id, { label: "x".repeat(160), onDelivered: () => delivered.push(id) }));
+    }
+    idle = true;
+    batcher.setAvailability(() => idle);
+    t.mock.timers.tick(25);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(messages.length, 1);
+    assert.ok(batcher.pendingCount() > 0, "bounded overflow stays queued");
+    batcher.enqueue(event("sa_during_run"));
+    t.mock.timers.tick(1000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(messages.length, 1, "neither overflow nor concurrent arrivals preload future turns");
+    while (batcher.pendingCount() > 0) {
+      const before: number = messages.length;
+      idle = true;
+      batcher.setAvailability(() => idle);
+      t.mock.timers.tick(25);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(messages.length, before + 1);
+    }
+    assert.equal(new Set(delivered).size, 4);
+    assert.equal(delivered.length, 4);
+    assert.equal(messages.filter((message) => message.includes("id=sa_during_run |")).length, 1);
+  } finally { batcher.cancel(); }
+});
+
+test("availability errors defer sends and suppression is rechecked after the busy run (#409)", async () => {
+  const { host, messages } = recordingHost();
+  let unreadable = true;
+  let cancelled = false;
+  const suppressed: string[] = [];
+  const batcher = createCallbackBatcher(host, { windowMs: 10_000, isAvailable: () => {
+    if (unreadable) throw new Error("session availability unavailable");
+    return true;
+  } });
+  try {
+    batcher.enqueue(event("sa_cancelled", {
+      getSuppressionReason: () => cancelled ? "cancelled while foreground was busy" : undefined,
+      onSuppressed: (reason) => suppressed.push(reason),
+    }));
+    batcher.enqueue(event("sa_remaining"));
+    assert.equal(await batcher.flush(), false);
+    assert.equal(messages.length, 0);
+    cancelled = true;
+    unreadable = false;
+    assert.equal(await batcher.flush(), true);
+    assert.equal(messages.length, 1);
+    assert.doesNotMatch(messages[0]!.message.content, /sa_cancelled/);
+    assert.deepEqual(suppressed, ["cancelled while foreground was busy"]);
+  } finally { batcher.cancel(); }
+});
+
+test("a foreground run starting inside the debounce window prevents the scheduled handoff (#409)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let idle = true;
+  const { host, messages } = recordingHost();
+  const batcher = createCallbackBatcher(host, { windowMs: 25, isAvailable: () => idle });
+  try {
+    batcher.enqueue(event("sa_before_foreground"));
+    idle = false;
+    t.mock.timers.tick(25);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(messages.length, 0);
+    assert.equal(batcher.pendingCount(), 1);
+    idle = true;
+    batcher.setAvailability(() => idle);
+    t.mock.timers.tick(25);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(messages.length, 1);
+    assert.equal(batcher.pendingCount(), 0);
+  } finally { batcher.cancel(); }
+});
+
+test("a deferred model run permits only one handoff even while Pi still reports idle (#409)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let idle = true;
+  const { host, messages } = recordingHost();
+  const batcher = createCallbackBatcher(host, { windowMs: 0, retryMs: 10, maxBytes: 700, isAvailable: () => idle });
+  try {
+    for (const id of ["sa_first", "sa_overflow", "sa_last"]) {
+      batcher.enqueue(event(id, { label: "x".repeat(160) }));
+    }
+    await batcher.flush();
+    assert.equal(messages.length, 1);
+    assert.ok(batcher.pendingCount() > 0);
+    batcher.enqueue(event("sa_concurrent"));
+    // Another extension's settled handler can refresh the idle predicate while
+    // Pi is still deferring the first model run.
+    batcher.setAvailability(() => idle);
+    t.mock.timers.tick(100);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(messages.length, 1, "overflow and arrivals cannot create additional deferred runs");
+    idle = false;
+    batcher.setAvailability(() => idle);
+    idle = true;
+    batcher.setAvailability(() => idle);
+    assert.equal(await batcher.flush(), true);
+    assert.equal(messages.length, 2, "a genuine busy-to-idle transition permits the next handoff");
+  } finally { batcher.cancel(); }
+});
+
+test("pending completions recover when availability returns without a lifecycle event (#409)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let idle = false;
+  const { host, messages } = recordingHost();
+  const batcher = createCallbackBatcher(host, { windowMs: 25, retryMs: 100, isAvailable: () => idle });
+  try {
+    batcher.enqueue(event("sa_during_compaction"));
+    t.mock.timers.tick(25);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(messages.length, 0);
+    idle = true;
+    // Manual compaction can restore idle without emitting agent_settled.
+    t.mock.timers.tick(100);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(messages.length, 1);
+    assert.equal(batcher.pendingCount(), 0);
+  } finally { batcher.cancel(); }
 });
 
 test("bounds event text and excludes caller-supplied result and log payloads", () => {

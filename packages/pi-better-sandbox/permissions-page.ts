@@ -1,14 +1,16 @@
+import { settingsHeight, settingsViewport } from "./shared-harness-menu.ts";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 
-import { defaultSandboxPermissions, describeLoosening, type CredentialAccess, type FileAccess, type SandboxPermissionProfile as PermissionProfile, type SandboxPermissionSettings as PermissionSettings } from "./permissions.ts";
+import { defaultSandboxPermissions, type CredentialAccess, type FileAccess, type SandboxPermissionProfile as PermissionProfile, type SandboxPermissionSettings as PermissionSettings } from "./permissions.ts";
 export type { PermissionProfile, PermissionSettings };
 
 export interface PermissionPageHandlers {
     getConfig(): PermissionSettings;
+    toolLoading?(): { main: { name: string; provider: string }[]; subagents?: { name: string; provider: string }[] };
     change(settings: PermissionSettings): void | Promise<void>;
     save(settings: PermissionSettings): void | Promise<void>;
-    /** What saving `settings` would loosen versus the saved defaults; non-empty requires a confirming second Enter. */
+    /** What saving `settings` would loosen versus the saved defaults. Reported after the save. */
     loosening?(settings: PermissionSettings): string[];
 }
 
@@ -19,17 +21,24 @@ const rows = [
     { label: "Project files", key: "projectFiles" },
     { label: "Outside project", key: "outsideProject" },
     { label: "Stored credentials", key: "storedCredentials" },
-    { label: "Run commands & applications", key: "commands" },
+    { label: "Run applications", key: "commands" },
+    { label: "Shell scripts", key: "shell" },
+    { label: "Command time limit", key: "commandTimeoutSeconds" },
     { label: "Network access", key: "network" },
+    { label: "Process access", key: "processAccess" },
 ] as const;
 const fileValues: readonly FileAccess[] = ["off", "read", "write", "read-write"];
 const credentialValues: readonly CredentialAccess[] = ["off", "read", "read-write"];
 const FILE_LABELS: Record<FileAccess, string> = { off: "Off", read: "Read", write: "Write", "read-write": "Write & delete" };
-const CREDENTIAL_LABELS: Record<CredentialAccess, string> = { off: "Off", read: "Read", "read-write": "Read / write" };
-const FIXED_CREDENTIALS = "Outside project = Write always hides credential files; change Outside project to edit this row.";
+const TIMEOUT_VALUES = [60, 300, 600, 1800, null] as const;
+
+function timeoutLabel(seconds: number | null | undefined): string {
+    if (seconds == null) return "No limit";
+    return seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds}s`;
+}
 
 /** The context line for the highlighted cell, or undefined. */
-function cellHint(key: string, profile: PermissionProfile | undefined): string | undefined {
+function cellHint(key: string, profile: PermissionProfile | undefined, column?: string): string | undefined {
     if (key === "projectFiles" || key === "outsideProject") {
         const level = profile?.[key];
         const where = key === "projectFiles" ? "in the project" : "outside the project";
@@ -37,13 +46,20 @@ function cellHint(key: string, profile: PermissionProfile | undefined): string |
             ? `Write: git and rename-based saves fail ${where} except in worktree folders; set Write & delete if needed.`
             : "Always deletable: temp, hidden ~/.directories and worktree folders (.worktrees/, *-worktrees/).";
     }
-    if (key === "storedCredentials" && profile?.outsideProject === "write") return FIXED_CREDENTIALS;
+    if (key === "storedCredentials") return "Known credential files follow this row independently of Outside project.";
+    if (key === "commands") return "Run applications is the master switch for command execution, including Shell scripts.";
+    if (key === "shell") return "Shell scripts run inside the sandbox. Requires Run applications.";
+    if (key === "commandTimeoutSeconds") return "Commands stop after this long. No limit lets them run until they finish.";
+    if (key === "processAccess") return column === "background"
+        ? "Task status diagnostics: gated by this row when Background tasks is On. Unavailable under Main confinement."
+        : "Fixed process reads and macOS ps identity. This setting applies while the profile is On. No process control.";
     return undefined;
 }
-const columns = ["main", "subagents"] as const;
+const columns = ["main", "subagents", "background"] as const;
 
 function snapshot(settings: PermissionSettings): PermissionSettings {
-    return { main: { ...settings.main }, subagents: { ...settings.subagents } };
+    return { main: { ...settings.main }, subagents: { ...settings.subagents }, background: { ...settings.background }, subagentTools: {
+        applyPatch: settings.subagentTools.applyPatch, trusted: settings.subagentTools.trusted.map((tool) => ({ ...tool })) } };
 }
 
 function errorText(error: unknown): string {
@@ -56,14 +72,37 @@ function cell(text: string, width: number): string {
     return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
 }
 
-/** A flat, keyboard-driven view; handlers own the effective policy and persistence. */
+/** Keyboard-driven resource permissions and tool inventory. */
 export function createPermissionsPage(
     theme: Theme,
     handlers: PermissionPageHandlers,
     requestRender: () => void,
     close: () => void,
+    terminalRows = () => process.stdout.rows ?? 32,
 ): Component {
     let settings: PermissionSettings | undefined;
+    let section: "permissions" | "loading" = "permissions";
+    let loadingRows: string[] = [];
+    let loadingOffset = 0;
+    const height = () => settingsHeight(terminalRows());
+    const loadingWindow = () => Math.max(1, height() - 5);
+    function readLoading(): string[] {
+        try {
+            const inventory = handlers.toolLoading?.();
+            const entries = (tools: { name: string; provider: string }[]) =>
+                tools.map(tool => `  ${tool.name}  ·  ${tool.provider}`);
+            return [
+                "Ordinary subagent defaults",
+                ...(inventory?.subagents === undefined ? ["  Subagents extension unavailable"]
+                    : inventory.subagents.length ? entries(inventory.subagents) : ["  No default tools selected"]),
+                "", "Local Background tasks run commands through the Background adapter.",
+                "", "Active Main tools",
+                ...(inventory ? entries(inventory.main) : ["  Tool inventory unavailable"]),
+            ];
+        } catch (error) {
+            return [`Tool inventory unavailable: ${errorText(error)}`];
+        }
+    }
     let message = "";
     let isError = false;
     try {
@@ -75,8 +114,6 @@ export function createPermissionsPage(
     let row = 0;
     let column = 0;
     let busy = false;
-    let pendingConfirmation: string | undefined;
-    let pendingChange: string | undefined;
 
     function report(error: unknown): void {
         message = errorText(error);
@@ -85,37 +122,35 @@ export function createPermissionsPage(
     }
 
     async function change(): Promise<void> {
-        if (!settings || busy || row === rows.length) return;
+        if (!settings || busy) return;
+        const next = snapshot(settings);
         const key = rows[row]!.key;
         const profile = columns[column]!;
         if (key !== "enabled" && !settings[profile].enabled) return;
-        const next = snapshot(settings);
+        // Shell scripts and the time limit only apply while Run applications is On.
+        if ((key === "shell" || key === "commandTimeoutSeconds") && !settings[profile].commands) return;
         if (key === "enabled" || key === "commands" || key === "network") {
             next[profile][key] = !next[profile][key];
+        } else if (key === "shell") {
+            next[profile].shell = next[profile].shell === false;
+        } else if (key === "commandTimeoutSeconds") {
+            const current = next[profile].commandTimeoutSeconds ?? null;
+            const index = TIMEOUT_VALUES.findIndex((value) => value === current);
+            next[profile].commandTimeoutSeconds = TIMEOUT_VALUES[(index + 1) % TIMEOUT_VALUES.length]!;
+        } else if (key === "processAccess") {
+            next[profile][key] = next[profile][key] === "off" ? "read" : "off";
         } else if (key === "storedCredentials") {
-            if (next[profile].outsideProject === "write") {
-                message = FIXED_CREDENTIALS;
-                isError = false;
-                requestRender();
-                return;
-            }
             const current = next[profile][key];
             next[profile][key] = credentialValues[(credentialValues.indexOf(current) + 1) % credentialValues.length]!;
         } else {
             const current = next[profile][key];
             next[profile][key] = fileValues[(fileValues.indexOf(current) + 1) % fileValues.length]!;
         }
-        // A looser value is applied only on a second Space, like a looser Save.
-        const loosened = describeLoosening(settings, next);
-        const nextKey = JSON.stringify(next);
-        if (loosened.length && pendingChange !== nextKey) {
-            pendingChange = nextKey;
-            message = `Looser (${loosened.join("; ")}). Press Space again to apply.`;
-            isError = false;
-            requestRender();
-            return;
-        }
-        pendingChange = undefined;
+        return apply(next);
+    }
+
+    async function apply(next: PermissionSettings): Promise<void> {
+        if (!settings) return;
         busy = true;
         try {
             await handlers.change(snapshot(next));
@@ -139,19 +174,10 @@ export function createPermissionsPage(
             report(error);
             return;
         }
-        const key = JSON.stringify(settings);
-        if (loosened.length && pendingConfirmation !== key) {
-            pendingConfirmation = key;
-            message = `Looser defaults (${loosened.join("; ")}). Press Enter again to save.`;
-            isError = false;
-            requestRender();
-            return;
-        }
-        pendingConfirmation = undefined;
         busy = true;
         try {
             await handlers.save(snapshot(settings));
-            message = "Defaults saved.";
+            message = loosened.length ? `Defaults saved. Looser: ${loosened.join("; ")}.` : "Defaults saved.";
             isError = false;
             requestRender();
         } catch (error) {
@@ -164,72 +190,106 @@ export function createPermissionsPage(
     return {
         invalidate() {},
         handleInput(data: string) {
-            if (!matchesKey(data, Key.enter)) pendingConfirmation = undefined;
-            if (!matchesKey(data, Key.space)) pendingChange = undefined;
             if (matchesKey(data, Key.escape)) {
                 close();
+            } else if (matchesKey(data, Key.tab) || matchesKey(data, Key.shift("tab"))) {
+                section = section === "permissions" ? "loading" : "permissions";
+                if (section === "loading") {
+                    loadingRows = readLoading();
+                    loadingOffset = 0;
+                }
+                requestRender();
+            } else if (section === "loading") {
+                if (matchesKey(data, Key.up)) loadingOffset = Math.max(0, loadingOffset - 1);
+                else if (matchesKey(data, Key.down)) loadingOffset = Math.min(Math.max(0, loadingRows.length - loadingWindow()), loadingOffset + 1);
+                else return;
+                requestRender();
             } else if (matchesKey(data, Key.up)) {
                 row = Math.max(0, row - 1);
                 requestRender();
             } else if (matchesKey(data, Key.down)) {
-                row = Math.min(rows.length, row + 1);
+                row = Math.min(rows.length - 1, row + 1);
                 requestRender();
             } else if (matchesKey(data, Key.left)) {
-                column = 0;
+                column = Math.max(0, column - 1);
                 requestRender();
             } else if (matchesKey(data, Key.right)) {
-                column = 1;
+                column = Math.min(columns.length - 1, column + 1);
                 requestRender();
             } else if (matchesKey(data, Key.space)) {
                 void change();
-            } else if (matchesKey(data, Key.enter) && row === rows.length) {
+            } else if (matchesKey(data, "ctrl+s")) {
                 void save();
             }
         },
         render(width: number): string[] {
             const w = Math.max(0, Math.floor(width));
+            const activeTitle = section === "loading" ? "Tool loading" : "Use permissions";
+            const tabs = ["Tool loading", "Use permissions"]
+                .map(title => title === activeTitle ? theme.inverse(` ${title} `) : ` ${title} `).join("  ");
+            const heading = truncateToWidth((visibleWidth(tabs) <= w ? tabs : theme.inverse(activeTitle)) + "   Tab switch", w, "");
+            if (section === "loading") {
+                const start = Math.min(loadingOffset, Math.max(0, loadingRows.length - loadingWindow()));
+                return settingsViewport(height(), [heading, ""], loadingRows.slice(start, start + loadingWindow()), 0, 1,
+                    ["", "Role, tool list and exclusions determine each worker's tools.", "↑↓ Scroll · Tab Use permissions · Esc Back"]).map(text => truncateToWidth(text, w, ""));
+            }
             const prefix = w >= 20 ? 2 : 0;
             const gap = w >= 8 ? 1 : 0;
-            const minimumCell = Math.max(1, Math.min(10, Math.floor((w - prefix - gap) / 3)));
-            const labelWidth = Math.min(28, Math.max(0, w - prefix - gap - 2 * minimumCell));
+            const minimumCell = Math.max(1, Math.min(16, Math.floor((w - prefix - gap) / 4)));
+            const labelWidth = Math.min(28, Math.max(0, w - prefix - gap - columns.length * minimumCell));
             const available = Math.max(0, w - prefix - labelWidth - gap);
-            const mainWidth = Math.ceil(available / 2);
-            const subWidth = available - mainWidth;
-            const line = (label: string, main: string, sub: string, selected: boolean, dimMain = false, dimSub = false) => {
+            const widths = columns.map((_profile, index) => Math.floor(available / columns.length) +
+                (index < available % columns.length ? 1 : 0));
+            const highlight = (text: string, selected: boolean): string => selected
+                ? theme.bg("selectedBg", theme.bold(cell(text, w))) : text;
+            const line = (label: string, values: readonly string[], selected: boolean, dim: readonly boolean[] = []) => {
                 const marker = prefix ? (selected ? "> " : "  ") : "";
                 const labelPart = cell(label, labelWidth);
-                const mainPart = cell(main, mainWidth);
-                const subPart = cell(sub, subWidth);
-                return theme.fg(selected ? "accent" : "text", marker + labelPart) + " ".repeat(gap) +
-                    theme.fg(dimMain ? "dim" : selected && column === 0 ? "accent" : "text", mainPart) +
-                    theme.fg(dimSub ? "dim" : selected && column === 1 ? "accent" : "text", subPart);
+                const cells = values.map((value, index) => {
+                    const part = theme.fg(dim[index] ? "dim" : "text", cell(value, widths[index]!));
+                    return selected && column === index ? theme.inverse(part) : part;
+                });
+                return highlight(theme.fg(selected ? "accent" : "text", marker + labelPart) + " ".repeat(gap) +
+                    cells.join(""), selected);
             };
-            const output = [line("Sandbox permissions", "Main", "Subagents", false), ""];
+            const header = [heading, "", line("Sandbox permissions", ["Main", "Subagents", "Background tasks"], false), ""];
+            const body: string[] = [];
+            let selected = 0;
             for (let i = 0; i < rows.length; i++) {
                 const entry = rows[i]!;
                 const value = (profile: PermissionProfile): string => {
                     if (entry.key !== "enabled" && !profile.enabled) return "-";
-                    if (entry.key === "storedCredentials") {
-                        return profile.outsideProject === "write" ? "Off (fixed)" : CREDENTIAL_LABELS[profile.storedCredentials];
+                    if (entry.key === "enabled") return profile.enabled ? "On" : "Off";
+                    if (entry.key === "commands") return profile.commands ? "On" : "Off";
+                    if (entry.key === "shell") return !profile.commands ? "-" : profile.shell === false ? "Off" : "On";
+                    if (entry.key === "commandTimeoutSeconds") {
+                        if (!profile.commands) return "-";
+                        return timeoutLabel(profile.commandTimeoutSeconds);
                     }
-                    const current = profile[entry.key];
-                    return typeof current === "boolean" ? (current ? "On" : "Off") : FILE_LABELS[current];
+                    if (entry.key === "network") return profile.network ? "On" : "Off";
+                    if (entry.key === "processAccess") return profile.processAccess === "read" ? "Read" : "Off";
+                    return FILE_LABELS[profile[entry.key]];
                 };
-                output.push(line(entry.label, settings ? value(settings.main) : "-", settings ? value(settings.subagents) : "-",
-                    row === i, !settings || (i > 0 && !settings.main.enabled), !settings || (i > 0 && !settings.subagents.enabled)));
-                if (i === 0) output.push("");
+                if (i === row) selected = body.length;
+                body.push(line(entry.label, columns.map((profile) => settings ? value(settings[profile]) : "-"),
+                    row === i, columns.map((profile) => !settings || (i > 0 && !settings[profile].enabled) ||
+                        ((entry.key === "shell" || entry.key === "commandTimeoutSeconds") && !settings[profile].commands))));
+                if (i === 0) body.push("");
             }
-            output.push("", line("Save as defaults", "", "", row === rows.length));
-            const selected = row < rows.length ? rows[row]!.key : undefined;
-            const contextual = selected && settings ? cellHint(selected, settings[columns[column]!]) : undefined;
+            const output = [""];
+            const contextual = settings ? cellHint(rows[row]!.key, settings[columns[column]!], columns[column]) : undefined;
             for (const hint of [
-                "↑↓ Select row · ←→ Select column · Space Change · Enter Save · Esc Back",
-                "Changes apply to new launches. Background tasks follow their launcher.",
+                "↑↓ Select · ←→ Column · Space Toggle · ctrl+s Save default · Esc Back",
+                "Changes apply to new launches.",
                 "Stored credentials: known files only; excludes OS vaults and environment tokens.",
                 ...(contextual ? [contextual] : []),
             ]) output.push(theme.fg("dim", truncateToWidth(hint, w, "")));
-            if (message) output.push(theme.fg(isError ? "error" : "muted", truncateToWidth(message.replace(/[\r\n]+/g, " "), w, "")));
-            return output;
+            if (message) {
+                const clean = message.replace(/[\r\n]+/g, " ");
+                const messages = visibleWidth(clean) > w && clean.includes(". ") ? clean.split(/(?<=\. )/) : [clean];
+                for (const text of messages) output.push(theme.fg(isError ? "error" : "muted", truncateToWidth(text, w, "")));
+            }
+            return settingsViewport(height(), header, body, selected, selected + 1, output);
         },
     };
 }
@@ -237,5 +297,5 @@ export function createPermissionsPage(
 export async function openPermissionsPage(ctx: ExtensionContext, handlers: PermissionPageHandlers): Promise<void> {
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
     await ctx.ui.custom<null>((tui, theme, _keybindings, done) =>
-        createPermissionsPage(theme, handlers, () => tui.requestRender(), () => done(null)));
+        createPermissionsPage(theme, handlers, () => tui.requestRender(), () => done(null), () => tui.terminal?.rows ?? 32));
 }

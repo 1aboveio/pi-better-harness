@@ -4,8 +4,8 @@
  * `spawnSubagentRun`. This module does not grant tools, sandbox modes, or
  * extensions, and it does not read task prose for model choices.
  */
-import { describeDefaultLaunchCapabilities, LEGACY_CAPABILITY_CONTROLS, type LaunchEnricher, type LaunchEnrichment } from "./agent-inspection.ts";
-import { resolveSelection, type EffectiveDefinition } from "./catalog-resolver.ts";
+import { describeDefaultLaunchCapabilities, formatModelEffort, LEGACY_CAPABILITY_CONTROLS, type LaunchEnricher, type LaunchEnrichment } from "./agent-inspection.ts";
+import { inspectCatalog, resolveSelection, type EffectiveDefinition } from "./catalog-resolver.ts";
 import { defaultUserRoot, loadCatalog, type CatalogSnapshot } from "./catalog-store.ts";
 import { loadConfig, type SubagentConfig } from "./config.ts";
 import {
@@ -22,7 +22,10 @@ import {
 import { allocateCatalogLabel } from "./catalog-identity.ts";
 import { resolveRoleAssignment, type RoleAssignment } from "./role-assignment.ts";
 import { configureTierPolicy, DEFAULT_TIER_POLICY, type TierPolicy, type TierSpec } from "./tier-policy.ts";
-import type { Diagnostic, ThinkingLevel } from "./catalog-schema.ts";
+import { canonicalAgentId, canonicalRoleId, shortRoleName, type Diagnostic, type ThinkingLevel } from "./catalog-schema.ts";
+import { withAgentSessionSettings, type AgentSessionOverrides } from "./agent-session-settings.ts";
+import { currentSandboxPermissions } from "./permission-policy.ts";
+import { openSharedCatalog } from "./shared-catalog.ts";
 
 export interface CatalogHost {
     cwd: string;
@@ -38,6 +41,9 @@ export interface CatalogHost {
     select?: (title: string, options: string[]) => Promise<string | undefined>;
     /** Passed through only when the caller already has a registry root. Omitted in production. */
     registryDir?: string;
+    sessionSettings?: AgentSessionOverrides;
+    /** Live UI edits; read once when admitting a launch snapshot. */
+    getSessionSettings?: () => AgentSessionOverrides;
 }
 
 export interface CatalogJobFields {
@@ -80,6 +86,8 @@ export interface CatalogRunRecord {
         model: { value: string | null; source: string; explicit: boolean };
         effort: { value: string | null; source: string; explicit: boolean };
         tier: { value: string | null; source: string; explicit: boolean };
+        /** Absent exposure is discovery; [] is none; paths are exactly those skills. */
+        skills: { value: string[] | null; source: string; explicit: boolean };
     };
     modelSelection: ModelSelection;
     effortSelection: EffortSelection;
@@ -142,22 +150,43 @@ export function noteCatalogHost(next: CatalogHost): void {
         foregroundModel: "foregroundModel" in next ? next.foregroundModel : previous?.foregroundModel,
         configuredDefaultModel: "configuredDefaultModel" in next ? next.configuredDefaultModel : previous?.configuredDefaultModel,
         tiers: "tiers" in next ? next.tiers : previous?.tiers,
+        sessionSettings: next.sessionSettings,
+        getSessionSettings: next.getSessionSettings,
     };
 }
 
 export function loadLaunchSnapshot(host: CatalogHost): CatalogSnapshot {
-    return loadCatalog({
+    return withAgentSessionSettings(loadCatalog({
         cwd: host.cwd,
         projectTrusted: host.projectTrusted,
         userRoot: host.userRoot ?? defaultUserRoot(),
         bundledRoot: host.bundledRoot,
         projectConfigDirName: host.projectConfigDirName,
-    });
+    }), host.getSessionSettings?.() ?? host.sessionSettings);
 }
 
-export function createLaunchEnricher(): LaunchEnricher {
+/** Admit once per launch/batch; callers retain this frozen value for every job. */
+export async function loadSharedLaunchSnapshot(host: CatalogHost): Promise<CatalogSnapshot> {
+    const remote = await openSharedCatalog(host.cwd, host.userRoot, "catalog-launch", host.projectTrusted);
+    try { return await remote.get(host.getSessionSettings?.() ?? host.sessionSettings); }
+    finally { remote.close(); }
+}
+
+export async function readConsoleCatalog(host: CatalogHost) {
+    const remote = await openSharedCatalog(host.cwd,host.userRoot,"console",host.projectTrusted,undefined,undefined,true);
+    try {
+        const snapshot = await remote.get(host.getSessionSettings?.() ?? host.sessionSettings);
+        return [...snapshot.roles.values(), ...snapshot.agents.values()].map(entry => ({
+            ...inspectCatalog(snapshot, entry.id), name:entry.id, source:entry.kind === "role" ? "Roles" : "Named Agents",
+            sessionSettings:snapshot.sessionSettings?.[entry.id], savedSettings:snapshot.savedSettings?.[entry.id],
+            preferenceSources:snapshot.preferenceSources?.[entry.id],
+        }));
+    } finally { remote.close(); }
+}
+
+export function createLaunchEnricher(pi?: unknown): LaunchEnricher {
     let cache: { key: string; rows: Map<string, CatalogResolutionAttachment> } | undefined;
-    return ({ inspection, snapshotDigest }) => {
+    return ({ inspection, snapshotDigest, snapshot: admittedSnapshot }) => {
         const host = notedHost.current;
         if (!host?.cwd || !host.registry || typeof host.registry.getAvailable !== "function") return undefined;
         const config = loadConfig();
@@ -176,7 +205,7 @@ export function createLaunchEnricher(): LaunchEnricher {
             availability: availability.key,
         });
         if (!cache || cache.key !== key) {
-            const snapshot = loadLaunchSnapshot({ ...host, userRoot: host.userRoot ?? defaultUserRoot() });
+            const snapshot = admittedSnapshot ?? loadLaunchSnapshot({ ...host, userRoot: host.userRoot ?? defaultUserRoot() });
             if (snapshot.digest !== snapshotDigest) return undefined;
             const registry = availability.models === undefined
                 ? host.registry
@@ -201,6 +230,7 @@ export function createLaunchEnricher(): LaunchEnricher {
                     config,
                     model: enrichment.actualModel,
                     cwd: host.cwd,
+                    sandboxPermissions: currentSandboxPermissions(pi)?.subagentPermissions,
                 }),
             },
         };
@@ -214,12 +244,16 @@ export async function clarifyCatalogRequest(
     const normalized = jobs.map((job, index) => ({
         job: { ...job, catalogJobIndex: index },
         index,
-        agent: agentIdOf(job),
-        roles: roleIdsOf(job),
+        continuation: job.session_id !== undefined || job.session_name !== undefined,
+        agent: job.session_id !== undefined || job.session_name !== undefined ? undefined : agentIdOf(job),
+        roles: job.session_id !== undefined || job.session_name !== undefined ? [] : roleIdsOf(job),
     }));
     const clean: CatalogJobFields[] = [];
     const pending: { job: CatalogJobFields; index: number; agent?: string; roles: string[] }[] = [];
     for (const item of normalized) {
+        // Saved conversations keep their launch recipe. Repeated selectors are
+        // checked against that recipe at admission, never clarified or expanded.
+        if (item.continuation) { clean.push(item.job); continue; }
         if (item.roles.length > 1 || (item.agent && item.roles.length > 0)) pending.push(item);
         else clean.push(withSelector(item.job, { agent: item.agent, role: item.roles[0] }));
     }
@@ -250,6 +284,59 @@ export async function clarifyCatalogRequest(
     const ordered = [...clean, ...resolvedPure, ...resolvedMixed];
     ordered.sort((left, right) => sortKey(left) - sortKey(right));
     return { status: "resolved", jobs: ordered.map(stripBookkeeping) };
+}
+
+/**
+ * Launch-line note for a catalog run whose effective model or effort differs
+ * from the role or agent default. The wording names the cause, so a fallback
+ * or a capped effort is not mistaken for a caller override:
+ * - override: `model openai/gpt-6-astra@high (role developer default openai/gpt-6.1-sol@high)`
+ * - fallback: `model xai/grok-4.7@high (role developer default openai/gpt-6.1-sol@high unavailable; foreground fallback)`
+ * - capped effort: `model openai/gpt-6.1-sol@medium (role developer default openai/gpt-6.1-sol@high; effort capped at medium by the model)`
+ * Undefined for a non-catalog run, a definition with no default, or a launch
+ * that matches the default. Only the fields the definition sets are compared.
+ */
+export function catalogDefaultNote(
+    record: Pick<CatalogRunRecord, "kind" | "effective" | "modelSelection" | "effortSelection"> & { id?: string } | undefined,
+    model: string | undefined,
+    thinking: string | undefined,
+): string | undefined {
+    if (!record) return undefined;
+    const defaultModel = record.effective.model.value;
+    const defaultEffort = record.effective.effort.value;
+    const defaultLabel = formatModelEffort(defaultModel, defaultEffort);
+    if (!defaultLabel) return undefined;
+    const modelSource = record.modelSelection?.source;
+    const modelFallback = defaultModel !== null && modelSource !== undefined && FALLBACK_SOURCES.has(modelSource);
+    const modelDiffers = defaultModel !== null && (modelFallback || !sameModel(defaultModel, model, modelSource));
+    const effortCapped = defaultEffort !== null && record.effortSelection?.adjusted === true && (thinking ?? null) !== defaultEffort;
+    const effortDiffers = defaultEffort !== null && (thinking ?? null) !== defaultEffort;
+    if (!modelDiffers && !effortDiffers) return undefined;
+    const actual = formatModelEffort(model ?? "Pi default", thinking) ?? "Pi default";
+    // A role run names its short role (`role developer default …`); an agent run keeps `agent default …`.
+    const owner = record.kind === "role" && record.id ? `role ${shortRoleName(record.id)}` : record.kind;
+    const causes = [
+        modelFallback ? `${owner} default ${defaultLabel} unavailable; ${FALLBACK_LABELS[modelSource!] ?? modelSource} fallback` : `${owner} default ${defaultLabel}`,
+        ...(effortCapped ? [`effort capped at ${thinking ?? "the model default"} by the model`] : []),
+    ];
+    return `model ${actual} (${causes.join("; ")})`;
+}
+
+/** Model sources that mean the default could not be used, not that the caller chose another model. */
+const FALLBACK_SOURCES: ReadonlySet<string> = new Set(["tier-candidate", "foreground", "configured-default"]);
+const FALLBACK_LABELS: Record<string, string> = {
+    "tier-candidate": "same-tier",
+    foreground: "foreground",
+    "configured-default": "configured-default",
+};
+
+function sameModel(defaultModel: string, actual: string | undefined, source: string | undefined): boolean {
+    // The resolver launched the definition's own preference: same model, however it was spelled.
+    if (source === "role-default" || source === "agent-override") return true;
+    if (actual === undefined) return false;
+    if (defaultModel === actual) return true;
+    // A providerless default names the id; the resolved provider/id (the id may itself contain "/") still matches.
+    return !defaultModel.includes("/") ? actual.endsWith(`/${defaultModel}`) : false;
 }
 
 export async function prepareCatalogJob(snapshot: CatalogSnapshot, job: CatalogJobFields, host: CatalogHost): Promise<PreparedCatalogJob> {
@@ -314,6 +401,7 @@ export async function prepareCatalogJob(snapshot: CatalogSnapshot, job: CatalogJ
             model: field(resolved.effective.model),
             effort: field(resolved.effective.effort),
             tier: field(resolved.effective.tier),
+            skills: skillField(resolved.effective.skills),
         },
         modelSelection: decision.modelSelection,
         effortSelection: decision.effortSelection,
@@ -496,8 +584,7 @@ async function allocateDirectRoleLabel(input: { roleId: string; roleName: string
 }
 
 export function roleSlug(roleId: string): string {
-    const raw = roleId.startsWith("role.") ? roleId.slice("role.".length) : roleId;
-    return raw.trim().toLowerCase();
+    return shortRoleName(roleId).trim().toLowerCase();
 }
 
 function composePrompt(instructions: string, task: string): string {
@@ -507,7 +594,28 @@ function composePrompt(instructions: string, task: string): string {
 }
 
 function agentIdOf(job: { agent?: unknown }): string | undefined {
-    return typeof job.agent === "string" && job.agent.trim() !== "" ? job.agent.trim() : undefined;
+    return typeof job.agent === "string" && job.agent.trim() !== "" ? canonicalAgentId(job.agent) : undefined;
+}
+
+/**
+ * Error text for a selector that is present but blank (`role: "  "`,
+ * `agent: ""`, or an empty or blank role array). Absent or null means no
+ * selector and returns undefined. `where` names the field's owner, such as
+ * `shared` or `jobs[1]`.
+ */
+export function blankCatalogSelector(input: { agent?: unknown; role?: unknown } | undefined, where?: string): string | undefined {
+    if (!input) return undefined;
+    const field = (name: string) => (where ? `${where}.${name}` : name);
+    const blank = (value: unknown) => typeof value !== "string" || value.trim() === "";
+    if (input.agent !== undefined && input.agent !== null && blank(input.agent)) {
+        return `${field("agent")} is blank. Pass a named agent id such as agent.payments, or omit agent. No child was started.`;
+    }
+    const role = input.role;
+    if (role === undefined || role === null) return undefined;
+    if (Array.isArray(role) ? role.length === 0 || role.some(blank) : blank(role)) {
+        return `${field("role")} is blank. Pass a role name such as developer, or omit role. No child was started.`;
+    }
+    return undefined;
 }
 
 function roleIdsOf(job: { role?: unknown; roleIds?: unknown }): string[] {
@@ -518,8 +626,11 @@ function roleIdsOf(job: { role?: unknown; roleIds?: unknown }): string[] {
     const ids: string[] = [];
     for (const value of values) {
         if (typeof value !== "string") continue;
-        const trimmed = value.trim();
-        if (trimmed && !ids.includes(trimmed)) ids.push(trimmed);
+        // A bare name (`developer`) and the prefixed id (`role.developer`) are
+        // the same role. The canonical id always starts with `role.`, so a
+        // role field never reaches an `agent.*` named agent.
+        const id = canonicalRoleId(value);
+        if (id && !ids.includes(id)) ids.push(id);
     }
     return ids;
 }
@@ -564,6 +675,11 @@ function text(value: unknown): string | undefined {
 
 function field(value: { value: string | null; source: string; explicit: boolean }): { value: string | null; source: string; explicit: boolean } {
     return { value: value.value, source: value.source, explicit: value.explicit };
+}
+
+/** The catalog's skill exposure, frozen on the run record like model and effort. */
+function skillField(value: EffectiveDefinition["skills"]): CatalogRunRecord["effective"]["skills"] {
+    return { value: value.value ? [...value.value] : null, source: value.source, explicit: value.explicit };
 }
 
 function origin(value: EffectiveDefinition["source"]): CatalogRunRecord["source"] {

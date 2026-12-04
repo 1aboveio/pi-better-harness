@@ -8,6 +8,7 @@
 import {
     DiagnosticCodes,
     hasBlockingDiagnostic,
+    shortRoleName,
     type CatalogDefinition,
     type CatalogKind,
     type Diagnostic,
@@ -17,6 +18,7 @@ import {
     type ThinkingLevel,
 } from "./catalog-schema.ts";
 import type { CatalogEntry, CatalogScope, CatalogSnapshot } from "./catalog-store.ts";
+import { sessionPreferences } from "./agent-session-settings.ts";
 
 export interface FieldValue<T> {
     value: T | null;
@@ -43,6 +45,11 @@ export interface EffectiveDefinition {
     model: FieldValue<string>;
     effort: FieldValue<ThinkingLevel>;
     tier: FieldValue<string>;
+    /**
+     * Skill exposure for a launch of this definition. Absent means the child
+     * discovers the user catalog; `[]` means no skills; paths mean exactly those.
+     */
+    skills: FieldValue<readonly string[]>;
     launchable: boolean;
     diagnostics: readonly Diagnostic[];
     source?: DefinitionOrigin;
@@ -99,6 +106,7 @@ export interface CatalogInspection {
         effort: FieldValue<ThinkingLevel>;
         tier: FieldValue<string>;
     };
+    skills?: FieldValue<readonly string[]>;
     validation: readonly Diagnostic[];
     launchable: boolean;
     restrictions: readonly ExecutionRestriction[];
@@ -161,9 +169,12 @@ export function listCatalog(snapshot: CatalogSnapshot): CatalogListEntry[] {
 export function inspectCatalog(snapshot: CatalogSnapshot, id: string): CatalogInspection {
     const entry = findEntry(snapshot, id);
     if (!entry) {
+        const isAgent = id.trim().toLowerCase().startsWith("agent.");
         const diagnostic = blockedDiagnostic(
-            id.startsWith("agent.") ? DiagnosticCodes.unknownAgent : DiagnosticCodes.unknownRole,
-            `No catalog definition has id ${id}. Check the id, or reload after adding the file. Display names and filenames are not ids.`,
+            isAgent ? DiagnosticCodes.unknownAgent : DiagnosticCodes.unknownRole,
+            isAgent
+                ? `No catalog definition has id ${id}. Check the id, or reload after adding the file. Display names and filenames are not ids.`
+                : `No role named ${shortRoleName(id)}. ${validRolesSentence(snapshot)} Check the name, or reload after adding the file. Display names and filenames are not ids.`,
             id,
         );
         return {
@@ -198,6 +209,7 @@ export function inspectCatalog(snapshot: CatalogSnapshot, id: string): CatalogIn
         instructionMode: effective?.instructionMode,
         instructions: effective?.instructions,
         fields: effective ? { model: effective.model, effort: effective.effort, tier: effective.tier } : undefined,
+        skills: effective?.skills,
         validation: resolved.diagnostics,
         launchable: resolved.launchable,
         restrictions: effective?.restrictions ?? entry.definition?.executionRestrictions ?? [],
@@ -206,19 +218,54 @@ export function inspectCatalog(snapshot: CatalogSnapshot, id: string): CatalogIn
     };
 }
 
+export const catalogResolutionMetrics = { assemblies: 0, hits: 0 };
+const resolutions = new Map<string, Resolution>();
+
+function resolveCached(snapshot: CatalogSnapshot, id: string, compute: () => Resolution): Resolution {
+    const entry = findEntry(snapshot, id);
+    if (!entry) return compute();
+    const roleId = entry.definition?.kind === "agent" ? entry.definition.roleId : undefined;
+    const role = roleId ? findEntry(snapshot, roleId) : undefined;
+    // Only the selected definition, its base role and their own preferences contribute.
+    const key = JSON.stringify([{ ...entry, unused: undefined }, role && { ...role, unused: undefined }, snapshot.savedSettings?.[id], roleId && snapshot.savedSettings?.[roleId],
+        snapshot.sessionSettings?.[id], roleId && snapshot.sessionSettings?.[roleId]]);
+    const cached = resolutions.get(key);
+    if (cached) {
+        catalogResolutionMetrics.hits++;
+        const result = structuredClone(cached);
+        result.entry = entry;
+        if (result.effective) result.effective.snapshotDigest = snapshot.digest;
+        return result;
+    }
+    catalogResolutionMetrics.assemblies++;
+    const result = compute();
+    if (new TextEncoder().encode(key).byteLength <= 64 * 1024) resolutions.set(key, structuredClone(result));
+    if (resolutions.size > 512) resolutions.delete(resolutions.keys().next().value!);
+    return result;
+}
+
 function resolveRole(snapshot: CatalogSnapshot, roleId: string): Resolution {
+    return resolveCached(snapshot, roleId, () => resolveRoleUncached(snapshot, roleId));
+}
+
+function resolveAgent(snapshot: CatalogSnapshot, agentId: string): Resolution {
+    return resolveCached(snapshot, agentId, () => resolveAgentUncached(snapshot, agentId));
+}
+
+function resolveRoleUncached(snapshot: CatalogSnapshot, roleId: string): Resolution {
     const entry = findEntry(snapshot, roleId);
     if (!entry || entry.kind !== "role") {
         return {
             status: "not-found",
             launchable: false,
-            diagnostics: [blockedDiagnostic(DiagnosticCodes.unknownRole, `Unknown role ${roleId}. It was not launched.`, roleId)],
+            diagnostics: [blockedDiagnostic(DiagnosticCodes.unknownRole, `Unknown role ${shortRoleName(roleId)}. ${validRolesSentence(snapshot)} It was not launched.`, roleId)],
         };
     }
     if (entry.duplicate || !entry.definition || entry.definition.kind !== "role") {
         return blockedEntry(snapshot, entry, entry.diagnostics);
     }
     const definition = entry.definition;
+    const preferences = sessionPreferences(definition, snapshot.sessionSettings, snapshot.savedSettings);
     const launchable = entry.schemaLaunchable;
     const diagnostics = launchable
         ? [...entry.diagnostics]
@@ -241,9 +288,10 @@ function resolveRole(snapshot: CatalogSnapshot, roleId: string): Resolution {
             description: definition.description,
             instructionMode: "role",
             instructions: definition.body,
-            model: fieldFromRole(definition.defaults.model),
-            effort: fieldFromRole(definition.defaults.effort),
-            tier: fieldFromRole(definition.defaults.tier),
+            model: fieldFromRole(preferences.model),
+            effort: fieldFromRole(preferences.effort),
+            tier: fieldFromRole(preferences.tier),
+            skills: fieldFromRole(preferences.skills),
             launchable,
             diagnostics,
             source: originOf(entry),
@@ -254,7 +302,7 @@ function resolveRole(snapshot: CatalogSnapshot, roleId: string): Resolution {
     };
 }
 
-function resolveAgent(snapshot: CatalogSnapshot, agentId: string): Resolution {
+function resolveAgentUncached(snapshot: CatalogSnapshot, agentId: string): Resolution {
     const entry = findEntry(snapshot, agentId);
     if (!entry || entry.kind !== "agent") {
         return {
@@ -328,6 +376,8 @@ function baseEffective(
     } | undefined,
 ): EffectiveDefinition {
     const mode = agent.instructionMode;
+    const overrides = sessionPreferences(agent, snapshot.sessionSettings, snapshot.savedSettings);
+    const defaults = inheritance ? sessionPreferences(inheritance.role, snapshot.sessionSettings, snapshot.savedSettings) : {};
     const instructions = inheritance
         ? combineInstructions(inheritance.role.body, agent.body, mode)
         : agent.body;
@@ -339,9 +389,10 @@ function baseEffective(
         roleId: agent.roleId,
         instructionMode: mode,
         instructions,
-        model: inheritance ? inheritField(agent.overrides, inheritance.role.defaults, "model") : absentField(),
-        effort: inheritance ? inheritField(agent.overrides, inheritance.role.defaults, "effort") : absentField(),
-        tier: inheritance ? inheritField(agent.overrides, inheritance.role.defaults, "tier") : absentField(),
+        model: inheritance ? inheritField(overrides, defaults, "model") : absentField(),
+        effort: inheritance ? inheritField(overrides, defaults, "effort") : absentField(),
+        tier: inheritance ? inheritField(overrides, defaults, "tier") : absentField(),
+        skills: inheritance ? inheritSkillPaths(overrides.skills, defaults.skills) : absentField(),
         launchable: inheritance?.launchable ?? false,
         diagnostics,
         source: originOf(entry),
@@ -384,6 +435,24 @@ function inheritField<K extends PreferenceKey>(
     return absentField();
 }
 
+/**
+ * Skill exposure inherits exactly like a preference: an agent override wins —
+ * including an explicit null, which suppresses the role's list — and otherwise
+ * the role default applies. `[]` is a real value ("no skills"), not absence.
+ */
+function inheritSkillPaths(
+    override: readonly string[] | null | undefined,
+    roleDefault: readonly string[] | null | undefined,
+): FieldValue<readonly string[]> {
+    if (override !== undefined) {
+        return { value: override === null ? null : [...override], source: "agent-override", explicit: true };
+    }
+    if (roleDefault !== undefined && roleDefault !== null) {
+        return { value: [...roleDefault], source: "role-default", explicit: false };
+    }
+    return absentField();
+}
+
 function fieldFromRole<T>(value: T | null | undefined): FieldValue<T> {
     if (value === undefined || value === null) return absentField();
     return { value, source: "role-default", explicit: false };
@@ -391,6 +460,16 @@ function fieldFromRole<T>(value: T | null | undefined): FieldValue<T> {
 
 function absentField<T>(): FieldValue<T> {
     return { value: null, source: "absent", explicit: false };
+}
+
+/** Valid short role names, for an unknown-role message. */
+function validRoleNames(snapshot: CatalogSnapshot): string[] {
+    return [...snapshot.roles.keys()].map(shortRoleName).sort();
+}
+
+function validRolesSentence(snapshot: CatalogSnapshot): string {
+    const names = validRoleNames(snapshot);
+    return names.length > 0 ? `Valid roles: ${names.join(", ")}.` : "No roles are defined.";
 }
 
 function findEntry(snapshot: CatalogSnapshot, id: string): CatalogEntry | undefined {
@@ -430,6 +509,7 @@ function blockedEntry(snapshot: CatalogSnapshot, entry: CatalogEntry, diagnostic
             model: absentField(),
             effort: absentField(),
             tier: absentField(),
+            skills: absentField(),
             launchable: false,
             diagnostics: withSummary,
             source: originOf(entry),

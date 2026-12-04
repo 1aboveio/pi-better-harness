@@ -11,11 +11,14 @@
  */
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import type { BashOperations, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { emptyFailureState, reduceFailure, type FailureEvent, type FailureState } from "./shared-failure-observations.ts";
-import { DISPOSITION_TOOL, INTENT_ID_PATTERN, MAX_EXPECTED_EXIT_CODES, describeOpenTargets, foldToolEnd, foldToolStart,
-    newIncidentModel, readCommandIntent, readDispositionRequest, resolveDisposition, type IncidentModel, type IncidentSink } from "./incident-model.ts";
+// The intent validator is shared with background tasks through the vendored failure-observations module (#325).
+import { emptyFailureState, reduceFailure, INTENT_ID_PATTERN, MAX_EXPECTED_EXIT_CODES, readCommandIntent, withoutAbsentIntent,
+    type FailureEvent, type FailureState } from "./shared-failure-observations.ts";
+import { DISPOSITION_TOOL, describeOpenTargets, foldToolEnd, foldToolStart,
+    newIncidentModel, readDispositionRequest, resolveDisposition, type IncidentModel, type IncidentSink } from "./incident-model.ts";
 
 const { createBashToolDefinition } = PiCodingAgent;
+import { PERMISSION_RESOURCES } from "./shared-permission-blocker.ts";
 
 // Each intent field also admits `null`, which means "not declared" (withoutAbsentIntent). Models send
 // optional fields as explicit null; accepting it in the schema means Pi hands execute the same raw
@@ -28,10 +31,10 @@ const intentProperties = {
         description: "Optional stable id for one logical operation. Reuse it on a modified retry (changed scope, timeout, or flags) so a later success recovers the earlier failure." },
     attemptId: { ...nullable({ type: "string", pattern: INTENT_ID_PATTERN }),
         description: "Optional unique id for this execution, for use as evidence in failure_disposition." },
-    expectedExitCodes: { ...nullable({ type: "array", items: { type: "integer", minimum: 1, maximum: 255 }, minItems: 1, maxItems: MAX_EXPECTED_EXIT_CODES }),
+    expectedExitCodes: { ...nullable({ type: "array", items: { type: "integer", minimum: 0, maximum: 255 }, minItems: 1, maxItems: MAX_EXPECTED_EXIT_CODES }),
         // Distinctness is enforced by readCommandIntent, not `uniqueItems`: OpenAI rejects that keyword
         // in function schemas, which failed every confined child's first request.
-        description: "Optional distinct non-zero exit codes that are intentional for this command (for example [1] for an rg/grep no-match or git diff --exit-code probe). Declared before the command runs; the final shell exit code is what is classified." },
+        description: "Optional distinct non-zero exit codes that are intentional for this command (for example [1] for an rg/grep no-match or git diff --exit-code probe). 0 is allowed and ignored: exit 0 is already success. Declared before the command runs; the final shell exit code is what is classified." },
 };
 
 /**
@@ -90,12 +93,12 @@ export function intentBashDefinition(cwd: string, operations: BashOperations) {
     return {
         ...base,
         parameters,
-        async execute(toolCallId: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext) {
+        async execute(toolCallId: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: Parameters<typeof base.execute>[4]) {
             const { intent, error } = readCommandIntent(params);
             if (error) throw new Error(`Invalid command intent: ${error}. The command was not run.`);
             if (intent.attemptId) {
                 const reused = sessionToolCalls(ctx).some((row) => row.type === "tool_execution_start" && row.toolName === "bash" &&
-                    row.toolCallId !== toolCallId && (row.args as any)?.attemptId === intent.attemptId);
+                    row.toolCallId !== toolCallId && (withoutAbsentIntent(row.args) as any)?.attemptId === intent.attemptId);
                 if (reused) throw new Error(`Invalid command intent: attemptId ${intent.attemptId} was already used. The command was not run.`);
             }
             const { operationId: _o, attemptId: _a, expectedExitCodes: _e, ...command } = params ?? {};
@@ -131,6 +134,7 @@ export function failureDispositionTool(cwd: () => string) {
             "expected: the failure was intentional. open: it still needs the parent's action (this asks for attention).",
             "targets: incident ids, the attemptId/operationId you declared on bash, or tool call ids. Unknown or already-disposed incidents are rejected.",
             "Never claim recovery without a successful later attempt as evidence.",
+            "For open only, permissionResource optionally reports a permission blocker on the failed attempt; this is agent-reported, not a proven policy denial or remote authorization outcome.",
         ].join(" "),
         promptSnippet: "Classify handled tool failures (recovered, superseded, expected) or flag one as open for the parent.",
         parameters: {
@@ -139,7 +143,8 @@ export function failureDispositionTool(cwd: () => string) {
                 disposition: { type: "string", enum: ["recovered", "superseded", "expected", "open"] },
                 targets: { type: "array", items: { type: "string", minLength: 1, maxLength: 200 }, minItems: 1, maxItems: 20 },
                 reason: { type: "string", minLength: 1, maxLength: 400 },
-                evidence: { type: "string", minLength: 1, maxLength: 200, description: "attemptId or tool call id of the successful later attempt; required for recovered and superseded." },
+                evidence: { ...nullable({ type: "string", minLength: 1, maxLength: 200 }), description: "attemptId or tool call id of the successful later attempt; required for recovered and superseded." },
+                permissionResource: { ...nullable({ type: "string", enum: [...PERMISSION_RESOURCES] }), description: "Optional permission resource for open only. Bound to an unresolved failed worker attempt; remote outcome remains unknown." },
             },
             required: ["disposition", "targets", "reason"],
             additionalProperties: false,
@@ -156,7 +161,8 @@ export function failureDispositionTool(cwd: () => string) {
             const incidents = outcome.event.incidents ?? [];
             return {
                 content: [{ type: "text" as const, text: `Recorded ${parsed.request.disposition} for ${incidents.length} incident${incidents.length === 1 ? "" : "s"}: ${incidents.join(", ")}.` }],
-                details: { disposition: parsed.request.disposition, incidents },
+                details: { disposition: parsed.request.disposition, incidents,
+                    ...(outcome.event.permissionBlockers ? { permissionBlockers: outcome.event.permissionBlockers } : {}) },
             };
         },
     };

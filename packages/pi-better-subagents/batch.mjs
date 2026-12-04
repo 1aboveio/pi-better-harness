@@ -11,8 +11,67 @@ import { BUILTIN_TOOLS } from "./extensions.mjs";
 import { SAFE_CLEAN_TOOLS } from "./config.ts";
 import { assertThinkingLevel } from "./thinking.ts";
 import { assertTimingParams } from "./timing.ts";
+import { normalizeSkillExposure } from "./skills.ts";
 
 const VALID_CAPACITY_MODES = new Set(["reject", "launch-available"]);
+
+/** Public codemode receipt; details alone are not returned to nested callers. */
+export const batchLaunchOutputSchema = {
+    type: "object",
+    properties: {
+        status: { type: "string", enum: ["launched", "partial", "not-launched", "clarification-needed"] },
+        batchId: { type: "string" },
+        batchName: { type: "string" },
+        launched: {
+            type: "array",
+            items: {
+                type: "object",
+                properties: { job: { type: "integer", minimum: 1 }, name: { type: "string" }, id: { type: "string" }, sessionId: { type: "string" }, continuedFrom: { type: "string" }, modelNote: { type: "string" } },
+                required: ["job", "name", "id"],
+                additionalProperties: false,
+            },
+        },
+        failed: {
+            type: "array",
+            items: {
+                type: "object",
+                properties: { job: { type: "integer", minimum: 1 }, name: { type: "string" }, reason: { type: "string" } },
+                required: ["job", "name", "reason"],
+                additionalProperties: false,
+            },
+        },
+        skipped: {
+            type: "array",
+            items: {
+                type: "object",
+                properties: { job: { type: "integer", minimum: 1 }, name: { type: "string" } },
+                required: ["job", "name"],
+                additionalProperties: false,
+            },
+        },
+        message: { type: "string" },
+        choices: { type: "array", items: { type: "string" } },
+    },
+    required: ["status", "launched", "failed", "skipped"],
+    additionalProperties: false,
+};
+
+/** Launch success is not run completion; partial receipts retain every created run. */
+export function batchLaunchResult({ batchId, batchName, launched, skipped, failed }) {
+    const receipt = {
+        status: launched.length === 0 ? "not-launched" : failed.length || skipped.length ? "partial" : "launched",
+        batchId,
+        ...(batchName !== undefined ? { batchName } : {}),
+        launched,
+        failed,
+        skipped,
+    };
+    return {
+        content: [{ type: "text", text: formatBatchLaunchResponse(receipt) }],
+        details: receipt,
+        structuredContent: receipt,
+    };
+}
 
 /**
  * Overlay per-job options on top of shared options. Only defined keys are
@@ -26,6 +85,8 @@ export function mergeJobOptions(shared, job) {
         thinking: job.thinking ?? shared?.thinking,
         tools: job.tools ?? shared?.tools,
         exclude_tools: job.exclude_tools ?? shared?.exclude_tools,
+        // `[]` is a real choice ("no skills"), so only a missing value inherits.
+        skills: job.skills ?? shared?.skills,
         clean: job.clean ?? shared?.clean,
         sandbox: job.sandbox ?? shared?.sandbox,
         sandbox_dir: job.sandbox_dir ?? shared?.sandbox_dir,
@@ -33,18 +94,30 @@ export function mergeJobOptions(shared, job) {
         cwd: job.cwd ?? shared?.cwd,
         // Same semantics as subagent_spawn: shared and per-job values must reach
         // spawnSubagentRun so batch jobs can request disposable clone workspaces.
+        isolation: job.isolation ?? shared?.isolation,
+        recover_in_clone: job.recover_in_clone,
         git_clone_workspace: job.git_clone_workspace ?? shared?.git_clone_workspace,
         approve: job.approve ?? shared?.approve,
         allow_nested: job.allow_nested ?? shared?.allow_nested,
+        // Native session id selected for this JOB only. A shared value would make
+        // every job contend for the same conversation writer, so it is not inherited.
+        session_id: typeof job.session_id === "string" ? normalizeSessionSelector(job.session_id) : undefined,
+        session_name: typeof job.session_name === "string" ? normalizeSessionSelector(job.session_name) : undefined,
         // Harness timing; an explicit null means "not set", so it falls through to shared.
         deadline_minutes: job.deadline_minutes ?? shared?.deadline_minutes,
         grace_minutes: job.grace_minutes ?? shared?.grace_minutes,
         max_minutes: job.max_minutes ?? shared?.max_minutes,
+        tool_wait_minutes: job.tool_wait_minutes ?? shared?.tool_wait_minutes,
         stuck_minutes: job.stuck_minutes ?? shared?.stuck_minutes,
         // A per-job agent or role replaces the shared selector pair. Mixing
         // shared.agent with job.role would invent an ambiguous run.
         ...catalogSelector(shared, job),
     };
+}
+
+/** Keep nonblank selectors exact. Only a blank string is equivalent to omission. */
+export function normalizeSessionSelector(value) {
+    return typeof value === "string" && value.trim() === "" ? undefined : value;
 }
 
 function catalogText(value) {
@@ -91,6 +164,13 @@ export function validateBatchPlan({ shared, jobs, onCapacity, config }) {
         if (typeof job.prompt !== "string" || job.prompt.trim() === "") {
             throw new Error(`job ${i + 1} is missing a non-empty prompt.`);
         }
+        const sessionId = normalizeSessionSelector(job.session_id);
+        const sessionName = normalizeSessionSelector(job.session_name);
+        if (sessionId !== undefined && sessionName !== undefined) throw new Error(`job ${i + 1}: pass either session_id or session_name, not both.`);
+        if (sessionName !== undefined && typeof sessionName !== "string") throw new Error(`job ${i + 1} session_name must be a non-empty name.`);
+        if (sessionId !== undefined && typeof sessionId !== "string") {
+            throw new Error(`job ${i + 1} session_id must be a non-empty native session id.`);
+        }
         if (seenPrompts.has(job.prompt)) {
             // Duplicate prompts are allowed, but a batch with every prompt
             // identical is a common mistake; warn via the error path only when
@@ -104,6 +184,9 @@ export function validateBatchPlan({ shared, jobs, onCapacity, config }) {
         const merged = mergeJobOptions(shared, job);
         assertThinkingLevel(merged.thinking, `job ${i + 1} thinking`);
         assertTimingParams(merged, `job ${i + 1} `);
+        // Validate every job's skill exposure before any job launches, so a bad
+        // path list cannot leave a half-launched batch behind.
+        normalizeSkillExposure(merged.skills, `job ${i + 1} (${merged.name ?? i + 1}) skills`);
         if (merged.clean === true) {
             // Validate the effective tool allowlist, which resolves in this order:
             // per-job tools → shared tools → config.defaultTools → clean-safe built-ins.
@@ -215,8 +298,8 @@ export function formatBatchLaunchResponse({ batchId, batchName, launched, skippe
         lines.push(
             `Batch ${label} launched ${launched.length} subagent(s):`,
         );
-        for (const { name, id } of launched) {
-            lines.push(`• ${name} → ${id}`);
+        for (const { name, id, sessionId, modelNote } of launched) {
+            lines.push(`• ${name} → ${id}${sessionId && sessionId !== id ? ` (session ${sessionId})` : ""}${modelNote ? ` · ${modelNote}` : ""}`);
         }
     }
 

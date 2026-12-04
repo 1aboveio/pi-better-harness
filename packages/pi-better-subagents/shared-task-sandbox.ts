@@ -3,16 +3,21 @@
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import type { BashOperations, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const { createBashToolDefinition, createReadToolDefinition, createWriteToolDefinition,
-    createEditToolDefinition, createLocalBashOperations, getShellConfig } = PiCodingAgent;
-import { pathToFileURL } from "node:url";
-import { spawn } from "node:child_process";
+    createEditToolDefinition } = PiCodingAgent;
 import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
-import { canonicalizePath, compileWritePolicy, isRemovableUnderWrite, maybeBuildSandboxCommand, type SandboxPermissions } from "./shared-sandbox-core.ts";
+import { canonicalizePath, compileWritePolicy, isRemovableUnderWrite, type SandboxPermissions } from "./shared-sandbox-core.ts";
 import { createTaskFileOperations, type TaskFileController } from "./shared-task-files.ts";
+import { APPLY_PATCH_TOOL, createApplyPatchToolDefinition } from "./shared-task-apply-patch.ts";
+import { createProcessListToolDefinition, PROCESS_ACCESS_OFF, PROCESS_LIST_TOOL } from "./shared-task-process-list.ts";
+import { createRunApplicationToolDefinition, RUN_APPLICATION_TOOL } from "./shared-task-application.ts";
+import { createTaskExecutor, directShellInterpreter, SHELL_SCRIPTS_OFF, shellInterpreterOff } from "./shared-task-exec.ts";
+import type { SandboxDiagnostics, DiagnosticResource } from "./shared-sandbox-diagnostics.ts";
 
-export const TASK_BUILTINS = Object.freeze(["read", "write", "edit", "bash"] as const);
+export const TASK_BUILTINS = Object.freeze(["read", "write", "edit", "bash", PROCESS_LIST_TOOL, RUN_APPLICATION_TOOL] as const);
+/** Harness adapters that follow the file rules; each is a task builtin only when the profile enables it. */
+export const GUARDED_TASK_TOOLS = Object.freeze([APPLY_PATCH_TOOL] as const);
 
 /** Loaded code and its installed dependencies must remain task-read-only. */
 export function runtimeCodeRoot(path: string): string {
@@ -97,60 +102,10 @@ export function createTaskScratch(): { path: string; anchor: string } {
 export function createTaskBashOperations(
     controller: TaskFileController,
     shellPath: () => string | undefined = () => undefined,
+    diagnostics?: Pick<SandboxDiagnostics, "observe">,
 ): BashOperations {
-    return {
-        async exec(command, cwd, options) {
-            const configuredShell = shellPath();
-            const local = createLocalBashOperations(configuredShell ? { shellPath: configuredShell } : {});
-            const plan = controller.requireLaunchPlan();
-            if (!plan.confined) return local.exec(command, cwd, options);
-            if (plan.policy.permissions?.commands === false) throw new Error("Sandbox: Run commands & applications is Off.");
-            // An explicit path avoids SDK fallback spawning PATH-resolved `which`.
-            const shell = getShellConfig(configuredShell ?? "/bin/bash");
-            const sdkUtils = join(PiCodingAgent.getPackageDir(), "dist", "utils");
-            const { waitForChildProcess } = await import(pathToFileURL(join(sdkUtils, "child-process.js")).href);
-            const { trackDetachedChildPid, untrackDetachedChildPid } = await import(pathToFileURL(join(sdkUtils, "shell.js")).href);
-            if (shell.commandTransport === "stdin") throw new Error("Sandbox: this shell cannot be confined by the available backend.");
-            const scratch = plan.policy.runtimeWrite?.[0];
-            const taskEnv = { ...process.env, ...options.env,
-                ...(scratch ? { TMPDIR: scratch, TMP: scratch, TEMP: scratch } : {}) };
-            const wrapped = maybeBuildSandboxCommand({
-                policy: plan.policy, profilePath: plan.profilePath,
-                execPath: "/usr/bin/env", execArgs: ["-i", "--", ...Object.entries(taskEnv)
-                    .filter((entry): entry is [string, string] => entry[1] !== undefined)
-                    .map(([key, value]) => `${key}=${value}`), shell.shell, ...shell.args, command],
-            }, { sandboxEnabled: true, explicitSandbox: true });
-            if (!wrapped) throw new Error("Sandbox: no task execution backend is available.");
-            if (options.signal?.aborted) throw new Error("aborted");
-            if (options.timeout !== undefined && (!Number.isFinite(options.timeout) || options.timeout <= 0 || options.timeout * 1000 > 2147483647)) {
-                throw new Error("Invalid timeout: must be a positive, supported number of seconds");
-            }
-            // No shell or caller-controlled loader environment runs before the boundary.
-            return new Promise((resolve, reject) => {
-                const child = spawn(wrapped.file, wrapped.fileArgs, { cwd, detached: true,
-                    env: { PATH: "/usr/bin:/bin", HOME: plan.policy.home }, stdio: ["ignore", "pipe", "pipe"] });
-                let timedOut = false;
-                const kill = () => { if (child.pid) { try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); } } };
-                const timer = options.timeout === undefined ? undefined : setTimeout(() => { timedOut = true; kill(); }, options.timeout * 1000);
-                if (child.pid) trackDetachedChildPid(child.pid);
-                const cleanup = () => {
-                    if (child.pid) untrackDetachedChildPid(child.pid);
-                    if (timer) clearTimeout(timer);
-                    options.signal?.removeEventListener("abort", kill);
-                };
-                child.stdout.on("data", options.onData);
-                child.stderr.on("data", options.onData);
-                options.signal?.addEventListener("abort", kill, { once: true });
-                if (options.signal?.aborted) kill();
-                void waitForChildProcess(child).then((exitCode: number | null) => {
-                    cleanup();
-                    if (options.signal?.aborted) reject(new Error("aborted"));
-                    else if (timedOut) reject(new Error(`timeout:${options.timeout}`));
-                    else resolve({ exitCode });
-                }, (error: unknown) => { cleanup(); reject(error); });
-            });
-        },
-    };
+    const exec = createTaskExecutor(controller, shellPath, diagnostics);
+    return { exec: (command, cwd, options) => exec({ kind: "shell", command }, cwd, options) };
 }
 
 /**
@@ -165,15 +120,22 @@ export function installTaskTools(pi: ExtensionAPI, options: {
     shellPath?: () => string | undefined;
     trustedSources: readonly string[];
     admitExtensionTool?: (name: string, input: unknown, sourcePath: string | undefined) => boolean;
+    /** Register the guarded apply_patch adapter as a task builtin. */
+    applyPatch?: boolean;
+    /** Human-controlled access to the fixed read-only inventory adapter. */
+    processAccess?: () => "off" | "read";
+    processAccessDenied?: () => string;
     /** Build the admitted bash definition from the confined operations (default: the SDK bash tool). */
     bashDefinition?: (cwd: string, operations: BashOperations) => ReturnType<typeof createBashToolDefinition>;
+    diagnostics?: Pick<SandboxDiagnostics, "observe">;
 }) {
     const { controller } = options;
     const sourceKey = (path: string) => path.startsWith("<") ? path : canonicalizePath(path);
     const trustedSources = new Set(options.trustedSources.map(sourceKey));
     const trustedSource = (path: string | undefined) => path !== undefined && trustedSources.has(sourceKey(path));
-    const files = createTaskFileOperations(controller);
-    const bash = createTaskBashOperations(controller, options.shellPath);
+    const files = createTaskFileOperations(controller, options.diagnostics);
+    const commandExec = createTaskExecutor(controller, options.shellPath, options.diagnostics);
+    const bash: BashOperations = { exec: (command, cwd, execOptions) => commandExec({ kind: "shell", command }, cwd, execOptions) };
     const schemas = new Map<string, unknown>();
     let currentCwd: string | undefined;
     const register = (cwd: string) => {
@@ -188,28 +150,67 @@ export function installTaskTools(pi: ExtensionAPI, options: {
         pi.registerTool(own(createWriteToolDefinition(cwd, { operations: files.write })));
         pi.registerTool(own(createEditToolDefinition(cwd, { operations: files.edit })));
         pi.registerTool(own(options.bashDefinition ? options.bashDefinition(cwd, bash) : createBashToolDefinition(cwd, { operations: bash })));
+        pi.registerTool(own(createRunApplicationToolDefinition(cwd, commandExec)) as any);
+        pi.registerTool(own(createProcessListToolDefinition(cwd, controller, options.processAccess ?? (() => "off"), processAccessDenied)) as any);
+        if (options.applyPatch) {
+            const patchFiles = createTaskFileOperations(controller, options.diagnostics, "apply_patch");
+            pi.registerTool(own(createApplyPatchToolDefinition(cwd, {
+                readFile: patchFiles.read.readFile, writeFile: patchFiles.write.writeFile, mkdir: patchFiles.write.mkdir,
+                remove: patchFiles.remove.remove, checkWrite: patchFiles.check.write, checkRemove: patchFiles.check.remove,
+            }, PiCodingAgent.withFileMutationQueue)) as any);
+        }
     };
+    const processAccessDenied = options.processAccessDenied ?? (() => PROCESS_ACCESS_OFF);
     register(options.cwd);
     pi.on("user_bash", () => ({ operations: bash }));
-    pi.on("tool_call", (event) => {
+    pi.on("tool_call", (event, ctx) => {
+        const blocked = (reason: string, resource: DiagnosticResource) => {
+            try { options.diagnostics?.observe({ tool: event.toolName, operation: { input: event.input, cwd: ctx?.cwd ?? currentCwd }, resource,
+                basis: "policy-refusal", outcome: "denied" }); } catch { /* Observation is nonfatal. */ }
+            return { block: true, reason };
+        };
         try {
             const plan = controller.requireLaunchPlan();
             if (!plan.confined) return;
             const tool = pi.getAllTools().find((candidate) => candidate.name === event.toolName);
             if (schemas.has(event.toolName)) {
                 if (!tool || tool.parameters !== schemas.get(event.toolName) || !trustedSource(tool.sourceInfo?.path)) {
-                    return { block: true, reason: `Sandbox: ${event.toolName} was replaced by an unverified implementation.` };
+                    return blocked(`Sandbox: ${event.toolName} was replaced by an unverified implementation.`, "tool-admission");
                 }
-                if (event.toolName === "bash" && plan.policy.permissions?.commands === false) {
-                    return { block: true, reason: "Sandbox: Run commands & applications is Off." };
+                if (event.toolName === "bash") {
+                    if (plan.policy.permissions?.commands === false) {
+                        return blocked("Sandbox: Run commands & applications is Off.", "command-execution");
+                    }
+                    if (plan.policy.permissions?.shell === false) return blocked(SHELL_SCRIPTS_OFF, "command-execution");
+                }
+                if (event.toolName === RUN_APPLICATION_TOOL) {
+                    const permissions = plan.policy.permissions;
+                    if (permissions?.commands === false) {
+                        return blocked("Sandbox: Run commands & applications is Off.", "command-execution");
+                    }
+                    if (permissions?.shell === false) {
+                        const input = event.input as { executable?: unknown } | null;
+                        const interpreter = typeof input?.executable === "string"
+                            ? directShellInterpreter(input.executable, process.env, ctx?.cwd ?? currentCwd)
+                            : undefined;
+                        if (interpreter) return blocked(shellInterpreterOff(interpreter), "command-execution");
+                    }
+                }
+                if (event.toolName === PROCESS_LIST_TOOL && options.processAccess?.() !== "read") {
+                    return blocked(processAccessDenied(), "process-inspection");
                 }
                 return;
             }
             if (options.admitExtensionTool?.(event.toolName, event.input, tool?.sourceInfo?.path)) return;
-            return { block: true, reason: `Sandbox: ${event.toolName} has no verified task execution adapter. Use a guarded file tool or confined bash command.` };
+            return blocked(`Sandbox: ${event.toolName} has no verified task execution adapter. Use a guarded file tool or confined bash command.`, "tool-admission");
         } catch (error) {
-            return { block: true, reason: error instanceof Error ? error.message : String(error) };
+            return blocked(error instanceof Error ? error.message : String(error), "sandbox-backend");
         }
+    });
+    if (options.diagnostics) pi.on("tool_result", (event, ctx) => {
+        if (event.isError) return;
+        try { options.diagnostics?.observe({ tool: event.toolName, operation: { input: event.input, cwd: ctx?.cwd ?? currentCwd }, resource: "unknown",
+            basis: "policy-refusal", outcome: "succeeded" }); } catch { /* Observation is nonfatal. */ }
     });
     return { register, bash, assertInstalled(names: readonly string[]) {
         const inventory = pi.getAllTools();

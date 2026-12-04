@@ -1,5 +1,6 @@
+import { startWorkRuntimeFixture } from "./work-runtime-fixture.mjs";
 /**
- * SPEC-03-R: /agents and model_select must follow the current foreground.
+ * SPEC-03-R: /harness-settings agents and model_select must follow the current foreground.
  * agents_catalog already re-read the tool context; the slash command kept the
  * host noted at session start, so human inspection stayed on the old model.
  */
@@ -15,6 +16,7 @@ mkdirSync(runtimeTmp, { recursive: true });
 process.env.TMPDIR = runtimeTmp;
 process.env.PI_CODING_AGENT_DIR = join(root, "agent");
 mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
+const stopCatalogRuntime = await startWorkRuntimeFixture();
 
 const { setConfigForTests } = await import("../config.ts");
 const { createLaunchEnricher, loadLaunchSnapshot, noteCatalogHost } = await import("../catalog-runtime.ts");
@@ -66,8 +68,14 @@ async function inspect(state) {
     return tools.agents_catalog.execute("inspect", { action: "inspect", id: "role.developer" }, undefined, undefined, state.ctx);
 }
 
-describe("current foreground for /agents", { concurrency: false }, () => {
-    after(() => {
+describe("current foreground for /harness-settings agents", { concurrency: false }, () => {
+    it("offers both aliases for catalog operations", () => {
+        assert.equal(commands["harness-settings"], commands["better-harness-settings"]);
+    });
+    after(async () => {
+        const { closeCatalogHost } = await import("../catalog-host-admission.ts");
+        closeCatalogHost();
+        await stopCatalogRuntime();
         setConfigForTests(undefined);
         rmSync(root, { recursive: true, force: true });
     });
@@ -84,7 +92,7 @@ describe("current foreground for /agents", { concurrency: false }, () => {
         state.models = [afterModel];
         state.ctx.model = afterModel;
         await events.model_select({}, state.ctx);
-        const command = await commands.agents.handler("inspect role.developer", state.ctx);
+        const command = await commands["harness-settings"].handler("agents inspect role.developer", state.ctx);
         const fresh = await inspect(state);
 
         assert.equal(command.data.actualModel, "local/after");
@@ -100,14 +108,14 @@ describe("current foreground for /agents", { concurrency: false }, () => {
     it("propagates a later command context when model_select did not run", async () => {
         setConfigForTests({ ...baseConfig });
         const { notices, state } = harness(model("before"));
-        await commands.agents.handler("inspect role.developer", state.ctx);
+        await commands["harness-settings"].handler("agents inspect role.developer", state.ctx);
         assert.match(notices.at(-1), /actual model: "local\/before"/);
 
         const later = model("later");
         state.models = [later];
         state.ctx.model = later;
-        const listed = await commands.agents.handler("list", state.ctx);
-        const shown = await commands.agents.handler("show role.developer", state.ctx);
+        const listed = await commands["harness-settings"].handler("agents list", state.ctx);
+        const shown = await commands["harness-settings"].handler("agents show role.developer", state.ctx);
         const tool = await inspect(state);
 
         assert.equal(developer(listed.data).actualModel, "local/later");
@@ -143,27 +151,27 @@ describe("current foreground for /agents", { concurrency: false }, () => {
     it("uses the current tier settings instead of the settings noted earlier", async () => {
         setConfigForTests({ ...baseConfig });
         const { state } = harness(model("before"));
-        const first = await commands.agents.handler("inspect role.developer", state.ctx);
+        const first = await commands["harness-settings"].handler("agents inspect role.developer", state.ctx);
         assert.equal(first.data.actualModel, "local/before");
 
-        const backup = { provider: "openai", id: "gpt-6-sol-backup", reasoning: true };
+        const backup = { provider: "openai", id: "gpt-6.1-sol-backup", reasoning: true };
         setConfigForTests({
             ...baseConfig,
             tierPolicy: {
                 balanced: {
-                    members: ["openai/gpt-6-sol", "openai/gpt-6-sol-backup"],
-                    candidates: ["openai/gpt-6-sol-backup"],
+                    members: ["openai/gpt-6.1-sol", "openai/gpt-6.1-sol-backup"],
+                    candidates: ["openai/gpt-6.1-sol-backup"],
                 },
             },
         });
         state.models = [backup];
-        const command = await commands.agents.handler("inspect role.developer", state.ctx);
+        const command = await commands["harness-settings"].handler("agents inspect role.developer", state.ctx);
         const tool = await inspect(state);
 
-        assert.equal(command.data.actualModel, "openai/gpt-6-sol-backup");
+        assert.equal(command.data.actualModel, "openai/gpt-6.1-sol-backup");
         assert.equal(command.data.launchable, true);
         assert.match(command.data.modelReason, /same-tier candidate/);
-        assert.equal(tool.details.view.actualModel, "openai/gpt-6-sol-backup");
+        assert.equal(tool.details.view.actualModel, "openai/gpt-6.1-sol-backup");
         assert.equal(tool.details.view.launchable, true);
         assert.equal(tool.details.view.modelReason, command.data.modelReason);
     });
@@ -171,11 +179,11 @@ describe("current foreground for /agents", { concurrency: false }, () => {
     it("does not keep a foreground the current context cleared", async () => {
         setConfigForTests({ ...baseConfig });
         const { notices, state } = harness(model("before"));
-        await commands.agents.handler("inspect role.developer", state.ctx);
+        await commands["harness-settings"].handler("agents inspect role.developer", state.ctx);
 
         state.models = [];
         state.ctx.model = undefined;
-        const command = await commands.agents.handler("inspect role.developer", state.ctx);
+        const command = await commands["harness-settings"].handler("agents inspect role.developer", state.ctx);
         const tool = await inspect(state);
 
         assert.equal(command.data.actualModel, null);
