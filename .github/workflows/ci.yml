@@ -284,7 +284,7 @@ jobs:
         if: env.AFFECTED == 'true'
         run: |
           New-Item -ItemType Directory packs | Out-Null
-          npm pack -w pi-better-harness -w pi-better-subagents --pack-destination packs
+          npm pack -w pi-better-server -w pi-better-subagents -w pi-better-harness --pack-destination packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly
 
