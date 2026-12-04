@@ -13,7 +13,8 @@ try {
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
 $folder = $scheduler.GetFolder('\')
-foreach ($mode in @('plain','restricted','without-world')) {
+$failed = @()
+foreach ($mode in @('plain','restricted','without-world','world-desktop','private-desktop','no-console')) {
     foreach ($f in @('work\keep','work\from','work\allowed','outside\public','shared\public','shared\keep','shared\from')) { [IO.File]::WriteAllText("$Root\$f",'control') }
     foreach ($target in @('work\to','shared\to')) { if (Test-Path "$Root\$target") { Remove-Item "$Root\$target" -Force } }
     if ([IO.File]::ReadAllText("$Root\private\marker") -ne 'private') { throw 'Private marker control failed' }
@@ -29,7 +30,7 @@ foreach ($mode in @('plain','restricted','without-world')) {
     if (Test-Path "$Root\run\$mode.log") { Get-Content "$Root\run\$mode.log" }
     Write-Output "observer mode=$mode exit=$($task.LastTaskResult) keep=$(Test-Path "$Root\work\keep") from=$(Test-Path "$Root\work\from") outside=$([IO.File]::ReadAllText("$Root\outside\public")) shared=$([IO.File]::ReadAllText("$Root\shared\public"))"
     Write-Output "shared mode=$mode keep=$(Test-Path "$Root\shared\keep") from=$(Test-Path "$Root\shared\from") to=$(Test-Path "$Root\shared\to")"
-    if ($task.LastTaskResult -ne 0) { throw 'Binary transport control failed' }
+    if ($task.LastTaskResult -ne 0) { $failed += $mode }
 }
 $task = $folder.GetTask("$name-tree")
 $run = $task.Run($null)
@@ -45,3 +46,4 @@ try {
     foreach ($n in $pids) { if (Get-Process -Id $n -ErrorAction SilentlyContinue) { throw 'Owned process survived' } }
     Write-Output 'PASS ordinary owner cancelled runner; observed task and grandchild exited'
 } finally { if ($task.State -in @(2,4)) { $run.Stop() } }
+if ($failed.Count) { throw "Transport failed for $($failed -join ', ')" }

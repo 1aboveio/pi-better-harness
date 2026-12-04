@@ -65,7 +65,7 @@ public static class ProbeBatchLogon {
     $scheduler = New-Object -ComObject Schedule.Service
     $scheduler.Connect()
     $folder = $scheduler.GetFolder('\')
-    foreach ($mode in @('plain','restricted','without-world','tree')) {
+    foreach ($mode in @('plain','restricted','without-world','world-desktop','private-desktop','no-console','tree')) {
         $taskName = "$name-$mode"
         $action = New-ScheduledTaskAction -Execute "$root\runtime\node.exe" -Argument ('"{0}\runtime\entry.cjs" "{0}" {1}' -f $root,$mode) -WorkingDirectory $root
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 1)

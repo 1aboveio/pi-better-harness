@@ -2,7 +2,7 @@ name: Windows native sandbox feasibility
 on:
   workflow_dispatch:
   push:
-    branches: [probe/native-sandbox-344]
+    branches: [probe/native-sandbox-344, probe/provisioned-account-344]
     paths:
       - .github/workflows/probe-windows-native.yml
       - scripts/windows-native-probe/**
@@ -24,11 +24,34 @@ jobs:
         with:
           node-version: 24.21.0
       - uses: actions/checkout@v4
+        if: github.ref_name != 'probe/provisioned-account-344'
         with:
           ref: 0fd0a2bd108b14eeff720578a1214edd49049bd3
           path: archived-spike
           sparse-checkout: spike-windows
           persist-credentials: false
       - name: Probe ProcessContainer as a standard user
+        if: github.ref_name != 'probe/provisioned-account-344'
         shell: powershell
         run: .\scripts\windows-native-probe\run.ps1
+      - name: Probe dedicated account startup and pipes
+        if: github.ref_name == 'probe/provisioned-account-344'
+        shell: powershell
+        run: |
+          $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          Write-Output "$($os.ProductName) $($os.CurrentBuild).$($os.UBR)"
+          $source = (Resolve-Path scripts/windows-native-probe/account/startup.c).Path
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Push-Location $env:RUNNER_TEMP
+          try {
+            cl.exe /nologo /O1 /GS- $source kernel32.lib /link /nodefaultlib /entry:entry /subsystem:console /out:kernel.exe
+            if ($LASTEXITCODE -ne 0) { throw 'Kernel32 control build failed' }
+            cl.exe /nologo /O1 /GS- /DWITH_USER32 $source kernel32.lib user32.lib /link /nodefaultlib /entry:entry /subsystem:console /out:user32.exe
+            if ($LASTEXITCODE -ne 0) { throw 'User32 control build failed' }
+            dumpbin /dependents kernel.exe user32.exe
+          } finally { Pop-Location }
+          .\scripts\winvm\bootstrap.ps1
+          $setup = node scripts/windows-native-probe/account/bundle.mjs $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'Bundling failed' }
+          & ([scriptblock]::Create(($setup -join "`n")))

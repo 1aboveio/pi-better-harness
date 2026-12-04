@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import koffi from "koffi";
 
@@ -23,8 +23,10 @@ assert.doesNotMatch(who("/groups"), /S-1-5-32-544/);
 const logon = sid("/logonid"), user = sid("/user");
 const cfg = join(root, "run", "token.json");
 const restrictingSids = ["S-1-5-21-19-23-29-31", user, logon];
-if (mode === "restricted") restrictingSids.push("S-1-1-0");
+if (["restricted", "tree", "world-desktop"].includes(mode)) restrictingSids.push("S-1-1-0");
 writeFileSync(cfg, JSON.stringify({ restrictingSids,
+    privateDesktop: mode.endsWith("-desktop") ? { user, rule: restrictingSids[0] } : undefined,
+    noWindow: mode === "no-console",
     disableSids: [], defaultDaclSids: [logon], defaultDacl: true, writeRestricted: true, cwd: root }));
 const payload = join(root, "runtime", "payload.mjs");
 const args = mode === "plain" ? [payload, mode, root] :
@@ -34,6 +36,20 @@ if (mode === "tree") {
     child.stdout.resume(); child.stderr.pipe(process.stderr);
     child.once("exit", code => { process.exitCode = code; });
 } else {
+    if (mode !== "plain") {
+        const cmd = spawnSync(process.execPath, [join(root, "runtime", "launch.mjs"), cfg, "--",
+            `"${join(process.env.SystemRoot, "System32", "cmd.exe")}"`, "/d", "/c", "exit", "29"], {
+            stdio: "pipe", encoding: "utf8", timeout: 7000,
+        });
+        console.log("cmd control", mode, "expected=29", "actual", cmd.status, "error", cmd.error?.code, cmd.stderr);
+        for (const name of ["kernel.exe", "user32.exe"]) {
+            const exe = join(root, "runtime", name);
+            if (!existsSync(exe)) continue;
+            const r = spawnSync(process.execPath, [join(root, "runtime", "launch.mjs"), cfg, "--", `"${exe}"`],
+                { encoding: "utf8", timeout: 7000 });
+            console.log(name, mode, "exit", r.status, "marker", r.stdout === "entry", "error", r.error?.code, r.stderr);
+        }
+    }
     const bytes = randomBytes(256 * 1024);
     const result = spawnSync(process.execPath, args, { input: bytes, timeout: 15000, maxBuffer: bytes.length * 2 });
     console.log("account", username, "variant", mode, "node", process.version, "outerExit", result.status,

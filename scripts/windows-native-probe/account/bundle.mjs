@@ -1,13 +1,17 @@
 // Print the disposable, operator-supplied Windows fixture for an existing winvm.
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 const load = path => readFileSync(new URL(path, import.meta.url), "utf8");
 const utf8 = text => Buffer.from(text).toString("base64");
-const files = ["entry.cjs", "runner.mjs", "payload.mjs", "owner.ps1"].map(name => [name, load(name)]);
-files.push(["launch.mjs", execFileSync("git", ["show",
-    "0fd0a2bd108b14eeff720578a1214edd49049bd3:spike-windows/launch.mjs"], { encoding: "utf8" })]);
-const sources = files.map(([name, text]) =>
-    `[IO.File]::WriteAllBytes("$root\\runtime\\${name}",[Convert]::FromBase64String('${utf8(text)}'))`).join("\n");
+const files = ["entry.cjs", "runner.mjs", "payload.mjs", "owner.ps1", "launch.mjs"].map(name => [name, load(name)]);
+const artifacts = files.map(([name, text]) => [name, utf8(text)]);
+if (process.argv[2]) {
+    for (const name of ["kernel.exe", "user32.exe"]) {
+        artifacts.push([name, readFileSync(join(process.argv[2], name)).toString("base64")]);
+    }
+}
+const sources = artifacts.map(([name, data]) =>
+    `[IO.File]::WriteAllBytes("$root\\runtime\\${name}",[Convert]::FromBase64String('${data}'))`).join("\n");
 const ordinary = load("../../winvm/user.ps1") + '\n& "__ROOT__\\runtime\\owner.ps1" -Root "__ROOT__"\nexit $LASTEXITCODE';
 const wrapper = load("../../winvm/user-task.ps1").replaceAll("__SECONDS__", "240").replace("__CWD__", "C:\\winvm-work");
 const invocation = [
