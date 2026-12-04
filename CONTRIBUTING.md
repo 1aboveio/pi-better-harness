@@ -1,5 +1,11 @@
 # Contributing
 
+## Editing the project homepage
+
+Keep the root README focused on a first visit. It opens with the logo and the standalone Todo demo, followed by the three feature comparisons, installation and resources. Document new commands, settings and release details in the owning package. Add a link to [the agent index](llms.txt) when it helps readers find them.
+
+Change the homepage when a first-time reader would otherwise see an inaccurate demo or instruction, or when a maintainer asks for a homepage change. In the PR, explain what changes for that reader. Include a rendered preview for layout or media changes.
+
 ## Windows compatibility
 
 Include a regression test with each Windows bug fix. Prefer a portable package test. When the failure depends on how Windows starts processes or handles paths and files, run the test on the native `windows-verify` job in [.github/workflows/ci.yml](.github/workflows/ci.yml).

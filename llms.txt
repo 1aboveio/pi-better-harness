@@ -1,0 +1,29 @@
+# Pi Better Harness
+
+> pi-better-harness is an extension suite for the Pi coding agent. Goal & Todo shows checklist progress. Background Tasks runs commands asynchronously so the foreground can respond. Goal can continue when registered work finishes and verify a bound outcome against its acceptance criteria.
+
+## Choosing an extension
+
+- [Native Pi vs. Pi Better Harness](docs/native-pi-comparison.md) — three paired terminal recordings cover Todo and tool call folding (a live checklist and grouped calls), subagent review (`pi -p` and `subagent_spawn`), and background tasks (`nohup` with a PID and log file, and `bg_task_spawn` with status, elapsed time, and a completion notice).
+- [Extension comparison](docs/extension-comparison.md) — compare visual task tracking (pi-todotools), background processes (@aliou/pi-processes), goal continuation (pi-goal), and delegation (pi-subagents).
+- [Installation](packages/pi-better-harness/docs/usage.md#install) — `npx pi-better-harness install`, project-local `--local`, single bundle, individual packages, update and uninstall.
+
+## Packages and tools by task
+
+- [Fold and expand tool calls](packages/pi-better-harness/README.md#minimal-tool-output) — consecutive tool calls fold into one row by default in interactive Pi. Choose **Normal** under **Tool output** in `/harness-settings` for full output. Press Ctrl+O to inspect the original output. [Todo and tool call folding comparison](docs/native-pi-comparison.md#todo-and-tool-call-folding)
+- [Visualize Todo progress and track acceptance criteria](packages/pi-better-harness/README.md#goal--todo) — Harness owns Goal & Todo. The widget shows completed, active, and pending steps. The session keeps the checklist across compaction and reload. Use `get_todo` and `update_todo` to inspect and update the checklist.
+- [Run or watch a shell command](packages/pi-better-background-tasks/docs/usage.md#tools) — pi-better-background-tasks. Use `bg_task_spawn` for a long-running process or `bg_task_watch` to check a condition. Inspect status and logs after a reload with `bg_task_status` and `bg_task_log`.
+- [Continue an objective after background work finishes](packages/pi-better-goal/README.md) — pi-better-goal. Start with `/goal <objective>`, pause or resume with `/goal pause` and `/goal resume`. The agent can inspect and complete the goal with `get_goal` and `update_goal`.
+- [Delegate a review or parallel agent work](packages/pi-better-subagents/docs/usage.md#tools) — pi-better-subagents. Launch detached workers with `subagent_spawn` or `subagent_spawn_batch`. Read their answers with `subagent_result`. Pass `session_id` to continue a saved conversation.
+- [Set file and execution permissions](packages/pi-better-sandbox/README.md) — pi-better-sandbox. Use `/harness-settings sandbox` to configure Main, Subagents, and Background tasks. Fresh profiles start off. OS confinement uses Seatbelt on macOS or Bubblewrap on Linux.
+- [Run a short SSH command](packages/pi-better-ssh/README.md) — pi-better-ssh. `remote_bash` waits for output from the selected host. For a durable remote job or readiness check, use [Background Tasks with SSH](packages/pi-better-background-tasks/docs/usage.md#remote-ssh).
+- [Reconnect to a remote Pi session](packages/pi-better-server/README.md#connect-and-disconnect) — pi-better-server also provides the shared local task runtime. Set `PI_BETTER_SERVER_ENABLE_REMOTE=1` before launching Pi for `/harness-settings remote`, `/harness-settings detach`, and `pi-remote`.
+- [Configure the navigator and completion delivery](packages/pi-better-harness/README.md#harness-settings) — `/harness-settings` controls the shared view and when busy sessions receive results.
+- [Route models by price](packages/pi-better-model-router/README.md) — install pi-better-model-router separately. Select `router/deepseek-flash-auto` for DeepSeek and Ollama Cloud.
+- [Read responses aloud](packages/pi-better-read-aloud/README.md) — pi-better-read-aloud is an unpublished, checkout-only extension.
+
+## Worker definitions and development
+
+- [Worker role catalog](agent-catalog.yaml) — machine-readable paths to role definitions. The [subscription contract](packages/pi-better-subagents/docs/catalog-subscription.md) covers Git revisions and `npm run catalog:check`.
+- [Development and release](docs/development-and-release.md#development) — Node.js requirements, verification commands, and loading a checkout in Pi.
+- [Architecture decisions](docs/adr/README.md) — design rationale for the sandbox, runtime, task ownership, and goal lifecycle.

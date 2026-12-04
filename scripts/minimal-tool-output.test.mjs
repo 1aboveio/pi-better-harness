@@ -1076,6 +1076,7 @@ test("fullscreen mouse dispatch expands a folded row to all original detail and 
 });
 
 test("the contributed hub control changes real tool rows, shares command state, restores branches and rolls back failed saves", async () => {
+  writeFileSync(join(settingsRoot, "settings.json"), JSON.stringify({ piBetterHarness: { toolOutput: { version: 1, enabled: false } } }));
   const handlers = new Map();
   const commands = new Map();
   const entries = [];
@@ -1269,6 +1270,8 @@ test("the command toggles existing rows, persists session preference, and restor
   });
   shutdowns.push(() => handlers.get("session_shutdown")());
   await handlers.get("session_start")({}, ctx);
+  assert.doesNotMatch(rendered(existing), /RESULT_BODY_SENTINEL/, "fresh TUI sessions start in minimal mode");
+  assert.equal(entries.length, 0, "the built-in default does not write a session override");
   await commands.get("harness-settings").handler("tool-output minimal", ctx);
   assert.doesNotMatch(rendered(existing), /RESULT_BODY_SENTINEL/);
   assert.equal(entries.at(-1).data.enabled, true);
@@ -1531,7 +1534,6 @@ test("the extension folds at settlement, keeps continuations visible, resumes hi
   const second = placedTool("second", ui);
   chat.addChild(first);
   chat.addChild(second);
-  await commands.get("harness-settings").handler("tool-output minimal", ctx);
   const callback = new CustomMessageComponent({ customType: "subagent-stuck", content: "Worker stalled\nSESSION_CALLBACK_DETAIL" });
   chat.addChild(callback);
   assert.equal(callback.render(100).length, 1, "new notifications inherit minimal mode");
