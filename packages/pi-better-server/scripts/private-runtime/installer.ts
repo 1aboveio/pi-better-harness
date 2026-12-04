@@ -82,16 +82,23 @@ try {
   let reportedWait = false;
   for (;;) {
     cancelled();
-    try { mkdirSync(lock, { mode: 0o700 }); acquired = true; break; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (lstatSync(lock).isSymbolicLink()) throw new Error("permission: unsafe build lock");
-      if (!reportedWait) { process.stderr.write("Waiting for runtime build owner; the lock will not be reclaimed by age.\n"); reportedWait = true; }
-      if (Date.now() >= deadline) throw new Error("build lock busy: owner was not reclaimed");
-      await delay(200);
+    // Published releases are immutable. A verifier can wait for an active
+    // publisher without leaving a writer lock if the verifier is terminated.
+    if (mode !== "reuse-only") {
+      try { mkdirSync(lock, { mode: 0o700 }); acquired = true; break; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     }
+    const owner = lstatSync(lock, { throwIfNoEntry: false });
+    if (!owner) {
+      if (mode === "reuse-only") break;
+      continue;
+    }
+    if (!owner.isDirectory() || owner.isSymbolicLink()) throw new Error("permission: unsafe build lock");
+    if (!reportedWait) { process.stderr.write("Waiting for runtime build owner; the lock will not be reclaimed by age.\n"); reportedWait = true; }
+    if (Date.now() >= deadline) throw new Error("build lock busy: owner was not reclaimed");
+    await delay(200);
   }
-  writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, work }), { flag: "wx", mode: 0o600 });
+  if (acquired) writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, work }), { flag: "wx", mode: 0o600 });
   const distribution = nodeDistribution(payload.build.platform);
   const runtime = validateStaged({ format: 1, build: payload.build, root: finalRoot, node: join(finalRoot, distribution.nodePath), entrypoint: join(finalRoot, "src/cli.ts"), manifestPath: join(finalRoot, "runtime.json"), installRoot });
   const release = lstatSync(finalRoot, { throwIfNoEntry: false });
