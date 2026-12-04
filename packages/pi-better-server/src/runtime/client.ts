@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { closeSync, openSync, readFileSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { checkWindowsFile } from "./windows-directory.ts";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
@@ -146,7 +147,9 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   try { runtime = await stageLocalRuntime({ artifact, installRoot: options.installRoot ?? join(root.agentDir, "managed-runtime"), signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
   catch (error) { throw new Error(`runtime-unavailable: ${String(error)}. Connect to the network to cache the pinned runtime, or repair the reported corrupt cache; no fallback manager was started.`); }
   options.signal?.throwIfAborted();
-  const fd = openSync(join(root.serverDir, "daemon.log"), "a", 0o600);
+  const logPath = join(root.serverDir, "daemon.log");
+  if (process.platform === "win32" && lstatSync(logPath, { throwIfNoEntry: false })) checkWindowsFile(logPath);
+  const fd = openSync(logPath, "a", 0o600);
   try {
     const env = { ...process.env, PI_SERVER_DIR: root.serverDir, PI_CODING_AGENT_DIR: root.agentDir, PI_SERVER_AGENT: "pi" };
     for (const key of ["NODE_OPTIONS", "PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT"]) delete (env as NodeJS.ProcessEnv)[key];

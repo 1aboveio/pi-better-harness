@@ -214,6 +214,10 @@ jobs:
         run: npx vitest run src/process-windows.test.ts src/process-windows.integration.test.ts src/runtime-windows.test.ts src/windows-paths.test.ts
         working-directory: packages/pi-better-background-tasks
 
+      - name: Managed runtime NTFS directory and state ACLs
+        if: env.AFFECTED == 'true'
+        run: node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts
+
       - name: Refresh shared launch and policy sources
         if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
         run: |
