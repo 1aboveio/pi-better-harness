@@ -42,6 +42,12 @@ All notable changes to this project are documented in this file. The format is b
 
 - Use the shared Web prompt settings entry. The Windows tests exercise sandbox admission through registered tools.
 
+## [pi-better-harness@0.67.2] - 2026-12-04
+
+### Changed
+
+- npm and pi.dev now use the GitHub homepage README with three feature recordings and the installation guide.
+
 ## [pi-better-harness@0.67.1] - 2026-12-04
 
 ### Changed

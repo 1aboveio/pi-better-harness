@@ -17,7 +17,7 @@ on:
           - pi-better-model-router
           - pi-better-harness
       harness_docs_base:
-        description: "For a Harness documentation patch, reuse the bundled components from this published Harness version"
+        description: "For a Harness documentation patch, reuse all runtime files from this published Harness version"
         required: false
         type: string
 
@@ -137,12 +137,13 @@ jobs:
             cp -a "$component" "$destination"
           done
           node scripts/generate-harness-changelog.mjs
-          npm pack -w "$WORKSPACE" --ignore-scripts --pack-destination "$candidate_dir"
-          archive=("$candidate_dir/"*.tgz)
-          tar -xzf "${archive[0]}" -C "$candidate_dir"
           cp "$WORKSPACE/README.md" "$WORKSPACE/CHANGELOG.md" "$WORKSPACE/package.json" "$base_dir/package/"
+          archive="$candidate_dir/pi-better-harness-docs.tgz"
+          tar -tzf "$base_dir/pi-better-harness-$BASE.tgz" > "$candidate_dir/files"
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C "$base_dir" -T "$candidate_dir/files"
+          tar -xzf "$archive" -C "$candidate_dir"
           diff -qr "$base_dir/package" "$candidate_dir/package"
-          echo "HARNESS_DOCS_TARBALL=${archive[0]}" >> "$GITHUB_ENV"
+          echo "HARNESS_DOCS_TARBALL=$archive" >> "$GITHUB_ENV"
           echo "npm_config_ignore_scripts=true" >> "$GITHUB_ENV"
 
       - name: Pack dry run
