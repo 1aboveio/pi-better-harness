@@ -382,7 +382,7 @@ test("a failing detail subscriber requests resync without failing shared publica
   } finally { detail.close(); list.close(); }
 });
 
-test("a detail read between a log append and indexing recovers on the same subscription", async () => {
+test("a detail read between a log append and indexing recovers on the same subscription", async t => {
   const root = mkdtempSync(join(tmpdir(), "scope-live-detail-"));
   const id = "sa_detail", dir = join(root, "runs", id), log = join(dir, "output.log");
   const event = (text: string) => JSON.stringify({ type: "message_update", message: { role: "assistant", content: text } }) + "\n";
@@ -410,6 +410,19 @@ test("a detail read between a log append and indexing recovers on the same subsc
     assert.equal(events[0].snapshot.rows[0].detail.transcript.entries[0].content[0].text, "second");
     assert.equal(unrelatedUpdates, 0);
     assert.equal(model.metrics.logProjections - before, 1);
+
+    const oversized = { type: "message_end", message: { role: "assistant", content: "x".repeat(1600 * 1024) } };
+    writeFileSync(log, JSON.stringify(oversized) + "\n");
+    await model.reconcile();
+    await t.waitFor(() => assert.equal(events.at(-1)?.snapshot?.status, "degraded"));
+    const rejected = events.at(-1).snapshot;
+    assert.equal(rejected.status, "degraded");
+    assert.match(rejected.reason, /detail exceeds/);
+    assert.equal(rejected.rows[0].meta.id, id);
+    assert.equal(rejected.rows[0].detail, undefined);
+    writeFileSync(log, event("fits again"));
+    await model.reconcile();
+    await t.waitFor(() => assert.equal(events.at(-1)?.snapshot?.rows[0]?.detail?.transcript.entries[0].content[0].text, "fits again"));
   } finally { queries.close(); await model.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

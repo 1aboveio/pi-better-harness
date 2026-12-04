@@ -11,7 +11,8 @@ import { startWorkObservation, stopWorkObservation, workObservation, observeWork
 test("an open detail receives transcript-only changes without collecting the session list", async t => {
     const root = realpathSync(mkdtempSync("/tmp/pi-transcript-"));
     let detailSocket, transcript = "initial", listReads = 0, seq = 1;
-    const detail = () => ({ instanceId: "fixture", seq, status: "ready", rows: [{ meta: { id: "run" }, detail: { transcript } }] });
+    let reason, rejectDetail = false, detailRequests = 0;
+    const detail = () => ({ instanceId: "fixture", seq, status: reason ? "degraded" : "ready", reason, rows: [{ meta: { id: "run" }, detail: { transcript } }] });
     const server = createServer(socket => {
         let buffer = "";
         socket.on("close", () => { if (detailSocket === socket) detailSocket = undefined; });
@@ -24,6 +25,11 @@ test("an open detail receives transcript-only changes without collecting the ses
                 if (command.type === "runtime_get_snapshot") listReads++;
                 if (command.type === "runtime_subscribe" && command.scope.detail) {
                     assert.equal(command.scope.id, "run");
+                    detailRequests++;
+                    if (rejectDetail) {
+                        socket.write(JSON.stringify({ id: command.id, success: false, error: "state-degraded: detail exceeds the bounded snapshot allowance" }) + "\n");
+                        continue;
+                    }
                     detailSocket = socket; data = detail();
                 }
                 socket.write(JSON.stringify({ id: command.id, success: true, data }) + "\n");
@@ -38,10 +44,22 @@ test("an open detail receives transcript-only changes without collecting the ses
         await t.waitFor(() => assert.equal(requestWorkDetail("run")?.detail?.transcript, "initial"));
         const reads = listReads;
         transcript = "appended"; seq++;
+        reason = "An unrelated assignment is unverified.";
         detailSocket.write(JSON.stringify({ type: "event", event: { type: "runtime_snapshot", snapshot: detail() } }) + "\n");
         await t.waitFor(() => assert.equal(requestWorkDetail("run")?.detail?.transcript, "appended"));
+        assert.equal(requestWorkDetail("run").observationError, reason);
+        assert.equal(requestWorkDetail("run").meta.id, "run");
         stop();
         await t.waitFor(() => assert.equal(detailSocket, undefined));
+        rejectDetail = true;
+        const stopRejected = observeWorkDetail("run", () => {});
+        await t.waitFor(() => assert.match(requestWorkDetail("run")?.observationError ?? "", /detail exceeds/));
+        const rejectedCount = detailRequests;
+        await delay(250);
+        assert.equal(detailRequests, rejectedCount, "a permanent rejection cannot schedule another subscription");
+        stopRejected();
+        rejectDetail = false;
+        reason = undefined;
         transcript = "written while closed"; seq++;
         observeWorkDetail("run", () => {});
         await t.waitFor(() => assert.equal(requestWorkDetail("run")?.detail?.transcript, transcript));
