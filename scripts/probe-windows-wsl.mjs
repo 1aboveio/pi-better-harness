@@ -57,3 +57,4 @@ for (const distro of distros) {
   if (result.exit === 0) usable = true;
 }
 console.log(usable ? "Candidate WSL 2 prerequisites observed." : "WSL 2 prerequisites not demonstrated on this guest.");
+if (!usable && process.argv.includes("--require-wsl2")) process.exitCode = 1;
