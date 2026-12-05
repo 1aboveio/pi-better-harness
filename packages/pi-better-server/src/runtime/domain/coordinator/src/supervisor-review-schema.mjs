@@ -3,6 +3,11 @@ export const SUPERVISOR_RECIPIENT_INDEX = `CREATE INDEX IF NOT EXISTS supervisor
     json_extract(owner_json, '$.workspace'), json_extract(owner_json, '$.sessionId'), seq)
     WHERE decision = 'confirmed' AND json_extract(owner_json, '$.kind') = 'parent-session'
     AND json_extract(owner_json, '$.assignmentId') IS NULL`;
+export const SUPERVISOR_DELIVERY_CLAIMS_DDL = `CREATE TABLE IF NOT EXISTS supervisor_delivery_claims (
+    review_seq INTEGER PRIMARY KEY REFERENCES supervisor_review_deliveries(review_seq),
+    claim_id TEXT NOT NULL,
+    writer_id TEXT NOT NULL
+)`;
 export const SUPERVISOR_REVIEW_DDL = [
     `CREATE TABLE IF NOT EXISTS supervisor_reviews (
         seq INTEGER PRIMARY KEY,
@@ -54,4 +59,5 @@ export const SUPERVISOR_REVIEW_DDL = [
         started_at INTEGER NOT NULL,
         PRIMARY KEY (review_seq, attempt_id)
     ) WITHOUT ROWID`,
+    SUPERVISOR_DELIVERY_CLAIMS_DDL,
 ];

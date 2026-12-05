@@ -5,8 +5,8 @@
  *
  * Two rules matter for durability:
  *
- * 1. Every stored string is bounded and single-line, so one record cannot grow
- *    without limit or smuggle structured data into a column that is read back.
+ * 1. Stored strings are bounded and single-line by default. Explicit message
+ *    fields can preserve line breaks for delivery.
  * 2. Credential material is refused instead of stored. The API has no field for
  *    a token, key or environment value; these checks close the free-text and
  *    reference channels (`continuationNote`, `reason`, `summary`, `authorityRef`)
@@ -78,17 +78,17 @@ const SECRET_PATTERNS = [
 function fail(field, detail) {
     throw new StoreError("validation", `Invalid ${field}: ${detail}`);
 }
-function assertPlainString(field, value, max) {
+function assertPlainString(field, value, max, multiline = false) {
     if (typeof value !== "string")
         fail(field, "must be a string");
     if (value.length === 0)
         fail(field, "must not be empty");
     if (value.length > max)
         fail(field, `must be at most ${max} characters`);
-    // Control characters would corrupt a single-line record and hide content.
     // eslint-disable-next-line no-control-regex
-    if (/[\u0000-\u001f\u007f]/.test(value))
-        fail(field, "must be a single line without control characters");
+    const controls = multiline ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/ : /[\u0000-\u001f\u007f]/;
+    if (controls.test(value))
+        fail(field, multiline ? "must not contain control characters" : "must be a single line without control characters");
     for (const { label, pattern } of SECRET_PATTERNS) {
         if (pattern.test(value))
             fail(field, `must not contain ${label}`);
@@ -98,6 +98,16 @@ function assertPlainString(field, value, max) {
 /** Bounded, single-line, secret-free text for notes, reasons and summaries. */
 export function requireText(field, value, max) {
     return assertPlainString(field, value, max).trim();
+}
+/** Keep the exact whitespace of bounded text that the operator reviews and sends. */
+export function requireMessageText(field, value, max) {
+    const text = assertPlainString(field, value, max, true);
+    if (!text.trim())
+        fail(field, "must not be blank");
+    // SQLite would replace a lone surrogate, changing the approved message.
+    if (/[\uD800-\uDFFF]/u.test(text))
+        fail(field, "must be well-formed Unicode");
+    return text;
 }
 /** Optional free text: `undefined`, `null` and `""` are recorded as null. */
 export function optionalText(field, value, max) {

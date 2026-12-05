@@ -59,6 +59,12 @@ export type StoreErrorCode =
     | "evidence-read-required"
     /** The acknowledged evidence revision is not the dependency's terminal revision. */
     | "stale-evidence"
+    /** The intervention id is not registered in this store. */
+    | "unknown-review"
+    /** The requested review revision is out of date. */
+    | "stale-review"
+    /** The review or its delivery cannot perform the requested transition. */
+    | "review-state"
     /** The outbox event is not in a state that allows the requested step. */
     | "outbox-state"
     /** The store has been closed. */
