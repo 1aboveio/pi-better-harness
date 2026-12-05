@@ -36,7 +36,7 @@ jobs:
               icacls.exe $project.FullName /grant ("*{0}:(OI)(CI)M" -f $user.SID.Value) | Out-Null
               if ($LASTEXITCODE -ne 0) { throw 'Project ACL failed' }
               Set-Content "$base\outside.txt" 'public test marker' -Encoding ascii
-              icacls.exe "$base\outside.txt" /grant '*S-1-15-2-1:R' ("*{0}:R" -f $user.SID.Value) | Out-Null
+              icacls.exe "$base\outside.txt" /grant '*S-1-15-2-1:R' ("*{0}:M" -f $user.SID.Value) | Out-Null
               if ($LASTEXITCODE -ne 0) { throw 'Marker ACL failed' }
             }
             Set-Content "$root\second-volume.txt" $other.FullName -Encoding ascii
