@@ -83,13 +83,13 @@ function verify(directory, mode = "fresh") {
     cwd: directory, env: launchEnv, stdio: "inherit", windowsHide: true, timeout: 840000,
   });
 }
-function verifyDirect(directory, entry) {
+function verifyDirect(directory, entry, backgroundEntry) {
   for (const path of ["scripts/smoke-direct-subagents.mjs", "packages/pi-better-server/package.json", "packages/pi-better-server/test/support/subagent-offline-model.ts"]) {
     const dest = join(directory, path);
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(fileURLToPath(new URL("../" + path, import.meta.url)), dest);
   }
-  execFileSync(process.execPath, ["--import", "tsx", "scripts/smoke-direct-subagents.mjs", entry], {
+  execFileSync(process.execPath, ["--import", "tsx", "scripts/smoke-direct-subagents.mjs", entry, backgroundEntry], {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 180000,
   });
 }
@@ -104,14 +104,14 @@ function verifyDirectBackground(directory, entries, autoCache) {
 try {
   npmRun(install, ["install", ...candidates, ...sdk]);
   if (process.argv.includes("--direct-only")) {
-    verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts");
+    verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts", "node_modules/pi-better-harness/extensions/background-tasks/index.ts");
     verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`));
     const standalone = join(root, "standalone");
     mkdirSync(standalone);
     const standalonePacks = candidates.filter(path => /pi-better-(?:server|subagents|background-tasks)-[^/\\]+\.tgz$/.test(path));
     assert.equal(standalonePacks.length, 3);
     npmRun(standalone, ["install", ...standalonePacks, ...sdk]);
-    verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts");
+    verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts");
     verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts"]);
   } else {
     if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");

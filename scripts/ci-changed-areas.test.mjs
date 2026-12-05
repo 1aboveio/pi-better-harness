@@ -72,6 +72,10 @@ test("Windows checks follow their packages, shared sources and generation script
     "scripts/sync-runtime-domain.mjs",
     "packages/pi-better-server/src/runtime/client.ts",
     "packages/pi-better-server/src/runtime/status-cli.ts",
+    "scripts/fixtures/direct-background-tools.mjs",
+    "scripts/smoke-direct-subagents.mjs",
+    "scripts/verify-windows-product.mjs",
+    "packages/pi-better-server/test/support/subagent-offline-model.ts",
     "scripts/sync-operation-coordinator.mjs",
     "scripts/sync-runtime-client.mjs",
     "scripts/sync-shared-sandbox-core.mjs",
@@ -81,10 +85,8 @@ test("Windows checks follow their packages, shared sources and generation script
 
   for (const path of [
     "packages/pi-better-server/src/remote/context.ts", "CONTRIBUTING.md",
-    "packages/pi-better-server/test/support/subagent-offline-model.ts",
     "scripts/smoke-subagent-bootstrap.mjs",
     "scripts/fixtures/windows-public-tools.mjs",
-    "scripts/verify-windows-product.mjs",
     "scripts/fixtures/subagent-console.ps1",
     "scripts/fixtures/subagent-console.mjs",
     "scripts/verify-windows-managed-artifact.mjs",

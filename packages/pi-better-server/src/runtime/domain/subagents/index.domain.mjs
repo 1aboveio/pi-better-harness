@@ -25,7 +25,7 @@ import { createAssignmentProjector } from "./assignment-projection.mjs";
 import { historicalWaits, attentionRevision, attentionDismissed, dismissAttention } from "./historical-attention.domain.mjs";
 import { registerAssignmentAttempt, commitAssignmentTerminal, readOutcome, receiptOutcome, outcomeTranscriptReceipt, inspectOutcome, createOutcomeHost, closeOutcomeHost, claimOutcome } from "./assignment-outcomes.domain.mjs";
 import { currentSandboxPermissions } from "./permission-policy.domain.mjs";
-import { assertWaitToolDependencies, createToolDescriptor } from "./operation-bridge-types.domain.mjs";
+import { assertWaitToolDependencies, createToolDescriptor, OPERATION_BRIDGE_ENV_KEYS, OPERATIONS_ENABLED_ENV } from "./operation-bridge-types.domain.mjs";
 import { requestResumeAdmission } from "./worker-waits.domain.mjs";
 import { Worker } from "node:worker_threads";
 import { existsSync, writeFileSync, mkdirSync, renameSync, statSync } from "node:fs";
@@ -3225,7 +3225,7 @@ function installSubagents(pi, managed) {
             assertWaitToolDependencies(bridgePlan.capabilities, bridgePlan.tools);
             const bridgeEnabled = bridgePlan.tools.length > 0;
             if (direct && allow.split(",").some(name => [...DEFAULT_WORKER_BRIDGE_TOOLS, "report_assignment_result", ...SUBAGENT_TOOLS].includes(name.trim()))) {
-                throw new Error("Durable worker operations and nested delegation require Managed execution.");
+                throw new Error("Durable worker operations and nested delegation require Managed execution. Run ordinary background work in the owning foreground session, or select Managed Subagents and Background Tasks for supervised worker operations.");
             }
             if (bridgeEnabled) {
                 allow = [...new Set([...allow.split(",").filter(Boolean), ...bridgePlan.tools])].join(",");
@@ -3390,11 +3390,9 @@ function installSubagents(pi, managed) {
             const sessionArgs = resume
                 ? ["--session", resume.conversation.path, "--session-dir", childSessionDir]
                 : ["--session-dir", childSessionDir, "--session-id", id];
-            // The bridge extension is added to the command, not to the frozen
-            // recipe: whether a supervising Background host is installed is a
-            // supervision capability, not a tool implementation, so it must not
-            // invalidate a conversation's saved recipe when it appears later.
-            const commandExtArgs = bridgeEnabled
+            // Keep the bridge out of the frozen recipe. A Direct worker loads
+            // the same extension only to explain why its bridge is disabled.
+            const commandExtArgs = bridgeEnabled || direct
                 ? [...extArgs, "--extension", workerPath(childBridgeExtensionPath(selfDir()))]
                 : extArgs;
             const args = [
@@ -3660,6 +3658,7 @@ function installSubagents(pi, managed) {
                 env: {
                     [STEER_FILE_ENV]: steerPathFor(id),
                     [PREFLIGHT_ENV]: preflightPath,
+                    ...(direct ? { ...Object.fromEntries(OPERATION_BRIDGE_ENV_KEYS.map(key => [key, ""])), [OPERATIONS_ENABLED_ENV]: "direct" } : {}),
                     ...(workerBridge?.env ?? {}),
                     ...(managedEnv ?? {}),
                 } }));

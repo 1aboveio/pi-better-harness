@@ -20,15 +20,11 @@ const mode = executionMode => writeFileSync(settings, JSON.stringify({ piBetterH
 } }));
 mode("direct");
 
-const { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+const { createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices, SessionManager } = await import("@earendil-works/pi-coding-agent");
 const autoCache = process.env.PI_TEST_BACKGROUND_AUTO_CACHE;
 const extensions = process.argv.slice(2).map(path => resolve(path));
 assert.ok(extensions.length, "Pass the installed Background Tasks entrypoint");
-const settingsManager = SettingsManager.create(root, agentDir);
-const loader = new DefaultResourceLoader({ cwd: root, agentDir, settingsManager, noExtensions: true,
-  additionalExtensionPaths: extensions, noSkills: true, noContextFiles: true });
-const manager = SessionManager.create(root, root);
-let session;
+let runtime;
 let testFailed = false;
 const text = result => result.content.map(part => part.text).join("\n");
 async function eventually(check) {
@@ -42,21 +38,26 @@ const spec = code => ({ shell: false, argv: [process.execPath, "-e", code] });
 const probe = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code === "ESRCH") return false; throw error; } };
 
 try {
-  await loader.reload();
-  ({ session } = await createAgentSession({ cwd: root, agentDir, settingsManager, sessionManager: manager, resourceLoader: loader }));
-  await session.bindExtensions({ mode: "rpc" });
-  const runner = session.extensionRunner;
-  const ctx = runner.createContext();
+  runtime = await createAgentSessionRuntime(async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
+    const services = await createAgentSessionServices({ cwd, agentDir, resourceLoaderOptions: {
+      noExtensions: true, additionalExtensionPaths: extensions, noSkills: true, noContextFiles: true,
+    } });
+    return { ...await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent }), services, diagnostics: services.diagnostics };
+  }, { cwd: root, agentDir, sessionManager: SessionManager.create(root, root) });
+  runtime.setRebindSession(session => session.bindExtensions({ mode: "rpc" }));
+  await runtime.session.bindExtensions({ mode: "rpc" });
+  const manager = runtime.session.sessionManager;
   const call = async (name, args, signal) => {
+    const runner = runtime.session.extensionRunner;
     const tool = runner.getAllRegisteredTools().find(item => item.definition.name === name)?.definition;
     assert.ok(tool, name);
-    const result = await tool.execute(randomUUID(), args, signal, undefined, ctx);
+    const result = await tool.execute(randomUUID(), args, signal, undefined, runner.createContext());
     assert.ok(!result.isError, text(result));
     return result;
   };
   function assertDirect(result) {
     assert.equal(result.details?.executionMode, "direct", text(result));
-    assert.equal(result.details.owner.sessionId, manager.getSessionId());
+    assert.equal(result.details.owner.sessionId, runtime.session.sessionManager.getSessionId());
     assert.equal(result.details.capabilities.durableWaits, false);
   }
   const spawn = await call("bg_task_spawn", spec('console.log("direct-spawn-output")'));
@@ -82,22 +83,58 @@ try {
   await assert.rejects(() => call("wait_for_operations", { task_ids: [watch.details.id], continuation_note: "wait" }), /live-session callbacks/);
   await assert.rejects(() => call("watch_delivery", {}), /require Managed/);
 
-  const longRunning = async (name, timeout_seconds) => {
+  const longRunning = async (name, timeout_seconds, callback = false) => {
     const pidFile = join(root, `${name}.pid`);
     const task = await call("bg_task_spawn", { ...spec(`const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
-      require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(child.pid)); setInterval(() => {}, 1000);`), callback: false, timeout_seconds });
+      require('node:fs').appendFileSync(${JSON.stringify(pidFile)}, JSON.stringify([process.pid, child.pid]) + '\\n'); setInterval(() => {}, 1000);`), callback, timeout_seconds });
     assertDirect(task);
-    await eventually(() => existsSync(pidFile) && Number(readFileSync(pidFile, "utf8")) > 0);
-    return { id: task.details.id, pid: Number(readFileSync(pidFile, "utf8")) };
+    await eventually(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").endsWith("\n"));
+    const launches = () => readFileSync(pidFile, "utf8").trim().split("\n").map(JSON.parse);
+    const pids = launches()[0];
+    return { id: task.details.id, pids, launches };
   };
   const timed = await longRunning("timeout", 3);
-  await eventually(async () => text(await call("bg_task_status", timed)).includes("timed_out"));
-  await eventually(() => !probe(timed.pid));
+  await eventually(async () => text(await call("bg_task_status", { id: timed.id })).includes("timed_out"));
+  await eventually(() => timed.pids.every(pid => !probe(pid)));
   const stopped = await longRunning("stop", 20);
   mode("managed");
   assert.match(text(await call("bg_task_stop", { id: stopped.id })), /cleanup confirmed/);
-  await eventually(() => !probe(stopped.pid));
+  await eventually(() => stopped.pids.every(pid => !probe(pid)));
   mode("direct");
+
+  // Persist a transcript entry so the original owner can be reopened through /resume.
+  manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Offline fixture session" }],
+    api: "openai-completions", provider: "test", model: "model", stopReason: "stop", timestamp: Date.now(),
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+  assert.ok(existsSync(manager.getSessionFile()));
+  const outgoing = await longRunning("session-new", 60, true);
+  async function replaceSession(action, task, replace) {
+    assert.ok(task.pids.every(probe), "Expected the outgoing command and its descendant to be running");
+    const started = performance.now();
+    let teardownMs;
+    runtime.setBeforeSessionInvalidate(() => { teardownMs = performance.now() - started; });
+    assert.deepEqual(await replace(), { cancelled: false });
+    runtime.setBeforeSessionInvalidate(undefined);
+    assert.ok(teardownMs < 5_000, `Outgoing session teardown took ${teardownMs} ms`);
+    await eventually(() => task.pids.every(pid => !probe(pid)));
+    const replacementMs = performance.now() - started;
+    assert.ok(replacementMs < 10_000, `Session replacement and cleanup took ${replacementMs} ms`);
+    await assert.rejects(() => call("bg_task_status", { id: task.id, all: true }), /unavailable to this live session/);
+    assert.ok(!text(await call("bg_task_list", { all: true })).includes(task.id));
+    assert.ok(!JSON.stringify(runtime.session.sessionManager.getBranch()).includes(task.id), "Replacement received an outgoing callback");
+    assert.deepEqual(task.launches(), [task.pids]);
+    console.log(`Real SDK ${action}: outgoing teardown ${Math.round(teardownMs)} ms, replacement with both processes gone ${Math.round(replacementMs)} ms, one recorded launch`);
+  }
+  await replaceSession("newSession", outgoing, () => runtime.newSession());
+  assert.notEqual(runtime.session.sessionManager.getSessionId(), manager.getSessionId());
+  const replacement = await longRunning("session-resume", 60, true);
+  await replaceSession("switchSession", replacement, () => runtime.switchSession(manager.getSessionFile()));
+  assert.equal(runtime.session.sessionManager.getSessionId(), manager.getSessionId());
+  await assert.rejects(() => call("bg_task_stop", { id: outgoing.id, all: true }), /unavailable to this live session/);
+  assert.ok(!text(await call("bg_task_list", { all: true })).includes(outgoing.id));
+  assert.deepEqual(outgoing.launches(), [outgoing.pids]);
+  console.log("Real SDK new/resume replaced both owners, cleaned up both live process trees within the bound, and did not adopt or replay either command");
+
   assert.ok(!existsSync(join(agentDir, "server-registration-v1.json")), "Direct initialized Managed runtime");
   assert.ok(!existsSync(join(agentDir, "background-tool-admission")), "Direct used Managed admission");
   if (autoCache) {
@@ -140,16 +177,15 @@ try {
     mode("direct");
   }
   const shutdown = await longRunning("shutdown", 20);
-  await runner.emit({ type: "session_shutdown", reason: "reload" });
-  await eventually(() => !probe(shutdown.pid));
+  await runtime.session.reload();
+  await eventually(() => shutdown.pids.every(pid => !probe(pid)));
   console.log("Direct installed batch, watch, list, managed capability refusal, timeout, owned stop after mode change, and reload cleanup passed");
 } catch (error) {
   testFailed = true;
   throw error;
 } finally {
   try {
-    await session?.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-    session?.dispose();
+    await runtime?.dispose();
     if (autoCache) await eventually(() => !existsSync(join(agentDir, "server", "daemon-owner")));
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   } catch (error) {

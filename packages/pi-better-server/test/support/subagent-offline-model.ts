@@ -30,6 +30,14 @@ export async function startContinuationModel(artifacts: string) {
     writeFileSync(join(artifacts, `request-${key}.json`), JSON.stringify({ model: body.model, prompt }));
     const path = join(artifacts, `control-${key}.json`);
     const control = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+    if (control.captureToolExchange) {
+      const toolResponses = body.messages.filter((message: any) => message.role === "tool");
+      writeFileSync(join(artifacts, `${toolResponses.length ? "tool-results" : "tool-loadout"}-${key}.json`), JSON.stringify({
+        toolNames: body.tools?.map((tool: any) => tool.function.name) ?? [],
+        system: body.messages.filter((message: any) => ["system", "developer"].includes(message.role)),
+        toolResponses,
+      }));
+    }
     if (control.holdForForegroundExit) {
       const released = join(artifacts, `release-${key}`);
       await new Promise<void>((resolve, reject) => {
