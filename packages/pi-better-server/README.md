@@ -524,7 +524,8 @@ The workspace lands under the target's `<server dir>/workspaces/<session id>/` u
 
 Ownership: each daemon keeps `ownership.json` (`owned` -> `fenced` -> `moved`, with an
 `epoch`). A fenced or moved session refuses every command and is not resumed on boot, so
-there is never a second live writer. Any failure before the acknowledgement aborts the
+there is never a second live writer. A failed export unfences the source. Once the target
+has been contacted to begin the transfer, a failure before acknowledgement aborts the
 target and unfences the source. If the target cannot be reached to learn whether it
 took the session, the source stays fenced and says so; `pi-remote move --abort <session>`
 unfences it once the target is known not to hold it. If the target owns the session and only
@@ -538,7 +539,12 @@ The agent-agnostic core lives in `src/core/` (no Pi imports): `bundle.ts`
 (createBundle / verifyBundle / materializeWorkspace / digestWorktree), `ownership.ts`,
 `transfer.ts`, `exclusions.ts`. `src/move/` is the Pi glue.
 
-Bundle format (`formatVersion: 1`), a tar of regular files:
+The bundle is a tar of regular files. Full-workspace transfers between updated peers use
+format 2. Session-only transfers and workspaces with equivalent exclusion rules can still
+use format 1 with older peers. If the workspace depends on changed rules, such as a tracked
+`.env.example`, update `pi-better-server` on both ends and retry. An updated exporter refuses
+affected transfers before upload. An updated receiver refuses affected legacy bundles before
+taking session ownership.
 
 | member | content |
 | --- | --- |

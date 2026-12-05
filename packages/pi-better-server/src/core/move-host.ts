@@ -64,7 +64,7 @@ export class MoveHost {
       case "move_fence":
         return { sessionId: command.sessionId, data: await this.fence(command.sessionId, checkId("moveId", command.moveId), command.waitMs ?? DEFAULT_FENCE_WAIT_MS) };
       case "move_export":
-        return { sessionId: command.sessionId, data: this.export(command.sessionId, checkId("moveId", command.moveId), command.includeWorkspace, command.compression) };
+        return { sessionId: command.sessionId, data: this.export(command, checkId("moveId", command.moveId)) };
       case "move_read":
         return { data: this.read(checkId("moveId", command.moveId), command.offset, command.length) };
       case "move_retire":
@@ -114,7 +114,8 @@ export class MoveHost {
     return { daemonId: adapter.ownership.daemonId, epoch: record.epoch };
   }
 
-  private export(sessionId: string, moveId: string, includeWorkspace?: boolean, compression?: "gzip" | "none"): { size: number; sha256: string; files: number; worktreeFiles: number; excluded: number } {
+  private export(command: Extract<MoveCommand, { type: "move_export" }>, moveId: string): { size: number; sha256: string; files: number; worktreeFiles: number; excluded: number } {
+    const { sessionId, includeWorkspace, compression, workspaceBundleV2 } = command;
     const { adapter } = this;
     const record = adapter.ownership.get(sessionId);
     if (record.state !== "fenced" || record.moveId !== moveId) throw new Error(`Session ${sessionId} is not fenced by move ${moveId}`);
@@ -127,6 +128,7 @@ export class MoveHost {
       ...adapter.bundleSession(sessionId),
       ...(includeWorkspace !== undefined ? { includeWorkspace } : {}),
       ...(compression !== undefined ? { compression } : {}),
+      legacyWorkspace: workspaceBundleV2 !== true,
       outFile,
       ownership: { epoch: record.epoch, from: adapter.ownership.daemonId, moveId },
     });
