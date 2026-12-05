@@ -2800,7 +2800,7 @@ function installSubagents(pi, managed) {
     const registeredSpawnSchemas = new Map();
     const registerSpawnTool = (definition) => {
         registeredSpawnSchemas.set(definition.name, definition.parameters);
-        pi.registerTool(managed ? { ...definition, async execute(key, params, signal, onUpdate, ctx) {
+        const registered = managed ? { ...definition, async execute(key, params, signal, onUpdate, ctx) {
                 ctx = captureLaunchContext(ctx);
                 restoreDelegationMode(ctx);
                 await workerOperations.start();
@@ -2850,7 +2850,10 @@ function installSubagents(pi, managed) {
                             content: [...result.content, { type: "text", text: "Auto used direct execution because the managed runtime was unavailable before submission. Keep this foreground session open." }] };
                     }
                 }));
-            } });
+            } };
+        pi.registerTool(registered);
+        if (definition.name === "subagent_spawn")
+            acceptanceSpawnToolRef = registered;
     };
     announceExecutionAdapter(pi, {
         parametersFor: (name) => registeredSpawnSchemas.get(name),
@@ -4176,7 +4179,6 @@ function installSubagents(pi, managed) {
             }
         },
     };
-    acceptanceSpawnToolRef = acceptanceSpawnTool;
     registerSpawnTool(acceptanceSpawnTool);
     // ---- subagent_spawn_batch -------------------------------------------
     registerSpawnTool({
@@ -4485,7 +4487,6 @@ function installSubagents(pi, managed) {
             // completion callback even when the caller is the one who asked (#624).
             enqueueCompletionCallback(pi, id);
         } });
-    acceptanceStopToolRef = acceptanceStopTool;
     // A parked attempt may have exited, but its automatic resume is still armed.
     // Explicit stop must confirm durable cancellation, not just stop a process.
     const acceptanceStopToolWithParked = {
@@ -4518,7 +4519,8 @@ function installSubagents(pi, managed) {
             return acceptanceStopTool.execute(toolCallId, params, signal, onUpdate, ctx);
         },
     };
-    pi.registerTool(acceptanceStopToolWithParked);
+    acceptanceStopToolRef = acceptanceStopToolWithParked;
+    pi.registerTool(acceptanceStopToolRef);
     publishAcceptanceHooks();
     const agentOperations = createAgentOperations({
         get sharedCatalog() { return !directSelected(); },

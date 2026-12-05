@@ -2818,7 +2818,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     const registeredSpawnSchemas = new Map<string, object>();
     const registerSpawnTool: ExtensionAPI["registerTool"] = (definition) => {
         registeredSpawnSchemas.set(definition.name, definition.parameters);
-        pi.registerTool(managed ? { ...definition, async execute(key, params, signal, onUpdate, ctx) {
+        const registered: typeof definition = managed ? { ...definition, async execute(key, params, signal, onUpdate, ctx) {
             ctx = captureLaunchContext(ctx);
             restoreDelegationMode(ctx);
             await workerOperations.start();
@@ -2862,7 +2862,9 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                             content: [...result.content, { type: "text", text: "Auto used direct execution because the managed runtime was unavailable before submission. Keep this foreground session open." }] };
                     }
                 }) as never);
-        } });
+        } };
+        pi.registerTool(registered);
+        if (definition.name === "subagent_spawn") acceptanceSpawnToolRef = registered;
     };
     announceExecutionAdapter(pi, {
         parametersFor: (name) => registeredSpawnSchemas.get(name),
@@ -4244,7 +4246,6 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             }
         },
     };
-    acceptanceSpawnToolRef = acceptanceSpawnTool;
     registerSpawnTool(acceptanceSpawnTool);
 
     // ---- subagent_spawn_batch -------------------------------------------
@@ -4563,7 +4564,6 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         // completion callback even when the caller is the one who asked (#624).
         enqueueCompletionCallback(pi, id);
     } });
-    acceptanceStopToolRef = acceptanceStopTool;
     // A parked attempt may have exited, but its automatic resume is still armed.
     // Explicit stop must confirm durable cancellation, not just stop a process.
     const acceptanceStopToolWithParked = {
@@ -4597,7 +4597,8 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             ) => Promise<unknown>)(toolCallId, params, signal, onUpdate, ctx) as Promise<never>;
         },
     };
-    pi.registerTool(acceptanceStopToolWithParked as typeof acceptanceStopTool);
+    acceptanceStopToolRef = acceptanceStopToolWithParked as typeof acceptanceStopTool;
+    pi.registerTool(acceptanceStopToolRef);
     publishAcceptanceHooks();
 
     const agentOperations = createAgentOperations({
