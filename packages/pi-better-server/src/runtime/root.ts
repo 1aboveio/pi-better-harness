@@ -13,30 +13,24 @@ function ensureDirectory(path: string) {
 /** A cold daemon may recover tasks from all of these roots. The release cache
  * has its own verification immediately before executable reuse.
  */
-export function verifyWindowsRuntimeState({ agentDir, serverDir }: { agentDir: string; serverDir: string }, prepare = true) {
-  checkWindowsContents(serverDir);
+export function verifyWindowsRuntimeState({ agentDir, serverDir }: { agentDir: string; serverDir?: string }, prepare = true) {
+  if (serverDir !== undefined) checkWindowsContents(serverDir);
   const databases = ["operation-coordinator.sqlite", "runtime-log-checkpoints.sqlite", "supervisor-decisions.sqlite"];
   checkWindowsContents(agentDir, [
-    "catalog-host-admission", "subagent-launch-admission", "runtime-read-repair", "settings.json", "auth.json", "models.json", "models-store.json",
+    "catalog-host-admission", "runtime-read-repair", "settings.json", "auth.json", "models.json", "models-store.json",
+    ...(prepare ? [] : ["subagent-launch-admission"]),
     ...databases.flatMap(name => [name, name + "-shm", name + "-wal", name + "-journal"]),
   ]);
   // Windows can supply an 8.3 profile name in TEMP. Use the long name from the
   // verified handle in the daemon and in workers inheriting its environment.
   const temp = verifiedWindowsTemp(tmpdir());
   if (prepare) process.env.TEMP = process.env.TMP = temp;
-  for (const name of ["pi-better-background-tasks", "pi-better-subagents", "pi-better-subagent-workspaces"]) {
-    const path = join(temp, name);
-    if (prepare) ensureWindowsDirectory(path);
-    if (lstatSync(path, { throwIfNoEntry: false })) {
-      if (!prepare) ensureWindowsDirectory(path, false);
-      checkWindowsContents(path);
-    }
-  }
   const durable = process.env.PI_SUBAGENT_DURABLE_DIR?.trim() || join(agentDir, "subagents");
-  if (prepare) ensureWindowsDirectory(durable);
-  if (lstatSync(durable, { throwIfNoEntry: false })) {
-    if (!prepare) ensureWindowsDirectory(durable, false);
-    checkWindowsContents(durable);
+  for (const path of [join(temp, "pi-better-background-tasks"), join(temp, "pi-better-subagents"),
+    join(temp, "pi-better-subagent-workspaces"), durable]) {
+    if (!prepare && !lstatSync(path, { throwIfNoEntry: false })) continue;
+    ensureWindowsDirectory(path, prepare);
+    checkWindowsContents(path);
   }
 }
 

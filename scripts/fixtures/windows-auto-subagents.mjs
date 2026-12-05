@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -45,7 +45,7 @@ if (mode === "auto") {
 
 const requests = [];
 const model = await startContinuationModel(workspace, prompt => {
-    if (prompt.startsWith("Output the fixture answer for ") || prompt === "Unsafe shared state control") requests.push(prompt);
+    if (prompt.startsWith("Output the fixture answer for ") || prompt.startsWith("Unsafe shared state control")) requests.push(prompt);
 });
 let session, failed = false;
 async function waitFor(check, label) {
@@ -78,6 +78,26 @@ try {
     assert.equal((await call("subagent_settings", {})).details.executionMode, mode);
     assert.equal(existsSync(join(agent, registration)), false, "Public launch must start with no registered runtime");
     const options = { model: "test/model", thinking: "off", tools: "read", skills: [], isolation: false, callback: true };
+    if (mode === "auto" && !baseline) {
+        const manifest = resolve(runtimeClient, "../../artifacts/win32-x64.json");
+        const saved = manifest + ".fixture-backup";
+        const unsafe = join(agent, "runtime-read-repair");
+        // Missing installation data forces a refusal before runtimeRoot can register a transport.
+        renameSync(manifest, saved);
+        try {
+            symlinkSync(workspace, unsafe, "junction");
+            try {
+                await assert.rejects(() => call("subagent_spawn", { ...options, prompt: "Unsafe shared state control before registration" }),
+                    /runtime-read-repair.*reparse point/i);
+                assert.equal(existsSync(join(agent, registration)), false);
+                assertNoAdmission(agent);
+                const registry = join(temp, "pi-better-subagents");
+                assert.ok(!existsSync(registry) || !readdirSync(registry).some(name => name.startsWith("direct-")),
+                    "Refused launch must not allocate a Direct owner");
+                console.log("Unsafe shared state refused before registration", JSON.stringify({ package: entry, mode, path: unsafe, manifest }));
+            } finally { rmSync(unsafe); }
+        } finally { renameSync(saved, manifest); }
+    }
     const prompts = [];
     const ids = [];
     for (const name of mode === "auto" ? ["subagent_spawn", "subagent_spawn_batch"] : ["subagent_spawn"]) {
@@ -97,6 +117,7 @@ try {
         console.log("Public launch receipt", JSON.stringify({ package: entry, mode, name, details: receipt.details }));
         if (!baseline || mode === "auto") assert.equal(receipt.details.executionMode, "direct");
         if (!baseline) {
+            if (jobs.length > 1) assert.deepEqual(receipt.structuredContent, receipt.details);
             assert.equal(receipt.details.requestedExecutionMode, mode);
             assert.deepEqual(receipt.details.executionCapabilities, { durableContinuation: false, durableAssignments: false, workerWaits: false, nestedDelegation: false });
             if (mode === "auto") {

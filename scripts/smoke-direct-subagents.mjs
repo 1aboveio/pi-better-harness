@@ -97,6 +97,7 @@ try {
     assert.equal(batch.details.launched.length, 2, JSON.stringify(batch));
     assert.equal(batch.details.executionMode, "direct");
     assert.equal(batch.details.requestedExecutionMode, "direct");
+    assert.deepEqual(batch.structuredContent, batch.details);
     for (const {id} of batch.details.launched) {
         await waitFor(async () => {
             const result = await call("subagent_result", { id });
@@ -159,6 +160,7 @@ try {
     ] });
     assert.equal(autoBatch.details.executionMode, "direct");
     assert.equal(autoBatch.details.fallback.phase, "launch-connection");
+    assert.deepEqual(autoBatch.structuredContent, autoBatch.details);
     assert.equal(autoBatch.details.launched.length, 2);
     for (const {id} of autoBatch.details.launched) {
         await waitFor(async () => (await call("subagent_result", { id })).details.status === "completed");

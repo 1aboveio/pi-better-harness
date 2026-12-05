@@ -2828,6 +2828,10 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             catalogHostFrom(ctx);
             const mode = executionMode();
             const owner = foreground;
+            const withLaunchDetails = (result: Awaited<ReturnType<typeof definition.execute>>, fields: Record<string, unknown>) => {
+                const details = { ...result.details, ...fields };
+                return { ...result, details, ...("structuredContent" in result ? { structuredContent: details } : {}) };
+            };
             const launchDirect = () => {
                 signal?.throwIfAborted();
                 owner.assertOpen();
@@ -2841,8 +2845,8 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 restoreDelegationMode(ctx);
                 return owner.launch(signal, async () => {
                     const result = await definition.execute(key, params, signal, onUpdate, ctx);
-                    return { ...result, details: { ...result.details, executionMode: "direct", requestedExecutionMode: mode,
-                        executionCapabilities: { durableContinuation: false, durableAssignments: false, workerWaits: false, nestedDelegation: false } } };
+                    return withLaunchDetails(result, { executionMode: "direct", requestedExecutionMode: mode,
+                        executionCapabilities: { durableContinuation: false, durableAssignments: false, workerWaits: false, nestedDelegation: false } });
                 });
             };
             if (mode === "direct") return launchDirect();
@@ -2858,14 +2862,14 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                             void activateWorkObservation();
                         }
                         if (result.isError) return result;
-                        return { ...result, details: { ...result.details, executionMode: "managed", requestedExecutionMode: mode } };
+                        return withLaunchDetails(result, { executionMode: "managed", requestedExecutionMode: mode });
                     } catch (error) {
                         if (mode !== "auto" || !(error instanceof ManagedRuntimeUnavailable)) throw error;
                         signal?.throwIfAborted();
                         await verifyManagedFallbackState();
                         const result = await launchDirect();
                         if (owner === foreground) lastAutoBackend = "direct";
-                        return { ...result, details: { ...result.details, fallback: { phase: error.phase, reason: error.message } },
+                        return { ...withLaunchDetails(result, { fallback: { phase: error.phase, reason: error.message } }),
                             content: [...result.content, { type: "text", text: `Auto selected Direct after managed runtime setup failed before submission (${error.phase}). Keep this foreground session open.\n${error.message}` }] };
                     }
                 }) as never);

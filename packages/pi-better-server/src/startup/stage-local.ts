@@ -31,7 +31,7 @@ function checkDirectory(path: string, create: boolean): boolean {
 type LocalRoot = { installRoot: string; agentDir?: string } | { agentDir: string; installRoot?: string };
 
 export class RuntimeCacheUnavailable extends Error {
-  readonly phase: "runtime-cache-root" | "runtime-cache-miss";
+  readonly phase: "runtime-cache-root" | "runtime-cache-miss" | "runtime-node-download";
   constructor(phase: RuntimeCacheUnavailable["phase"], message: string, options?: ErrorOptions) {
     super(message, options);
     this.phase = phase;
@@ -137,7 +137,16 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
       if (options.offline) throw new RuntimeCacheUnavailable("runtime-cache-miss", `Offline cache miss: connect once to install the pinned runtime at ${finalRoot}`);
       onProgress?.("node-download");
       const archive = join(work, "node.archive");
-      writeFileSync(archive, await download(distribution.url, `sha256-${distribution.archiveSha256}`, signal));
+      const bytes = await download(distribution.url, `sha256-${distribution.archiveSha256}`, signal).catch(error => {
+        signal?.throwIfAborted();
+        // Fetch keeps the transport code on its cause. HTTP, TLS and integrity errors stay fatal.
+        const code = error?.cause?.code;
+        if (["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(code)) {
+          throw new RuntimeCacheUnavailable("runtime-node-download", `Pinned Node download failed (${code}): ${error.message}`, { cause: error });
+        }
+        throw error;
+      });
+      writeFileSync(archive, bytes);
       // The entire official distribution is pinned before passing it to the system extractor.
       // Extract into an empty, private directory using tar's default path and link protections.
       const tar = systemRoot ? join(systemRoot, "System32", "tar.exe") : "/usr/bin/tar";

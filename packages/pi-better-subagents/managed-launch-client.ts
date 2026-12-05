@@ -28,19 +28,26 @@ export async function verifyManagedFallbackState() {
     if (registrationStat && (!registrationStat.isFile() || (process.getuid && (registrationStat.uid !== process.getuid() || (registrationStat.mode & 0o022) !== 0)))) {
         throw new Error("Unsafe runtime registration");
     }
-    if (process.platform !== "win32" || !registrationStat) return;
+    if (process.platform !== "win32") return;
     const directoryChecks = "./runtime-client/src/runtime/windows-directory.mjs";
     const rootChecks = "./runtime-client/src/runtime/root.mjs";
     const { checkWindowsFile, ensureWindowsDirectory } = await import(directoryChecks);
     const { verifyWindowsRuntimeState } = await import(rootChecks);
     ensureWindowsDirectory(root, false);
-    checkWindowsFile(registrationPath);
-    const registration = JSON.parse(readFileSync(registrationPath, "utf8"));
-    if (registration.version !== 1 || registration.agentDir !== root || typeof registration.serverDir !== "string") {
-        throw new Error("Invalid runtime registration");
+    let serverDir: string | undefined;
+    if (registrationStat) {
+        checkWindowsFile(registrationPath);
+        const registration = JSON.parse(readFileSync(registrationPath, "utf8"));
+        if (registration.version !== 1 || registration.agentDir !== root || typeof registration.serverDir !== "string") {
+            throw new Error("Invalid runtime registration");
+        }
+        serverDir = registration.serverDir;
+    } else {
+        const requested = process.env.PI_SERVER_DIR ?? join(root, "server");
+        if (lstatSync(requested, { throwIfNoEntry: false })) serverDir = requested;
     }
-    ensureWindowsDirectory(registration.serverDir, false);
-    verifyWindowsRuntimeState({ agentDir: root, serverDir: registration.serverDir }, false);
+    if (serverDir !== undefined) ensureWindowsDirectory(serverDir, false);
+    verifyWindowsRuntimeState({ agentDir: root, serverDir }, false);
 }
 
 /** The fixed Pi host issues execution grants. Catalog registration grants no execution. */
