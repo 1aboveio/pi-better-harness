@@ -80,6 +80,8 @@ The package workspaces are:
 
 All publish-configured packages carry the `pi-package` npm keyword. Use `npx pi-better-harness install` to register all six Harness components separately and load the Harness-owned extensions. You can also install the bundle directly. The installer removes an old Plan registration only in the selected scope.
 
+Server ships one compressed runtime source payload and a small build header for each supported platform. Subagents and Background Tasks join the matching header to the shared payload and verify the resulting archive against their packaged manifests.
+
 ## Development
 
 Use Node.js 22 or newer.

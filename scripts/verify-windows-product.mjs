@@ -135,7 +135,7 @@ async function verifyDoctor(directory) {
     assert.ok(active.checks.some(c => c.id === "probe.managed-node" && c.status === "not-tested"), JSON.stringify(active));
   }
   console.log("Installed Runtime Doctor passive report (synthetic fixture):\n" + text);
-  const archive = join(directory, "node_modules", "pi-better-server", "runtime-artifacts", "win32-x64.gz");
+  const archive = join(directory, "node_modules", "pi-better-server", "runtime-artifacts", "source.gz");
   const held = `${archive}.fixture-held`;
   renameSync(archive, held);
   try {

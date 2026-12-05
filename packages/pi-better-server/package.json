@@ -12,7 +12,8 @@
   },
   "files": [
     "bin",
-    "runtime-artifacts",
+    "runtime-artifacts/source.gz",
+    "runtime-artifacts/*.build.gz",
     "src",
     "dist/install.mjs",
     "dist/doctor.mjs",

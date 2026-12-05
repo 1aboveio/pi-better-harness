@@ -9,7 +9,12 @@ export const ownPackageDir = fileURLToPath(new URL("../../", import.meta.url));
 
 /** Only shipped source and explicitly named runtime resources enter the build. */
 export function createServerArtifact(options: { platform: RuntimePlatform; packageDir?: string }): ServerArtifact {
-  const root = options.packageDir ?? ownPackageDir;
+  const { source, headers: [header] } = createServerArchiveParts([options.platform], options.packageDir);
+  const bytes = Buffer.concat([header!.bytes, source]);
+  return { build: header!.build, bytes, sha256: digest(bytes) };
+}
+
+export function createServerArchiveParts(platforms: readonly RuntimePlatform[], root = ownPackageDir) {
   for (const path of ["package.json", "scripts", "scripts/private-runtime", "scripts/private-runtime/package-lock.json"]) {
     if (lstatSync(join(root, path)).isSymbolicLink()) throw new Error(`Artifact: symlink is forbidden: ${path}`);
   }
@@ -35,15 +40,38 @@ export function createServerArtifact(options: { platform: RuntimePlatform; packa
   for (const name of ["format.ts", "installer.ts", "package.json", "package-lock.json"]) add(`scripts/private-runtime/${name}`);
   files.push({ path: "package.json", data: Buffer.from(stable({ name: metadata.name, version: metadata.version, type: "module" })).toString("base64") });
   files.sort((a, b) => a.path.localeCompare(b.path, "en"));
-  const identity = {
+  const commonIdentity = {
     format: 1 as const, sourceDigest: digest(stable(files)), piSdkVersion: lock.packages[""].dependencies["@earendil-works/pi-coding-agent"],
-    nodeVersion: PINNED_NODE_VERSION, platform: options.platform, dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
+    nodeVersion: PINNED_NODE_VERSION, dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
   };
-  const build: ServerBuild = { ...identity, contentId: digest(stable(identity)) };
-  const payload = { format: 1 as const, build, files };
-  validatePayload(payload);
-  const bytes = gzipSync(stable(payload), { level: 9 });
-  return { build, bytes, sha256: digest(bytes) };
+  const headers = platforms.map(platform => {
+    const identity = { ...commonIdentity, platform };
+    const build: ServerBuild = { ...identity, contentId: digest(stable(identity)) };
+    validatePayload({ format: 1, build, files });
+    return { build, bytes: gzipMember(`{"build":${stable(build)}`) };
+  });
+  // Concatenated gzip members decode to the existing format-1 payload.
+  const source = gzipMember(`,"files":${stable(files)},"format":1}`);
+  return { source, headers };
+}
+
+function gzipMember(text: string): Buffer {
+  const bytes = gzipSync(text, { level: 9 });
+  // Normalize the gzip OS field across build hosts.
+  bytes[9] = 3;
+  return bytes;
+}
+
+export function readPackagedServerArchive(packageDir: string, platform: RuntimePlatform, read: (path: string) => Buffer = readFileSync): Buffer {
+  const directory = join(packageDir, "runtime-artifacts");
+  let header: Buffer;
+  try { header = read(join(directory, `${platform}.build.gz`)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    // Older pinned packages ship a complete archive for each platform.
+    return read(join(directory, `${platform}.gz`));
+  }
+  return Buffer.concat([header, read(join(directory, "source.gz"))]);
 }
 
 export function decodeServerArchive(bytes: Buffer): ArtifactPayload {

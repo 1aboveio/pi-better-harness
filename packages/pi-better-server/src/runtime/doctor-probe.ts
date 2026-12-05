@@ -92,8 +92,10 @@ foreach ($log in $logs) {
 export async function observeWindowsPolicy(paths: string[], signal?: AbortSignal, run: ExecutePolicyCommand = execute) {
   try {
     const root = windowsSystemRoot();
+    // Pass the multiline script as one argument without Windows command-line quoting.
+    const encoded = Buffer.from(policyScript, "utf16le").toString("base64");
     const { stdout } = await run(join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-      ["-NoProfile", "-NonInteractive", "-Command", policyScript], {
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
         cwd: join(root, "System32"), windowsHide: true, timeout: 2000, killSignal: "SIGKILL", maxBuffer: 4096, signal, encoding: "utf8",
         env: { SystemRoot: root, PI_DOCTOR_TARGETS: JSON.stringify(paths) },
       });

@@ -28,17 +28,27 @@ function Get-WinEvent {
 export async function verifyDoctorPolicyEvidence({ collectDoctorReport, formatDoctorReport }, options) {
   let reads = 0;
   let inputs;
+  let commandError;
   const report = await collectDoctorReport(options, {
     async executePolicyCommand(file, args, execOptions) {
       reads++;
       // A bounded test-only allowance keeps PowerShell startup variance separate
       // from the native log filtering being exercised here.
-      const { stdout, stderr } = await run(file, [...args.slice(0, -1), syntheticLogs + args.at(-1)], { ...execOptions, timeout: 10000 });
-      inputs = stderr.trim().split(/\r?\n/);
-      return { stdout };
+      try {
+        assert.equal(args.at(-2), "-EncodedCommand");
+        const script = Buffer.from(args.at(-1), "base64").toString("utf16le");
+        const command = Buffer.from(syntheticLogs + script, "utf16le").toString("base64");
+        const { stdout, stderr } = await run(file, [...args.slice(0, -1), command], { ...execOptions, timeout: 10000 });
+        inputs = stderr.trim().split(/\r?\n/);
+        return { stdout };
+      } catch (error) {
+        commandError = error;
+        throw error;
+      }
     },
   });
   assert.equal(reads, 1);
+  assert.ifError(commandError);
   assert.deepEqual(inputs, ["fixture-denied-read", "fixture-unrelated-event"]);
   const json = JSON.stringify(report);
   const text = formatDoctorReport(report);
