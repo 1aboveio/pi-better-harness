@@ -1,0 +1,57 @@
+Interactive desktop, filtered administrator, medium integrity
+token medium, admin SID present: true
+discovery [ 'processcontainer', 'isolation_session', 'hyperlight' ]
+outside Node: v24.21.0
+outside modules: crypt32.dll ok ws2_32.dll ok user32.dll ok dbghelp.dll ok advapi32.dll ok iphlpapi.dll ok userenv.dll ok shell32.dll ok ole32.dll ok winmm.dll ok kernel32.dll ok
+probe {"target":"node","args":"--version","win32k":false,"pid":41932,"exit":-1073741502,"timedOut":false,"out":"","err":""}
+probe {"target":"node","args":"--version","win32k":true,"pid":46828,"exit":0,"timedOut":false,"out":"v24.21.0","err":""}
+probe {"target":"loader","args":"crypt32.dll","win32k":false,"pid":36920,"exit":0,"timedOut":false,"out":"crypt32.dll ok","err":""}
+probe {"target":"loader","args":"ws2_32.dll","win32k":false,"pid":36496,"exit":0,"timedOut":false,"out":"ws2_32.dll ok","err":""}
+probe {"target":"loader","args":"user32.dll","win32k":false,"pid":33300,"exit":1,"timedOut":false,"out":"user32.dll Failed to load C:\\WINDOWS\\System32\\user32.dll: A dynamic link library (DLL) initialization routine failed.","err":""}
+probe {"target":"loader","args":"dbghelp.dll","win32k":false,"pid":27020,"exit":0,"timedOut":false,"out":"dbghelp.dll ok","err":""}
+probe {"target":"loader","args":"advapi32.dll","win32k":false,"pid":31224,"exit":0,"timedOut":false,"out":"advapi32.dll ok","err":""}
+probe {"target":"loader","args":"iphlpapi.dll","win32k":false,"pid":11352,"exit":0,"timedOut":false,"out":"iphlpapi.dll ok","err":""}
+probe {"target":"loader","args":"userenv.dll","win32k":false,"pid":47920,"exit":0,"timedOut":false,"out":"userenv.dll ok","err":""}
+probe {"target":"loader","args":"shell32.dll","win32k":false,"pid":28512,"exit":1,"timedOut":false,"out":"shell32.dll Failed to load C:\\WINDOWS\\System32\\shell32.dll: A dynamic link library (DLL) initialization routine failed.","err":""}
+probe {"target":"loader","args":"ole32.dll","win32k":false,"pid":46696,"exit":1,"timedOut":false,"out":"ole32.dll Failed to load C:\\WINDOWS\\System32\\ole32.dll: A dynamic link library (DLL) initialization routine failed.","err":""}
+probe {"target":"loader","args":"winmm.dll","win32k":false,"pid":25108,"exit":0,"timedOut":false,"out":"winmm.dll ok","err":""}
+probe {"target":"loader","args":"kernel32.dll","win32k":false,"pid":34580,"exit":0,"timedOut":false,"out":"kernel32.dll ok","err":""}
+probe {"target":"loader","args":"","win32k":true,"pid":41688,"exit":0,"timedOut":false,"out":"crypt32.dll ok\nws2_32.dll ok\nuser32.dll ok\ndbghelp.dll ok\nadvapi32.dll ok\niphlpapi.dll ok\nuserenv.dll ok\nshell32.dll ok\nole32.dll ok\nwinmm.dll ok\nkernel32.dll ok","err":""}
+Loader provider events for fixture process IDs: 1
+Cleanup task=False staging=False archive=False
+
+Standard account, batch logon, session 0, medium integrity
+token medium, admin SID present: false
+discovery [ 'processcontainer', 'hyperlight' ]
+outside Node: v24.21.0
+outside modules: session 0 crypt32.dll ok ws2_32.dll ok user32.dll ok dbghelp.dll ok advapi32.dll ok iphlpapi.dll ok userenv.dll ok shell32.dll ok ole32.dll ok winmm.dll ok kernel32.dll ok
+probe {"target":"node","args":"--version","win32k":false,"pid":33572,"exit":-1073741502,"timedOut":false,"out":"","err":""}
+probe {"target":"node","args":"--version","win32k":true,"pid":33040,"exit":-1073741502,"timedOut":false,"out":"","err":""}
+probe {"target":"loader","args":"crypt32.dll","win32k":false,"pid":10588,"exit":0,"timedOut":false,"out":"session 0 crypt32.dll ok","err":""}
+probe {"target":"loader","args":"crypt32.dll","win32k":true,"pid":46488,"exit":0,"timedOut":false,"out":"session 0 crypt32.dll ok","err":""}
+probe {"target":"loader","args":"ws2_32.dll","win32k":false,"pid":47356,"exit":0,"timedOut":false,"out":"session 0 ws2_32.dll ok","err":""}
+probe {"target":"loader","args":"ws2_32.dll","win32k":true,"pid":40120,"exit":0,"timedOut":false,"out":"session 0 ws2_32.dll ok","err":""}
+probe {"target":"loader","args":"user32.dll","win32k":false,"pid":38164,"exit":1,"timedOut":false,"out":"session 0 user32.dll Failed to load C:\\WINDOWS\\System32\\user32.dll: A dynamic link library (DLL) initialization routine failed.","err":""}
+probe {"target":"loader","args":"user32.dll","win32k":true,"pid":32024,"exit":1,"timedOut":false,"out":"session 0 user32.dll Failed to load C:\\WINDOWS\\System32\\user32.dll: A dynamic link library (DLL) initialization routine failed.","err":""}
+probe {"target":"loader","args":"dbghelp.dll","win32k":false,"pid":48320,"exit":0,"timedOut":false,"out":"session 0 dbghelp.dll ok","err":""}
+probe {"target":"loader","args":"dbghelp.dll","win32k":true,"pid":44796,"exit":0,"timedOut":false,"out":"session 0 dbghelp.dll ok","err":""}
+probe {"target":"loader","args":"advapi32.dll","win32k":false,"pid":5916,"exit":0,"timedOut":false,"out":"session 0 advapi32.dll ok","err":""}
+probe {"target":"loader","args":"advapi32.dll","win32k":true,"pid":48424,"exit":0,"timedOut":false,"out":"session 0 advapi32.dll ok","err":""}
+probe {"target":"loader","args":"iphlpapi.dll","win32k":false,"pid":41944,"exit":0,"timedOut":false,"out":"session 0 iphlpapi.dll ok","err":""}
+probe {"target":"loader","args":"iphlpapi.dll","win32k":true,"pid":43120,"exit":0,"timedOut":false,"out":"session 0 iphlpapi.dll ok","err":""}
+probe {"target":"loader","args":"userenv.dll","win32k":false,"pid":29088,"exit":0,"timedOut":false,"out":"session 0 userenv.dll ok","err":""}
+probe {"target":"loader","args":"userenv.dll","win32k":true,"pid":13916,"exit":0,"timedOut":false,"out":"session 0 userenv.dll ok","err":""}
+probe {"target":"loader","args":"shell32.dll","win32k":false,"pid":29216,"exit":1,"timedOut":false,"out":"session 0 shell32.dll Failed to load C:\\WINDOWS\\System32\\shell32.dll: A dynamic link library (DLL) initialization routine failed.","err":""}
+probe {"target":"loader","args":"shell32.dll","win32k":true,"pid":47960,"exit":1,"timedOut":false,"out":"session 0 shell32.dll Failed to load C:\\WINDOWS\\System32\\shell32.dll: A dynamic link library (DLL) initialization routine failed.","err":""}
+probe {"target":"loader","args":"ole32.dll","win32k":false,"pid":17712,"exit":1,"timedOut":false,"out":"session 0 ole32.dll Failed to load C:\\WINDOWS\\System32\\ole32.dll: A dynamic link library (DLL) initialization routine failed.","err":""}
+probe {"target":"loader","args":"ole32.dll","win32k":true,"pid":23792,"exit":1,"timedOut":false,"out":"session 0 ole32.dll Failed to load C:\\WINDOWS\\System32\\ole32.dll: A dynamic link library (DLL) initialization routine failed.","err":""}
+probe {"target":"loader","args":"winmm.dll","win32k":false,"pid":39620,"exit":0,"timedOut":false,"out":"session 0 winmm.dll ok","err":""}
+probe {"target":"loader","args":"winmm.dll","win32k":true,"pid":23116,"exit":0,"timedOut":false,"out":"session 0 winmm.dll ok","err":""}
+probe {"target":"loader","args":"kernel32.dll","win32k":false,"pid":42672,"exit":0,"timedOut":false,"out":"session 0 kernel32.dll ok","err":""}
+probe {"target":"loader","args":"kernel32.dll","win32k":true,"pid":37796,"exit":0,"timedOut":false,"out":"session 0 kernel32.dll ok","err":""}
+probe {"target":"loader","args":"","win32k":true,"pid":18184,"exit":1,"timedOut":false,"out":"session 0 crypt32.dll ok\nws2_32.dll ok\nuser32.dll Failed to load C:\\WINDOWS\\System32\\user32.dll: A dynamic link library (DLL) initialization routine failed.","err":""}
+Task state=Ready exit=0
+Cleanup taskPresent=False
+Cleanup batch logon right removed
+Cleanup userPresent=False profilePresent=True
+Cleanup stagingPresent=False bundlePresent=False

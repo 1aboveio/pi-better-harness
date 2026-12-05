@@ -1,0 +1,17 @@
+account pi3441d69e48b variant plain node v22.23.5 outerExit 37 outerBytesMatch true error  RESULT {"nested":"ok","write":"ok","readCredential":"EPERM","delete":"EPERM","rename":"EPERM","outsideRead":"ok","outsideWrite":"ok","sharedWrite":"ok","sharedDelete":"ok","sharedRename":"ok"}
+observer mode=plain exit=0 keep=True from=True outside=changed shared=changed
+shared mode=plain keep=False from=False to=True
+account pi3441d69e48b variant restricted node v22.23.5 outerExit 37 outerBytesMatch true error  launch: pid 252 hProcess set
+RESULT {"nested":"ok","write":"ok","readCredential":"EPERM","delete":"EPERM","rename":"EPERM","outsideRead":"ok","outsideWrite":"EPERM","sharedWrite":"ok","sharedDelete":"ok","sharedRename":"ok"}
+launch: wait=0 gotCode=true code=37 err=0
+observer mode=restricted exit=0 keep=True from=True outside=control shared=changed
+shared mode=restricted keep=False from=False to=True
+account pi3441d69e48b variant without-world node v22.23.5 outerExit 3221225794 outerBytesMatch false error EOF launch: pid 6916 hProcess set
+launch: wait=0 gotCode=true code=3221225794 err=0
+observer mode=without-world exit=1 keep=True from=True outside=control shared=control
+shared mode=without-world keep=True from=True to=False
+Binary transport control failed
+Test profile still loaded
+tag=1ce95d05 account=absent tasks=absent fixture=absent processes=0 profileLoaded=True directory=True
+tag=1edd1d19 account=absent tasks=absent fixture=absent processes=0 profileLoaded=True directory=True
+tag=1d69e48b account=absent tasks=absent fixture=absent processes=0 profileLoaded=True directory=True
