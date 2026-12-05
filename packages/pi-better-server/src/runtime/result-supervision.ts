@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { existsSync, watch, type FSWatcher } from "node:fs";
 import { createRequire } from "node:module";
+import { isDeepStrictEqual } from "node:util";
 import { acquireMutationStore } from "./mutation-store.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 // @ts-expect-error Generated canonical supervisor.
@@ -89,6 +90,20 @@ export class RuntimeResultSupervision {
   }
   livenessReasons() { return [...this.active.values()].flatMap(entry => entry.reason ? [entry.reason] : []); }
   manages(operationId: string) { return this.active.has(operationId); }
+  canHandoffRunner(operationId: string, taskId: string) {
+    const entry = this.active.get(operationId);
+    if (!entry || entry.reason?.kind !== "runner" || entry.reason.id !== taskId
+      || entry.grant.epoch !== this.epoch || entry.grant.hostId !== this.hostId) return false;
+    const operation = this.store.getOperation(operationId);
+    const grant = this.store.resultSupervision(operationId);
+    const hasExactAuthority = operation?.phase === "running" && operation.taskId === taskId && operation.launchToken === entry.grant.launchToken
+      && operation.supervision?.hostId === this.hostId && operation.authorityRef === entry.grant.authorityRef
+      && isDeepStrictEqual(operation.owner, entry.grant.owner) && isDeepStrictEqual(grant, entry.grant);
+    if (!hasExactAuthority) return false;
+    const inspection = createLocalSupervisor({ directory: entry.grant.directory }).snapshot(taskId);
+    return inspection?.token === entry.grant.launchToken && !inspection.terminal
+      && verifyProcessIdentity(inspection.claim?.pid, inspection.claim?.pidStartTime) === "verified";
+  }
   reconcile() {
     if (this.closed) return;
     const release = this.budget.enter("control");

@@ -10,7 +10,7 @@ import { digest, nodeDistribution, PINNED_NODE_VERSION } from "../../scripts/pri
 import { releasedManagedPlatforms, runtimeStatus } from "./client.ts";
 import { checkWindowsContents, checkWindowsFile, ensureWindowsDirectory, verifiedWindowsTemp, WindowsDirectoryError, WindowsExecuteAccessError } from "./windows-directory.ts";
 import { isPrivateRuntimePath, windowsApi } from "./windows-native.ts";
-import { readRuntimeRegistration, runtimeAgentStateNames, runtimeDurablePath, runtimeTemporaryNames } from "./root.ts";
+import { readOnlyRuntimeAgentStateNames, readRuntimeRegistration, runtimeDurablePath, runtimeTemporaryNames } from "./root.ts";
 import { inspectDaemonOwner, ownerIdentityVerified } from "../daemon-owner.ts";
 import { socketPathFor } from "./socket.ts";
 import type { RuntimePlatform, ServerBuild } from "../startup/managed-types.ts";
@@ -64,7 +64,7 @@ function packageManifest(request: NodeRequire, name: string, piModule?: string) 
 }
 
 // Only fixed product components and numeric positions may cross the output boundary.
-const pathComponents = new Set([...runtimeAgentStateNames, ...runtimeTemporaryNames, "managed-runtime", "releases", "locks", "server",
+const pathComponents = new Set([...readOnlyRuntimeAgentStateNames, ...runtimeTemporaryNames, "managed-runtime", "releases", "locks", "server",
   "server-registration-v1.json", "daemon-owner", "activation.json", "subagents", "runtime.json", "artifact.gz", "node", "node.exe", "bin", "PiBetter", "Programs"]);
 function objectLocation(target: string, rejected: string) {
   const rel = relative(target, rejected);
@@ -256,7 +256,7 @@ export async function collectDoctorReport(options: Options, operations: Operatio
   }
   const agent = inspectPath("state.agent", "state", agentDir, () => tree(agentDir, []));
   // On Windows only these agent-state names participate in the production check.
-  if (agent && windows) inspectPath("state.admission", "state", agentDir, () => tree(agentDir, runtimeAgentStateNames));
+  if (agent && windows) inspectPath("state.admission", "state", agentDir, () => tree(agentDir, readOnlyRuntimeAgentStateNames));
   const registrationPath = join(agentDir, "server-registration-v1.json");
   let registration: ReturnType<typeof readRuntimeRegistration> | undefined;
   if (agent) registration = inspectPath("state.registration", "registration", agentDir, () => {
@@ -314,7 +314,7 @@ export async function collectDoctorReport(options: Options, operations: Operatio
   add("direct.launcher", "direct", directLauncher ? "pass" : "unknown", directLauncher ? "launcher-resolved" : "launcher-unresolved",
     "Foreground worker launcher resolution.", { kind: windows ? "sdk-bin" : "path-pi" }, undefined, directLauncher && !windows ? "inferred" : undefined);
   add("direct.eligibility", "direct", "not-tested", "request-specific", "Direct requires a live foreground. Workflow assignments, continuation and nested delegation require Managed. Model, tool and permission preflight depends on the requested launch.");
-  add("auto.fallback", "direct", "unknown", "no-launch-receipt", "Auto can fall back only when Managed fails before submission. Doctor did not observe a public-tool launch receipt.");
+  add("auto.fallback", "direct", "unknown", "no-launch-receipt", "Auto requires an eligible Managed failure before submission and verified shared state. Doctor did not observe a public-tool launch receipt.");
 
   async function probe(id: string, parent: string, file: string, args: string[]) {
     try {

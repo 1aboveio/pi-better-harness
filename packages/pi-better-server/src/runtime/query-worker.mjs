@@ -200,7 +200,8 @@ parentPort.on("message", async message => {
     if (["runtime_get_liveness", "runtime_get_upgrade_obligations"].includes(command.type)) {
       if (command.type === "runtime_get_upgrade_obligations") {
         const blockers = model.coordinatorUpgradeBlockers();
-        if (blockers.length) {
+        if (blockers.some(blocker => !command.verifyBackgroundRunners
+          || blocker.kind !== "unsettled-operation" || blocker.observer !== "local-supervisor")) {
           // A durable blocker defers activation without renewing idle/liveness evidence.
           parentPort.postMessage({ type: "reply", id: message.id, json: JSON.stringify(blockers), metrics: metrics() });
           return;

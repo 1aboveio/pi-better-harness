@@ -10,6 +10,7 @@ export const runtimeAgentStateNames = [
   ...["operation-coordinator.sqlite", "runtime-log-checkpoints.sqlite", "supervisor-decisions.sqlite"]
     .flatMap(name => [name, name + "-shm", name + "-wal", name + "-journal"]),
 ];
+export const readOnlyRuntimeAgentStateNames = [...runtimeAgentStateNames, "subagent-launch-admission"];
 export const runtimeTemporaryNames = ["pi-better-background-tasks", "pi-better-subagents", "pi-better-subagent-workspaces"];
 export const runtimeDurablePath = (agentDir: string) => process.env.PI_SUBAGENT_DURABLE_DIR?.trim() || join(agentDir, "subagents");
 
@@ -40,21 +41,18 @@ function ensureDirectory(path: string) {
 /** A cold daemon may recover tasks from all of these roots. The release cache
  * has its own verification immediately before executable reuse.
  */
-export function verifyWindowsRuntimeState({ agentDir, serverDir }: { agentDir: string; serverDir: string }) {
-  checkWindowsContents(serverDir);
-  checkWindowsContents(agentDir, runtimeAgentStateNames);
+export function verifyWindowsRuntimeState({ agentDir, serverDir }: { agentDir: string; serverDir?: string }, prepare = true) {
+  if (serverDir !== undefined) checkWindowsContents(serverDir);
+  checkWindowsContents(agentDir, prepare ? runtimeAgentStateNames : readOnlyRuntimeAgentStateNames);
   // Windows can supply an 8.3 profile name in TEMP. Use the long name from the
   // verified handle in the daemon and in workers inheriting its environment.
   const temp = verifiedWindowsTemp(tmpdir());
-  process.env.TEMP = process.env.TMP = temp;
-  for (const name of runtimeTemporaryNames) {
-    const path = join(temp, name);
-    ensureWindowsDirectory(path);
+  if (prepare) process.env.TEMP = process.env.TMP = temp;
+  for (const path of [...runtimeTemporaryNames.map(name => join(temp, name)), runtimeDurablePath(agentDir)]) {
+    if (!prepare && !lstatSync(path, { throwIfNoEntry: false })) continue;
+    ensureWindowsDirectory(path, prepare);
     checkWindowsContents(path);
   }
-  const durable = runtimeDurablePath(agentDir);
-  ensureWindowsDirectory(durable);
-  checkWindowsContents(durable);
 }
 
 /** Transport selection is durable and independent of installation or package version. */

@@ -13,6 +13,8 @@ assert.ok(["pi product test", "piwintest"].includes(username.toLowerCase()), "Ex
 assert.doesNotMatch(execFileSync("whoami.exe", ["/groups", "/fo", "csv"], { encoding: "utf8" }), /S-1-5-32-544/);
 const registry = process.argv[2] === "--registry";
 const sandboxBaseline = process.argv.includes("--sandbox-baseline");
+const corporate = process.argv.includes("--corporate-profile");
+const baseline = process.argv.includes("--baseline");
 let candidates;
 if (registry) {
   assert.match(process.argv[3] ?? "", /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "Expected a published Harness version");
@@ -21,13 +23,13 @@ if (registry) {
   const packs = resolve(process.argv[2]);
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
   assert.equal(candidates.length, process.argv.includes("--direct-only") ? 3 : 4);
-  if (sandboxBaseline) {
+  if (sandboxBaseline || corporate) {
     for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
   }
 }
-const ancestor = process.argv.includes("--corporate-profile") ? join(homedir, "managed-policy-fixture") : homedir;
+const ancestor = corporate ? join(homedir, "managed-policy-fixture") : homedir;
 const root = mkdtempSync(join(ancestor, "Windows managed tools "));
-const approvedCache = process.argv.includes("--corporate-profile") ? readFileSync("corporate-cache.txt", "utf8") : undefined;
+const approvedCache = corporate ? readFileSync("corporate-cache.txt", "utf8") : undefined;
 const packages = approvedCache ? mkdtempSync(join(dirname(approvedCache), "packages-")) : root;
 const install = join(packages, "npm install");
 mkdirSync(install);
@@ -148,17 +150,43 @@ function verifyDoctor(directory) {
     renameSync(held, archive);
   }
 }
+function verifyCorporateAuto(directory, entry, subagents, label) {
+  for (const [source, name] of [["./fixtures/windows-auto-subagents.mjs", "windows-auto-subagents.mjs"],
+    ["../packages/pi-better-server/test/support/subagent-offline-model.ts", "subagent-offline-model.mts"]]) {
+    copyFileSync(fileURLToPath(new URL(source, import.meta.url)), join(directory, name));
+  }
+  const policy = join(homedir, "managed-auto-policy-fixture");
+  for (const mode of ["direct", "auto"]) {
+    const agent = join(policy, `${label}-${mode}`);
+    const workspace = join(packages, `${label}-${mode}`);
+    mkdirSync(workspace);
+    try {
+      execFileSync(process.execPath, ["--import", "tsx", "windows-auto-subagents.mjs", entry, subagents, agent, policy,
+        workspace, mode, ...(baseline ? ["--baseline"] : []), ...(!baseline && label === "harness" ? ["--doctor"] : [])], {
+        cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 240000,
+      });
+    } finally {
+      for (const path of [agent, agent + "-status"]) {
+        try { rmSync(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 350 }); }
+        catch (error) { console.error("Corporate fixture cleanup failed", path, error); process.exitCode = 1; }
+      }
+    }
+  }
+}
+function installStandalone(parent) {
+  const standalone = join(parent, "standalone");
+  mkdirSync(standalone);
+  const standalonePacks = candidates.filter(path => /pi-better-(?:server|subagents)-[^/\\]+\.tgz$/.test(path));
+  assert.equal(standalonePacks.length, 2);
+  npmRun(standalone, ["install", ...standalonePacks, ...sdk]);
+  return standalone;
+}
 try {
   npmRun(install, ["install", ...candidates, ...sdk]);
-  if (!registry) verifyDoctor(install);
+  if (!registry && !baseline) verifyDoctor(install);
   if (process.argv.includes("--direct-only")) {
     verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts");
-    const standalone = join(root, "standalone");
-    mkdirSync(standalone);
-    const standalonePacks = candidates.filter(path => /pi-better-(?:server|subagents)-[^/\\]+\.tgz$/.test(path));
-    assert.equal(standalonePacks.length, 2);
-    npmRun(standalone, ["install", ...standalonePacks, ...sdk]);
-    verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts");
+    verifyDirect(installStandalone(root), "node_modules/pi-better-subagents/index.ts");
   } else {
     if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
     const manifest = join(install, "node_modules/pi-better-harness/package.json");
@@ -171,11 +199,11 @@ try {
       assert.equal(dependency.version, harness.dependencies[name]);
       console.log(name, dependency.version);
     }
-    if (sandboxBaseline) {
+    if (!baseline && sandboxBaseline) {
       const pi = JSON.parse(readFileSync(join(install, "node_modules/@earendil-works/pi-coding-agent/package.json")));
       console.log("Host Node", process.version, process.arch, "Pi", pi.version);
       verify(install);
-    } else {
+    } else if (!baseline) {
       if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
       verify(install);
       if (defaultCache) {
@@ -196,12 +224,21 @@ try {
       npmRun(upgrade, ["install", ...candidates]);
       verify(upgrade, "offline");
     }
+    // Finish Managed acceptance before the ACL fixture uses the same runner and test volume.
+    if (corporate) {
+      verifyCorporateAuto(install, "node_modules/pi-better-harness/extensions/subagents/index.ts",
+        dirname(installed.resolve("pi-better-subagents/package.json")), "harness");
+      verifyCorporateAuto(installStandalone(packages), "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-subagents", "standalone");
+    }
+    if (baseline) console.log("Baseline observation complete");
   }
 } catch (error) {
   console.error("Installed-package acceptance failed", error);
   throw error;
 } finally {
   // The service releases its logs and SQLite handles after the idle timeout.
-  rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 });
-  if (packages !== root) rmSync(packages, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 });
+  for (const path of new Set([root, packages])) {
+    try { rmSync(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 }); }
+    catch (error) { console.error("Installed-package cleanup failed", path, error); process.exitCode = 1; }
+  }
 }

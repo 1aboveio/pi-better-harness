@@ -14,6 +14,7 @@ export interface ServerBuild {
   dependencyLockDigest: string;
   protocolVersion: number;
   serverVersion: string;
+  backgroundResultRecovery?: 1;
 }
 
 export interface ServerArtifact {

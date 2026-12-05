@@ -213,13 +213,21 @@ export class HostedSession {
 
   /** Waiting for human input is idle, even when Pi still considers its turn streaming. */
   get executionActive(): boolean {
+    return (this.activity?.busy ?? false) || this.executionActiveWithoutProviders();
+  }
+
+  executionActiveForUpgrade(runners: ReadonlyMap<string, string>): boolean {
+    return (this.activity?.busyForUpgrade(runners) ?? false) || this.executionActiveWithoutProviders();
+  }
+
+  private executionActiveWithoutProviders(): boolean {
     const dialogs = [...this.dialogWork.values()];
     const modelBlocked = dialogs.some((work) => work.toolCallId || !work.command || ["prompt", "steer", "follow_up"].includes(work.command.kind));
     const compactBlocked = dialogs.some((work) => !work.toolCallId && (!work.command || work.command.kind === "compact"));
     const bashBlocked = dialogs.some((work) => !work.toolCallId && (!work.command || work.command.kind === "bash"));
     const blockedTools = new Set(dialogs.map((work) => work.toolCallId));
     const runningTool = [...this.activeTools.keys()].some((id) => !blockedTools.has(id));
-    return (this.activity?.busy ?? false) || runningTool || [...this.commandsInFlight].some((work) => work.dialogs === 0) ||
+    return runningTool || [...this.commandsInFlight].some((work) => work.dialogs === 0) ||
       (this.turnActive && !modelBlocked) || (this.session.isCompacting && !compactBlocked) ||
       (this.session.isBashRunning && !bashBlocked);
   }
