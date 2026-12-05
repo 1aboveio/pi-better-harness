@@ -11,7 +11,7 @@ import { updateHarnessSetting } from "../extensions/shared-harness-settings.ts";
 import { OUTCOME_ENTRY } from "../extensions/task-context/outcome-state.ts";
 import { EXTENSION_NAME } from "../extensions/task-context/types.ts";
 
-function fixture(t, scenario, client = {}, render = JSON.stringify) {
+function fixture(t, scenario, client = {}, render = JSON.stringify, modelDelay = 20, persist = false) {
   const dir = mkdtempSync(join(tmpdir(), "pi-supervisor-extension-"));
   const prev = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
@@ -20,15 +20,19 @@ function fixture(t, scenario, client = {}, render = JSON.stringify) {
     else process.env.PI_CODING_AGENT_DIR = prev;
     rmSync(dir, { recursive: true, force: true });
   });
-  const settings = enabled => updateHarnessSetting("supervisorMode", () => ({ enabled, scenarios: [scenario] }));
+  const settings = (enabled, scenarios = [scenario]) => updateHarnessSetting("supervisorMode", () => ({ enabled, scenarios }));
   settings(true);
-  const sessionManager = SessionManager.inMemory();
+  const sessionManager = persist ? SessionManager.create(dir, dir) : SessionManager.inMemory();
+  return { settings, ...sessionFixture(dir, sessionManager, client, render, modelDelay) };
+}
+
+function sessionFixture(dir, sessionManager, client = {}, render = JSON.stringify, modelDelay = 20) {
   const handlers = new Map(), tools = new Map(), messages = [], requests = [];
   const ctx = { sessionManager, cwd: dir, modelRegistry: {
     find: () => ({ id: "model", provider: "test" }),
     getProviderAuth: async () => ({ auth: {} }),
     getProvider: () => ({ streamSimple: (_model, context) => { requests.push(context); return { result: async () => {
-      await wait(20);
+      if (modelDelay) await wait(modelDelay);
       return { stopReason: "stop", content: [{ type: "text", text: render({ advice: "Inspect the original acceptance criterion before expanding the plan.", evidence: ["step:one", "observation"], expected: "The accepted CI work continues.", steps: ["one"] }) }] };
     } }; } }),
   } };
@@ -44,9 +48,11 @@ function fixture(t, scenario, client = {}, render = JSON.stringify) {
     ...client,
   }));
   const fire = (name, event) => handlers.get(name)?.forEach(fn => fn(event, ctx));
-  sessionManager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, outcome: { objective: "Restore CI", status: "active" } });
-  sessionManager.appendCustomEntry(EXTENSION_NAME, { kind: "set", plan: { planId: "plan", steps: [{ id: "one", step: "Refactor unrelated feature", status: "pending" }] } });
-  return { settings, messages, requests, sessionManager, fire, ctx, tools };
+  if (sessionManager.getBranch().length === 0) {
+    sessionManager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, outcome: { objective: "Restore CI", status: "active" } });
+    sessionManager.appendCustomEntry(EXTENSION_NAME, { kind: "set", plan: { planId: "plan", steps: [{ id: "one", step: "Refactor unrelated feature", status: "pending" }] } });
+  }
+  return { messages, requests, sessionManager, fire, ctx, tools };
 }
 
 test("scope-only review steers the owner once against the current plan and suppresses queued advice on disable", async t => {
@@ -194,4 +200,118 @@ test("grounded annotated evidence from a model is accepted and unfamiliar IDs ar
   await wait(65);
   assert.equal(f.messages.length, 1);
   assert.equal(f.sessionManager.getBranch().filter(e => e.customType === "pi-better-harness:supervisor-review").length, 1);
+});
+
+for (const unrelatedCount of [1, 16]) test(`a reloaded recovery rechecks and steers once with ${unrelatedCount} unrelated sessions`, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+  let timerCallbacks = 0;
+  const setTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, delay) => setTimeout(() => {
+    timerCallbacks++;
+    callback();
+  }, delay));
+  let admissions = 0;
+  const client = { review: async (_scenario, action) => {
+    if (action === "begin" && ++admissions === 1) return { status: "busy" };
+    return { status: "admitted", token: "one" };
+  } };
+  let f = fixture(t, "commitment-followup", client, JSON.stringify, 0, true);
+  const unrelated = Array.from({ length: unrelatedCount }, () => {
+    const session = sessionFixture(f.ctx.cwd, SessionManager.inMemory(), client, JSON.stringify, 0);
+    session.fire("session_start", {});
+    return { session, reads: t.mock.method(session.sessionManager, "getBranch").mock };
+  });
+  const run = p => f.tools.get("supervisor_followup").execute("call", p, undefined, undefined, f.ctx);
+  f.sessionManager.appendMessage({ role: "assistant", content: [], timestamp: Date.now() });
+  const accept = await run({ action: "accept", recovery: "Restart the watcher", verification: "Receive a CI event" });
+  const id = accept.content[0].text.split(" ")[0];
+  const record = (call, isError) => f.sessionManager.appendMessage({ role: "toolResult", toolCallId: call,
+    toolName: "read", isError, content: [{ type: "text", text: call }], timestamp: Date.now() });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  record("failed", true);
+  await run({ id, action: "attempt", toolCallId: "failed", observation: "Watcher refused the connection" });
+  await flush();
+  assert.equal(admissions, 1);
+  assert.equal(f.requests.length, 0);
+  t.mock.timers.tick(20_000);
+  f.fire("session_shutdown", {});
+  f = sessionFixture(f.ctx.cwd, SessionManager.open(f.sessionManager.getSessionFile()), client, JSON.stringify, 0);
+  f.fire("session_start", {});
+  t.mock.timers.tick(24_999);
+  await flush();
+  assert.equal(admissions, 1);
+  // The timer receipt must preserve evidence already collected for the next attempt.
+  record("retry", false);
+  const ownerReads = t.mock.method(f.sessionManager, "getBranch").mock;
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(timerCallbacks, 1);
+  assert.equal(f.messages.length, 1);
+  assert.equal(admissions, 2);
+  assert.equal(f.requests.length, 1);
+  for (const { session, reads } of unrelated) {
+    assert.equal(reads.callCount(), 0);
+    assert.equal(session.requests.length, 0);
+    assert.equal(session.messages.length, 0);
+  }
+  t.diagnostic(`${unrelatedCount} unrelated sessions: ${timerCallbacks} timer callback, ${ownerReads.callCount()} owner branch reads, 0 unrelated branch reads, 1 admission, 1 model request, 1 steering message`);
+  const status = (await run({ id, action: "status" })).content[0].text;
+  assert.match(status, /Watcher refused the connection/);
+  assert.match(status, /Next:/);
+  assert.equal(f.messages.length, 1);
+  assert.match((await run({ id, action: "attempt", toolCallId: "retry", observation: "Watcher reconnected" })).content[0].text, /attempted/);
+  record("failed-again", true);
+  await run({ id, action: "attempt", toolCallId: "failed-again", observation: "Watcher refused the connection" });
+  t.mock.timers.tick(45_000);
+  await flush();
+  assert.equal(f.messages.length, 1);
+  assert.equal(admissions, 2);
+  record("different-failure", true);
+  await run({ id, action: "attempt", toolCallId: "different-failure", observation: "The event stream stopped" });
+  await flush();
+  assert.equal(admissions, 3);
+  assert.equal(f.requests.length, 2);
+  assert.match(JSON.stringify(f.requests[1].messages), /priorRemedies/);
+  assert.equal(f.messages.length, 1, "the same remedy does not steer for different evidence");
+  record("connected", false);
+  await run({ id, action: "attempt", toolCallId: "connected", observation: "Connected" });
+  record("stage", false);
+  assert.match((await run({ id, action: "verify", toolCallId: "stage", observation: "Build finished" })).content[0].text, /verified/);
+  t.mock.timers.tick(90_000);
+  await flush();
+  assert.equal(admissions, 3);
+  f.fire("session_shutdown", {});
+  for (const { session } of unrelated) session.fire("session_shutdown", {});
+});
+
+test("disabled follow-up drops queued steering; a recovered attempt cancels its recheck", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+  let resume;
+  const held = new Promise(resolve => { resume = resolve; });
+  const f = fixture(t, "commitment-followup", { role: async () => {
+    await held;
+    return { model: "test/model", instructions: "Diagnose", revision: "r1" };
+  } }, JSON.stringify, 0);
+  const tool = p => f.tools.get("supervisor_followup").execute("id", p, undefined, undefined, f.ctx);
+  const accepted = await tool({ action: "accept", recovery: "Reconnect", verification: "Read stage" });
+  const id = accepted.content[0].text.split(" ")[0];
+  const attempt = async (call, isError) => {
+    f.sessionManager.appendMessage({ role: "toolResult", toolCallId: call, toolName: "read", isError,
+      content: [{ type: "text", text: call }], timestamp: Date.now() });
+    await tool({ id, action: "attempt", toolCallId: call, observation: call });
+  };
+  await attempt("offline", true);
+  f.settings(true, []);
+  resume();
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(45_000);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.messages.length, 0);
+  f.settings(true);
+  await attempt("new failure", true);
+  await attempt("recovered", false);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(45_000);
+  assert.equal(f.messages.length, 0);
+  f.fire("session_shutdown", {});
 });
