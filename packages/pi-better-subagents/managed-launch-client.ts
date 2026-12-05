@@ -2,7 +2,7 @@ import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import { nativeBackgroundCapability } from './managed-background-capability.ts';
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { currentSandboxPermissions } from "./permission-policy.ts";
 import { ownerBindingFromContext, getWorkerOperationService, resolveProductionSchemas, DEFAULT_WORKER_BRIDGE_TOOLS } from "./worker-waits.ts";
@@ -14,10 +14,13 @@ import { SANDBOX_POLICY_CHANNEL } from "./permission-policy.ts";
 import { canonicalJson } from "./operation-bridge-types.ts";
 import { activeChildProviders } from "./config.ts";
 import { captureLaunchContext } from "./launch-context.ts";
+import type { RuntimeFailure } from "./shared-runtime-mode.ts";
 
 /** The code cache may be unavailable while task state and its authority are still private. */
 export async function verifyManagedFallbackState() {
     const root = realpathSync(getAgentDir());
+    const privateFromWriters = (stat: ReturnType<typeof lstatSync>) => !process.getuid ||
+        (stat.uid === process.getuid() && (Number(stat.mode) & 0o022) === 0);
     const registrationPath = join(root, "server-registration-v1.json");
     const registrationStat = lstatSync(registrationPath, { throwIfNoEntry: false });
     const admission = join(root, "subagent-launch-admission");
@@ -25,10 +28,22 @@ export async function verifyManagedFallbackState() {
     if (admissionStat && (!admissionStat.isDirectory() || !isPrivateRuntimePath(admission, admissionStat))) {
         throw new Error("Unsafe launch admission directory");
     }
-    if (registrationStat && (!registrationStat.isFile() || (process.getuid && (registrationStat.uid !== process.getuid() || (registrationStat.mode & 0o022) !== 0)))) {
+    if (registrationStat && (!registrationStat.isFile() || !privateFromWriters(registrationStat))) {
         throw new Error("Unsafe runtime registration");
     }
-    if (process.platform !== "win32") return;
+    if (process.platform !== "win32") {
+        if (!privateFromWriters(lstatSync(root))) throw new Error("Unsafe runtime agent directory");
+        if (registrationStat) {
+            const registration = JSON.parse(readFileSync(registrationPath, "utf8"));
+            if (registration.version !== 1 || registration.agentDir !== root || typeof registration.serverDir !== "string" ||
+                !isAbsolute(registration.serverDir) || realpathSync(registration.serverDir) !== registration.serverDir) {
+                throw new Error("Invalid runtime registration");
+            }
+            const server = lstatSync(registration.serverDir);
+            if (!server.isDirectory() || !privateFromWriters(server)) throw new Error("Unsafe runtime server directory");
+        }
+        return;
+    }
     const directoryChecks = "./runtime-client/src/runtime/windows-directory.mjs";
     const rootChecks = "./runtime-client/src/runtime/root.mjs";
     const { checkWindowsFile, ensureWindowsDirectory } = await import(directoryChecks);
@@ -70,6 +85,7 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
     const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(directory, `${id}.json`);
     let unsubscribe: unknown;
     let dispatched = false;
+    let launchFailure: unknown;
     const revoke = () => {
         // Retry removal in the launch promise, where an I/O error can reach the caller.
         try { rmSync(path, { force: true }); } catch { client.close(); }
@@ -106,9 +122,12 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
         dispatched = true;
         return await client.request("runtime_launch_subagent", { authority: { id, secret } });
     } catch (error) {
+        launchFailure = error;
         if (!dispatched) signal?.throwIfAborted();
         if ((error as NodeJS.ErrnoException)?.code === "LAUNCH_OUTCOME_UNKNOWN") {
-            return { isError: true, details: { status: "outcome_unknown" }, content: [{ type: "text",
+            const failure: RuntimeFailure = { reason: "outcome-unknown", stage: "launch-receipt",
+                message: (error as Error).message, admission: "unknown" };
+            return { isError: true, details: { status: "outcome_unknown", failure }, content: [{ type: "text",
                 text: "Launch receipt unavailable. Check subagent_list in this session before retrying. One or more workers may already be running." }] };
         }
         throw error;
@@ -117,9 +136,11 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
         if (typeof unsubscribe === "function") unsubscribe();
         client.close();
         try { rmSync(path, { force: true }); }
-        catch (error) {
-            throw new Error("Cannot remove the subagent launch grant." +
-                (dispatched ? " Check subagent_list in this session before retrying. One or more workers may already be running." : ""), { cause: error });
+        catch (cleanupError) {
+            const message = "Cannot remove the subagent launch grant." +
+                (dispatched ? " Check subagent_list in this session before retrying. One or more workers may already be running." : "");
+            if (launchFailure) throw new AggregateError([launchFailure, cleanupError], message, { cause: launchFailure });
+            throw new Error(message, { cause: cleanupError });
         }
     }
 }

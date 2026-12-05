@@ -211,17 +211,19 @@ reason. See the [projection contract](https://github.com/1aboveio/pi-better-harn
 
 ### Select an execution mode
 
-Open `/harness-settings` and go to **Agents → Delegation → Execution mode**.
-Press Enter or Space to cycle through `managed`, `direct` and `auto`.
-The default, `auto`, tries the managed runtime for each launch. If the runtime
-is unavailable before submission, eligible tasks run directly in the foreground.
-The launch receipt identifies the requested mode and selected backend. An Auto
-fallback includes the failing managed phase and reason. Permission refusals, cancellation and
-missing receipts after submission never trigger another launch. Workflow
+Open `/harness-settings` and go to **Runtime → Subagents override**. The execution
+mode row under **Agents → Delegation** edits the same value, as does
+`/subagents execution inherit|auto|managed|direct` in a standalone install.
+**Inherit** follows the global runtime setting, which defaults to **Auto**.
+An existing explicit **Auto** choice remains an override.
+Auto tries Managed for each launch. A pre-submission infrastructure failure can
+select Direct for eligible work after independent Direct checks pass. The receipt
+reports the mode, backend, and fallback stage and reason. Permission refusals, unsafe shared state,
+cancellation, missing capabilities and uncertain receipts prevent fallback. Workflow
 assignments, nested delegation and saved-session continuation require managed execution.
 The menu saves your choice immediately in `piBetterHarness.subagents.executionMode`
-and applies it to new launches. Managed work
-keeps its original owner and can still be inspected by run ID. In auto mode,
+and applies it to new launches. Existing work keeps its original owner and can
+still be inspected by run ID. In Auto mode,
 `subagent_list` shows the backend used by the last launch; pass `source: "managed"`
 or `source: "direct"` to list runs from a specific backend.
 

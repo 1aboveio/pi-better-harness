@@ -6,7 +6,9 @@ import { captureLaunchContext } from "./launch-context.ts";
 import { DirectOwner, ensureOwnedDirectory } from "./direct-owner.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { directStorage } from "./session-store.ts";
-import { executionMode, isExecutionMode, writeExecutionMode } from "./config.ts";
+import { executionMode, subagentRuntimeMode, writeExecutionMode } from "./config.ts";
+import { RUNTIME_MODE_STATUS_REQUEST, canFallbackToDirect, isExecutionOverride, type RuntimeAvailability,
+    type RuntimeBackend, type RuntimeFailure, type RuntimeModeStatus, type RuntimeModeStatusRequest } from "./shared-runtime-mode.ts";
 import { ManagedRuntimeUnavailable } from "./shared-catalog.ts";
 /**
  * pi-better-subagents — Claude Code-style async subagents for pi.
@@ -269,6 +271,7 @@ const SUBAGENT_MODE_ACTIONS: readonly AutocompleteItem[] = [
     { value: "execution direct", label: "execution direct", description: "Use foreground-owned workers for new launches" },
     { value: "execution managed", label: "execution managed", description: "Use the managed runtime for new launches" },
     { value: "execution auto", label: "execution auto", description: "Try managed first, then direct if the runtime is unavailable" },
+    { value: "execution inherit", label: "execution inherit", description: "Use the Harness runtime default" },
     { value: "history", label: "history", description: "Inspect or cancel waits from other sessions" },
     { value: "history dismiss", label: "history dismiss", description: "Dismiss unchanged historical attention notices" },
     { value: "settings", label: "settings", description: "Open delegation, concurrency, and timing settings" },
@@ -2459,6 +2462,19 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     managementPort = managed;
     let foreground = new DirectOwner();
     let lastAutoBackend: "managed" | "direct" = "managed";
+    let runtimeAvailability: Record<RuntimeBackend, RuntimeAvailability> = { managed: { status: "untested" }, direct: { status: "untested" } };
+    let lastLaunch: Pick<RuntimeModeStatus, "backend" | "fallback"> = {};
+    const runtimeModeStatus = (): RuntimeModeStatus => ({
+        version: 1, component: "subagents", ...subagentRuntimeMode(), ...lastLaunch,
+        backends: {
+            managed: { supported: true, availability: runtimeAvailability.managed },
+            direct: { supported: !managed, availability: runtimeAvailability.direct },
+        },
+    });
+    const unsubscribeRuntimeMode = pi.events?.on?.(RUNTIME_MODE_STATUS_REQUEST, (payload: unknown) => {
+        const request = payload as RuntimeModeStatusRequest | undefined;
+        if (typeof request?.reply === "function") request.reply(runtimeModeStatus());
+    });
     directNavigatorOwner = managed ? undefined : foreground;
     const directSelected = () => !managed && executionMode() === "direct";
     // A standalone Subagents install has no Harness extension, so the parent
@@ -2648,8 +2664,10 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     };
     const effectiveSettings = () => {
         const timing = timingState();
+        const runtimeMode = subagentRuntimeMode();
         return effectiveSubagentSettings({
-            executionMode: managed ? "managed" : executionMode(),
+            executionMode: managed ? "managed" : runtimeMode.effectiveMode,
+            runtimeMode,
             delegationMode: activeDelegationMode(), maxConcurrent: activeConcurrencyCap(),
             sources: { delegationMode: delegationOverride ? "session" : "config",
                 maxConcurrent: capOverride !== undefined ? "session" : "config" },
@@ -2826,28 +2844,39 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         } } : { ...definition, description: definition.description + " In Direct mode the foreground owns the child until exit. Durable continuation, workflow assignments and worker waits require Managed mode.", async execute(key, params, signal, onUpdate, ctx) {
             ctx = captureLaunchContext(ctx);
             catalogHostFrom(ctx);
-            const mode = executionMode();
+            const selection = subagentRuntimeMode();
+            const mode = selection.effectiveMode;
             const owner = foreground;
-            const withLaunchDetails = (result: Awaited<ReturnType<typeof definition.execute>>, fields: Record<string, unknown>) => {
-                const details = { ...result.details, ...fields };
+            const request = params as SpawnParams & { workflow?: unknown; shared?: SpawnParams; jobs?: SpawnParams[] };
+            const jobs = [request, request.shared, ...(request.jobs ?? [])];
+            const directUnsupported = request.workflow ? "Durable workflow assignments require Managed execution."
+                : jobs.some(job => job?.session_id !== undefined || job?.session_name !== undefined) ? "Conversation continuation requires Managed execution."
+                : jobs.some(job => job?.allow_nested) ? "Nested delegation requires Managed execution." : undefined;
+            const withLaunchDetails = (result: Awaited<ReturnType<typeof definition.execute>>, backend: RuntimeBackend, fallback?: RuntimeFailure) => {
+                const details = { ...result.details, executionMode: backend, requestedExecutionMode: mode, runtimeMode: selection,
+                    ...(backend === "direct" && { executionCapabilities: {
+                        durableContinuation: false, durableAssignments: false, workerWaits: false, nestedDelegation: false,
+                    } }), ...(fallback && { fallback }) };
                 return { ...result, details, ...("structuredContent" in result ? { structuredContent: details } : {}) };
             };
-            const launchDirect = () => {
+            const launchDirect = (fallback?: RuntimeFailure) => {
                 signal?.throwIfAborted();
-                owner.assertOpen();
-                const request = params as SpawnParams & { workflow?: unknown; shared?: SpawnParams; jobs?: SpawnParams[] };
-                if (request.workflow) throw new Error("Durable workflow assignments require Managed execution.");
-                const jobs = [request, request.shared, ...(request.jobs ?? [])];
-                if (jobs.some(job => job?.session_id !== undefined || job?.session_name !== undefined)) {
-                    throw new Error("Conversation continuation requires Managed execution.");
-                }
-                if (jobs.some(job => job?.allow_nested)) throw new Error("Nested delegation requires Managed execution.");
+                if (directUnsupported) throw new Error(directUnsupported);
                 restoreDelegationMode(ctx);
                 return owner.launch(signal, async () => {
                     const result = await definition.execute(key, params, signal, onUpdate, ctx);
-                    return withLaunchDetails(result, { executionMode: "direct", requestedExecutionMode: mode,
-                        executionCapabilities: { durableContinuation: false, durableAssignments: false, workerWaits: false, nestedDelegation: false } });
-                });
+                    const receipt = result.details as { launched?: boolean | unknown[] } | undefined;
+                    if (owner === foreground && (receipt?.launched === true || Array.isArray(receipt?.launched) && receipt.launched.length > 0)) {
+                        runtimeAvailability.direct = { status: "available" };
+                        lastLaunch = { backend: "direct", ...(fallback && { fallback }) };
+                        if (mode === "auto") lastAutoBackend = "direct";
+                    }
+                    return withLaunchDetails(result, "direct", fallback);
+                }, fallback && (() => {
+                    // Runs after Direct storage, task permissions and launch preflight.
+                    if (!canFallbackToDirect({ mode, managedFailure: fallback, supportsDirect: !directUnsupported,
+                        directPreflight: "passed", cancelled: signal?.aborted === true })) throw new Error(fallback.message);
+                }));
             };
             if (mode === "direct") return launchDirect();
             const { submitManagedLaunch, verifyManagedFallbackState } = await import("./managed-launch-client.ts");
@@ -2857,20 +2886,39 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 await observeNavigatorLaunch(ctx, "subagents", key, "Subagent launch", async () => {
                     try {
                         const result = await submitManagedLaunch(pi, ctx, key, definition.name, args, signal);
-                        if (mode === "auto" && owner === foreground) {
-                            lastAutoBackend = "managed";
-                            void activateWorkObservation();
+                        if (owner === foreground && result.details?.status === "outcome_unknown") {
+                            runtimeAvailability.managed = { status: "unavailable", failure: result.details.failure };
+                            return result;
                         }
-                        if (result.isError) return result;
-                        return withLaunchDetails(result, { executionMode: "managed", requestedExecutionMode: mode });
+                        if (!result.isError && owner === foreground) {
+                            runtimeAvailability.managed = { status: "available" };
+                            lastLaunch = { backend: "managed" };
+                            lastAutoBackend = "managed";
+                            if (mode === "auto") void activateWorkObservation();
+                        }
+                        return result.isError ? result : withLaunchDetails(result, "managed");
                     } catch (error) {
-                        if (mode !== "auto" || !(error instanceof ManagedRuntimeUnavailable)) throw error;
+                        if (!(error instanceof ManagedRuntimeUnavailable)) throw error;
+                        const failure: RuntimeFailure = {
+                            reason: error.message === "capability-mismatch: required runtime capability is unavailable"
+                                ? "unsupported-capability" : "infrastructure-unavailable",
+                            stage: error.phase, message: error.message, admission: "not-submitted",
+                        };
+                        if (owner === foreground) runtimeAvailability.managed = { status: "unavailable", failure };
                         signal?.throwIfAborted();
-                        await verifyManagedFallbackState();
-                        const result = await launchDirect();
-                        if (owner === foreground) lastAutoBackend = "direct";
-                        return { ...withLaunchDetails(result, { fallback: { phase: error.phase, reason: error.message } }),
-                            content: [...result.content, { type: "text", text: `Auto selected Direct after managed runtime setup failed before submission (${error.phase}). Keep this foreground session open.\n${error.message}` }] };
+                        if (mode !== "auto" || failure.reason !== "infrastructure-unavailable") throw error;
+                        if (directUnsupported) throw new Error(directUnsupported, { cause: error });
+                        try { await verifyManagedFallbackState(); }
+                        catch (trustError) {
+                            const message = trustError instanceof Error ? trustError.message : String(trustError);
+                            if (owner === foreground) runtimeAvailability.direct = { status: "unavailable", failure: {
+                                reason: "unsafe-trust-boundary", stage: "shared-runtime-state", message, admission: "not-submitted",
+                            } };
+                            throw new AggregateError([error, trustError], message, { cause: error });
+                        }
+                        const result = await launchDirect(failure);
+                        return { ...result, content: [...result.content, { type: "text", text:
+                            `Auto selected Direct after managed runtime setup failed before submission (${failure.stage}). Keep this foreground session open.\n${failure.message}` }] };
                     }
                 }) as never);
         } };
@@ -3722,10 +3770,10 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             if (isolated) markWorkspaceWriter(isolated,id);
             const managedEnv = managed?.beforeSpawn({ id, sessionId, lease: lease!.token, leasePath: lease!.path,
                 preflightPath, policyPath: taskRuntime?.policyPath, permissions: permissionPlan, recipe, recoveryMeta: meta });
-            direct?.assertOpen();
             if (direct && JSON.stringify(resolveSubagentPermissions(pi, p.sandbox)) !== JSON.stringify(permissionPlan)) {
                 throw new Error("Subagent permissions changed during launch. Retry under the current profile.");
             }
+            direct?.authorizeSpawn();
             spawned = releaseChild(dispatchGuard, () => spawnDetached({ foregroundOwned: Boolean(direct), file: cmd.file, fileArgs: cmd.fileArgs, cwd, logPath: logPathFor(id),
                 env: {
                     [STEER_FILE_ENV]: steerPathFor(id),
@@ -4649,7 +4697,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             const skills = activeSkills();
             const timing = timingState();
             return {
-                mode: settings.delegationMode, executionMode: executionMode(), maxConcurrent: settings.maxConcurrent,
+                mode: settings.delegationMode, runtimeMode: subagentRuntimeMode(), maxConcurrent: settings.maxConcurrent,
                 gitWorkspace: activeWorkspace(),
                 maxMinutes: timing.maxMinutes,
                 modeSource: settings.sources.delegationMode,
@@ -4685,7 +4733,8 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             const skillChoice = skills.mode === "inherit" ? "discovery"
                 : skills.mode === "none" ? "no skills" : `${skills.paths.length} selected skills`;
             const timing = timingState();
-            ctx.ui.notify(`Delegation mode: ${activeDelegationMode()}. Concurrent subagents: ${activeConcurrencyCap()}. Execution: ${executionMode()} (/subagents execution managed|direct|auto). ` +
+            const mode = subagentRuntimeMode();
+            ctx.ui.notify(`Delegation mode: ${activeDelegationMode()}. Concurrent subagents: ${activeConcurrencyCap()}. Execution: ${mode.effectiveMode} (${mode.source}). Use /subagents execution inherit|auto|managed|direct. ` +
                 `Run timeout: ${timing.maxMinutes ? timing.maxMinutes + " minutes" : "24 hours"}. Tool-wait alert: ${timing.toolWaitMinutes} min. ` +
                 `No-progress alert: ${timing.stuckMinutes} min. Skills: ${skillChoice}. ` +
                 `Use /subagents mode <mode>, cap <number>, tool-wait <minutes>, stuck <minutes>, or settings; /subagents save persists them.`, "info");
@@ -4797,9 +4846,9 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 } else if (tokens.length === 1 && tokens[0] === "reset") {
                     resetSettings();
                     ctx.ui.notify("Session subagent settings reset to saved defaults.", "info");
-                } else if (tokens.length === 2 && tokens[0] === "execution" && isExecutionMode(requested)) {
+                } else if (tokens.length === 2 && tokens[0] === "execution" && isExecutionOverride(requested)) {
                     writeExecutionMode(requested);
-                    ctx.ui.notify(`New subagents use ${requested} execution.`, "info");
+                    ctx.ui.notify(`New subagents use ${executionMode()} execution (${subagentRuntimeMode().source}).`, "info");
                 } else if (tokens.length === 2 && tokens[0] === "mode" && isDelegationMode(requested)) {
                     changeMode(requested);
                     ctx.ui.notify(`Delegation mode: ${activeDelegationMode()} (current session).`, "info");
@@ -4921,6 +4970,8 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         await foreground.close();
         foreground = new DirectOwner();
         lastAutoBackend = "managed";
+        runtimeAvailability = { managed: { status: "untested" }, direct: { status: "untested" } };
+        lastLaunch = {};
         directNavigatorOwner = managed ? undefined : foreground;
         outcomeHost = createOutcomeHost();
         setCallbackBatchContext(pi, ctx);
@@ -5025,6 +5076,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         if (typeof unsubscribeOutcomeWorkflow === "function") unsubscribeOutcomeWorkflow();
         if (typeof unsubscribeToolLoading === "function") unsubscribeToolLoading();
         if (typeof unsubscribeConsoleCatalog === "function") unsubscribeConsoleCatalog();
+        if (typeof unsubscribeRuntimeMode === "function") unsubscribeRuntimeMode();
         if (typeof unsubscribeSettingsRequest === "function") unsubscribeSettingsRequest();
         // #625: subagent children are detached process groups that outlive this
         // foreground session. A controlled reload or quit must not destroy

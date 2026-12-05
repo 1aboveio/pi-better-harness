@@ -250,7 +250,7 @@ The navigation stays in place while the selection scrolls. Esc returns from a pa
 | Tab | Settings and actions |
 | --- | --- |
 | Goals | Goal execution, Todo display and actions, project ledgers, workflow ownership and dynamic workflows |
-| Agents | Delegation, execution mode (auto by default, managed or direct), concurrency, run limits, skills, agent catalog and history |
+| Agents | Delegation, Subagents execution override, concurrency, run limits, skills, agent catalog and history |
 | Sandbox | Sandbox activation, permissions, protected paths and diagnostics |
 | Background | Current activity, wait reviews and completion delivery |
 | Display | Pinned panels and tool output |
@@ -259,10 +259,24 @@ The navigation stays in place while the selection scrolls. Esc returns from a pa
 | Prompts | Recaps, prompt editor and prompt experiments |
 | Remote | Connect to a host, pull a session or move it to a host |
 | Audio | Read a reply or selected text aloud and stop playback |
+| Runtime | Global execution default, Subagents override and Background Tasks override |
 
 The menu shows actions from loaded extensions. Remote appears when remote sessions are enabled.
 Audio appears when `pi-better-read-aloud` is installed. For scripts and direct access, both settings
 aliases accept an action and its arguments, for example `/harness-settings sandbox deny list`.
+
+**Runtime → Execution modes** shows each component's effective mode and source.
+Set **Default execution mode** to **Direct** and both component overrides to
+**Inherit** to select Direct for both. An explicit component override, including
+an existing **Auto** choice, takes precedence over the global default. With no
+saved choice, the default is **Auto**. Standalone packages read the same values
+from `piBetterHarness.runtime.executionMode`, `piBetterHarness.subagents.executionMode`
+and `piBetterHarness.backgroundTasks.executionMode` in the agent settings file.
+
+Execution modes govern new task routing. Existing work keeps its original
+owner and permissions. Sandbox activation and SSH session type have their own
+settings. Managed-only features still require the shared runtime. The operator
+controls execution mode through settings and slash commands.
 
 Click **Flat / Tree** at the right of the Navigator or press **v** while it has focus to switch layouts.
 **Flat** (the default) keeps the Subagents

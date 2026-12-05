@@ -94,6 +94,10 @@ function mutate(seams, change) {
         }
     }
 }
+export function readHarnessSettings(seams = {}) {
+    // Writers publish the entire document by rename. A snapshot needs no write lock.
+    return section(readSettings(harnessSettingsPath(seams)));
+}
 export function readHarnessSetting(key, seams = {}, legacy) {
     const values = section(lockedRead(harnessSettingsPath(seams)));
     if (Object.hasOwn(values, key))

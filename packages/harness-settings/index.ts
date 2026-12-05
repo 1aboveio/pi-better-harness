@@ -80,6 +80,11 @@ function mutate<T>(seams: HarnessSettingsSeams, change: (values: Record<string, 
   }
 }
 
+export function readHarnessSettings(seams: HarnessSettingsSeams = {}): Readonly<Record<string, unknown>> {
+  // Writers publish the entire document by rename. A snapshot needs no write lock.
+  return section(readSettings(harnessSettingsPath(seams)));
+}
+
 export function readHarnessSetting<T = unknown>(
   key: string,
   seams: HarnessSettingsSeams = {},

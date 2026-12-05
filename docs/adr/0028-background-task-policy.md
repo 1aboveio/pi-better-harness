@@ -13,6 +13,13 @@ Accepted. This ADR owns Background task execution, progress, waits and the condi
 
 ## Execution and ownership
 
+Background Tasks uses the same execution-mode preference and fallback contract
+as Subagents. A component override takes priority over the Harness default.
+The mode affects new operations only. Inspect and cancel existing tasks through
+their original owner and captured permissions. Direct can only serve work with
+supported Direct semantics and successful preflight. Durable waits and recovery
+depend on the capabilities in the operation's receipt. [Execution modes](0023-unified-server-runtime.md#execution-modes-1022-1056)
+
 Use a Background process for a long-running command and a Background watch for repeated checks of an external condition. The parent can do independent work and then register a wait. The session or worker that owns the result interprets it. For example, a watch that observes CI reach a terminal state can succeed even when the CI run failed. [Execution concurrency](0016-unified-execution-concurrency.md) and [observed wait ownership](0020-observed-waits-retain-an-owner.md) define the shared rules.
 
 For a supervised local task (`bgs_`), the detached runner executes the command. The canonical local server observes progress, imports terminal evidence, and arranges delivery to the recorded recipient. A frontend can close and later recover the same task. An ambiguous launch is reported as lost when the evidence warrants it. Starting another command requires a new launch. SSH and legacy `bg_` tasks use their existing execution adapters. [Unified server runtime](0023-unified-server-runtime.md)

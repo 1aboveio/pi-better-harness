@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { directStorage } from "./session-store.domain.mjs";
 import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 const activeChildren = new Map();
-const launchSignal = new AsyncLocalStorage();
+const launchContext = new AsyncLocalStorage();
 export function stopDirectChild(id) {
     const child = activeChildren.get(id);
     if (!child)
@@ -36,7 +36,11 @@ export class DirectOwner {
     assertOpen() {
         if (this.closed)
             throw new Error("The foreground session ended during Direct launch.");
-        launchSignal.getStore()?.throwIfAborted();
+        launchContext.getStore()?.signal?.throwIfAborted();
+    }
+    authorizeSpawn() {
+        this.assertOpen();
+        launchContext.getStore()?.authorize?.();
     }
     run(fn) {
         this.assertOpen();
@@ -52,8 +56,8 @@ export class DirectOwner {
         }
         return directStorage.run(this.root, fn);
     }
-    async launch(signal, fn) {
-        const pending = this.run(() => launchSignal.run(signal, fn));
+    async launch(signal, fn, authorize) {
+        const pending = this.run(() => launchContext.run({ signal, authorize }, fn));
         this.launches.add(pending);
         try {
             return await pending;
