@@ -31,7 +31,7 @@ const groups: [string, string, string[]][] = [
   ["Background", "Waits and activity", ["setting:tool-call-guard", "setting:background-review-interval", "action:Inspect current activity"]],
   ["Background", "Results", [CALLBACK_SETTING_ID]],
   ["Display", "Work panels", ["setting:navigator-sticky", "setting:outcome-todo-display"]],
-  ["Display", "Transcript", ["setting:tool-output", "setting:tool-animation", "action:Tool output"]],
+  ["Display", "Transcript", ["setting:tool-output", "action:Tool output"]],
   ["Supervision", "Scenarios", ["setting:supervisor-mode", "supervisor:scenarios"]],
   ["Supervision", "Recovery", ["action:Recovery commitments"]],
   ["OpenAI Optimization", "Context", ["setting:native-compaction"]],

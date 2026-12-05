@@ -50,7 +50,6 @@ for (let rep = 0; rep < reps; rep += 1) {
     quietStartup: true,
     piBetterHarness: {
       toolOutput: { version: 1, enabled: true },
-      toolAnimation: { version: 1, enabled: animation },
     },
   }));
   const socket = `render-host-${process.pid}-${label}-${animation ? "on" : "off"}-${rep}`;

@@ -44,7 +44,7 @@ const features: Feature[] = [
     ["Enable diagnostics", "diagnostics on"], ["Disable diagnostics", "diagnostics off"], ["Export diagnostics", "diagnostics export"],
   ] } },
   { name: "better-activity", tab: "Background", label: "Inspect current activity" },
-  { name: "tool-output", tab: "Display", label: "Tool output", link: "tool-output", operations: { "Transcript": [["Compact", "minimal"], ["Normal", "normal"]] } },
+  { name: "tool-output", tab: "Display", label: "Tool output", link: "tool-output", operations: { "Transcript": [["Compact", "minimal"], ["Full", "normal"]] } },
   { name: "supervisor-followup", tab: "Supervision", label: "Recovery commitments", operations: { "Commitments": [
     ["View commitments", ""], ["Schedule a reminder", "remind", "Commitment ID and minutes"],
   ] } },
