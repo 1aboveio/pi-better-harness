@@ -6,7 +6,7 @@ import type { OperationRecord, OwnerIdentity } from "../../../operation-coordina
 import type { ForegroundSandboxPolicy } from "../../../pi-better-background-tasks/src/sandbox.ts";
 import type { SupervisorInspection } from "../../../pi-better-background-tasks/src/supervisor/types.ts";
 import { classifyDeliveryDrift, type DeliveryDriftBinding, type DeliveryQueueObservation } from "./delivery-drift.ts";
-import { deliveryWatchMaxAgeMs, deliveryWatchMaxStdout, deliveryWatchTarget, exactHead, parseDeliveryWatchTerminal, type DeliveryWatchTarget } from "./delivery-watch-terminal.ts";
+import { deliveryWatchMaxAgeMs, deliveryWatchMaxStdout, deliveryWatchTarget, exactHead, parseDeliveryWatchTerminal, possibleDequeueReplay, sameDequeue, type DeliveryWatchTarget } from "./delivery-watch-terminal.ts";
 import { reviewRevision } from "./supervisor-admission.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
 // @ts-expect-error Generated canonical native grant validation.
@@ -18,6 +18,7 @@ export const deliveryDriftScenario = "delivery-drift";
 const historyLimit = 8;
 const maxHistoryBytes = 96 * 1024;
 const maxEventBytes = 16 * 1024;
+const maxProgressBytes = 4096;
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,199}$/;
 type FailedDequeue = Extract<DeliveryQueueObservation, { state: "checks-failed" }>;
 type ReviewOwner = OwnerIdentity & { assignmentId?: string | null };
@@ -54,8 +55,23 @@ interface History {
   /** The most recent watch invalidates the last observation until it resolves. */
   settled: boolean;
   queue: FailedDequeue[];
-  advance?: { advancedAtMs: number; observedAtMs: number };
   current?: { evidenceRevision: string; admissionId: string; batchHead: string; head: string; observedAtMs: number };
+  /** Legacy replays need a fresh provider check after this watch. They cannot add queue evidence. */
+  replayEndedAt?: number;
+}
+interface OperatorProgress {
+  version: 1;
+  scope: string;
+  verifiedAtMs: number;
+  evidenceUrl: string;
+}
+interface NativeProgressContext {
+  workspace: string;
+  sessionId: string;
+  sessionFile: string | undefined;
+  branchIds: readonly string[];
+  outcome: { id: string; doneWhen: readonly string[] };
+  outcomeTimestamp: string | undefined;
 }
 
 function digest(value: unknown): string {
@@ -96,6 +112,11 @@ function subjectOf(target: DeliveryWatchTarget): string {
   return `${target.repository}#${target.pullRequest}`;
 }
 
+function sameOwner(a: ReviewOwner, b: ReviewOwner): boolean {
+  return a.kind === b.kind && a.workspace === b.workspace && a.sessionId === b.sessionId && a.branchId === b.branchId
+    && (a.goalId ?? null) === (b.goalId ?? null) && (a.assignmentId ?? null) === (b.assignmentId ?? null);
+}
+
 function captureForReview(root: string, review: Pick<ReviewSource, "owner" | "scenario" | "subject">): Capture | undefined {
   if (review.scenario !== deliveryDriftScenario || review.owner.kind !== "parent-session") return;
   const [repo, pr] = review.subject.split("#", 2);
@@ -104,10 +125,7 @@ function captureForReview(root: string, review: Pick<ReviewSource, "owner" | "sc
   try {
     const capture = readHistory(scopePath(root, review.owner, target))?.launch;
     if (!capture || subjectOf(capture.target) !== review.subject) return;
-    const { owner } = capture;
-    if (owner.kind !== review.owner.kind || owner.workspace !== review.owner.workspace || owner.sessionId !== review.owner.sessionId
-        || owner.branchId !== review.owner.branchId || (owner.goalId ?? null) !== (review.owner.goalId ?? null)
-        || (owner.assignmentId ?? null) !== (review.owner.assignmentId ?? null)) return;
+    if (!sameOwner(capture.owner, review.owner)) return;
     return capture;
   } catch { /* Unreadable evidence cannot supply authority. */ }
 }
@@ -169,7 +187,7 @@ export function captureDeliveryWatch(root: string, input: {
   };
   mkdirSync(join(root, "supervisor-delivery-drift-v1"), { recursive: true, mode: 0o700 });
   writeTextAtomic(path, JSON.stringify({ launch, settled: false, queue: sameBinding ? previous.queue : [],
-    advance: sameBinding ? previous.advance : undefined } satisfies History));
+    current: sameBinding ? previous.current : undefined, replayEndedAt: sameBinding ? previous.replayEndedAt : undefined } satisfies History));
   return launch;
 }
 
@@ -184,20 +202,30 @@ export function consumeDeliveryWatchTerminal(root: string, reviews: ReviewWriter
   const path = scopePath(root, capture.owner, capture.target);
   const history = readHistory(path);
   if (!history || history.settled || history.launch.operationId !== capture.operationId) return;
-  // An unqualified terminal breaks the comparison without asserting a current candidate.
   history.settled = true;
   const result = inspection.result;
   let event: FailedDequeue | undefined;
+  let replayEndedAt: number | undefined;
   if (result?.kind === "process" && result.attestedBy === "runner" && result.status === "failed" && result.exitCode === 4 && !result.timedOut && result.signal === null
       && result.token === operation.launchToken && result.taskId === operation.taskId && result.stdoutDiscardedBytes === 0
       && result.endedAt <= now && now - result.endedAt <= deliveryWatchMaxAgeMs) {
     const stdout = readExactFile(inspection.logs.stdout, deliveryWatchMaxStdout, result.stdoutBytes);
-    if (stdout) event = parseDeliveryWatchTerminal(stdout, capture.target, {
-      boundAt: capture.outcomeAt, startedAt: result.startedAt, endedAt: result.endedAt,
-    });
+    if (stdout) {
+      const latest = history.queue.at(-1);
+      event = parseDeliveryWatchTerminal(stdout, capture.target, { boundAt: capture.outcomeAt, startedAt: result.startedAt, endedAt: result.endedAt, latest });
+      if (!event && latest && history.current?.admissionId === latest.instanceId && possibleDequeueReplay(stdout, latest)) replayEndedAt = result.endedAt;
+    }
   }
-  if (event) recordObservedDequeue(root, reviews, history, event);
-  else history.queue = [];
+  if (event) {
+    delete history.replayEndedAt;
+    recordObservedDequeue(root, reviews, history, event, now);
+  } else if (replayEndedAt !== undefined) {
+    history.replayEndedAt = replayEndedAt;
+  } else {
+    history.queue = [];
+    delete history.current;
+    delete history.replayEndedAt;
+  }
   writeTextAtomic(path, JSON.stringify(history));
 }
 
@@ -229,9 +257,12 @@ function projectDequeue(root: string, capture: Capture, event: FailedDequeue): v
   if (Buffer.byteLength(encoded) <= maxEventBytes) writeTextAtomic(sessionEventPath(root, sessionId), encoded);
 }
 
-function recordObservedDequeue(root: string, reviews: ReviewWriter, history: History, event: FailedDequeue) {
+function recordObservedDequeue(root: string, reviews: ReviewWriter, history: History, event: FailedDequeue, now: number) {
   const { owner, outcome, outcomeAt, settings, target } = history.launch;
   const latest = history.queue.at(-1);
+  // A valid replay settles the watch without changing the current evidence or its original timestamp.
+  if (latest && sameDequeue(latest, event)) return;
+  delete history.current;
   if (latest && event.observedAtMs <= latest.observedAtMs) return;
   if (latest?.candidate.headSha !== event.candidate.headSha) history.queue = [];
   const duplicate = history.queue.some(attempt => attempt.instanceId === event.instanceId || attempt.queuedAtMs === event.queuedAtMs);
@@ -240,8 +271,10 @@ function recordObservedDequeue(root: string, reviews: ReviewWriter, history: His
   projectDequeue(root, history.launch, event);
   const binding: DeliveryDriftBinding = { owner: { workspace: owner.workspace, sessionId: owner.sessionId, branch: owner.branchId },
     boundAtMs: outcomeAt, outcome, candidate: event.candidate };
-  const review = classifyDeliveryDrift({ binding, asOfMs: event.observedAtMs, ciFreshForMs: deliveryWatchMaxAgeMs,
-    queue: history.queue, progress: history.advance ? [{ ...history.advance, binding }] : [], notifiedKeys: new Set() });
+  const progress = readProgress(root, history.launch, event.candidate.headSha, now);
+  const review = classifyDeliveryDrift({ binding, asOfMs: now, ciFreshForMs: deliveryWatchMaxAgeMs,
+    queue: history.queue, progress: progress ? [{ binding, advancedAtMs: progress.verifiedAtMs, observedAtMs: progress.verifiedAtMs }] : [],
+    notifiedKeys: new Set() });
   if (!review || !event.finalAttempt.candidateSha) return;
   const evidenceRevision = `delivery-drift-v1:${event.candidate.headSha}:${digest([settings, review.notificationKey])}`;
   const links = [...new Set(review.snapshot.dequeues.flatMap(attempt => [attempt.url, attempt.finalAttempt.candidateUrl,
@@ -254,17 +287,63 @@ function recordObservedDequeue(root: string, reviews: ReviewWriter, history: His
     head: event.candidate.headSha, observedAtMs: event.observedAtMs };
 }
 
-/** Optional daemon-only input from a verifier that ties an advance to this exact Outcome and branch. */
-export function recordDeliveryDriftAdvance(root: string, owner: TrackedOwner, target: DeliveryWatchTarget,
-  outcomeRevision: string, head: string, advancedAtMs: number, now = Date.now()): void {
-  const path = scopePath(root, owner, target);
-  const history = readHistory(path);
-  if (!history || history.launch.outcome.revision !== outcomeRevision || history.launch.owner.branchId !== owner.branchId
-      || history.queue.at(-1)?.candidate.headSha !== head || !Number.isSafeInteger(advancedAtMs)
-      || advancedAtMs < history.launch.outcomeAt || advancedAtMs > now || advancedAtMs <= (history.advance?.advancedAtMs ?? -1)) return;
-  history.advance = { advancedAtMs, observedAtMs: now };
-  if (advancedAtMs > (history.queue.at(-1)?.dequeuedAtMs ?? 0)) delete history.current;
-  writeTextAtomic(path, JSON.stringify(history));
+function progressPath(root: string, capture: Capture): string {
+  return scopePath(root, capture.owner, capture.target).replace(/\.json$/, ".progress.json");
+}
+
+function progressScope(capture: Capture, head: string): string {
+  return digest([capture.owner, capture.outcome, capture.outcomeAt, capture.settings, capture.target, head]);
+}
+
+function validEvidenceUrl(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 1024 || /[\s\x00-\x1f\x7f]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password;
+  } catch { return false; }
+}
+
+function readProgress(root: string, capture: Capture, head: string, now: number): OperatorProgress | undefined {
+  try {
+    const text = readExactFile(progressPath(root, capture), maxProgressBytes, undefined, true);
+    if (!text) return;
+    const record = JSON.parse(text) as OperatorProgress;
+    if (record.version === 1 && record.scope === progressScope(capture, head) && validEvidenceUrl(record.evidenceUrl)
+        && Number.isSafeInteger(record.verifiedAtMs) && record.verifiedAtMs >= capture.outcomeAt && record.verifiedAtMs <= now) return record;
+  } catch { /* Unavailable evidence cannot establish progress. */ }
+}
+
+function operatorProgressCapture(root: string, context: NativeProgressContext, target: DeliveryWatchTarget, head: string) {
+  const owner = { kind: "parent-session" as const, workspace: context.workspace, sessionId: context.sessionId };
+  const history = readHistory(scopePath(root, owner, target));
+  if (!history || !exactHead(head) || history.queue.at(-1)?.candidate.headSha !== head) return;
+  const capture = history.launch;
+  if (subjectOf(capture.target) !== subjectOf(target) || !sameOwner(capture.owner, { ...owner, branchId: capture.owner.branchId })
+      || !context.branchIds.includes(capture.owner.branchId) || capture.outcome.revision !== context.outcome.id
+      || capture.outcome.acceptanceCriterion !== context.outcome.doneWhen.join(" / ")
+      || capture.outcomeAt !== Date.parse(context.outcomeTimestamp ?? "") || capture.settings !== reviewRevision(root, deliveryDriftScenario)
+      || !capture.supervisorSessionFile || capture.supervisorSessionFile !== canonicalSupervisorSessionFile(context.sessionFile)) return;
+  return capture;
+}
+
+/** Resolve the exact binding shown to the operator before taking an attestation. */
+export function deliveryProgressForOperator(root: string, context: NativeProgressContext, target: DeliveryWatchTarget,
+  head: string, evidenceUrl: string) {
+  if (!validEvidenceUrl(evidenceUrl)) return;
+  const capture = operatorProgressCapture(root, context, target, head);
+  if (capture) return { scope: progressScope(capture, head), criterion: capture.outcome.acceptanceCriterion };
+}
+
+/** Called by the native interactive command after explicit operator confirmation. */
+export function recordOperatorDeliveryProgress(root: string, context: NativeProgressContext, target: DeliveryWatchTarget,
+  head: string, scope: string, evidenceUrl: string): "recorded" | "duplicate" | undefined {
+  const capture = operatorProgressCapture(root, context, target, head);
+  if (!capture || scope !== progressScope(capture, head) || !validEvidenceUrl(evidenceUrl)) return;
+  const now = Date.now();
+  if (readProgress(root, capture, head, now)?.evidenceUrl === evidenceUrl) return "duplicate";
+  // Keep verification independent of watch launch/result writes, including while a watch is in flight.
+  writeTextAtomic(progressPath(root, capture), JSON.stringify({ version: 1, scope, verifiedAtMs: now, evidenceUrl } satisfies OperatorProgress));
+  return "recorded";
 }
 
 export interface TrustedDeliveryCandidateCheck {
@@ -296,12 +375,13 @@ export function currentDeliveryDriftRevision(root: string, review: ReviewSource 
   if (reviewedHead !== check.head || check.state === "closed") return stale;
   let history;
   try { history = readHistory(scopePath(root, review.owner, check.target)); } catch { return; }
-  if (!history) return;
-  if (history.advance && history.advance.advancedAtMs > review.evidence.capturedAt) return stale;
-  if (check.state !== "open-unqueued" || !history.settled || !history.current
+  if (!history || !sameOwner(history.launch.owner, review.owner) || history.launch.outcome.revision !== review.outcomeRevision
       || reviewRevision(root, deliveryDriftScenario) !== history.launch.settings) return;
+  const progress = readProgress(root, history.launch, check.head, now);
+  if (progress && progress.verifiedAtMs >= review.evidence.capturedAt) return stale;
+  if (check.state !== "open-unqueued" || !history.settled || !history.current) return;
   const current = history.current;
-  if (current.head !== check.head || check.observedAtMs < current.observedAtMs
+  if (current.head !== check.head || check.observedAtMs < Math.max(current.observedAtMs, history.replayEndedAt ?? 0)
       || typeof check.latestAdmissionId !== "string" || !exactHead(check.latestBatchHead)) return;
   if (current.admissionId !== check.latestAdmissionId || current.batchHead !== check.latestBatchHead) return stale;
   return { outcomeRevision: history.launch.outcome.revision, evidenceRevision: current.evidenceRevision };

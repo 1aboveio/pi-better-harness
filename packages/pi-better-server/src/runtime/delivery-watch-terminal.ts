@@ -21,9 +21,34 @@ export function exactHead(value: unknown): value is string {
 
 type FailedDequeue = Extract<DeliveryQueueObservation, { state: "checks-failed" }>;
 
+export function sameDequeue(a: FailedDequeue, b: FailedDequeue): boolean {
+  const jobs = (event: FailedDequeue) => event.finalAttempt.reportedFailedJobs.map(job => JSON.stringify([job.name, job.url])).sort();
+  return a.candidate.repository === b.candidate.repository && a.candidate.pullRequest === b.candidate.pullRequest
+    && a.candidate.headSha === b.candidate.headSha && a.instanceId === b.instanceId
+    && a.queuedAtMs === b.queuedAtMs && a.dequeuedAtMs === b.dequeuedAtMs && a.url === b.url
+    && a.finalAttempt.candidateSha === b.finalAttempt.candidateSha && a.finalAttempt.candidateUrl === b.finalAttempt.candidateUrl
+    && JSON.stringify(jobs(a)) === JSON.stringify(jobs(b));
+}
+
+/** Legacy stdout can point to a retained exit. Only the live verifier can corroborate its admission and batch head. */
+export function possibleDequeueReplay(stdout: string, latest: FailedDequeue): boolean {
+  let packet;
+  try { packet = JSON.parse(stdout); } catch { return false; }
+  const { repository, pullRequest, headSha } = latest.candidate;
+  const finalBatchUrl = latest.finalAttempt.candidateUrl.toLowerCase();
+  return packet?.terminal === true && packet.outcome === "DEQUEUED" && packet.reason === "checks-failed"
+    && packet.supervisorEvidence === undefined && packet.pr?.readable === true && packet.pr.state === "OPEN"
+    && packet.pr.headRefOid === headSha && typeof packet.pr.url === "string"
+    && packet.pr.url.toLowerCase() === `https://github.com/${repository}/pull/${pullRequest}`
+    && packet.queue?.readable === true && packet.queue.queued === false && packet.batchPr?.readable === true
+    && positiveInteger(packet.batchPr.number)
+    && finalBatchUrl === `https://github.com/${repository}/pull/${packet.batchPr.number}`
+    && typeof packet.batchPr.url === "string" && packet.batchPr.url.toLowerCase() === finalBatchUrl;
+}
+
 /** Consumes only the installed watcher's terminal stdout, after the daemon verifies its launch. */
 export function parseDeliveryWatchTerminal(stdout: string, target: DeliveryWatchTarget,
-  window: { boundAt: number; startedAt: number; endedAt: number }): FailedDequeue | undefined {
+  window: { boundAt: number; startedAt: number; endedAt: number; latest?: FailedDequeue }): FailedDequeue | undefined {
   if (Buffer.byteLength(stdout) > deliveryWatchMaxStdout) return;
   let packet;
   try { packet = JSON.parse(stdout); } catch { return; }
@@ -39,8 +64,8 @@ export function parseDeliveryWatchTerminal(stdout: string, target: DeliveryWatch
 
   const { queuedAtMs, dequeuedAtMs, observedAtMs } = proof;
   if (![queuedAtMs, dequeuedAtMs, observedAtMs].every(positiveInteger)
-      || queuedAtMs < window.boundAt || dequeuedAtMs < Math.max(queuedAtMs, window.startedAt)
-      || observedAtMs < dequeuedAtMs || observedAtMs > window.endedAt
+      || queuedAtMs < window.boundAt || dequeuedAtMs < queuedAtMs
+      || observedAtMs < Math.max(dequeuedAtMs, window.startedAt) || observedAtMs > window.endedAt
       || window.endedAt - observedAtMs > deliveryWatchMaxAgeMs) return;
 
   const batch = proof.finalBatch;
@@ -58,9 +83,10 @@ export function parseDeliveryWatchTerminal(stdout: string, target: DeliveryWatch
         || !/^\d{1,20}\/job\/\d{1,20}$/.test(job.url.slice(`https://github.com/${repository}/actions/runs/`.length))) return;
     jobs.push({ name: job.name, url: job.url });
   }
-  return {
+  const event: FailedDequeue = {
     state: "checks-failed", candidate: { ...target, headSha: proof.headSha }, instanceId: proof.admissionId,
     queuedAtMs, dequeuedAtMs, observedAtMs, url: proof.commentUrl,
     finalAttempt: { candidateUrl: packet.batchPr.url, candidateSha: batch.headSha, reportedFailedJobs: jobs },
   };
+  if (dequeuedAtMs >= window.startedAt || window.latest && sameDequeue(window.latest, event)) return event;
 }

@@ -7,16 +7,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 // @ts-expect-error Fixed generated native client used by the managed runtime.
 import { requestBackgroundTool } from "../src/runtime/domain/background-service/managed-client.domain.mjs";
 // @ts-expect-error Fixed generated native client observation.
 import { closeBackgroundObservation } from "../src/runtime/domain/background-service/work-observation.domain.mjs";
+import type { Store } from "../../operation-coordinator/src/store.ts";
+import { registerDeliveryProgress } from "../../pi-better-harness/extensions/supervisor/delivery-progress.ts";
 import { createBackgroundTools } from "../src/runtime/background-tools.ts";
-import { currentDeliveryDriftRevision, deliveryDriftEvent, deliveryDriftSessionFile, recordDeliveryDriftAdvance } from "../src/runtime/delivery-drift-intake.ts";
+import { currentDeliveryDriftRevision, deliveryDriftEvent, deliveryDriftSessionFile } from "../src/runtime/delivery-drift-intake.ts";
 import { parseDeliveryWatchTerminal } from "../src/runtime/delivery-watch-terminal.ts";
 import { acquireMutationStore } from "../src/runtime/mutation-store.ts";
 import { RuntimeResultSupervision } from "../src/runtime/result-supervision.ts";
+import { createDeliveryReviewVerifier } from "../src/runtime/supervisor-delivery-verifier.ts";
 import { supervisorReviewControl } from "../src/runtime/supervisor-review-control.ts";
 import { socketPathFor } from "../src/runtime/work-client.mjs";
 
@@ -70,6 +73,7 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
   mkdirSync(toolDir, { recursive: true });
   mkdirSync(admissionDir, { mode: 0o700 });
   const fixture = join(root, "fixture.json");
+  const candidateFixture = join(root, "candidate.json");
   const sessionFile = join(root, "native.jsonl");
   const callerFile = join(root, "caller.jsonl");
   writeFileSync(sessionFile, "", { mode: 0o600 });
@@ -84,9 +88,19 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     import { readFileSync } from 'node:fs';
     if (JSON.stringify(process.argv.slice(2)) !== '["--repo","example/project","--pr","42"]') process.exit(90);
     const packet = JSON.parse(readFileSync(${JSON.stringify(fixture)}, 'utf8'));
-    if (packet.supervisorEvidence) Object.assign(packet.supervisorEvidence, { dequeuedAtMs: Date.now(), observedAtMs: Date.now() });
+    if (packet.supervisorEvidence) {
+      const now = Date.now();
+      packet.supervisorEvidence.dequeuedAtMs ||= now;
+      packet.supervisorEvidence.observedAtMs = now;
+    }
     console.log(JSON.stringify(packet));
     process.exitCode = 4;
+  `);
+  writeFileSync(join(toolDir, "observe-supervisor-delivery.mjs"), `
+    import { readFileSync } from 'node:fs';
+    if (JSON.stringify(process.argv.slice(2)) !== '["--repo","example/project","--pr","42","--json"]') process.exit(90);
+    const candidate = JSON.parse(readFileSync(${JSON.stringify(candidateFixture)}, 'utf8'));
+    console.log(JSON.stringify({ ...candidate, observedAtMs: Date.now() }));
   `);
   const modules = (name: string) => import(`../src/runtime/domain/background-service/${name}.domain.mjs`);
   const [{ registerTools }, { backgroundParametersDigest, readBackgroundAuthority }, { readAdmissionStartToken }] = await Promise.all([
@@ -102,7 +116,40 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
   const owner = { kind: "parent-session" as const, workspace: root, sessionId: "native" };
   const began = Date.now() - 10_000;
   const outcome = { id: "outcome-1", objective: "Deliver this patch", doneWhen: ["Pass the queue checks"], boundaries: [] };
-  const reviews = lease.store.supervisorReviews();
+  const reviews: ReturnType<Store["supervisorReviews"]> = lease.store.supervisorReviews();
+  const current = createDeliveryReviewVerifier(root, {
+    sessionFile: review => deliveryDriftSessionFile(root, review), liveSession: () => undefined, allowed: () => true,
+  });
+  const control = supervisorReviewControl(reviews, { current, event: sessionId => deliveryDriftEvent(root, sessionId) });
+  let progressCommand!: Parameters<ExtensionAPI["registerCommand"]>[1];
+  registerDeliveryProgress({ registerCommand(name, command) {
+    assert.equal(name, "supervisor-verify-delivery");
+    progressCommand = command;
+  } });
+  const nativeBranch = (activeOutcome = outcome, anchor = "watch-315") => [{
+    id: activeOutcome.id, parentId: null, type: "custom", customType: "pi-better-harness:outcome", timestamp: new Date(began).toISOString(),
+    data: { version: 1, outcome: { ...activeOutcome, status: "active" } },
+  }, {
+    id: anchor, parentId: activeOutcome.id, type: "custom", customType: "fixture", timestamp: new Date(began + 1).toISOString(),
+  }];
+  const showCandidate = (admission?: number) => writeFileSync(candidateFixture, JSON.stringify({
+    head, state: "open-unqueued", latestAdmissionId: admission === undefined ? undefined : `mergify-${admission}`, latestBatchHead: batchHead,
+  }));
+
+  async function verifyProgress(attempt: number, options: {
+    candidate?: string; sessionId?: string; activeOutcome?: typeof outcome; anchor?: string; accepted?: boolean;
+  } = {}) {
+    const { candidate = head, sessionId = owner.sessionId, activeOutcome = outcome, anchor, accepted = true } = options;
+    const link = `${url}/actions/runs/${attempt}/job/${attempt}`;
+    const notifications: string[] = [];
+    let prompt: string | undefined;
+    const ctx = { hasUI: true, cwd: root, isProjectTrusted: () => true, sessionManager: {
+      getSessionId: () => sessionId, getSessionFile: () => sessionFile, getBranch: () => nativeBranch(activeOutcome, anchor),
+    }, ui: { async confirm(_title: string, message: string) { prompt = message; return accepted; },
+      notify(message: string) { notifications.push(message); } } } as unknown as ExtensionCommandContext;
+    await progressCommand.handler(`${target.repository}#${target.pullRequest} ${candidate} ${link}`, ctx);
+    return { prompt, notifications };
+  }
   const pi = { events: {
     on() {}, emit(name: string, port: any) {
       if (name === "pi-better-runtime:connect") port.accept({ onChange() {}, subscribe() {}, get: () => ({ status: "ready" }), close() {} });
@@ -173,6 +220,8 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
   }
 
   try {
+    writeFileSync(sessionFile, [{ type: "session", version: 3, id: owner.sessionId, cwd: root, timestamp: new Date(began).toISOString() },
+      ...nativeBranch()].map(entry => JSON.stringify(entry)).join("\n") + "\n");
     host = await createBackgroundTools(root, "delivery-intake");
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -203,13 +252,16 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     assert.equal(deliveryDriftSessionFile(root, firstEvent.source), sessionFile);
     supervision.close();
     supervision = new RuntimeResultSupervision(root, "delivery-intake");
-    await watch(first);
+    await watch({ ...first, supervisorEvidence: { ...first.supervisorEvidence, dequeuedAtMs: firstEvent.source.evidence.capturedAt } });
     assert.deepEqual(deliveryDriftEvent(root, owner.sessionId), firstEvent);
     assert.equal(reviews.countPending(), 0);
-    await watch(second);
+    const untrustedProgress = { source: "operator", outcomeRevision: outcome.id, head, verifiedAtMs: Date.now() };
+    const untrusted = { ...second, supervisorEvidence: { ...second.supervisorEvidence, progress: untrustedProgress } };
+    await watch(untrusted);
     assert.equal(reviews.countPending(), 1);
     const [summary] = reviews.list();
-    const review = reviews.get(summary);
+    const review = reviews.get(summary!);
+    assert.ok(review);
     assert.equal(review.owner.sessionId, "native");
     assert.equal(review.owner.branchId, "watch-315");
     assert.equal(deliveryDriftSessionFile(root, review), sessionFile);
@@ -231,8 +283,7 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     assert.notEqual(latest.display.eventId, firstEvent.display.eventId);
     assert.deepEqual(latest.source.owner, review.owner);
     assert.equal(latest.source.evidence.links[0], `${url}/pull/42#issuecomment-2`);
-    assert.deepEqual(reviews.list().map((row: { kind: string }) => row.kind), ["review"]);
-    const control = supervisorReviewControl(reviews, { current: () => undefined, event: sessionId => deliveryDriftEvent(root, sessionId) });
+    assert.deepEqual(reviews.list().map(row => row.kind), ["review"]);
     await assert.rejects(control.handle({ op: "missed", ...firstEvent.display }), /observed event changed/);
     const proof = { owner: review.owner, outcomeRevision: outcome.id, target, head, state: "open-unqueued" as const,
       latestAdmissionId: "mergify-2", latestBatchHead: batchHead, observedAtMs: Date.now() };
@@ -242,15 +293,49 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     assert.equal(currentDeliveryDriftRevision(root, review, { ...proof, owner: { ...owner, sessionId: "other" } }), undefined);
     assert.equal(currentDeliveryDriftRevision(root, review, { ...proof, state: "queued" }), undefined);
     assert.notEqual(currentDeliveryDriftRevision(root, review, { ...proof, head: "c".repeat(40) })?.evidenceRevision, review.evidenceRevision);
+    await watch({ ...second, supervisorEvidence: { ...second.supervisorEvidence, dequeuedAtMs: latest.source.evidence.capturedAt } });
+    assert.deepEqual(deliveryDriftEvent(root, owner.sessionId), latest);
+    assert.equal(reviews.countPending(), 1, "replaying the current dequeue must not register another review");
+    showCandidate(2);
+    assert.deepEqual(await current(review), { outcomeRevision: review.outcomeRevision, evidenceRevision: review.evidenceRevision },
+      "the replay leaves the existing review verifiable through the provider and owner checks");
+    const legacyReplay = { ...second };
+    Reflect.deleteProperty(legacyReplay, "supervisorEvidence");
+    await watch(legacyReplay);
+    assert.deepEqual(deliveryDriftEvent(root, owner.sessionId), latest);
+    assert.equal(currentDeliveryDriftRevision(root, review, proof), undefined, "legacy replay needs a new provider observation");
+    showCandidate();
+    assert.equal(await current(review), undefined, "legacy stdout cannot establish admission identity");
+    showCandidate(2);
+    assert.deepEqual(await current(review), { outcomeRevision: review.outcomeRevision, evidenceRevision: review.evidenceRevision });
     await watch(verdict(3, began + 3, 0, "smoke"));
     assert.equal(reviews.countPending(), 1, "new admission with equivalent evidence must not create a notification");
     assert.equal(deliveryDriftEvent(root, owner.sessionId)?.source.evidence.links[0], `${url}/pull/42#issuecomment-3`);
-    const advancedAt = Date.now();
-    recordDeliveryDriftAdvance(root, review.owner, target, outcome.id, head, advancedAt);
+    for (const options of [{ candidate: batchHead }, { sessionId: "other" }, { anchor: "unrelated-branch" },
+      { activeOutcome: { ...outcome, id: "outcome-2" } }, { activeOutcome: { ...outcome, doneWhen: ["Update docs"] } }]) {
+      assert.equal((await verifyProgress(21, options)).prompt, undefined, "out-of-scope verification cannot be accepted");
+    }
+    assert.deepEqual((await verifyProgress(21, { accepted: false })).notifications, []);
+    const verified = await verifyProgress(21);
+    assert.ok(verified.prompt?.includes(`${target.repository}#${target.pullRequest} at ${head}`));
+    assert.ok(verified.prompt?.includes(outcome.doneWhen[0]!));
+    assert.deepEqual(verified.notifications, ["Verified delivery progress recorded."]);
     await watch(verdict(4, began + 4, 0, "different"));
     assert.equal(reviews.countPending(), 1, "a verified advance clears earlier failures from the comparison");
     await watch(verdict(5, began + 5, 0, "integration"));
     assert.equal(reviews.countPending(), 2, "two new failures with changed job evidence produce a new review");
+    const recentReview = reviews.get(reviews.list()[0]!);
+    assert.ok(recentReview);
+    showCandidate(5);
+    assert.deepEqual(await current(recentReview), { outcomeRevision: recentReview.outcomeRevision, evidenceRevision: recentReview.evidenceRevision });
+    assert.deepEqual((await verifyProgress(21)).notifications, ["This verification was already recorded."]);
+    assert.deepEqual(await current(recentReview), { outcomeRevision: recentReview.outcomeRevision, evidenceRevision: recentReview.evidenceRevision });
+    assert.deepEqual((await verifyProgress(22)).notifications, ["Verified delivery progress recorded."]);
+    const obsolete = await control.handle({ op: "confirm", reviewId: recentReview.id, expectedRevision: recentReview.revision,
+      evidenceRevision: recentReview.evidenceRevision });
+    assert.ok(obsolete && "decision" in obsolete);
+    assert.equal(obsolete.decision, "stale");
+    assert.equal(reviews.get(recentReview)?.delivery, null);
     const nativeEvent = control.event(owner.sessionId);
     assert.ok(nativeEvent);
     await watch(first, { owner: { ...owner, sessionId: "other" } });
@@ -258,7 +343,7 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     assert.deepEqual(control.event(owner.sessionId), nativeEvent);
     settings(false, "mode-2");
     await watch(verdict(6, began + 6, 0, "still different"));
-    assert.equal(reviews.countPending(), 2);
+    assert.equal(reviews.countPending(), 1);
     const missed = await control.handle({ op: "missed", ...nativeEvent });
     assert.ok(missed && "kind" in missed && missed.kind === "missed-trigger");
     assert.deepEqual(await control.handle({ op: "missed", ...nativeEvent }), missed);

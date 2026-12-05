@@ -12,6 +12,7 @@ import { enabledScenarios, scenarioRevision } from "../settings/supervisor.ts";
 import { registerCommitments, REVIEW_COOLDOWN_MS, type FailureReview } from "./commitments.ts";
 import { registerDecisionTool } from "./decisions.ts";
 import { registerSharedFault } from "./shared-fault.ts";
+import { registerDeliveryProgress } from "./delivery-progress.ts";
 import { registerSupervisorRecipient } from "./recipient.ts";
 import { digest, ENTRY, readFingerprint, RepeatedRead, scopeEvidence, type Scenario } from "./evidence.ts";
 
@@ -27,6 +28,7 @@ function supervisor(pi: ExtensionAPI) {
 }
 export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervisorClient) {
   registerSupervisorRecipient(pi);
+  registerDeliveryProgress(pi);
   registerSharedFault(pi, connect);
   registerDecisionTool(pi, connect);
   registerCommitments(pi, (ctx, evidence, failure) => { void review(ctx, "commitment-followup", evidence, true, failure); });
