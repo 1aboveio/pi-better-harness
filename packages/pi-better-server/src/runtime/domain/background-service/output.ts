@@ -30,6 +30,7 @@ import {
   pageRows,
   pageVerbatimText,
   revisionOf,
+  rowCursorKey,
   sessionScopeKey,
   sliceUtf8Bytes,
   utf8ByteLength,
@@ -42,7 +43,7 @@ import {
 } from "./shared-log-utils.js";
 import { failurePath } from "./failures.js";
 import { captureGapsFor, pageTaskLog, readLog, type LogRead } from "./logs.js";
-import { belongsToOrigin, inspectMeta, listTaskRecords, originOf, type MetaInspection } from "./registry.js";
+import { belongsToOrigin, inspectMeta, listTaskRecords, originOf, type MetaInspection, type TaskIndex } from "./registry.js";
 import { formatBackgroundTaskStall, observeBackgroundTaskStall } from "./stall.js";
 import type { TaskProcessDiagnostics } from "./task-diagnostics.js";
 import type { StallObservation } from "./shared-stall-detector.js";
@@ -74,6 +75,9 @@ export const BACKGROUND_OUTPUT_HARD_CAP_BYTES = {
 export const DEFAULT_LOG_TAIL_ROWS = OUTPUT_PAGE_DEFAULTS.logLines;
 export const DEFAULT_LIST_ENTRIES = OUTPUT_PAGE_DEFAULTS.listEntries;
 const MAX_LIST_ENTRIES = 100;
+export function listEntryLimit(limit: number = DEFAULT_LIST_ENTRIES): number {
+  return Math.max(1, Math.min(Math.floor(limit), MAX_LIST_ENTRIES));
+}
 const STATUS_EXCERPT_ROWS = 3;
 /** Longest incident preview a list lead-in may show; the rest is on bg_task_status. */
 const LIST_LEAD_PREVIEW_BYTES = 200;
@@ -240,10 +244,19 @@ function formatDecision(meta: BackgroundTaskMeta): string | undefined {
     lines.push(`step gate: ${oneLine(gate.command || "a chained step", 120)} exited ${gate.stepExitCode}; ${ending}`);
   }
   if (result.reason && !result.matchedCondition) lines.push(oneLine(result.reason, 240));
+  if (meta.ownedProcessCleanup) lines.push(formatOwnedProcessCleanup(meta.ownedProcessCleanup));
   if (meta.error && meta.error !== meta.stopError && meta.error !== result.reason) {
     lines.push(`error: ${oneLine(meta.error, 300)}`);
   }
   return lines.length ? lines.join("\n") : undefined;
+}
+
+export function formatOwnedProcessCleanup(cleanup: NonNullable<BackgroundTaskMeta["ownedProcessCleanup"]>): string {
+  switch (cleanup) {
+    case "windows-job-closed": return "Owned Windows Job Object launcher closed; owned process cleanup confirmed.";
+    case "posix-group-gone": return "Original POSIX process group termination confirmed. Whole-tree cleanup is unproven.";
+    case "posix-group-unverified": return "Original POSIX process group termination is unconfirmed. Whole-tree cleanup is unproven.";
+  }
 }
 
 /**
@@ -826,7 +839,22 @@ function compactRow(meta: BackgroundTaskMeta, incidents: number): string {
   return `${meta.id} ${meta.status} ${meta.kind} ${age}${incident}${remote}${label}${waits ? ` waits=${waits}` : ""}`;
 }
 
-export function formatList(options: OutputOptions = {}, index = listTaskRecords()): string {
+function matchesListStatus(meta: BackgroundTaskMeta, wanted?: ReadonlySet<string>): boolean {
+  const task = meta as BackgroundTaskMeta & { durable?: boolean; active?: boolean };
+  return !wanted?.size || wanted.has(task.status) || Boolean(wanted.has("running") && task.durable && task.active);
+}
+
+export function selectDirectListRecords(records: Iterable<BackgroundTaskMeta>, options: OutputOptions): BackgroundTaskMeta[] {
+  const wanted = new Set(options.statuses);
+  const ownedScope = { ...options, all: false };
+  return [...records].filter(meta => meta.dismissedAt === undefined && matchesListStatus(meta, wanted)
+    && Boolean(ownedScope.origin?.sessionId) && classifyOwnership(meta, ownedScope) === "allow");
+}
+
+export function formatList(options: OutputOptions = {}, index = listTaskRecords(), direct?: {
+  records: BackgroundTaskMeta[];
+  read<T>(work: () => T): T | undefined;
+}): string {
   if (index.indexError) {
     return assembleBackgroundContent({
       surface: "list",
@@ -863,8 +891,7 @@ export function formatList(options: OutputOptions = {}, index = listTaskRecords(
       && (record.meta as BackgroundTaskMeta & { durable?: boolean }).durable;
     const ownership = classifyOwnership(record.meta, canonical ? { ...options, origin: { ...options.origin!, cwd: alias.target } } : options);
     if (ownership === "allow") {
-      if (!wanted || wanted.has(record.meta.status) || wanted.has("running") && (record.meta as BackgroundTaskMeta & { durable?: boolean; active?: boolean }).durable
-        && (record.meta as BackgroundTaskMeta & { active?: boolean }).active) allowed.push(record.meta);
+      if (matchesListStatus(record.meta, wanted)) allowed.push(record.meta);
     } else if (ownership === "unknown") {
       unknown += 1;
     }
@@ -872,14 +899,30 @@ export function formatList(options: OutputOptions = {}, index = listTaskRecords(
   const scope = scopeKey(options);
   const statusesKey = [...(options.statuses ?? [])].sort().join(",");
   const resource = index.page?.resource ?? `list:${scope}:${statusesKey}`;
-  const limit = Math.max(1, Math.min(Math.floor(options.limit ?? DEFAULT_LIST_ENTRIES), MAX_LIST_ENTRIES));
-  const total = index.page?.total ?? allowed.length;
-  const states = new Map(allowed.map((meta) => [meta.id, failureStateFor(meta.id)] as const));
+  const limit = listEntryLimit(options.limit);
+  const pageCursor = options.cursor && cursorKind(options.cursor) !== "s" ? options.cursor : undefined;
+  let page: TaskIndex["page"] = index.page;
+  let candidates = allowed;
+  const directIds = new Set<string>();
+  if (direct && page) {
+    const anchor = rowCursorKey(pageCursor, resource);
+    const directRemaining = direct.records.filter(meta => !anchor || meta.startedAt < anchor.time
+      || (meta.startedAt === anchor.time && meta.id < anchor.id));
+    for (const meta of directRemaining) directIds.add(meta.id);
+    candidates = [...allowed, ...directRemaining].sort((a, b) => b.startedAt - a.startedAt
+      || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)).slice(0, limit);
+    page = { ...page, total: page.total + direct.records.length,
+      before: page.before + direct.records.length - directRemaining.length,
+      contentRevision: revisionOf([page.contentRevision, direct.records.map(meta => [meta.id, meta.startedAt, meta.status, meta.endedAt])]) };
+  }
+  const total = page?.total ?? candidates.length;
+  const states = new Map(candidates.map(meta => [meta.id, (directIds.has(meta.id)
+    ? direct?.read(() => failureStateFor(meta.id)) : undefined) ?? failureStateFor(meta.id)] as const));
   const incidentsOf = (id: string) => actionableFailures(states.get(id)!).length;
   const revision = inspectStatusRevision({
     resource,
-    contentRevision: index.page?.contentRevision ?? revisionOf(allowed.map((meta) => [meta.id, meta.status, meta.endedAt ?? null])),
-    failureRevision: revisionOf([index.page?.failureRevision, allowed.map((meta) => [meta.id, failureRevision(states.get(meta.id)!)])]),
+    contentRevision: page?.contentRevision ?? revisionOf(candidates.map((meta) => [meta.id, meta.status, meta.endedAt ?? null])),
+    failureRevision: revisionOf([page?.failureRevision, candidates.map((meta) => [meta.id, failureRevision(states.get(meta.id)!)])]),
     cursor: cursorKind(options.cursor) === "s" ? options.cursor : undefined,
   });
   const scopeLabel = options.all ? "all sessions" : "current session";
@@ -894,14 +937,14 @@ export function formatList(options: OutputOptions = {}, index = listTaskRecords(
       statusCursor: revision.nextCursor,
     });
   }
-  const failing = allowed.filter((meta) => incidentsOf(meta.id) > 0);
+  const failing = candidates.filter((meta) => incidentsOf(meta.id) > 0);
   const withIncidents = failing.length;
   // One leading incident (the newest failing task's top row), then a count:
   // failures lead the surface without repeating a paragraph per task.
   const listFailure = (budget: number): string | undefined => {
     const newest = failing[0];
     if (!newest) return undefined;
-    const count = `${withIncidents} task${withIncidents === 1 ? "" : "s"}${index.page ? " on this page" : ""} with unresolved incidents; newest ${newest.id} has ${incidentsOf(newest.id)}. Full incidents: bg_task_status id=${newest.id}.`;
+    const count = `${withIncidents} task${withIncidents === 1 ? "" : "s"}${page ? " on this page" : ""} with unresolved incidents; newest ${newest.id} has ${incidentsOf(newest.id)}. Full incidents: bg_task_status id=${newest.id}.`;
     const top = formatFailureLines(states.get(newest.id)!)[0] ?? "";
     // The lead-in is a pointer, not the incident page: at most a short preview.
     const room = Math.min(LIST_LEAD_PREVIEW_BYTES, budget - utf8ByteLength(count) - 1);
@@ -918,7 +961,6 @@ export function formatList(options: OutputOptions = {}, index = listTaskRecords(
     ...(unreadable ? [{ kind: "read" as const, detail: `${unreadable} unreadable metadata file(s)` }] : []),
     ...(unknown ? [{ kind: "read" as const, detail: `${unknown} task(s) with unverifiable ownership` }] : []),
   ];
-  const pageCursor = options.cursor && cursorKind(options.cursor) !== "s" ? options.cursor : undefined;
   return assembleBackgroundContent({
     surface: "list",
     maxBytes: options.maxBytes,
@@ -927,18 +969,18 @@ export function formatList(options: OutputOptions = {}, index = listTaskRecords(
         ? "Current session identity is unavailable; task ownership cannot be verified."
         : total === 0
           ? `No background tasks found (${scopeLabel}).`
-          : `${total} background task${total === 1 ? "" : "s"} (${scopeLabel}), newest first${allowed.some(meta => (meta as BackgroundTaskMeta & { durable?: boolean }).durable) ? "; durable background operations included" : ""}`,
+          : `${total} background task${total === 1 ? "" : "s"} (${scopeLabel}), newest first${candidates.some(meta => (meta as BackgroundTaskMeta & { durable?: boolean }).durable) ? "; durable background operations included" : ""}`,
       failure: withIncidents ? listFailure : undefined,
       diagnostics: notes.join("\n") || undefined,
     },
-    verbatim: allowed.length === 0 && !pageCursor
+    verbatim: candidates.length === 0 && !pageCursor
       ? undefined
-      : (budget) => pageRows(allowed, {
+      : (budget) => pageRows(candidates, {
         cursor: pageCursor,
         resource,
         limit,
         maxBytes: budget,
-        ...(index.page ? { indexed: { total, before: index.page.before } } : {}),
+        ...(page ? { indexed: { total, before: page.before } } : {}),
         keyOf: (meta) => ({ time: meta.startedAt, id: meta.id }),
         render: (meta) => compactRow(meta, incidentsOf(meta.id)),
       }),

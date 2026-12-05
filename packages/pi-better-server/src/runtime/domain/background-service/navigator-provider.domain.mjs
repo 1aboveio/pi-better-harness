@@ -5,14 +5,14 @@ import { Key, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { actionableFailures, failureLabel, readFailureState } from "./shared-failure-observations.domain.mjs";
 import { failurePath, failureView } from "./failures.domain.mjs";
 import { readLog } from "./logs.domain.mjs";
-import { listMetasForOrigin, onMetaChanged, readMeta, writeMeta } from "./registry.domain.mjs";
+import { isDirectTaskId, listMetasForOrigin, onMetaChanged, readMeta, writeMeta } from "./registry.domain.mjs";
 import { getObservedWaitHost } from "./observed-wait-client.domain.mjs";
 import { describeSupervisedProgress } from "./supervised-progress.domain.mjs";
 import { formatBackgroundTaskStall, observeBackgroundTaskStall } from "./stall.domain.mjs";
 const TERMINAL_NAVIGATOR_RETENTION_MS = 30_000;
 const DURABLE_ROW_CACHE_MS = 1_000;
 let durableRowCache;
-export function createBackgroundTasksNavigator(runtime, managed) {
+export function createBackgroundTasksNavigator(runtime, managed, direct) {
     const owner = Symbol("background-tasks navigator factory");
     let unregister;
     let navigatorContext;
@@ -78,14 +78,32 @@ export function createBackgroundTasksNavigator(runtime, managed) {
         visibleCount: () => {
             const now = Date.now();
             return (managed ? managed.rows().filter(row => row.status === "running").length : visibleMetas(now).filter((meta) => meta.status === "running").length)
+                + directMetas(now).filter(meta => meta.status === "running").length
                 + visibleDurableTasks(now).filter((task) => task.active).length;
         },
         listRows: (now) => [
             ...(managed ? managed.rows() : visibleMetas(now).map((meta) => rowFromMeta(meta, now))),
+            ...directMetas(now).map(meta => ({
+                ...rowFromMeta(meta, now, false),
+                secondary: direct?.fallbackReason(meta.id) ? "Direct (Auto fallback)" : "Direct",
+            })),
             ...durableRows(visibleDurableTasks(now), now),
         ],
-        prepareDetail: (id, options) => managed?.prepareDetail(id, options),
+        prepareDetail: (id, options) => { if (!isDirectTaskId(id))
+            managed?.prepareDetail(id, options); },
         detail: (id, now, options) => {
+            if (direct && isDirectTaskId(id)) {
+                if (!direct.owns(id))
+                    return null;
+                const detail = direct.read(() => detailFromMeta(readMeta(id), now, options));
+                if (!detail)
+                    return null;
+                detail.metadata?.push({ label: "backend", value: "Direct (live foreground)" }, { label: "owner", value: activeNavigatorOrigin?.sessionId ?? "unknown" }, { label: "capabilities", value: "Live callbacks and local evidence" });
+                const reason = direct.fallbackReason(id);
+                if (reason)
+                    detail.metadata?.push({ label: "Auto fallback", value: reason });
+                return detail;
+            }
             const durable = durableTask(id);
             if (durable)
                 return detailFromDurable(durable, options);
@@ -93,6 +111,18 @@ export function createBackgroundTasksNavigator(runtime, managed) {
         },
         armCloseLabel: (row) => row.status === "running" || row.status === "starting" ? "x again to stop" : "x again to dismiss",
         close: (id) => {
+            if (direct && isDirectTaskId(id)) {
+                const meta = direct.owns(id) ? direct.read(() => readMeta(id)) : undefined;
+                if (!meta)
+                    return { action: "missing", providerId: "background-tasks", id };
+                if (meta.status === "running") {
+                    const pending = direct.read(() => direct.runtime.stopTask(piRef, id));
+                    void pending?.catch(error => navigatorContext?.ui.notify(String(error), "error"));
+                    return { action: "requested", providerId: "background-tasks", id };
+                }
+                direct.read(() => writeMeta({ ...meta, dismissedAt: Date.now() }));
+                return { action: "dismissed", providerId: "background-tasks", id };
+            }
             if (durableTask(id)?.readOnly)
                 return { action: "not-closable", providerId: "background-tasks", id };
             if (managed)
@@ -291,6 +321,10 @@ export function createBackgroundTasksNavigator(runtime, managed) {
             return [];
         return listMetasForOrigin(active).filter((meta) => meta.dismissedAt === undefined && belongsToActiveNavigatorSession(meta) && !isExpiredTerminalNavigatorRow(meta, now));
     }
+    function directMetas(now) {
+        return direct && activeNavigatorOrigin ? [...direct.records()].filter(meta => direct.owns(meta.id)
+            && meta.dismissedAt === undefined && belongsToActiveNavigatorSession(meta) && !isExpiredTerminalNavigatorRow(meta, now)) : [];
+    }
     function getNavigatorOrigin(ctx) {
         let sessionId;
         try {
@@ -327,10 +361,10 @@ function isExpiredTerminalNavigatorRow(meta, now) {
     const endedAt = meta.endedAt;
     return typeof endedAt === "number" && now - endedAt >= TERMINAL_NAVIGATOR_RETENTION_MS;
 }
-export function rowFromMeta(meta, now) {
+export function rowFromMeta(meta, now, readFailures = true) {
     // Only a failure that needs action replaces the row's command; history stays in the detail view (#332).
-    const view = failureView(meta.id);
-    const failure = view.actionable ? view.text : "";
+    const view = readFailures ? failureView(meta.id) : undefined;
+    const failure = view?.actionable ? view.text : "";
     const elapsed = formatDuration((meta.endedAt ?? now) - meta.startedAt);
     return {
         providerId: "background-tasks",
@@ -344,7 +378,7 @@ export function rowFromMeta(meta, now) {
         command: commandLabel(meta),
         tool: compactCommandLabel(meta),
         secondary: secondaryLabel(meta),
-        facts: factsForMeta(meta, now),
+        facts: factsForMeta(meta, now, readFailures),
         sortStartedAt: meta.startedAt,
         expiresAt: meta.status === "running" || meta.endedAt === undefined
             ? undefined
@@ -454,13 +488,13 @@ function secondaryLabel(meta) {
         parts.push(`exit ${meta.lastExitCode}`);
     return parts.length ? parts.join(" · ") : undefined;
 }
-function factsForMeta(meta, now) {
+function factsForMeta(meta, now, readFailures = true) {
     const facts = [];
-    const incident = actionableFailures(readFailureState(failurePath(meta.id)))[0];
+    const incident = readFailures ? actionableFailures(readFailureState(failurePath(meta.id)))[0] : undefined;
     if (incident)
         facts.push(`${failureLabel(incident)}: ${incident.summary}`);
     if (meta.status === "running") {
-        const activity = formatBackgroundTaskStall(observeBackgroundTaskStall(meta, now));
+        const activity = formatBackgroundTaskStall(observeBackgroundTaskStall(meta, now, readFailures));
         if (activity)
             facts.push(activity);
     }

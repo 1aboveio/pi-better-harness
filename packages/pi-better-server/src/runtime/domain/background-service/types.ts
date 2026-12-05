@@ -43,6 +43,8 @@ export interface StepGateFailure {
   command: string;
 }
 
+export type OwnedProcessCleanup = "windows-job-closed" | "posix-group-gone" | "posix-group-unverified";
+
 export interface CommandResult {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
@@ -51,6 +53,7 @@ export interface CommandResult {
   startedAt: number;
   endedAt: number;
   timedOut?: boolean;
+  ownedProcessCleanup?: OwnedProcessCleanup;
   /** Bytes of stdout never stored because the capture cap was reached. */
   stdoutDiscardedBytes?: number;
   /** Bytes of stderr never stored because the capture cap was reached. */
@@ -220,6 +223,8 @@ export interface BackgroundTaskMeta {
   error?: string;
   /** Set when stop failed while the task is still running. Distinct from poll errors. */
   stopError?: string;
+  /** Cleanup evidence for a Direct local command or watch check. */
+  ownedProcessCleanup?: OwnedProcessCleanup;
   ssh?: ResolvedSshIdentity;
   remote?: ResolvedRemoteTaskMetadata;
 }

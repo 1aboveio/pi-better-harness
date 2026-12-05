@@ -11,6 +11,7 @@ import { continuationModels, startContinuationModel } from "../packages/pi-bette
 
 // Accept an installed Harness entrypoint or a standalone Subagents entrypoint.
 const extension = resolve(process.argv[2]);
+const backgroundExtension = process.argv[3] ? resolve(process.argv[3]) : undefined;
 const dir = mkdtempSync(join(tmpdir(), "direct-smoke-"));
 const agentDir = join(dir, "agent");
 mkdirSync(agentDir);
@@ -64,13 +65,13 @@ async function waitFor(check) {
 }
 try {
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "test", defaultModel: "model",
-        piBetterHarness: { subagents: { executionMode: "direct" } } }));
+        piBetterHarness: { subagents: { executionMode: "direct" }, backgroundTasks: { executionMode: "direct" } } }));
     writeFileSync(join(agentDir, "models.json"), JSON.stringify(continuationModels(model.baseUrl)));
     const { createAgentSession, createEventBus, DefaultResourceLoader, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
     const eventBus = createEventBus();
     const settingsManager = SettingsManager.create(dir, agentDir);
     const loader = new DefaultResourceLoader({ cwd: dir, agentDir, settingsManager, eventBus, noExtensions: true,
-        additionalExtensionPaths: [extension], noSkills: true, noContextFiles: true });
+        additionalExtensionPaths: [extension, ...(backgroundExtension ? [backgroundExtension] : [])], noSkills: true, noContextFiles: true });
     await loader.reload();
     const manager = SessionManager.create(dir, dir);
     ({ session } = await createAgentSession({ cwd: dir, agentDir, settingsManager, sessionManager: manager, resourceLoader: loader }));
@@ -91,6 +92,54 @@ try {
     await assert.rejects(() => call("subagent_spawn", { ...options, session_id: "prior", prompt: "Resume." }), /continuation requires Managed/);
     if (process.platform === "win32") {
         await assert.rejects(() => call("subagent_spawn", { ...options, sandbox: true, prompt: "Require confinement." }), /sandbox unavailable/i);
+    }
+    if (backgroundExtension) {
+        const marker = join(dir, "bridge-command-launches.txt");
+        const command = { shell: false, argv: [process.execPath, "-e",
+            `require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'ran\\n')`], callback: false };
+        const ordinary = await call("bg_task_spawn", command);
+        assert.equal(ordinary.details.executionMode, "direct");
+        await waitFor(async () => (await call("bg_task_status", { id: ordinary.details.id })).content[0].text.includes("succeeded"));
+        const refusedPrompt = "This worker must never begin.";
+        const digest = prompt => createHash("sha256").update(prompt).digest("hex");
+        const before = await call("subagent_list", { source: "direct" });
+        await assert.rejects(() => call("subagent_spawn", { ...options, prompt: refusedPrompt,
+            tools: "read,bg_task_spawn,bg_task_status,bg_task_log,wait_for_operations,acknowledge_operation_result" }),
+        /Run ordinary background work in the owning foreground session, or select Managed Subagents and Background Tasks/);
+        assert.deepEqual(await call("subagent_list", { source: "direct" }), before);
+        assert.ok(!existsSync(join(dir, `request-${digest(refusedPrompt)}.json`)));
+        for (const [name, args] of [
+            ["bg_task_spawn", command],
+            ["wait_for_operations", { task_ids: [ordinary.details.id], continuation_note: "Wait from the worker" }],
+        ]) {
+            const prompt = `Try the worker operation ${name}.`;
+            const key = digest(prompt);
+            const toolCallId = `attempt-${name}`;
+            writeFileSync(join(dir, `control-${key}.json`), JSON.stringify({ captureToolExchange: true }));
+            writeFileSync(join(dir, `tool-call-${key}.json`), JSON.stringify({ id: toolCallId, name, arguments: args }));
+            const worker = await call("subagent_spawn", { ...options, prompt, callback: false });
+            const resultPath = join(dir, `tool-results-${key}.json`);
+            await waitFor(async () => {
+                const status = (await call("subagent_result", { id: worker.details.runId })).details.status;
+                assert.doesNotMatch(status ?? "", /failed|parked|lost|cancelled/);
+                return status === "completed";
+            });
+            const loadout = JSON.parse(readFileSync(join(dir, `tool-loadout-${key}.json`), "utf8"));
+            assert.match(JSON.stringify(loadout.system), /Direct Subagents cannot use the worker operation bridge.*owning foreground session.*Managed Subagents and Background Tasks/);
+            for (const tool of ["bg_task_spawn", "bg_task_watch", "wait_for_operations", "acknowledge_operation_result", "report_assignment_result"]) {
+                assert.ok(!loadout.toolNames.includes(tool), `Direct worker advertised ${tool}`);
+            }
+            const { toolResponses } = JSON.parse(readFileSync(resultPath, "utf8"));
+            assert.equal(toolResponses.length, 1);
+            assert.equal(toolResponses[0].tool_call_id, toolCallId);
+            assert.match(JSON.stringify(toolResponses[0].content), /not found|unknown tool|not available/i);
+        }
+        assert.equal(readFileSync(marker, "utf8"), "ran\n", "Worker operation replayed the foreground command");
+        assert.equal(managedConnections, 0, "Direct worker operation reached the Managed socket");
+        assert.ok(!existsSync(join(agentDir, "background-tool-admission")));
+        assert.ok(!existsSync(join(agentDir, "subagent-launch-admission")));
+        assert.ok(!existsSync(join(agentDir, "operation-coordinator.sqlite")));
+        console.log("Installed Direct workers refused bridge admission and attempted spawn/wait without Managed contact, parking, or replay", backgroundExtension);
     }
     const batch = await call("subagent_spawn_batch", { shared: options,
         jobs: ["explorer", "reviewer"].map(role => ({ role, prompt: "Return the deterministic answer." })) });

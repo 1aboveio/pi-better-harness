@@ -7,8 +7,18 @@ import { getCallbackBatcher } from "./shared-callback-batcher.domain.mjs";
 import { registerObservedWaitClient } from "./observed-wait-client.domain.mjs";
 import { observeNavigatorLaunch } from "./shared-navigator.domain.mjs";
 import { ciObservationRevision, requestCiRecoveryWake, supervisorConsultTool, supervisorOutcome, supervisorRecoveryType } from "./ci-observation.domain.mjs";
+import { DIRECT_CAPABILITIES, DIRECT_LIMIT } from "./direct-frontend.domain.mjs";
+import { ManagedStartupFailure } from "./execution-mode.domain.mjs";
+import { isDirectTaskId } from "./registry.domain.mjs";
+import { mixedBackgroundList } from "./tools.domain.mjs";
 /** Native transcript delivery and cached UI projections; no coordinator or supervisor. */
-export function createManagedBackgroundFrontend(pi) {
+export function createManagedBackgroundFrontend(pi, routing) {
+    let effectiveMode;
+    let managedUsed = false;
+    const mode = () => routing?.policy.mode() ?? 'managed';
+    const directSelected = () => mode() === 'direct' || mode() === 'auto' && effectiveMode === 'direct';
+    const definitions = new Map();
+    const managedOnly = new Set(['wait_for_operations', 'acknowledge_operation_result', 'bg_task_wait_cancel', 'bg_task_wait_list', 'watch_delivery']);
     let ctx, generation = 0, refresh, dirty = false;
     let rows = [], legacyRows = [], details = new Map(), logs = new Map();
     let pendingAttention = new Set();
@@ -28,6 +38,8 @@ export function createManagedBackgroundFrontend(pi) {
             retainedTasks.clear();
             generation++;
             pendingAttention.clear();
+            managedUsed = false;
+            effectiveMode = undefined;
         }
         ctx = context;
         adoptedScope = scopeOf(context);
@@ -117,6 +129,7 @@ export function createManagedBackgroundFrontend(pi) {
             trace('poll-received', { stale: version !== generation, total: snapshot.deliveries?.length ?? 0, deliveries: (snapshot.deliveries ?? []).slice(0, 8).map((item) => ({ taskId: item.notification.taskId, receiptId: item.receiptId })) });
             if (version !== generation)
                 return;
+            managedUsed = true;
             if (Number.isFinite(snapshot.retryAfterMs))
                 scheduleHandoffPoll(snapshot.retryAfterMs);
             if (snapshot.recoveryPending === true)
@@ -243,7 +256,8 @@ export function createManagedBackgroundFrontend(pi) {
             if (restore)
                 activate();
         },
-        noteParentContext(context) { adoptContext(context); generation++; void reconcile().catch(() => undefined); },
+        noteParentContext(context) { adoptContext(context); generation++; if (observing || !directSelected())
+            void reconcile().catch(() => undefined); },
         close() {
             clearTimeout(handoffRetry);
             clearTimeout(attentionRetry);
@@ -261,6 +275,8 @@ export function createManagedBackgroundFrontend(pi) {
             queued.clear();
             ownership.clear();
             pendingAttention.clear();
+            managedUsed = false;
+            effectiveMode = undefined;
         },
         isParentOriginActive: active,
         onDurableTaskChange(listener) { listeners.add(listener); return () => listeners.delete(listener); },
@@ -294,37 +310,119 @@ export function createManagedBackgroundFrontend(pi) {
         description: 'Ask the daemon to diagnose an interrupted CI watcher owned by this session and Outcome. Shares automatic recovery and never launches or restarts a remote run. Any recommendation arrives once through the normal Background callback.',
         parameters: Type.Object({ id: Type.String({ description: 'Background watcher task ID' }) }),
         async execute(id, params, signal, _update, context) {
+            if (directSelected())
+                throw new Error(DIRECT_LIMIT);
             adoptContext(context);
             const result = await requestBackgroundTool(pi, context, id, supervisorConsultTool, params, undefined, signal);
             await host.reconcileNow().catch(() => undefined);
             return result;
         },
     });
-    pi.events?.on?.('pi-better-background-tasks:managed-capability', (request) => { if (ctx && typeof request?.accept === 'function')
+    pi.events?.on?.('pi-better-background-tasks:managed-capability', (request) => { if (ctx && !directSelected() && typeof request?.accept === 'function')
         request.accept({ version: 1, assignmentContinuation: 1 }); });
     onBackgroundObservation(pi, () => { details.clear(); logs.clear(); void reconcile().catch(() => undefined); });
     const proxy = new Proxy(pi, { get(target, key) {
             if (key === 'registerTool')
-                return (definition) => target.registerTool({ ...definition, execute: async (id, params, signal, _update, context) => {
-                        if (!context)
-                            throw new Error('Native Background context unavailable');
-                        adoptContext(context);
-                        const capturedGeneration = generation, capturedScope = adoptedScope;
-                        const launch = () => requestBackgroundTool(pi, context, id, definition.name, params, definition.parameters, signal);
-                        const spawning = ['bg_task_spawn', 'bg_task_spawn_batch', 'bg_task_watch'].includes(definition.name)
-                            || definition.name === 'bg_task' && ['spawn', 'watch'].includes(params?.action);
-                        const result = spawning ? await observeNavigatorLaunch(context, 'background-tasks', id, params?.name || 'Background task launch', launch) : await launch();
-                        if (ctx === context && generation === capturedGeneration && adoptedScope === capturedScope)
-                            rememberOwnership(result.details?.backgroundOwnership, context);
-                        await host.reconcileNow().catch(() => undefined);
-                        return result;
-                    } });
+                return (definition) => {
+                    definitions.set(definition.name, definition);
+                    return target.registerTool({ ...definition, execute: async (id, params, signal, update, context) => {
+                            if (!context)
+                                throw new Error('Native Background context unavailable');
+                            adoptContext(context);
+                            const capturedGeneration = generation, capturedScope = adoptedScope;
+                            const selected = mode();
+                            const spawning = ['bg_task_spawn', 'bg_task_spawn_batch', 'bg_task_watch'].includes(definition.name)
+                                || definition.name === 'bg_task' && ['spawn', 'watch'].includes(params?.action);
+                            const actionWrapper = ['bg_task', 'bg_status'].includes(definition.name);
+                            const list = definition.name === 'bg_task_list' || actionWrapper && params?.action === 'list';
+                            const listOrClear = list || actionWrapper && params?.action === 'clear' && !params.id;
+                            if (routing && managedOnly.has(definition.name) && (params?.task_ids?.some(isDirectTaskId) || directSelected() && (definition.name === 'watch_delivery' || !managedUsed)))
+                                throw new Error(DIRECT_LIMIT);
+                            const executeDirect = async (failure) => {
+                                if (!routing)
+                                    throw new Error(DIRECT_LIMIT);
+                                signal?.throwIfAborted();
+                                if (capturedGeneration !== generation || capturedScope !== adoptedScope)
+                                    throw new Error('Direct Background launch cancelled because its session changed');
+                                if (!spawning && isDirectTaskId(params?.id) && !routing.direct.owns(params.id)) {
+                                    throw new Error(`Direct task ${params.id} is unavailable to this live session. Inspect it from its original foreground if still open.`);
+                                }
+                                if (spawning) {
+                                    try {
+                                        await routing.direct.preflight(context, signal);
+                                    }
+                                    catch (error) {
+                                        if (!failure)
+                                            throw error;
+                                        signal?.throwIfAborted();
+                                        throw new Error(`Managed startup failed before submission: ${failure.message}\nDirect refused: ${String(error)}`, { cause: error });
+                                    }
+                                }
+                                if (capturedGeneration !== generation || capturedScope !== adoptedScope)
+                                    throw new Error('Direct Background launch cancelled because its session changed');
+                                if (failure && !routing.policy.fallback(selected, failure))
+                                    throw failure;
+                                const fallbackReason = failure?.message;
+                                const local = definition.name === 'bg_task' && spawning
+                                    ? definitions.get(`bg_task_${params.action}`) : definition;
+                                const result = await routing.direct.run(context, () => local.execute(id, params, signal, update, context));
+                                const launchedIds = result.details?.launched?.map((job) => job.id) ?? (result.details?.id ? [result.details.id] : []);
+                                if (fallbackReason)
+                                    routing.direct.noteFallback(launchedIds, fallbackReason);
+                                const reason = fallbackReason ?? routing.direct.fallbackReason(params?.id);
+                                if (spawning)
+                                    effectiveMode = 'direct';
+                                const owner = { kind: 'foreground-session', workspace: context.cwd, sessionId: context.sessionManager.getSessionId() };
+                                return { ...result, details: { ...result.details, executionMode: 'direct', owner, capabilities: DIRECT_CAPABILITIES, fallbackReason: reason },
+                                    content: [...result.content, { type: 'text', text: `Backend: Direct · live foreground session ${owner.sessionId}${reason ? `\nAuto fallback: ${reason}` : ''}\n${DIRECT_LIMIT}` }] };
+                            };
+                            const launch = async () => {
+                                if (routing && (spawning && selected === 'direct' || isDirectTaskId(params?.id) || listOrClear && directSelected()))
+                                    return executeDirect();
+                                let result;
+                                try {
+                                    if (routing && list) {
+                                        result = await mixedBackgroundList(pi, params ?? {}, context, routing.direct, signal);
+                                        if (capturedGeneration !== generation || capturedScope !== adoptedScope) {
+                                            throw new Error('Background list cancelled because its session changed');
+                                        }
+                                    }
+                                    result ??= await requestBackgroundTool(pi, context, id, definition.name, params, definition.parameters, signal);
+                                }
+                                catch (error) {
+                                    // The installer produces this error before any execution grant.
+                                    // Results/exceptions from request/receipt handling never reach the fallback path.
+                                    if (!routing || selected !== 'auto' || !spawning || !(error instanceof ManagedStartupFailure))
+                                        throw error;
+                                    if (params?.ssh || params?.shared?.ssh || params?.jobs?.some((job) => job.ssh))
+                                        throw error;
+                                    return executeDirect(error);
+                                }
+                                if (capturedGeneration === generation && capturedScope === adoptedScope)
+                                    managedUsed = true;
+                                if (spawning && !result.isError)
+                                    effectiveMode = 'managed';
+                                if (!routing)
+                                    return result;
+                                const owner = result.details?.backgroundOwnership?.owner;
+                                return { ...result, details: { ...result.details, executionMode: 'managed', ...(owner && { owner }),
+                                        capabilities: { callbacks: true, durableWaits: true, assignmentContinuation: true } } };
+                            };
+                            const result = spawning ? await observeNavigatorLaunch(context, 'background-tasks', id, params?.name || 'Background task launch', launch) : await launch();
+                            if (ctx === context && generation === capturedGeneration && adoptedScope === capturedScope)
+                                rememberOwnership(result.details?.backgroundOwnership, context);
+                            if (result.details?.executionMode !== 'direct')
+                                await host.reconcileNow().catch(() => undefined);
+                            return result;
+                        } });
+                };
             const value = Reflect.get(target, key);
             return typeof value === 'function' ? value.bind(target) : value;
         } });
     registerObservedWaitClient(proxy, host);
     const ui = {
-        onOpen: activate,
+        onOpen: () => { if (!directSelected())
+            activate(); },
         rows: () => legacyRows,
         prepareDetail(id, options) {
             const lines = options?.logTailLines ?? 40, key = `${id}:${lines}`;
@@ -343,5 +441,5 @@ export function createManagedBackgroundFrontend(pi) {
         close(id) { if (cachedTask(id)?.readOnly)
             return { action: 'not-closable', providerId: 'background-tasks', id }; void request('__background_action', { id, action: rows.find(row => row.id === id)?.active || legacyRows.find(row => row.id === id)?.status === 'running' ? 'stop' : 'dismiss' }).then(() => reconcile()).catch(() => undefined); return { action: 'requested', providerId: 'background-tasks', id }; }
     };
-    return { host, proxy, ui };
+    return { host, proxy, ui, directSelected };
 }

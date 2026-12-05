@@ -16,20 +16,20 @@ type Request = {
 };
 
 /** The schemas belong to one registerTools invocation, never to a module singleton. */
-export function advertiseBackgroundAdapter(pi: ExtensionAPI, schemas: ReadonlyMap<string, object>): void {
+export function advertiseBackgroundAdapter(pi: ExtensionAPI, schemas: ReadonlyMap<string, object>, directLocal?: (id: string) => boolean): void {
   const unsubscribe = pi.events?.on(BACKGROUND_ADAPTER_REQUEST, (data: unknown) => {
     const request = data as Partial<Request> | undefined;
     if (request?.version !== BACKGROUND_ADAPTER_VERSION || typeof request.name !== "string" ||
         typeof request.reply !== "function") return;
     const parameters = schemas.get(request.name);
     if (!parameters) return;
-    const admission = classify(pi, request.name, request.input);
+    const admission = classify(pi, request.name, request.input, directLocal);
     if (admission) request.reply({ version: BACKGROUND_ADAPTER_VERSION, parameters, admission, executionControls: 1 });
   });
   pi.on("session_shutdown", () => { if (typeof unsubscribe === "function") unsubscribe(); });
 }
 
-function classify(pi: ExtensionAPI, name: string, input: unknown): Admission | undefined {
+function classify(pi: ExtensionAPI, name: string, input: unknown, directLocal?: (id: string) => boolean): Admission | undefined {
   if (!input || typeof input !== "object" || Array.isArray(input)) return;
   const params = input as Record<string, unknown>;
   let action: unknown;
@@ -41,7 +41,7 @@ function classify(pi: ExtensionAPI, name: string, input: unknown): Admission | u
       const jobs = Array.isArray(params.jobs) ? params.jobs : [];
       const remote = jobs.some((job) => job !== null && typeof job === "object" &&
         Boolean((job as Record<string, unknown>).ssh));
-      return remote ? undefined : "local-launch";
+      return remote || (params.shared as { ssh?: unknown } | undefined)?.ssh ? undefined : "local-launch";
     }
     case "bg_task_watch": action = "watch"; break;
     case "bg_task_list": action = "list"; break;
@@ -58,6 +58,7 @@ function classify(pi: ExtensionAPI, name: string, input: unknown): Admission | u
   if (action === "spawn" || action === "watch") return params.ssh ? undefined : "local-launch";
   if (action === "list" || action === "status" || action === "log" || action === "clear") return "registry";
   if (action !== "stop" || typeof params.id !== "string" || !params.id) return;
+  if (directLocal?.(params.id)) return "registry";
   // Never trust caller flags about locality. Missing/corrupt metadata is not proof
   // of a local stop; a remote stop can execute SSH in the trusted Pi process.
   const meta = inspectMeta(params.id).meta;
