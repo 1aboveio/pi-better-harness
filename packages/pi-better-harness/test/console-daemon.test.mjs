@@ -40,7 +40,9 @@ test("console launcher observes a stopped daemon, explicitly starts its owner an
     const body = await response.json(); assert.ok(response.ok,body.error); return body.result;
   };
   const browserEnabled = process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1";
-  const browser = async (...args)=>(await promisify(execFile)("agent-browser",["--session","daemon-"+process.pid,...args],{timeout:30000})).stdout.trim();
+  const browserConfig = join(env.root,"browser.json");
+  if (browserEnabled) writeFileSync(browserConfig,"{}");
+  const browser = async (...args)=>(await promisify(execFile)("agent-browser",["--config",browserConfig,"--session","daemon-"+process.pid,...args],{timeout:30000})).stdout.trim();
   if (browserEnabled) {
     await browser("open",url.href); t.after(()=>browser("close"));
     await browser("wait","--text","Stopped");

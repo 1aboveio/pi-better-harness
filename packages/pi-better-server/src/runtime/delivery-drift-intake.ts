@@ -255,7 +255,7 @@ function projectDequeue(root: string, capture: Capture, event: FailedDequeue): v
   if (Buffer.byteLength(encoded) <= maxEventBytes) writeTextAtomic(sessionEventPath(root, sessionId), encoded);
 }
 
-function recordObservedDequeue(root: string, reviews: ReviewWriter, history: History, event: FailedDequeue, now: number, enrich?: EnrichDeliveryDriftDraft) {
+function recordObservedDequeue(root: string, reviews: Pick<SupervisorReviews, "recordReview">, history: History, event: FailedDequeue, now: number, enrich?: EnrichDeliveryDriftDraft) {
   const { owner, outcome, outcomeAt, settings, target } = history.launch;
   const latest = history.queue.at(-1);
   // A valid replay settles the watch without changing the current evidence or its original timestamp.
