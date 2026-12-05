@@ -65,7 +65,7 @@ test('only an authenticated trusted parent watch grant can supply a private regu
    if (process.platform !== 'win32') {
      symlinkSync(session, alias);
      assert.equal(read({ supervisorSessionFile: alias }), undefined);
-     chmodSync(session, 0o644);
+     chmodSync(session, 0o664);
      assert.equal(read(), undefined);
    }
  } finally { rmSync(root, { recursive: true, force: true }); }

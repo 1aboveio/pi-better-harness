@@ -5,12 +5,12 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
-import { backgroundDigest, backgroundParametersDigest } from "./managed-authority.domain.mjs";
+import { backgroundDigest, backgroundParametersDigest, canonicalSupervisorSessionFile } from "./managed-authority.domain.mjs";
 import { readAdmissionStartToken, readProcessStartTokenFresh } from "./process-identity.domain.mjs";
 import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } from "./sandbox.domain.mjs";
 import { backgroundListNeedsHistory, backgroundObservation } from "./work-observation.domain.mjs";
 import { supervisorConsultTool, supervisorOutcome } from "./ci-observation.domain.mjs";
-/** Native host proof carries scope and captured policy, never a transcript or module path. */
+/** Native host proof carries scope and captured policy. Watch evidence can reference the native session file. */
 export async function requestBackgroundTool(pi, ctx, key, tool, params, parameters, signal) {
     if (signal?.aborted)
         throw new Error('Background request cancelled before admission');
@@ -54,11 +54,14 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
         const start = version === 2 ? readAdmissionStartToken(process.pid) : readProcessStartTokenFresh(process.pid);
         const outcome = ['bg_task_spawn', 'bg_task_watch', 'bg_task', '__background_poll', '__background_receipt', 'watch_delivery', supervisorConsultTool].includes(tool)
             ? supervisorOutcome(branch) : undefined;
+        const projectTrusted = ctx.isProjectTrusted();
         const record = { version, id, secretHash: createHash('sha256').update(secret).digest('hex'), instanceId: hello.instanceId,
-            owner: { kind: 'parent-session', sessionId, workspace: realpathSync(ctx.cwd) }, branchIds, projectTrusted: ctx.isProjectTrusted(),
+            owner: { kind: 'parent-session', sessionId, workspace: realpathSync(ctx.cwd) }, branchIds, projectTrusted,
             pid: process.pid, start, key, tool, params, parametersDigest: parameters === undefined ? undefined : backgroundParametersDigest(parameters), policy,
             supervisorOutcome: outcome, supervisorOutcomeAt: tool === 'watch_delivery' && outcome
-                ? branch.find(entry => entry.id === outcome.id)?.timestamp : undefined };
+                ? branch.find(entry => entry.id === outcome.id)?.timestamp : undefined,
+            supervisorSessionFile: tool === 'watch_delivery' && projectTrusted
+                ? canonicalSupervisorSessionFile(ctx.sessionManager.getSessionFile()) : undefined };
         const staged = `${path}.tmp`;
         writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
         renameSync(staged, path);

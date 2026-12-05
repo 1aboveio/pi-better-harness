@@ -216,7 +216,7 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
       assert.equal(deliveryDriftSessionFile(root, { ...review, owner: { ...review.owner, ...change } }), undefined);
     }
     if (process.platform !== "win32") {
-      chmodSync(sessionFile, 0o644);
+      chmodSync(sessionFile, 0o664);
       assert.equal(deliveryDriftSessionFile(root, review), undefined);
       chmodSync(sessionFile, 0o600);
     }
@@ -258,7 +258,7 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     await watch(verdict(6, began + 6, 0, "still different"));
     assert.equal(reviews.countPending(), 2);
     const missed = await control.handle({ op: "missed", ...nativeEvent });
-    assert.ok("kind" in missed && missed.kind === "missed-trigger");
+    assert.ok(missed && "kind" in missed && missed.kind === "missed-trigger");
     assert.deepEqual(await control.handle({ op: "missed", ...nativeEvent }), missed);
   } finally {
     closeBackgroundObservation(pi);

@@ -44,6 +44,7 @@ async function readOwnerBranch(path: string, owner: SupervisorReviewRecord["owne
     try {
       const stat = await file.stat();
       if (!stat.isFile() || stat.size <= 0 || stat.size > sessionReadLimit) return;
+      if (process.platform !== "win32" && (stat.uid !== process.getuid?.() || (stat.mode & 0o022))) return;
       const { buffer, bytesRead } = await file.read({ buffer: Buffer.alloc(stat.size), position: 0 });
       const after = await file.stat();
       if (bytesRead !== stat.size || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || buffer.at(-1) !== 10) return;

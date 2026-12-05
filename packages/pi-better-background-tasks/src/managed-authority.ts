@@ -38,7 +38,10 @@ export function canonicalSupervisorSessionFile(value: unknown): string | undefin
         const canonical = realpathSync(value);
         if (!isBoundedAbsolutePath(canonical)) return;
         const file = lstatSync(canonical);
-        if (file.isFile() && candidate.dev === file.dev && candidate.ino === file.ino && isPrivateRuntimePath(canonical, file))
+        // Pi can create group-readable transcripts. Confirmation relies on their integrity.
+        const writerIsOwner = process.platform === 'win32' ? isPrivateRuntimePath(canonical, file) :
+            file.uid === process.getuid?.() && !(file.mode & 0o022);
+        if (file.isFile() && candidate.dev === file.dev && candidate.ino === file.ino && writerIsOwner)
             return canonical;
     } catch { /* Optional evidence is unavailable. */ }
 }

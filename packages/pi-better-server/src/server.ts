@@ -31,6 +31,7 @@ import { WorkQueryExecutor, type SubscriptionTrace } from "./runtime/query-execu
 import { createSubagentLaunch } from "./runtime/subagent-launch.ts";
 import { supervisorReviewControl } from "./runtime/supervisor-review-control.ts";
 import { createDeliveryReviewVerifier } from "./runtime/supervisor-delivery-verifier.ts";
+import { deliveryDriftEvent, deliveryDriftSessionFile } from "./runtime/delivery-drift-intake.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SupervisorRecipientRuntime } from "./runtime/supervisor-recipient.ts";
 
 export interface DaemonOptions extends Partial<LifecycleConfig> {
@@ -208,13 +209,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     const reconnectControllers = new Map<ConnectionControl, boolean>();
     let upgradeFenced = false;
     const currentReview = options.supervisorReviewSources?.current ?? createDeliveryReviewVerifier(resultRoot, {
-      sessionFile: () => undefined,
+      sessionFile: review => deliveryDriftSessionFile(resultRoot, review),
       liveSession: review => registry.get(review.owner.sessionId)?.session.sessionManager,
       allowed: review => !upgradeFenced && !registry.ownership.blockedReason(review.owner.sessionId),
     });
     const recipients = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => controlStore.store.supervisorReviews(), currentReview);
     const reviewControl = supervisorReviewControl(controlStore.store.supervisorReviews(), options.supervisorReviewSources ?? {
-      current: currentReview, event: () => undefined,
+      current: currentReview, event: sessionId => deliveryDriftEvent(resultRoot, sessionId),
     }, record => recipients.notify(record));
     const setUpgradeFence = (epoch: string | null) => {
       const lease = acquireMutationStore(realpathSync(getAgentDir()));
