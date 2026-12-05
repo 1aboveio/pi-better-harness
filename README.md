@@ -1,6 +1,6 @@
 <h1 align="center"><picture><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/brand/logo-on-charcoal.webp"><img src="https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/brand/logo.png" alt="" width="34" height="34" align="absmiddle"></picture> Pi Better Harness</h1>
 
-<p align="center">Track each step in <a href="https://pi.dev">Pi</a> and keep using the prompt while tests run or a second Pi reviews your code.</p>
+<p align="center"><strong>Make <a href="https://pi.dev">Pi</a> a reliable coding agent.</strong> Track progress in Todo and keep using the prompt while tests run or a subagent reviews your code.</p>
 
 [Watch the terminal demo · MP4, 31s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4) · The HD preview plays as it loads.
 
@@ -16,18 +16,27 @@
 
 ## Installation
 
-With Pi installed, run these commands in your project.
+With [Pi](https://pi.dev) installed, choose either method and run it from your project. The Pi Package Catalog command installs Harness as one bundle.
+
+```sh
+pi install npm:pi-better-harness
+```
+
+Use the Harness installer to register its component extensions as separate Pi packages.
 
 ```sh
 npx pi-better-harness install
-pi
 ```
 
 Windows x64 supports managed tasks that can run without kernel sandboxing.
 
-In a project with tests, try this prompt.
+### Quick Start
 
-> Run npm test in the background. Tell me when it starts so I can ask a question.
+Start `pi`. In a project with an npm test script, try this prompt.
+
+> Run `npm test` in the background. Tell me when it starts so I can ask a question, then report whether it passed when it finishes.
+
+For a longer task, save a Goal with acceptance criteria and start it with `/goal resume`. Pi can check the completed work against those criteria and show progress in Todo.
 
 [More installation options](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/docs/usage.md#install) · [Settings](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#harness-settings) · [Platform support](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#compatibility)
 
@@ -74,7 +83,7 @@ Ask Pi a question while `npm test` runs. The task row shows elapsed time, and **
 | ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/background-tasks.svg) | **[Background tasks](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#tools)**<br> Run a build or test with `bg_task_spawn` and keep using the prompt. Pi receives a completion notice and can inspect the task's status and logs after `/reload`. |
 | ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/subagents.svg) | **[Subagents](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#tools)**<br> Delegate a review or run several workers in parallel. The parent can read each worker's findings with `subagent_result` and continue the same worker conversation for a follow-up. |
 | ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/goal-todo.svg) | **[Goal & Todo](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-goal/README.md#goal--todo-in-harness)**<br> The checklist survives reload and context compaction. An active Goal can resume when background work finishes. To mark it complete, the agent must close open Todo items and provide evidence for each recorded acceptance criterion. |
-| ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/sandbox.svg) | **[Sandbox](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-sandbox/README.md)**<br> Set file and network permissions separately for the main session, subagents, and local background tasks. For example, give a reviewer read-only project access while the main session edits. Each profile starts off in fresh settings. |
+| ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/sandbox.svg) | **[Sandbox](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-sandbox/README.md)**<br> Opt in to separate file and network permissions for the main session, subagents, and local background tasks on supported platforms. For example, give a reviewer read-only project access while the main session edits. |
 | ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/prompt-manager.svg) | **[Prompt Manager](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#try-a-prompt-edit)**<br> Edit and version Harness instructions in the Web console. Replay a captured request against two revisions and review the results before promoting a change. |
 | ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/visual.svg) | **[Visual task tracking](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#harness-settings)**<br> Tree view groups background jobs under the agent that launched them, with status and logs for each job. In the transcript, consecutive tool calls fold into one row. Press Ctrl+O to inspect the original output. |
 | ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/openai.svg) | **[OpenAI Optimization](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#openai-native-compaction)**<br> On supported OpenAI and Codex Responses routes, native compaction saves a context window Pi can reuse after restart. Separately, you can enable [official Codex instruction templates](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#official-codex-model-prompts) for matching models. |
