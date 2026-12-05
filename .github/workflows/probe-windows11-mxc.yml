@@ -1,7 +1,7 @@
 name: Windows 11 ordinary-user MXC check
 on:
   push:
-    branches: [verify/windows11-mxc-beta-344]
+    branches: [verify/windows11-mxc-node-entry-344]
 permissions:
   contents: read
 jobs:
@@ -25,12 +25,12 @@ jobs:
           $password = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'aZ9!') -AsPlainText -Force
           $user = New-LocalUser -Name 'PiMxcUser' -Password $password
           try {
-            Copy-Item packages/pi-better-sandbox/mxc-beta.ts,scripts/fixtures/windows11-mxc-check.mjs -Destination $root.FullName
+            Copy-Item packages/pi-better-sandbox/mxc-beta.ts,scripts/fixtures/windows11-mxc-entry.mjs -Destination $root.FullName
             Copy-Item (Get-Command node.exe).Source "$root/node.exe"
             npm.cmd install --prefix $root.FullName --no-audit --no-fund --ignore-scripts @microsoft/mxc-sdk@1.1.0
             if ($LASTEXITCODE -ne 0) { throw 'Failed to install the MXC SDK.' }
             $credential = [pscredential]::new("$env:COMPUTERNAME\PiMxcUser", $password)
-            $child = Start-Process "$root/node.exe" -WorkingDirectory $root.FullName -ArgumentList windows11-mxc-check.mjs -LoadUserProfile -Credential $credential -PassThru -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+            $child = Start-Process "$root/node.exe" -WorkingDirectory $root.FullName -ArgumentList windows11-mxc-entry.mjs -LoadUserProfile -Credential $credential -PassThru -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
             $null = $child.Handle
             if (!$child.WaitForExit(90000)) { $child.Kill(); throw 'Windows 11 capability check timed out.' }
             if ($child.ExitCode -ne 0) { throw "Capability check exited $($child.ExitCode)." }
