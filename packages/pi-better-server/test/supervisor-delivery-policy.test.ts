@@ -201,7 +201,7 @@ test("the recipient rechecks permissions after confirmation and preserves the pe
   const recipient = new SupervisorRecipientRuntime(f.root, admission, () => f.reviews, f.current);
   const socket = {}, wake = () => {};
   admission.bind(authority, socket);
-  await recipient.handle(socket, { action: "attach", authority }, wake);
+  await recipient.handle(socket, { action: "attach", authority, writerFence: true }, wake);
   const claim = { action: "claim", reviewId, deliveryId: delivery.deliveryId };
   for (const deny of [deniesNetwork, deniesCredentials]) {
     f.foreground(deny);

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DaemonClient } from "pi-better-server/src/client.ts";
 import { socketPathFor } from "pi-better-server/src/runtime/socket.ts";
-import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SUPERVISOR_RECIPIENT_PAGE_SIZE } from "pi-better-server/src/runtime/supervisor-recipient.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SUPERVISOR_RECIPIENT_PAGE_SIZE, withSupervisorRecipientWriter } from "pi-better-server/src/runtime/supervisor-recipient.ts";
 import type { SupervisorReviewDelivery } from "../../../operation-coordinator/src/supervisor-reviews.ts";
 import { prepareCatalogHostGrant } from "pi-better-subagents/catalog-host-admission.ts";
 import { reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
@@ -13,11 +13,12 @@ import { scenarioRevision } from "../settings/supervisor.ts";
 import { reconcileSupervisorDelivery } from "./delivery.ts";
 
 type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery };
+type Attachment = { client: DaemonClient; agentDir: string; writerId: string };
 const scenario = "delivery-drift";
 
 export function registerSupervisorRecipient(pi: ExtensionAPI) {
   let ctx: ExtensionContext | undefined;
-  let connection: DaemonClient | undefined;
+  let connection: Attachment | undefined;
   let opening: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let stopSettingsWatch: (() => void) | undefined;
@@ -45,7 +46,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
       scheduled = false;
       const active = ctx;
       if (!active) return;
-      if (!scenarioRevision(scenario)) { connection?.close(); return; }
+      if (!scenarioRevision(scenario)) { connection?.client.close(); return; }
       if (!active.isIdle()) return;
       if (!connection) void attach(active);
       else if (full || wakes.size) void drain(active, connection);
@@ -77,7 +78,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
       if (grant) {
         try { rmSync(grant.path, { force: true }); } catch { /* The daemon also owns grant revocation. */ }
       }
-      if (connection === client) connection = undefined;
+      if (connection?.client === client) connection = undefined;
     };
     try {
       const agentDir = realpathSync(getAgentDir());
@@ -104,10 +105,11 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
           else full = true;
           schedule();
         });
-        await attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "attach", authority: grant.authority });
+        const { data } = await attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "attach", authority: grant.authority, writerFence: true });
+        if (data?.status !== "attached" || typeof data.writerId !== "string") throw new Error("Missing Supervisor recipient writer fence");
         signal.throwIfAborted();
         if (ctx !== active) throw new Error("Pi recipient session changed");
-        connection = attached;
+        connection = { client: attached, agentDir, writerId: data.writerId };
         stopRuntimeWatch?.();
         stopRuntimeWatch = undefined;
         full = true;
@@ -120,9 +122,10 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
     } finally { if (opening === controller) opening = undefined; }
   }
 
-  async function drain(active: ExtensionContext, client: DaemonClient) {
+  async function drain(active: ExtensionContext, attachment: Attachment) {
+    const { client, agentDir, writerId } = attachment;
     draining = true;
-    const current = () => ctx === active && connection === client ? active : undefined;
+    const current = () => ctx === active && connection === attachment ? active : undefined;
     const idle = () => current() && active.isIdle();
     const request = async (action: string, fields: Record<string, unknown>) => {
       const timeout = setTimeout(() => client.close(), action === "check" || action === "claim" ? 16_000 : 5000);
@@ -136,19 +139,24 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
       const revision = scenarioRevision(scenario);
       const generation = boundaryGeneration;
       const binding = { reviewId, deliveryId };
-      let claimed = false;
       let claimId: string | undefined;
       const result = await reconcileSupervisorDelivery(pi, {
         currentContext: current,
         allowsNoTurnAppend: () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario) === revision &&
           !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId),
         async claimPending() {
-          if (idle()) {
-            const reply = await request("claim", binding);
-            claimed = reply.status === "claimed";
-            if (claimed && typeof reply.claimId === "string") claimId = reply.claimId;
-          }
-          return claimed;
+          if (!idle()) return false;
+          const reply = await request("claim", binding);
+          if (reply.status !== "claimed") return false;
+          if (typeof reply.claimId !== "string") throw new Error("Missing Supervisor recipient claim ID");
+          claimId = reply.claimId;
+          return true;
+        },
+        appendAsCurrentWriter(append) {
+          return withSupervisorRecipientWriter(agentDir, owner, writerId, () => {
+            append();
+            return true;
+          }) === true;
         },
         async releaseUnsentClaim() {
           if (!claimId || !current()) return;
@@ -159,12 +167,12 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
         },
       }, { deliveryId, owner: { workspace: owner.workspace, sessionId: owner.sessionId, branchId: owner.branchId }, outcomeId: outcomeRevision, approvedText },
       attempts ? "indeterminate" : "pending");
-      if (result.status === "receipt" && current() && (claimed || attempts > 0)) {
+      if (result.status === "receipt" && current() && (claimId || attempts > 0)) {
         await request("receipt", { ...binding, entryId: result.entryId, deliveredAt: result.deliveredAt });
       }
       if (result.status === "pending" && current()) {
-        const status = !claimed && result.reason === "scope-changed" ? (await request("check", binding)).status : undefined;
-        if (!claimed && status !== "stale" && current()) defer(generation);
+        const status = !claimId && result.reason === "scope-changed" ? (await request("check", binding)).status : undefined;
+        if (!claimId && status !== "stale" && current()) defer(generation);
       }
     };
     try {
@@ -219,7 +227,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
     clearTimeout(retry);
     retry = undefined;
     opening?.abort();
-    connection?.close();
+    connection?.client.close();
     connection = undefined;
     stopSettingsWatch?.();
     stopSettingsWatch = undefined;

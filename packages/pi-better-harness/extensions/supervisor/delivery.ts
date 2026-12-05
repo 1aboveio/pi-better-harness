@@ -25,6 +25,8 @@ type DeliveryRecipient = {
   allowsNoTurnAppend(ctx: RecipientContext): boolean;
   /** Atomically and durably move this exact delivery from never-attempted pending to in-flight. */
   claimPending(delivery: ApprovedSupervisorDelivery): Promise<boolean>;
+  /** Invoke append synchronously only while the claiming attachment is still the writer. */
+  appendAsCurrentWriter(append: () => void): boolean;
   /** Attest that the same writer returned before invoking sendMessage. */
   releaseUnsentClaim?(delivery: ApprovedSupervisorDelivery): Promise<void>;
 };
@@ -127,8 +129,10 @@ export async function reconcileSupervisorDelivery(
     return { status: "pending", reason: "recipient-unavailable" };
   let error: unknown;
   try {
-    pi.sendMessage({ customType: SUPERVISOR_DELIVERY, content: delivery.approvedText, display: true,
-      details: { deliveryId: delivery.deliveryId } }, { triggerTurn: false });
+    if (!recipient.appendAsCurrentWriter(() => pi.sendMessage({
+      customType: SUPERVISOR_DELIVERY, content: delivery.approvedText, display: true,
+      details: { deliveryId: delivery.deliveryId },
+    }, { triggerTurn: false }))) return { status: "pending", reason: "recipient-unavailable" };
   } catch (cause) {
     error = cause;
   }

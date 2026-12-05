@@ -39,16 +39,24 @@ for (const [mode, boundary] of [["tui", "busy"], ["rpc", "settled"]]) {
     const sockets = new Set();
     const firstReceipt = Promise.withResolvers();
     const recovered = Promise.withResolvers();
-    const heldClaim = { durable: Promise.withResolvers(), reply: Promise.withResolvers() };
+    let heldClaim = { durable: Promise.withResolvers(), reply: Promise.withResolvers() };
     const releases = [];
     let instanceId = "first-daemon";
     let store = openStore({ path: db });
     let admission, runtime, exactGrant;
+    const attachedSockets = new Map();
+    const listed = new Map();
     let stale = false;
     const evidenceRevision = "queue-evidence-1";
     const claimReplies = new Map();
-    let activeOutcome;
-    const current = () => ({ outcomeRevision: activeOutcome, evidenceRevision: stale ? "superseded" : evidenceRevision });
+    let activeOutcome, heldCheck;
+    const current = review => {
+      if (heldCheck && review?.id === heldCheck.reviewId) {
+        heldCheck.started.resolve();
+        return heldCheck.reply.promise;
+      }
+      return { outcomeRevision: activeOutcome, evidenceRevision: stale ? "superseded" : evidenceRevision };
+    };
     function replaceRuntime() {
       admission = new CatalogAdmission(root, instanceId);
       runtime = new SupervisorRecipientRuntime(root, admission, () => store.supervisorReviews(), current);
@@ -101,12 +109,14 @@ for (const [mode, boundary] of [["tui", "busy"], ["rpc", "settled"]]) {
             send({ type: "event", event: { type: SUPERVISOR_RECIPIENT_EVENT, reviewId } });
           });
           if (command.action === "claim" && data.status === "claimed") {
-            heldClaim.durable.resolve();
+            heldClaim.durable.resolve(data);
             await heldClaim.reply.promise;
           }
           if (command.action === "release-unsent") releases.push(data.status);
           reply(data);
+          if (command.action === "attach") attachedSockets.set(sessionId, socket);
           if (command.action === "list" && !command.reviewId) waiters.get(sessionId)?.resolve();
+          if (command.action === "list") listed.get(command.reviewId)?.resolve();
           if (command.action === "claim") claimReplies.get(command.reviewId)?.resolve(data);
           if (command.action === "receipt") recovered.resolve(data);
         } catch (error) {
@@ -195,26 +205,49 @@ for (const [mode, boundary] of [["tui", "busy"], ["rpc", "settled"]]) {
 
     if (mode === "rpc") {
       stale = false;
-      const dispatch = confirm("example/repo#3").delivery;
-      const call = (client, action, fields = {}) => client.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action,
-        reviewId: dispatch.id, deliveryId: dispatch.deliveryId, ...fields }).then(reply => reply.data);
-      async function attachWriter() {
-        const client = await DaemonClient.connect(socketPath);
-        t.after(() => client.close());
-        const { authority } = prepareCatalogHostGrant(root, instanceId, owner.recipient.currentContext());
-        await client.call({ type: "runtime_bind_catalog_host", authority });
-        await call(client, "attach", { authority });
-        return client;
-      }
-      const original = await attachWriter();
-      const { status, claimId } = await call(original, "claim");
+      const original = attachedSockets.get(owner.delivery.owner.sessionId);
+      const claimedReview = confirm("example/repo#3");
+      const followup = confirm("example/repo#4");
+      const followupListed = Promise.withResolvers();
+      listed.set(followup.id, followupListed);
+      heldClaim = { durable: Promise.withResolvers(), reply: Promise.withResolvers() };
+      runtime.notify(claimedReview);
+      const { status, claimId } = await heldClaim.durable.promise;
       assert.equal(status, "claimed");
       assert.ok(claimId);
-      const replacement = await attachWriter();
-      for (const writer of [original, replacement]) {
-        assert.deepEqual(await call(writer, "release-unsent", { claimId }), { status: "unavailable" });
+      const handle = (action, review, fields = {}) => runtime.handle(original, {
+        action, reviewId: review.id, deliveryId: review.delivery.deliveryId, ...fields,
+      }, () => {});
+      heldCheck = { reviewId: followup.id, started: Promise.withResolvers(), reply: Promise.withResolvers() };
+      const checking = handle("check", followup);
+      await heldCheck.started.promise;
+      runtime.notify(followup);
+      const replacement = await DaemonClient.connect(socketPath);
+      try {
+        const { authority } = prepareCatalogHostGrant(root, instanceId, owner.recipient.currentContext());
+        const call = (action, fields = {}) => replacement.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action,
+          reviewId: claimedReview.id, deliveryId: claimedReview.delivery.deliveryId, ...fields }).then(reply => reply.data);
+        await replacement.call({ type: "runtime_bind_catalog_host", authority });
+        await assert.rejects(call("attach", { authority }), /requires writer fencing/);
+        assert.equal((await call("attach", { authority, writerFence: true })).status, "attached");
+        assert.deepEqual(await call("claim"), { status: "unavailable" });
+        assert.deepEqual(await call("release-unsent", { claimId }), { status: "unavailable" });
+        assert.deepEqual(await handle("release-unsent", claimedReview, { claimId }), { status: "unavailable" });
+        heldClaim.reply.resolve();
+        await followupListed.promise;
+        assert.equal(messages(SessionManager.open(owner.manager.getSessionFile())).length, 1, "superseded Pi must not append after receiving the claim reply");
+        assert.equal(store.supervisorReviews().get(claimedReview).delivery.attempts, 1);
+        heldCheck.reply.resolve({ outcomeRevision: activeOutcome, evidenceRevision: "superseded" });
+        assert.deepEqual(await checking, { status: "unavailable" });
+        heldCheck = undefined;
+        stale = true;
+        assert.deepEqual(await handle("check", followup), { status: "unavailable" });
+        assert.equal(store.supervisorReviews().get(followup).delivery.status, "pending");
+      } finally {
+        heldCheck?.reply.resolve(undefined);
+        heldClaim.reply.resolve();
+        replacement.close();
       }
-      assert.equal(store.supervisorReviews().get(dispatch).delivery.attempts, 1);
     }
   });
 }
@@ -355,6 +388,7 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
   const recipient = {
     currentContext: () => ctx, allowsNoTurnAppend: () => true,
     async claimPending() { return ++claims === 1; },
+    appendAsCurrentWriter(append) { append(); return true; },
   };
   const sender = { sendMessage(...args) { sends++; pi.sendMessage(...args); } };
   return {
