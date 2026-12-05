@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { Script } from "node:vm";
 
 const root = mkdtempSync(join(tmpdir(), "pi-direct-background-"));
@@ -13,7 +15,6 @@ mkdirSync(agentDir, { mode: 0o700 });
 process.env.PI_CODING_AGENT_DIR = agentDir;
 process.env.PI_BETTER_CALLBACK_BATCH_MS = "50";
 process.env.PI_OFFLINE = "1";
-process.env.PI_SERVER_DAEMON_IDLE_MS = "2000";
 delete process.env.PI_SERVER_DIR;
 const settings = join(agentDir, "settings.json");
 const mode = executionMode => writeFileSync(settings, JSON.stringify({ piBetterHarness: {
@@ -23,20 +24,87 @@ mode("direct");
 
 const { createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices, SessionManager } = await import("@earendil-works/pi-coding-agent");
 const autoCache = process.env.PI_TEST_BACKGROUND_AUTO_CACHE;
+const runtimeIdleMs = 2000;
+// The recovered runtime has no hosted sessions, so daemonIdleMs does not govern its exit.
+if (autoCache) process.env.PI_SERVER_RUNTIME_IDLE_MS = String(runtimeIdleMs);
 const extensions = process.argv.slice(2).map(path => resolve(path));
 assert.ok(extensions.length, "Pass the installed Background Tasks entrypoint");
 let runtime;
+let managedOwners;
 let testFailed = false;
 const text = result => result.content.map(part => part.text).join("\n");
-async function eventually(check) {
+async function eventually(check, describe = () => "Timed out waiting for Direct task evidence") {
   const deadline = Date.now() + 12_000;
   while (!await check()) {
-    assert.ok(Date.now() < deadline, "Timed out waiting for Direct task evidence");
+    if (Date.now() >= deadline) assert.fail(describe());
     await delay(50);
   }
 }
 const spec = code => ({ shell: false, argv: [process.execPath, "-e", code] });
 const probe = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code === "ESRCH") return false; throw error; } };
+
+async function inspectManagedRuntime() {
+  const background = dirname(createRequire(extensions[0]).resolve("pi-better-background-tasks/package.json"));
+  const clientRoot = join(background, "runtime-client");
+  const { inspectDaemonOwner, ownerIdentityVerified, ownerIsAlive, sameOwner } =
+    await import(pathToFileURL(join(clientRoot, "src/daemon-owner.mjs")));
+  const canonicalAgent = realpathSync(agentDir);
+  const serverDir = join(canonicalAgent, "server");
+  const inspect = () => [inspectDaemonOwner(serverDir), inspectDaemonOwner(serverDir, "guardian-owner")];
+  const exited = owner => {
+    if (!owner || !ownerIsAlive(owner)) return true;
+    // macOS may retain an exited, unreaped child that still answers signal 0.
+    if (process.platform !== "darwin") return false;
+    try {
+      return /^Z/.test(execFileSync("/bin/ps", ["-o", "state=", "-p", String(owner.pid)], { encoding: "utf8", timeout: 1000 }).trim());
+    } catch { return !ownerIsAlive(owner); }
+  };
+  return {
+    async attest() {
+      const { runtimeStatus } = await import(pathToFileURL(join(clientRoot, "src/runtime/client.mjs")));
+      const { socketPathFor } = await import(pathToFileURL(join(clientRoot, "src/runtime/socket.mjs")));
+      const registration = JSON.parse(readFileSync(join(canonicalAgent, "server-registration-v1.json"), "utf8"));
+      assert.equal(registration.agentDir, canonicalAgent);
+      assert.equal(registration.serverDir, serverDir);
+      const artifact = JSON.parse(readFileSync(join(clientRoot, `artifacts/${process.platform}-${process.arch}.json`), "utf8"));
+      const status = await runtimeStatus(socketPathFor(serverDir), canonicalAgent, artifact);
+      const owners = inspect().map(record => {
+        assert.equal(record.status, "live");
+        assert.ok(ownerIdentityVerified(record.owner));
+        return record.owner;
+      });
+      assert.equal(status.instanceId, owners[0].token);
+      assert.equal(status.hostedSessions, 0);
+      assert.equal(status.lifecycle.runtimeIdleMs, runtimeIdleMs);
+      console.log(`Recovered the fixture runtime (daemon ${owners[0].pid}, guardian ${owners[1].pid}, ${status.hostedSessions} hosted sessions, runtime idle ${runtimeIdleMs} ms)`);
+      return owners;
+    },
+    async waitForExit(owners) {
+      let records = inspect();
+      const observed = owners ?? records.map(record => record.owner);
+      const started = performance.now();
+      await eventually(() => {
+        records = inspect();
+        for (const [index, record] of records.entries()) {
+          if (record.status === "live" && observed[index]) {
+            assert.ok(sameOwner(record.owner, observed[index]), "Fixture runtime owner changed during cleanup");
+          }
+        }
+        return records.every(record => record.status === "missing") && observed.every(exited);
+      }, () => `Fixture runtime did not release both owners: ${JSON.stringify(records)} (observed ${JSON.stringify(observed)})`);
+      if (owners) {
+        const checkpoint = JSON.parse(readFileSync(join(serverDir, "clean-stop.json"), "utf8"));
+        assert.equal(checkpoint.token, owners[0].token);
+        assert.equal(checkpoint.pid, owners[0].pid);
+        assert.equal(checkpoint.reason, "clean-stop");
+        assert.equal(checkpoint.idleEvidence.lifecycle.runtimeIdleMs, runtimeIdleMs);
+        console.log(`Fixture Managed daemon and guardian exited after clean idle shutdown (${Math.round(performance.now() - started)} ms after foreground disposal)`);
+      }
+    },
+  };
+}
+
+let managedRuntime;
 
 try {
   runtime = await createAgentSessionRuntime(async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
@@ -140,6 +208,7 @@ try {
   assert.ok(!existsSync(join(agentDir, "background-tool-admission")), "Direct used Managed admission");
   if (autoCache) {
     assert.equal(process.platform, "win32");
+    managedRuntime = await inspectManagedRuntime();
     // Add an unrelated Users ACE to dedicated fixture cache roots. The
     // runtime's native ACL validator must refuse all of these locations.
     const local = join(root, "restricted-local"), legacy = join(agentDir, "managed-runtime");
@@ -172,6 +241,7 @@ try {
     process.env.PI_SERVER_RUNTIME_ROOT = autoCache;
     const recovered = await call("bg_task_spawn", { ...once, callback: false });
     assert.equal(recovered.details.executionMode, "managed", text(recovered));
+    managedOwners = await managedRuntime.attest();
     await eventually(async () => text(await call("bg_task_log", { id: recovered.details.id })).includes("auto-output"));
     assert.equal(readFileSync(marker, "utf8"), "ran\nran\nran\n");
     assertDirect(await call("bg_task_status", { id: fallback.details.id }));
@@ -188,7 +258,7 @@ try {
 } finally {
   try {
     await runtime?.dispose();
-    if (autoCache) await eventually(() => !existsSync(join(agentDir, "server", "daemon-owner")));
+    await managedRuntime?.waitForExit(managedOwners);
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   } catch (error) {
     console.error(`Direct Background fixture cleanup failed at ${root}`, error);
