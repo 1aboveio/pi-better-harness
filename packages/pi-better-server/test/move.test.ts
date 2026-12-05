@@ -455,17 +455,18 @@ describe("session bundle", { concurrency: false }, () => {
   });
 
   describe("refuses unsafe workspace bundles", () => {
-    type Edit = (manifest: ReturnType<typeof bundleOf>, stage: string) => void;
+    type Edit = (manifest: ReturnType<typeof bundleOf>, stage: string, repo: string) => void;
     /** Re-pack a valid bundle after `edit` changed its manifest or members; checksums are refreshed so only the path policy can refuse it. */
-    function forge(env: Env, edit: Edit): string {
+    function forge(env: Env, edit: Edit, prepare?: (repo: string) => void): string {
       const repo = makeRepo(env.root);
+      prepare?.(repo);
       const archive = join(env.root, "bundle.tar");
       bundleOf(repo, archive);
       const stage = join(env.root, "forge");
       mkdirSync(stage);
       execFileSync("tar", ["-xf", archive, "-C", stage]);
       const manifest = JSON.parse(readFileSync(join(stage, "manifest.json"), "utf8"));
-      edit(manifest, stage);
+      edit(manifest, stage, repo);
       manifest.totals.files = manifest.files.length;
       manifest.totals.bytes = manifest.files.reduce((sum: number, f: { size: number }) => sum + f.size, 0);
       writeFileSync(join(stage, "manifest.json"), JSON.stringify(manifest));
@@ -479,6 +480,13 @@ describe("session bundle", { concurrency: false }, () => {
       writeFileSync(full, content);
       manifest.files.push({ path: `untracked/${path}`, role: "untracked", sha256: sha256File(full), size: Buffer.byteLength(content) });
       manifest.worktree.push({ path, sha256: sha256File(full), mode: "644" });
+    }
+    function replaceTrackedPatch(manifest: ReturnType<typeof bundleOf>, stage: string, patch: Buffer): void {
+      const patchPath = join(stage, "tracked.patch");
+      writeFileSync(patchPath, patch);
+      const entry = manifest.files.find((file) => file.path === "tracked.patch")!;
+      entry.sha256 = sha256File(patchPath);
+      entry.size = patch.length;
     }
     function expectRefused(env: Env, edit: Edit, pattern: RegExp, marker?: string): void {
       const forged = forge(env, edit);
@@ -503,6 +511,59 @@ describe("session bundle", { concurrency: false }, () => {
         manifest.worktree = manifest.worktree.filter((entry) => entry.path !== "credentials");
       }, /Bundle untracked files lists credential path credentials.*Update pi-better-server on both ends/);
     });
+
+    for (const formatVersion of [1, 2] as const) {
+      it(`checks credential and generated paths in format ${formatVersion} tracked patches`, () => {
+        const cases = [
+          { path: ".env.local", reason: "credential" },
+          { path: "credentials", reason: "credential", upgrade: formatVersion === 1 },
+          { path: "build/fixture.txt", reason: "generated" },
+        ];
+        for (const { path, reason, upgrade } of cases) {
+          const message = `Bundle tracked patch lists ${reason} path ${path}`;
+          const expected = upgrade
+            ? `${message}. Workspace exclusion rules differ for ${JSON.stringify(path)}. Update pi-better-server on both ends and retry the transfer`
+            : message;
+          const env = makeEnv();
+          const archive = forge(env, (manifest, stage, repo) => {
+            manifest.formatVersion = formatVersion;
+            writeFileSync(join(repo, path), "synthetic placeholder\n");
+            git(repo, "add", "-f", "--", path);
+            const patch = execFileSync("git", ["diff", "--cached", "--binary", "--no-renames", "--", path], { cwd: repo });
+            replaceTrackedPatch(manifest, stage, patch);
+          });
+          const dest = join(env.root, "dest");
+          const extracted = verifyBundle(archive, join(env.root, "w"));
+          assert.throws(() => materializeWorkspace(extracted, dest), { message: expected });
+          assert.equal(existsSync(dest), false);
+        }
+      });
+
+      it(`checks both paths of renames and copies in format ${formatVersion} tracked patches`, () => {
+        for (const operation of ["rename", "copy"] as const) {
+          for (const [from, to] of [["credentials", "fixture.txt"], ["fixture.txt", "credentials"]] as const) {
+            const env = makeEnv();
+            const archive = forge(env, (manifest, stage, repo) => {
+              manifest.formatVersion = formatVersion;
+              writeFileSync(join(repo, to), readFileSync(join(repo, from)));
+              if (operation === "rename") rmSync(join(repo, from));
+              git(repo, "add", "-A", "--", from, to);
+              const patch = execFileSync("git", ["diff", "--cached", "--binary", "-M", "-C", "--find-copies-harder", "--", from, to], { cwd: repo });
+              assert.ok(patch.toString().includes(`${operation} from ${from}\n${operation} to ${to}\n`));
+              replaceTrackedPatch(manifest, stage, patch);
+            }, (repo) => {
+              writeFileSync(join(repo, from), "synthetic placeholder\n");
+              git(repo, "add", "--", from);
+              git(repo, "commit", "-qm", "track fixture", "--", from);
+            });
+            const dest = join(env.root, "dest");
+            const extracted = verifyBundle(archive, join(env.root, "w"));
+            assert.throws(() => materializeWorkspace(extracted, dest), /Bundle tracked patch lists credential path credentials/);
+            assert.equal(existsSync(dest), false);
+          }
+        }
+      });
+    }
 
     it("refuses untracked/.git/config carrying core.fsmonitor, in any case", () => {
       for (const dir of [".git", ".GIT", ".Git"]) {
@@ -638,7 +699,7 @@ describe("session bundle", { concurrency: false }, () => {
       mkdirSync(stage);
       execFileSync("tar", ["-xf", archive, "-C", stage]);
       const manifest = JSON.parse(readFileSync(join(stage, "manifest.json"), "utf8"));
-      edit(manifest, stage);
+      edit(manifest, stage, repo);
       manifest.totals.files = manifest.files.length;
       manifest.totals.bytes = manifest.files.reduce((sum: number, f: { size: number }) => sum + f.size, 0);
       writeFileSync(join(stage, "manifest.json"), JSON.stringify(manifest));

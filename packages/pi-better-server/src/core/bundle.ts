@@ -541,23 +541,42 @@ function verifyTarBundle(archive: string, workDir: string): ExtractedBundle {
   }
 }
 
+function assertAllowedBundlePath(path: string, where: string, formatVersion: BundleManifest["formatVersion"]): void {
+  const reason = exclusionReason(path);
+  if (!reason) return;
+  const upgrade = formatVersion === LEGACY_BUNDLE_FORMAT_VERSION && workspaceScopeChanged(path) ? `. ${workspaceUpgrade(path)}` : "";
+  throw new BundleError(`Bundle ${where} lists ${reason} path ${path}${upgrade}`);
+}
+
 function assertAllowedWorkspaceContents(manifest: BundleManifest): void {
-  const legacy = manifest.formatVersion === LEGACY_BUNDLE_FORMAT_VERSION;
-  const assertAllowed = (path: string, where: string): void => {
-    const reason = exclusionReason(path);
-    if (!reason) return;
-    const upgrade = legacy && workspaceScopeChanged(path) ? `. ${workspaceUpgrade(path)}` : "";
-    throw new BundleError(`Bundle ${where} lists ${reason} path ${path}${upgrade}`);
-  };
-  for (const entry of manifest.worktree) assertAllowed(entry.path, "worktree");
+  const { formatVersion } = manifest;
+  for (const entry of manifest.worktree) assertAllowedBundlePath(entry.path, "worktree", formatVersion);
   for (const file of manifest.files) {
-    if (file.role === "untracked") assertAllowed(file.path.slice("untracked/".length), "untracked files");
+    if (file.role === "untracked") assertAllowedBundlePath(file.path.slice("untracked/".length), "untracked files", formatVersion);
   }
-  for (const link of manifest.symlinks) assertAllowed(link.path, "symlinks");
-  if (legacy && Array.isArray(manifest.excluded)) {
+  for (const link of manifest.symlinks) assertAllowedBundlePath(link.path, "symlinks", formatVersion);
+  if (formatVersion === LEGACY_BUNDLE_FORMAT_VERSION && Array.isArray(manifest.excluded)) {
     // Legacy exporters record dirty or untracked templates that they dropped.
     const omitted = manifest.excluded.find((entry) => typeof entry?.path === "string" && !exclusionReason(entry.path) && workspaceScopeChanged(entry.path));
     if (omitted) throw new BundleError(workspaceUpgrade(omitted.path));
+  }
+}
+
+function assertAllowedTrackedPatch(dest: string, patch: string, formatVersion: BundleManifest["formatVersion"]): void {
+  // Git reports the destination of a rename or a copy in forward numstat and
+  // its source in reverse numstat. Both inspections use the patch apply parser.
+  const seen = new Set<string>();
+  for (const direction of [[], ["--reverse"]]) {
+    const records = git(dest, ["apply", "--numstat", "-z", ...direction, patch]).toString("utf8").split("\0");
+    if (records.pop() !== "") throw new BundleError("Bundle tracked patch has an unterminated Git path record");
+    for (const record of records) {
+      const match = /^(?:\d+|-)\t(?:\d+|-)\t(.+)$/s.exec(record);
+      if (!match) throw new BundleError("Bundle tracked patch has an unrecognized Git path record");
+      const path = match[1]!;
+      if (seen.has(path)) continue;
+      assertAllowedBundlePath(path, "tracked patch", formatVersion);
+      seen.add(path);
+    }
   }
 }
 
@@ -758,12 +777,7 @@ export function materializeWorkspace(extracted: ExtractedBundle, destDir: string
 
     const patch = join(dir, "tracked.patch");
     if (existsSync(patch)) {
-      if (manifest.formatVersion === LEGACY_BUNDLE_FORMAT_VERSION) {
-        // A deletion can carry excluded content in the patch without a digest entry.
-        const changed = splitNul(git(dest, ["apply", "--numstat", "-z", patch])).map((entry) => entry.split("\t").slice(2).join("\t"));
-        const excluded = changed.find((path) => exclusionReason(path) && workspaceScopeChanged(path));
-        if (excluded) throw new BundleError(workspaceUpgrade(excluded));
-      }
+      assertAllowedTrackedPatch(dest, patch, manifest.formatVersion);
       git(dest, ["apply", "--binary", "--whitespace=nowarn", patch]);
     }
 
