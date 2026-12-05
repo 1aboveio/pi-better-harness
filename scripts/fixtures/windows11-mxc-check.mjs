@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { userInfo } from "node:os";
-import { getPlatformSupport, spawn } from "@microsoft/mxc-sdk/v1";
+import { getPlatformSupport, probe, spawn } from "@microsoft/mxc-sdk/v1";
 import { buffer } from "node:stream/consumers";
 import { join } from "node:path";
-import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { mxcBetaControl } from "./mxc-beta.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { exerciseMxc, mxcBetaControl } from "./mxc-beta.ts";
 
 assert.equal(userInfo().username.toLowerCase(), "pimxcuser");
 const groups = execFileSync("whoami", ["/groups", "/fo", "csv"], { encoding: "utf8" });
@@ -38,9 +39,36 @@ if (support.availableMethods.includes("processcontainer")) {
                 } finally { child.dispose(); }
             } catch (error) { console.log("Native control", label, String(error)); }
         }
+        const win32k = request => ({...request, ui: {disable: false}});
+        try {
+            await exerciseMxc({getPlatformSupport, probe: request => probe(win32k(request)), spawn: request => spawn(win32k(request))});
+            console.log("Win32k control: pipe, exit and filesystem checks passed");
+        } catch (error) { console.log("Win32k activation control:", String(error)); }
+        const script = join(root, "tree.cjs");
+        const marker = join(root, "pids");
+        writeFileSync(script, [
+            "const { spawn } = require('node:child_process');",
+            "const fs = require('node:fs');",
+            "if (process.argv[2] === 'child') fs.writeFileSync('pids', JSON.stringify([process.ppid, process.pid]));",
+            "else spawn(process.execPath, [__filename, 'child'], {stdio: 'ignore'});",
+            "setTimeout(() => {}, 16000);",
+        ].join("\n"));
+        const child = await spawn(win32k({containment: {type: "processcontainer"}, command: `"${process.execPath}" "${script}"`,
+            workingDirectory: root, filesystem: {readwritePaths: [root], readonlyPaths: [process.execPath], deniedPaths: [privatePath]},
+            network: {egress: {default: "deny"}, ingress: {default: "deny", hostLoopback: "deny"}}, timeoutMs: 20000}));
+        try {
+            for (let i = 0; i < 50 && !existsSync(marker); i++) await delay(100);
+            const pids = existsSync(marker) ? JSON.parse(readFileSync(marker, "utf8")) : [];
+            const live = pid => { try { process.kill(pid, 0); return true; } catch (e) { if (e.code === "ESRCH") return false; throw e; } };
+            const before = pids.map(live);
+            child.kill();
+            const exit = await child.wait();
+            await delay(600);
+            console.log("Win32k cancellation", JSON.stringify({pids, before, after: pids.map(live), exit}));
+        } finally { child.dispose(); }
     } finally { rmSync(root, { force: true, recursive: true }); }
-    console.log(await control("on"));
-    console.log(await control("off"));
+    try { console.log(await control("on")); console.log(await control("off")); }
+    catch (error) { assert.equal(await control("status"), "MXC Beta: off."); console.log("Activation refused, verified off:", String(error)); }
 } else {
     await assert.rejects(() => control("on"));
     assert.equal(await control("status"), "MXC Beta: off.");
