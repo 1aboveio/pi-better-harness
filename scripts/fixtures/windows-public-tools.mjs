@@ -86,6 +86,14 @@ async function recover(name, args, text) {
       await delay(500);
       continue;
     }
+    if (event.isError && body.includes("read worker unresponsive; watchdog deadline exceeded")) {
+      const log = join(agent, "server/daemon.log");
+      console.error("Managed result watchdog", { runId: args.id, recovering, switchingCache, checkFallback, log });
+      try {
+        const evidence = readFileSync(log, "utf8").split(/\r?\n/).filter(line => /read worker|watchdog/i.test(line));
+        console.error(evidence.slice(-12).join("\n"));
+      } catch (error) { console.error("Unable to read daemon watchdog evidence", error.message); }
+    }
     assert.ok(!event.isError, body);
     if (name === "subagent_result") assert.doesNotMatch(body, /Outcome r\d+: failed| · failed · /i);
     if (body.includes(text) && (name !== "subagent_result" || /Outcome r\d+: complete| · completed · /i.test(body))) return;
