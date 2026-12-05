@@ -28,6 +28,8 @@ export function parseManagedStartupArgs(argv: string[]) {
     "server-dir": { type: "string" },
     "agent-dir": { type: "string" },
     runtime: { type: "string" },
+    installed: { type: "boolean" },
+    "install-reservation": { type: "string" },
     "desired-runtime": { type: "string" },
     "operation-id": { type: "string" },
     "timeout-ms": { type: "string" },

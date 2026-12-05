@@ -1,3 +1,4 @@
+import { harnessMenu } from "./shared-harness-commands.ts";
 import { shouldRestoreWorkObservation } from "./shared-work-client.mjs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { initializeNavigatorPanels } from "./shared-navigator-panels.ts";
@@ -13,6 +14,7 @@ import { readBackgroundReviewInterval, saveBackgroundReviewInterval } from "./re
 export default function backgroundTasksExtension(pi: ExtensionAPI): void {
   // The frontend owns native UI/delivery only. Mechanical tools run in the
   // fixed server service. Register their native definitions before the first turn.
+  if (typeof pi.registerCommand === "function") harnessMenu(pi);
   const {host: observedWaits, proxy, ui} = createManagedBackgroundFrontend(pi);
   const navigator = createBackgroundTasksNavigator(undefined, ui);
   initializeNavigatorPanels(pi);

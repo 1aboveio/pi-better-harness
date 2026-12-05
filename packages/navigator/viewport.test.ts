@@ -64,7 +64,9 @@ for (const providerId of ["subagents", "background-tasks"]) {
       for (let i = 0; i < 29; i++) input.handleInput("down");
       assert.match(host.render(100).join("\n"), /worker-29/, "keyboard selection reaches hidden tasks");
       editorHeight = 2;
-      assert.ok(host.render(100).length <= 21);
+      const clipped = host.render(100);
+      assert.ok(clipped.length <= 21);
+      assert.equal(clipped.filter((line: string) => line.endsWith("[Flat] / Tree")).length, 1);
       editorHeight = 24;
       assert.deepEqual(host.render(100), [], "no available rows must not push live content into scrollback");
     } finally {

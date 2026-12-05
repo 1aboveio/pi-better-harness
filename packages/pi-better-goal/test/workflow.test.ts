@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -98,7 +98,7 @@ test("workflow metadata opts in through Pi's skill command provenance", async (t
   const unavailable = await invokeBeforeAgentStart(handlers, ctx, "base");
   assert.match(unavailable.systemPrompt, /no longer a registered, valid skill/);
   assert.equal(currentWorkflowOwner(entries), null, "a stale skill path loses ownership on resume");
-  await commands.get("workflow")?.handler("clear", ctx);
+  await commands.get("harness-settings")?.handler("workflow clear", ctx);
   assert.equal(currentWorkflowOwner(entries), null);
   await handlers.get("session_shutdown")?.({}, ctx);
 });
@@ -227,7 +227,7 @@ test("an alias declaring workflow-alias-of binds its coordinator for goal handba
   const synced = await harnessTools.get("update_todo")!.execute("bind", { workflow: { path: planPath, revision: 1 } }, undefined, undefined, toolContext(ctx));
   assert.equal((synced.details as { runId: string }).runId, "run-1");
 
-  await goalCommands.get("workflow")?.handler("clear", ctx);
+  await goalCommands.get("harness-settings")!.handler("workflow clear", ctx);
   // Invoking the alias already bound a goal; clear it so /goal creates the goal under test.
   assert.equal(currentGoalSnapshot(ctx)?.command?.name, "skill:resolve-issues");
   await goalCommands.get("goal")?.handler("clear", ctx);
@@ -258,6 +258,17 @@ test("an alias declaring workflow-alias-of binds its coordinator for goal handba
   }, undefined, undefined, toolContext(ctx)), /read-only handoff/);
   await goalHandlers.get("input")?.({ source: "extension", text: "/skill:resolve-issues #312" }, ctx);
   assert.equal(currentWorkflowOwner(entries), null, "synthetic input does not reacquire ownership");
+  const originalAlias = readFileSync(aliasPath, "utf8");
+  registered.set("other", rushPath);
+  writeFileSync(aliasPath, "---\nmetadata:\n  workflow-alias-of: other\n---\n");
+  const beforeResume = entries.length;
+  const blocked = await goalTools.get("goal_resume")!.execute("changed-binding", {}, undefined, undefined, toolContext(ctx));
+  assert.equal((blocked.details as any).ok, false);
+  assert.equal(currentGoalSnapshot(ctx)?.status, "paused");
+  assert.equal(currentWorkflowOwner(entries), null);
+  assert.equal(entries.length, beforeResume);
+  assert.equal(userMessages.length, before);
+  writeFileSync(aliasPath, originalAlias);
   const resumed = await goalTools.get("goal_resume")!.execute("go-ahead", { reason: "authorize resolving the issues" }, undefined, undefined, toolContext(ctx));
   assert.equal((resumed.details as { ok: boolean }).ok, true, "the user's go-ahead resumes a handed-back goal");
   assert.equal(currentGoalSnapshot(ctx)?.goalId, goalId);
@@ -278,7 +289,7 @@ test("an alias declaring workflow-alias-of binds its coordinator for goal handba
   await goalTools.get("release_workflow")!.execute("unrelated-release", {}, undefined, undefined, toolContext(ctx));
   assert.equal(currentGoalSnapshot(ctx)?.status, "active", "release does not pause an unrelated ordinary goal");
 
-  await goalCommands.get("workflow")?.handler("clear", ctx);
+  await goalCommands.get("harness-settings")!.handler("workflow clear", ctx);
   registered.delete("rush-issues");
   const result = await goalHandlers.get("input")?.({ source: "interactive", text: "/skill:resolve-issues #312" }, ctx);
   assert.deepEqual(result, { action: "handled" }, "an alias whose coordinator is not installed is refused, not run bare");

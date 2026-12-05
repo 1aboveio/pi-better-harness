@@ -35,6 +35,7 @@ export class BackgroundHistory {
   private generation = 0;
   private watchers = new Map<string, FSWatcher>();
   private activated = false;
+  get active() { return this.activated; }
   private scheduled = false;
   private timer?: ReturnType<typeof setInterval>;
   private changes = 0;
@@ -151,7 +152,7 @@ export class BackgroundHistory {
   private startRefresh(version?: string) {
     if (this.source()?.observationActive) return;
     if (this.closed || this.pending) return;
-    const previous = this.status, changes = this.changes;
+    const previous = this.queryStatus, changes = this.changes;
     this.status = "rebuilding";
     this.pending = Promise.resolve().then(() => this.refresh(version ?? this.sourceVersion())).catch(error => {
       for (const id of this.applying) this.dirty.add(id);
@@ -170,7 +171,7 @@ export class BackgroundHistory {
     });
   }
 
-  read(scope: WorkScope) {
+  private prepareRead() {
     this.observeSources();
     if (!this.activated) {
       this.activated = true;
@@ -182,11 +183,23 @@ export class BackgroundHistory {
     if (!this.pending && (this.version !== version || Date.now() - this.completed >= 30000)) {
       this.startRefresh(version);
     }
-    const resource = `list:${sessionScopeKey({ all: scope.backgroundAll, origin: { cwd: scope.cwd, sessionId: scope.sessionId }, processId: scope.processId })}:${[...(scope.statuses ?? [])].sort().join(",")}`;
+  }
+
+  read(scope: WorkScope, published = false, durableWorkspace = scope.cwd) {
+    if (!published || !this.activated) this.prepareRead();
+    const workspaceKey = !scope.backgroundAll && durableWorkspace !== scope.cwd ? ":" + JSON.stringify(durableWorkspace) : "";
+    const resource = `list:${sessionScopeKey({ all: scope.backgroundAll, origin: { cwd: scope.cwd, sessionId: scope.sessionId }, processId: scope.processId })}:${[...(scope.statuses ?? [])].sort().join(",")}${workspaceKey}`;
     const ownerClauses: string[] = [], ownerArgs: any[] = [];
     if (!scope.backgroundAll) {
-      ownerClauses.push("workspace = ? AND session = ?");
-      ownerArgs.push(scope.cwd, scope.sessionId ?? "");
+      if (durableWorkspace === scope.cwd) {
+        ownerClauses.push("workspace = ?");
+        ownerArgs.push(scope.cwd);
+      } else {
+        ownerClauses.push("(workspace = ? OR (workspace = ? AND key LIKE 'd:%'))");
+        ownerArgs.push(scope.cwd, durableWorkspace);
+      }
+      ownerClauses.push("session = ?");
+      ownerArgs.push(scope.sessionId ?? "");
       if (!scope.sessionId) { ownerClauses.push("spawn_pid = ?"); ownerArgs.push(scope.processId ?? -1); }
     }
     const ownerWhere = ownerClauses.join(" AND ");
@@ -202,7 +215,7 @@ export class BackgroundHistory {
     const before = anchor ? Number(this.db.prepare(`SELECT count(*) AS n FROM background_history WHERE ${where} AND (started > ? OR (started = ? AND id >= ?))`).get(...args, ...anchorArgs).n) : 0;
     const selected = this.db.prepare(`SELECT key, id, payload, context FROM background_history WHERE ${where}${after} ORDER BY started DESC, id DESC LIMIT ?`)
       .all(...args, ...anchorArgs, (scope.limit ?? 10) + 1);
-    for (const row of selected) {
+    if (!published) for (const row of selected) {
       if (row.key.startsWith("d:")) this.metrics.operationQueries++;
       const op = row.key.startsWith("d:") ? this.source()?.prepare("SELECT * FROM operations WHERE operation_id=?").get(row.key.slice(2)) : undefined;
       const path = row.key.startsWith("d:") ? join(op ? this.directoryFor(op) : this.directory, "observed", `${row.id}.json`) : join(tasksDir(), row.id, "meta.json");
@@ -217,13 +230,14 @@ export class BackgroundHistory {
       indexed: { total: Number(aggregate.n), before }, keyOf: (meta: any) => ({ time: meta.startedAt, id: meta.id }), render: () => "" });
     const revisionStates = scope.statuses?.length ? [...new Set([...scope.statuses, ...(scope.statuses.includes("running") ? ["starting"] : [])])] : ["*"];
     const revisions = this.db.prepare(`SELECT sum(content) AS content, sum(failure) AS failure FROM background_history_revisions
-      WHERE workspace = ? AND session = ? AND state IN (${revisionStates.map(() => "?").join(",")})`)
-      .get(scope.backgroundAll ? "" : scope.cwd, scope.backgroundAll ? "" : scope.sessionId || `process:${scope.processId ?? -1}`, ...revisionStates);
+      WHERE workspace IN (?, ?) AND session = ? AND state IN (${revisionStates.map(() => "?").join(",")})`)
+      .get(scope.backgroundAll ? "" : scope.cwd, scope.backgroundAll ? "" : durableWorkspace, scope.backgroundAll ? "" : scope.sessionId || `process:${scope.processId ?? -1}`, ...revisionStates);
     const diagnosticScope = ownerWhere ? ` AND (known = 0 OR (${ownerWhere}))` : "";
     const diagnostics = this.db.prepare(`SELECT sum(unreadable) AS unreadable, sum(known = 0 AND unreadable = 0) AS unknown
       FROM background_history WHERE dismissed = 0${diagnosticScope}`).get(...ownerArgs);
     return { records: records.slice(0, scope.limit ?? 10).map((meta: any) => ({ id: meta.id, found: true, readable: true, meta })),
       page: { total: Number(aggregate.n), before, nextCursor: page.nextCursor, resource,
+        ...(!scope.backgroundAll && scope.cwd !== durableWorkspace && { workspaceAlias: { cwd: scope.cwd, target: durableWorkspace } }),
         contentRevision: digest([aggregate.n, revisions.content, diagnostics.unreadable, diagnostics.unknown]), failureRevision: digest(revisions.failure),
         unreadable: Number(diagnostics.unreadable ?? 0), unknown: scope.backgroundAll ? 0 : Number(diagnostics.unknown ?? 0) } };
   }

@@ -26,8 +26,8 @@ Tool parameters can override `url`, `api_key`/`apikey`, `model`, `voice`, `forma
 
 Slash commands:
 
-- `/read-aloud`: read the latest assistant response.
-- `/read-aloud some text`: read explicit text.
-- `/read-aloud-stop`: stop playback.
+- `/harness-settings read-aloud`: read the latest assistant response.
+- `/harness-settings read-aloud some text`: read explicit text.
+- `/harness-settings read-aloud-stop`: stop playback.
 
 The MVP is keyboard/tool driven. Pi's current TUI extension API does not expose stable mouse hover/click events for normal assistant response boxes, so an inline clickable read icon should wait for a core message-action hook or pointer-event support.

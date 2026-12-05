@@ -1,5 +1,5 @@
 import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
-import { resolve } from "node:path";
+import { posix, resolve } from "node:path";
 import { PROTOCOL_VERSION } from "../protocol.ts";
 import { socketPathFor } from "../paths.ts";
 import { NATIVE_CAPABILITIES, validateHello, type Readiness } from "./ensure.ts";
@@ -27,9 +27,10 @@ export function remoteActivationScript(runtime: StagedRuntime, agentDir: string,
   return `exec env PI_CODING_AGENT_DIR=${shellQuote(absolutePath(agentDir, "agentDir"))} PI_SERVER_DIR=${shellQuote(absolutePath(serverDir, "serverDir"))} ${shellQuote(runtime.node)} ${shellQuote(runtime.entrypoint)} ${activationArgs(runtime, agentDir, serverDir, operationId).map(shellQuote).join(" ")}`;
 }
 
-export function parseReadiness(text: string, serverDir: string): Readiness {
+export function parseReadiness(text: string, serverDir: string, platform: NodeJS.Platform = process.platform): Readiness {
   const data = JSON.parse(text) as Readiness | null;
-  if (!data || data.version !== 1 || data.agent !== "pi" || data.serverDir !== resolve(serverDir) || data.socketPath !== socketPathFor(resolve(serverDir))) {
+  const expectedDir = platform === "win32" ? resolve(serverDir) : posix.resolve(serverDir);
+  if (!data || data.version !== 1 || data.agent !== "pi" || data.serverDir !== expectedDir || data.socketPath !== socketPathFor(expectedDir, platform)) {
     throw new Error("Invalid server readiness record or unexpected daemon directory");
   }
   validateHello(data.hello);

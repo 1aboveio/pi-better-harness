@@ -8,7 +8,7 @@ import { unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { maybeBuildSandboxCommand } from "./shared-sandbox-core.domain.mjs";
 export const PROCESS_LIST_TOOL = "process_list";
-export const PROCESS_ACCESS_OFF = "Sandbox: Process access is Off. Enable Read in /sandbox.";
+export const PROCESS_ACCESS_OFF = "Sandbox: Process access is Off. Enable Read in /harness-settings sandbox.";
 const EXECUTABLE = "/usr/bin/pgrep";
 const MAX_STDOUT = 1024 * 1024;
 const MAX_STDERR = 2048;

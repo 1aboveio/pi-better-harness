@@ -3,7 +3,7 @@ import { closeSync, fstatSync, openSync, readFileSync, realpathSync, renameSync,
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { connect } from "node:net";
+import { connectRuntimeSocket as connect } from "./windows-native.ts";
 import { claimDaemonOwner, inspectDaemonOwner, ownerIdentityVerified, sameOwner, type DaemonOwnerIdentity } from "../daemon-owner.ts";
 import { socketPathFor } from "./socket.ts";
 
@@ -60,7 +60,7 @@ export function maintainGuardian(serverDir: string, server: DaemonOwnerIdentity)
     launching = true;
     const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(new URL("../cli.ts", import.meta.url)), "--agent", "pi"], {
       env: { ...process.env, PI_SERVER_GUARDED_CHILD: "", PI_SERVER_GUARDIAN_REBIND: JSON.stringify(server) },
-      detached: true, stdio: ["ignore", "inherit", "inherit"],
+      detached: true, windowsHide: true, stdio: ["ignore", "inherit", "inherit"],
     });
     child.once("error", () => { launching = false; }); child.once("exit", () => { launching = false; }); child.unref();
   };
@@ -154,7 +154,7 @@ export async function runGuardian(serverDir: string, rebind?: DaemonOwnerIdentit
       let child: ReturnType<typeof spawn>;
       try {
         child = spawn(process.execPath, [...process.execArgv, fileURLToPath(new URL("../cli.ts", import.meta.url)), "--agent", "pi"], {
-          env: { ...process.env, PI_SERVER_GUARDED_CHILD: "1", PI_SERVER_GUARDIAN_REBIND: "" }, stdio: ["ignore", output, output, "ipc"],
+          windowsHide: true, env: { ...process.env, PI_SERVER_GUARDED_CHILD: "1", PI_SERVER_GUARDIAN_REBIND: "" }, stdio: ["ignore", output, output, "ipc"],
         });
       } finally { if (!inheritedLog) closeSync(output); }
       child.on("message", message => {

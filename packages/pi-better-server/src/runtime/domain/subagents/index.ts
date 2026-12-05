@@ -1,7 +1,13 @@
+import { withHarnessCommands } from "./shared-harness-commands.ts";
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.ts";
 import { shouldRestoreWorkObservation } from "./shared-work-client.mjs";
 import { appendTimingWake, removeTimingReceipt, receiptTimingWake, timingWakeReceipt } from "./timing-notifications.ts";
 import { captureLaunchContext } from "./launch-context.ts";
+import { DirectOwner, ensureOwnedDirectory } from "./direct-owner.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { directStorage } from "./session-store.ts";
+import { executionMode, isExecutionMode, writeExecutionMode } from "./config.ts";
+import { ManagedRuntimeUnavailable } from "./shared-catalog.ts";
 /**
  * pi-better-subagents — Claude Code-style async subagents for pi.
  *
@@ -21,15 +27,14 @@ import { registerAssignmentAttempt, commitAssignmentTerminal, readOutcome, recei
 import { currentSandboxPermissions } from "./permission-policy.ts";
 import { assertWaitToolDependencies, createToolDescriptor } from "./operation-bridge-types.ts";
 import { requestResumeAdmission } from "./worker-waits.ts";
-import { execSync } from "node:child_process";
 import { Worker } from "node:worker_threads";
-import { writeFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { existsSync, writeFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import * as PiTui from "@earendil-works/pi-tui";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { initializeNavigatorPanels } from "./shared-navigator-panels.ts";
-import { workObservation, workObservationStarted, workObservationFailure, configureWorkObservation, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.ts";
+import { workObservation, workObservationStarted, workObservationFailure, hasWorkObservationContext, configureWorkObservation, warmWorkRuntime, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, observeWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.ts";
 import { withAssignmentObservations } from "./assignment-projection.mjs";
 import { formatNavigatorHealthFacts } from "./health-surface.mjs";
 import { matchesKey, Key, truncateToWidth, type AutocompleteItem } from "@earendil-works/pi-tui";
@@ -46,7 +51,7 @@ import {
     type BackgroundWorkProvider,
     type BackgroundWorkRow,
 } from "./shared-navigator.ts";
-import { spawnDetached, killProcessTree, type SpawnResult } from "./spawn.ts";
+import { childRuntimeCommand, spawnDetached, killProcessTree, type SpawnResult } from "./spawn.ts";
 import { parseRun, parseRunForLifecycle, readRunTranscript, resetParseRunCursor, type Usage } from "./parse.ts";
 import { finalizeRun as finalizeRunCore, reconcileInterruptedRun } from "./finalization.ts";
 import { completeOwnedExit } from "./owned-exit.ts";
@@ -54,7 +59,8 @@ import { selectSessionByName } from "./session-selection.ts";
 import { isWithinWorkspace } from "./workspace-scope.ts";
 import { BUILTIN_TOOLS } from "./extensions.ts";
 import { ORDINARY_TOOL_PROVIDERS, activeChildProviders, ordinaryChildConfig, addEditablePatch, loadConfig, writeDelegationMode, writeSubagentSettings, isConcurrencyCap, normalizeConcurrencyCap, normalizeTools, resolveExtensionPath, configPath, selfDir, SAFE_DEFAULT_TOOLS, SAFE_CLEAN_TOOLS } from "./config.ts";
-import { createSubagentSettingsPage } from "./settings-page.ts";
+import { settingsHeight, type PaneOptions } from "./shared-harness-menu.ts";
+import { createSubagentSettingsPage, type SubagentSettingsHandlers } from "./settings-page.ts";
 import { deliverSubagentPrompt, effectiveSubagentSettings, formatSubagentSettings, subagentSettingsTool, SUBAGENT_SETTINGS_CONTEXT } from "./effective-settings.ts";
 import { STEER_FILE_ENV, readSteerReceipt } from "./child-steer.ts";
 import {
@@ -155,6 +161,7 @@ import {
 import { buildHealthCallbackDelivery } from "./completion.ts";
 import { cancelCallbackBatch, getCallbackBatcher, packCallbackBatch, setCallbackBatchContext } from "./shared-callback-batcher.ts";
 let managementPort: import("./managed-launch-port.ts").ManagedLaunchPort | undefined;
+let directNavigatorOwner: DirectOwner | undefined;
 const ownedByThisParent = (meta: Partial<RunMeta>) => managementPort ? managementPort.owns(meta) : ownedByFrontend(meta as RunMeta);
 const supervisedMetas = () => managementPort ? managementPort.supervised() : listMetasForParent(process.pid);
 import { completionCallbackFields, failureAttentionFields, healthCallbackFields } from "./callback-fields.ts";
@@ -213,7 +220,8 @@ import {
     createLaunchEnricher,
     blankCatalogSelector,
     hasCatalogSelector,
-    loadSharedLaunchSnapshot,
+    loadLaunchSnapshot,
+    readConsoleCatalog,
     noteCatalogHost,
     prepareCatalogJob,
     catalogDefaultNote,
@@ -258,6 +266,9 @@ import { restrictContextFilesToWorktree } from "./shared-worktree-context.ts";
 import { noteCatalogHostContext, closeCatalogHost } from "./catalog-host-admission.ts";
 
 const SUBAGENT_MODE_ACTIONS: readonly AutocompleteItem[] = [
+    { value: "execution direct", label: "execution direct", description: "Use foreground-owned workers for new launches" },
+    { value: "execution managed", label: "execution managed", description: "Use the managed runtime for new launches" },
+    { value: "execution auto", label: "execution auto", description: "Try managed first, then direct if the runtime is unavailable" },
     { value: "history", label: "history", description: "Inspect or cancel waits from other sessions" },
     { value: "history dismiss", label: "history dismiss", description: "Dismiss unchanged historical attention notices" },
     { value: "settings", label: "settings", description: "Open delegation, concurrency, and timing settings" },
@@ -596,17 +607,17 @@ function enqueueCompletionCallback(pi: ExtensionAPI, id: string): void {
     getCallbackBatcher(pi).enqueue({
         ...completionCallbackFields(meta, state, due?.incidents ?? []),
         callback: true,
-        isDelivered: () => {
+        isDelivered: AsyncLocalStorage.bind(() => {
             const current = readMeta(id);
             return current?.completionCallbackSentAt !== undefined
                 || current?.completionCallbackSuppressedAt !== undefined;
-        },
-        getSuppressionReason: () => {
+        }),
+        getSuppressionReason: AsyncLocalStorage.bind(() => {
             const current = readMeta(id);
             if (!current) throw new Error("Subagent metadata is unavailable; defer completion");
             return callbackSuppressionReason(current);
-        },
-        onDelivered: (at) => {
+        }),
+        onDelivered: AsyncLocalStorage.bind((at: number) => {
             const state = collectRunFailures(id, meta.cwd, true);
             const due = pendingFailureAttention(state, at, { terminal: true });
             if (due) {
@@ -614,8 +625,8 @@ function enqueueCompletionCallback(pi: ExtensionAPI, id: string): void {
                 if (due.incidents.some((incident) => pendingFailureAttention(collectRunFailures(id, meta.cwd, true), at, { terminal: true })?.incidents.includes(incident))) return;
             }
             markCompletionCallbackSent(id, at);
-        },
-        onSuppressed: (reason, at) => markCompletionCallbackSuppressed(id, reason, at),
+        }),
+        onSuppressed: AsyncLocalStorage.bind((reason: string, at: number) => markCompletionCallbackSuppressed(id, reason, at)),
     });
 }
 
@@ -1407,6 +1418,10 @@ function reconcileHealth(ids?: readonly string[]): void {
 
         if (meta.status === "running" || meta.status === "orphaned") {
             const result = interruptedReconciliation ?? reconcileRun(meta, realProcessProbe, now);
+            // The OS can retire a PID before Node dispatches its close event.
+            // Publishing lost here would seal the assignment outcome ahead of
+            // the exit observer that still owns this attempt.
+            if (result.status === "lost" && meta.assignment && directlySupervisedRunIds.has(meta.id)) continue;
             if (result.changed) {
                 Object.assign(meta, result.patch, { status: result.status });
                 writeMeta(meta);
@@ -1644,7 +1659,7 @@ const pendingNavigatorDismissals = new Set<string>();
 
 function navigatorRunningCount(): number {
     const snapshot = workObservation();
-    return (snapshot?.rows.filter((row: any) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt && ["running", "waiting"].includes(row.assignment.state)).length ?? 0) +
+    return (directNavigatorOwner?.runningCount ?? 0) + (snapshot?.rows.filter((row: any) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt && ["running", "waiting"].includes(row.assignment.state)).length ?? 0) +
         (workObservationStarted() && snapshot?.status !== "ready" ? 1 : 0);
 }
 
@@ -1744,7 +1759,11 @@ function statusTone(status: string): BackgroundWorkRow["statusTone"] {
 
 function subagentWorkRows(now: number): BackgroundWorkRow[] {
     const snapshot = workObservation();
-    const sourceRows = snapshot?.rows ?? [];
+    const owner = directNavigatorOwner;
+    const local = owner?.runs.size ? owner.run(() => sessionVisibleNavigatorRuns(now).map(meta => ({
+        meta, assignment: createAssignmentProjector()(meta, effectiveStatus(meta))
+    }))) : [];
+    const sourceRows = [...(snapshot?.rows ?? []), ...local];
     if (snapshot?.status === "ready" && pendingNavigatorDismissals.size) {
         // A successful local dismissal is already durable; hide its old observation until acknowledged.
         const undismissed = new Set(sourceRows.filter((row: any) => !row.meta.dismissedAt).map((row: any) => row.meta.id));
@@ -1844,22 +1863,24 @@ function subagentWorkDetail(id: string, now: number, options?: { logTailLines?: 
         providerId: "subagents", id, title: "Subagent status sync", status: workObservation()?.status ?? "rebuilding", statusTone: "warning",
         subtitle: "Shared status service · task status unconfirmed",
         metadata: [{ label: "scope", value: "Subagent status reads; not an individual task" }],
-        evidence: { label: "Full diagnostic", text: workObservationFailure() },
+        evidence: { label: "Full diagnostic", text: workObservationFailure(), format: "diagnostic" },
         footerActions: [],
     };
-    const row = requestWorkDetail(id);
-    if (!row?.detail) return { providerId: "subagents", id, title: id, status: row?.observationError ? "degraded" : "rebuilding", statusTone: "warning", metadata: [], evidence: { label: "observation", text: row?.observationError ?? workObservationFailure() } };
-    const health = row.health ? observeRunHealth({ ...row.health, status: row.assignment.processStatus === "exited" ? row.meta.status : row.assignment.processStatus, now, startedAt: row.meta.startedAt }) : undefined;
-    const detail = withAssignmentObservations([row], () => buildNavigatorDetail(id, {
+    const local = directNavigatorOwner?.runs.has(id);
+    const row = local ? undefined : requestWorkDetail(id);
+    if (!local && !row?.detail) return { providerId: "subagents", id, title: id, status: row?.observationError ? "degraded" : "rebuilding", statusTone: "warning", metadata: [], evidence: { label: "observation", text: row?.observationError ?? workObservationFailure(), format: "diagnostic" } };
+    const health = row?.health ? observeRunHealth({ ...row.health, status: row.assignment.processStatus === "exited" ? row.meta.status : row.assignment.processStatus, now, startedAt: row.meta.startedAt }) : undefined;
+    const detail = local ? directNavigatorOwner!.run(() => navigatorDetail(id, now)) : withAssignmentObservations([row], () => buildNavigatorDetail(id, {
         readMeta: () => row.meta, effectiveStatus: () => row.assignment.processStatus, parseRun: () => row.detail.parsed,
         shortModel, fmtElapsed, fmtSpend, now, effortFor: (meta: RunMeta) => meta.effort, healthFor: () => health,
     }));
     if (!detail) return null;
     void options;
-    const transcript = row.detail.transcript;
+    const transcript = row?.detail.transcript;
     const metadata = [
         { label: "provider", value: "Subagents" },
-        ...(row.observationError ? [{ label: "observation", value: row.observationError }] : []),
+        ...(local ? [{ label: "execution", value: "Direct (foreground owned)" }] : []),
+        ...(row?.observationError ? [{ label: "observation", value: row.observationError }] : []),
         { label: "id", value: detail.id },
         ...(detail.role ? [{ label: "role", value: String(detail.role) }] : []),
         { label: "model", value: detail.effort ? `${detail.model} · effort ${detail.effort}` : detail.model },
@@ -1887,8 +1908,8 @@ function subagentWorkDetail(id: string, now: number, options?: { logTailLines?: 
         subtitle: detail.currentTool || undefined,
         metadata,
         evidence: { label: "transcript", text: detail.output || "(no transcript yet)" },
-        transcript: transcript.entries,
-        transcriptDiagnostic: transcript.diagnostic,
+        transcript: transcript?.entries,
+        transcriptDiagnostic: transcript?.diagnostic,
         footerActions: [detail.park ? "x cancel resume" : detail.attemptStatus === "running" || detail.attemptStatus === "orphaned" ? "x stop" : "x dismiss"],
     };
 }
@@ -1958,6 +1979,8 @@ function ensureSubagentProvider(): void {
         parentRow: (now) => mainAgentWorkRow(now),
         listRows: (now) => subagentWorkRows(now),
         detail: (id, now, options) => subagentWorkDetail(id, now, options),
+        observeDetail: (id, changed) => id === "main" || id === "runtime-observation" || directNavigatorOwner?.runs.has(id)
+            ? undefined : observeWorkDetail(id, changed),
         handleDetailInput: (id, data) => {
             if (id !== "main") return false;
             if (data === "m") {
@@ -1971,7 +1994,8 @@ function ensureSubagentProvider(): void {
         armCloseLabel: (row) => pendingNavigatorPark(workObservation()?.rows.find((observed: any) => observed.meta.id === row.id)?.meta) ? "x again to cancel resume" : row.status === "running" || row.status === "orphaned" ? "x again to stop" : "x again to dismiss",
         close: (id) => {
             if (id === "runtime-observation") return { action: "not-closable", providerId: "subagents", id };
-            const outcome = navigatorCloseRun(id) as { action: string; id: string; status?: string };
+            const owner = directNavigatorOwner;
+            const outcome = (owner?.runs.has(id) ? owner.run(() => navigatorCloseRun(id)) : navigatorCloseRun(id)) as { action: string; id: string; status?: string };
             return { ...outcome, providerId: "subagents" };
         },
         onVisibleChanged: onMetaChanged,
@@ -2061,18 +2085,6 @@ function ensureNavigator(ctx: ExtensionContext, owner?: symbol): void {
             createTranscriptComponent: createSubagentTranscriptComponent,
         }, owner);
     } catch { /* ignore */ }
-}
-
-/** Resolve the pi binary once per session. */
-let cachedPi: string | undefined;
-function resolvePiBinary(): string {
-    if (cachedPi !== undefined) return cachedPi;
-    try {
-        cachedPi = execSync("which pi", { encoding: "utf-8", timeout: 3000 }).trim();
-    } catch {
-        cachedPi = "pi";
-    }
-    return cachedPi;
 }
 
 function forgetRunCaches(id: string): void {
@@ -2443,8 +2455,12 @@ function discoveredSkillsFromContext(ctx: { getSystemPromptOptions?: () => { ski
     }
 }
 
-export default function (pi: ExtensionAPI, managed?: import("./managed-launch-port.ts").ManagedLaunchPort) {
+function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-port.ts").ManagedLaunchPort) {
     managementPort = managed;
+    let foreground = new DirectOwner();
+    let lastAutoBackend: "managed" | "direct" = "managed";
+    directNavigatorOwner = managed ? undefined : foreground;
+    const directSelected = () => !managed && executionMode() === "direct";
     // A standalone Subagents install has no Harness extension, so the parent
     // session applies the same linked-worktree project boundary as its children.
     pi.on("before_agent_start", (event) => {
@@ -2485,7 +2501,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         const skills = activeSkills();
         const value = skills.mode === "inherit" ? undefined : [...skills.paths];
         const error = skills.error ?? (skills.mode === "explicit" && skills.paths.length === 0
-            ? "Selected skills has no paths. Add at least one skill path or choose No skill catalog."
+            ? "Selected skills has no paths. Add at least one skill path or choose Load no skills."
             : undefined);
         return { value, source: skills.source, ...(error ? { error } : {}) };
     };
@@ -2502,7 +2518,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
     const sessionSkillChoice = (): { value?: unknown } | undefined => {
         if (!skillsOverride) return undefined;
         if (skillsOverride.mode === "explicit" && skillsOverride.paths.length === 0) {
-            throw new Error("Selected skills has no paths. Add at least one skill path or choose No skill catalog before launching.");
+            throw new Error("Selected skills has no paths. Add at least one skill path or choose Load no skills before launching.");
         }
         if (skillsOverride.mode === "inherit") return {};
         return { value: skillsOverride.mode === "none" ? [] : [...skillsOverride.paths] };
@@ -2599,7 +2615,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         pi.appendEntry("pi-better-subagents-skills", { version: 1, mode: null });
     };
     const activeDelegationMode = (): DelegationMode => delegationOverride ?? normalizeDelegationMode(loadConfig().delegationMode);
-    const countRunning = () =>
+    const countRunning = () => directStorage.getStore() || directSelected() ? foreground.runningCount :
         listActiveMetasForParent(managed?.owner.pid ?? process.pid).filter((meta) =>
             (!managed || meta.spawnPidStartTime === managed.owner.start) && effectiveStatus(meta) === "running").length;
     const capacityGate = () => managed ? managed.capacity(countRunning) : getSharedCapacityGate(countRunning);
@@ -2633,6 +2649,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
     const effectiveSettings = () => {
         const timing = timingState();
         return effectiveSubagentSettings({
+            executionMode: managed ? "managed" : executionMode(),
             delegationMode: activeDelegationMode(), maxConcurrent: activeConcurrencyCap(),
             sources: { delegationMode: delegationOverride ? "session" : "config",
                 maxConcurrent: capOverride !== undefined ? "session" : "config" },
@@ -2654,7 +2671,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
                 };
             }
             if (skills.mode === "explicit" && skills.paths.length === 0) {
-                return { ok: false, message: "Add at least one skill path, or choose No skill catalog to load none." };
+                return { ok: false, message: "Add at least one skill path, or choose Load no skills." };
             }
             // Saving mode and cap must not write a skill key into a config that
             // never had one. Discovery only replaces a saved choice when a saved
@@ -2801,19 +2818,53 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
     const registeredSpawnSchemas = new Map<string, object>();
     const registerSpawnTool: ExtensionAPI["registerTool"] = (definition) => {
         registeredSpawnSchemas.set(definition.name, definition.parameters);
-        pi.registerTool(managed ? { ...definition, async execute(key, params, signal, onUpdate, ctx) {
+        const registered: typeof definition = managed ? { ...definition, async execute(key, params, signal, onUpdate, ctx) {
             ctx = captureLaunchContext(ctx);
             restoreDelegationMode(ctx);
             await workerOperations.start();
             return launchWorkflowAssignment(pi, ctx, key, params, args => definition.execute(key, args, signal, onUpdate, ctx));
-        } } : { ...definition, async execute(key, params, signal, _onUpdate, ctx) {
+        } } : { ...definition, description: definition.description + " In Direct mode the foreground owns the child until exit. Durable continuation, workflow assignments and worker waits require Managed mode.", async execute(key, params, signal, onUpdate, ctx) {
             ctx = captureLaunchContext(ctx);
             catalogHostFrom(ctx);
+            const mode = executionMode();
+            const owner = foreground;
+            const launchDirect = () => {
+                signal?.throwIfAborted();
+                owner.assertOpen();
+                const request = params as SpawnParams & { workflow?: unknown; shared?: SpawnParams; jobs?: SpawnParams[] };
+                if (request.workflow) throw new Error("Durable workflow assignments require Managed execution.");
+                const jobs = [request, request.shared, ...(request.jobs ?? [])];
+                if (jobs.some(job => job?.session_id !== undefined || job?.session_name !== undefined)) {
+                    throw new Error("Conversation continuation requires Managed execution.");
+                }
+                if (jobs.some(job => job?.allow_nested)) throw new Error("Nested delegation requires Managed execution.");
+                restoreDelegationMode(ctx);
+                return owner.launch(signal, () => definition.execute(key, params, signal, onUpdate, ctx));
+            };
+            if (mode === "direct") return launchDirect();
             const { submitManagedLaunch } = await import("./managed-launch-client.ts");
-            void activateWorkObservation();
+            bindManagedObservation(ctx);
+            if (mode === "managed") void activateWorkObservation();
             return launchWorkflowAssignment(pi, ctx, key, params, async args =>
-                await observeNavigatorLaunch(ctx, "subagents", key, "Subagent launch", () => submitManagedLaunch(pi, ctx, key, definition.name, args, signal)) as never);
-        } });
+                await observeNavigatorLaunch(ctx, "subagents", key, "Subagent launch", async () => {
+                    try {
+                        const result = await submitManagedLaunch(pi, ctx, key, definition.name, args, signal);
+                        if (mode === "auto" && owner === foreground) {
+                            lastAutoBackend = "managed";
+                            void activateWorkObservation();
+                        }
+                        return result;
+                    } catch (error) {
+                        if (mode !== "auto" || !(error instanceof ManagedRuntimeUnavailable)) throw error;
+                        const result = await launchDirect();
+                        if (owner === foreground) lastAutoBackend = "direct";
+                        return { ...result, details: { ...result.details, executionMode: "direct" },
+                            content: [...result.content, { type: "text", text: "Auto used direct execution because the managed runtime was unavailable before submission. Keep this foreground session open." }] };
+                    }
+                }) as never);
+        } };
+        pi.registerTool(registered);
+        if (definition.name === "subagent_spawn") acceptanceSpawnToolRef = registered;
     };
     announceExecutionAdapter(pi, {
         parametersFor: (name) => registeredSpawnSchemas.get(name),
@@ -2876,7 +2927,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         if (!jobs.some((job) => hasCatalogSelector(job))) {
             return { status: "ready", jobs: jobs as SpawnParams[] };
         }
-        const snapshot = managed ? await managed.snapshot(host) : await loadSharedLaunchSnapshot(host);
+        const snapshot = managed ? await managed.snapshot(host) : loadLaunchSnapshot(host);
         const clarified = await clarifyCatalogRequest(jobs, { hasUI: host.hasUI === true, select: host.select });
         if (clarified.status === "clarification-needed") return clarified;
         const prepared: SpawnParams[] = [];
@@ -2966,6 +3017,8 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         /** Set only when a catalog run's model or effort differs from its role or agent default. */
         modelNote?: string;
     }> {
+        const direct = directStorage.getStore() ? foreground : undefined;
+        if (direct && (resume || p.session_id || p.allow_nested)) throw new Error("Conversation continuation and nested delegation require Managed execution.");
         const { resolveChildClosure, resolveChildLaunch, configSnapshot } = await import("./child-dependencies.mjs");
         const { resolveSubagentWorkspace, linkedWorktreeGitDir } = await import("./git-workspace.ts");
         const { workspaceChoice, restoreWorkspace, discardWorkspace, markWorkspaceWriter } = await import("./isolated-workspace.ts");
@@ -2994,7 +3047,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             const support = describeSandboxSupport();
             if (!support.supported) {
                 const remedy = permissionPlan.permissions
-                    ? "Turn off the Subagents sandbox in /sandbox settings to run without confinement."
+                    ? "Turn off the Subagents sandbox in /harness-settings sandbox settings to run without confinement."
                     : resume ? "Launch a new subagent with sandbox:false to run without confinement."
                     : "Pass sandbox:false to run without confinement.";
                 throw new Error(`Task sandbox unavailable: ${support.reason} ${remedy}`);
@@ -3034,7 +3087,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             thinking = parsed.thinking;
         }
         // Continuations revalidate and lease their saved history. Only fresh launches request maintenance.
-        if (!resume) {
+        if (!resume && !direct) {
             if (managed) {
                 const { cleanupTerminalRunRetentionMs, cleanupSessionRetentionMs, maxRegistryBytes } = cfg;
                 managed.scheduleRegistryCleanup({ cleanupTerminalRunRetentionMs, cleanupSessionRetentionMs, maxRegistryBytes }, forgetRunCaches);
@@ -3098,6 +3151,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             );
         }
         const ownedCloneWorkspace = !resume && !p.sandbox_dir && (isolated || p.git_clone_workspace) ? taskWorkspaceDir(id) : undefined;
+        if (direct && ownedCloneWorkspace) ensureOwnedDirectory(dirname(ownedCloneWorkspace));
         // A launch attempt only becomes a run when `writeMeta` commits. Until
         // then everything it creates (prompt, control/, provenance, its own
         // session dir, clone workspace, task scratch) belongs to the attempt and
@@ -3224,12 +3278,12 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
                 bridgePlan.capabilities = { background: { spawn: has("bg_task_spawn"), watch: has("bg_task_watch"), status: has("bg_task_status"), log: has("bg_task_log") }, wait: has("wait_for_operations"), acknowledge: has("acknowledge_operation_result"), parking: has("wait_for_operations") };
             }
             const parent = ownerBindingFromContext(ctx);
-            const assignment: AssignmentBinding | undefined = internal?.resumeWait && resume?.prior.assignment
+            const assignment: AssignmentBinding | undefined = direct ? undefined : internal?.resumeWait && resume?.prior.assignment
                 ? resume.prior.assignment
                 : parent.sessionId && typeof ctx.sessionManager?.getBranch === "function" ? { version: 1, assignmentId: id,
                     owner: { kind: "worker-conversation", sessionId, workspace: cwd, branchId: parent.branchId, goalId: parent.goalId },
                     recipient: { kind: "parent-session", ...parent } } : undefined;
-            if (!workerOperations.available) {
+            if (direct || !workerOperations.available) {
                 bridgePlan.tools = [];
                 bridgePlan.capabilities = { background: { spawn: false, watch: false, status: false, log: false }, wait: false, acknowledge: false, parking: false };
             }
@@ -3240,6 +3294,9 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             }
             assertWaitToolDependencies(bridgePlan.capabilities, bridgePlan.tools);
             const bridgeEnabled = bridgePlan.tools.length > 0;
+            if (direct && allow.split(",").some(name => [...DEFAULT_WORKER_BRIDGE_TOOLS, "report_assignment_result", ...SUBAGENT_TOOLS].includes(name.trim()))) {
+                throw new Error("Durable worker operations and nested delegation require Managed execution.");
+            }
             if (bridgeEnabled) {
                 allow = [...new Set([...allow.split(",").filter(Boolean), ...bridgePlan.tools])].join(",");
             }
@@ -3354,10 +3411,17 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             // They deliver deadline steers and keep external monitoring with the coordinator.
             const codemodeArgs = !sandboxEnabled && allow.split(",").includes("codemode") && !requestedExcludes.has("codemode")
                 ? ["--extension", join(selfDir(), "child-codemode.ts")] : [];
-            const extArgs = workerArgs([...resolvedExtArgs, ...trustedExtArgs, ...codemodeArgs,
+            // An isolated worker skips the foreground Harness package. Load just
+            // its model prompt, preserving old continuations' frozen extension list.
+            const harnessRoot = resolution.mode !== "inherit" && workerResolvePath("npm:pi-better-harness");
+            const modelPrompt = harnessRoot && join(harnessRoot, "extensions", "codex-model-prompt", "index.ts");
+            const modelPromptArgs = modelPrompt && existsSync(modelPrompt) &&
+                (!resume?.recipe.extensionArgs || resume.recipe.extensionArgs.includes(modelPrompt))
+                ? ["--extension", modelPrompt] : [];
+            const extArgs = workerArgs([...resolvedExtArgs, ...trustedExtArgs, ...codemodeArgs, ...modelPromptArgs,
                 "--extension", childSteerExtensionPath(), "--extension", join(selfDir(), "child-ownership.ts")]
                 .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value));
-            const baseExtensionArgs = workerArgs([...resolvedExtArgs, ...codemodeArgs,
+            const baseExtensionArgs = workerArgs([...resolvedExtArgs, ...codemodeArgs, ...modelPromptArgs,
                 "--extension", childSteerExtensionPath(), "--extension", join(selfDir(), "child-ownership.ts")]
                 .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value));
             if (resume?.recipe.extensionArgs) {
@@ -3369,7 +3433,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
                     model: resume.recipe.model, clean, allowNested: sandboxEnabled ? false : allowNested, config: extensionConfig,
                 }) });
                 const referenceArgs = [...extensionArgs(reference, (spec) => reference.paths[spec] ?? workerResolvePath(spec)).args, ...codemodeArgs,
-                    ...(!resume.recipe.baseExtensionArgs ? trustedExtArgs : []),
+                    ...modelPromptArgs, ...(!resume.recipe.baseExtensionArgs ? trustedExtArgs : []),
                     "--extension", childSteerExtensionPath(), "--extension", join(selfDir(), "child-ownership.ts")]
                     .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value);
                 assertContinuationExtensions(resume.prior.id, resume.recipe,
@@ -3473,7 +3537,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             }
             const currentCommand = taskRuntime ? { file: taskRuntime.file, fileArgs: [...taskRuntime.fileArgs, ...args] }
                 : managed ? managed.workerCommand(args)
-                : { file: process.execPath, fileArgs: [join(selfDir(), "child-runtime.mjs"), resolvePiBinary(), ...args] };
+                : childRuntimeCommand(selfDir(), args, PiCodingAgent.getPackageDir);
             const cmd = continuationRuntime?.command(currentCommand) ?? currentCommand;
             const sandboxDir = taskRuntime ? requestedSandboxDir : undefined;
 
@@ -3591,7 +3655,9 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             }
             const meta: RunMeta = {
                 assignment,
-                outcomeSupport: { version: 1, available: Boolean(assignment), ...(!assignment ? { reason: "Legacy host has no verified parent session/transcript; durable assignment delivery is unavailable." } : {}) },
+                outcomeSupport: { version: 1, available: Boolean(assignment), ...(!assignment ? { reason: direct
+                    ? "Direct execution delivers completion only to its live foreground parent."
+                    : "Legacy host has no verified parent session/transcript; durable assignment delivery is unavailable." } : {}) },
                 id, name: launchName, status: "running",
                 pid: 0, spawnPid: managed?.owner.pid ?? process.pid, spawnPidStartTime: managed?.owner.start ?? parentStartToken(), model,
                 effort: thinking, cwd,
@@ -3647,7 +3713,11 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             if (isolated) markWorkspaceWriter(isolated,id);
             const managedEnv = managed?.beforeSpawn({ id, sessionId, lease: lease!.token, leasePath: lease!.path,
                 preflightPath, policyPath: taskRuntime?.policyPath, permissions: permissionPlan, recipe, recoveryMeta: meta });
-            spawned = releaseChild(dispatchGuard, () => spawnDetached({ file: cmd.file, fileArgs: cmd.fileArgs, cwd, logPath: logPathFor(id),
+            direct?.assertOpen();
+            if (direct && JSON.stringify(resolveSubagentPermissions(pi, p.sandbox)) !== JSON.stringify(permissionPlan)) {
+                throw new Error("Subagent permissions changed during launch. Retry under the current profile.");
+            }
+            spawned = releaseChild(dispatchGuard, () => spawnDetached({ foregroundOwned: Boolean(direct), file: cmd.file, fileArgs: cmd.fileArgs, cwd, logPath: logPathFor(id),
                 env: {
                     [STEER_FILE_ENV]: steerPathFor(id),
                     [PREFLIGHT_ENV]: preflightPath,
@@ -3692,8 +3762,12 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
                         try { uiCtx?.ui?.notify?.(message, "warning"); } catch { /* ignore UI failures */ }
                     },
                 });
-                await settleParkedExit(id);
+                if (!direct) await settleParkedExit(id);
             });
+            direct?.track(id, spawned, exitCompletion, runId => {
+                const current = readMeta(runId);
+                if (current?.status === "running") enforceTiming(pi, current, Date.now());
+            }, HEALTH_TICK_MS);
             managed?.observeExit?.(id, exitCompletion);
             writeMeta(meta);
             committed = true;
@@ -3716,7 +3790,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
                     : resolution.specs.length
                     ? `Runtime: isolated · extensions ${resolution.specs.join(", ")}\n`
                     : `Runtime: isolated · built-in tools only\n`;
-            const warn = (workspaceNote ? workspaceNote + "\n" : "") + (dropped.length ? `Task sandbox: ${dropped.map((tool) => `${tool.name} disabled (${withheldBridgeReasons.get(tool.name) ?? tool.reason})`).join("; ")}.\n` : "") +
+            const warn = (direct ? "Direct execution: the worker stops when this foreground closes.\n" : "") + (workspaceNote ? workspaceNote + "\n" : "") + (dropped.length ? `Task sandbox: ${dropped.map((tool) => `${tool.name} disabled (${withheldBridgeReasons.get(tool.name) ?? tool.reason})`).join("; ")}.\n` : "") +
                 (!sandboxEnabled && resolution.unmapped.length
                 ? `NOTE: no extension mapped for ${resolution.unmapped.join(", ")} — ` +
                   `${resolution.unmapped.length > 1 ? "these tools" : "this tool"} will NOT exist in the child. ` +
@@ -4013,7 +4087,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             ...SUBAGENT_ORCHESTRATION_GUIDELINES,
             "The tools param is both the tool allowlist AND what determines which extensions load in the child (e.g. tools='read,bash,web_fetch' loads only the web-tools package). Ask for the tools the task needs and nothing more; clean:true gives a built-ins-only child. When the task already names its SKILL.md by path, pass skills with those absolute paths (or [] for none) so the child does not advertise the whole skills catalog. Without an agent or role, pick a model with the model param (e.g. 'xai/grok-4.5@high'); providerless model patterns are resolved by Pi, while provider/model is deterministic and loads mapped provider extensions.",
             ...CATALOG_GUIDELINES,
-            "Subagent sandboxing defaults to off. Human settings in /sandbox control file, credential-file, command, and network permissions; sandbox:false cannot override an enabled human profile. Set sandbox:true to request kernel confinement, including without published settings. Set callback:false to finish quietly — then read the result on demand via subagent_result.",
+            "Subagent sandboxing defaults to off. Human settings in /harness-settings sandbox control file, credential-file, command, and network permissions; sandbox:false cannot override an enabled human profile. Set sandbox:true to request kernel confinement, including without published settings. Set callback:false to finish quietly — then read the result on demand via subagent_result.",
             "Every launch automatically joins one shared harness-owned watcher, including batch launches; it stops when the last active run ends. Do not start a separate heartbeat or background watcher for subagents. A tool call still open for tool_wait_minutes (default 5) or no progress for stuck_minutes (default 10) sends one factual alert; these alerts never stop, cancel, or restart the run. Hard timeouts default to 60 minutes; max_minutes overrides that default up to 24 hours (0 selects the maximum). Soft deadlines remain opt-in for work with a real wall-clock bound: deadline_minutes steers the child to wrap up and later stops it after grace_minutes, while max_minutes stops it without grace. Do not set elapsed-time limits merely because a task may take a while; use them only when the work needs a real wall-clock bound.",
             "Git writers receive separate checkouts by default. /subagents settings selects Clone or Worktree. isolation:false selects the live checkout. A sandboxed Worktree can return its files or explicitly continue in a verified Clone with recover_in_clone:true.",
             "Saved conversations persist automatically. To continue a completed or stopped worker in its own history, call subagent_spawn with session_id (the native session id reported for the saved conversation) and the new feedback as prompt. Omit session_id for a brand-new conversation.",
@@ -4037,7 +4111,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             exclude_tools: Type.Optional(Type.String({ description: "Comma-separated tool denylist, applied on top of the allowlist." })),
             skills: Type.Optional(Type.Array(Type.String(), { description: "Skill exposure for the child. Omit to inherit the catalog role/agent choice, then config defaultSkills, then user-catalog discovery. [] loads no skills (--no-skills). Absolute paths load exactly those skills (--no-skills --skill <path>), which is how a task that names one SKILL.md by path avoids advertising the whole catalog. Relative paths resolve against the child workspace." })),
             clean: Type.Optional(Type.Boolean({ description: "Run a hermetic child with NO extensions at all (only built-ins: read, bash, edit, write). Default false — the extensions backing the requested tools load, so web_fetch and model auth (e.g. xai) work." })),
-            sandbox: Type.Optional(Type.Boolean({ description: "Use the human Subagents profile from /sandbox. Defaults to off without published settings. True requests kernel confinement; false cannot bypass an enabled human profile." })),
+            sandbox: Type.Optional(Type.Boolean({ description: "Use the human Subagents profile from /harness-settings sandbox. Defaults to off without published settings. True requests kernel confinement; false cannot bypass an enabled human profile." })),
             sandbox_dir: Type.Optional(Type.String({ description: "Confine writes to (and run the child in) this directory instead of the working dir. Created if missing." })),
             callback: Type.Optional(Type.Boolean({ description: "Default TRUE: on completion, trigger a turn that calls subagent_result and presents the result. Set false to finish quietly — the result is then read on demand via subagent_result." })),
             cwd: Type.Optional(Type.String({ description: "Working directory (default: current)." })),
@@ -4172,7 +4246,6 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             }
         },
     };
-    acceptanceSpawnToolRef = acceptanceSpawnTool;
     registerSpawnTool(acceptanceSpawnTool);
 
     // ---- subagent_spawn_batch -------------------------------------------
@@ -4290,7 +4363,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             if (needsCatalog) {
                 catalogHost = catalogHostFrom(ctx);
                 noteCatalogHost(catalogHost);
-                catalogSnapshot = managed ? await managed.snapshot(catalogHost) : await loadSharedLaunchSnapshot(catalogHost);
+                catalogSnapshot = managed ? await managed.snapshot(catalogHost) : loadLaunchSnapshot(catalogHost);
                 const clarified = await clarifyCatalogRequest(
                     p.jobs.map((job) => mergeJobOptions(p.shared, job) as CatalogJobFields),
                     { hasUI: catalogHost.hasUI === true, select: catalogHost.select },
@@ -4462,10 +4535,26 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         },
         getActiveOrigin: (ctx?: unknown) => activeCallbackOrigin ?? verifiedOriginFromContext(ctx as ExtensionContext | undefined),
     };
-    pi.registerTool(subagentListTool(Type, toolSession));
+    const localSession = { getActiveOrigin: toolSession.getActiveOrigin };
+    function scopedTool(remote: ReturnType<typeof subagentResultTool>, local: typeof remote) {
+        return { ...remote, async execute(...args: Parameters<typeof remote.execute>) {
+            const p = args[1] as {id?: string; source?: "managed" | "direct"; disposition?: unknown; operation_id?: unknown};
+            const source = remote.name === "subagent_list" ? p?.source : undefined;
+            if (source !== undefined && source !== "managed" && source !== "direct") throw new Error("List source must be managed or direct.");
+            const isLocal = p?.id ? foreground.runs.has(p.id) : !managed && (source ? source === "direct"
+                : directSelected() || (executionMode() === "auto" && lastAutoBackend === "direct"));
+            if (isLocal) {
+                if (p?.disposition !== undefined || p?.operation_id !== undefined) throw new Error("Durable assignment outcomes require Managed execution.");
+                return foreground.run(() => local.execute(...args));
+            }
+            if (directSelected() && p?.id && (!/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(p.id) || !readMeta(p.id)?.management)) throw new Error("Unknown Direct run in this foreground session.");
+            return remote.execute(...args);
+        } };
+    }
+    pi.registerTool(scopedTool(subagentListTool(Type, toolSession), subagentListTool(Type, localSession)));
     pi.registerTool(subagentSettingsTool(Type, effectiveSettings));
-    pi.registerTool(subagentOutputTool(Type, toolSession));
-    const acceptanceResultTool = subagentResultTool(Type, toolSession);
+    pi.registerTool(scopedTool(subagentOutputTool(Type, toolSession), subagentOutputTool(Type, localSession)));
+    const acceptanceResultTool = scopedTool(subagentResultTool(Type, toolSession), subagentResultTool(Type, localSession));
     pi.registerTool(acceptanceResultTool);
     publishAcceptanceHooks(acceptanceResultTool);
     const acceptanceStopTool = subagentStopTool(Type, { onStopped: (id) => {
@@ -4475,13 +4564,20 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         // completion callback even when the caller is the one who asked (#624).
         enqueueCompletionCallback(pi, id);
     } });
-    acceptanceStopToolRef = acceptanceStopTool;
     // A parked attempt may have exited, but its automatic resume is still armed.
     // Explicit stop must confirm durable cancellation, not just stop a process.
     const acceptanceStopToolWithParked = {
         ...acceptanceStopTool,
         async execute(toolCallId: string, params: unknown, signal?: AbortSignal, onUpdate?: unknown, ctx?: unknown) {
             const target = (params as { id?: unknown } | undefined)?.id;
+            if (typeof target === "string" && foreground.runs.has(target)) {
+                const result = await foreground.run(() => acceptanceStopTool.execute(toolCallId, params as never, signal as never, onUpdate as never, ctx as never));
+                await foreground.settled(target);
+                return result;
+            }
+            if (directSelected() && (typeof target !== "string" || !/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(target) || !readMeta(target)?.management)) {
+                throw new Error("Unknown Direct run in this foreground session.");
+            }
             try {
                 if (typeof target === "string" && await cancelParkedForUi?.(target, "cancelled by subagent_stop; the automatic resume is cancelled")) {
                     renderWidget();
@@ -4501,10 +4597,13 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
             ) => Promise<unknown>)(toolCallId, params, signal, onUpdate, ctx) as Promise<never>;
         },
     };
-    pi.registerTool(acceptanceStopToolWithParked as typeof acceptanceStopTool);
+    acceptanceStopToolRef = acceptanceStopToolWithParked as typeof acceptanceStopTool;
+    pi.registerTool(acceptanceStopToolRef);
     publishAcceptanceHooks();
 
     const agentOperations = createAgentOperations({
+        get sharedCatalog() { return !directSelected(); },
+        get allowLocalDiscovery() { return !managed && executionMode() === "auto"; },
         projectConfigDirName,
         sessionSettings: agentSessionSettings,
         readSkillDefaults,
@@ -4534,50 +4633,71 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         },
         enrich: createLaunchEnricher(pi),
     });
+    const settingsHandlers = (ctx: ExtensionCommandContext): SubagentSettingsHandlers => ({
+        get: () => {
+            const settings = effectiveSettings();
+            const skills = activeSkills();
+            const timing = timingState();
+            return {
+                mode: settings.delegationMode, executionMode: executionMode(), maxConcurrent: settings.maxConcurrent,
+                gitWorkspace: activeWorkspace(),
+                maxMinutes: timing.maxMinutes,
+                modeSource: settings.sources.delegationMode,
+                capSource: settings.sources.maxConcurrent,
+                defaultMode: normalizeDelegationMode(loadConfig().delegationMode),
+                defaultCap: normalizeConcurrencyCap(loadConfig().maxConcurrent),
+                toolWaitMinutes: settings.toolWaitMinutes, stuckMinutes: settings.stuckMinutes,
+                toolWaitSource: settings.timingSources.toolWaitMinutes,
+                stuckSource: settings.timingSources.stuckMinutes,
+                defaultToolWaitMinutes: timing.defaultToolWaitMinutes,
+                defaultStuckMinutes: timing.defaultStuckMinutes,
+                ...(settings.timingError ? { timingError: settings.timingError } : {}),
+                skillsMode: skills.mode, skillsPaths: skills.paths, skillsSource: skills.source,
+                skillsError: skills.error,
+            };
+        },
+        changeExecutionMode: writeExecutionMode, changeMode, changeWorkspace, changeCap, changeTiming, changeSkills, save: saveSettings, reset: resetSettings,
+        discoverSkills: () => discoveredSkillsFromContext(ctx),
+        settingsChanged: () => refreshBackgroundWorkNavigator(ctx),
+    });
     const openSettings = async (ctx: ExtensionCommandContext): Promise<void> => {
         if (ctx.mode === "tui" && ctx.hasUI && typeof ctx.ui.custom === "function") {
-            const next = await ctx.ui.custom<"agents" | undefined>((tui, theme, _kb, done) => createSubagentSettingsPage(theme, {
-                get: () => {
-                    const settings = effectiveSettings();
-                    const skills = activeSkills();
-                    const timing = timingState();
-                    return {
-                        mode: settings.delegationMode, maxConcurrent: settings.maxConcurrent,
-                        gitWorkspace: activeWorkspace(),
-                        maxMinutes: timing.maxMinutes,
-                        modeSource: settings.sources.delegationMode,
-                        capSource: settings.sources.maxConcurrent,
-                        defaultMode: normalizeDelegationMode(loadConfig().delegationMode),
-                        defaultCap: normalizeConcurrencyCap(loadConfig().maxConcurrent),
-                        toolWaitMinutes: settings.toolWaitMinutes, stuckMinutes: settings.stuckMinutes,
-                        toolWaitSource: settings.timingSources.toolWaitMinutes,
-                        stuckSource: settings.timingSources.stuckMinutes,
-                        defaultToolWaitMinutes: timing.defaultToolWaitMinutes,
-                        defaultStuckMinutes: timing.defaultStuckMinutes,
-                        ...(settings.timingError ? { timingError: settings.timingError } : {}),
-                        skillsMode: skills.mode, skillsPaths: skills.paths, skillsSource: skills.source,
-                        skillsError: skills.error,
-                    };
-                },
-                changeMode, changeWorkspace, changeCap, changeTiming, changeSkills, save: saveSettings, reset: resetSettings,
-                discoverSkills: () => discoveredSkillsFromContext(ctx),
-                // Close this page first; the catalog opens after ui.custom resolves.
-                openAgents: () => done("agents"),
-            }, () => { refreshBackgroundWorkNavigator(ctx); tui.requestRender(); }, () => done(undefined)));
-            if (next === "agents") await agentOperations.openCatalog(ctx);
+            const showSettings = (selected?: "agents") => ctx.ui.custom<"agents" | undefined>((tui, theme, _kb, done) => createSubagentSettingsPage(theme, {
+                ...settingsHandlers(ctx), openAgents: () => done("agents"),
+            }, () => tui.requestRender(), () => done(undefined), () => settingsHeight(tui.terminal?.rows ?? 30), selected));
+            let next = await showSettings();
+            while (next === "agents") {
+                await agentOperations.openCatalog(ctx);
+                next = await showSettings(next);
+            }
         } else {
             const skills = activeSkills();
             const skillChoice = skills.mode === "inherit" ? "discovery"
                 : skills.mode === "none" ? "no skills" : `${skills.paths.length} selected skills`;
             const timing = timingState();
-            ctx.ui.notify(`Delegation mode: ${activeDelegationMode()}. Concurrent subagents: ${activeConcurrencyCap()}. ` +
+            ctx.ui.notify(`Delegation mode: ${activeDelegationMode()}. Concurrent subagents: ${activeConcurrencyCap()}. Execution: ${executionMode()} (/subagents execution managed|direct|auto). ` +
                 `Run timeout: ${timing.maxMinutes ? timing.maxMinutes + " minutes" : "24 hours"}. Tool-wait alert: ${timing.toolWaitMinutes} min. ` +
                 `No-progress alert: ${timing.stuckMinutes} min. Skills: ${skillChoice}. ` +
                 `Use /subagents mode <mode>, cap <number>, tool-wait <minutes>, stuck <minutes>, or settings; /subagents save persists them.`, "info");
         }
     };
-    const contribution = { id: "subagents", label: "Subagents", command: "/subagents settings", open: openSettings };
-    const agentsContribution = { id: "agents", label: "Agents", command: "/agents", open: agentOperations.openCatalog };
+    const contribution = {
+        id: "subagents", label: "Subagents", command: "/subagents settings", open: openSettings,
+        createPane(ctx: ExtensionCommandContext, options: PaneOptions) {
+            return createSubagentSettingsPage(options.theme, settingsHandlers(ctx), options.requestRender,
+                options.back, options.height, undefined, options);
+        },
+    };
+    const agentsContribution = { id: "agents", label: "Agents", command: "/harness-settings agents", open: agentOperations.openCatalog };
+    const unsubscribeConsoleCatalog = pi.events?.on?.("harness-console:read-catalog", (payload: unknown) => {
+        const request = payload as { ctx: ExtensionContext; personal: boolean; reply(value: Promise<unknown>): void };
+        if (!request?.ctx || typeof request.reply !== "function") return;
+        request.reply((async () => {
+            const host = catalogHostFrom(request.ctx);
+            if (request.personal) host.projectTrusted = false;
+            return readConsoleCatalog(host, directSelected());
+        })());
+    });
     const registerSettings = () => {
         pi.events?.emit("harness-settings:register", contribution);
         pi.events?.emit("harness-settings:register", agentsContribution);
@@ -4649,7 +4769,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
                 if (tokens.length === 1 && tokens[0] === "save") {
                     const skills = activeSkills();
                     if (skills.mode === "explicit" && skills.paths.length === 0) {
-                        ctx.ui.notify("Add at least one skill path, or choose No skill catalog to load none.", "warning");
+                        ctx.ui.notify("Add at least one skill path, or choose Load no skills.", "warning");
                         return;
                     }
                     const skillChoice = skills.mode === "inherit" ? "skill discovery"
@@ -4667,6 +4787,9 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
                 } else if (tokens.length === 1 && tokens[0] === "reset") {
                     resetSettings();
                     ctx.ui.notify("Session subagent settings reset to saved defaults.", "info");
+                } else if (tokens.length === 2 && tokens[0] === "execution" && isExecutionMode(requested)) {
+                    writeExecutionMode(requested);
+                    ctx.ui.notify(`New subagents use ${requested} execution.`, "info");
                 } else if (tokens.length === 2 && tokens[0] === "mode" && isDelegationMode(requested)) {
                     changeMode(requested);
                     ctx.ui.notify(`Delegation mode: ${activeDelegationMode()} (current session).`, "info");
@@ -4734,7 +4857,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
 
     pi.on("model_select", async (_event, ctx) => {
         // The selected model is already on ctx. Inspection between this event
-        // and the next /agents call must not keep the previous foreground.
+        // and the next /harness-settings agents call must not keep the previous foreground.
         try { noteCatalogHost(catalogHostFrom(ctx)); } catch { /* navigator still redraws */ }
         refreshBackgroundWorkNavigator(ctx);
     });
@@ -4770,12 +4893,25 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         offFirstAssignment?.();
         offFirstAssignment = undefined;
     };
+    function bindManagedObservation(ctx: ExtensionContext) {
+        if (hasWorkObservationContext() || !activeCallbackOrigin) return;
+        configureWorkObservation(PiCodingAgent.getAgentDir(), activeCallbackOrigin, () => {
+            refreshBackgroundWorkNavigator(ctx);
+            observeRecipientNotifications(pi);
+        });
+        outcomeTicker ??= setInterval(() => recoverAssignmentOutcomes(pi), 1000);
+        outcomeTicker.unref();
+    }
     pi.on("session_start", async (event, ctx) => {
         // A session begins in this process again (reload, restart, or a session
         // switch), so the previous session's teardown no longer applies: the
         // replacing session owns this instance's supervision loops (#625).
         sessionTornDown = false;
         pendingNavigatorDismissals.clear();
+        await foreground.close();
+        foreground = new DirectOwner();
+        lastAutoBackend = "managed";
+        directNavigatorOwner = managed ? undefined : foreground;
         outcomeHost = createOutcomeHost();
         setCallbackBatchContext(pi, ctx);
         agentSessionSettings.restore(ctx);
@@ -4789,21 +4925,20 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         pendingRecipientRecovery.clear();
         observedRecipientRows.clear();
         cancelDeferredObservation();
-        if (!managed && activeCallbackOrigin) {
-            configureWorkObservation(PiCodingAgent.getAgentDir(), activeCallbackOrigin, () => {
-                refreshBackgroundWorkNavigator(ctx);
-                observeRecipientNotifications(pi);
-            });
-            if (!event?.reason) {
-                // Older hosts use completion of their untyped start callback as the readiness signal.
-                await activateWorkObservation();
-            } else if (shouldRestoreWorkObservation(event, ctx.sessionManager)) {
+        stopWorkObservation();
+        if (outcomeTicker) clearInterval(outcomeTicker);
+        outcomeTicker = undefined;
+        if (!managed && activeCallbackOrigin && (!directSelected() || listMetasForOrigin(activeCallbackOrigin)
+            .some(meta => meta.management && (meta.status === "running" || meta.completionCallbackPendingAt && !meta.completionCallbackSentAt)))) {
+            bindManagedObservation(ctx);
+            if (shouldRestoreWorkObservation(event, ctx.sessionManager)) {
                 restoreObservation = setImmediate(() => { void activateWorkObservation(); });
             } else {
+                restoreObservation = setImmediate(warmWorkRuntime);
                 // Another extension can assign work to this recipient before it calls a tool.
                 const origin = activeCallbackOrigin;
                 offFirstAssignment = onMetaChanged(meta => {
-                    if (!meta || !belongsToOrigin(meta, origin)) return;
+                    if (directStorage.getStore() || !meta || !belongsToOrigin(meta, origin)) return;
                     offFirstAssignment?.();
                     offFirstAssignment = undefined;
                     void activateWorkObservation();
@@ -4813,13 +4948,6 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         if (!managed) {
             recoverCompletionCallbacks(pi);
             observeRecipientNotifications(pi);
-        }
-        // Admission can defer before batcher enqueue, even after the last child
-        // exits. Keep reconciliation independent of the live-run health ticker.
-        if (outcomeTicker) clearInterval(outcomeTicker);
-        if (!managed) {
-            outcomeTicker = setInterval(() => recoverAssignmentOutcomes(pi), 1000);
-            outcomeTicker.unref?.();
         }
         // Reload / session switch hardening (#48):
         // - Drop any leftover overlay timers/confirm state from a prior session
@@ -4874,6 +5002,8 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
 
     // Tear down the timer and clear the widget when the session ends.
     pi.on("session_shutdown", async (event, ctx) => {
+        directNavigatorOwner = undefined;
+        await foreground.close();
         closeCatalogHost();
         cancelDeferredObservation();
         stopWorkObservation();
@@ -4884,6 +5014,7 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         closeOutcomeHost(outcomeHost);
         if (typeof unsubscribeOutcomeWorkflow === "function") unsubscribeOutcomeWorkflow();
         if (typeof unsubscribeToolLoading === "function") unsubscribeToolLoading();
+        if (typeof unsubscribeConsoleCatalog === "function") unsubscribeConsoleCatalog();
         if (typeof unsubscribeSettingsRequest === "function") unsubscribeSettingsRequest();
         // #625: subagent children are detached process groups that outlive this
         // foreground session. A controlled reload or quit must not destroy
@@ -4936,3 +5067,5 @@ export default function (pi: ExtensionAPI, managed?: import("./managed-launch-po
         try { ctx.ui.setWidget("subagents", WIDGET_CLEAR); } catch { /* ignore */ }
     });
 }
+
+export default withHarnessCommands(installSubagents);

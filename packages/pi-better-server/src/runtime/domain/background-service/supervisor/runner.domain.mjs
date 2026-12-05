@@ -37,6 +37,7 @@ import { fileURLToPath } from "node:url";
 import { watchOutcomeFingerprint } from "../watch-fingerprint.domain.mjs";
 import { evaluateCondition, validateCondition } from "../conditions.domain.mjs";
 import { completeUtf8Length, stopProcessGroup, utf8PrefixLength } from "../process.domain.mjs";
+import { ownWindowsWorkerTree } from "../shared-windows-native.mjs";
 import { readProcessStartToken } from "../process-identity.domain.mjs";
 import { processGroupAlive } from "./identity.domain.mjs";
 import { appendEvent, appendStreamBytes, claimLaunch, ensureSupervisorTaskDir, readLaunchRecord, readStopRequest, writeCommandRecord, writeTerminalRecord, writeTextAtomic, } from "./store.domain.mjs";
@@ -202,11 +203,14 @@ function runChild(ctx, plan) {
         const startedAt = Date.now();
         let child;
         try {
-            child = spawn(plan.argv[0], plan.argv.slice(1), {
+            const job = process.platform === "win32";
+            const executable = job ? process.execPath : plan.argv[0];
+            const args = job ? [fileURLToPath(import.meta.url), "--windows-command", ...plan.argv] : plan.argv.slice(1);
+            child = spawn(executable, args, {
                 cwd: plan.cwd,
                 env: process.env,
                 detached: true,
-                stdio: ["ignore", "pipe", "pipe"],
+                stdio: job ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
                 windowsHide: process.platform === "win32",
             });
         }
@@ -323,8 +327,10 @@ function runChild(ctx, plan) {
             if (settled || cleanup !== "pending")
                 return;
             if (process.platform === "win32") {
-                // `taskkill /T /F` removes the tree; there is no group identity to poll.
-                cleanup = "taskkill";
+                // The wrapper owns the sole job handle. Its exit closes the job and stops the tree.
+                if (!exited)
+                    return;
+                cleanup = identityUnproven ? "unproven" : "empty";
                 tryPublish();
                 return;
             }
@@ -364,8 +370,11 @@ function runChild(ctx, plan) {
                 return;
             termination = { reason, kind, startedAt: Date.now() };
             cleanup = "pending";
-            signalDirect("SIGTERM");
-            signalGroup("SIGTERM");
+            const direct = signalDirect("SIGTERM");
+            if (process.platform === "win32")
+                identityUnproven = !direct;
+            else
+                signalGroup("SIGTERM");
             // Watch for an early, cooperative exit from the first millisecond; the
             // group is only reported empty once it truly is.
             pollGroupUntilEmpty();
@@ -390,8 +399,6 @@ function runChild(ctx, plan) {
                 }
                 tryPublish();
             });
-            if (process.platform === "win32")
-                cleanup = "taskkill";
         };
         const tryPublish = () => {
             if (settled)
@@ -440,6 +447,11 @@ function runChild(ctx, plan) {
             else
                 captureChunk(stderrCapture, buffer, plan.maxBytes);
         });
+        child.on("message", message => {
+            const result = message;
+            if (typeof result?.windowsSpawnError === "string")
+                spawnError = result.windowsSpawnError;
+        });
         child.on("error", (error) => {
             spawnError = error.message;
             if (plan.mode !== "stream") {
@@ -456,6 +468,8 @@ function runChild(ctx, plan) {
             exited = true;
             exitCode = code;
             exitSignal = signal;
+            if (process.platform === "win32" && cleanup === "pending")
+                pollGroupUntilEmpty();
             // `close` waits for the pipes; a surviving grandchild can hold them past the exit.
             arm(PIPE_CLOSE_GRACE_MS, () => {
                 captureClosed = true;
@@ -911,7 +925,22 @@ function invokedAsEntrypoint() {
     };
     return resolveReal(invoked) === resolveReal(fileURLToPath(import.meta.url));
 }
-if (invokedAsEntrypoint()) {
+if (invokedAsEntrypoint() && process.platform === "win32" && process.argv[2] === "--windows-command") {
+    try {
+        ownWindowsWorkerTree();
+        const child = spawn(process.argv[3], process.argv.slice(4), { stdio: "inherit", windowsHide: true });
+        child.on("error", error => {
+            process.send?.({ windowsSpawnError: error.message });
+            process.exitCode = 1;
+        });
+        child.on("exit", code => { process.exitCode = code ?? 1; });
+    }
+    catch (error) {
+        process.send?.({ windowsSpawnError: String(error) });
+        process.exitCode = 1;
+    }
+}
+else if (invokedAsEntrypoint()) {
     // The runner's exit code reports runner health, not the command verdict: a
     // recorded failure still exits 0 because the evidence was durably written.
     process.exitCode = main();

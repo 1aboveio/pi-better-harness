@@ -11,7 +11,11 @@ Use `pi-better-subagents` when you want Pi to launch independent agent work with
 Run `pi-subagents-runtime-status` to ensure the manifest-pinned local server and
 print its canonical agent root, build, Node version, instance and capabilities as JSON.
 This command does not create a hosted Pi session or require Harness.
-The first use installs a verified private Node 24 and locked server dependencies.
+The package pins its `pi-better-server` dependency and verifies the shared runtime archive against its own manifest.
+When Pi starts a foreground session, Subagents connects to the server in the background.
+On a cold start, a worker verifies the archive and installs the private Node 24 runtime and locked server dependencies.
+Pi can accept input during startup. A task requested before the server is ready waits for that same startup.
+A fresh session subscribes to task updates when a tool, assignment or Navigator needs them.
 Set `PI_OFFLINE=1` to require the cached runtime without downloads.
 `PI_CODING_AGENT_DIR` selects the agent root; `PI_SERVER_DIR` selects the initial
 transport directory. Later calls for the same canonical root reuse the registered
@@ -90,7 +94,7 @@ pi -e npm:pi-better-subagents
 
 Sandboxing starts Off for fresh settings, including standalone subagents without published settings. Explicit saved profiles and session choices remain unchanged. Set `sandbox:true` for a confined launch; `sandbox:false` cannot bypass a human-enabled Subagents profile.
 
-Linux confinement requires a usable `bubblewrap` backend and Pi SDK 0.82.1 or newer. `/sandbox` controls the independent Subagents profile, which each launch freezes. Pi handles its own startup, authentication, and provider connection; task tools obey the selected file, command, and network permissions. Outside project defaults to Write: tasks write across home and temp but can remove files outside the workspace only in temp, hidden home directories, and worktree folders (Linux keeps ordinary home folders read-only instead). Confined children admit `read`, `write`, `edit`, and policy-permitted `bash` or guarded `run_application`, the guarded `apply_patch` (Codex patches that follow the file rules), and the selected extension tools with verified providers (defaults include `web_fetch` and `web_search`), which run outside the file rules. Other requested tools are reported as unavailable, with the reason. For direct applications without shell scripts, set Subagents → Sandbox On, Run applications On, Shell scripts Off, and Command time limit to 10 min in `/sandbox`, then press Ctrl+S. This is an explicit choice, not the default. New launches capture the policy; running children keep theirs. See [usage notes](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#write-sandbox) for the runtime boundary and supported configurations.
+Linux confinement requires a usable `bubblewrap` backend and Pi SDK 0.82.1 or newer. `/harness-settings sandbox` controls the independent Subagents profile, which each launch freezes. Pi handles its own startup, authentication, and provider connection; task tools obey the selected file, command, and network permissions. Outside project defaults to Write: tasks write across home and temp but can remove files outside the workspace only in temp, hidden home directories, and worktree folders (Linux keeps ordinary home folders read-only instead). Confined children admit `read`, `write`, `edit`, and policy-permitted `bash` or guarded `run_application`, the guarded `apply_patch` (Codex patches that follow the file rules), and the selected extension tools with verified providers (defaults include `web_fetch` and `web_search`), which run outside the file rules. Other requested tools are reported as unavailable, with the reason. For direct applications without shell scripts, set Subagents → Sandbox On, Run applications On, Shell scripts Off, and Command time limit to 10 min in `/harness-settings sandbox`, then press Ctrl+S. This is an explicit choice, not the default. New launches capture the policy; running children keep theirs. See [usage notes](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#write-sandbox) for the runtime boundary and supported configurations.
 
 ## Delegation Modes
 
@@ -99,16 +103,17 @@ The user config sets `delegationMode` to `manual`, `adaptive` (default), or
 for delegation mode, the concurrent-subagent cap (default 6), and Git workspace
 (Clone or Worktree). Run timeout supports a duration or **24 hours**. The
 tool-wait alert (default 5 minutes) and no-progress alert (default 10 minutes)
-have separate intervals. Enter `0` to turn an alert off. Skill exposure cycles between Discover automatically and No skill
-catalog. The Selected skills row opens the same searchable checkbox picker used
-by `/agents`: it lists loaded skills by name and description, Space toggles one,
+have separate intervals. Enter `0` to turn an alert off. Open **Skill exposure** to choose
+**Load all skills**, **Load no skills**, or **Load selected skills only**. The
+last option opens the same picker as the **Selected skills** row and `/harness-settings agents`.
+It lists loaded skills by name and description. Space toggles one,
 Enter applies, and typing filters without dropping checked items. Saved paths
-missing from discovery stay visible as unavailable and survive apply. Zero
-checked applies No skill catalog, not discovery. Manual Add skill path remains
+missing from discovery stay visible as unavailable and survive apply. Applying an empty selection
+switches to **Load no skills**. Manual Add skill path remains
 available. The Skill exposure row shows where the current skill setting comes from. The session choice controls the next launch before Ctrl+S, and
 edits persist across reloads. Ctrl+S saves delegation, workspace, timing, and skill
 settings as defaults, and Reset to defaults clears session overrides, including
-the skill list. Agents opens the same catalog as `/agents`; a definition that inherits
+the skill list. Agents opens the same catalog as `/harness-settings agents`; a definition that inherits
 skill exposure shows whether the live value comes from this session, saved
 config, or discovery, and an invalid draft is marked invalid rather than shown
 as discovery. `/subagents mode manual|adaptive|coordinator`,
@@ -172,6 +177,7 @@ Use this package for independent coding, review, research, or verification work 
 |-------------|---------|
 | Pi | Required for worker execution through this extension; not for standalone catalog planning |
 | Install method | `pi install npm:pi-better-subagents` |
+| Managed subagent execution | macOS and Linux on x64 or arm64. Windows x64 support starts with Subagents 0.41.9 for tasks that can run without kernel sandboxing. [Windows Server 2022 acceptance (#917)](https://github.com/1aboveio/pi-better-harness/issues/917) |
 | macOS sandboxing | Supported when enabled |
 | Linux sandboxing | Requires usable `bubblewrap` when enabled |
 | Development runtime | Node.js 22+ |
@@ -201,3 +207,31 @@ reason. See the [projection contract](https://github.com/1aboveio/pi-better-harn
 - Repository: https://github.com/1aboveio/pi-better-harness
 - Detailed notes: https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md
 - License: https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE
+
+### Select an execution mode
+
+Open `/harness-settings` and go to **Agents → Delegation → Execution mode**.
+Press Enter or Space to cycle through `managed`, `direct` and `auto`.
+The default, `auto`, tries the managed runtime for each launch. If the runtime
+is unavailable before submission, eligible tasks run directly in the foreground.
+The launch receipt reports the fallback. Permission refusals, cancellation and
+missing receipts after submission never trigger another launch. Workflow
+assignments, nested delegation and saved-session continuation require managed execution.
+The menu saves your choice immediately in `piBetterHarness.subagents.executionMode`
+and applies it to new launches. Managed work
+keeps its original owner and can still be inspected by run ID. In auto mode,
+`subagent_list` shows the backend used by the last launch; pass `source: "managed"`
+or `source: "direct"` to list runs from a specific backend.
+
+Direct runs use the foreground's Pi installation, role catalog, model and
+tool settings, preflight checks and sandbox permissions. Use `agents_catalog`,
+`subagent_spawn`, `subagent_spawn_batch`, `subagent_list`, `subagent_output`,
+`subagent_result` and `subagent_stop` in the launching session. A launch
+receipt identifies an attempt. Its exit and output determine its result.
+Leave the foreground open for asynchronous work and completion callbacks.
+Reloading, switching sessions and quitting stop Direct workers. Direct
+execution requires private temporary storage. A forced exit can leave private
+files in the OS temporary directory. Managed execution is required for saved
+conversation continuation, worker waits, durable workflow outcomes and
+cross-session supervision. Managed admission failures never change the mode.
+

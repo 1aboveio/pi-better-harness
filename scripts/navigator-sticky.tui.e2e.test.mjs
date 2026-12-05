@@ -120,7 +120,13 @@ test("real TUI: Pin work panels pins the shared host, moves it into chat when Of
   };
   const openHub = () => {
     command("/harness-settings");
-    wait((pane) => pane.includes("Harness settings") && pane.includes("Completion delivery"), "the harness settings hub");
+    let pane = wait((pane) => pane.includes("Harness settings") && selectedRow(pane), "the harness settings hub");
+    for (let tab = 0; tab < 8 && !pane.includes("Pin work panels"); tab++) {
+      const previous = selectedRow(pane);
+      key("Right");
+      pane = wait((next) => selectedRow(next) !== previous, "the settings tab to change");
+    }
+    assert.ok(pane.includes("Pin work panels"), "Display contains the pinning control");
   };
   const closeHub = () => {
     key("Escape");

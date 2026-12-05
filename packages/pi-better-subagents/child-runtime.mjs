@@ -3,11 +3,12 @@
  */
 import { spawn } from 'node:child_process';
 import { accessSync, constants, statSync } from 'node:fs';
-import { delimiter, resolve } from 'node:path';
+import { delimiter, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import './child-preflight.mjs';
 
 try {
+  if (process.platform === "win32") (await import("./shared-windows-native.mjs")).ownWindowsWorkerTree();
   const [binary, ...args] = process.argv.slice(2);
   const launcherArgs = ['--extension', fileURLToPath(new URL('./child-preflight.mjs', import.meta.url)), ...args];
   if (process.platform !== 'win32' && typeof process.execve === 'function') {
@@ -27,8 +28,10 @@ try {
   }
   // Older Node/platforms retain supervision and signal forwarding. Stay in the
   // bootstrap's process group so group termination reaches all descendants.
-  const child = spawn(binary, launcherArgs, {
-    stdio: 'inherit', env: process.env, detached: false,
+  // Windows cannot execute npm's shell shims or a JS bin directly.
+  const nodeCli = process.platform === 'win32' && /^\.[cm]?js$/i.test(extname(binary));
+  const child = spawn(nodeCli ? process.execPath : binary, nodeCli ? [binary, ...launcherArgs] : launcherArgs, {
+    stdio: 'inherit', env: process.env, detached: false, windowsHide: true,
   });
   const forwards = new Map(['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'].map(signal => {
     const forward = () => child.kill(signal);

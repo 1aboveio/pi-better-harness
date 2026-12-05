@@ -17,10 +17,12 @@ When a worker parks on a Background task, the Background policy determines when 
 
 | Subject | Decision and scope |
 | --- | --- |
+| Windows sandbox | [Harness 0035 · Confined tools in WSL 2](0035-windows-sandbox-wsl.md) records the selected backend, required permissions and Windows Server feasibility evidence. [0034 · Native restricted-token spike](0034-windows-sandbox-native-spike.md) records the earlier pipe limitation. |
 | Remote commands | [Harness 0001 · Synchronous SSH commands](0001-pi-better-ssh-sync-remote-bash.md) and [0002 · Shared SSH protocol](0002-ssh-core-shared-package.md) define the separate command and durable-job entry points and their common transport. |
 | Failure evidence | [Harness 0006 · Failure observations](0006-shared-failure-observations.md) defines incidents, dispositions and recovery evidence. [0012 · Permission reports](0012-actionable-permission-blockers.md) defines how an agent reports a failed operation. Its amendment removed automatic Goal holds. |
 | Settings | [Harness 0013 · Settings contributions](0013-harness-settings-and-next-prompt-suggestions.md) defines package-owned controls and records the deferral of prompt suggestions. [0014 · Global defaults](0014-global-harness-defaults.md) governs persistence. |
 | Execution and prompts | [Harness 0016 · Concurrency](0016-unified-execution-concurrency.md) defines shared scheduling guidance. [0021 · Prompt prefix](0021-prompt-prefix-stays-cached.md) defines how guidance can change within a conversation. |
+| Prompt authoring and replay | [Harness 0033 · Modular prompts and replay](0033-modular-prompts-and-replay.md) covers modular instructions, prompt management in the Pi TUI and local Web interface, revision activation and isolated replay and evaluation. |
 | Goal and Todo storage | [Harness 0018 · Outcome, Todo and the Goal bridge](0018-harness-outcome-todo.md) defines record ownership, branch restoration and the durable work ledger. |
 | Assignment coordination | [Harness 0020 · Observed waits](0020-observed-waits-retain-an-owner.md) defines wait ownership, fenced resumption, repair and the terminal transaction. [0022 · Assignment progress](0022-assignment-progress-projection.md) defines completion evidence and how consumers read the outcome. |
 | Runtime performance | [Harness 0032 · Plugin and runtime performance design](0032-runtime-performance-design.md) defines who owns repeated work, when to refresh shared data and how to bound recovery. |

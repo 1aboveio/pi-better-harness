@@ -369,20 +369,109 @@ const BACK_TO_MAIN = "← main (Esc)";
 const BACK_TARGET = "back-to-main";
 function highlightPointerTarget(theme, line, width) {
     const colors = theme;
-    return colors?.bg?.("selectedBg", line + " ".repeat(Math.max(0, width - piVisibleWidth(line))))
-        ?? themeFgFromTheme(theme)("accent", line);
+    const padded = line + " ".repeat(Math.max(0, width - piVisibleWidth(line)));
+    const shaded = colors?.bg?.("selectedBg", padded);
+    // Pi's terminal theme can map the selected background to the default background.
+    if (shaded && !shaded.startsWith("\x1b[49m"))
+        return shaded;
+    return colors?.inverse?.(padded) ?? themeFgFromTheme(theme)("accent", padded);
 }
-function createPointerNavigation(targetAt, activate) {
+const VIEW_TARGET = "navigator-layout";
+function switchNavigatorView() {
+    try {
+        setNavigatorView(getNavigatorView() === "tree" ? "flatten" : "tree");
+    }
+    catch (error) {
+        state().uiCtx?.ui.notify(`Navigator layout: ${error instanceof Error ? error.message : String(error)}`, "error");
+    }
+    return true;
+}
+function viewSwitch(width, theme, hovered = false) {
+    const tree = getNavigatorView() === "tree";
+    const fg = themeFgFromTheme(theme);
+    const label = width >= 18
+        ? fg(tree ? "dim" : "accent", tree ? "Flat" : "[Flat]") + fg("dim", " / ") + fg(tree ? "accent" : "dim", tree ? "[Tree]" : "Tree")
+        : fg("accent", tree ? "Tree" : "Flat");
+    const size = piVisibleWidth(label);
+    const text = hovered ? highlightPointerTarget(theme, label, size) : label;
+    return { start: width - size, text };
+}
+function renderViewSwitch(line, width, theme, hovered) {
+    const control = viewSwitch(width, theme, hovered);
+    if (control.start < 0)
+        return line;
+    const left = control.start > 1 ? piTruncateToWidth(line, control.start - 1) : "";
+    return left + " ".repeat(Math.max(0, control.start - piVisibleWidth(left))) + control.text;
+}
+// Fullscreen Pi sends a move only to its destination component. Observe the
+// viewport dispatch while a Navigator target is highlighted to detect an exit.
+const HOVER_WATCH = Symbol.for("pi-better-harness.navigator.hover-watch");
+function watchPointerExit(host, leave) {
+    const existing = host[HOVER_WATCH];
+    if (existing) {
+        existing.leave = leave;
+        return;
+    }
+    const dispatch = host.handleViewportInput;
+    if (!dispatch)
+        return;
+    const watch = {
+        leave: leave,
+        stop() {
+            if (host.handleViewportInput !== observe || watch.leave)
+                return;
+            host.handleViewportInput = dispatch;
+            delete host[HOVER_WATCH];
+        },
+    };
+    function observe(data) {
+        const previous = watch.leave;
+        if (!previous || !data.startsWith("\x1b[<35;") && data !== "\x1b[O")
+            return dispatch.call(this, data);
+        watch.leave = undefined;
+        try {
+            return dispatch.call(this, data);
+        }
+        finally {
+            // The destination reclaims the watch in handleMouse if still hovered.
+            if (watch.leave !== previous)
+                previous();
+            watch.stop();
+        }
+    }
+    host[HOVER_WATCH] = watch;
+    host.handleViewportInput = observe;
+}
+function createPointerNavigation(host, targetAt, activate) {
     let hovered;
     let pressed;
+    function releaseHover() {
+        hovered = undefined;
+        const watch = host[HOVER_WATCH];
+        if (watch?.leave === leave) {
+            watch.leave = undefined;
+            watch.stop();
+        }
+    }
+    function leave() {
+        if (!hovered)
+            return;
+        releaseHover();
+        host.requestRender?.();
+    }
     return {
         get hovered() { return hovered; },
-        reset() { hovered = undefined; pressed = undefined; },
+        reset() { releaseHover(); pressed = undefined; },
         handleMouse(event) {
             if (event.type === "move" || event.type === "leave") {
                 const target = event.type === "leave" ? undefined : targetAt(event);
                 const changed = hovered !== target;
-                hovered = target;
+                if (target) {
+                    hovered = target;
+                    watchPointerExit(host, leave);
+                }
+                else
+                    releaseHover();
                 return changed || target ? { handled: true, render: changed } : undefined;
             }
             if (event.button !== "left" || event.shift || event.alt || event.ctrl) {
@@ -417,9 +506,13 @@ function createMainListWidget(tui, theme, deps, panelLayout = { availableRows: (
         if (!Number.isInteger(event.y) || event.y < 0 || event.y >= lineOwners.length)
             return undefined;
         const id = lineOwners[event.y];
+        if (id === VIEW_TARGET) {
+            const start = viewSwitch(lineWidth).start;
+            return start >= 0 && event.x >= start && event.x < lineWidth ? id : undefined;
+        }
         return id && state().mainListRows?.some((row) => row.navigatorId === id) ? id : undefined;
     };
-    const pointer = createPointerNavigation(rowAt, openNavigatorRow);
+    const pointer = createPointerNavigation(tui, rowAt, target => target === VIEW_TARGET ? switchNavigatorView() : openNavigatorRow(target));
     return {
         render(width) {
             const rows = state().mainListRows ?? [];
@@ -450,15 +543,18 @@ function createMainListWidget(tui, theme, deps, panelLayout = { availableRows: (
                 const count = Math.max(0, budget - 1);
                 const start = selected >= 0 ? Math.max(0, Math.min(selected - Math.floor(count / 2), rawLines.length - count)) : 2;
                 rawLines = rawLines.slice(start, start + count);
-                lineOwners = lineOwners.slice(start, start + count);
+                // The summary owns the layout switch in the clipped viewport.
+                lineOwners = lineOwners.slice(start, start + count).map(id => id === VIEW_TARGET ? undefined : id);
                 const visible = new Set(lineOwners.filter(Boolean));
                 if (budget > 0) {
                     const hidden = rows.length - visible.size;
                     rawLines.push(deps.truncate(hidden ? `   +${hidden} tasks` : `   ${rows.length} tasks`, renderWidth(width)));
-                    lineOwners.push(undefined);
+                    lineOwners.push(VIEW_TARGET);
                 }
             }
-            const lines = rawLines.map((line, index) => pointer.hovered && lineOwners[index] === pointer.hovered ? highlightPointerTarget(theme, line, lineWidth) : line);
+            const lines = rawLines.map((line, index) => lineOwners[index] === VIEW_TARGET
+                ? renderViewSwitch(line, lineWidth, theme, pointer.hovered === VIEW_TARGET)
+                : pointer.hovered && lineOwners[index] === pointer.hovered ? highlightPointerTarget(theme, line, lineWidth) : line);
             state().lastMainListLines = lines;
             return lines;
         },
@@ -652,7 +748,7 @@ function buildMainListLayout(rows, width, truncate, fg, options = {}) {
             push(formatMainListRow(row, options.focused === true && row.navigatorId === options.selectedId, fg, width), row.navigatorId);
         }
         push("");
-        push(shortcutsLine(options.focused === true, fg));
+        push(shortcutsLine(options.focused === true, fg), VIEW_TARGET);
         return { lines: lines.map(line => safeTruncate(line, width, truncate)), owners };
     }
     const grouped = new Map();
@@ -677,13 +773,13 @@ function buildMainListLayout(rows, width, truncate, fg, options = {}) {
         }
     }
     push("");
-    push(shortcutsLine(options.focused === true, fg));
+    push(shortcutsLine(options.focused === true, fg), VIEW_TARGET);
     return { lines: lines.map((line) => safeTruncate(line, width, truncate)), owners };
 }
 function shortcutsLine(focused, fg) {
     const selected = state().mainListRows?.find(row => row.navigatorId === state().mainListSelectedId);
     const keys = focused
-        ? `↑↓ switch · Enter detail${selected?.readOnly || selected?.parentRow ? "" : " · x stop"} · Esc unfocus`
+        ? `↑↓ switch · Enter detail${selected?.readOnly || selected?.parentRow ? "" : " · x stop"} · Esc unfocus · v layout`
         : "← work navigator";
     return dim(keys, fg);
 }
@@ -726,7 +822,7 @@ function statusIndicator(row, now = Date.now()) {
     void now;
     if (row.statusTone !== "running")
         return { glyph: statusGlyph(row), color: toneColor(row.statusTone, row.status) };
-    const glyph = row.treeDepth === 1 && row.providerId === "background-tasks" ? ">_" : RUNNING_DOT_GLYPH;
+    const glyph = row.treeDepth === 1 && row.providerId === "background-tasks" ? ">" : RUNNING_DOT_GLYPH;
     return { glyph, color: "accent" };
 }
 function mainListSignature(rows, options = {}) {
@@ -974,6 +1070,8 @@ function handleMainListInput(data, deps) {
         focusMainList();
         return true;
     }
+    if (data === "v")
+        return switchNavigatorView();
     if (deps.matchKey(data, "up")) {
         clearMainListCloseArm();
         if (moveMainListSelection(-1)) {
@@ -1167,9 +1265,22 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
     const initializedSections = new Set();
     let detailId = initialDetailId;
     const initialRow = initialRows.find((row) => row.navigatorId === detailId);
-    prepareDetail(detailId, { logTailLines: logTailRows });
-    let detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? (initialRow ? fallbackDetail(initialRow) : null);
-    applyDefaultExpandedSections(detail, expandedSections, initializedSections);
+    let stopObservation;
+    function observeDetail() {
+        stopObservation?.();
+        const { providerId, id } = splitRowKey(detailId);
+        stopObservation = state().providers.get(providerId)?.observeDetail?.(id, refreshDetail);
+    }
+    function refreshDetail() {
+        if (closed)
+            return;
+        prepareDetail(detailId, { logTailLines: logTailRows });
+        detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
+        applyDefaultExpandedSections(detail, expandedSections, initializedSections);
+        startDetailTimer();
+        requestRender();
+    }
+    let detail = initialRow ? fallbackDetail(initialRow) : null;
     {
         const idx = overlayState.rows.findIndex((row) => row.navigatorId === detailId);
         if (idx >= 0)
@@ -1182,18 +1293,24 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
     let transcriptComponent = null;
     let pointerTargets = [];
     let pointerWidth = 0;
-    const pointer = createPointerNavigation((event) => {
+    const pointer = createPointerNavigation(tui, (event) => {
         if (closed || !Number.isInteger(event.y) || !Number.isFinite(event.x) || event.x < 0 || event.x >= pointerWidth)
             return undefined;
         const target = pointerTargets[event.y];
         if (target === BACK_TARGET)
             return event.x >= 3 && event.x < 3 + visibleWidth(BACK_TO_MAIN) ? target : undefined;
-        return target && listRows().some((row) => row.navigatorId === target) ? target : undefined;
+        if (target === VIEW_TARGET) {
+            const start = viewSwitch(pointerWidth).start;
+            return start >= 0 && event.x >= start ? target : undefined;
+        }
+        return target && state().mainListRows?.some(row => row.navigatorId === target) ? target : undefined;
     }, (target) => {
         if (target === BACK_TARGET) {
             backToMain();
             return true;
         }
+        if (target === VIEW_TARGET)
+            return switchNavigatorView();
         refreshRows();
         const index = overlayState.rows.findIndex((row) => row.navigatorId === target);
         if (index < 0)
@@ -1257,7 +1374,10 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         if (!row)
             return;
         clearCloseArm();
-        detailId = row.navigatorId;
+        if (detailId !== row.navigatorId) {
+            detailId = row.navigatorId;
+            observeDetail();
+        }
         expandedSections.clear();
         initializedSections.clear();
         prepareDetail(detailId, { logTailLines: logTailRows });
@@ -1266,11 +1386,18 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         startDetailTimer();
         requestRender();
     }
+    observeDetail();
+    prepareDetail(detailId, { logTailLines: logTailRows });
+    detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
+    applyDefaultExpandedSections(detail, expandedSections, initializedSections);
     startDetailTimer();
     function close() {
         if (closed)
             return;
         closed = true;
+        pointer.reset();
+        stopObservation?.();
+        stopObservation = undefined;
         clearCloseArm();
         detailScheduler.dispose();
         try {
@@ -1394,6 +1521,8 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             pointerTargets = allTargets.slice(start);
             pointerWidth = renderWidth(width);
             return allLines.slice(start).map((line, index) => {
+                if (pointerTargets[index] === VIEW_TARGET)
+                    return renderViewSwitch(line, pointerWidth, theme, pointer.hovered === VIEW_TARGET);
                 if (!pointer.hovered || pointerTargets[index] !== pointer.hovered)
                     return line;
                 if (pointer.hovered === BACK_TARGET)
@@ -1407,6 +1536,11 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         handleInput(data) {
             if (closed)
                 return;
+            if (data === "v") {
+                switchNavigatorView();
+                requestRender();
+                return;
+            }
             if (data === "x" || data === "X" || deps.matchKey(data, "x") || deps.matchKey(data, "X")) {
                 handleCloseKey();
                 return;
@@ -1464,15 +1598,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             }
         },
         /** Observation arrival updates this row without resetting selection or folded sections. */
-        refreshDetail() {
-            if (closed)
-                return;
-            prepareDetail(detailId, { logTailLines: logTailRows });
-            detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
-            applyDefaultExpandedSections(detail, expandedSections, initializedSections);
-            startDetailTimer();
-            requestRender();
-        },
+        refreshDetail,
         /** Show another row's detail in this overlay (the main list moved while it was unfocused). */
         showDetail(navigatorId) {
             if (closed)
@@ -1491,6 +1617,8 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         dispose() {
             pointer.reset();
             pointerTargets = [];
+            stopObservation?.();
+            stopObservation = undefined;
             clearCloseArm();
             detailScheduler.dispose();
         },
@@ -1665,7 +1793,7 @@ function buildDetailLines(detail, width, truncate, fg, options = {}) {
         const tailEvidence = isTailEvidence(detail);
         const evidenceLabel = tailEvidence ? `${detail.evidence.label} · latest ${tailRows} rows` : detail.evidence.label;
         lines.push(dim(section(evidenceLabel, width), fg));
-        const wrapped = /log/i.test(detail.evidence.label)
+        const wrapped = detail.evidence.format === "diagnostic" || /log/i.test(detail.evidence.label)
             ? wrapLogText(body, width - 6)
             : wrapEvidenceText(body, width - 6);
         let shown = tailEvidence ? wrapped.slice(-tailRows) : wrapped;
@@ -1708,7 +1836,7 @@ function applyDefaultExpandedSections(detail, expandedSections, initializedSecti
     }
 }
 function isFoldableEvidence(detail) {
-    return !isTailEvidence(detail);
+    return detail.evidence.format !== "diagnostic" && !isTailEvidence(detail);
 }
 function isTailEvidence(detail) {
     return /log|transcript/i.test(detail.evidence.label);
@@ -1891,8 +2019,7 @@ function truncateVisible(value, width) {
 /**
  * Render one provider detail with the overlay line builder and the main-list
  * row formatter. Callers must already be inside the process that registered
- * the provider. `listedIds` is the live list; `rowLine` uses the same
- * formatter on the detail payload when the live list has filtered the run.
+ * the provider. `rowLine` is null when the provider no longer lists the item.
  */
 export function renderRegisteredWorkDetail(providerId, id, width = 100) {
     const s = state();
@@ -1930,28 +2057,11 @@ export function renderRegisteredWorkDetail(providerId, id, width = 100) {
     catch {
         lines = buildDetailLines(detail, width, truncate, fg, { logTailRows: 12 });
     }
-    const modelLine = detail.metadata.find((item) => item.label === "model")?.value ?? "";
-    const effortMatch = modelLine.match(/ · effort (.+)$/);
-    const elapsed = detail.metadata.find((item) => item.label === "elapsed")?.value ?? "-";
-    const row = {
-        providerId,
-        id: detail.id,
-        name: detail.title,
-        model: effortMatch ? modelLine.slice(0, effortMatch.index) : modelLine,
-        ...(effortMatch ? { effort: effortMatch[1] } : {}),
-        status: detail.status,
-        statusTone: detail.statusTone,
-        kind: "subagent",
-        elapsed,
-        primary: "",
-        sortStartedAt: 0,
-        navigatorId: rowKey(providerId, detail.id),
-        providerLabel: provider?.label ?? providerId,
-    };
+    const row = listed.find(item => item.id === id);
     return {
         detail,
         lines,
-        rowLine: formatMainListRow(row, true, fg, width),
+        rowLine: row ? formatMainListRow(row, true, fg, width) : null,
         listLines,
         listedIds,
     };

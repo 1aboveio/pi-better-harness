@@ -1,0 +1,166 @@
+import { execFile } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { checkWindowsContents, checkWindowsExecuteAccess, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { promisify } from "node:util";
+import { windowsSystemRoot } from "../runtime/windows-native.ts";
+import { digest, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
+import { decodeServerArtifact } from "./artifact.ts";
+import { download, type StageRuntimeOptions } from "./install.ts";
+import type { StagedRuntime } from "./managed-types.ts";
+
+const execute = promisify(execFile);
+const windows = process.platform === "win32";
+
+function checkDirectory(path: string, create: boolean): boolean {
+  const parent = dirname(path);
+  if (parent !== path && !checkDirectory(parent, create)) return false;
+  let stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat && create) {
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+    stat = lstatSync(path);
+  }
+  if (!stat) return false;
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`permission: unsafe directory ${path}`);
+  if (process.getuid && (stat.uid !== 0 && stat.uid !== process.getuid() || (stat.mode & 0o022) && !(stat.mode & 0o1000))) {
+    throw new Error(`permission: unsafe directory ownership or write access at ${path}`);
+  }
+  return true;
+}
+
+type LocalRoot = { installRoot: string; agentDir?: string } | { agentDir: string; installRoot?: string };
+
+function prepareRoot(path: string): string {
+  const root = resolve(path);
+  if (!isAbsolute(path) || root === parse(root).root || root.toLowerCase().split(sep).includes("node_modules") || /[\0\r\n]/.test(root))
+    throw new Error("permission: unsafe install root; supply an absolute, dedicated runtime directory");
+  if (windows) ensureWindowsCodeDirectory(path);
+  else checkDirectory(root, true);
+  if (realpathSync(root) !== root || (process.getuid && lstatSync(root).uid !== process.getuid())) throw new Error("permission: unsafe install root");
+  if (windows) {
+    const locks = join(root, "locks"), releases = join(root, "releases");
+    ensureWindowsDirectory(locks);
+    ensureWindowsDirectory(releases);
+    // Exercise the directory operations used to lock and publish a build.
+    let probe = mkdtempSync(join(root, ".probe-"));
+    try {
+      const file = join(probe, "check.exe");
+      writeFileSync(file, "Pi runtime directory probe\n", { flag: "wx" });
+      checkWindowsExecuteAccess(file);
+      for (const parent of [locks, releases]) {
+        const target = join(parent, basename(probe));
+        renameSync(probe, target);
+        probe = target;
+      }
+    } finally { rmSync(probe, { recursive: true, maxRetries: 3 }); }
+  }
+  return root;
+}
+
+export function prepareLocalRuntimeRoot(options: LocalRoot): string {
+  if (options.installRoot !== undefined) return prepareRoot(options.installRoot);
+  const legacy = join(options.agentDir!, "managed-runtime");
+  if (!windows) return prepareRoot(legacy);
+  const local = process.env.LOCALAPPDATA;
+  const candidates = [
+    process.env.PI_SERVER_RUNTIME_ROOT,
+    existsSync(legacy) ? legacy : undefined,
+    local && isAbsolute(local) ? join(local, "PiBetter", "managed-runtime") : undefined,
+    legacy,
+    local && isAbsolute(local) ? join(local, "Programs", "PiBetter", "managed-runtime") : undefined,
+  ];
+  const failures: string[] = [];
+  for (const path of new Set(candidates)) {
+    if (!path) continue;
+    try { return prepareRoot(path); }
+    catch (error) { failures.push(`${path}: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+  throw new Error(`permission: no usable Windows runtime root. ${failures.join("\n")}\nSet PI_SERVER_RUNTIME_ROOT to an approved private directory before starting pi.`);
+}
+
+export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot): Promise<StagedRuntime> {
+  const { artifact, signal, onProgress } = options;
+  signal?.throwIfAborted();
+  const payload = decodeServerArtifact(artifact);
+  onProgress?.("probe");
+  if (process.env.PI_SERVER_COMMAND) throw new Error("Runtime staging: explicit PI_SERVER_COMMAND opts out of managed installation");
+  if (artifact.build.platform !== `${process.platform}-${process.arch}`) throw new Error("Runtime staging: artifact platform does not match target");
+  const root = prepareLocalRuntimeRoot(options);
+  const systemRoot = windows ? windowsSystemRoot() : undefined;
+  const distribution = nodeDistribution(artifact.build.platform);
+  const finalRoot = join(root, "releases", artifact.build.contentId);
+  const work = mkdtempSync(join(root, ".stage-"));
+  const node = join(work, distribution.nodePath);
+  // The installer cooperatively cancels at its publication boundary and releases its own lock.
+  const cancel = () => writeFileSync(join(work, "cancel"), "");
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    signal?.throwIfAborted();
+    const reuse = checkDirectory(finalRoot, false);
+    if (windows && reuse) {
+      ensureWindowsDirectory(finalRoot, false);
+      checkWindowsContents(finalRoot);
+    }
+    const archivePath = join(work, "artifact.gz");
+    let sha = artifact.sha256;
+    const cached = join(finalRoot, "artifact.gz");
+    const cachedStat = reuse && lstatSync(cached, { throwIfNoEntry: false });
+    if (cachedStat) {
+      if (!cachedStat.isFile() || cachedStat.size > 32 * 1024 * 1024) throw new Error("corrupt cache: unsafe runtime archive");
+      const bytes = readFileSync(cached);
+      // Accept an older gzip encoding only if the authenticated payload is the requested build.
+      sha = digest(bytes);
+      decodeServerArtifact({ build: artifact.build, bytes, sha256: sha });
+      writeFileSync(archivePath, bytes);
+    } else {
+      writeFileSync(archivePath, artifact.bytes);
+    }
+    for (const name of ["installer.ts", "format.ts"]) {
+      const file = payload.files.find(entry => entry.path === `scripts/private-runtime/${name}`)!;
+      writeFileSync(join(work, name), Buffer.from(file.data, "base64"));
+    }
+    onProgress?.("verifying");
+    if (reuse) {
+      const cachedNode = join(finalRoot, distribution.nodePath);
+      if (!checkDirectory(dirname(cachedNode), false) || !lstatSync(cachedNode).isFile()) throw new Error("corrupt cache: expected regular Node executable");
+      mkdirSync(dirname(node), { recursive: true, mode: 0o700 });
+      copyFileSync(cachedNode, node);
+    } else {
+      if (options.offline) throw new Error(`Offline cache miss: connect once to install the pinned runtime at ${finalRoot}`);
+      onProgress?.("node-download");
+      const archive = join(work, "node.archive");
+      writeFileSync(archive, await download(distribution.url, `sha256-${distribution.archiveSha256}`, signal));
+      // The entire official distribution is pinned before passing it to the system extractor.
+      // Extract into an empty, private directory using tar's default path and link protections.
+      const tar = systemRoot ? join(systemRoot, "System32", "tar.exe") : "/usr/bin/tar";
+      await execute(tar, ["-xf", archive], { cwd: work, signal, timeout: 120_000, windowsHide: true,
+        env: systemRoot ? { SystemRoot: systemRoot } : { PATH: "/usr/bin:/bin" } });
+      renameSync(join(work, distribution.directory), join(work, "node"));
+    }
+    if (!lstatSync(node).isFile() || digest(readFileSync(node)) !== distribution.executableSha256) throw new Error("Node executable integrity mismatch");
+    chmodSync(node, 0o700);
+    signal?.throwIfAborted();
+    if (!reuse) onProgress?.("dependencies");
+    const home = join(work, "home");
+    const env = { HOME: home, ...(systemRoot ? { SystemRoot: systemRoot, USERPROFILE: home, TEMP: work, TMP: work } : {}),
+      PATH: dirname(node) };
+    const result = await execute(node, [join(work, "installer.ts"), work, root, sha, reuse ? "reuse-only" : "online", artifact.build.contentId, "--caller-cleans"],
+      { cwd: work, env, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }).catch(error => {
+        if (windows && ["EPERM", "EACCES"].includes(error.code)) {
+          throw new Error(`permission: Windows refused to start the verified runtime in ${root}: ${error.message}`, { cause: error });
+        }
+        throw error;
+      });
+    signal?.throwIfAborted();
+    const runtime = validateStaged(JSON.parse(result.stdout));
+    if (runtime.root !== finalRoot) throw new Error("Runtime staging: unexpected published identity");
+    onProgress?.("staged");
+    return runtime;
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    rmSync(work, { recursive: true, force: true, maxRetries: 3 });
+  }
+}

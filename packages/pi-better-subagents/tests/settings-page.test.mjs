@@ -26,13 +26,14 @@ function harness({ openAgents = true, skills, height, discovered = [] } = {}) {
         skillsMode: "inherit", skillsPaths: [], skillsSource: "default",
         ...skills,
     };
+    let reads = 0;
     let saved = 0;
     let closed = 0;
     let agents = 0;
     let saveFailure = false;
     let savedMaxMinutes = current.maxMinutes;
     const handlers = {
-        get: () => current,
+        get: () => { reads++; return current; },
         changeMode(mode) { current = { ...current, mode, modeSource: "session" }; },
         changeCap(maxConcurrent) { current = { ...current, maxConcurrent, capSource: "session" }; },
         changeTiming(key, minutes) {
@@ -53,7 +54,7 @@ function harness({ openAgents = true, skills, height, discovered = [] } = {}) {
         save() {
             if (saveFailure) return { ok: false, message: "Read-only config." };
             if (current.skillsMode === "explicit" && current.skillsPaths.length === 0) {
-                return { ok: false, message: "Add at least one skill path, or choose No skill catalog to load none." };
+                return { ok: false, message: "Add at least one skill path, or choose Load no skills." };
             }
             saved++;
             savedMaxMinutes = current.maxMinutes;
@@ -84,12 +85,12 @@ function harness({ openAgents = true, skills, height, discovered = [] } = {}) {
     if (openAgents) handlers.openAgents = () => { agents++; };
     const page = createSubagentSettingsPage(theme, handlers, () => {}, () => { closed++; }, height);
     page.focused = true;
-    return { page, settings: () => current, saved: () => saved, closed: () => closed, agents: () => agents, failSave: () => { saveFailure = true; } };
+    return { page, reads: () => reads, settings: () => current, changeMode: handlers.changeMode, saved: () => saved, closed: () => closed, agents: () => agents, failSave: () => { saveFailure = true; } };
 }
 
 const LABELS = [
-    "Delegation mode", "Concurrent subagents", "Git workspace", "Run timeout", "Tool-wait alert", "No-progress alert",
-    "Skill exposure", "Selected skills", "Agents", "Reset to defaults",
+    "Delegation mode", "Concurrent subagents", "Git workspace", "Execution mode", "Run timeout", "Tool-wait alert", "No-progress alert",
+    "Skill exposure", "Selected skills", "Agent catalog", "Reset to defaults",
 ];
 
 test("run timeout accepts minutes or 24 hours, supports the existing zero value, and restores saved defaults", () => {
@@ -166,7 +167,7 @@ function enterCap(page, value) {
 }
 
 function pickerOpen(page) {
-    return /Apply selection|0 checked applies No skill catalog/.test(stripAnsi(page.render(160).join("\n")));
+    return /Apply selection|Applying an empty selection loads no skills/.test(stripAnsi(page.render(160).join("\n")));
 }
 
 function selectPickerEntry(page, text) {
@@ -202,15 +203,11 @@ function chooseSkillPath(page, path) {
     applySkillPicker(page);
 }
 
-function selectSkillMode(page, mode) {
+function selectSkillMode(page, label) {
     selectLabel(page, "Skill exposure");
-    for (let attempt = 0; attempt < 3; attempt++) {
-        const text = selectedText(page) ?? "";
-        if (mode === "inherit" && text.includes("Discover automatically")) return;
-        if (mode === "none" && text.includes("No skill catalog")) return;
-        page.handleInput("\r");
-    }
-    throw new Error(`could not select skill mode ${mode}`);
+    page.handleInput("\r");
+    selectLabel(page, label);
+    page.handleInput("\r");
 }
 
 test("settings page changes session mode and numeric cap, saves both, and resets", (t) => {
@@ -233,8 +230,7 @@ test("settings page changes session mode and numeric cap, saves both, and resets
     assert.deepEqual(h.settings().skillsPaths, [skill.path]);
     selectLabel(h.page, "Concurrent subagents");
     enterCap(h.page, "2");
-    selectLabel(h.page, "Skill exposure");
-    h.page.handleInput("\r");
+    selectSkillMode(h.page, "Load all skills");
     selectLabel(h.page, "Reset to defaults");
     h.page.handleInput("\r");
     assert.equal(h.settings().maxConcurrent, 7);
@@ -378,23 +374,37 @@ test("a short terminal keeps the active input and its validation visible", () =>
     assert.equal(h.settings().maxMinutes, 60);
 });
 
-test("Skill exposure cycles discovery and none, and an empty picker applies No skill catalog", () => {
+test("Skill exposure offers all three modes and waits for confirmation", () => {
     const h = harness();
     selectLabel(h.page, "Skill exposure");
-    assert.match(h.page.render(100).join("\n"), /Discover automatically/);
-    assert.match(h.page.render(100).join("\n"), /Source: discovery default/);
+    assert.match(selectedText(h.page), /Load all skills/);
+    h.page.handleInput(" ");
+    assert.deepEqual(h.page.render(100).map(line => line.trim()).filter(line => /^(> )?Load /.test(line)), [
+        "> Load all skills", "Load no skills", "Load selected skills only",
+    ]);
+    const before = h.settings();
+    const reads = h.reads();
+    selectLabel(h.page, "Load selected skills only");
+    assert.equal(h.reads(), reads, "browsing and redrawing modes uses the cached settings");
     h.page.handleInput("\r");
-    assert.equal(h.settings().skillsMode, "none");
-    assert.match(h.page.render(100).join("\n"), /No skill catalog/);
-    h.page.handleInput("\r");
-    assert.equal(h.settings().skillsMode, "inherit");
-    openSkillPicker(h.page);
+    assert.ok(pickerOpen(h.page));
+    h.page.handleInput("\x1b");
+    assert.equal(selectedText(h.page), "Load selected skills only");
+    h.page.handleInput("\x1b");
+    assert.equal(h.settings(), before, "cancelling both menus leaves the session untouched");
+    assert.match(selectedText(h.page), /^Skill exposure\s+Load all skills/);
+
+    selectSkillMode(h.page, "Load selected skills only");
     applySkillPicker(h.page);
-    assert.equal(h.settings().skillsMode, "none", "zero checked is the explicit none choice");
+    assert.equal(h.settings().skillsMode, "none");
     assert.deepEqual(h.settings().skillsPaths, []);
-    assert.match(h.page.render(100).join("\n"), /No skills checked.*No skill catalog/);
-    h.page.handleInput("\x13");
-    assert.equal(h.saved(), 1);
+    assert.match(selectedText(h.page), /^Skill exposure\s+Load no skills/);
+    h.page.handleInput(" ");
+    assert.equal(selectedText(h.page), "Load no skills");
+    selectLabel(h.page, "Load all skills");
+    h.page.handleInput(" ");
+    assert.equal(h.settings().skillsMode, "inherit");
+    assert.equal(h.saved(), 0);
 });
 
 test("Add a skill path opens an input and Escape cancels without adding", () => {
@@ -508,11 +518,12 @@ test("switching away from Selected skills and back keeps the draft list", (t) =>
     t.after(skill.cleanup);
     const h = harness();
     chooseSkillPath(h.page, skill.path);
-    selectSkillMode(h.page, "none");
+    selectSkillMode(h.page, "Load no skills");
     assert.deepEqual(h.settings().skillsPaths, []);
-    openSkillPicker(h.page);
+    selectSkillMode(h.page, "Load selected skills only");
     applySkillPicker(h.page);
     assert.deepEqual(h.settings().skillsPaths, [skill.path]);
+    assert.match(selectedText(h.page), /^Skill exposure\s+Load selected skills only/);
 });
 
 test("saving a non-explicit choice forgets an abandoned path draft", (t) => {
@@ -520,7 +531,7 @@ test("saving a non-explicit choice forgets an abandoned path draft", (t) => {
     t.after(skill.cleanup);
     const h = harness();
     chooseSkillPath(h.page, skill.path);
-    selectSkillMode(h.page, "none");
+    selectSkillMode(h.page, "Load no skills");
     h.page.handleInput("\x13");
     assert.equal(h.saved(), 1);
     openSkillPicker(h.page);
@@ -534,7 +545,7 @@ test("reset restores the saved skill default together with mode and cap", (t) =>
     const h = harness();
     chooseSkillPath(h.page, skill.path);
     h.page.handleInput("\x13");
-    selectSkillMode(h.page, "none");
+    selectSkillMode(h.page, "Load no skills");
     assert.equal(h.settings().skillsMode, "none");
     selectLabel(h.page, "Reset to defaults");
     h.page.handleInput("\r");
@@ -543,12 +554,34 @@ test("reset restores the saved skill default together with mode and cap", (t) =>
     assert.equal(h.settings().skillsSource, "config");
 });
 
+test("resizing and navigating the grouped menu reuse the settings snapshot", () => {
+    const h = harness();
+    for (let frame = 0; frame < 60; frame++) {
+        h.page.render(frame % 2 ? 24 : 98);
+        h.page.handleInput(frame % 2 ? "\x1b[A" : "\x1b[B");
+    }
+    assert.equal(h.reads(), 1);
+    h.page.handleInput(" ");
+    assert.equal(h.reads(), 3, "activation reads the effective value, then refreshes after saving");
+    assert.match(selectedText(h.page), /coordinator/);
+});
+
+test("external changes are visible after invalidation and are read before an edit", () => {
+    const h = harness();
+    h.changeMode("manual");
+    h.page.invalidate();
+    assert.match(selectedText(h.page), /manual/);
+    h.changeMode("adaptive");
+    h.page.handleInput(" ");
+    assert.match(selectedText(h.page), /coordinator/);
+});
+
 test("Agents row opens the catalog action without touching settings", () => {
     const h = harness();
     h.page.handleInput("\r");
     h.page.handleInput("\x13");
     const before = h.settings();
-    selectLabel(h.page, "Agents");
+    selectLabel(h.page, "Agent catalog");
     h.page.handleInput("\r");
     assert.equal(h.agents(), 1);
     assert.deepEqual(h.settings(), before, "opening Agents changes no settings");
@@ -562,7 +595,7 @@ test("settings follow task order and Reset restores saved defaults", () => {
     const h = harness();
     assert.deepEqual(rowLabels(h.page), LABELS);
     h.page.handleInput("\r");
-    selectLabel(h.page, "Agents");
+    selectLabel(h.page, "Agent catalog");
     h.page.handleInput("\r");
     assert.equal(h.agents(), 1);
     assert.equal(h.settings().mode, "coordinator", "Agents is not the reset action");
@@ -575,7 +608,7 @@ test("settings follow task order and Reset restores saved defaults", () => {
 test("Agents row stays inert when its handler is not provided", () => {
     const h = harness({ openAgents: false });
     const before = h.settings();
-    selectLabel(h.page, "Agents");
+    selectLabel(h.page, "Agent catalog");
     h.page.handleInput("\r");
     assert.deepEqual(h.settings(), before);
     assert.equal(h.saved(), 0);

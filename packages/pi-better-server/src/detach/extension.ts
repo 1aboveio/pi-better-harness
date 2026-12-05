@@ -1,8 +1,10 @@
+import { withHarnessCommands } from "../shared-harness-commands.ts";
 /**
- * Pi extension: `/detach <host>` moves the current local session, with its workspace,
+ * Pi extension: `/harness-settings detach <host>` moves the current local session, with its workspace,
  * into the pi-better-server daemon on <host> and leaves it running there.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerOnce, remoteSessionsEnabled } from "../remote-feature.ts";
 import { DaemonClient } from "../client.ts";
 import { PreflightError } from "../move/preflight.ts";
 import { MoveError } from "../move/orchestrate.ts";
@@ -10,7 +12,7 @@ import { resolveTarget, type Target } from "../remote/target.ts";
 import { detachSession } from "./detach.ts";
 import { localBlockedReason, localStateDir, readLocalRecord } from "./local-state.ts";
 
-const USAGE = "Usage: /detach <ssh-alias> [--remote-dir <dir>] [--to-cwd <dir>]";
+const USAGE = "Usage: /harness-settings detach <ssh-alias> [--remote-dir <dir>] [--to-cwd <dir>]";
 
 export function parseDetachArgs(args: string): { host: string; remoteDir?: string; toCwd?: string } {
   const words = args.trim().split(/\s+/).filter(Boolean);
@@ -145,38 +147,40 @@ function localOwnershipGuard(pi: ExtensionAPI) {
   return guard;
 }
 
-/** Install ownership gates once per API, without registering any commands. */
+/** Keep the local transcript fenced even when remote commands are disabled. */
 export function registerLocalOwnershipGuard(pi: ExtensionAPI): void {
   if (ownership.registered.has(pi)) return;
+  registerOnce(pi, "ownership", () => {
+    const { guard, blockedFor } = localOwnershipGuard(pi);
+
+    // Extension-triggered turns skip input, so gate agent/tool execution and transcript writes too.
+    pi.on("session_start", (_event, ctx) => {
+      guard(ctx.sessionManager);
+    });
+
+    pi.on("input", (_event, ctx) => {
+      const manager = ctx.sessionManager;
+      guard(manager);
+      const reason = blockedFor(manager);
+      if (!reason) return { action: "continue" };
+      ctx.ui.notify(reason, "warning");
+      return { action: "handled" };
+    });
+
+    pi.on("agent_start", (_event, ctx) => {
+      const manager = ctx.sessionManager;
+      guard(manager);
+      if (blockedFor(manager)) ctx.abort();
+    });
+
+    pi.on("tool_call", (_event, ctx) => {
+      const manager = ctx.sessionManager;
+      guard(manager);
+      const reason = blockedFor(manager);
+      return reason ? { block: true, reason } : undefined;
+    });
+  });
   ownership.registered.add(pi);
-  const { guard, blockedFor } = localOwnershipGuard(pi);
-
-  // Extension-triggered turns skip input, so gate agent/tool execution and transcript writes too.
-  pi.on("session_start", (_event, ctx) => {
-    guard(ctx.sessionManager);
-  });
-
-  pi.on("input", (_event, ctx) => {
-    const manager = ctx.sessionManager;
-    guard(manager);
-    const reason = blockedFor(manager);
-    if (!reason) return { action: "continue" };
-    ctx.ui.notify(reason, "warning");
-    return { action: "handled" };
-  });
-
-  pi.on("agent_start", (_event, ctx) => {
-    const manager = ctx.sessionManager;
-    guard(manager);
-    if (blockedFor(manager)) ctx.abort();
-  });
-
-  pi.on("tool_call", (_event, ctx) => {
-    const manager = ctx.sessionManager;
-    guard(manager);
-    const reason = blockedFor(manager);
-    return reason ? { block: true, reason } : undefined;
-  });
 }
 
 /** Latch acknowledgement on the captured source manager, not a runtime's current manager. Never call for a copy. */
@@ -256,6 +260,10 @@ export function registerDetach(pi: ExtensionAPI, deps: DetachDeps = { resolveTar
   });
 }
 
-export default function (pi: ExtensionAPI): void {
-  registerDetach(pi);
+function detachExtension(pi: ExtensionAPI): void {
+  // A previously transferred transcript must remain protected after opting out.
+  if (remoteSessionsEnabled()) registerOnce(pi, "detach", () => registerDetach(pi));
+  else registerLocalOwnershipGuard(pi);
 }
+
+export default withHarnessCommands(detachExtension);

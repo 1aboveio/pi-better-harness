@@ -12,7 +12,8 @@ export async function abortUncommittedLaunch(
     },
 ): Promise<void> {
     if (options.child) {
-        killProcessTree(options.child.pid, "SIGKILL");
+        if (options.child.stopOwnedChild) options.child.stopOwnedChild();
+        else killProcessTree(options.child.pid, "SIGKILL");
         // If exit cannot be established, neither the lease nor its evidence is removed.
         await options.child.exit;
     }

@@ -13,7 +13,7 @@
  *
  * 1. **Snapshot at launch, never a live reference.** The wrapped executable and
  *    argv are resolved once, when the task starts, and are what the task keeps
- *    running. A later `/sandbox off` or deny-rule change therefore reaches only
+ *    running. A later `/harness-settings sandbox off` or deny-rule change therefore reaches only
  *    tasks launched after it.
  * 2. **Opt-in, then fail closed.** `inactive` and explicitly `disabled` states
  *    launch unconfined. Once foreground policy says confinement applies, a
@@ -54,7 +54,7 @@ function backgroundDiagnostics(policy) {
  * imported for the same reason the rest of this contract is — `pi-better-sandbox`
  * is an optional peer.
  */
-export const FOREGROUND_SANDBOX_REMEDY = "Change the controlling Sandbox column in /sandbox, or work in a session that has a backend.";
+export const FOREGROUND_SANDBOX_REMEDY = "Change the controlling Sandbox column in /harness-settings sandbox, or work in a session that has a backend.";
 /** Channel `pi-better-sandbox` publishes every effective-policy change on. */
 export const FOREGROUND_SANDBOX_POLICY_CHANNEL = "pi-better-sandbox:policy";
 /** Channel a consumer emits on to ask for the current policy. */
@@ -268,7 +268,7 @@ export function observeForegroundSandboxPolicy(pi) {
             const main = readPolicy(data);
             const policy = hasBackground ? readPolicy(published.background, "Background tasks") : main;
             if (hasBackground && (!main || !policy))
-                throw new Error("Invalid Background tasks sandbox policy; update permissions in /sandbox.");
+                throw new Error("Invalid Background tasks sandbox policy; update permissions in /harness-settings sandbox.");
             if (!policy || !main)
                 return;
             const isOff = (scope) => scope.state === "disabled" || scope.state === "inactive";
@@ -350,7 +350,7 @@ export function resolveForegroundSandboxPlan(pi, remote = false, operation, tool
         if (remote && plan.confined) {
             throw new ForegroundSandboxBlockedError(policy, !plan.permissions?.network
                 ? `${policy?.policySource === "background" ? "Background tasks" : "Main"} profile disables network. SSH launches are blocked.`
-                : `Structured SSH cannot apply local file and credential permissions yet. Use SSH through confined bash, or change ${policy?.policySource === "background" ? "Background tasks" : "Main"} permissions in /sandbox.`);
+                : `Structured SSH cannot apply local file and credential permissions yet. Use SSH through confined bash, or change ${policy?.policySource === "background" ? "Background tasks" : "Main"} permissions in /harness-settings sandbox.`);
         }
         return capturePlan(plan, policy);
     }
@@ -370,7 +370,7 @@ export function planFor(policy) {
     if (!policy)
         return UNCONFINED;
     if (policy.permissions?.enabled && !policy.permissions.commands) {
-        throw new ForegroundSandboxBlockedError(policy, `${policy.policySource === "background" ? "Background tasks" : "Main"} profile disables commands. Change permissions in /sandbox before launching background tasks.`);
+        throw new ForegroundSandboxBlockedError(policy, `${policy.policySource === "background" ? "Background tasks" : "Main"} profile disables commands. Change permissions in /harness-settings sandbox before launching background tasks.`);
     }
     if (policy.state === "inactive" || policy.state === "disabled")
         return UNCONFINED;
@@ -569,7 +569,7 @@ export function resolveWorkerSandboxPlan(pi, workerPolicy, operation, tool = "bg
             throw new ForegroundSandboxBlockedError(background, `Cannot intersect the Background tasks root ${JSON.stringify(backgroundRoot)} with the worker root ${JSON.stringify(worker.root)}: they confine different directories, so a correct intersection cannot be constructed. Refusing rather than dropping either side's rules.`);
         }
         if (!base.permissions || !worker.permissions) {
-            throw new ForegroundSandboxBlockedError(background, `Cannot intersect the Background tasks profile with the worker task authority because ${base.permissions ? "the worker" : "the Background tasks profile"} publishes no permission levels (file access, commands, network). Refusing rather than dropping the other side's controls; update the sandbox packages or set permissions in /sandbox.`);
+            throw new ForegroundSandboxBlockedError(background, `Cannot intersect the Background tasks profile with the worker task authority because ${base.permissions ? "the worker" : "the Background tasks profile"} publishes no permission levels (file access, commands, network). Refusing rather than dropping the other side's controls; update the sandbox packages or set permissions in /harness-settings sandbox.`);
         }
         const permissions = intersectPermissions(base.permissions, worker.permissions);
         const denyWrite = Object.freeze([...new Set([...base.denyWrite, ...worker.denyWrite])]);
@@ -619,11 +619,11 @@ export function assertBackgroundExecutionAllowed(spec, plan, options = {}) {
         return;
     const launchCwd = options.cwd ?? spec.cwd ?? process.cwd();
     const detail = options.remote
-        ? "Structured SSH carries a remote shell command, so it cannot run while Shell scripts is Off. Use a local shell:false argv launch, or turn Shell scripts on in /sandbox."
+        ? "Structured SSH carries a remote shell command, so it cannot run while Shell scripts is Off. Use a local shell:false argv launch, or turn Shell scripts on in /harness-settings sandbox."
         : spec.shell !== false
-            ? "Background tasks profile disables shell commands. Pass shell:false with an argv for a direct executable, or turn Shell scripts on in /sandbox."
+            ? "Background tasks profile disables shell commands. Pass shell:false with an argv for a direct executable, or turn Shell scripts on in /harness-settings sandbox."
             : isShellExecutable(spec.argv?.[0] ?? "", { ...process.env, ...spec.env }, launchCwd)
-                ? "Background tasks profile disables shell commands. A direct shell executable is refused; launch the program itself with shell:false, or turn Shell scripts on in /sandbox."
+                ? "Background tasks profile disables shell commands. A direct shell executable is refused; launch the program itself with shell:false, or turn Shell scripts on in /harness-settings sandbox."
                 : undefined;
     if (detail === undefined)
         return;

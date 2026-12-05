@@ -1,3 +1,18 @@
 {
-  "buildPath": "comp"
+  "buildPath": "comp",
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "border-accent-on-rounded",
+        "value": "*",
+        "files": [
+          "packages/pi-better-harness/lib/prompt.css"
+        ],
+        "createdAt": "2026-12-03T16:56:07.489Z",
+        "reason": "Agent review: Edit and Replay are square tabs with border-radius: 0. The 3px bottom border marks the active tab."
+      }
+    ]
+  }
 }

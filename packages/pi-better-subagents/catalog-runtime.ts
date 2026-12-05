@@ -5,7 +5,7 @@
  * extensions, and it does not read task prose for model choices.
  */
 import { describeDefaultLaunchCapabilities, formatModelEffort, LEGACY_CAPABILITY_CONTROLS, type LaunchEnricher, type LaunchEnrichment } from "./agent-inspection.ts";
-import { resolveSelection, type EffectiveDefinition } from "./catalog-resolver.ts";
+import { inspectCatalog, resolveSelection, type EffectiveDefinition } from "./catalog-resolver.ts";
 import { defaultUserRoot, loadCatalog, type CatalogSnapshot } from "./catalog-store.ts";
 import { loadConfig, type SubagentConfig } from "./config.ts";
 import {
@@ -170,6 +170,18 @@ export async function loadSharedLaunchSnapshot(host: CatalogHost): Promise<Catal
     const remote = await openSharedCatalog(host.cwd, host.userRoot, "catalog-launch", host.projectTrusted);
     try { return await remote.get(host.getSessionSettings?.() ?? host.sessionSettings); }
     finally { remote.close(); }
+}
+
+export async function readConsoleCatalog(host: CatalogHost, direct = false) {
+    const remote = direct ? undefined : await openSharedCatalog(host.cwd,host.userRoot,"console",host.projectTrusted,undefined,undefined,true);
+    try {
+        const snapshot = remote ? await remote.get(host.getSessionSettings?.() ?? host.sessionSettings) : loadLaunchSnapshot(host);
+        return [...snapshot.roles.values(), ...snapshot.agents.values()].map(entry => ({
+            ...inspectCatalog(snapshot, entry.id), name:entry.id, source:entry.kind === "role" ? "Roles" : "Named Agents",
+            sessionSettings:snapshot.sessionSettings?.[entry.id], savedSettings:snapshot.savedSettings?.[entry.id],
+            preferenceSources:snapshot.preferenceSources?.[entry.id],
+        }));
+    } finally { remote?.close(); }
 }
 
 export function createLaunchEnricher(pi?: unknown): LaunchEnricher {

@@ -474,7 +474,7 @@ export function createWorkerOperationsHost(options) {
         if (!hosting.promise) {
             const factory = options.hostFactory ?? createOperationBridgeHost;
             hosting.promise = factory({
-                ...(durable ? { socketPath: durable.socketPath } : {}),
+                ...(durable ? { socketPath: durable.socketPath, pipeName: durable.pipeName } : {}),
                 ...(options.logger ? { logger: options.logger } : {}),
                 ...(options.now ? { now: options.now } : {}),
             }).then((host) => { created.host = host; return host; })

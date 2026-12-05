@@ -1,143 +1,95 @@
-# Pi Better Harness
+<h1 align="center"><picture><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/brand/logo-on-charcoal.webp"><img src="https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/brand/logo.png" alt="" width="34" height="34" align="absmiddle"></picture> Pi Better Harness</h1>
 
-<img src="docs/images/brand/logo.png" alt="Pi Better Harness logo" width="128" height="128" />
+<p align="center">Track each step in <a href="https://pi.dev">Pi</a> and keep using the prompt while tests run or a second Pi reviews your code.</p>
 
-`pi-better-harness` combines an opt-in foreground write sandbox, delegated subagents, durable background shell tasks, synchronous SSH commands, Goal continuation, and optional Goal & Todo.
+[Watch the terminal demo · MP4, 31s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4) · The HD preview plays as it loads.
 
-## Quick Answer
+[![Pi Better Harness runs a CSV release check in the terminal.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/readme-previews-v1/csv-release-check-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4)
 
-Use Pi Better Harness when a Pi session needs to keep moving while related work runs elsewhere. Install the component packages and Harness-owned runtime with `npx pi-better-harness install`, or install only an individual component. Goal and Todo are available immediately. Automatic Goal execution defaults to **Off** in `/harness-settings`.
+<div align="right">
 
-## Install The Whole Harness
+[![macOS and Linux on x64 or arm64, Windows on x64](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/platforms.svg)](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#compatibility)
 
-Install every harness extension with a standalone package identity:
+</div>
+
+<a name="try-it"></a><a name="install-the-whole-harness"></a>
+
+## Installation
+
+With Pi installed, run these commands in your project.
 
 ```sh
 npx pi-better-harness install
+pi
 ```
 
-Remove them all with `npx pi-better-harness uninstall`. Add `--local` to either command for project-local Pi settings.
+Windows x64 supports managed tasks that can run without kernel sandboxing.
 
-Install only one part:
+In a project with tests, try this prompt.
 
-```sh
-pi install npm:pi-better-sandbox
-pi install npm:pi-better-subagents
-pi install npm:pi-better-background-tasks
-pi install npm:pi-better-ssh
-pi install npm:pi-better-goal
-pi install npm:pi-better-model-router
-```
+> Run npm test in the background. Tell me when it starts so I can ask a question.
 
-The backward-compatible bundled installation remains available:
+[More installation options](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/docs/usage.md#install) · [Settings](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#harness-settings) · [Platform support](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#compatibility)
 
-```sh
-pi install npm:pi-better-harness
-```
+<a name="watch-native-pi-and-harness-side-by-side"></a><a name="core-features"></a>
 
-## Minimal Tool Output
+## Features
 
-With Harness installed through either route, use
-`/tool-output minimal` to keep the conversation readable. Live calls show one
-quiet, indented row with a tool-specific icon and inline arguments; result
-bodies stay hidden. The icon is accent-colored while running, muted when
-completed, and error-colored when failed. Names stay muted and arguments use
-a distinct dim tone. Running and failed calls also retain text labels.
+Each recording uses the same CSV exporter project. **Native Pi** is on the left and **Pi Better Harness** is on the right.
 
-Once the foreground run fully settles, each consecutive block of tools folds
-into one expandable line such as `▸ 4 tool calls · 1 failed`. Assistant text
-stays visible, and only the failure count uses the error color. Extension and
-MCP calls fold the same way. The agent still receives the complete result;
-execution, sandboxing, paging, and execution defaults are unchanged.
+### Todo and tool call folding
 
-`/tool-output normal` restores each tool's ordinary renderer; `/tool-output`
-toggles between the two modes. Ctrl+O reveals all original tool details and
-folds them again on the next toggle. In Pi fullscreen mode with clickable rows,
-click a folded block to reveal its call rows, then click a call for its original
-details. Hover highlights clickable rows; icons sit centered in a three-column
-gutter. Click the disclosure again to refold the block. The preference is saved
-in the current session and restored on resume/reload; new sessions start in
-normal mode.
+Watch the checklist go from **0/2 to 2/2** as Pi inspects the exporter and runs its tests. When Pi finishes, Harness folds the eight tool calls into one line by default.
 
-This is an **internal TUI adapter**, tested with Pi 0.82.1, 0.99.1, and the
-bundled Pi 1.0.0 CLI, not a public renderer API. Future Pi upgrades may require
-adapter changes. An
-incompatible display API leaves ordinary output enabled and reports a warning.
-It does not apply to print/RPC mode or exported transcripts.
+[Watch the Todo comparison · MP4, 18s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/todo.mp4)
 
-The installer includes this Harness-owned extension.
-To load it directly from a checkout:
+[![Native Pi and Harness run the exporter tests side by side.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/readme-previews-v1/compare/todo-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/todo.mp4)
 
-```sh
-pi -e ./packages/pi-better-harness/extensions/minimal-output/index.ts
-```
+[Todo setup](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/docs/usage.md#goal--todo) · [Tool output settings](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#minimal-tool-output)
 
-## When To Use
+### Subagents
 
-Use this repo when you want Pi to delegate independent work, supervise long shell commands, or keep an explicit objective open until background work has drained.
+Ask a second Pi to review how the exporter handles commas. **The main prompt is ready** while the reviewer works. Its findings come back to the same conversation.
 
-Do not use the bundle when you only need one extension; install that package directly instead.
+[Watch the subagent comparison · MP4, 21s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/subagent.mp4)
 
-## Packages
+[![A second Pi reviews the exporter while the main prompt stays available.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/readme-previews-v1/compare/subagent-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/subagent.mp4)
 
-- `pi-better-sandbox`: an opt-in write sandbox for Pi's foreground tools.
-- `pi-better-subagents`: detached, sandboxed subagent runs.
-- `pi-better-background-tasks`: durable shell tasks, watchers, logs, and status inspection.
-- `pi-better-ssh`: safe synchronous remote commands over reusable SSH connections.
-- `pi-better-goal`: explicit triggers, pause/resume, and background-aware continuation.
-- [`pi-better-model-router`](packages/pi-better-model-router/README.md): price-based routing between DeepSeek and Ollama Cloud.
-- Harness Goal & Todo: session objectives and checklist progress, with optional automatic Goal execution.
+[Subagent tools](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#tools)
 
-To add model routing, install `pi-better-model-router` separately and select `router/deepseek-flash-auto` in `/model`. The router package includes the Ollama Cloud provider and requires Pi's `registerVirtualModel` API.
+### Background tasks
 
-`pi-better-read-aloud` lives in this repo but is not published or included in the meta package yet.
+Ask Pi a question while `npm test` runs. The task row shows elapsed time, and **Pi reports the result** when all three tests pass. An active Goal can check that result against its acceptance criteria.
 
-## Compatibility
+[Watch the background task comparison · MP4, 37s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/background-task.mp4)
 
-| Requirement | Support |
-|-------------|---------|
-| Pi | Required |
-| Install method | `pi install npm:...` |
-| Development runtime | Node.js 22+ |
+[![The exporter tests run in the background while the conversation continues.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/readme-previews-v1/compare/background-task-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/background-task.mp4)
 
-## Agent Catalog Subscription
+[Background task tools](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#tools) · [Completion callbacks](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#completion-callbacks)
 
-External consumers can discover the shared role definitions through
-[`agent-catalog.yaml`](agent-catalog.yaml). Subscribe to
-`1aboveio/pi-better-harness` on `main`, resolve each update to a commit SHA,
-and read the manifest and definitions from that same commit. Definition updates
-do not require an npm release. The catalog currently contains roles only.
+## Feature Reference
 
-Run `npm run catalog:check` to validate the published catalog. See the
-[repository subscription contract](packages/pi-better-subagents/docs/catalog-subscription.md)
-for discovery, revision handling, and consumer requirements. This repo publishes
-the source contract; [Agentier #2639](https://github.com/1aboveio/agentier/issues/2639)
-tracks the subscriber implementation.
+| Icon | Feature and behavior |
+| :---: | --- |
+| ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/background-tasks.svg) | **[Background tasks](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#tools)**<br> Run a build or test with `bg_task_spawn` and keep using the prompt. Pi receives a completion notice and can inspect the task's status and logs after `/reload`. |
+| ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/subagents.svg) | **[Subagents](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#tools)**<br> Delegate a review or run several workers in parallel. The parent can read each worker's findings with `subagent_result` and continue the same worker conversation for a follow-up. |
+| ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/goal-todo.svg) | **[Goal & Todo](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-goal/README.md#goal--todo-in-harness)**<br> The checklist survives reload and context compaction. An active Goal can resume when background work finishes. To mark it complete, the agent must close open Todo items and provide evidence for each recorded acceptance criterion. |
+| ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/sandbox.svg) | **[Sandbox](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-sandbox/README.md)**<br> Set file and network permissions separately for the main session, subagents, and local background tasks. For example, give a reviewer read-only project access while the main session edits. Each profile starts off in fresh settings. |
+| ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/prompt-manager.svg) | **[Prompt Manager](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#try-a-prompt-edit)**<br> Edit and version Harness instructions in the Web console. Replay a captured request against two revisions and review the results before promoting a change. |
+| ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/visual.svg) | **[Visual task tracking](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#harness-settings)**<br> Tree view groups background jobs under the agent that launched them, with status and logs for each job. In the transcript, consecutive tool calls fold into one row. Press Ctrl+O to inspect the original output. |
+| ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/openai.svg) | **[OpenAI Optimization](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#openai-native-compaction)**<br> On supported OpenAI and Codex Responses routes, native compaction saves a context window Pi can reuse after restart. Separately, you can enable [official Codex instruction templates](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#official-codex-model-prompts) for matching models. |
+| ![](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/ssh.svg) | **[SSH](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-ssh/README.md#choose-the-right-tool)**<br> Run a short command with `remote_bash` over a reusable SSH connection. For a long remote job, use `bg_task_spawn` with the `ssh` parameter so Pi can keep working and check the result later. |
 
-## Development
+[Full tool and command index](https://github.com/1aboveio/pi-better-harness/blob/main/llms.txt) · [Compare Pi extensions by task](https://github.com/1aboveio/pi-better-harness/blob/main/docs/extension-comparison.md)
 
-Use Node.js 22 or newer.
+## Resources
 
-```sh
-npm install
-npm run verify
-```
+- **Compare** · [Pi extensions](https://github.com/1aboveio/pi-better-harness/blob/main/docs/extension-comparison.md) · [Recording notes and session excerpts](https://github.com/1aboveio/pi-better-harness/blob/main/docs/native-pi-comparison.md)
+- **For agents** · [Tools and slash commands by package](https://github.com/1aboveio/pi-better-harness/blob/main/llms.txt)
+- **Development** · [Build and release](https://github.com/1aboveio/pi-better-harness/blob/main/docs/development-and-release.md#development) · [Architecture decisions](https://github.com/1aboveio/pi-better-harness/blob/main/docs/adr/README.md)
 
-Load this checkout directly in Pi while developing:
+<!-- Document new features in the owning package and link them from llms.txt so this page stays a quick first run. -->
 
-```sh
-pi -e .
-```
+## License
 
-## Docs
-
-- [Architecture decisions by subject](docs/adr/README.md)
-- [Development and release notes](docs/development-and-release.md)
-- [Write sandbox details](packages/pi-better-sandbox/README.md)
-- [Subagents details](packages/pi-better-subagents/docs/usage.md)
-- [Agent catalog subscription](packages/pi-better-subagents/docs/catalog-subscription.md)
-- [Background tasks details](packages/pi-better-background-tasks/docs/usage.md)
-- [SSH details](packages/pi-better-ssh/README.md)
-- [Goal details](packages/pi-better-goal/docs/usage.md)
-- [Harness details](packages/pi-better-harness/README.md)
-- [License](LICENSE)
+[MIT License](https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE) © 2026 1aboveio.
