@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -8,6 +10,12 @@ import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager
 import { reconcileSupervisorDelivery, SUPERVISOR_DELIVERY } from "../extensions/supervisor/delivery.ts";
 import { ENTRY as REVIEW_ENTRY } from "../extensions/supervisor/evidence.ts";
 import { OUTCOME_ENTRY } from "../extensions/task-context/outcome-state.ts";
+import { registerSupervisorRecipient } from "../extensions/supervisor/recipient.ts";
+import { openStore } from "../../operation-coordinator/src/store.ts";
+import { DaemonClient } from "../../pi-better-server/src/client.ts";
+import { CatalogAdmission } from "../../pi-better-server/src/runtime/catalog-admission.ts";
+import { socketPathFor } from "../../pi-better-server/src/runtime/socket.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SupervisorRecipientRuntime } from "../../pi-better-server/src/runtime/supervisor-recipient.ts";
 
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const outcome = (manager, status = "active") => manager.appendCustomEntry(OUTCOME_ENTRY, {
@@ -15,9 +23,158 @@ const outcome = (manager, status = "active") => manager.appendCustomEntry(OUTCOM
 });
 const messages = manager => manager.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === SUPERVISOR_DELIVERY);
 
-async function fixture(t, { seed = true, reopen } = {}) {
+for (const mode of ["tui", "rpc"]) {
+  test(`${mode} recipient uses the exact Pi attachment and reconciles a lost receipt after daemon replacement`, { timeout: 10_000 }, async t => {
+    const root = realpathSync(mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", "pbh-sr-")));
+    const socketPath = socketPathFor(root);
+    const db = join(root, "reviews.sqlite");
+    const previousRoot = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = root;
+    writeFileSync(join(root, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: root, serverDir: root }));
+    writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["delivery-drift"] } } }));
+    const waiters = new Map();
+    const woken = [];
+    const sockets = new Set();
+    const firstReceipt = Promise.withResolvers();
+    const recovered = Promise.withResolvers();
+    let instanceId = "first-daemon";
+    let store = openStore({ path: db });
+    let admission, runtime, exactGrant;
+    let stale = false;
+    const evidenceRevision = "queue-evidence-1";
+    const claimReplies = new Map();
+    let activeOutcome;
+    const current = () => ({ outcomeRevision: activeOutcome, evidenceRevision: stale ? "superseded" : evidenceRevision });
+    function replaceRuntime() {
+      admission = new CatalogAdmission(root, instanceId);
+      runtime = new SupervisorRecipientRuntime(root, admission, () => store.supervisorReviews(), current);
+    }
+    replaceRuntime();
+    const server = createServer(socket => {
+      sockets.add(socket);
+      const connectionRuntime = runtime;
+      const connectionAdmission = admission;
+      socket.on("close", () => {
+        sockets.delete(socket);
+        connectionRuntime.close(socket);
+        connectionAdmission.close(socket);
+      });
+      let buffered = "";
+      let sessionId;
+      socket.setEncoding("utf8");
+      socket.on("data", chunk => {
+        buffered += chunk;
+        for (let newline = buffered.indexOf("\n"); newline >= 0; newline = buffered.indexOf("\n")) {
+          const command = JSON.parse(buffered.slice(0, newline));
+          buffered = buffered.slice(newline + 1);
+          void run(command);
+        }
+      });
+      async function run(command) {
+        const send = data => socket.write(JSON.stringify(data) + "\n");
+        const reply = data => send({ type: "response", id: command.id, success: true, data });
+        try {
+          if (command.type === "hello") return reply({ instanceId });
+          if (command.type === "runtime_bind_catalog_host") {
+            connectionAdmission.bind(command.authority, socket);
+            exactGrant = command.authority;
+            sessionId = command.authority.sessionId;
+            return reply({ bound: true });
+          }
+          assert.equal(command.type, SUPERVISOR_RECIPIENT_COMMAND);
+          if (command.action === "receipt" && instanceId === "first-daemon") {
+            // Lose the receipt before SQLite sees it. Both process authority and DB handle are replaced.
+            firstReceipt.resolve(command.entryId);
+            instanceId = "replacement-daemon";
+            for (const live of sockets) live.destroy();
+            store.close();
+            store = openStore({ path: db });
+            replaceRuntime();
+            return;
+          }
+          const data = await connectionRuntime.handle(socket, command, reviewId => {
+            woken.push(sessionId);
+            send({ type: "event", event: { type: SUPERVISOR_RECIPIENT_EVENT, reviewId } });
+          });
+          reply(data);
+          if (command.action === "list" && !command.reviewId) waiters.get(sessionId)?.resolve();
+          if (command.action === "claim") claimReplies.get(command.reviewId)?.resolve(data);
+          if (command.action === "receipt") recovered.resolve(data);
+        } catch (error) {
+          send({ type: "response", id: command.id, success: false, error: String(error) });
+        }
+      }
+    });
+    server.listen(socketPath);
+    await once(server, "listening");
+    t.after(async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise(resolve => server.close(resolve));
+      store.close();
+      if (previousRoot === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousRoot;
+      rmSync(root, { recursive: true, force: true });
+    });
+    async function attachPi() {
+      const register = pi => {
+        pi.on("session_start", (_event, ctx) => waiters.set(ctx.sessionManager.getSessionId(), Promise.withResolvers()));
+        registerSupervisorRecipient(pi);
+      };
+      const f = await fixture(t, { workspace: root, register, mode });
+      await waiters.get(f.delivery.owner.sessionId).promise;
+      return f;
+    }
+    const owner = await attachPi();
+    const sibling = await attachPi();
+    const foreign = await DaemonClient.connect(socketPath);
+    try {
+      await assert.rejects(foreign.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "attach", authority: exactGrant }), /catalog-host-revoked/);
+      await assert.rejects(foreign.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "list" }), /authenticated Pi attachment/);
+    } finally { foreign.close(); }
+    activeOutcome = owner.delivery.outcomeId;
+    function confirm(subject) {
+      const journal = store.supervisorReviews();
+      const draft = journal.recordReview({ owner: { kind: "parent-session", ...owner.delivery.owner }, scenario: "delivery-drift",
+        subject, outcomeRevision: activeOutcome, reason: "Two queue failures",
+        evidence: { revision: evidenceRevision, capturedAt: Date.now(), summary: "Checks failed", links: [] },
+        originalText: "Original draft.", verification: "Observe the next failed job." }).record;
+      return journal.decide(draft, { action: "confirm", expectedReviewRevision: 1, expectedEvidenceRevision: evidenceRevision,
+        current: current(), approvedText: owner.delivery.approvedText });
+    }
+    const confirmed = confirm("example/repo#1");
+    assert.equal(confirmed.delivery.attempts, 0);
+    assert.equal(messages(owner.manager).length, 0);
+    runtime.notify(confirmed);
+    runtime.notify(confirmed);
+    const entryId = await firstReceipt.promise;
+    stale = true;
+    assert.deepEqual(await recovered.promise, { status: "recorded" });
+    const result = store.supervisorReviews().get(confirmed).delivery;
+    assert.equal(result.status, "delivered");
+    assert.equal(result.attempts, 1);
+    assert.equal(result.receipt.entryId, entryId);
+    assert.deepEqual(messages(SessionManager.open(owner.manager.getSessionFile())).map(entry => entry.content), [owner.delivery.approvedText]);
+    assert.deepEqual(messages(sibling.manager), []);
+    assert.deepEqual(woken, [owner.delivery.owner.sessionId, owner.delivery.owner.sessionId]);
+    stale = false;
+    const obsolete = confirm("example/repo#2");
+    stale = true;
+    const staleClaim = Promise.withResolvers();
+    claimReplies.set(obsolete.id, staleClaim);
+    runtime.notify(obsolete);
+    assert.deepEqual(await staleClaim.promise, { status: "unavailable" });
+    const stopped = store.supervisorReviews().get(obsolete).delivery;
+    assert.equal(stopped.status, "stale");
+    assert.equal(stopped.attempts, 0);
+    assert.equal(messages(owner.manager).length, 1);
+    assert.equal(owner.calls, 1);
+    assert.deepEqual(owner.errors, []);
+  });
+}
+
+async function fixture(t, { seed = true, reopen, workspace, register, mode = "print" } = {}) {
   const root = mkdtempSync(join(tmpdir(), "pi-supervisor-delivery-"));
-  const manager = reopen ?? SessionManager.create(root, root);
+  const manager = reopen ?? SessionManager.create(workspace ?? root, root);
   const cwd = manager.getCwd();
   const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } });
   const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), refreshOnCreate: false,
@@ -28,6 +185,7 @@ async function fixture(t, { seed = true, reopen } = {}) {
     try {
       await running;
     } finally {
+      if (register) await session?.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
       session?.dispose();
       rmSync(root, { recursive: true, force: true });
     }
@@ -58,13 +216,14 @@ async function fixture(t, { seed = true, reopen } = {}) {
     extensionFactories: [{ name: "recipient", factory(api) {
       pi = api;
       pi.on("session_start", (_event, context) => { ctx = context; });
+      register?.(pi);
     } }],
   });
   await resourceLoader.reload();
   ({ session } = await createAgentSession({ cwd, agentDir: root, settingsManager, resourceLoader, modelRuntime,
     sessionManager: manager, model: modelRuntime.getModel("supervisor-delivery-fixture", "offline"), noTools: "builtin" }));
   const errors = [];
-  await session.bindExtensions({ mode: "print", onError: error => errors.push(error) });
+  await session.bindExtensions({ mode, onError: error => errors.push(error) });
   if (seed && !reopen) await session.prompt("Create an isolated transcript.");
   const outcomeId = reopen ? undefined : outcome(manager);
   const branchId = reopen ? undefined : manager.appendCustomEntry("fixture:branch", {});
@@ -180,7 +339,7 @@ test("0.82.1 keeps streaming steer in memory, and recovery waits for the origina
   const durable = messages(SessionManager.open(file));
   assert.equal(durable.length, 1);
   assert.deepEqual(await f.reconcile("in-flight"), {
-    status: "receipt", deliveryId: f.delivery.deliveryId, entryId: durable[0].id,
+    status: "receipt", deliveryId: f.delivery.deliveryId, entryId: durable[0].id, deliveredAt: Date.parse(durable[0].timestamp),
   });
   assert.equal(f.sends, 0);
   assert.deepEqual(f.errors, []);

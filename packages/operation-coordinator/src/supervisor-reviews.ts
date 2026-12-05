@@ -373,8 +373,29 @@ export class SupervisorReviews {
         counter("after", options.after ?? 0), counter("limit", options.limit ?? 64, 1, 128)).map(readDelivery);
     }
 
+    /** Recovery is scoped to one attached Pi session. Stale claims can still have a receipt. */
+    recipientDeliveries(scope: { workspace: string; sessionId: string }, options: { after?: number; id?: string } = {}): SupervisorReviewRecord[] {
+        this.alive();
+        const recipient = `r.decision = 'confirmed' AND json_extract(r.owner_json, '$.kind') = 'parent-session'
+            AND json_extract(r.owner_json, '$.assignmentId') IS NULL
+            AND json_extract(r.owner_json, '$.workspace') = ? AND json_extract(r.owner_json, '$.sessionId') = ?`;
+        const query = `${DETAIL_QUERY} WHERE ${recipient} AND (d.status = 'pending' OR (d.status = 'stale' AND d.attempts > 0))`;
+        return getRows(this.ctx, `${query}${options.id === undefined ? " AND r.seq > ? ORDER BY r.seq LIMIT 16" : " AND r.id = ?"}`,
+            scope.workspace, requireId("sessionId", scope.sessionId),
+            options.id === undefined ? counter("after", options.after ?? 0) : requireId("id", options.id)).map(readRecord);
+    }
+
     /** A new attempt journals a handoff. The adapter reconciles by delivery ID before any send. */
     startDeliveryAttempt(ref: SupervisorReviewDeliveryRef, input: { attemptId: string; current: SupervisorReviewRevision }) {
+        return this.startAttempt(ref, input, false);
+    }
+
+    /** The Pi adapter gets one durable send grant. An earlier attempt of any ID consumes that grant. */
+    claimDelivery(ref: SupervisorReviewDeliveryRef, current: SupervisorReviewRevision) {
+        return this.startAttempt(ref, { attemptId: ref.deliveryId, current }, true);
+    }
+
+    private startAttempt(ref: SupervisorReviewDeliveryRef, input: { attemptId: string; current: SupervisorReviewRevision }, once: boolean) {
         const attemptId = requireId("attemptId", input.attemptId);
         let started = false;
         const record = this.update(ref, (record) => {
@@ -384,6 +405,8 @@ export class SupervisorReviews {
                 this.markStale(record);
                 return;
             }
+            if (delivery.attempts !== 0 && (once || getRow(this.ctx, `SELECT 1 FROM supervisor_review_attempts
+                WHERE review_seq = ? AND attempt_id = ?`, record.sequence, delivery.deliveryId))) return;
             const now = this.ctx.now();
             started = run(this.ctx, `INSERT INTO supervisor_review_attempts (review_seq, attempt_id, started_at) VALUES (?, ?, ?)
                 ON CONFLICT (review_seq, attempt_id) DO NOTHING`, record.sequence, attemptId, now) > 0;

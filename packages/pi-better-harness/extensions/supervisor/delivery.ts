@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { parseSessionEntries, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { OUTCOME_ENTRY, type Outcome } from "../task-context/outcome-state.ts";
 
@@ -13,7 +13,7 @@ export interface ApprovedSupervisorDelivery {
 
 export type SupervisorDeliveryState = "pending" | "in-flight" | "indeterminate";
 export type SupervisorDeliveryResult =
-  | { status: "receipt"; deliveryId: string; entryId: string }
+  | { status: "receipt"; deliveryId: string; entryId: string; deliveredAt: number }
   | { status: "pending"; reason: "recipient-unavailable" | "scope-changed" | "transcript-unavailable" | "boundary-unavailable" | "claim-unavailable" }
   | { status: "in-flight" }
   | { status: "indeterminate"; reason: "no-receipt" | "conflicting-entry" | "claim-failed"; error?: unknown };
@@ -69,9 +69,10 @@ function inspectTranscript(ctx: RecipientContext, delivery: ApprovedSupervisorDe
   }
   const match = matches[0];
   if (!match) return { index };
-  const proof: SupervisorDeliveryResult = matches.length === 1 && match.content === delivery.approvedText
+  const deliveredAt = Date.parse(match.timestamp);
+  const proof: SupervisorDeliveryResult = matches.length === 1 && match.content === delivery.approvedText && Number.isFinite(deliveredAt)
     && match.display === true && inScope(match.parentId, index, delivery)
-    ? { status: "receipt", deliveryId: delivery.deliveryId, entryId: match.id }
+    ? { status: "receipt", deliveryId: delivery.deliveryId, entryId: match.id, deliveredAt }
     : { status: "indeterminate", reason: "conflicting-entry" };
   return { index, proof };
 }
@@ -88,7 +89,7 @@ export async function reconcileSupervisorDelivery(
 ): Promise<SupervisorDeliveryResult> {
   const observe = (maySend: boolean): SupervisorDeliveryResult | { status: "ready"; ctx: RecipientContext } => {
     const ctx = recipient.currentContext();
-    if (!ctx || ctx.cwd !== delivery.owner.workspace || ctx.sessionManager.getSessionId() !== delivery.owner.sessionId)
+    if (!ctx || workspace(ctx.cwd) !== delivery.owner.workspace || ctx.sessionManager.getSessionId() !== delivery.owner.sessionId)
       return { status: "pending", reason: "recipient-unavailable" };
     const transcript = inspectTranscript(ctx, delivery);
     if (transcript?.proof) return transcript.proof;
@@ -125,4 +126,8 @@ export async function reconcileSupervisorDelivery(
   // A successful call can still lack a persisted entry. Evidence comes from the actual custom message.
   const proof = inspectTranscript(current.ctx, delivery)?.proof;
   return proof ?? { status: "indeterminate", reason: "no-receipt", ...(error === undefined ? {} : { error }) };
+}
+
+function workspace(cwd: string) {
+  try { return realpathSync(cwd); } catch { return undefined; }
 }

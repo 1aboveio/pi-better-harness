@@ -250,6 +250,20 @@ test("wrong owner or mismatched recipient evidence cannot mutate a review or mar
     assert.equal(reviews.get(record)?.deliveryStatus, "pending");
 });
 
+test("the production claim is never granted again after an unproven send", (t) => {
+    const { reviews, reopen } = setup(t);
+    const dispatch = reviews.decide(reviews.recordReview(draft).record, confirm).delivery!;
+    assert.equal(reviews.claimDelivery(dispatch, current).started, true);
+
+    const restarted = reopen();
+    assert.equal(restarted.claimDelivery(dispatch, current).started, false);
+    assert.equal(restarted.startDeliveryAttempt(dispatch, { attemptId: "another-attempt", current }).started, false);
+    const pending = restarted.get(dispatch)?.delivery;
+    assert.equal(pending?.attempts, 1);
+    assert.equal(pending?.status, "pending");
+    assert.equal(pending?.receipt, null);
+});
+
 test("superseding evidence stops retries and preserves a verified prior handoff", (t) => {
     const { reviews } = setup(t);
     const dispatch = reviews.decide(reviews.recordReview(draft).record, confirm).delivery!;

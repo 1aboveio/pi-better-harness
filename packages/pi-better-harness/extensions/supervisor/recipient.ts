@@ -1,0 +1,196 @@
+import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { DaemonClient } from "pi-better-server/src/client.ts";
+import { socketPathFor } from "pi-better-server/src/runtime/socket.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SUPERVISOR_RECIPIENT_PAGE_SIZE } from "pi-better-server/src/runtime/supervisor-recipient.ts";
+import type { SupervisorReviewDelivery } from "../../../operation-coordinator/src/supervisor-reviews.ts";
+import { prepareCatalogHostGrant } from "pi-better-subagents/catalog-host-admission.ts";
+import { reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
+import { readGoalPreferences } from "pi-better-goal/src/preferences.ts";
+import { restoreOutcome } from "../task-context/outcome-state.ts";
+import { scenarioRevision } from "../settings/supervisor.ts";
+import { reconcileSupervisorDelivery } from "./delivery.ts";
+
+type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery };
+const scenario = "delivery-drift";
+
+export function registerSupervisorRecipient(pi: ExtensionAPI) {
+  let ctx: ExtensionContext | undefined;
+  let connection: DaemonClient | undefined;
+  let opening: AbortController | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let reconnects = 0;
+  let scheduled = false;
+  let draining = false;
+  let full = false;
+  let deferred = false;
+  const wakes = new Set<string>();
+
+  function schedule() {
+    if (scheduled || draining || !ctx) return;
+    scheduled = true;
+    // Let Pi finish all lifecycle handlers before asking the recipient to append.
+    setImmediate(() => {
+      scheduled = false;
+      const active = ctx;
+      if (!active) return;
+      if (!scenarioRevision(scenario)) { connection?.close(); return; }
+      if (!active.isIdle()) return;
+      if (!connection) void attach(active);
+      else if (full || wakes.size) void drain(active, connection);
+    });
+  }
+
+  function reconnect(active: ExtensionContext) {
+    if (ctx !== active || retry || reconnects >= 7 || !scenarioRevision(scenario)) return;
+    const delay = 250 * 2 ** reconnects++;
+    retry = setTimeout(() => { retry = undefined; schedule(); }, delay);
+    retry.unref();
+  }
+
+  async function attach(active: ExtensionContext) {
+    const file = active.sessionManager.getSessionFile();
+    if (opening || retry || !file || !existsSync(file)) return;
+    const controller = new AbortController();
+    opening = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(2500)]);
+    let client: DaemonClient | undefined;
+    let grant: ReturnType<typeof prepareCatalogHostGrant> | undefined;
+    const cleanup = () => {
+      if (grant) {
+        try { rmSync(grant.path, { force: true }); } catch { /* The daemon also owns grant revocation. */ }
+      }
+      if (connection === client) connection = undefined;
+    };
+    try {
+      const agentDir = realpathSync(getAgentDir());
+      const registration = JSON.parse(readFileSync(join(agentDir, "server-registration-v1.json"), "utf8"));
+      if (registration.version !== 1 || registration.agentDir !== agentDir || typeof registration.serverDir !== "string" ||
+        realpathSync(registration.serverDir) !== registration.serverDir) throw new Error("Invalid canonical runtime registration");
+      client = await DaemonClient.connect(socketPathFor(registration.serverDir), { signal });
+      const attached = client;
+      attached.onClose(() => { cleanup(); reconnect(active); });
+      const abort = () => attached.close();
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        signal.throwIfAborted();
+        const instanceId = attached.server?.instanceId;
+        if (!instanceId) throw new Error("Missing daemon instance for recipient attachment");
+        grant = prepareCatalogHostGrant(agentDir, instanceId, active);
+        await attached.call({ type: "runtime_bind_catalog_host", authority: grant.authority });
+        attached.onEvent(({ event }) => {
+          const wake = event as { type?: string; reviewId?: string } | undefined;
+          if (wake?.type !== SUPERVISOR_RECIPIENT_EVENT || typeof wake.reviewId !== "string") return;
+          if (wakes.size < 64) wakes.add(wake.reviewId);
+          else full = true;
+          schedule();
+        });
+        await attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "attach", authority: grant.authority });
+        signal.throwIfAborted();
+        if (ctx !== active) throw new Error("Pi recipient session changed");
+        connection = attached;
+        full = true;
+        schedule();
+      } finally { signal.removeEventListener("abort", abort); }
+    } catch {
+      client?.close();
+      cleanup();
+      reconnect(active);
+    } finally { if (opening === controller) opening = undefined; }
+  }
+
+  async function drain(active: ExtensionContext, client: DaemonClient) {
+    draining = true;
+    const current = () => ctx === active && connection === client ? active : undefined;
+    const idle = () => current() && active.isIdle();
+    const request = async (action: string, fields: Record<string, unknown>) => {
+      const timeout = setTimeout(() => client.close(), 5000);
+      timeout.unref();
+      try { return (await client.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action, ...fields })).data; }
+      finally { clearTimeout(timeout); }
+    };
+    const process = async ({ scenario, delivery }: Dispatch) => {
+      const { id: reviewId, deliveryId, owner, outcomeRevision, approvedText, attempts } = delivery;
+      if (!owner.branchId || !current()) return;
+      const revision = scenarioRevision(scenario);
+      const binding = { reviewId, deliveryId };
+      let claimed = false;
+      const result = await reconcileSupervisorDelivery(pi, {
+        currentContext: current,
+        allowsNoTurnAppend: () => !!revision && scenarioRevision(scenario) === revision &&
+          !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId),
+        async claimPending() {
+          if (idle()) claimed = (await request("claim", binding)).status === "claimed";
+          return claimed;
+        },
+      }, { deliveryId, owner: { workspace: owner.workspace, sessionId: owner.sessionId, branchId: owner.branchId }, outcomeId: outcomeRevision, approvedText },
+      attempts ? "indeterminate" : "pending");
+      if (result.status === "receipt" && current() && (claimed || attempts > 0)) {
+        await request("receipt", { ...binding, entryId: result.entryId, deliveredAt: result.deliveredAt });
+      }
+      if (result.status === "pending" && current()) {
+        const status = !claimed && result.reason === "scope-changed" ? (await request("check", binding)).status : undefined;
+        if (!claimed && status !== "stale") deferred = true;
+      }
+    };
+    try {
+      if (full) {
+        full = false;
+        deferred = false;
+        wakes.clear();
+        let after = 0;
+        while (idle()) {
+          const { reviews } = await request("list", { after }) as { reviews: Dispatch[] };
+          for (const item of reviews) {
+            if (!idle()) { deferred = true; break; }
+            await process(item);
+          }
+          if (reviews.length < SUPERVISOR_RECIPIENT_PAGE_SIZE) break;
+          after = reviews.at(-1)!.delivery.sequence;
+        }
+      }
+      for (const reviewId of [...wakes]) {
+        if (!idle()) break;
+        wakes.delete(reviewId);
+        const { reviews } = await request("list", { reviewId }) as { reviews: Dispatch[] };
+        for (const item of reviews) await process(item);
+      }
+      reconnects = 0;
+    } catch { client.close(); }
+    finally { draining = false; if (full || wakes.size) schedule(); }
+  }
+
+  function boundary() {
+    if (reconnects >= 7) reconnects = 0;
+    if (deferred) full = true;
+    schedule();
+  }
+  pi.on("session_start", (_event, active) => { ctx = active; boundary(); });
+  pi.on("agent_settled", boundary);
+  pi.on("session_tree", boundary);
+  pi.on("session_compact", boundary);
+  pi.on("session_shutdown", () => {
+    ctx = undefined;
+    clearTimeout(retry);
+    retry = undefined;
+    opening?.abort();
+    connection?.close();
+    connection = undefined;
+    full = deferred = false;
+    wakes.clear();
+  });
+}
+
+function goalAllowsAppend(ctx: ExtensionContext, goalId: string | null | undefined) {
+  if (process.env.PI_BETTER_GOAL_DISABLE_WAKE === "1" || process.env.PI_BETTER_EXTENSION_DISABLE_WAKE === "1") return false;
+  try {
+    if (!readGoalPreferences().autoContinue) return false;
+    const branch = ctx.sessionManager.getBranch();
+    const goal = reconstructGoalSnapshot(branch);
+    const outcome = restoreOutcome(branch, goal);
+    const boundGoal = goalId ?? outcome?.goalId;
+    return outcome?.status === "active" && goal?.status !== "paused" && goal?.status !== "budgetLimited" &&
+      (!boundGoal || goal?.goalId === boundGoal && goal.status === "active");
+  } catch { return false; }
+}
