@@ -22,3 +22,21 @@ Pi write using required Harness file operations: Cannot enforce sandbox permissi
 Required write refused before payload; file absent.
 Task state=Ready exit=0
 Cleanup taskPresent=False directoryPresent=False archivePresent=False
+
+Outside project Read, same interactive medium-integrity x64 context.
+Fixed Harness file worker, Win32k permitted. Separate launches for workspace write,
+outside read, and outside overwrite. The host checked expected bytes after each write.
+Host medium-integrity read/write control passed
+{"label":"volume","workspaceWrite":true,"readOriginal":true,"deniedWrite":true,"writeCode":"EPERM","preserved":true,"passed":true}
+{"label":"named directory","workspaceWrite":true,"readOriginal":true,"deniedWrite":true,"writeCode":"EPERM","preserved":true,"passed":true}
+Removed synthetic file fixtures
+Task state=Ready exit=0
+Cleanup taskPresent=False directoryPresent=False archivePresent=False
+
+Abrupt SDK client termination, same token, separate run with default MXC UI policy.
+The observer confirmed both fixture PIDs live before terminating the SDK client.
+The native tree fixture normally runs 16 seconds. The SDK timeout was 60 seconds.
+{"elapsedMs":605,"taskAlive":false,"childAlive":false}
+Both bounded fixture processes exited. Observation ended at ms 605
+Task state=Ready exit=0
+Cleanup taskPresent=False directoryPresent=False archivePresent=False
