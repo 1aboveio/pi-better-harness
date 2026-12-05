@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { tsImport } from "tsx/esm/api";
 
-const { createServerArtifact, decodeServerArchive } = await tsImport("../packages/pi-better-server/src/startup/artifact.ts", import.meta.url);
+const { createServerArchiveParts, decodeServerArchive, readPackagedServerArchive } = await tsImport("../packages/pi-better-server/src/startup/artifact.ts", import.meta.url);
 const { NODE_DISTRIBUTIONS, digest } = await tsImport("../packages/pi-better-server/scripts/private-runtime/format.ts", import.meta.url);
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -18,8 +18,10 @@ async function buildWorkspaceArchives() {
   await import("./sync-runtime-domain.mjs");
   const archiveDir = join(localServer, "runtime-artifacts");
   mkdirSync(archiveDir, {recursive:true});
-  for (const platform of platforms) {
-    writeFileSync(join(archiveDir, platform + ".gz"), createServerArtifact({platform}).bytes);
+  const { source, headers } = createServerArchiveParts(platforms);
+  writeFileSync(join(archiveDir, "source.gz"), source);
+  for (const { build, bytes } of headers) {
+    writeFileSync(join(archiveDir, `${build.platform}.build.gz`), bytes);
   }
 }
 if (!selected || selected === "pi-better-server") await buildWorkspaceArchives();
@@ -32,11 +34,12 @@ for (const name of clients) {
   if (manifest.name !== "pi-better-server" || manifest.version !== pinned) throw Error(name + " requires pi-better-server@" + pinned);
   // A fresh workspace has no generated archives. A supplied published package must be complete.
   if (selected && !process.env.PI_RUNTIME_SERVER_PACKAGE_DIR && source === localServer &&
-      platforms.some(platform => !existsSync(join(source, "runtime-artifacts", platform + ".gz")))) {
+      ["source.gz", ...platforms.map(platform => `${platform}.build.gz`)]
+        .some(file => !existsSync(join(source, "runtime-artifacts", file)))) {
     await buildWorkspaceArchives();
   }
   const artifacts = platforms.map(platform => {
-    const bytes = readFileSync(join(source, "runtime-artifacts", platform + ".gz"));
+    const bytes = readPackagedServerArchive(source, platform);
     const {build} = decodeServerArchive(bytes);
     if (build.platform !== platform || build.serverVersion !== pinned) throw Error("Unexpected pinned Server archive for " + platform);
     return {build, sha256:digest(bytes)};

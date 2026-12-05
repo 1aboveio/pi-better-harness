@@ -45,8 +45,8 @@ async function verify(staging) {
     const client = join(modules, name, "runtime-client");
     const manifest = readJson(join(client, "artifacts", `${platform}.json`));
     const require = createRequire(join(client, "src/runtime/client.mjs"));
-    const bytes = readFileSync(require.resolve(`pi-better-server/runtime-artifacts/${platform}.gz`));
-    const { decodeServerArtifact } = await import(pathToFileURL(join(client, "src/startup/artifact.mjs")));
+    const { decodeServerArtifact, readPackagedServerArchive } = await import(pathToFileURL(join(client, "src/startup/artifact.mjs")));
+    const bytes = readPackagedServerArchive(dirname(require.resolve("pi-better-server/package.json")), platform);
     const { build } = decodeServerArtifact({ ...manifest, bytes });
     assert.equal(build.platform, platform);
     assert.equal(build.serverVersion, pins["pi-better-server"]);
@@ -61,7 +61,8 @@ async function verify(staging) {
 
   const client = join(modules, consumers[0], "runtime-client");
   const manifest = readJson(join(client, "artifacts", platform + ".json"));
-  const artifact = { ...manifest, bytes: readFileSync(join(modules, "pi-better-server", "runtime-artifacts", platform + ".gz")) };
+  const { readPackagedServerArchive } = await import(pathToFileURL(join(client, "src/startup/artifact.mjs")));
+  const artifact = { ...manifest, bytes: readPackagedServerArchive(join(modules, "pi-better-server"), platform) };
   const { stageLocalRuntime } = await import(pathToFileURL(join(client, "src/startup/stage-local.mjs")));
   const { nodeDistribution, digest } = await import(pathToFileURL(join(client, "scripts/private-runtime/format.mjs")));
   const installRoot = join(staging, "managed runtime");
