@@ -78,6 +78,7 @@ test("console launcher observes a stopped daemon, explicitly starts its owner an
   assert.equal(overview.upgrade,(await client.call({type:"runtime_upgrade_status"})).data);
   assert.deepEqual(overview.sessions,[]);
   assert.deepEqual(await api("supervisor_reviews",{op:"list"}),{reviews:[],pendingCount:0});
+  assert.deepEqual(await api("supervisor_reviews",{op:"pending"}),{pendingCount:0});
   await assert.rejects(api("supervisor_reviews",{op:"open",id:"not-recorded"}),/review unavailable/);
   const unauthenticated = await fetch(url.origin+"/api",{method:"POST",headers:{origin:url.origin,"content-type":"application/json"},
     body:JSON.stringify({action:"supervisor_reviews",op:"list"})});

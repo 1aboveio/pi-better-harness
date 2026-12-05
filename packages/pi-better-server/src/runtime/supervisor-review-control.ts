@@ -59,6 +59,7 @@ export function supervisorReviewControl(reviews: Reviews, sources: ReviewSources
     event(sessionId: string) { return sources.event(sessionId)?.display; },
     async handle(command: Record<string, unknown>) {
       const op = command.op;
+      if (op === "pending") return { pendingCount: reviews.countPending() };
       if (op === "list") {
         const before = command.cursor === undefined ? undefined : integer(command.cursor, "cursor");
         const rows = reviews.list({ before, limit: pageSize + 1 });

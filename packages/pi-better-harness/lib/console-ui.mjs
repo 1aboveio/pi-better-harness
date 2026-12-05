@@ -1,4 +1,4 @@
-import { agentDirectory, icon, mountShell } from "/console-shell.mjs";
+import { agentDirectory, icon, mountShell, observeSupervisorPending } from "/console-shell.mjs";
 import { sessionDetail } from "/local-session-ui.mjs";
 import { historyHref, mountSupervisor, observeSupervisorSession, reviewHref } from "/supervisor-ui.mjs";
 const el = id => document.getElementById(id);
@@ -397,6 +397,7 @@ const inspect = ["catalog","mcp","skills","tools"].includes(page);
 const requestReview = (op, fields) => api("supervisor_reviews", {op,...fields});
 function observeSession(info) { return observeSupervisorSession(info, requestReview, loadReviews); }
 const {setSupervisorPending} = mountShell(sessionList, observeSession);
+if (token) observeSupervisorPending(() => requestReview("pending"), setSupervisorPending);
 let reviewObservation = 0;
 async function loadReviews(cursor) {
   const request = ++reviewObservation;

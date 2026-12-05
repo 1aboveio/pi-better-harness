@@ -52,6 +52,27 @@ export function mountShell(sessionList, observeSession) {
   };
 }
 
+/** Refresh only the badge while this tab is visible. The history page owns its form and refresh. */
+export function observeSupervisorPending(read, publish) {
+  let timer, inFlight = false;
+  async function refresh() {
+    clearTimeout(timer);
+    if (document.hidden || inFlight) return;
+    inFlight = true;
+    try { publish((await read()).pendingCount); }
+    catch { publish(undefined); }
+    finally {
+      inFlight = false;
+      if (!document.hidden) timer = setTimeout(refresh, 10_000);
+    }
+  }
+  document.addEventListener("visibilitychange", refresh);
+  window.addEventListener("pagehide", () => clearTimeout(timer));
+  window.addEventListener("pageshow", event => { if (event.persisted) refresh(); });
+  // Initial navigation already reads the count together with history.
+  if (!document.hidden) timer = setTimeout(refresh, 10_000);
+}
+
 export function agentDirectory(path) {
   if (!path) return;
   const target = document.querySelector(".rail-foot code");

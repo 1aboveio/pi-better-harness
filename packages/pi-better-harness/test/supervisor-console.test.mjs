@@ -63,6 +63,7 @@ test("Supervisor reviews use authenticated requests and explicit decisions in th
     };
     assert.equal(body.action, "supervisor_reviews");
     requests.push(body);
+    if (body.op === "pending") return { pendingCount:[...rows.values()].filter(row => row.decision === "pending").length };
     if (body.op === "list") {
       const reviews = [...rows.values()].filter(row => body.cursor ? row.id === "older" : row.id !== "older")
         .map(({id,revision,evidenceRevision,workspace,repo,sessionId,triggeredAt,reason,decision,delivery,readAt}) =>
@@ -137,7 +138,7 @@ test("Supervisor reviews use authenticated requests and explicit decisions in th
   };
   const wait = text => browser("wait", "--text", text);
   const open = path => browser("open", origin + path);
-  const operations = () => requests.filter(body => !["list", "open"].includes(body.op));
+  const operations = () => requests.filter(body => !["list", "open", "pending"].includes(body.op));
   const badge = '.rail a[href="/supervisor"] .supervisor-count';
   const confirm = '.supervisor-confirmation button.primary';
   const captures = process.env.PI_SUPERVISOR_SCREENSHOTS;
