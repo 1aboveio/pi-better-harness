@@ -10,7 +10,7 @@ import { cancelCallbackBatch, getCallbackBatcher, setCallbackBatchContext } from
 import { registerDeliveryObserver } from "./delivery-observer.domain.mjs";
 import { getObservedWaitHost } from "./observed-wait-client.domain.mjs";
 import { backgroundListNeedsHistory, backgroundObservation } from "./work-observation.domain.mjs";
-import { inspectMeta, listMetasForOrigin, readMeta, writeMeta } from "./registry.domain.mjs";
+import { directRegistry, inspectMeta, listMetasForOrigin, readMeta, writeMeta } from "./registry.domain.mjs";
 import { backgroundProcessDiagnosticsAccess, ForegroundSandboxBlockedError } from "./sandbox.domain.mjs";
 import { inspectTaskProcess } from "./task-diagnostics.domain.mjs";
 import { FIRST_WATCH_CHECK_WAIT_MS, isTerminalStatus } from "./types.domain.mjs";
@@ -255,7 +255,7 @@ export function registerTools(pi, runtime, refreshNavigator = refreshBackgroundT
         schemas.set(definition.name, parameters);
         pi.registerTool({ ...definition, parameters });
     };
-    advertiseBackgroundAdapter(pi, schemas);
+    advertiseBackgroundAdapter(pi, schemas, options.directLocal);
     pi.on("session_start", async (_event, ctx) => {
         setCallbackBatchContext(pi, ctx);
         activeSession = getCallbackOrigin(ctx);
@@ -282,10 +282,11 @@ export function registerTools(pi, runtime, refreshNavigator = refreshBackgroundT
     });
     pi.on("tool_execution_start", (event) => { getCallbackBatcher(pi).toolStarted(event.toolCallId); });
     pi.on("tool_execution_end", async (event) => { await getCallbackBatcher(pi).toolEnded(event.toolCallId); });
-    pi.on("session_before_switch", () => {
-        activeSession = undefined;
-        cancelCallbackBatch(pi);
-    });
+    if (options.resumeLocal !== false)
+        pi.on("session_before_switch", () => {
+            activeSession = undefined;
+            cancelCallbackBatch(pi);
+        });
     pi.on("session_shutdown", () => {
         activeSession = undefined;
         cancelCallbackBatch(pi);
@@ -299,6 +300,12 @@ export function registerTools(pi, runtime, refreshNavigator = refreshBackgroundT
         async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
             const origin = getCallbackOrigin(ctx);
             activeSession = origin;
+            if (directRegistry.getStore()) {
+                const { spawnTask } = runtime ?? await import("./runtime.domain.mjs");
+                const meta = spawnTask(pi, params, ctx.cwd, origin, getActiveSession);
+                refreshNavigator(ctx);
+                return text(formatLaunch(meta), { id: meta.id });
+            }
             let receipt;
             const durable = await durableLaunchText(pi, "process", params, ctx, launch => { receipt = launch; });
             if (durable !== undefined) {
@@ -334,6 +341,14 @@ export function registerTools(pi, runtime, refreshNavigator = refreshBackgroundT
         async execute(_toolCallId, params, signal, _onUpdate, ctx) {
             const origin = getCallbackOrigin(ctx);
             activeSession = origin;
+            if (directRegistry.getStore()) {
+                const { startWatchTask, awaitFirstWatchCheck } = runtime ?? await import("./runtime.domain.mjs");
+                const meta = startWatchTask(pi, params, ctx.cwd, origin, getActiveSession);
+                const outcome = await awaitFirstWatchCheck(meta.id, FIRST_WATCH_CHECK_WAIT_MS, signal);
+                const latest = readMeta(meta.id) ?? meta;
+                refreshNavigator(ctx);
+                return text(formatLaunch(latest, outcome), { id: meta.id });
+            }
             let receipt;
             const durable = await durableLaunchText(pi, "watch", params, ctx, launch => { receipt = launch; });
             if (durable !== undefined) {
@@ -656,6 +671,8 @@ async function runAction(pi, params, ctx, callbackOrigin, getActiveSession, sign
             return withNavigatorRefresh(ctx, await formatStop(pi, String(params.id), ctx, getActiveSession, statusOptions(params, callbackOrigin), runtime));
         }
         case "clear": {
+            if (directRegistry.getStore())
+                return withNavigatorRefresh(ctx, formatClear(params, statusOptions(params, callbackOrigin)));
             const host = getObservedWaitHost(pi);
             await host?.refreshManagedResults();
             const durableId = typeof params.id === "string" && params.id && host?.isDurableTask(params.id) === true;
@@ -674,6 +691,8 @@ async function runAction(pi, params, ctx, callbackOrigin, getActiveSession, sign
 /** Ordinary lists reuse retained activity; explicit filtered/paged lists open history. */
 async function durableAwareList(pi, params, origin, ctx) {
     const options = listOptions(params, origin);
+    if (directRegistry.getStore())
+        return formatList(options);
     const history = backgroundListNeedsHistory(params);
     const snapshot = origin && !unavailableSessionOrigins.has(origin) ? await backgroundObservation(pi, ctx, history, params.all === true, { limit: options.limit, statuses: options.statuses, cursor: options.cursor }) : undefined;
     if (snapshot && snapshot.status !== "ready")
@@ -753,6 +772,8 @@ function readableError(error) {
  * same `resolve*SandboxPlan` helpers the legacy route uses.
  */
 async function durableLaunchText(pi, kind, params, ctx, onLaunch) {
+    if (directRegistry.getStore())
+        return undefined;
     const host = getObservedWaitHost(pi);
     if (!host || params.ssh || !host.available && !host.hasActivated)
         return undefined;
@@ -768,6 +789,8 @@ async function durableLaunchText(pi, kind, params, ctx, onLaunch) {
     }
 }
 async function durableStatusText(pi, id, ctx, params) {
+    if (directRegistry.getStore())
+        return undefined;
     const host = getObservedWaitHost(pi);
     if (!host || !host.isDurableTask(id))
         return undefined;
@@ -793,6 +816,8 @@ async function durableStatusText(pi, id, ctx, params) {
     }
 }
 async function durableLogText(pi, id, params, ctx) {
+    if (directRegistry.getStore())
+        return undefined;
     const host = getObservedWaitHost(pi);
     if (!host || !host.isDurableTask(id))
         return undefined;
@@ -810,6 +835,8 @@ async function durableLogText(pi, id, params, ctx) {
     }
 }
 async function durableStopText(pi, id, ctx, requestId) {
+    if (directRegistry.getStore())
+        return undefined;
     const host = getObservedWaitHost(pi);
     if (!host || !host.isDurableTask(id))
         return undefined;

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { cursorKind } from "./shared-log-utils.domain.mjs";
+import { classifyBackgroundStartupFailure } from "./execution-mode.domain.mjs";
 const hostedClients = new WeakSet();
 const connectionAborts = new WeakMap();
 const clients = new WeakMap();
@@ -114,7 +115,8 @@ function observationClient(pi, scope) {
             const ensure = async (timeoutMs, signal) => {
                 const installer = new URL("../runtime-client/src/runtime/client.mjs", import.meta.url).href;
                 const { ensureRuntimeInBackground } = await import(installer);
-                await ensureRuntimeInBackground({ agentDir: root, serverDir: process.env.PI_SERVER_DIR, timeoutMs, signal });
+                await ensureRuntimeInBackground({ agentDir: root, serverDir: process.env.PI_SERVER_DIR, timeoutMs, signal })
+                    .catch((error) => classifyBackgroundStartupFailure(error, signal));
             };
             let registration;
             try {

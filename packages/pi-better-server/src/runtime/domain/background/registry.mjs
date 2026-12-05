@@ -1,4 +1,5 @@
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.mjs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,6 +13,8 @@ const indexIdsCache = new Map();
 const initializedIndexes = new Set();
 const metaChangedListeners = new Set();
 const registryIo = { fullDirectoryReads: 0, indexDirectoryReads: 0, metadataFileReads: 0, terminalMetadataFileReads: 0, indexRevisionChecks: 0 };
+export const directRegistry = new AsyncLocalStorage();
+export const isDirectTaskId = (id) => typeof id === "string" && id.startsWith("bg_direct_");
 export function getRegistryIoMetrics() {
     return { ...registryIo };
 }
@@ -23,6 +26,9 @@ export function resetRegistryIoMetrics() {
     registryIo.indexRevisionChecks = 0;
 }
 export function baseDir() {
+    const direct = directRegistry.getStore();
+    if (direct)
+        return direct;
     const vitestPoolId = process.env.VITEST_POOL_ID;
     const directory = vitestPoolId && /^\d+$/.test(vitestPoolId)
         ? `pi-better-background-tasks-vitest-${vitestPoolId}`
@@ -53,7 +59,8 @@ export function sandboxProfilePathFor(id) {
 }
 export function nextTaskId() {
     seq += 1;
-    return `bg_${process.pid.toString(36)}_${Date.now().toString(36)}_${seq}`;
+    const prefix = directRegistry.getStore() ? "bg_direct" : "bg";
+    return `${prefix}_${process.pid.toString(36)}_${Date.now().toString(36)}_${seq}`;
 }
 export function ensureTaskDir(id) {
     mkdirSync(taskDir(id), { recursive: true });
@@ -100,6 +107,9 @@ function metaShapeProblem(meta, id) {
  * an unreadable file as proof that a task does not exist.
  */
 export function inspectMeta(id) {
+    if (directRegistry.getStore() && !/^bg_direct_[a-z0-9]+_[a-z0-9]+_\d+$/.test(id)) {
+        return { id, found: false, readable: false };
+    }
     const path = metaPathFor(id);
     try {
         registryIo.metadataFileReads += 1;

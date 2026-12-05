@@ -1,0 +1,151 @@
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { directRegistry, onMetaChanged } from "./registry.js";
+import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
+import { createBackgroundTaskRuntime } from "./runtime.js";
+import { isTerminalStatus, type BackgroundTaskMeta } from "./types.js";
+import { currentForegroundSandboxPolicy } from "./sandbox.js";
+import { getCallbackBatcher } from "./shared-callback-batcher.js";
+
+export const DIRECT_LIMIT = "Direct Background Tasks use live-session callbacks. Durable waits, worker continuation and watch_delivery require Managed execution.";
+export const DIRECT_CAPABILITIES = { callbacks: true, durableWaits: false, assignmentContinuation: false };
+
+function loadPersistedPolicyReader() {
+  const server = createRequire(import.meta.url).resolve("pi-better-server/package.json");
+  const module = new URL("src/runtime/domain/sandbox-policy/permission-settings.domain.mjs", pathToFileURL(server));
+  return import(module.href);
+}
+
+export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
+  let directory: string | undefined;
+  let sessionId: string | undefined;
+  let workspace: string | undefined;
+  let liveContext: ExtensionContext | undefined;
+  let closed = false;
+  let closing: Promise<void> | undefined;
+  let policyReader: ReturnType<typeof loadPersistedPolicyReader> | undefined;
+  const records = new Map<string, BackgroundTaskMeta>();
+  const reasons = new Map<string, string>();
+  const offMeta = onMetaChanged(meta => {
+    if (meta && directory && directRegistry.getStore() === directory) records.set(meta.id, meta);
+  });
+  const runtime = createBackgroundTaskRuntime(undefined, (origin, event) => {
+    getCallbackBatcher(pi).enqueue({ ...event, getSuppressionReason: () => {
+      if (!liveContext || closed) return "The Direct Background session closed";
+      if (origin?.branchId && !liveContext.sessionManager.getBranch().some(entry => entry.id === origin.branchId)) {
+        return "The originating branch is no longer active";
+      }
+      return event.getSuppressionReason?.();
+    } });
+  }, {
+    assert() { if (closed) throw new Error("The Direct Background session is closing"); },
+  }, undefined, true);
+
+  function privateDirectory(path: string): void {
+    const stat = lstatSync(path);
+    if (!stat.isDirectory() || !isPrivateRuntimePath(path, stat)) throw new Error(`Unsafe Direct Background storage at ${path}`);
+  }
+  function open(context: ExtensionContext): string {
+    if (closed) throw new Error("The Direct Background session is closed");
+    const owner = context.sessionManager.getSessionId();
+    if (!owner || (sessionId && (sessionId !== owner || workspace !== context.cwd))) {
+      throw new Error("Direct Background tasks require the owning live session");
+    }
+    liveContext = context;
+    if (!directory) {
+      const configuredRoot = getAgentDir();
+      if (lstatSync(configuredRoot).isSymbolicLink()) throw new Error(`Unsafe Direct Background agent directory alias at ${configuredRoot}`);
+      const root = realpathSync(configuredRoot);
+      // Pi may create its config root with mode 0755. The root must reject
+      // other writers, and the directory holding task data must be private.
+      const stat = lstatSync(root);
+      if (!stat.isDirectory() || (process.platform === "win32"
+        ? !isPrivateRuntimePath(root, stat)
+        : stat.uid !== process.getuid?.() || Boolean(stat.mode & 0o022))) {
+        throw new Error(`Unsafe Direct Background agent directory at ${root}`);
+      }
+      const storage = join(root, "background-direct");
+      try { mkdirSync(storage, { mode: 0o700 }); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      privateDirectory(storage);
+      const created = mkdtempSync(join(storage, "session-"));
+      privateDirectory(created);
+      directory = created;
+      workspace = context.cwd;
+      sessionId = owner;
+    }
+    return directory;
+  }
+
+  return {
+    runtime,
+    async preflight(context: ExtensionContext, signal?: AbortSignal) {
+      signal?.throwIfAborted();
+      const { readPermissionSettings } = await (policyReader ??= loadPersistedPolicyReader());
+      const mandatory = readPermissionSettings({ agentDir: getAgentDir }).background;
+      const captured = currentForegroundSandboxPolicy(pi);
+      if (mandatory.enabled && captured?.state !== "failed" && captured?.state !== "unavailable") {
+        const permissions = captured?.permissions;
+        const expected = (key: string) => key === "shell" ? mandatory[key] !== false : mandatory[key] ?? null;
+        const actual = (key: string) => key === "shell" ? permissions?.shell !== false : permissions?.[key as keyof typeof permissions] ?? null;
+        if (captured?.state !== "enabled" || !permissions?.enabled || Object.keys(mandatory).some(key => expected(key) !== actual(key))) {
+          throw new Error("Direct Background cannot verify the configured sandbox permissions. Load pi-better-sandbox and refresh the Background tasks profile in /harness-settings sandbox.");
+        }
+      }
+      signal?.throwIfAborted();
+      open(context);
+    },
+    noteParentContext(context: ExtensionContext) { if (!closed) liveContext = context; },
+    run<T>(context: ExtensionContext, work: () => T): T { return directRegistry.run(open(context), work); },
+    read<T>(work: () => T): T | undefined { return directory && !closed ? directRegistry.run(directory, work) : undefined; },
+    owns(id: string) { return !closed && records.has(id); },
+    isLocal(id: string) {
+      const meta = records.get(id);
+      return !closed && !!meta && !meta.ssh && !meta.remote;
+    },
+    records: () => records.values(),
+    fallbackReason: (id: string) => reasons.get(id),
+    noteFallback(ids: string[], reason: string) { for (const id of ids) reasons.set(id, reason); },
+    close(context: ExtensionContext) {
+      return closing ??= (async () => {
+        closed = true;
+        runtime.suspendScheduledWork();
+        offMeta();
+        if (!directory) return;
+        const storage = directory;
+        const active = [...records.values()].filter(meta => !isTerminalStatus(meta.status));
+        const pending = new Set(active.map(meta => meta.id));
+        const errors: string[] = [];
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.all(active.map(meta => directRegistry.run(storage, async () => {
+              try {
+                const result = await runtime.stopTask(pi, meta.id);
+                if (result?.stopError || !result || !isTerminalStatus(result.status) || meta.remote && meta.remote.session !== "tmux") {
+                  throw new Error(result?.stopError ?? "remote or process cleanup could not be verified");
+                }
+                pending.delete(meta.id);
+              } catch (error) { errors.push(`${meta.id}: ${String(error)}`); }
+            }))),
+            new Promise<void>(resolve => { timer = setTimeout(resolve, 4_000); }),
+          ]);
+          const unverified = active.filter(meta => pending.has(meta.id));
+          if (unverified.length) {
+            const message = `Direct Background cleanup unconfirmed for ${unverified.map(meta => meta.id).join(", ")}. Evidence: ${storage}. ${errors.join("; ")}`;
+            if (context.hasUI) context.ui.notify(message, "warning");
+            console.error(message);
+          } else {
+            try { rmSync(storage, { recursive: true, force: true }); }
+            catch (error) { console.error(`Direct Background could not remove ${storage}: ${String(error)}`); }
+          }
+        } finally { clearTimeout(timer); records.clear(); reasons.clear(); }
+      })();
+    },
+  };
+}
+
+export type DirectBackgroundFrontend = ReturnType<typeof createDirectBackgroundFrontend>;
