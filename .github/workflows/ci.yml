@@ -311,11 +311,13 @@ jobs:
         with:
           node-version: 24
 
-      - name: Installed Direct workers and background tasks under an ordinary Windows account
+      - name: Installed runtime modes for both components under an ordinary Windows account
         if: env.AFFECTED == 'true'
         run: |
           New-Item -ItemType Directory packs | Out-Null
-          npm pack -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness --pack-destination packs
+          npm pack -w pi-better-server --pack-destination packs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm pack -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness --pack-destination packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly
 

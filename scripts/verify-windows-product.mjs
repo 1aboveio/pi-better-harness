@@ -95,10 +95,11 @@ function verifyDirect(directory, entry, backgroundEntry) {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 180000,
   });
 }
-function verifyDirectBackground(directory, entries, autoCache) {
+function verifyDirectBackground(directory, entries, autoCache, combined = false) {
   const fixture = "direct-background-tools.mjs";
   copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), join(directory, fixture));
-  execFileSync(process.execPath, [fixture, ...entries], {
+  const args = combined ? ["--import", "tsx", fixture, "--combined", ...entries] : [fixture, ...entries];
+  execFileSync(process.execPath, args, {
     cwd: directory, env: { ...env, ...(autoCache && { PI_TEST_BACKGROUND_AUTO_CACHE: autoCache }) },
     stdio: "inherit", windowsHide: true, timeout: 240000,
   });
@@ -138,10 +139,10 @@ try {
   npmRun(install, ["install", ...candidates, ...sdk]);
   if (process.argv.includes("--direct-only")) {
     verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts", "node_modules/pi-better-harness/extensions/background-tasks/index.ts");
-    verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`));
+    verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), undefined, true);
     const standalone = installStandalone(root);
     verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts");
-    verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts"]);
+    verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts", "node_modules/pi-better-subagents/index.ts"], undefined, true);
   } else {
     if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
     const manifest = join(install, "node_modules/pi-better-harness/package.json");

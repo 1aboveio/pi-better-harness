@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { Script } from "node:vm";
@@ -17,18 +17,32 @@ process.env.PI_BETTER_CALLBACK_BATCH_MS = "50";
 process.env.PI_OFFLINE = "1";
 delete process.env.PI_SERVER_DIR;
 const settings = join(agentDir, "settings.json");
-const mode = executionMode => writeFileSync(settings, JSON.stringify({ piBetterHarness: {
-  subagents: { executionMode: "direct" }, backgroundTasks: { executionMode },
-} }));
-mode("direct");
+const autoCache = process.env.PI_TEST_BACKGROUND_AUTO_CACHE;
+const combined = process.argv.includes("--combined");
+const extensions = process.argv.slice(2).filter(arg => arg !== "--combined").map(path => resolve(path));
+assert.ok(extensions.length && extensions.every(existsSync), "Pass the installed Background Tasks and optional Subagents entrypoints");
+let model;
+const modelRequests = new Map();
+let subagents = "inherit";
+const mode = (executionMode, subagentOverride = subagents) => {
+  subagents = subagentOverride;
+  writeFileSync(settings, JSON.stringify({ defaultProvider: "test", defaultModel: "model", piBetterHarness: {
+    runtime: { executionMode: "direct" }, subagents: { executionMode: subagents }, backgroundTasks: { executionMode },
+  } }));
+};
+mode("inherit");
+if (combined) {
+  process.env.PATH = [resolve("node_modules/.bin"), process.env.PATH].join(delimiter);
+  if (process.platform === "win32" && !autoCache) process.env.PI_SERVER_RUNTIME_ROOT = join(root, "offline-cache");
+  const { continuationModels, startContinuationModel } = await import("./packages/pi-better-server/test/support/subagent-offline-model.ts");
+  model = await startContinuationModel(root, prompt => modelRequests.set(prompt, (modelRequests.get(prompt) ?? 0) + 1));
+  writeFileSync(join(agentDir, "models.json"), JSON.stringify(continuationModels(model.baseUrl)));
+}
 
 const { createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices, SessionManager } = await import("@earendil-works/pi-coding-agent");
-const autoCache = process.env.PI_TEST_BACKGROUND_AUTO_CACHE;
 const runtimeIdleMs = 2000;
 // The recovered runtime has no hosted sessions, so daemonIdleMs does not govern its exit.
 if (autoCache) process.env.PI_SERVER_RUNTIME_IDLE_MS = String(runtimeIdleMs);
-const extensions = process.argv.slice(2).map(path => resolve(path));
-assert.ok(extensions.length, "Pass the installed Background Tasks entrypoint");
 let runtime;
 let managedOwners;
 let testFailed = false;
@@ -129,8 +143,26 @@ try {
     assert.equal(result.details.owner.sessionId, runtime.session.sessionManager.getSessionId());
     assert.equal(result.details.capabilities.durableWaits, false);
   }
+  const assertMode = (actual, requestedMode, effectiveMode, source) => assert.deepEqual(actual, { requestedMode, effectiveMode, source });
+  const runSubagent = async (prompt) => {
+    const worker = await call("subagent_spawn", { model: "test/model", thinking: "off", tools: "read", skills: [], isolation: false,
+      callback: false, prompt });
+    assert.equal(worker.details.executionMode, "direct");
+    await eventually(async () => {
+      const result = await call("subagent_result", { id: worker.details.runId });
+      assert.doesNotMatch(text(result), / · failed · /);
+      return result.details.status === "completed" && text(result).includes("INITIAL ANSWER");
+    });
+    assert.equal(modelRequests.get(prompt), 1, "the offline model saw exactly one request for this worker prompt");
+    return worker.details;
+  };
   const spawn = await call("bg_task_spawn", spec('console.log("direct-spawn-output")'));
   assertDirect(spawn);
+  assertMode(spawn.details.runtimeMode, "inherit", "direct", "global");
+  if (combined) {
+    assertMode((await call("subagent_settings", {})).details.runtimeMode, "inherit", "direct", "global");
+    assertMode((await runSubagent("Global Direct offline worker")).runtimeMode, "inherit", "direct", "global");
+  }
   const { id } = spawn.details;
   assert.ok(id);
   await eventually(async () => text(await call("bg_task_status", { id })).includes("succeeded"));
@@ -175,7 +207,7 @@ try {
   const stopReceipt = text(await call("bg_task_stop", { id: stopped.id }));
   assert.match(stopReceipt, process.platform === "win32" ? /cleanup confirmed/ : /Whole-tree cleanup is unproven/);
   await eventually(() => stopped.pids.every(pid => !probe(pid)));
-  mode("direct");
+  mode("inherit");
 
   // Persist a transcript entry so the original owner can be reopened through /resume.
   manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Offline fixture session" }],
@@ -221,6 +253,34 @@ try {
 
   assert.ok(!existsSync(join(agentDir, "server-registration-v1.json")), "Direct initialized Managed runtime");
   assert.ok(!existsSync(join(agentDir, "background-tool-admission")), "Direct used Managed admission");
+  assert.ok(!existsSync(join(agentDir, "subagent-launch-admission")), "Direct Subagents used Managed admission");
+  if (combined) console.log("Global Direct ran both installed components with real processes and no Managed startup");
+  if (combined && !autoCache) {
+    const marker = join(root, "portable-auto-launches.txt");
+    const once = spec(`require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'ran\\n')`);
+    mode("managed", "auto");
+    assertMode((await call("subagent_settings", {})).details.runtimeMode, "auto", "auto", "component");
+    await assert.rejects(() => call("bg_task_spawn", once), /Offline cache miss/);
+    assert.ok(!existsSync(marker));
+    mode("auto");
+    const fellBack = await call("bg_task_spawn", { ...once, callback: false });
+    assertDirect(fellBack);
+    assertMode(fellBack.details.runtimeMode, "auto", "auto", "component");
+    assert.match(fellBack.details.fallback?.message, /Offline cache miss/);
+    assert.equal(fellBack.details.fallback.stage, "runtime-cache-miss");
+    assert.equal(fellBack.details.fallback.admission, "not-submitted");
+    await eventually(async () => text(await call("bg_task_status", { id: fellBack.details.id })).includes("succeeded"));
+    assert.equal(readFileSync(marker, "utf8"), "ran\n");
+    const worker = await runSubagent("Auto fallback offline worker");
+    assertMode(worker.runtimeMode, "auto", "auto", "component");
+    assert.equal(worker.fallback?.stage, "runtime-cache-miss");
+    assert.equal(worker.fallback?.admission, "not-submitted");
+    mode("inherit", "inherit");
+    const retained = await call("bg_task_status", { id: fellBack.details.id });
+    assertMode(retained.details.runtimeMode, "auto", "auto", "component");
+    assert.deepEqual(retained.details.fallback, fellBack.details.fallback);
+    console.log("Both explicit Auto overrides won over global Direct and real cold-cache fallback executed once per request");
+  }
   if (autoCache) {
     assert.equal(process.platform, "win32");
     managedRuntime = await inspectManagedRuntime();
@@ -246,10 +306,13 @@ try {
     const fallback = await call("bg_task_spawn", { ...once, callback: false });
     assertDirect(fallback);
     assert.match(fallback.details.fallbackReason, /no usable Windows runtime root/);
+    assert.equal(fallback.details.fallback.stage, "runtime-cache-root");
+    assert.equal(fallback.details.fallback.admission, "not-submitted");
     await eventually(async () => text(await call("bg_task_status", { id: fallback.details.id })).includes("succeeded"));
     assert.equal(readFileSync(marker, "utf8"), "ran\n");
     const watched = await call("bg_task_watch", { ...once, callback: false, success_when: { type: "exit_code", equals: 0 } });
     assertDirect(watched);
+    assert.deepEqual(watched.details.fallback, fallback.details.fallback);
     await eventually(async () => text(await call("bg_task_status", { id: watched.details.id })).includes("succeeded"));
     assert.equal(readFileSync(marker, "utf8"), "ran\nran\n");
     process.env.LOCALAPPDATA = originalLocal;
@@ -260,6 +323,13 @@ try {
     await eventually(async () => text(await call("bg_task_log", { id: recovered.details.id })).includes("auto-output"));
     assert.equal(readFileSync(marker, "utf8"), "ran\nran\nran\n");
     assertDirect(await call("bg_task_status", { id: fallback.details.id }));
+    const managed = await call("bg_task_spawn", { ...spec('console.log("managed-retention"); setInterval(() => {}, 1000);'), callback: false });
+    assert.equal(managed.details.executionMode, "managed");
+    mode("inherit");
+    await eventually(async () => text(await call("bg_task_log", { id: managed.details.id })).includes("managed-retention"));
+    const stoppedManaged = await call("bg_task_stop", { id: managed.details.id });
+    assert.equal(stoppedManaged.details.executionMode, "managed");
+    await eventually(async () => /cancelled/.test(text(await call("bg_task_status", { id: managed.details.id }))));
     console.log("Synthetic Windows runtime ACL refusal and exactly-once Auto spawn/watch passed; later launch used Managed");
     mode("direct");
   }
@@ -272,7 +342,8 @@ try {
   throw error;
 } finally {
   try {
-    await runtime?.dispose();
+    try { await runtime?.dispose(); }
+    finally { await model?.close(); }
     await managedRuntime?.waitForExit(managedOwners);
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   } catch (error) {

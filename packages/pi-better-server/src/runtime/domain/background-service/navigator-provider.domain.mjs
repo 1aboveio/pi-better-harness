@@ -85,7 +85,7 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
             ...(managed ? managed.rows() : visibleMetas(now).map((meta) => rowFromMeta(meta, now))),
             ...directMetas(now).map(meta => ({
                 ...rowFromMeta(meta, now, false),
-                secondary: direct?.fallbackReason(meta.id) ? "Direct (Auto fallback)" : "Direct",
+                secondary: direct?.decision(meta.id)?.fallback ? "Direct (Auto fallback)" : "Direct",
             })),
             ...durableRows(visibleDurableTasks(now), now),
         ],
@@ -99,7 +99,7 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
                 if (!detail)
                     return null;
                 detail.metadata?.push({ label: "backend", value: "Direct (live foreground)" }, { label: "owner", value: activeNavigatorOrigin?.sessionId ?? "unknown" }, { label: "capabilities", value: "Live callbacks and local evidence" });
-                const reason = direct.fallbackReason(id);
+                const reason = direct.decision(id)?.fallback?.message;
                 if (reason)
                     detail.metadata?.push({ label: "Auto fallback", value: reason });
                 return detail;

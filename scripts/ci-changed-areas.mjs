@@ -65,6 +65,11 @@ const AREA_PATTERNS = {
     "docs/tests/sandbox-compatibility.smoke.manifest.json",
   ],
   windows: [
+    "packages/harness-settings/runtime-*.ts",
+    "packages/pi-better-harness/extensions/settings/runtime-modes.ts",
+    "scripts/smoke-direct-subagents.mjs",
+    "scripts/verify-windows-product.mjs",
+    "scripts/verify-windows-runtime-user.ps1",
     "scripts/fixtures/direct-background-tools.mjs",
     "scripts/fixtures/windows-auto-subagents.mjs",
     "scripts/smoke-direct-subagents.mjs",

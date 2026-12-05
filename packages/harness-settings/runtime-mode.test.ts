@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { EXECUTION_MODES, EXECUTION_OVERRIDES, canFallbackToDirect, resolveRuntimeMode, type RuntimeFailure } from "./runtime-mode.ts";
+import { EXECUTION_MODES, EXECUTION_OVERRIDES, canFallbackToDirect, managedStartupFailure, resolveRuntimeMode, type RuntimeFailure } from "./runtime-mode.ts";
 import { readRuntimeModes, writeRuntimeMode } from "./runtime-mode-settings.ts";
 import * as bundled from "../pi-better-harness/extensions/shared-runtime-mode-settings.ts";
 import * as background from "../pi-better-background-tasks/src/shared-runtime-mode-settings.ts";
@@ -70,4 +70,16 @@ test("Auto fallback requires infrastructure failure, no admission, and independe
   for (const directPreflight of ["denied", "untested"] as const) assert.equal(canFallbackToDirect({ ...eligible, directPreflight }), false);
   assert.equal(canFallbackToDirect({ ...eligible, supportsDirect: false }), false);
   assert.equal(canFallbackToDirect({ ...eligible, cancelled: true }), false);
+});
+
+test("startup evidence preserves the canonical #1044 phase and rejects untyped permission errors", () => {
+  const typed = Object.assign(new Error("The executable cache refused access"), {
+    code: "MANAGED_STARTUP_UNAVAILABLE", phase: "runtime-cache-root",
+  });
+  assert.deepEqual(managedStartupFailure(typed), { reason: "infrastructure-unavailable", stage: "runtime-cache-root",
+    admission: "not-submitted", message: typed.message });
+  for (const message of ["EACCES", "runtime-unavailable: invalid registration", "permission: unsafe runtime state", "sandbox policy refused",
+    "runtime-unavailable: Error: permission: no usable Windows runtime root", "runtime-unavailable: Error: permission: Windows refused to start the verified runtime"]) {
+    assert.equal(managedStartupFailure(new Error(message)), undefined);
+  }
 });

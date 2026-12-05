@@ -1,4 +1,5 @@
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -10,6 +11,8 @@ import { isTerminalStatus, type BackgroundTaskMeta } from "./types.js";
 import { currentForegroundSandboxPolicy } from "./sandbox.js";
 import { getCallbackBatcher } from "./shared-callback-batcher.js";
 import { formatOwnedProcessCleanup } from "./output.js";
+import type { ResolvedRuntimeMode, RuntimeFailure } from "./shared-runtime-mode.ts";
+import { verifyManagedFallbackState } from "./shared-runtime-fallback-state.ts";
 
 export const DIRECT_LIMIT = "Direct Background Tasks use live-session callbacks. Durable waits, worker continuation and watch_delivery require Managed execution.";
 export const DIRECT_CAPABILITIES = { callbacks: true, durableWaits: false, assignmentContinuation: false };
@@ -29,7 +32,8 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
   let closing: Promise<void> | undefined;
   let policyReader: ReturnType<typeof loadPersistedPolicyReader> | undefined;
   const records = new Map<string, BackgroundTaskMeta>();
-  const reasons = new Map<string, string>();
+  const decisions = new Map<string, { runtimeMode: ResolvedRuntimeMode; fallback?: RuntimeFailure }>();
+  const authorize = new AsyncLocalStorage<(() => void) | undefined>();
   const offMeta = onMetaChanged(meta => {
     if (meta && directory && directRegistry.getStore() === directory) records.set(meta.id, meta);
   });
@@ -43,6 +47,7 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
     } });
   }, {
     assert() { if (closed) throw new Error("The Direct Background session is closing"); },
+    prepared() { authorize.getStore()?.(); },
   }, undefined, true);
 
   function privateDirectory(path: string): void {
@@ -89,8 +94,9 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
 
   return {
     runtime,
-    async preflight(context: ExtensionContext, signal?: AbortSignal) {
+    async preflight(context: ExtensionContext, signal?: AbortSignal, fallback = false) {
       signal?.throwIfAborted();
+      if (fallback) await verifyManagedFallbackState(getAgentDir(), new URL("../runtime-client/src/runtime/", import.meta.url));
       const { readPermissionSettings } = await (policyReader ??= loadPersistedPolicyReader());
       const mandatory = readPermissionSettings({ agentDir: getAgentDir }).background;
       const captured = currentForegroundSandboxPolicy(pi);
@@ -106,7 +112,9 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
       open(context);
     },
     noteParentContext(context: ExtensionContext) { if (!closed) liveContext = context; },
-    run<T>(context: ExtensionContext, work: () => T): T { return directRegistry.run(open(context), work); },
+    run<T>(context: ExtensionContext, work: () => T, check?: () => void): T {
+      return directRegistry.run(open(context), () => authorize.run(check, work));
+    },
     read<T>(work: () => T): T | undefined { return directory && !closed ? directRegistry.run(directory, work) : undefined; },
     owns(id: string) { return !closed && records.has(id); },
     isLocal(id: string) {
@@ -114,8 +122,10 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
       return !closed && !!meta && !meta.ssh && !meta.remote;
     },
     records: () => records.values(),
-    fallbackReason: (id: string) => reasons.get(id),
-    noteFallback(ids: string[], reason: string) { for (const id of ids) reasons.set(id, reason); },
+    decision: (id: string) => decisions.get(id),
+    noteDecision(ids: string[], decision: { runtimeMode: ResolvedRuntimeMode; fallback?: RuntimeFailure }) {
+      for (const id of ids) decisions.set(id, decision);
+    },
     close(context: ExtensionContext) {
       return closing ??= (async () => {
         closed = true;
@@ -158,7 +168,7 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
             try { rmSync(storage, { recursive: true, force: true }); }
             catch (error) { console.error(`Direct Background could not remove ${storage}: ${String(error)}`); }
           }
-        } finally { clearTimeout(timer); records.clear(); reasons.clear(); }
+        } finally { clearTimeout(timer); records.clear(); decisions.clear(); }
       })();
     },
   };

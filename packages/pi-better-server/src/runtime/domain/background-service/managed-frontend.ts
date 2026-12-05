@@ -10,15 +10,33 @@ import type { ObservedWaitHost } from "./observed-waits.js";
 import { observeNavigatorLaunch } from './shared-navigator.ts';
 import { ciObservationRevision, requestCiRecoveryWake, supervisorConsultTool, supervisorOutcome, supervisorRecoveryType } from './ci-observation.js';
 import { DIRECT_CAPABILITIES, DIRECT_LIMIT, type DirectBackgroundFrontend } from './direct-frontend.js';
-import { ManagedStartupFailure, type BackgroundRoutingPolicy } from './execution-mode.js';
+import { ManagedStartupFailure } from './execution-mode.js';
+import { readRuntimeModes } from './shared-runtime-mode-settings.ts';
+import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST, type ResolvedRuntimeMode, type RuntimeAvailability,
+    type RuntimeBackend, type RuntimeFailure, type RuntimeModeStatus, type RuntimeModeStatusRequest } from './shared-runtime-mode.ts';
 import { isDirectTaskId } from './registry.js';
 import { mixedBackgroundList } from './tools.js';
 /** Native transcript delivery and cached UI projections; no coordinator or supervisor. */
-export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { policy: BackgroundRoutingPolicy; direct: DirectBackgroundFrontend }) {
-    let effectiveMode: 'managed' | 'direct' | undefined;
+export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { direct: DirectBackgroundFrontend; selection?: () => ResolvedRuntimeMode }) {
+    let backend: RuntimeBackend | undefined;
+    let lastFallback: RuntimeFailure | undefined;
+    let availability: Record<RuntimeBackend, RuntimeAvailability> = { managed: { status: 'untested' }, direct: { status: 'untested' } };
     let managedUsed = false;
-    const mode = () => routing?.policy.mode() ?? 'managed';
-    const directSelected = () => mode() === 'direct' || mode() === 'auto' && effectiveMode === 'direct';
+    const selection = routing?.selection ?? (() => routing ? readRuntimeModes().backgroundTasks
+        : { requestedMode: 'managed', effectiveMode: 'managed', source: 'default' } as const);
+    const directSelected = (mode = selection().effectiveMode) => mode === 'direct' || mode === 'auto' && backend === 'direct';
+    const resetAvailability = () => {
+        backend = lastFallback = undefined;
+        availability = { managed: { status: 'untested' }, direct: { status: 'untested' } };
+    };
+    const stopStatus = routing && pi.events?.on?.(RUNTIME_MODE_STATUS_REQUEST, (payload: unknown) => {
+        const request = payload as RuntimeModeStatusRequest | undefined;
+        if (typeof request?.reply !== 'function') return;
+        const status: RuntimeModeStatus = { version: 1, component: 'backgroundTasks', ...selection(),
+            backends: { managed: { supported: true, availability: availability.managed }, direct: { supported: true, availability: availability.direct } },
+            ...(backend && { backend }), ...(lastFallback && { fallback: lastFallback }) };
+        request.reply(status);
+    });
     const definitions = new Map<string, any>();
     const managedOnly = new Set(['wait_for_operations', 'acknowledge_operation_result', 'bg_task_wait_cancel', 'bg_task_wait_list', 'watch_delivery']);
     let ctx: ExtensionContext | undefined, generation = 0, refresh: Promise<void> | undefined, dirty=false;
@@ -35,7 +53,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { po
             ownership.clear(); rows = []; legacyRows = []; details.clear(); logs.clear(); retainedTasks.clear(); generation++;
             pendingAttention.clear();
             managedUsed = false;
-            effectiveMode = undefined;
+            resetAvailability();
         }
         ctx = context; adoptedScope = scopeOf(context);
     };
@@ -222,7 +240,8 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { po
             ownership.clear();
             pendingAttention.clear();
             managedUsed = false;
-            effectiveMode = undefined;
+            resetAvailability();
+            if (typeof stopStatus === 'function') stopStatus();
         },
         isParentOriginActive: active,
         onDurableTaskChange(listener: (change: any) => void) { listeners.add(listener); return () => listeners.delete(listener); },
@@ -264,46 +283,56 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { po
                             throw new Error('Native Background context unavailable');
                         adoptContext(context);
                         const capturedGeneration = generation, capturedScope = adoptedScope;
-                        const selected = mode();
+                        const runtimeMode = selection();
+                        const selected = runtimeMode.effectiveMode;
+                        const currentScope = () => capturedGeneration === generation && capturedScope === adoptedScope;
                         const spawning = ['bg_task_spawn', 'bg_task_spawn_batch', 'bg_task_watch'].includes(definition.name)
                             || definition.name === 'bg_task' && ['spawn', 'watch'].includes(params?.action);
                         const actionWrapper = ['bg_task', 'bg_status'].includes(definition.name);
                         const list = definition.name === 'bg_task_list' || actionWrapper && params?.action === 'list';
                         const listOrClear = list || actionWrapper && params?.action === 'clear' && !params.id;
                         if (routing && managedOnly.has(definition.name) && (
-                            params?.task_ids?.some(isDirectTaskId) || directSelected() && (definition.name === 'watch_delivery' || !managedUsed)
+                            params?.task_ids?.some(isDirectTaskId) || directSelected(selected) && (definition.name === 'watch_delivery' || !managedUsed)
                         )) throw new Error(DIRECT_LIMIT);
                         const executeDirect = async (failure?: ManagedStartupFailure) => {
                             if (!routing) throw new Error(DIRECT_LIMIT);
                             signal?.throwIfAborted();
-                            if (capturedGeneration !== generation || capturedScope !== adoptedScope) throw new Error('Direct Background launch cancelled because its session changed');
+                            if (!currentScope()) throw new Error('Direct Background launch cancelled because its session changed');
                             if (!spawning && isDirectTaskId(params?.id) && !routing.direct.owns(params.id)) {
                                 throw new Error(`Direct task ${params.id} is unavailable to this live session. Inspect it from its original foreground if still open.`);
                             }
                             if (spawning) {
-                                try { await routing.direct.preflight(context, signal); }
+                                try { await routing.direct.preflight(context, signal, Boolean(failure)); }
                                 catch (error) {
                                     if (!failure) throw error;
                                     signal?.throwIfAborted();
-                                    throw new Error(`Managed startup failed before submission: ${failure.message}\nDirect refused: ${String(error)}`, { cause: error });
+                                    throw new AggregateError([failure, error], `Managed startup failed before submission: ${failure.message}\nDirect refused: ${String(error)}`, { cause: failure });
                                 }
                             }
-                            if (capturedGeneration !== generation || capturedScope !== adoptedScope) throw new Error('Direct Background launch cancelled because its session changed');
-                            if (failure && !routing.policy.fallback(selected, failure)) throw failure;
-                            const fallbackReason = failure?.message;
+                            if (!currentScope()) throw new Error('Direct Background launch cancelled because its session changed');
+                            const fallback = failure?.failure;
                             const local = definition.name === 'bg_task' && spawning
                                 ? definitions.get(`bg_task_${params.action}`) : definition;
-                            const result = await routing.direct.run(context, () => local.execute(id, params, signal, update, context));
+                            const result = await routing.direct.run(context, () => local.execute(id, params, signal, update, context), () => {
+                                signal?.throwIfAborted();
+                                if (!currentScope()) throw new Error('Direct Background launch cancelled because its session changed');
+                                if (fallback && !canFallbackToDirect({ mode: selected, managedFailure: fallback, supportsDirect: true,
+                                    directPreflight: 'passed', cancelled: signal?.aborted === true })) throw failure;
+                            });
                             const launchedIds = result.details?.launched?.map((job: { id: string }) => job.id) ?? (result.details?.id ? [result.details.id] : []);
-                            if (fallbackReason) routing.direct.noteFallback(launchedIds, fallbackReason);
-                            const reason = fallbackReason ?? routing.direct.fallbackReason(params?.id);
-                            if (spawning) effectiveMode = 'direct';
+                            const decision = spawning ? { runtimeMode, ...(fallback && { fallback }) } : routing.direct.decision(params?.id);
+                            if (spawning && currentScope() && launchedIds.length) {
+                                routing.direct.noteDecision(launchedIds, decision!);
+                                backend = 'direct'; lastFallback = fallback;
+                                availability.direct = { status: 'available' };
+                            }
+                            const reason = decision?.fallback?.message;
                             const owner = { kind: 'foreground-session', workspace: context.cwd, sessionId: context.sessionManager.getSessionId() };
-                            return { ...result, details: { ...result.details, executionMode: 'direct', owner, capabilities: DIRECT_CAPABILITIES, fallbackReason: reason },
+                            return { ...result, details: { ...result.details, ...decision, executionMode: 'direct', owner, capabilities: DIRECT_CAPABILITIES, fallbackReason: reason },
                                 content: [...result.content, { type: 'text', text: `Backend: Direct · live foreground session ${owner.sessionId}${reason ? `\nAuto fallback: ${reason}` : ''}\n${DIRECT_LIMIT}` }] };
                         };
                         const launch = async () => {
-                            if (routing && (spawning && selected === 'direct' || isDirectTaskId(params?.id) || listOrClear && directSelected())) return executeDirect();
+                            if (routing && (spawning && selected === 'direct' || isDirectTaskId(params?.id) || listOrClear && directSelected(selected))) return executeDirect();
                             let result;
                             try {
                                 if (routing && list) {
@@ -317,20 +346,31 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { po
                             catch (error) {
                                 // The installer produces this error before any execution grant.
                                 // Results/exceptions from request/receipt handling never reach the fallback path.
-                                if (!routing || selected !== 'auto' || !spawning || !(error instanceof ManagedStartupFailure)) throw error;
+                                if (!routing || !spawning || !(error instanceof ManagedStartupFailure)) throw error;
+                                if (currentScope()) availability.managed = { status: 'unavailable', failure: error.failure };
+                                if (selected !== 'auto') throw error;
                                 if (params?.ssh || params?.shared?.ssh || params?.jobs?.some((job: any) => job.ssh)) throw error;
                                 return executeDirect(error);
                             }
-                            if (capturedGeneration === generation && capturedScope === adoptedScope) managedUsed = true;
-                            if (spawning && !result.isError) effectiveMode = 'managed';
+                            if (currentScope()) {
+                                managedUsed = true;
+                                if (spawning && result.details?.status === 'outcome_unknown') {
+                                    const failure = result.details.failure ?? { reason: 'outcome-unknown', stage: 'launch-receipt', admission: 'unknown',
+                                        message: result.content?.find((part: { type: string }) => part.type === 'text')?.text ?? 'Background launch outcome is unknown.' };
+                                    availability.managed = { status: 'unavailable', failure };
+                                } else if (spawning && !result.isError) {
+                                    availability.managed = { status: 'available' };
+                                    if (result.details?.id || result.details?.launched?.length) { backend = 'managed'; lastFallback = undefined; }
+                                }
+                            }
                             if (!routing) return result;
                             const owner = result.details?.backgroundOwnership?.owner;
-                            return { ...result, details: { ...result.details, executionMode: 'managed', ...(owner && { owner }),
-                                capabilities: { callbacks: true, durableWaits: true, assignmentContinuation: true } } };
+                            return { ...result, details: { ...result.details, executionMode: 'managed', ...(owner && { owner }), ...(spawning && { runtimeMode }),
+                                ...(result.details?.status !== 'outcome_unknown' && { capabilities: { callbacks: true, durableWaits: true, assignmentContinuation: true } }) } };
                         };
                         const result = spawning ? await observeNavigatorLaunch(context, 'background-tasks', id, params?.name || 'Background task launch', launch) : await launch();
                         if (ctx === context && generation === capturedGeneration && adoptedScope === capturedScope) rememberOwnership(result.details?.backgroundOwnership, context);
-                        if (result.details?.executionMode !== 'direct') await host.reconcileNow().catch(() => undefined);
+                        if (result.details?.executionMode !== 'direct' && result.details?.status !== 'outcome_unknown') await host.reconcileNow().catch(() => undefined);
                         return result;
                     } });
                 };

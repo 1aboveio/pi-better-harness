@@ -21,7 +21,7 @@ export async function startContinuationModel(artifacts: string, onRequest?: (pro
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const server = createServer(async (request, response) => {
     try {
-    let bytes = "";
+      let bytes = "";
     for await (const chunk of request) { bytes += chunk; if (bytes.length > 1024 * 1024) { response.writeHead(413).end(); return; } }
     const body = JSON.parse(bytes);
     const content = body.messages?.filter((message: any) => message.role === "user").at(-1)?.content ?? "";

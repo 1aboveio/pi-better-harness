@@ -36,6 +36,15 @@ export interface RuntimeFailure {
   admission: "not-submitted" | "confirmed-not-admitted" | "unknown" | "partial" | "admitted";
 }
 
+/** Use only at the canonical installer call, before the caller creates an admission grant. */
+export function managedStartupFailure(error: unknown): RuntimeFailure | undefined {
+  if (!(error instanceof Error)) return;
+  const startup = error as Error & { code?: string; phase?: unknown };
+  if (startup.code === "MANAGED_STARTUP_UNAVAILABLE" && typeof startup.phase === "string" && startup.phase) {
+    return { reason: "infrastructure-unavailable", stage: startup.phase, message: error.message, admission: "not-submitted" };
+  }
+}
+
 export type RuntimeAvailability = { status: "untested" | "available" } | { status: "unavailable"; failure: RuntimeFailure };
 
 export interface RuntimeModeStatus extends ResolvedRuntimeMode {

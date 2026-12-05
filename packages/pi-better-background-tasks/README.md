@@ -10,11 +10,11 @@ Use `pi-better-background-tasks` when a command should keep running while the fo
 
 ## Execution Modes
 
-Set `piBetterHarness.backgroundTasks.executionMode` in the Pi agent's `settings.json` to choose **Managed**, **Direct**, or **Auto** (`managed`, `direct`, `auto`). Use `inherit` to take the global `piBetterHarness.runtime.executionMode` setting. The default is Auto.
+In the bundled Harness, open `/harness-settings` and choose **Runtime → Background Tasks override**. Standalone installs use `piBetterHarness.backgroundTasks.executionMode` in the Pi agent's `settings.json`. **Inherit** uses `piBetterHarness.runtime.executionMode`, which defaults to **Auto**. Explicit component overrides, including **Auto**, take precedence.
 
 - **Managed** supervises work through Pi Better Server. It supports recovery across foreground restarts, durable waits, `watch_delivery`, and assignment continuation.
 - **Direct** runs ordinary spawns, batches, and watches asynchronously in the live foreground. Keep Pi open for callbacks and inspect the terminal status or log. Reload, session replacement, and graceful quit attempt to clean up owned work and release foreground evidence. Unverified cleanup is reported with its available evidence path. A forced exit can lose evidence or leave work running.
-- **Auto** prefers Managed for each new launch. It can use Direct after a recognized startup failure before submission, once Direct passes its own launch checks. The receipt identifies its backend and any fallback reason. Use the original task ID to inspect or stop work after a mode change.
+- **Auto** prefers Managed for each new launch. Local tasks can use Direct after a recognized infrastructure failure with evidence of non-admission and successful Direct launch checks. A policy refusal, cancellation, an uncertain receipt, or partial admission rules out fallback. Use the original task ID to inspect or stop work after a mode change. The receipt identifies the backend, the original owner and the applicable capabilities.
 
 Sandbox permissions apply in both backends. A structured SSH task can keep its own remote tmux session. The SSH option `remote.session=direct` selects a weaker-stop remote adapter independently of the Background Tasks execution mode.
 

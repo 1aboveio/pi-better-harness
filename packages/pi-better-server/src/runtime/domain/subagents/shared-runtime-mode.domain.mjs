@@ -15,6 +15,15 @@ export function resolveRuntimeMode(global, override) {
         return { requestedMode: "inherit", effectiveMode: global, source: "global" };
     return { requestedMode: "inherit", effectiveMode: "auto", source: "default" };
 }
+/** Use only at the canonical installer call, before the caller creates an admission grant. */
+export function managedStartupFailure(error) {
+    if (!(error instanceof Error))
+        return;
+    const startup = error;
+    if (startup.code === "MANAGED_STARTUP_UNAVAILABLE" && typeof startup.phase === "string" && startup.phase) {
+        return { reason: "infrastructure-unavailable", stage: startup.phase, message: error.message, admission: "not-submitted" };
+    }
+}
 export const RUNTIME_MODE_STATUS_REQUEST = "harness-runtime-mode:request-v1";
 export function canFallbackToDirect(input) {
     const { mode, managedFailure, supportsDirect, directPreflight, cancelled } = input;

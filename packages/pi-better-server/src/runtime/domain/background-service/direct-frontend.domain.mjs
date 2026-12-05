@@ -1,5 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/direct-frontend.ts. Do not edit directly.
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,6 +12,7 @@ import { isTerminalStatus } from "./types.domain.mjs";
 import { currentForegroundSandboxPolicy } from "./sandbox.domain.mjs";
 import { getCallbackBatcher } from "./shared-callback-batcher.domain.mjs";
 import { formatOwnedProcessCleanup } from "./output.domain.mjs";
+import { verifyManagedFallbackState } from "./shared-runtime-fallback-state.domain.mjs";
 export const DIRECT_LIMIT = "Direct Background Tasks use live-session callbacks. Durable waits, worker continuation and watch_delivery require Managed execution.";
 export const DIRECT_CAPABILITIES = { callbacks: true, durableWaits: false, assignmentContinuation: false };
 function loadPersistedPolicyReader() {
@@ -27,7 +29,8 @@ export function createDirectBackgroundFrontend(pi) {
     let closing;
     let policyReader;
     const records = new Map();
-    const reasons = new Map();
+    const decisions = new Map();
+    const authorize = new AsyncLocalStorage();
     const offMeta = onMetaChanged(meta => {
         if (meta && directory && directRegistry.getStore() === directory)
             records.set(meta.id, meta);
@@ -44,6 +47,7 @@ export function createDirectBackgroundFrontend(pi) {
     }, {
         assert() { if (closed)
             throw new Error("The Direct Background session is closing"); },
+        prepared() { authorize.getStore()?.(); },
     }, undefined, true);
     function privateDirectory(path) {
         const stat = lstatSync(path);
@@ -96,8 +100,10 @@ export function createDirectBackgroundFrontend(pi) {
     }
     return {
         runtime,
-        async preflight(context, signal) {
+        async preflight(context, signal, fallback = false) {
             signal?.throwIfAborted();
+            if (fallback)
+                await verifyManagedFallbackState(getAgentDir(), new URL("../runtime-client/src/runtime/", import.meta.url));
             const { readPermissionSettings } = await (policyReader ??= loadPersistedPolicyReader());
             const mandatory = readPermissionSettings({ agentDir: getAgentDir }).background;
             const captured = currentForegroundSandboxPolicy(pi);
@@ -114,7 +120,9 @@ export function createDirectBackgroundFrontend(pi) {
         },
         noteParentContext(context) { if (!closed)
             liveContext = context; },
-        run(context, work) { return directRegistry.run(open(context), work); },
+        run(context, work, check) {
+            return directRegistry.run(open(context), () => authorize.run(check, work));
+        },
         read(work) { return directory && !closed ? directRegistry.run(directory, work) : undefined; },
         owns(id) { return !closed && records.has(id); },
         isLocal(id) {
@@ -122,9 +130,11 @@ export function createDirectBackgroundFrontend(pi) {
             return !closed && !!meta && !meta.ssh && !meta.remote;
         },
         records: () => records.values(),
-        fallbackReason: (id) => reasons.get(id),
-        noteFallback(ids, reason) { for (const id of ids)
-            reasons.set(id, reason); },
+        decision: (id) => decisions.get(id),
+        noteDecision(ids, decision) {
+            for (const id of ids)
+                decisions.set(id, decision);
+        },
         close(context) {
             return closing ??= (async () => {
                 closed = true;
@@ -184,7 +194,7 @@ export function createDirectBackgroundFrontend(pi) {
                 finally {
                     clearTimeout(timer);
                     records.clear();
-                    reasons.clear();
+                    decisions.clear();
                 }
             })();
         },

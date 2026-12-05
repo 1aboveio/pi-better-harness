@@ -5,6 +5,7 @@ vi.mock('./work-observation.js', () => ({ backgroundObservation: fixture.history
 vi.mock('./shared-callback-batcher.js', () => ({ getCallbackBatcher: () => ({ enqueue: fixture.enqueue,deliverUrgent:fixture.urgent }) }));
 import { createManagedBackgroundFrontend } from './managed-frontend.js';
 import { ManagedStartupFailure } from './execution-mode.js';
+import { resolveRuntimeMode, RUNTIME_MODE_STATUS_REQUEST, type RuntimeModeStatus } from './shared-runtime-mode.ts';
 import { createBackgroundTasksNavigator } from './navigator-provider.js';
 import { NAVIGATOR_PANEL_WIDGET_KEY, setNavigatorPanel } from './shared-navigator-panels.ts';
 import { rowCursorKey } from './shared-log-utils.js';
@@ -35,7 +36,7 @@ it('shares one sorted, filtered, byte-bounded page across all three list aliases
     const direct = { records: () => directRows.values(), read: (work: () => unknown) => work() } as any;
     const tools = new Map<string, any>();
     const pi = { registerTool: (tool: any) => tools.set(tool.name, tool) } as any;
-    const { proxy, host } = createManagedBackgroundFrontend(pi, { policy: { mode: () => 'managed', fallback: () => false }, direct });
+    const { proxy, host } = createManagedBackgroundFrontend(pi, { selection: () => resolveRuntimeMode('direct', 'managed'), direct });
     const aliases = ['bg_task_list', 'bg_task', 'bg_status', 'bg_task_list'];
     for (const name of new Set(aliases)) proxy.registerTool({ name } as any);
     host.start(ctx, false);
@@ -62,29 +63,47 @@ it('shares one sorted, filtered, byte-bounded page across all three list aliases
     } finally { host.close(); }
 });
 describe('Auto Background admission', () => {
+    const startup = (message: string) => new ManagedStartupFailure({ reason: 'infrastructure-unavailable',
+        stage: 'runtime-directory-selection', admission: 'not-submitted', message }, new Error(message));
     function setup() {
         const tools = new Map<string, any>();
-        const pi = { registerTool: (definition: any) => tools.set(definition.name, definition) } as any;
+        const handlers = new Map<string, (payload: any) => void>();
+        const pi = { registerTool: (definition: any) => tools.set(definition.name, definition),
+            events: { on(name: string, handler: (payload: any) => void) { handlers.set(name, handler); } } } as any;
         const preflight = vi.fn(async () => {});
         const local = vi.fn(async () => ({ content: [], details: { id: 'bg_direct_fixture' } }));
-        const direct = { run: (_ctx: unknown, run: () => unknown) => run(), preflight, noteFallback: vi.fn(), fallbackReason: vi.fn() } as any;
-        const { host, proxy } = createManagedBackgroundFrontend(pi, { policy: { mode: () => 'auto', fallback: () => true }, direct });
+        const direct = { run: (_ctx: unknown, run: () => unknown, authorize: () => void) => { authorize(); return run(); },
+            preflight, noteDecision: vi.fn(), decision: vi.fn() } as any;
+        const { host, proxy } = createManagedBackgroundFrontend(pi, { selection: () => resolveRuntimeMode('direct', 'auto'), direct });
         proxy.registerTool({ name: 'bg_task_spawn', execute: local } as any);
         proxy.registerTool({ name: 'bg_task_spawn_batch', execute: local } as any);
         const ctx = context();
         host.start(ctx, false);
-        return { preflight, local, host, run: (name = 'bg_task_spawn', signal?: AbortSignal) => tools.get(name).execute('fixture-call', {}, signal, undefined, ctx) };
+        const status = () => {
+            let snapshot: RuntimeModeStatus | undefined;
+            handlers.get(RUNTIME_MODE_STATUS_REQUEST)?.({ reply: (status: RuntimeModeStatus) => { snapshot = status; } });
+            return snapshot;
+        };
+        return { preflight, local, host, status, run: (name = 'bg_task_spawn', signal?: AbortSignal) => tools.get(name).execute('fixture-call', {}, signal, undefined, ctx) };
     }
 
     it('tries the Direct adapter once after a confirmed startup refusal, then prefers Managed on a later launch', async () => {
-        const { host, run, preflight, local } = setup();
-        fixture.request.mockRejectedValueOnce(new ManagedStartupFailure('synthetic runtime ACL refusal'));
+        const { host, run, preflight, local, status } = setup();
+        expect(status()?.backends.managed.availability.status).toBe('untested');
+        expect(fixture.request).not.toHaveBeenCalled();
+        fixture.request.mockRejectedValueOnce(startup('synthetic runtime ACL refusal'));
         const fallback = await run();
         expect(fallback.details).toMatchObject({ executionMode: 'direct', fallbackReason: 'synthetic runtime ACL refusal' });
         expect(preflight).toHaveBeenCalledOnce();
         expect(local).toHaveBeenCalledOnce();
+        expect(status()).toMatchObject({ requestedMode: 'auto', effectiveMode: 'auto', source: 'component', backend: 'direct',
+            fallback: { admission: 'not-submitted', stage: 'runtime-directory-selection' }, backends: {
+                managed: { availability: { status: 'unavailable' } }, direct: { availability: { status: 'available' } },
+            } });
         fixture.request.mockResolvedValueOnce({ content: [], details: { id: 'bgs_managed' } }).mockResolvedValue({ tasks: [] });
         expect((await run()).details).toMatchObject({ id: 'bgs_managed', executionMode: 'managed' });
+        expect(status()).toMatchObject({ backend: 'managed', backends: { managed: { availability: { status: 'available' } } } });
+        expect(status()?.fallback).toBeUndefined();
         expect(local).toHaveBeenCalledOnce();
         host.close();
     });
@@ -103,7 +122,9 @@ describe('Auto Background admission', () => {
         const batch = { launched: [{ id: 'bgs_original', job: 1 }], failed: [{ job: 2, error: 'connection closed' }] };
         fixture.request.mockResolvedValueOnce({ content: [], details: batch }).mockResolvedValueOnce({ tasks: [] });
         expect((await run('bg_task_spawn_batch')).details).toMatchObject(batch);
-        fixture.request.mockRejectedValue(new ManagedStartupFailure('startup unavailable'));
+        fixture.request.mockRejectedValue(new Error('cancelled', { cause: startup('startup unavailable') }));
+        await expect(run()).rejects.toThrow(/cancelled/i);
+        fixture.request.mockRejectedValue(startup('startup unavailable'));
         await expect(run('bg_task_spawn', AbortSignal.abort())).rejects.toThrow(/abort/i);
         expect(preflight).not.toHaveBeenCalled();
         preflight.mockRejectedValueOnce(new Error('Unsafe Direct storage'));
