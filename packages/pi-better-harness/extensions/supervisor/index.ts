@@ -8,7 +8,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { openSupervisorClient } from "pi-better-subagents/supervisor-client.mjs";
 import { goalStallThresholds } from "pi-better-goal/src/stall.ts";
 import { DEFAULT_STALL_THRESHOLDS } from "pi-better-goal/src/shared-stall-detector.ts";
-import { enabledScenarios } from "../settings/supervisor.ts";
+import { enabledScenarios, scenarioRevision } from "../settings/supervisor.ts";
 import { registerCommitments, REVIEW_COOLDOWN_MS, type FailureReview } from "./commitments.ts";
 import { registerDecisionTool } from "./decisions.ts";
 import { registerSharedFault } from "./shared-fault.ts";
@@ -58,12 +58,15 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   }
 
   async function review(ctx: ExtensionContext, scenario: Scenario, detail: string, publish = true, failure?: FailureReview) {
+    const setting = scenarioRevision(scenario);
+    if (!setting) return;
     // Several failures can mature at the same deadline. Serialize their reviews.
     while (pending && available && failure) {
-      if (!enabledScenarios().includes(scenario) || !failure.stillFailed(ctx.sessionManager.getBranch())) return;
+      if (!failure.stillFailed(ctx.sessionManager.getBranch())) return;
       await available;
+      if (scenarioRevision(scenario) !== setting) return;
     }
-    if (pending || !enabledScenarios().includes(scenario)) return;
+    if (pending) return;
     const branch = ctx.sessionManager.getBranch();
     if (failure && !failure.stillFailed(branch)) return;
     const scope = scopeEvidence(branch);
@@ -94,7 +97,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     let catalog: Awaited<ReturnType<typeof openSupervisorClient>> | undefined;
     let token: string | undefined;
     const current = () => {
-      if (signal.aborted || serial !== generation || ctx.sessionManager.getSessionId() !== sessionId || !enabledScenarios().includes(scenario)) return false;
+      if (signal.aborted || serial !== generation || ctx.sessionManager.getSessionId() !== sessionId || scenarioRevision(scenario) !== setting) return false;
       const branch = ctx.sessionManager.getBranch();
       return (!failure || failure.stillFailed(branch)) && scopeEvidence(branch)?.revision === scope.revision;
     };

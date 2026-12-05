@@ -7,7 +7,9 @@ import * as piAI from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { setTimeout as wait } from "node:timers/promises";
 import { installSupervisor } from "../extensions/supervisor/index.ts";
+import { ENTRY as REVIEW_ENTRY } from "../extensions/supervisor/evidence.ts";
 import { updateHarnessSetting } from "../extensions/shared-harness-settings.ts";
+import { setSupervisorEnabled } from "../extensions/settings/supervisor.ts";
 import { OUTCOME_ENTRY } from "../extensions/task-context/outcome-state.ts";
 import { EXTENSION_NAME } from "../extensions/task-context/types.ts";
 
@@ -80,26 +82,96 @@ test("scope-only review steers the owner once against the current plan and suppr
   assert.equal(f.messages.length, 1);
 });
 
+for (const change of ["Supervisor mode toggles off and on", "the active Outcome changes"]) {
+  test(`a pending scope review discards its answer when ${change}`, { timeout: 5000 }, async t => {
+    const finishing = Promise.withResolvers();
+    const finishReply = Promise.withResolvers();
+    const closed = Promise.withResolvers();
+    const f = fixture(t, "scope-review", {
+      async review(_scenario, action) {
+        if (action === "finish") {
+          // The daemon accepted the finish, but the response is still in transit.
+          finishing.resolve();
+          await finishReply.promise;
+        }
+        return { status: "admitted", token: "one" };
+      },
+      close: closed.resolve,
+    }, JSON.stringify, 0);
+    t.after(finishReply.resolve);
+    const receipts = () => f.sessionManager.getBranch().filter(e => e.customType === REVIEW_ENTRY);
+    const setOutcome = objective => f.sessionManager.appendCustomEntry(OUTCOME_ENTRY, {
+      version: 1, outcome: { objective, status: "active" },
+    });
+
+    f.fire("agent_end", {});
+    await finishing.promise;
+    assert.match(JSON.stringify(f.requests[0].messages), /Restore CI/);
+    const freshObjective = "Verify the deployment";
+    if (change === "Supervisor mode toggles off and on") {
+      setSupervisorEnabled(false);
+      setSupervisorEnabled(true);
+    } else {
+      setOutcome(freshObjective);
+    }
+    finishReply.resolve();
+    await closed.promise;
+    assert.equal(receipts().length, 0, "stale advice must not enter the review history");
+    assert.equal(f.messages.length, 0, "stale advice must not steer the owner");
+
+    if (change === "Supervisor mode toggles off and on") setOutcome(freshObjective);
+    f.fire("agent_end", {});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.requests.length, 2);
+    assert.match(JSON.stringify(f.requests[1].messages), /Verify the deployment/);
+    assert.equal(receipts().length, 1);
+    assert.equal(f.messages.length, 1);
+  });
+}
+
 test("stalled identical successful reads get one review while changing evidence and external observation remain quiet", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 100_000 });
   const prev = process.env.PI_BETTER_STALL_MS;
-  process.env.PI_BETTER_STALL_MS = "1";
+  process.env.PI_BETTER_STALL_MS = "10000";
   t.after(() => { if (prev === undefined) delete process.env.PI_BETTER_STALL_MS; else process.env.PI_BETTER_STALL_MS = prev; });
-  const f = fixture(t, "stall-diagnosis");
+  const f = fixture(t, "stall-diagnosis", {}, JSON.stringify, 0);
+  const flush = () => new Promise(resolve => setImmediate(resolve));
   const read = text => f.fire("tool_result", { toolName: "read", input: { path: "source" }, isError: false, content: [{ type: "text", text }] });
-  for (const v of ["a", "b", "c"]) read(v);
-  for (let i = 0; i < 4; i++) f.fire("tool_result", { toolName: "bg_task_list", input: {}, isError: false, content: [] });
+  for (const v of ["a", "b", "c"]) {
+    read(v);
+    t.mock.timers.tick(10_000);
+  }
+  for (let i = 0; i < 4; i++) {
+    f.fire("tool_result", { toolName: "bg_task_status", input: { id: "ci-watch" }, isError: false,
+      content: [{ type: "text", text: "Running: Build" }] });
+    t.mock.timers.tick(10_000);
+  }
+  await flush();
   assert.equal(f.requests.length, 0);
-  read("same"); await wait(4); read("same"); read("same"); await wait(60); read("same"); await wait(40);
+  assert.equal(f.messages.length, 0);
+  read("same");
+  t.mock.timers.tick(10_000);
+  read("same"); read("same");
+  await flush();
+  read("same");
+  await flush();
   assert.equal(f.requests.length, 1);
   assert.equal(f.messages.length, 1);
   f.fire("session_start", {});
-  read("same"); await wait(4); read("same"); read("same"); await wait(30);
+  read("same");
+  t.mock.timers.tick(10_000);
+  read("same"); read("same");
+  await flush();
   assert.equal(f.requests.length, 1);
   assert.equal(f.messages.length, 1);
 });
 
-test("a follow-up query reuses the commitment; verification requires distinct observed results", async t => {
-  const f = fixture(t, "commitment-followup");
+test("a follow-up query reuses the commitment; verification requires distinct owner evidence", async t => {
+  let admissions = 0;
+  const f = fixture(t, "commitment-followup", { review: async (_scenario, action) => {
+    if (action === "begin") admissions++;
+    return { status: "admitted", token: "one" };
+  } });
   const tool = p => f.tools.get("supervisor_followup").execute("id", p, undefined, undefined, f.ctx);
   const accept = { action: "accept", recovery: "Resume observation", verification: "Read the current CI stage" };
   const response = await tool(accept);
@@ -107,6 +179,12 @@ test("a follow-up query reuses the commitment; verification requires distinct ob
   assert.deepEqual(await tool(accept), response);
   const evidence = (id, text) => f.sessionManager.appendMessage({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text }], isError: false, timestamp: Date.now() });
   await assert.rejects(tool({ id, action: "attempt", toolCallId: "invented", observation: "started" }));
+  const diagnostic = { toolName: "supervisor_followup", content: [{ type: "text", text: "Unknown commitment in this Goal." }], isError: true };
+  f.sessionManager.appendMessage({ role: "toolResult", toolCallId: "diagnostic", timestamp: Date.now(), ...diagnostic });
+  f.fire("tool_result", { toolCallId: "diagnostic", input: { action: "status", id: "unknown" }, ...diagnostic });
+  await assert.rejects(tool({ id, action: "attempt", toolCallId: "diagnostic", observation: "Follow-up tool failed" }), /Provide a new tool result/);
+  assert.match((await tool({ id, action: "status" })).content[0].text, /· accepted:/);
+  assert.equal(admissions, 0);
   evidence("start", "Watcher attached");
   assert.match((await tool({ id, action: "attempt", toolCallId: "start", observation: "Attached" })).content[0].text, /attempted/);
   evidence("check", "Building");
