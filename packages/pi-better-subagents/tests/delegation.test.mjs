@@ -234,6 +234,7 @@ test("/subagents action completions expose complete mode selections with context
         { value: "execution direct", label: "execution direct", description: "Use foreground-owned workers for new launches" },
         { value: "execution managed", label: "execution managed", description: "Use the managed runtime for new launches" },
         { value: "execution auto", label: "execution auto", description: "Try managed first, then direct if the runtime is unavailable" },
+        { value: "execution inherit", label: "execution inherit", description: "Use the Harness runtime default" },
         { value: "history", label: "history", description: "Inspect or cancel waits from other sessions" },
         { value: "history dismiss", label: "history dismiss", description: "Dismiss unchanged historical attention notices" },
         { value: "settings", label: "settings", description: "Open delegation, concurrency, and timing settings" },
@@ -247,6 +248,7 @@ test("/subagents action completions expose complete mode selections with context
         { value: "save", label: "save", description: "Save the current mode, cap, and timing alerts as defaults" },
     ]);
     assert.deepEqual(subagentsArgumentCompletions(" mode a")?.map((entry) => entry.value), ["mode adaptive"]);
+    assert.deepEqual(subagentsArgumentCompletions("execution i")?.map((entry) => entry.value), ["execution inherit"]);
     assert.equal(subagentsArgumentCompletions("mode invalid"), null);
     const command = harness().commands.get("subagents");
     assert.deepEqual(command.getArgumentCompletions("mode c").map((entry) => entry.value), ["mode coordinator"]);

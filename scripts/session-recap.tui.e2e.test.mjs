@@ -98,6 +98,26 @@ test(
       }
       assert.fail("Timed out; provider requests=" + requests.length + "\n" + screen());
     };
+    const selectedTab = () => {
+      const lines = tmux("capture-pane", "-p", "-e", "-t", "recap").split("\n");
+      const title = lines.findIndex((line) => line.includes("Harness settings"));
+      return title < 0 ? undefined : lines[title + 1]?.match(/\x1b\[7m\s+([^\x1b]+?)\s+\x1b\[/)?.[1];
+    };
+    const openTab = async (name) => {
+      const visited = new Set();
+      await wait(() => selectedTab() !== undefined);
+      let current = selectedTab();
+      while (current !== name) {
+        assert.ok(!visited.has(current), `Missing tab ${name}\n${screen()}`);
+        visited.add(current);
+        key("Right");
+        await wait(() => {
+          const next = selectedTab();
+          return next !== undefined && next !== current;
+        });
+        current = selectedTab();
+      }
+    };
     const select = async (label) => {
       for (let i = 0; i < 20; i++) {
         const prev = screen()
@@ -144,7 +164,7 @@ test(
     send("/harness-settings");
     key("Enter");
     await wait((p) => p.includes("Harness settings"));
-    key("Left"); // Prompts is the last tab in this two-extension fixture.
+    await openTab("Prompts");
     await wait((pane) => pane.includes("Recap prompt"));
     await select("Session recap");
     key("Enter");
