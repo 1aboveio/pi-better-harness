@@ -50,6 +50,7 @@ export interface SessionSummary {
 
 /** Bumped on any wire change an older client cannot ignore. A `hello` with a different version is rejected. */
 export const PROTOCOL_VERSION = 1;
+export const WORKSPACE_BUNDLE_V2 = "workspace-bundle-v2";
 
 export interface HelloCommand {
   id?: string;
@@ -98,7 +99,7 @@ export type DaemonCommand =
  */
 export type MoveCommand =
   | { id?: string; type: "move_fence"; sessionId: string; moveId: string; waitMs?: number }
-  | { id?: string; type: "move_export"; sessionId: string; moveId: string; includeWorkspace?: boolean; compression?: "gzip" | "none" }
+  | { id?: string; type: "move_export"; sessionId: string; moveId: string; includeWorkspace?: boolean; compression?: "gzip" | "none"; workspaceBundleV2?: boolean }
   | { id?: string; type: "move_read"; moveId: string; offset: number; length: number }
   | { id?: string; type: "move_retire"; sessionId: string; moveId: string; movedTo: string }
   | { id?: string; type: "move_unfence"; sessionId: string; moveId?: string }

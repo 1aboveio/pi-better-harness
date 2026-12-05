@@ -6,6 +6,7 @@ import { SessionManager, SettingsManager, VERSION as PI_VERSION, type SessionInf
 import { assertExistingDirectory, rewriteSessionTranscript } from "../core/adapter.ts";
 import { materializeWorkspace, verifyBundle } from "../core/bundle.ts";
 import { InboundTransfer } from "../core/transfer.ts";
+import { serverHello } from "../handshake.ts";
 import type { MoveEndpoint } from "../move/orchestrate.ts";
 import type { CommitAck } from "../move/service.ts";
 import { localDaemonId, movesDir, readLocalRecord, removeMoveDir, writeLocalRecord } from "./local-state.ts";
@@ -42,6 +43,7 @@ function majorMinor(version: string): string {
 }
 
 export class LocalSink implements MoveEndpoint {
+  readonly server = serverHello();
   private readonly options: LocalSinkOptions;
   private readonly inbound = new Map<string, Inbound>();
   private readonly aborted = new Set<string>();

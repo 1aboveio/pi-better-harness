@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { DEFAULT_CHUNK_BYTES } from "../core/transfer.ts";
 import type { CommitAck } from "./service.ts";
-import type { HelloData } from "../protocol.ts";
+import { WORKSPACE_BUNDLE_V2, type HelloData } from "../protocol.ts";
 
 export interface MoveEndpoint {
   call(command: Record<string, unknown>): Promise<{ data?: unknown }>;
@@ -99,15 +99,18 @@ export async function moveSession(source: MoveEndpoint, target: MoveEndpoint, op
   let chunks = 0;
   let archiveBytes = 0;
   let excluded = 0;
+  let targetStarted = false;
   try {
     progress(`fenced ${sessionId} on source`);
     const exported = (await source.call({ type: "move_export", sessionId, moveId,
       ...(options.includeWorkspace !== undefined ? { includeWorkspace: options.includeWorkspace } : {}),
       ...(options.compression !== undefined ? { compression: options.compression } : {}),
+      ...(options.includeWorkspace !== false && target.server?.capabilities?.includes(WORKSPACE_BUNDLE_V2) ? { workspaceBundleV2: true } : {}),
     })).data as { size: number; sha256: string; excluded: number };
     archiveBytes = exported.size;
     excluded = exported.excluded;
     progress(`bundled ${exported.size} bytes`);
+    targetStarted = true; // The begin request can take effect even if its reply is lost.
     await target.call({ type: "move_begin", moveId, sessionId: destinationId, ...(copy ? { copy: true, sourceSessionId: sessionId } : {}),
       ...(options.includeWorkspace !== undefined ? { includeWorkspace: options.includeWorkspace } : {}),
       size: exported.size, sha256: exported.sha256, ...(options.toCwd ? { cwd: options.toCwd } : {}), ...(options.rebindProvider ? { rebindProvider: options.rebindProvider } : {}) });
@@ -126,11 +129,13 @@ export async function moveSession(source: MoveEndpoint, target: MoveEndpoint, op
     if (!ack || ack.sessionId !== destinationId || ack.verified !== true) throw new Error("Invalid target acknowledgement");
   } catch (error) {
     const reason = describe(error);
-    let committed: boolean | undefined;
-    try {
-      committed = ((await target.call({ type: "move_abort", moveId, sessionId: destinationId })).data as { committed: boolean }).committed;
-    } catch {
-      committed = undefined;
+    let committed: boolean | undefined = false;
+    if (targetStarted) {
+      try {
+        committed = ((await target.call({ type: "move_abort", moveId, sessionId: destinationId })).data as { committed: boolean }).committed;
+      } catch {
+        committed = undefined;
+      }
     }
     if (committed === true) {
       const retry = (await target.call({ type: "move_commit", moveId }).catch(() => undefined))?.data as CommitAck | undefined;
