@@ -30,8 +30,6 @@ for (const mode of ["tui", "rpc"]) {
     const db = join(root, "reviews.sqlite");
     const previousRoot = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = root;
-    writeFileSync(join(root, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: root, serverDir: root }));
-    writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["delivery-drift"] } } }));
     const waiters = new Map();
     const woken = [];
     const sockets = new Set();
@@ -120,12 +118,14 @@ for (const mode of ["tui", "rpc"]) {
         pi.on("session_start", (_event, ctx) => waiters.set(ctx.sessionManager.getSessionId(), Promise.withResolvers()));
         registerSupervisorRecipient(pi);
       };
-      const f = await fixture(t, { workspace: root, register, mode });
-      await waiters.get(f.delivery.owner.sessionId).promise;
-      return f;
+      return fixture(t, { workspace: root, register, mode });
     }
     const owner = await attachPi();
     const sibling = await attachPi();
+    // The Console can start and enable Supervisor while both existing Pi sessions are idle.
+    writeFileSync(join(root, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: root, serverDir: root }));
+    writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["delivery-drift"] } } }));
+    await Promise.all([owner, sibling].map(f => waiters.get(f.delivery.owner.sessionId).promise));
     const foreign = await DaemonClient.connect(socketPath);
     try {
       await assert.rejects(foreign.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "attach", authority: exactGrant }), /catalog-host-revoked/);

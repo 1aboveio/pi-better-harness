@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DaemonClient } from "pi-better-server/src/client.ts";
@@ -20,12 +20,21 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
   let connection: DaemonClient | undefined;
   let opening: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let stopSettingsWatch: (() => void) | undefined;
+  let stopRuntimeWatch: (() => void) | undefined;
   let reconnects = 0;
   let scheduled = false;
   let draining = false;
   let full = false;
   let deferred = false;
   const wakes = new Set<string>();
+
+  function runtimeChanged() {
+    clearTimeout(retry);
+    retry = undefined;
+    reconnects = 0;
+    boundary();
+  }
 
   function schedule() {
     if (scheduled || draining || !ctx) return;
@@ -57,6 +66,12 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(2500)]);
     let client: DaemonClient | undefined;
     let grant: ReturnType<typeof prepareCatalogHostGrant> | undefined;
+    let serverDir: string | undefined;
+    const observeRestart = () => {
+      if (serverDir && ctx === active && scenarioRevision(scenario)) {
+        stopRuntimeWatch ??= observeNames(serverDir, ["pi-server.sock", "daemon-owner"], runtimeChanged);
+      }
+    };
     const cleanup = () => {
       if (grant) {
         try { rmSync(grant.path, { force: true }); } catch { /* The daemon also owns grant revocation. */ }
@@ -68,9 +83,11 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
       const registration = JSON.parse(readFileSync(join(agentDir, "server-registration-v1.json"), "utf8"));
       if (registration.version !== 1 || registration.agentDir !== agentDir || typeof registration.serverDir !== "string" ||
         realpathSync(registration.serverDir) !== registration.serverDir) throw new Error("Invalid canonical runtime registration");
-      client = await DaemonClient.connect(socketPathFor(registration.serverDir), { signal });
+      serverDir = registration.serverDir as string;
+      observeRestart();
+      client = await DaemonClient.connect(socketPathFor(serverDir), { signal });
       const attached = client;
-      attached.onClose(() => { cleanup(); reconnect(active); });
+      attached.onClose(() => { cleanup(); observeRestart(); reconnect(active); });
       const abort = () => attached.close();
       signal.addEventListener("abort", abort, { once: true });
       try {
@@ -90,6 +107,8 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
         signal.throwIfAborted();
         if (ctx !== active) throw new Error("Pi recipient session changed");
         connection = attached;
+        stopRuntimeWatch?.();
+        stopRuntimeWatch = undefined;
         full = true;
         schedule();
       } finally { signal.removeEventListener("abort", abort); }
@@ -166,7 +185,11 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
     if (deferred) full = true;
     schedule();
   }
-  pi.on("session_start", (_event, active) => { ctx = active; boundary(); });
+  pi.on("session_start", (_event, active) => {
+    ctx = active;
+    stopSettingsWatch = observeNames(getAgentDir(), ["settings.json", "server-registration-v1.json"], runtimeChanged);
+    boundary();
+  });
   pi.on("agent_settled", boundary);
   pi.on("session_tree", boundary);
   pi.on("session_compact", boundary);
@@ -177,9 +200,46 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
     opening?.abort();
     connection?.close();
     connection = undefined;
+    stopSettingsWatch?.();
+    stopSettingsWatch = undefined;
+    stopRuntimeWatch?.();
+    stopRuntimeWatch = undefined;
     full = deferred = false;
     wakes.clear();
   });
+}
+
+const directoryWatches = new Map<string, { handle: FSWatcher; listeners: Set<(filename: string | null) => void> }>();
+
+/** Share filesystem notification sources across hosted sessions in this process. */
+function observeNames(directory: string, names: readonly string[], changed: () => void) {
+  let source = directoryWatches.get(directory);
+  if (!source) {
+    try {
+      const listeners = new Set<(filename: string | null) => void>();
+      const handle = watch(directory, { persistent: false }, (_event, filename) => {
+        for (const listener of listeners) listener(filename);
+      });
+      source = { handle, listeners };
+      const subscribed = source;
+      handle.on("error", () => {
+        handle.close();
+        if (directoryWatches.get(directory) === subscribed) directoryWatches.delete(directory);
+      });
+      directoryWatches.set(directory, source);
+    } catch { return; }
+  }
+  const observed = source;
+  const listener = (filename: string | null) => {
+    if (filename === null || names.includes(filename)) changed();
+  };
+  observed.listeners.add(listener);
+  return () => {
+    observed.listeners.delete(listener);
+    if (observed.listeners.size) return;
+    observed.handle.close();
+    if (directoryWatches.get(directory) === observed) directoryWatches.delete(directory);
+  };
 }
 
 function goalAllowsAppend(ctx: ExtensionContext, goalId: string | null | undefined) {
