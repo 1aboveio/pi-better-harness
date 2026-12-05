@@ -3,6 +3,7 @@ import { constants, closeSync, fstatSync, mkdirSync, openSync, readSync } from "
 import { join } from "node:path";
 import type { SupervisorReviewDraft, SupervisorReviewSource } from "../../../operation-coordinator/src/supervisor-reviews.ts";
 import type { OperationRecord, OwnerIdentity } from "../../../operation-coordinator/src/types.ts";
+import type { ForegroundSandboxPolicy } from "../../../pi-better-background-tasks/src/sandbox.ts";
 import type { SupervisorInspection } from "../../../pi-better-background-tasks/src/supervisor/types.ts";
 import { classifyDeliveryDrift, type DeliveryDriftBinding, type DeliveryQueueObservation } from "./delivery-drift.ts";
 import { deliveryWatchMaxAgeMs, deliveryWatchMaxStdout, deliveryWatchTarget, exactHead, parseDeliveryWatchTerminal, type DeliveryWatchTarget } from "./delivery-watch-terminal.ts";
@@ -41,6 +42,8 @@ interface Capture {
   outcomeAt: number;
   settings: string;
   supervisorSessionFile?: string;
+  /** Null records a watch admitted without a policy publisher. Old captures omit the field. */
+  backgroundPolicy?: ForegroundSandboxPolicy | null;
 }
 interface DeliveryDriftEvent {
   display: { sessionId: string; branchAnchor: string; eventId: string; at: string };
@@ -93,8 +96,7 @@ function subjectOf(target: DeliveryWatchTarget): string {
   return `${target.repository}#${target.pullRequest}`;
 }
 
-/** Resolve only the native file bound to the review's exact owner and subject. */
-export function deliveryDriftSessionFile(root: string, review: Pick<ReviewSource, "owner" | "scenario" | "subject">): string | undefined {
+function captureForReview(root: string, review: Pick<ReviewSource, "owner" | "scenario" | "subject">): Capture | undefined {
   if (review.scenario !== deliveryDriftScenario || review.owner.kind !== "parent-session") return;
   const [repo, pr] = review.subject.split("#", 2);
   const target = deliveryWatchTarget(repo, Number(pr));
@@ -102,12 +104,24 @@ export function deliveryDriftSessionFile(root: string, review: Pick<ReviewSource
   try {
     const capture = readHistory(scopePath(root, review.owner, target))?.launch;
     if (!capture || subjectOf(capture.target) !== review.subject) return;
-    const { owner, supervisorSessionFile } = capture;
+    const { owner } = capture;
     if (owner.kind !== review.owner.kind || owner.workspace !== review.owner.workspace || owner.sessionId !== review.owner.sessionId
         || owner.branchId !== review.owner.branchId || (owner.goalId ?? null) !== (review.owner.goalId ?? null)
-        || (owner.assignmentId ?? null) !== (review.owner.assignmentId ?? null) || !supervisorSessionFile) return;
-    if (canonicalSupervisorSessionFile(supervisorSessionFile) === supervisorSessionFile) return supervisorSessionFile;
-  } catch { /* Unreadable evidence cannot supply a path. */ }
+        || (owner.assignmentId ?? null) !== (review.owner.assignmentId ?? null)) return;
+    return capture;
+  } catch { /* Unreadable evidence cannot supply authority. */ }
+}
+
+/** Resolve only the native file bound to the review's exact owner and subject. */
+export function deliveryDriftSessionFile(root: string, review: Pick<ReviewSource, "owner" | "scenario" | "subject">): string | undefined {
+  const path = captureForReview(root, review)?.supervisorSessionFile;
+  if (path && canonicalSupervisorSessionFile(path) === path) return path;
+}
+
+export function deliveryDriftBackgroundPolicy(root: string, review: Pick<ReviewSource, "owner" | "scenario" | "subject" | "outcomeRevision">,
+  settings: string): ForegroundSandboxPolicy | null | undefined {
+  const capture = captureForReview(root, review);
+  if (capture?.settings === settings && capture.outcome.revision === review.outcomeRevision) return capture.backgroundPolicy;
 }
 
 function sessionEventPath(root: string, sessionId: string): string {
@@ -132,6 +146,7 @@ export function deliveryDriftEvent(root: string, sessionId: string): DeliveryDri
 export function captureDeliveryWatch(root: string, input: {
   operationId: string; owner: OwnerIdentity; branchIds: readonly string[]; repo: unknown; pr: unknown;
   outcome: { id: string; doneWhen: readonly string[] }; outcomeTimestamp: unknown; supervisorSessionFile?: string;
+  backgroundPolicy: ForegroundSandboxPolicy | null;
 }, now = Date.now()): Capture | undefined {
   const settings = reviewRevision(root, deliveryDriftScenario);
   const target = deliveryWatchTarget(input.repo, input.pr);
@@ -148,7 +163,7 @@ export function captureDeliveryWatch(root: string, input: {
     && input.branchIds.includes(previous.launch.owner.branchId);
   const launch: Capture = {
     version: 1, operationId: input.operationId, target, outcome: { revision: input.outcome.id, acceptanceCriterion: criterion },
-    outcomeAt, settings, supervisorSessionFile: input.supervisorSessionFile,
+    outcomeAt, settings, supervisorSessionFile: input.supervisorSessionFile, backgroundPolicy: input.backgroundPolicy,
     owner: { kind: input.owner.kind, workspace: input.owner.workspace, sessionId: input.owner.sessionId,
       branchId: sameBinding ? previous.launch.owner.branchId : anchor, goalId: null, assignmentId: null },
   };

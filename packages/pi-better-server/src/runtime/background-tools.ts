@@ -169,7 +169,8 @@ export async function createBackgroundTools(root: string, instance: string, drai
                             try {
                                 return captureDeliveryWatch(root, { operationId, owner, branchIds: record.branchIds, repo: record.params.repo,
                                     pr: record.params.pr, outcome, outcomeTimestamp: record.supervisorOutcomeAt,
-                                    supervisorSessionFile: record.supervisorSessionFile });
+                                    supervisorSessionFile: record.supervisorSessionFile,
+                                    backgroundPolicy: sandbox.currentForegroundSandboxPolicy(pi) ?? null });
                             } catch (error) { traceHandoff('delivery-drift-capture-unavailable', { error: String(error).slice(0, 256) }); }
                         },
                         authorizeParentCancellation: ({requester, operation, requestId}: any) => {
