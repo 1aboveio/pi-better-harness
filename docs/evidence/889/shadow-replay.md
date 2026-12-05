@@ -37,6 +37,17 @@ npm run typecheck -w pi-better-harness -w pi-better-server
 
 Results were 20/20 under Node's test runner, 3/3 under Vitest, and passing Harness and Server typechecks. The first combined run tried to run the Background test under `node:test` (`Vitest failed to access its internal state`). In the same run the daemon failed during startup (`Startup admission: startup intent has no activation journal`) because it inherited `PI_SERVER_ACTIVATION_ID`. The commands above address both setup failures. There were no cleanup failures.
 
+## Supervisor admission load after #1050
+
+Run `node --import tsx scripts/performance/supervisor-admission.mjs` after `npm ci`. The script starts an isolated daemon, alternates Off and On order across eight matched pairs, and measures 60 warm snapshot calls and six scope-review admission attempts per sample. Each On sample admitted and completed all six reviews. Each Off sample declined all six.
+
+| Setting | Median snapshot p95 across samples | Median daemon CPU per sample |
+| --- | ---: | ---: |
+| Off | 0.230 ms | 16.52 ms |
+| On | 0.249 ms | 29.36 ms |
+
+The snapshot timer excludes the admission calls. Daemon CPU includes the calls and their completion when admitted. These measurements cover a local runtime fixture with no external models or operator actions. An earlier counterbalanced run used all six scenarios selected and yielded 0.451 ms Off and 0.389 ms On for snapshot p95, with 22.94 ms and 33.97 ms daemon CPU, respectively. The direction of the snapshot difference varied across runs.
+
 ## Open acceptance
 
-This replay did not combine a real three-owner read-worker fault with per-owner recovery, or have an owner partially accept a scope revision while an independent worker and remote build were running. The settings UI replay exercised preserving a concurrent edit and the daemon used clients sharing one agent directory. Settings isolation across two agent directories and persistence across a process restart were outside these checks. Pilot counts for verified recoveries, false interruptions, duplicate reminders and user follow-ups, and a workload-level CPU and latency comparison against baseline, remain open. The isolated daemon's 40 snapshot requests per setting provide local diagnostics only.
+This replay did not combine a real three-owner read-worker fault with per-owner recovery, or have an owner partially accept a scope revision while an independent worker and remote build were running. The settings UI replay exercised preserving a concurrent edit and the daemon used clients sharing one agent directory. Settings isolation across two agent directories and persistence across a process restart were outside these checks. Operator pilot counts for verified recoveries, false interruptions, duplicate reminders and repeated user follow-ups remain open. The isolated performance runs cover snapshot traffic and scope-review admission. They do not measure external diagnosis or CI watch costs.
