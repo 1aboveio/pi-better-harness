@@ -63,3 +63,16 @@ test("off while loading supersedes activation", async () => {
     assert.match(await activation, /superseded/);
     assert.match(await control("status"), /off/);
 });
+
+test("a Windows loader failure is reported and the beta stays off", async () => {
+    const stub = api();
+    const spawn = stub.spawn;
+    stub.spawn = async request => {
+        const child = await spawn(request);
+        return { ...child, standardOutput: Readable.from([]), standardInput: new PassThrough({ highWaterMark: 512 * 1024 }),
+            wait: async () => ({ exitCode: -1073741502, timedOut: false }) };
+    };
+    const control = mxcBetaControl("win32", async () => stub);
+    await assert.rejects(control("on"), /0xC0000142.*0 of 262144/);
+    assert.match(await control("status"), /off/);
+});

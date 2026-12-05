@@ -81,9 +81,15 @@ export async function exerciseMxc(api: MxcApi): Promise<void> {
                     input.once("error", reject);
                     input.end(bytes, resolve);
                 })]);
-            if (exit.timedOut || exit.exitCode !== 37 || !out.equals(bytes) || err.toString() !== "checked" ||
-                readFileSync(marker, "utf8") !== "protected" || readFileSync(join(root, "allowed"), "utf8") !== "written") {
-                throw new Error("ProcessContainer failed its pipe or filesystem check.");
+            if (exit.timedOut) throw new Error("ProcessContainer self-check timed out.");
+            if (exit.exitCode !== 37) {
+                const status = (exit.exitCode >>> 0).toString(16).toUpperCase().padStart(8, "0");
+                throw new Error(`ProcessContainer self-check exited with Windows status 0x${status} and ` +
+                    `returned ${out.length} of ${bytes.length} expected stdout bytes.`);
+            }
+            if (!out.equals(bytes) || err.toString() !== "checked") throw new Error("ProcessContainer failed its pipe check.");
+            if (readFileSync(marker, "utf8") !== "protected" || readFileSync(join(root, "allowed"), "utf8") !== "written") {
+                throw new Error("ProcessContainer failed its filesystem check.");
             }
         } finally { child.dispose(); }
     } finally { rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
