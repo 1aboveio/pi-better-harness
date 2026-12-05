@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { constants, closeSync, fstatSync, mkdirSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
-import type { SupervisorReviews, SupervisorReviewSource } from "../../../operation-coordinator/src/supervisor-reviews.ts";
+import type { SupervisorReviewRecord, SupervisorReviews, SupervisorReviewSource } from "../../../operation-coordinator/src/supervisor-reviews.ts";
 import type { OperationRecord, OwnerIdentity } from "../../../operation-coordinator/src/types.ts";
 import type { ForegroundSandboxPolicy } from "../../../pi-better-background-tasks/src/sandbox.ts";
 import type { SupervisorInspection } from "../../../pi-better-background-tasks/src/supervisor/types.ts";
@@ -129,15 +129,36 @@ function captureForReview(root: string, review: Pick<ReviewSource, "owner" | "sc
 }
 
 /** Resolve only the native file bound to the review's exact owner and subject. */
-export function deliveryDriftSessionFile(root: string, review: Pick<ReviewSource, "owner" | "scenario" | "subject">): string | undefined {
-  const path = captureForReview(root, review)?.supervisorSessionFile;
+export function deliveryDriftSessionFile(root: string, review: SupervisorReviewRecord | Pick<ReviewSource, "owner" | "scenario" | "subject">): string | undefined {
+  const path = "id" in review ? readReviewAuthority(root, review)?.sessionFile :
+    captureForReview(root, review)?.supervisorSessionFile;
   if (path && canonicalSupervisorSessionFile(path) === path) return path;
 }
 
-export function deliveryDriftBackgroundPolicy(root: string, review: Pick<ReviewSource, "owner" | "scenario" | "subject" | "outcomeRevision">,
+type ReviewAuthority = { binding: string; settings: string; sessionFile?: string; policy?: ForegroundSandboxPolicy | null };
+
+function reviewPolicyPath(root: string, review: SupervisorReviewRecord): string {
+  return join(root, "supervisor-delivery-drift-v1", `authority-${digest(review.id)}.json`);
+}
+
+function reviewPolicyBinding(review: SupervisorReviewRecord, settings: string): string {
+  return digest([review.id, review.owner, review.scenario, review.subject, review.outcomeRevision, review.evidenceRevision, settings]);
+}
+
+function readReviewAuthority(root: string, review: SupervisorReviewRecord): ReviewAuthority | undefined {
+  if (review.scenario !== deliveryDriftScenario) return;
+  try {
+    const input = readExactFile(reviewPolicyPath(root, review), maxHistoryBytes, undefined, true);
+    if (!input) return;
+    const captured = JSON.parse(input) as ReviewAuthority;
+    if (captured.binding === reviewPolicyBinding(review, captured.settings)) return captured;
+  } catch { /* A review cannot borrow authority from a later watch. */ }
+}
+
+export function deliveryDriftBackgroundPolicy(root: string, review: SupervisorReviewRecord,
   settings: string): ForegroundSandboxPolicy | null | undefined {
-  const capture = captureForReview(root, review);
-  if (capture?.settings === settings && capture.outcome.revision === review.outcomeRevision) return capture.backgroundPolicy;
+  const captured = readReviewAuthority(root, review);
+  if (captured?.settings === settings) return captured.policy;
 }
 
 function sessionEventPath(root: string, sessionId: string): string {
@@ -284,11 +305,17 @@ function recordObservedDequeue(root: string, reviews: Pick<SupervisorReviews, "r
     originalText: review.draftSteering, verification: review.verification });
   history.current = { evidenceRevision, admissionId: event.instanceId, batchHead: event.finalAttempt.candidateSha,
     head: event.candidate.headSha, observedAtMs: event.observedAtMs };
-  if (created) enrich?.(record, review, history.launch.supervisorSessionFile, () => {
-    const latest = readHistory(scopePath(root, owner, target));
-    return reviewRevision(root, deliveryDriftScenario) === settings && latest?.settled === true &&
-      latest.current?.evidenceRevision === evidenceRevision;
-  });
+  if (created) {
+    writeTextAtomic(reviewPolicyPath(root, record), JSON.stringify({
+      binding: reviewPolicyBinding(record, settings), settings,
+      sessionFile: history.launch.supervisorSessionFile, policy: history.launch.backgroundPolicy,
+    }));
+    enrich?.(record, review, history.launch.supervisorSessionFile, () => {
+      const latest = readHistory(scopePath(root, owner, target));
+      return reviewRevision(root, deliveryDriftScenario) === settings && latest?.settled === true &&
+        latest.current?.evidenceRevision === evidenceRevision;
+    });
+  }
 }
 
 function progressPath(root: string, capture: Capture): string {

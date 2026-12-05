@@ -103,12 +103,12 @@ function fixture(t: TestContext, captured?: Partial<SandboxPermissionProfile> | 
   }
   if (captured === "legacy") {
     const historyDir = join(root, "supervisor-delivery-drift-v1");
-    const historyFile = readdirSync(historyDir).find(name => !name.startsWith("session-"));
+    const historyFile = readdirSync(historyDir).find(name => name.startsWith("authority-"));
     assert.ok(historyFile);
     const path = join(historyDir, historyFile);
-    const history = JSON.parse(readFileSync(path, "utf8"));
-    delete history.launch.backgroundPolicy;
-    writeFileSync(path, JSON.stringify(history));
+    const authority = JSON.parse(readFileSync(path, "utf8"));
+    delete authority.policy;
+    writeFileSync(path, JSON.stringify(authority));
   }
   const [summary] = reviews.list();
   assert.ok(summary, "the exact two provider exits create a review");
@@ -122,7 +122,17 @@ function fixture(t: TestContext, captured?: Partial<SandboxPermissionProfile> | 
   const current = createDeliveryReviewVerifier(root, sources);
   const control = supervisorReviewControl(reviews, { current, event: () => undefined });
   const command = { op: "confirm", reviewId: review.id, expectedRevision: review.revision, evidenceRevision: review.evidenceRevision };
-  return { root, reviews, getReview, settings, foreground, reads, control, command, current, sources, candidate, forbiddenWrite };
+  const replaceWatchPolicy = () => captureDeliveryWatch(root, {
+    operationId: "permissive-watch", owner, branchIds: [outcomeId, branchId], repo, pr,
+    outcome: { id: outcomeId, doneWhen: outcome.doneWhen }, outcomeTimestamp: new Date(start).toISOString(),
+    supervisorSessionFile: nativeFile, backgroundPolicy: null,
+  });
+  const finishOutcome = () => {
+    manager.appendCustomEntry("pi-better-harness:outcome", { version: 1, outcome: { ...outcome, status: "complete" } });
+    persist();
+  };
+  return { root, reviews, getReview, settings, foreground, reads, control, command, current, sources, candidate, forbiddenWrite,
+    replaceWatchPolicy, finishOutcome };
 }
 
 test("confirmation requires current network and stored credentials before starting the provider read", async t => {
@@ -138,6 +148,23 @@ test("confirmation requires current network and stored credentials before starti
   await f.control.handle(f.command);
   assert.equal(f.getReview().decision, "confirmed");
   assert.equal(f.reads(), 1);
+});
+
+test("a later permissive watch cannot replace authority for the original review", async t => {
+  const f = fixture(t, deniesNetwork);
+  assert.ok(f.replaceWatchPolicy());
+  await assert.rejects(f.control.handle(f.command), /cannot verify the current Outcome and candidate/);
+  assert.equal(f.getReview().decision, "pending");
+  assert.equal(f.reads(), 0);
+});
+
+test("a completed Outcome makes the review stale without a provider read", async t => {
+  const f = fixture(t, deniesNetwork);
+  f.finishOutcome();
+  await f.control.handle(f.command);
+  assert.equal(f.getReview().decision, "stale");
+  assert.equal(f.getReview().delivery, null);
+  assert.equal(f.reads(), 0);
 });
 
 test("later settings cannot grant the provider access that the watch lacked", async t => {

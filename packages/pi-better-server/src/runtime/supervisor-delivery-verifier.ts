@@ -138,19 +138,26 @@ export function createDeliveryReviewVerifier(root: string, sources: {
     try {
       const before = await ownerBranch(review);
       if (!before || !sources.allowed(review) || reviewRevision(root, deliveryDriftScenario) !== setting) return;
+      const staleScope = (branch: SessionEntry[]) => {
+        const outcome = supervisorOutcome(branch) as {id: string} | undefined;
+        if (outcome?.id !== review.outcomeRevision || !branch.some(entry => entry.id === review.owner.branchId)) {
+          return { outcomeRevision: outcome?.id ?? "inactive-outcome", evidenceRevision: "delivery-drift-v1:superseded" };
+        }
+      };
+      const staleBeforeRefresh = staleScope(before);
+      if (staleBeforeRefresh) return staleBeforeRefresh;
       const authority = refreshAuthority(root, review, setting, before);
       if (!authority) return;
       const candidate = await (sources.candidate ?? readSupervisorCandidate)(root, target, review.owner.workspace, authority);
       if (!candidate || Date.now() - candidate.observedAtMs > deliveryWatchMaxAgeMs) return;
       const branch = await ownerBranch(review);
       if (!branch || !sources.allowed(review) || reviewRevision(root, deliveryDriftScenario) !== setting) return;
+      const staleAfterRefresh = staleScope(branch);
+      if (staleAfterRefresh) return staleAfterRefresh;
       const currentAuthority = refreshAuthority(root, review, setting, branch);
       if (!currentAuthority || JSON.stringify(currentAuthority) !== JSON.stringify(authority)) return;
-      const anchored = branch.some(entry => entry.id === review.owner.branchId);
-      const outcome = supervisorOutcome(branch) as { id: string } | undefined;
       return currentDeliveryDriftRevision(root, review, {
-        ...candidate, target, owner: { ...review.owner, branchId: anchored ? review.owner.branchId : null },
-        outcomeRevision: outcome?.id ?? "inactive-outcome",
+        ...candidate, target, owner: review.owner, outcomeRevision: review.outcomeRevision,
       });
     } catch {
       // Unreadable policy, a denied sandbox launch, or an unavailable recipient cannot authorize delivery.
