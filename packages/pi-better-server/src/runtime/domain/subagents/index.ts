@@ -2828,6 +2828,10 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             catalogHostFrom(ctx);
             const mode = executionMode();
             const owner = foreground;
+            const withLaunchDetails = (result: Awaited<ReturnType<typeof definition.execute>>, fields: Record<string, unknown>) => {
+                const details = { ...result.details, ...fields };
+                return { ...result, details, ...("structuredContent" in result ? { structuredContent: details } : {}) };
+            };
             const launchDirect = () => {
                 signal?.throwIfAborted();
                 owner.assertOpen();
@@ -2839,10 +2843,14 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 }
                 if (jobs.some(job => job?.allow_nested)) throw new Error("Nested delegation requires Managed execution.");
                 restoreDelegationMode(ctx);
-                return owner.launch(signal, () => definition.execute(key, params, signal, onUpdate, ctx));
+                return owner.launch(signal, async () => {
+                    const result = await definition.execute(key, params, signal, onUpdate, ctx);
+                    return withLaunchDetails(result, { executionMode: "direct", requestedExecutionMode: mode,
+                        executionCapabilities: { durableContinuation: false, durableAssignments: false, workerWaits: false, nestedDelegation: false } });
+                });
             };
             if (mode === "direct") return launchDirect();
-            const { submitManagedLaunch } = await import("./managed-launch-client.ts");
+            const { submitManagedLaunch, verifyManagedFallbackState } = await import("./managed-launch-client.ts");
             bindManagedObservation(ctx);
             if (mode === "managed") void activateWorkObservation();
             return launchWorkflowAssignment(pi, ctx, key, params, async args =>
@@ -2853,13 +2861,16 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                             lastAutoBackend = "managed";
                             void activateWorkObservation();
                         }
-                        return result;
+                        if (result.isError) return result;
+                        return withLaunchDetails(result, { executionMode: "managed", requestedExecutionMode: mode });
                     } catch (error) {
                         if (mode !== "auto" || !(error instanceof ManagedRuntimeUnavailable)) throw error;
+                        signal?.throwIfAborted();
+                        await verifyManagedFallbackState();
                         const result = await launchDirect();
                         if (owner === foreground) lastAutoBackend = "direct";
-                        return { ...result, details: { ...result.details, executionMode: "direct" },
-                            content: [...result.content, { type: "text", text: "Auto used direct execution because the managed runtime was unavailable before submission. Keep this foreground session open." }] };
+                        return { ...withLaunchDetails(result, { fallback: { phase: error.phase, reason: error.message } }),
+                            content: [...result.content, { type: "text", text: `Auto selected Direct after managed runtime setup failed before submission (${error.phase}). Keep this foreground session open.\n${error.message}` }] };
                     }
                 }) as never);
         } };

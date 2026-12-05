@@ -15,6 +15,41 @@ import { canonicalJson } from "./operation-bridge-types.ts";
 import { activeChildProviders } from "./config.ts";
 import { captureLaunchContext } from "./launch-context.ts";
 
+/** The code cache may be unavailable while task state and its authority are still private. */
+export async function verifyManagedFallbackState() {
+    const root = realpathSync(getAgentDir());
+    const registrationPath = join(root, "server-registration-v1.json");
+    const registrationStat = lstatSync(registrationPath, { throwIfNoEntry: false });
+    const admission = join(root, "subagent-launch-admission");
+    const admissionStat = lstatSync(admission, { throwIfNoEntry: false });
+    if (admissionStat && (!admissionStat.isDirectory() || !isPrivateRuntimePath(admission, admissionStat))) {
+        throw new Error("Unsafe launch admission directory");
+    }
+    if (registrationStat && (!registrationStat.isFile() || (process.getuid && (registrationStat.uid !== process.getuid() || (registrationStat.mode & 0o022) !== 0)))) {
+        throw new Error("Unsafe runtime registration");
+    }
+    if (process.platform !== "win32") return;
+    const directoryChecks = "./runtime-client/src/runtime/windows-directory.mjs";
+    const rootChecks = "./runtime-client/src/runtime/root.mjs";
+    const { checkWindowsFile, ensureWindowsDirectory } = await import(directoryChecks);
+    const { verifyWindowsRuntimeState } = await import(rootChecks);
+    ensureWindowsDirectory(root, false);
+    let serverDir: string | undefined;
+    if (registrationStat) {
+        checkWindowsFile(registrationPath);
+        const registration = JSON.parse(readFileSync(registrationPath, "utf8"));
+        if (registration.version !== 1 || registration.agentDir !== root || typeof registration.serverDir !== "string") {
+            throw new Error("Invalid runtime registration");
+        }
+        serverDir = registration.serverDir;
+    } else {
+        const requested = process.env.PI_SERVER_DIR ?? join(root, "server");
+        if (lstatSync(requested, { throwIfNoEntry: false })) serverDir = requested;
+    }
+    if (serverDir !== undefined) ensureWindowsDirectory(serverDir, false);
+    verifyWindowsRuntimeState({ agentDir: root, serverDir }, false);
+}
+
 /** The fixed Pi host issues execution grants. Catalog registration grants no execution. */
 export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, signal?: AbortSignal) {
     signal?.throwIfAborted();
@@ -30,7 +65,8 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || !isPrivateRuntimePath(directory, stat)) throw new Error("Unsafe launch admission directory");
-    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-subagent-launch-v1"], { signal }).catch(classifyRuntimeConnectionError);
+    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-subagent-launch-v1"], { signal })
+        .catch(error => classifyRuntimeConnectionError(error, "launch-connection"));
     const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(directory, `${id}.json`);
     let unsubscribe: unknown;
     let dispatched = false;

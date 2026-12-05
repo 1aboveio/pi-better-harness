@@ -16,7 +16,7 @@ export function continuationModels(baseUrl: string) {
 }
 
 /** Clean workers use the SDK's real OpenAI transport against this offline provider. */
-export async function startContinuationModel(artifacts: string) {
+export async function startContinuationModel(artifacts: string, onRequest?: (prompt: string) => void) {
   const sockets = new Set<import("node:net").Socket>();
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const server = createServer(async (request, response) => {
@@ -26,6 +26,7 @@ export async function startContinuationModel(artifacts: string) {
     const body = JSON.parse(bytes);
     const content = body.messages?.filter((message: any) => message.role === "user").at(-1)?.content ?? "";
     const prompt = typeof content === "string" ? content : content.map((part: any) => part.text ?? "").join("");
+    onRequest?.(prompt);
     const key = createHash("sha256").update(prompt).digest("hex");
     writeFileSync(join(artifacts, `request-${key}.json`), JSON.stringify({ model: body.model, prompt }));
     const path = join(artifacts, `control-${key}.json`);
