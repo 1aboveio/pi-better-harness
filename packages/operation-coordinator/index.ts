@@ -48,6 +48,27 @@ export type { TaskCancellationIntent, TaskCancellationRequest } from "./src/task
 export { cancellationCredential } from "./src/task-cancellation.ts";
 export type { AssignmentOutcomeInput, AssignmentOutcomeRecord } from "./src/assignment-outcomes.ts";
 export type {
+    SupervisorAdviceRating,
+    SupervisorDeliveryStatus,
+    SupervisorRecipientReceipt,
+    SupervisorReviewAction,
+    SupervisorReviewDecision,
+    SupervisorReviewDelivery,
+    SupervisorReviewDeliveryRef,
+    SupervisorReviewDraft,
+    SupervisorReviewEvidence,
+    SupervisorReviewOwner,
+    SupervisorReviewRatings,
+    SupervisorReviewRecord,
+    SupervisorReviewRef,
+    SupervisorReviewRevision,
+    SupervisorReviews,
+    SupervisorReviewSource,
+    SupervisorReviewSummary,
+    SupervisorTimingRating,
+    VerifiedSupervisorRecipientEvidence,
+} from "./src/supervisor-reviews.ts";
+export type {
     AcknowledgeDisposition,
     AcknowledgeResultInput,
     AcknowledgeResultOutput,

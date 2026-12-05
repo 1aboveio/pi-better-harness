@@ -13,6 +13,7 @@ import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCall
 import { BackgroundRequests } from "./background-requests.mjs";
 import { StoreError } from "./errors.mjs";
 import { SubagentLaunchJournal } from "./subagent-launch.mjs";
+import { SupervisorReviews } from "./supervisor-reviews.mjs";
 import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.mjs";
 import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation } from "./task-cancellation.mjs";
 import { repairFailedResume } from "./recovery.mjs";
@@ -54,6 +55,7 @@ export function openStore(options) {
         overdueOperations() { alive(); return overdueOperations(ctx); },
         expireWaits() { alive(); return expireWaits(ctx); },
         subagentLaunchJournal() { alive(); return new SubagentLaunchJournal(ctx, alive); },
+        supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive); },
         resultScopeManaged(scope) { alive(); return resultScopeManaged(ctx, scope); },
         handoffResultScope(input) { alive(); return handoffResultScope(ctx, input); },
         resultSupervision(id) { alive(); return resultSupervision(ctx, id); },

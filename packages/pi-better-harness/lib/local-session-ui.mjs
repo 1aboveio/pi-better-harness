@@ -4,7 +4,9 @@ function element(tag, text) {
   return node;
 }
 
-export function sessionDetail(interactive) {
+const observedSessionId = row => row.sessionId || (/^[a-f0-9-]{36}$/i.test(row.name) ? row.name : undefined);
+
+export function sessionDetail(interactive, observeSession) {
   const back = element("a","Back to sessions");
   const previous = JSON.parse(sessionStorage.getItem("console-back") || "null");
   back.href = previous?.path || "/sessions";
@@ -32,8 +34,9 @@ export function sessionDetail(interactive) {
   panel.append(bar,screen,foot);
   const meta = element("dl"); info.append(element("h2","Session details"),meta); grid.append(panel,info);
   document.getElementById("content").append(grid);
+  const observe = observeSession?.(info);
   function describe(row) {
-    const id = row.sessionId || (/^[a-f0-9-]{36}$/i.test(row.name) ? row.name : undefined);
+    const id = observedSessionId(row);
     const folder = row.cwd?.split("/").filter(Boolean).at(-1);
     const title = row.name && row.name !== id ? row.name : folder ? "Session in " + folder : "Session";
     document.getElementById("title").textContent = title;
@@ -41,8 +44,9 @@ export function sessionDetail(interactive) {
     const fields = [["Working directory",row.cwd],["Branch",row.branch],["Session ID",id],["Updated",row.updatedAt && new Date(row.updatedAt).toLocaleTimeString()]];
     for (const q of row.questions || []) fields.push(["Needs input",q.question || q.title || JSON.stringify(q)]);
     meta.replaceChildren(...fields.filter(([,v])=>v).flatMap(([label,v])=>[element("dt",label),element("dd",v)]));
+    observe?.(id, row.supervisorEvent);
   }
-  return { screen, panel, foot, status, describe, meta };
+  return { screen, panel, foot, status, describe, meta, observe };
 }
 
 function messageComposer(view, send) {
@@ -87,7 +91,7 @@ function messageComposer(view, send) {
   };
 }
 
-export function mountLocalSessions(list) {
+export function mountLocalSessions(list, observeSession) {
   const token = location.hash.slice(1) || sessionStorage.getItem("prompt-token");
   if (!token) return;
   const [, page, selected] = location.pathname.split("/");
@@ -95,7 +99,7 @@ export function mountLocalSessions(list) {
   if (!list && !detail) return;
   const focus = list ? "list" : detail ? selected.slice(6) : "";
   let socket, retry, active = true, terminal, loading, lastFrame, lastRow;
-  const view = detail ? sessionDetail(true) : null;
+  const view = detail ? sessionDetail(true, observeSession) : null;
   const composer = view && messageComposer(view, text => {
     if (socket?.readyState !== WebSocket.OPEN) return false;
     socket.send(JSON.stringify({type:"send",text}));
@@ -110,7 +114,8 @@ export function mountLocalSessions(list) {
   function draw(msg) {
     composer.setConnected(true);
     lastFrame = msg.screen;
-    if (!lastRow || lastRow.updatedAt !== msg.row.updatedAt || lastRow.name !== msg.row.name) view.describe(msg.row);
+    if (!lastRow || lastRow.updatedAt !== msg.row.updatedAt || lastRow.name !== msg.row.name || lastRow.sessionId !== msg.row.sessionId) view.describe(msg.row);
+    else view.observe?.(observedSessionId(msg.row), msg.row.supervisorEvent);
     lastRow = msg.row;
     status.textContent = msg.row.running ? "Running" : "Connected";
     if (terminal) return terminal.draw(lastFrame);
@@ -139,6 +144,7 @@ export function mountLocalSessions(list) {
       composer.finish(msg.error);
     } else if (detail && msg.type === "remove") {
       composer.setConnected(false);
+      view.observe?.();
       status.textContent = "Local terminal disconnected.";
     }
   }
@@ -150,8 +156,9 @@ export function mountLocalSessions(list) {
     ws.onmessage = event => receive(JSON.parse(event.data));
     ws.onclose = event => {
       if (socket !== ws) return;
-      socket = undefined;
-      composer?.setConnected(false);
+    socket = undefined;
+    composer?.setConnected(false);
+    view?.observe?.();
       list?.clearLocal();
       status.textContent = "Disconnected";
       if (active && event.code !== 1008) retry = setTimeout(connect, 1000);

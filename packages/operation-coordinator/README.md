@@ -64,6 +64,44 @@ generation (`stale-generation`).
 
 ## Lifecycle contract
 
+### Supervisor reviews (#1046)
+
+`store.supervisorReviews()` opens a journal on the existing coordinator handle.
+The trusted producer calls `recordReview` with an exact owner binding, scenario,
+tracked subject, Outcome revision and bounded evidence snapshot. A replay of the
+same binding and evidence revision returns the first review, including after
+resolution. `recordMissedTrigger` adds a history entry using an event revision
+and timestamp. The producer identifies material changes and can use `invalidate`
+to apply a trusted observation of superseding evidence or Outcome.
+
+`get`, `list` and `countPending` read the journal. Use `list({ owner,
+pendingOnly: true })` for an owner's pending page. History pages are newest first
+and take the last row's `sequence` as `before`. `open` records the first read.
+`rate` updates timing and advice independently, and `null` clears a rating.
+Neither call changes the review revision or creates a dispatch.
+
+`decide(ref, action)` compares `expectedReviewRevision` and
+`expectedEvidenceRevision`. Confirmation also requires the daemon's current
+Outcome and evidence revisions. A valid confirmation stores the approved text
+and one pending dispatch in the same transaction as the decision. Omit
+`approvedText` to approve the original. An identical retry returns the existing
+decision and dispatch. When trusted revisions have superseded the proposal,
+confirmation records a stale review. Dismissal resolves the review without a
+dispatch. Reference owners come from trusted daemon context, and no review
+transition can change a stored owner.
+
+The delivery adapter pages through `listPendingDeliveries` using `sequence` as
+the exclusive `after` cursor. It reconciles against the recipient's durable
+record using the stable `deliveryId`, and calls `startDeliveryAttempt` before
+handoff with a fresh scope check and a per-attempt ID. An attempt journals the
+handoff and leaves the dispatch pending. Supersession stops future attempts and
+preserves the confirmed decision. The adapter uses the same delivery ID for
+recipient deduplication across retries. Once it verifies the actual message in
+the intended session, `recordDeliveryReceipt` checks the exact owner, delivery
+ID and approved text and stores the entry ID and delivery timestamp. Replaying
+the same receipt is safe, including after a restart. A verified earlier handoff
+can still be recorded after the dispatch becomes stale.
+
 ### Server Cancellation (#759)
 
 `acceptTaskCancellation` stores the fixed `cancel_task` request in the existing

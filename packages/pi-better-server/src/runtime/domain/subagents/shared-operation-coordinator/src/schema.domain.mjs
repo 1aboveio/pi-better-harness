@@ -18,6 +18,7 @@
 import { SCHEMA_VERSION } from "./types.domain.mjs";
 import { StoreError } from "./errors.domain.mjs";
 import { columnText, getRow, getRows, run } from "./sqlite.domain.mjs";
+import { SUPERVISOR_DELIVERY_CLAIMS_DDL, SUPERVISOR_RECIPIENT_INDEX, SUPERVISOR_REVIEW_DDL } from "./supervisor-review-schema.domain.mjs";
 // Enforce the handoff even for an older process still using its bundled store.
 // Unknown legacy scopes conservatively conflict with any managed root scope.
 const RESULT_ADMISSION_FENCE = `CREATE TRIGGER IF NOT EXISTS result_scope_admission_v1
@@ -332,6 +333,7 @@ const DDL = [
     )`,
     RESULT_ADMISSION_FENCE,
     ...PENDING_CLEANUP_DDL,
+    ...SUPERVISOR_REVIEW_DDL,
 ];
 const SCHEMA_VERSION_KEY = "schema_version";
 function existingTables(ctx) {
@@ -393,12 +395,23 @@ export function ensureSchema(ctx) {
                 ctx.db.exec(DDL.find((sql) => sql.startsWith("CREATE TABLE assignment_repairs")));
             }
             ensureAssignmentCleanupSchema(ctx);
+            for (const statement of SUPERVISOR_REVIEW_DDL)
+                ctx.db.exec(statement);
             run(ctx, "UPDATE schema_meta SET value = ? WHERE key = ?", String(SCHEMA_VERSION), SCHEMA_VERSION_KEY);
         });
         return;
     }
     ensureAdditiveSchema(ctx);
     ensureAssignmentCleanupSchema(ctx);
+    if (!tables.includes("supervisor_reviews")) {
+        ctx.transaction(() => { for (const statement of SUPERVISOR_REVIEW_DDL)
+            ctx.db.exec(statement); });
+    }
+    else {
+        ctx.db.exec(SUPERVISOR_RECIPIENT_INDEX);
+        if (!tables.includes("supervisor_delivery_claims"))
+            ctx.db.exec(SUPERVISOR_DELIVERY_CLAIMS_DDL);
+    }
 }
 function ensureAssignmentCleanupSchema(ctx) {
     for (const statement of EXPIRY_INDEXES)
