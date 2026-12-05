@@ -3,10 +3,12 @@ param(
     [Parameter(Mandatory,ParameterSetName='Provision')][string] $Packs,
     [Parameter(ParameterSetName='Provision')][switch] $Product,
     [Parameter(ParameterSetName='Provision')][switch] $CorporateProfile,
+    [Parameter(ParameterSetName='Provision')][switch] $CorporateBaseline,
     [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(Mandatory,ParameterSetName='Peer')][string] $ObservePipeIn
 )
 $ErrorActionPreference = 'Stop'
+if ($CorporateBaseline -and (!$Product -or !$CorporateProfile)) { throw 'CorporateBaseline requires Product and CorporateProfile.' }
 
 function Test-ForeignPipe([string] $exchange) {
     $endpoint = [IO.File]::ReadAllText("$exchange/pipe.txt")
@@ -92,12 +94,20 @@ try {
             $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($unknown,'ReadAndExecute,Write','Allow'))
             Set-Acl -LiteralPath $policy.FullName -AclObject $acl
             $before = (Get-Acl $policy.FullName).Sddl
+            $autoPolicy = New-Item -ItemType Directory -Path "$profilePath\managed-auto-policy-fixture"
+            $acl.PurgeAccessRules($unknown)
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($unknown,'ReadAndExecute,Write','ContainerInherit,ObjectInherit','None','Allow'))
+            Set-Acl -LiteralPath $autoPolicy.FullName -AclObject $acl
+            $autoBefore = (Get-Acl $autoPolicy.FullName).Sddl
+            Write-Host "Synthetic Auto ancestor ACL before: $autoBefore"
             $productArgs += '--corporate-profile','--batch-session'
+            if ($CorporateBaseline) { $productArgs += '--baseline' }
         }
         Copy-Item "$PSScriptRoot/verify-windows-product.mjs" $scripts.FullName
         $fixtures = New-Item -ItemType Directory -Path "$scripts/fixtures"
         $support = New-Item -ItemType Directory -Path "$root/packages/pi-better-server/test/support" -Force
         Copy-Item "$PSScriptRoot/fixtures/windows-public-tools.mjs","$PSScriptRoot/fixtures/subagent-console.ps1" $fixtures.FullName
+        Copy-Item "$PSScriptRoot/fixtures/windows-auto-subagents.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/test/support/subagent-offline-model.ts" $support.FullName
         Copy-Item "$PSScriptRoot/smoke-subagent-bootstrap.mjs" $scripts.FullName
         Copy-Item "$PSScriptRoot/smoke-direct-subagents.mjs" $scripts.FullName
@@ -106,8 +116,15 @@ try {
         if ($DirectOnly) { $productArgs += '--direct-only' }
         $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
             -ArgumentList $productArgs -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+        if ($CorporateProfile) {
+            $autoAfter = (Get-Acl $autoPolicy.FullName).Sddl
+            Write-Host "Synthetic Auto ancestor ACL after: $autoAfter"
+            if ($autoAfter -ne $autoBefore -or (Get-Acl $policy.FullName).Sddl -ne $before) {
+                if ($child.ExitCode -ne 0) { Write-Host "Installed Windows public tools first failed with exit $($child.ExitCode)." }
+                throw 'Corporate fixture ACL changed.'
+            }
+        }
         if ($child.ExitCode -ne 0) { throw "Installed Windows public tools exited $($child.ExitCode)." }
-        if ($CorporateProfile -and (Get-Acl $policy.FullName).Sddl -ne $before) { throw 'Corporate ACL changed.' }
         return
     }
     $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -PassThru `
