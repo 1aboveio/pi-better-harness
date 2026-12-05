@@ -2,7 +2,7 @@
 
 <p align="center">Track each step in <a href="https://pi.dev">Pi</a> and keep using the prompt while tests run or a second Pi reviews your code.</p>
 
-[<picture><source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/csv-release-check.webp">![Play the Pi Better Harness terminal demo](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/csv-release-check-poster.webp)</picture>](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4)
+[![Pi Better Harness runs a CSV release check in the terminal. Open the full recording.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/cc9cacca5878584f30bf601f9c62c5864a40ee22/docs/images/package-gallery/csv-release-check-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4)
 
 <div align="right">
 
@@ -78,6 +78,10 @@ Ask Pi a question while `npm test` runs. The task row shows elapsed time, and **
 
 - **Compare** · [Pi extensions](https://github.com/1aboveio/pi-better-harness/blob/main/docs/extension-comparison.md) · [Recording notes and session excerpts](https://github.com/1aboveio/pi-better-harness/blob/main/docs/native-pi-comparison.md)
 - **For agents** · [Tools and slash commands by package](https://github.com/1aboveio/pi-better-harness/blob/main/llms.txt)
-- **Development** · [Build and release](https://github.com/1aboveio/pi-better-harness/blob/main/docs/development-and-release.md#development) · [Architecture decisions](https://github.com/1aboveio/pi-better-harness/blob/main/docs/adr/README.md) · [License](https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE)
+- **Development** · [Build and release](https://github.com/1aboveio/pi-better-harness/blob/main/docs/development-and-release.md#development) · [Architecture decisions](https://github.com/1aboveio/pi-better-harness/blob/main/docs/adr/README.md)
 
 <!-- Document new features in the owning package and link them from llms.txt so this page stays a quick first run. -->
+
+## License
+
+[MIT License](https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE) © 2026 1aboveio.
