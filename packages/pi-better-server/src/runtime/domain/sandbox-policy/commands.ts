@@ -24,6 +24,7 @@ import { openSandboxRulesPage } from "./rules-page.ts";
 import { formatSandboxReport } from "./status.ts";
 import type { ForegroundSandboxController, ForegroundSandboxStatus } from "./state.ts";
 import { DIAGNOSTICS_ACTIONS, handleDiagnosticsCommand } from "./diagnostics-command.ts";
+import { mxcBetaControl } from "./mxc-beta.ts";
 
 export const SANDBOX_COMMAND_NAME = "sandbox";
 
@@ -44,6 +45,7 @@ const USAGE = [
     "  /harness-settings sandbox deny reset",
     "  /harness-settings sandbox rules",
     "  /harness-settings sandbox diagnostics [status|on|off|summary|export]",
+    "  /harness-settings sandbox mxc [status|on|off|verify]",
 ].join("\n");
 
 const DENY_USAGE = [
@@ -99,6 +101,7 @@ export function createSandboxCommandHandler({
     describeProcessAccess,
     openPermissions,
 }: SandboxCommandDeps) {
+    const mxc = mxcBetaControl();
     return async function handleSandboxCommand(
         args: string,
         ctx: ExtensionCommandContext,
@@ -110,6 +113,11 @@ export function createSandboxCommandHandler({
         const subcommand = verb.toLowerCase();
         const rest = trimmed.slice(verb.length).trim();
 
+        if (subcommand === "mxc") {
+            try { ctx.ui.notify(await mxc(rest.toLowerCase()), "info"); }
+            catch (error) { ctx.ui.notify(`MXC Beta: ${error instanceof Error ? error.message : String(error)}`, "error"); }
+            return;
+        }
         if (subcommand === "diagnostics") {
             await handleDiagnosticsCommand(rest, ctx);
             return;
@@ -284,7 +292,7 @@ function announce(ctx: ExtensionCommandContext, change: () => DenyRuleReport): v
     }
 }
 
-const SUBCOMMANDS = ["on", "off", "default", "deny", "rules", "diagnostics", "status"] as const;
+const SUBCOMMANDS = ["on", "off", "default", "deny", "rules", "diagnostics", "mxc", "status"] as const;
 const DENY_ACTIONS = ["list", "add", "remove", "reset"] as const;
 
 const COMPLETION_DESCRIPTIONS: Readonly<Record<string, string>> = {
@@ -301,6 +309,7 @@ const COMPLETION_DESCRIPTIONS: Readonly<Record<string, string>> = {
     "deny reset": "Restore packaged write-deny defaults",
     rules: "Open the write-deny rule manager",
     diagnostics: "Collect and analyze local redacted permission observations",
+    mxc: "Windows ProcessContainer Beta",
 };
 
 /** Argument completions for `/harness-settings sandbox`, including the `deny` actions. */
@@ -313,7 +322,9 @@ export function sandboxArgumentCompletions(argumentPrefix: string): Autocomplete
     const diagnosticsPrefix = /^diagnostics(\s|$)/.test(prefix) ? prefix.replace(/^diagnostics\s*/, "") : undefined;
 
     const values =
-        diagnosticsPrefix !== undefined
+        /^mxc(\s|$)/.test(prefix)
+            ? ["status", "on", "off", "verify"].map(value => `mxc ${value}`).filter(value => value.startsWith(prefix))
+            : diagnosticsPrefix !== undefined
             ? DIAGNOSTICS_ACTIONS.filter(value => value.startsWith(diagnosticsPrefix)).map(value => `diagnostics ${value}`)
             : denyPrefix !== undefined
             ? DENY_ACTIONS.filter((value) => value.startsWith(denyPrefix)).map(

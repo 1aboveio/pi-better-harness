@@ -1628,7 +1628,7 @@ test("Main reports its own Process access source through live edits, reload, and
 test("completions cover activation defaults and deny actions", () => {
     assert.deepEqual(
         sandboxArgumentCompletions("").map((entry) => entry.value),
-        ["on", "off", "default", "deny", "rules", "diagnostics", "status"],
+        ["on", "off", "default", "deny", "rules", "diagnostics", "mxc", "status"],
     );
     assert.deepEqual(
         sandboxArgumentCompletions("de").map((entry) => entry.value),

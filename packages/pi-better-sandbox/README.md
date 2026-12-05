@@ -18,6 +18,14 @@ enabled switches, keep their values. Open `/harness-settings sandbox` to change 
 saved to the current session branch. **Ctrl+S** saves all three profiles as
 defaults for new sessions.
 
+### Windows MXC Beta
+
+Windows uses native execution by default. The MXC trial starts off for each extension instance. On Windows x64, install the optional peer `@microsoft/mxc-sdk@1.1.0` alongside the extension and use a Node runtime supported by the SDK's Windows pipes (Node 24.21 or later in the 24.x line, or 26.8 or later).
+
+Use `/harness-settings sandbox mxc on` to detect ProcessContainer, check native filesystem-deny support, and start a temporary container under your account. Activation requires a binary pipe round trip, the expected stderr and exit status, a successful write and an enforced deny. Use `mxc status`, `mxc verify` or `mxc off` under the same command to inspect, repeat or disable the trial. Status and Off do not load the SDK.
+
+The trial runs fixed verification workloads. Main, Subagents and Background continue to use their existing admission rules. Required Windows confinement stays unavailable until a backend enforces the requested Harness profile.
+
 Press **Tab** to switch between **Tool loading** and **Use permissions**. Tool
 loading lists the active Main tools and the providers for ordinary subagent
 defaults. A role, explicit tool list, or exclusion changes the selection for a

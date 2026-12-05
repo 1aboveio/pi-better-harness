@@ -15,6 +15,7 @@ import { DenyRuleError, formatDenyRuleReport, } from "./deny-rules.domain.mjs";
 import { openSandboxRulesPage } from "./rules-page.domain.mjs";
 import { formatSandboxReport } from "./status.domain.mjs";
 import { DIAGNOSTICS_ACTIONS, handleDiagnosticsCommand } from "./diagnostics-command.domain.mjs";
+import { mxcBetaControl } from "./mxc-beta.domain.mjs";
 export const SANDBOX_COMMAND_NAME = "sandbox";
 export const SANDBOX_COMMAND_DESCRIPTION = "Configure Main, Subagents, and Background tasks sandbox permissions, activation defaults, and protected paths";
 const USAGE = [
@@ -31,6 +32,7 @@ const USAGE = [
     "  /harness-settings sandbox deny reset",
     "  /harness-settings sandbox rules",
     "  /harness-settings sandbox diagnostics [status|on|off|summary|export]",
+    "  /harness-settings sandbox mxc [status|on|off|verify]",
 ].join("\n");
 const DENY_USAGE = [
     "Usage:",
@@ -55,6 +57,7 @@ const DEFAULT_OFF_MESSAGE = [
 const RESET_TITLE = "Restore the packaged write-deny defaults?";
 /** Build the `/harness-settings sandbox` handler. Exported so its behaviour is directly testable. */
 export function createSandboxCommandHandler({ controller, denyRules, onStateChange, setDefault, setSessionEnabled, describeProcessAccess, openPermissions, }) {
+    const mxc = mxcBetaControl();
     return async function handleSandboxCommand(args, ctx) {
         // Only the verbs are case-folded. Everything after them is a path, and
         // paths are case-sensitive on the filesystems this package supports.
@@ -62,6 +65,15 @@ export function createSandboxCommandHandler({ controller, denyRules, onStateChan
         const [verb = "", ...tail] = trimmed.split(/\s+/);
         const subcommand = verb.toLowerCase();
         const rest = trimmed.slice(verb.length).trim();
+        if (subcommand === "mxc") {
+            try {
+                ctx.ui.notify(await mxc(rest.toLowerCase()), "info");
+            }
+            catch (error) {
+                ctx.ui.notify(`MXC Beta: ${error instanceof Error ? error.message : String(error)}`, "error");
+            }
+            return;
+        }
         if (subcommand === "diagnostics") {
             await handleDiagnosticsCommand(rest, ctx);
             return;
@@ -200,7 +212,7 @@ function announce(ctx, change) {
         throw error;
     }
 }
-const SUBCOMMANDS = ["on", "off", "default", "deny", "rules", "diagnostics", "status"];
+const SUBCOMMANDS = ["on", "off", "default", "deny", "rules", "diagnostics", "mxc", "status"];
 const DENY_ACTIONS = ["list", "add", "remove", "reset"];
 const COMPLETION_DESCRIPTIONS = {
     status: "Show effective Main sandbox and process-tool access",
@@ -216,6 +228,7 @@ const COMPLETION_DESCRIPTIONS = {
     "deny reset": "Restore packaged write-deny defaults",
     rules: "Open the write-deny rule manager",
     diagnostics: "Collect and analyze local redacted permission observations",
+    mxc: "Windows ProcessContainer Beta",
 };
 /** Argument completions for `/harness-settings sandbox`, including the `deny` actions. */
 export function sandboxArgumentCompletions(argumentPrefix) {
@@ -225,15 +238,17 @@ export function sandboxArgumentCompletions(argumentPrefix) {
         ? prefix.replace(/^default\s*/, "")
         : undefined;
     const diagnosticsPrefix = /^diagnostics(\s|$)/.test(prefix) ? prefix.replace(/^diagnostics\s*/, "") : undefined;
-    const values = diagnosticsPrefix !== undefined
-        ? DIAGNOSTICS_ACTIONS.filter(value => value.startsWith(diagnosticsPrefix)).map(value => `diagnostics ${value}`)
-        : denyPrefix !== undefined
-            ? DENY_ACTIONS.filter((value) => value.startsWith(denyPrefix)).map((value) => `deny ${value}`)
-            : defaultPrefix !== undefined
-                ? ["on", "off"]
-                    .filter((value) => value.startsWith(defaultPrefix))
-                    .map((value) => `default ${value}`)
-                : SUBCOMMANDS.filter((value) => value.startsWith(prefix));
+    const values = /^mxc(\s|$)/.test(prefix)
+        ? ["status", "on", "off", "verify"].map(value => `mxc ${value}`).filter(value => value.startsWith(prefix))
+        : diagnosticsPrefix !== undefined
+            ? DIAGNOSTICS_ACTIONS.filter(value => value.startsWith(diagnosticsPrefix)).map(value => `diagnostics ${value}`)
+            : denyPrefix !== undefined
+                ? DENY_ACTIONS.filter((value) => value.startsWith(denyPrefix)).map((value) => `deny ${value}`)
+                : defaultPrefix !== undefined
+                    ? ["on", "off"]
+                        .filter((value) => value.startsWith(defaultPrefix))
+                        .map((value) => `default ${value}`)
+                    : SUBCOMMANDS.filter((value) => value.startsWith(prefix));
     return values.map((value) => {
         const description = COMPLETION_DESCRIPTIONS[value];
         return {
