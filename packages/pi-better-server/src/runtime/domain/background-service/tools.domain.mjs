@@ -4,7 +4,7 @@ import { Type } from "typebox";
 import { truncateToWidth as piTruncateToWidth, visibleWidth as piVisibleWidth, wrapTextWithAnsi as piWrapTextWithAnsi, } from "@earendil-works/pi-tui";
 import { advertiseBackgroundAdapter } from "./adapter-contract.domain.mjs";
 import { refreshBackgroundTasksNavigator } from "./navigator-provider.domain.mjs";
-import { classifyOwnership, formatLaunch, formatList, formatLog, formatMissingTask, formatMutationRefusal, formatStatus, formatDurableStatusMetadata, formatStopResult, } from "./output.domain.mjs";
+import { classifyOwnership, formatLaunch, formatList, formatLog, formatMissingTask, formatMutationRefusal, formatStatus, formatDurableStatusMetadata, formatStopResult, listEntryLimit, selectDirectListRecords, } from "./output.domain.mjs";
 import { cursorKind, readOutputControls } from "./shared-log-utils.domain.mjs";
 import { cancelCallbackBatch, getCallbackBatcher, setCallbackBatchContext } from "./shared-callback-batcher.domain.mjs";
 import { registerDeliveryObserver } from "./delivery-observer.domain.mjs";
@@ -615,6 +615,22 @@ function listOptions(params, origin) {
         all: params.all === true,
         ...scopeOptions(origin),
     };
+}
+/** Combine one indexed Managed page with the owning foreground's in-memory Direct rows. */
+export async function mixedBackgroundList(pi, params, ctx, direct, signal) {
+    const options = listOptions(params, getCallbackOrigin(ctx));
+    const records = selectDirectListRecords(direct.records(), options);
+    if (!records.length)
+        return undefined;
+    const snapshot = await backgroundObservation(pi, ctx, true, options.all, {
+        limit: listEntryLimit(options.limit), statuses: options.statuses, cursor: options.cursor,
+    }, { timeoutMs: 60_000, signal });
+    signal?.throwIfAborted();
+    const index = snapshot.backgroundIndex;
+    if (snapshot.status !== "ready" || !index?.page?.resource) {
+        throw new Error(snapshot.reason ?? "Background history is unavailable for the combined list");
+    }
+    return text(formatList(options, index, { records, read: direct.read }));
 }
 async function actionText(pi, params, ctx, callbackOrigin, getActiveSession, signal, runtime, refreshNavigator) {
     if (params.action === "log" && params.id) {

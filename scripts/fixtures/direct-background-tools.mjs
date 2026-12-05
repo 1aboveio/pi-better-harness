@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -163,11 +163,17 @@ try {
     return { id: task.details.id, pids, launches };
   };
   const timed = await longRunning("timeout", 3);
-  await eventually(async () => text(await call("bg_task_status", { id: timed.id })).includes("timed_out"));
+  await eventually(async () => {
+    const status = text(await call("bg_task_status", { id: timed.id }));
+    if (!status.includes("timed_out")) return false;
+    if (process.platform !== "win32") assert.match(status, /Whole-tree cleanup is unproven/);
+    return true;
+  });
   await eventually(() => timed.pids.every(pid => !probe(pid)));
   const stopped = await longRunning("stop", 20);
   mode("managed");
-  assert.match(text(await call("bg_task_stop", { id: stopped.id })), /cleanup confirmed/);
+  const stopReceipt = text(await call("bg_task_stop", { id: stopped.id }));
+  assert.match(stopReceipt, process.platform === "win32" ? /cleanup confirmed/ : /Whole-tree cleanup is unproven/);
   await eventually(() => stopped.pids.every(pid => !probe(pid)));
   mode("direct");
 
@@ -195,6 +201,15 @@ try {
     console.log(`Real SDK ${action}: outgoing teardown ${Math.round(teardownMs)} ms, replacement with both processes gone ${Math.round(replacementMs)} ms, one recorded launch`);
   }
   await replaceSession("newSession", outgoing, () => runtime.newSession());
+  if (process.platform !== "win32") {
+    const storage = join(agentDir, "background-direct");
+    const retained = readdirSync(storage).find(dir => existsSync(join(storage, dir, "tasks", outgoing.id, "meta.json")));
+    assert.ok(retained, "Expected POSIX shutdown to retain task evidence");
+    const evidence = JSON.parse(readFileSync(join(storage, retained, "tasks", outgoing.id, "meta.json"), "utf8"));
+    assert.equal(evidence.status, "cancelled");
+    assert.match(evidence.ownedProcessCleanup, /^posix-group-/);
+    assert.ok(existsSync(evidence.logPath), "Expected POSIX shutdown to retain the task log");
+  }
   assert.notEqual(runtime.session.sessionManager.getSessionId(), manager.getSessionId());
   const replacement = await longRunning("session-resume", 60, true);
   await replaceSession("switchSession", replacement, () => runtime.switchSession(manager.getSessionFile()));

@@ -18,6 +18,8 @@ import {
   formatStatus,
   formatDurableStatusMetadata,
   formatStopResult,
+  listEntryLimit,
+  selectDirectListRecords,
   type OutputOptions,
 } from "./output.js";
 import { cursorKind, readOutputControls } from "./shared-log-utils.js";
@@ -32,6 +34,7 @@ import { backgroundProcessDiagnosticsAccess, ForegroundSandboxBlockedError } fro
 import { inspectTaskProcess } from "./task-diagnostics.js";
 import type { BackgroundTaskCallbackOrigin, BackgroundTaskMeta } from "./types.js";
 import { FIRST_WATCH_CHECK_WAIT_MS, isTerminalStatus } from "./types.js";
+import type { DirectBackgroundFrontend } from "./direct-frontend.js";
 
 export { formatLaunch } from "./output.js";
 
@@ -678,6 +681,23 @@ function listOptions(params: Record<string, unknown>, origin?: BackgroundTaskCal
     all: params.all === true,
     ...scopeOptions(origin),
   };
+}
+
+/** Combine one indexed Managed page with the owning foreground's in-memory Direct rows. */
+export async function mixedBackgroundList(pi: ExtensionAPI, params: Record<string, unknown>, ctx: ExtensionContext,
+  direct: DirectBackgroundFrontend, signal?: AbortSignal) {
+  const options = listOptions(params, getCallbackOrigin(ctx));
+  const records = selectDirectListRecords(direct.records(), options);
+  if (!records.length) return undefined;
+  const snapshot = await backgroundObservation(pi, ctx, true, options.all, {
+    limit: listEntryLimit(options.limit), statuses: options.statuses, cursor: options.cursor,
+  }, { timeoutMs: 60_000, signal });
+  signal?.throwIfAborted();
+  const index = snapshot.backgroundIndex;
+  if (snapshot.status !== "ready" || !index?.page?.resource) {
+    throw new Error(snapshot.reason ?? "Background history is unavailable for the combined list");
+  }
+  return text(formatList(options, index, { records, read: direct.read }));
 }
 
 async function actionText(

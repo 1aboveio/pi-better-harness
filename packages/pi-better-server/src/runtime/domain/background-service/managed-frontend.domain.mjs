@@ -10,6 +10,7 @@ import { ciObservationRevision, requestCiRecoveryWake, supervisorConsultTool, su
 import { DIRECT_CAPABILITIES, DIRECT_LIMIT } from "./direct-frontend.domain.mjs";
 import { ManagedStartupFailure } from "./execution-mode.domain.mjs";
 import { isDirectTaskId } from "./registry.domain.mjs";
+import { mixedBackgroundList } from "./tools.domain.mjs";
 /** Native transcript delivery and cached UI projections; no coordinator or supervisor. */
 export function createManagedBackgroundFrontend(pi, routing) {
     let effectiveMode;
@@ -332,7 +333,9 @@ export function createManagedBackgroundFrontend(pi, routing) {
                             const selected = mode();
                             const spawning = ['bg_task_spawn', 'bg_task_spawn_batch', 'bg_task_watch'].includes(definition.name)
                                 || definition.name === 'bg_task' && ['spawn', 'watch'].includes(params?.action);
-                            const listOrClear = definition.name === 'bg_task_list' || (['bg_task', 'bg_status'].includes(definition.name) && ['list', 'clear'].includes(params?.action) && !params.id);
+                            const actionWrapper = ['bg_task', 'bg_status'].includes(definition.name);
+                            const list = definition.name === 'bg_task_list' || actionWrapper && params?.action === 'list';
+                            const listOrClear = list || actionWrapper && params?.action === 'clear' && !params.id;
                             if (routing && managedOnly.has(definition.name) && (params?.task_ids?.some(isDirectTaskId) || directSelected() && (definition.name === 'watch_delivery' || !managedUsed)))
                                 throw new Error(DIRECT_LIMIT);
                             const executeDirect = async (failure) => {
@@ -378,7 +381,13 @@ export function createManagedBackgroundFrontend(pi, routing) {
                                     return executeDirect();
                                 let result;
                                 try {
-                                    result = await requestBackgroundTool(pi, context, id, definition.name, params, definition.parameters, signal);
+                                    if (routing && list) {
+                                        result = await mixedBackgroundList(pi, params ?? {}, context, routing.direct, signal);
+                                        if (capturedGeneration !== generation || capturedScope !== adoptedScope) {
+                                            throw new Error('Background list cancelled because its session changed');
+                                        }
+                                    }
+                                    result ??= await requestBackgroundTool(pi, context, id, definition.name, params, definition.parameters, signal);
                                 }
                                 catch (error) {
                                     // The installer produces this error before any execution grant.
@@ -396,11 +405,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
                                 if (!routing)
                                     return result;
                                 const owner = result.details?.backgroundOwnership?.owner;
-                                const directIds = listOrClear && !params?.cursor && definition.name !== 'bg_task_wait_list' && params?.action !== 'clear'
-                                    ? [...routing.direct.records()].filter(meta => !meta.dismissedAt).slice(-10).map(meta => meta.id) : [];
-                                return { ...result, content: directIds.length
-                                        ? [...result.content, { type: 'text', text: `Direct tasks owned by this foreground: ${directIds.join(', ')}` }] : result.content,
-                                    details: { ...result.details, executionMode: 'managed', ...(owner && { owner }),
+                                return { ...result, details: { ...result.details, executionMode: 'managed', ...(owner && { owner }),
                                         capabilities: { callbacks: true, durableWaits: true, assignmentContinuation: true } } };
                             };
                             const result = spawning ? await observeNavigatorLaunch(context, 'background-tasks', id, params?.name || 'Background task launch', launch) : await launch();

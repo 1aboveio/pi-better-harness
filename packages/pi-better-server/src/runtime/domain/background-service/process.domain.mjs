@@ -354,6 +354,18 @@ function collectCommand(spec, maxBufferBytes = 1024 * 1024, timeoutMs, ownership
         // The group outlives the leader as long as any member is alive, so the
         // kernel keeps the id reserved and this stays addressable after the spawned
         // process itself has been reaped.
+        let drain;
+        let drainExpired = false;
+        if (ownership && process.platform !== "win32")
+            child.once("exit", () => {
+                // Keep reading buffered output. A descendant can hold the pipes open
+                // after the leader exits, so bound the drain without another signal.
+                drain = setTimeout(() => {
+                    drainExpired = true;
+                    child.stdout?.destroy();
+                    child.stderr?.destroy();
+                }, 250);
+            });
         const signalGroup = (signal) => {
             if (child.pid === undefined)
                 return;
@@ -402,6 +414,8 @@ function collectCommand(spec, maxBufferBytes = 1024 * 1024, timeoutMs, ownership
                 clearTimeout(timeout);
             if (escalation)
                 clearTimeout(escalation);
+            if (drain)
+                clearTimeout(drain);
             ownership?.removeEventListener("abort", abort);
         };
         const abort = () => {
@@ -420,6 +434,8 @@ function collectCommand(spec, maxBufferBytes = 1024 * 1024, timeoutMs, ownership
         });
         child.on("close", (exitCode, signal) => {
             settle();
+            const cleanup = ownership && (timedOut || ownership.aborted || process.platform !== "win32")
+                ? inspectOwnedCommandCleanup(child) : undefined;
             const stdout = finishCapture(stdoutCapture);
             const stderr = finishCapture(stderrCapture);
             const captureTruncated = stdout.discardedBytes > 0 || stderr.discardedBytes > 0;
@@ -431,25 +447,20 @@ function collectCommand(spec, maxBufferBytes = 1024 * 1024, timeoutMs, ownership
                 startedAt,
                 endedAt: Date.now(),
                 ...(timedOut ? { timedOut: true } : {}),
+                ...(cleanup && (timedOut || drainExpired || ownership?.aborted || cleanup === "posix-group-unverified") ? { ownedProcessCleanup: cleanup } : {}),
                 ...(stdout.discardedBytes > 0 ? { stdoutDiscardedBytes: stdout.discardedBytes } : {}),
                 ...(stderr.discardedBytes > 0 ? { stderrDiscardedBytes: stderr.discardedBytes } : {}),
                 ...(captureTruncated ? { captureTruncated: true } : {}),
             });
         });
-        if (ownership && process.platform !== "win32") {
-            child.once("exit", () => { try {
-                stopOwnedCommand(child);
-            }
-            catch { /* close/timeout still bounds the poll */ } });
-        }
     });
 }
-/** The Windows handle belongs to the Job Object launcher. POSIX uses its fresh process group. */
+/** POSIX signals only while the owned group leader is still held by this child handle. */
 export function stopOwnedCommand(child) {
-    if (child.pid === undefined)
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null)
         return;
     if (process.platform === "win32") {
-        if (child.exitCode === null && child.signalCode === null && !child.kill("SIGKILL")) {
+        if (!child.kill("SIGKILL")) {
             throw new Error("Could not terminate the owned Windows Job Object launcher");
         }
         return;
@@ -461,6 +472,21 @@ export function stopOwnedCommand(child) {
         if (error.code !== "ESRCH")
             throw error;
     }
+}
+/** After close, only a signal-zero probe is safe. Group absence cannot establish whole-tree cleanup. */
+export function inspectOwnedCommandCleanup(child) {
+    if (child.pid === undefined)
+        return undefined;
+    if (process.platform === "win32")
+        return "windows-job-closed";
+    try {
+        process.kill(-child.pid, 0);
+    }
+    catch (error) {
+        if (error.code === "ESRCH")
+            return "posix-group-gone";
+    }
+    return "posix-group-unverified";
 }
 function createCaptureBuffer() {
     return { chunks: [], storedBytes: 0, discardedBytes: 0, truncated: false };

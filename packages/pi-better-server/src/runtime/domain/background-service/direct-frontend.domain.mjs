@@ -10,6 +10,7 @@ import { createBackgroundTaskRuntime } from "./runtime.domain.mjs";
 import { isTerminalStatus } from "./types.domain.mjs";
 import { currentForegroundSandboxPolicy } from "./sandbox.domain.mjs";
 import { getCallbackBatcher } from "./shared-callback-batcher.domain.mjs";
+import { formatOwnedProcessCleanup } from "./output.domain.mjs";
 export const DIRECT_LIMIT = "Direct Background Tasks use live-session callbacks. Durable waits, worker continuation and watch_delivery require Managed execution.";
 export const DIRECT_CAPABILITIES = { callbacks: true, durableWaits: false, assignmentContinuation: false };
 function loadPersistedPolicyReader() {
@@ -87,6 +88,12 @@ export function createDirectBackgroundFrontend(pi) {
         }
         return directory;
     }
+    function cleanupWarning(meta) {
+        if (meta.stopError)
+            return meta.stopError;
+        const cleanup = meta.ownedProcessCleanup;
+        return cleanup && cleanup !== "windows-job-closed" ? formatOwnedProcessCleanup(cleanup) : undefined;
+    }
     return {
         runtime,
         async preflight(context, signal) {
@@ -126,18 +133,30 @@ export function createDirectBackgroundFrontend(pi) {
                 if (!directory)
                     return;
                 const storage = directory;
-                const active = [...records.values()].filter(meta => !isTerminalStatus(meta.status));
-                const pending = new Set(active.map(meta => meta.id));
+                const active = [];
                 const errors = [];
+                for (const meta of records.values()) {
+                    if (!isTerminalStatus(meta.status))
+                        active.push(meta);
+                    else {
+                        const warning = cleanupWarning(meta);
+                        if (warning)
+                            errors.push(`${meta.id}: ${warning}`);
+                    }
+                }
+                const pending = new Set(active.map(meta => meta.id));
                 let timer;
                 try {
                     await Promise.race([
                         Promise.all(active.map(meta => directRegistry.run(storage, async () => {
                             try {
                                 const result = await runtime.stopTask(pi, meta.id);
-                                if (result?.stopError || !result || !isTerminalStatus(result.status) || meta.remote && meta.remote.session !== "tmux") {
+                                if (!result || !isTerminalStatus(result.status) || meta.remote && meta.remote.session !== "tmux") {
                                     throw new Error(result?.stopError ?? "remote or process cleanup could not be verified");
                                 }
+                                const warning = cleanupWarning(result);
+                                if (warning)
+                                    errors.push(`${meta.id}: ${warning}`);
                                 pending.delete(meta.id);
                             }
                             catch (error) {
@@ -146,9 +165,9 @@ export function createDirectBackgroundFrontend(pi) {
                         }))),
                         new Promise(resolve => { timer = setTimeout(resolve, 4_000); }),
                     ]);
-                    const unverified = active.filter(meta => pending.has(meta.id));
-                    if (unverified.length) {
-                        const message = `Direct Background cleanup unconfirmed for ${unverified.map(meta => meta.id).join(", ")}. Evidence: ${storage}. ${errors.join("; ")}`;
+                    if (pending.size || errors.length) {
+                        const waiting = pending.size ? ` Pending: ${[...pending].join(", ")}.` : "";
+                        const message = `Direct Background cleanup unconfirmed. Evidence: ${storage}.${waiting} ${errors.join(" ")}`;
                         if (context.hasUI)
                             context.ui.notify(message, "warning");
                         console.error(message);

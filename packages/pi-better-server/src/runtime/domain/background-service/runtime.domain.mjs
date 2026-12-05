@@ -5,7 +5,7 @@ import { WATCH_FINGERPRINT_VERSION, watchOutcomeFingerprint } from "./watch-fing
 import { readFileSync, statSync } from "node:fs";
 import { appendLine, appendTaskOutput, appendWatchResult, retainLogTail, resolveMaxLogBytes } from "./logs.domain.mjs";
 import { evaluateCondition, validateCondition } from "./conditions.domain.mjs";
-import { commandExecution, parseStepGateFailure, processExists, resolveWindowsLaunchShell, runCommandOnce, runOwnedCommandOnce, spawnCommand, STEP_GATE_COMMAND_ENV, stepGateScript, stopOwnedCommand, stopProcessGroup, validateCommandSpec } from "./process.domain.mjs";
+import { commandExecution, inspectOwnedCommandCleanup, parseStepGateFailure, processExists, resolveWindowsLaunchShell, runCommandOnce, runOwnedCommandOnce, spawnCommand, STEP_GATE_COMMAND_ENV, stepGateScript, stopOwnedCommand, stopProcessGroup, validateCommandSpec } from "./process.domain.mjs";
 import { currentProcessStartToken, readProcessStartToken } from "./process-identity.domain.mjs";
 import { DEFAULT_TMUX_BOOTSTRAP_TIMEOUT_MS, expandSshRemoteTaskPreset } from "./remote-task-preset.domain.mjs";
 import { ensureTaskDir, logPathFor, nextTaskId, readMeta, sandboxProfilePathFor, writeMeta } from "./registry.domain.mjs";
@@ -30,18 +30,32 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
     const ownedProcesses = new Map();
     const ownedPolls = new Map();
     const ownedStops = new Set();
-    async function stopOwnedLocalTask(id) {
-        const process = ownedProcesses.get(id);
-        const poll = ownedPolls.get(id);
-        if (process)
-            stopOwnedCommand(process.child);
+    async function stopOwnedLocalTask(meta) {
+        const ownedProcess = ownedProcesses.get(meta.id);
+        const poll = ownedPolls.get(meta.id);
+        if (ownedProcess)
+            stopOwnedCommand(ownedProcess.child);
+        else if (meta.kind === "process" && meta.pid)
+            throw new Error("The owned process handle is unavailable");
         poll?.controller.abort();
+        if (!ownedProcess && !poll)
+            return undefined;
         let timer;
         try {
-            await Promise.race([
-                Promise.all([process?.closed, poll?.settled]),
+            const [, check] = await Promise.race([
+                Promise.all([ownedProcess?.closed, poll?.settled]),
                 new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Owned process cleanup was not confirmed within 3 seconds")), 3_000); }),
             ]);
+            if (check) {
+                try {
+                    appendWatchResult(meta.logPath, check);
+                    enforceLogRetention(meta);
+                }
+                catch (error) {
+                    meta.error = `Stopped watch output could not be retained: ${readableError(error)}`;
+                }
+            }
+            return ownedProcess ? inspectOwnedCommandCleanup(ownedProcess.child) : check?.ownedProcessCleanup;
         }
         finally {
             clearTimeout(timer);
@@ -331,15 +345,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         if (owned && spawned && !remoteTask) {
             const child = spawned.child;
             ownedProcesses.set(id, { child, closed: new Promise(resolve => child.once("close", resolve)) });
-            if (process.platform !== "win32")
-                child.once("exit", () => {
-                    try {
-                        stopOwnedCommand(child);
-                    }
-                    catch (error) {
-                        meta.stopError = readableError(error);
-                    }
-                });
         }
         try {
             writeMeta(meta);
@@ -397,8 +402,10 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
                 latest.endedAt = Date.now();
                 latest.lastExitCode = exitCode;
                 latest.lastSignal = signal;
-                if (meta.stopError)
-                    latest.stopError = meta.stopError;
+                if (owned && !remoteTask && process.platform !== "win32"
+                    && inspectOwnedCommandCleanup(spawned.child) === "posix-group-unverified") {
+                    latest.ownedProcessCleanup = "posix-group-unverified";
+                }
                 if (stepGateFailure)
                     latest.stepGateFailure = stepGateFailure;
                 latest.result = { exitCode, signal };
@@ -845,7 +852,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         const meta = readMeta(id);
         if (!meta)
             return undefined;
-        if (isTerminalStatus(meta.status))
+        if (isTerminalStatus(meta.status) || ownedStops.has(id))
             return meta;
         meta.stopRequestedAt = Date.now();
         writeMeta(meta);
@@ -853,11 +860,11 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         clearRemoteSessionTimer(id);
         clearProcessTimeout(id);
         if (owned && !meta.ssh) {
-            if (ownedStops.has(id))
-                return meta;
             ownedStops.add(id);
             try {
-                await stopOwnedLocalTask(id);
+                const cleanup = await stopOwnedLocalTask(meta);
+                if (cleanup && meta.ownedProcessCleanup !== "posix-group-unverified")
+                    meta.ownedProcessCleanup = cleanup;
             }
             catch (error) {
                 recordStopError(meta, readableError(error));
@@ -925,7 +932,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         meta.result = {
             reason: meta.remote?.session === "direct"
                 ? "cancelled local SSH client; the remote process may still be running"
-                : owned && !meta.ssh ? "cancelled; owned process cleanup confirmed" : "cancelled",
+                : "cancelled",
         };
         writeMeta(meta);
         stopLogRetention(id);
@@ -1001,6 +1008,9 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             const latest = readMeta(id);
             if (!latest || latest.status !== "running")
                 return;
+            if (result.ownedProcessCleanup && latest.ownedProcessCleanup !== "posix-group-unverified") {
+                latest.ownedProcessCleanup = result.ownedProcessCleanup;
+            }
             applyCaptureOverflow(latest, result);
             enforceLogRetention(latest);
             latest.lastCheckedAt = Date.now();
@@ -1093,7 +1103,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         }
         catch (error) {
             const meta = readMeta(id);
-            if (meta && meta.status === "running") {
+            if (meta && meta.status === "running" && !ownedStops.has(id)) {
                 const detail = readableError(error);
                 const reason = meta.ssh ? `SSH poll to ${meta.ssh.target} failed: ${detail}` : detail;
                 if (meta.ssh) {
@@ -1306,7 +1316,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
                     return;
                 ownedStops.add(id);
                 try {
-                    await stopOwnedLocalTask(id);
+                    meta.ownedProcessCleanup = await stopOwnedLocalTask(meta);
                 }
                 catch (error) {
                     recordStopError(meta, `timeout; ${readableError(error)}`);
@@ -1315,7 +1325,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
                 finally {
                     ownedStops.delete(id);
                 }
-                reason = `${reason}; owned process cleanup confirmed`;
             }
             else if (meta.pid) {
                 try {
@@ -1339,6 +1348,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             ? { ...latest.remote, stopMessage: meta.remote.stopMessage }
             : meta.remote;
         latest.error = meta.error;
+        latest.ownedProcessCleanup = meta.ownedProcessCleanup;
         finalize(latest, { status: "timed_out", reason }, pi, getActiveSession);
     }
     async function notifyTerminal(pi, meta, getActiveSession) {

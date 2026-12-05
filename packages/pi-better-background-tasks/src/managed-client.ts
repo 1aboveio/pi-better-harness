@@ -14,7 +14,7 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     if (signal?.aborted)
         throw new Error('Background request cancelled before admission');
     const input = params && typeof params === 'object' ? params as Record<string, unknown> : {};
-    const list = tool === 'bg_task_list' || (tool === 'bg_task' && input.action === 'list');
+    const list = tool === 'bg_task_list' || (['bg_task', 'bg_status'].includes(tool) && input.action === 'list');
     if (list && backgroundListNeedsHistory(input)) {
         // The root history index is shared. Wait on its read plane before acquiring
         // a grant or entering the serialized tool queue, even for an all-session list.

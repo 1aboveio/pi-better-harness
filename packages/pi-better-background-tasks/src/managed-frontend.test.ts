@@ -1,14 +1,66 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-const fixture = vi.hoisted(() => ({ request: vi.fn(), enqueue: vi.fn(), urgent: vi.fn(), observe: undefined as undefined | (() => void) }));
+const fixture = vi.hoisted(() => ({ request: vi.fn(), history: vi.fn(), enqueue: vi.fn(), urgent: vi.fn(), observe: undefined as undefined | (() => void) }));
 vi.mock('./managed-client.js', () => ({ requestBackgroundTool: fixture.request }));
-vi.mock('./work-observation.js', () => ({ onBackgroundObservation: (_pi: unknown, callback: () => void) => { fixture.observe = callback; return () => { }; } }));
+vi.mock('./work-observation.js', () => ({ backgroundObservation: fixture.history, onBackgroundObservation: (_pi: unknown, callback: () => void) => { fixture.observe = callback; return () => { }; } }));
 vi.mock('./shared-callback-batcher.js', () => ({ getCallbackBatcher: () => ({ enqueue: fixture.enqueue,deliverUrgent:fixture.urgent }) }));
 import { createManagedBackgroundFrontend } from './managed-frontend.js';
 import { ManagedStartupFailure } from './execution-mode.js';
 import { createBackgroundTasksNavigator } from './navigator-provider.js';
 import { NAVIGATOR_PANEL_WIDGET_KEY, setNavigatorPanel } from './shared-navigator-panels.ts';
+import { rowCursorKey } from './shared-log-utils.js';
 const context = (branch: any[] = []) => ({ cwd: '/workspace', isIdle: () => true, sessionManager: { getSessionId: () => 'native', getBranch: () => branch } } as any);
-beforeEach(() => { fixture.request.mockReset(); fixture.enqueue.mockReset();fixture.urgent.mockReset(); fixture.observe = undefined; });
+beforeEach(() => { fixture.request.mockReset(); fixture.history.mockReset(); fixture.enqueue.mockReset();fixture.urgent.mockReset(); fixture.observe = undefined; });
+
+it('shares one sorted, filtered, byte-bounded page across all three list aliases', async () => {
+    const ctx = context();
+    const origin = { cwd: ctx.cwd, sessionId: 'native' };
+    const record = (id: string, startedAt: number, status = 'failed') => ({
+        id, startedAt, status, kind: 'process', callbackOrigin: origin, name: '界'.repeat(120),
+    });
+    const resource = 'fixture:all:failed';
+    const managedRows = [record('bgs_recent', 5), record('bgs_older', 2)];
+    fixture.history.mockImplementation(async (_pi, _ctx, _history, _all, { limit, cursor }) => {
+        const anchor = rowCursorKey(cursor, resource);
+        const remaining = managedRows.filter(row => !anchor || row.startedAt < anchor.time);
+        return { status: 'ready', backgroundIndex: {
+            records: remaining.slice(0, limit).map(meta => ({ id: meta.id, found: true, readable: true, meta })),
+            page: { resource, total: managedRows.length, before: managedRows.length - remaining.length,
+                unreadable: 0, unknown: 0, contentRevision: 'content', failureRevision: 'failure' },
+        } };
+    });
+    fixture.request.mockResolvedValue({ tasks: [] });
+    const directRows = [record('bg_direct_middle', 4), record('bg_direct_oldest', 1),
+        record('bg_direct_succeeded', 6, 'succeeded'), { ...record('bg_direct_dismissed', 7), dismissedAt: 8 },
+        { ...record('bg_direct_foreign', 9), callbackOrigin: { ...origin, sessionId: 'foreign' } }];
+    const direct = { records: () => directRows.values(), read: (work: () => unknown) => work() } as any;
+    const tools = new Map<string, any>();
+    const pi = { registerTool: (tool: any) => tools.set(tool.name, tool) } as any;
+    const { proxy, host } = createManagedBackgroundFrontend(pi, { policy: { mode: () => 'managed', fallback: () => false }, direct });
+    const aliases = ['bg_task_list', 'bg_task', 'bg_status', 'bg_task_list'];
+    for (const name of new Set(aliases)) proxy.registerTool({ name } as any);
+    host.start(ctx, false);
+    const call = async (name: string, cursor?: string) => {
+        const result = await tools.get(name).execute('list', {
+            ...(name !== 'bg_task_list' && { action: 'list' }), all: true, status: ['failed'], limit: 1, max_bytes: 360, cursor,
+        }, undefined, undefined, ctx);
+        const text = result.content.map((part: { text: string }) => part.text).join('\n');
+        expect(Buffer.byteLength(text)).toBeLessThanOrEqual(360);
+        return text;
+    };
+    try {
+        let cursor: string | undefined;
+        for (const [index, id] of ['bgs_recent', 'bg_direct_middle', 'bgs_older', 'bg_direct_oldest'].entries()) {
+            const page = await call(aliases[index]!, cursor);
+            expect(page.match(/^(?:bgs_|bg_direct_)\S+/gm)).toEqual([id]);
+            expect(page).toContain('4 background tasks');
+            cursor = page.match(/\bnextCursor=(\S+)/)?.[1];
+            if (index < 3) expect(cursor).toBeDefined();
+        }
+        expect(cursor).toBeUndefined();
+        expect(fixture.history).toHaveBeenCalledTimes(4);
+        expect(fixture.history.mock.calls.every(([, , history, all, page]) => history && all && page.limit === 1 && page.statuses[0] === 'failed')).toBe(true);
+    } finally { host.close(); }
+});
 describe('Auto Background admission', () => {
     function setup() {
         const tools = new Map<string, any>();
