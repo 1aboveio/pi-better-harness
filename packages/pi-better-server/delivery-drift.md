@@ -10,6 +10,8 @@ In the owning Pi session, run `/supervisor-verify-delivery owner/repo#PR full-he
 
 The daemon reads this record when it evaluates a qualified dequeue and when it revalidates a review for confirmation or handoff. Dequeues at or before the recorded advance no longer count toward a review. A newer advance makes the existing review stale, and two later qualified failures can produce a new review when the failure evidence changes.
 
+Only a new journal entry can invoke the configured `role.supervisor`. The daemon passes the two attempts and the Outcome criterion to Pi's model runtime without tools. It accepts only a proposed check whose selected job IDs and comparison match those observations. The entry starts with a labeled deterministic fallback, which remains available if the model is unavailable, times out, or returns invalid advice. The daemon runs at most four reviews concurrently and gives each a 30-second deadline. Valid model advice replaces the fallback while the review is unopened and unrated. Either draft requires operator confirmation before delivery.
+
 ## Upstream watcher contract
 
 The source owner is [`1aboveio/ai`, `skills/cicd-pipeline/mergify/scripts/watch-pr-delivery-core.mjs`](https://github.com/1aboveio/ai/blob/535d8269/skills/cicd-pipeline/mergify/scripts/watch-pr-delivery-core.mjs). The installed watcher in `@1aboveio/skills` 0.50.37 has `session` and `enteredMs` inside `dequeueInfoFromComments`. Its terminal stdout omits them, the selected status-comment URL, and the exact final batch head. `deliveryHealth.lastReadable`, `ciProfile`, stderr and an uncorrelated failed batch cannot establish a current provider exit. Legacy verdicts still resolve their normal wait and generate zero Supervisor reviews.

@@ -132,6 +132,19 @@ test("confirmation persists the exact original or edited text once across restar
     assert.deepEqual(afterRestart.listPendingDeliveries({ after: decided.sequence, limit: 1 }), [asWritten]);
 });
 
+test("a model draft fences old confirmations and preserves the fallback after it was opened", (t) => {
+    const { reviews } = setup(t);
+    const generated = { reason: "Compare the tested commits", originalText: "Isolate the changed job.", verification: "Record the first failing step." };
+    const unopened = reviews.recordReview(draft).record;
+    const finalized = reviews.finalizeUnopenedDraft(unopened, unopened.revision, generated);
+    expectStoreError(() => reviews.decide(unopened, confirm), "stale-review");
+    assert.equal(reviews.decide(finalized, { ...confirm, expectedReviewRevision: finalized.revision }).delivery!.approvedText, generated.originalText);
+
+    const opened = reviews.open(reviews.recordReview({ ...draft, subject: "owner/repo#93" }).record);
+    assert.deepEqual(reviews.finalizeUnopenedDraft(opened, opened.revision, generated), opened);
+    assert.equal(reviews.decide(opened, confirm).delivery!.approvedText, draft.originalText);
+});
+
 test("expected revisions fence stale tabs and fresh scope checks persist supersession", (t) => {
     const { reviews, reopen } = setup(t);
     const record = reviews.recordReview(draft).record;

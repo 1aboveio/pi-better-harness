@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createModelServer } from "node:http";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -22,6 +23,7 @@ import { RuntimeResultSupervision } from "../src/runtime/result-supervision.ts";
 import { createDeliveryReviewVerifier } from "../src/runtime/supervisor-delivery-verifier.ts";
 import { supervisorReviewControl } from "../src/runtime/supervisor-review-control.ts";
 import { socketPathFor } from "../src/runtime/work-client.mjs";
+import { continuationModels } from "./support/subagent-offline-model.ts";
 
 const target = { repository: "example/project", pullRequest: 42 };
 const url = `https://github.com/${target.repository}`;
@@ -150,6 +152,19 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     await progressCommand.handler(`${target.repository}#${target.pullRequest} ${candidate} ${link}`, ctx);
     return { prompt, notifications };
   }
+  const modelRequests: Array<{ model: string; messages: Array<{ role: string; content: string }> }> = [];
+  const modelServer = createModelServer(async (request, response) => {
+    let payload = "";
+    for await (const chunk of request) payload += chunk;
+    const body = JSON.parse(payload);
+    modelRequests.push(body);
+    const output = { focus: "failing-steps", earlierJob: "earlier:1", latestJob: modelRequests.length === 1 ? "latest:1" : "invented:1" };
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    for (const [delta, finish_reason] of [[{ role: "assistant", content: JSON.stringify(output) }, null], [{}, "stop"]]) {
+      response.write(`data: ${JSON.stringify({ id: "review-fixture", object: "chat.completion.chunk", model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+    }
+    response.end("data: [DONE]\n\n");
+  });
   const pi = { events: {
     on() {}, emit(name: string, port: any) {
       if (name === "pi-better-runtime:connect") port.accept({ onChange() {}, subscribe() {}, get: () => ({ status: "ready" }), close() {} });
@@ -219,9 +234,38 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     } finally { rmSync(path, { force: true }); }
   }
 
+  async function settleAdvice() {
+    for (let attempt = 0; attempt < 120; attempt++) {
+      if (!supervision.livenessReasons().some(reason => reason.recovery === "draft-delivery-drift-review")) return;
+      await delay(20);
+    }
+    assert.fail("Delivery drift advice did not settle");
+  }
+
   try {
-    writeFileSync(sessionFile, [{ type: "session", version: 3, id: owner.sessionId, cwd: root, timestamp: new Date(began).toISOString() },
-      ...nativeBranch()].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+    await new Promise<void>(resolve => modelServer.listen(0, "127.0.0.1", resolve));
+    const modelsFile = join(root, "models.json");
+    writeFileSync(modelsFile, JSON.stringify(continuationModels(`http://127.0.0.1:${(modelServer.address() as AddressInfo).port}/v1`)));
+    mkdirSync(join(root, "agents", "roles"), { recursive: true });
+    writeFileSync(join(root, "agents", "roles", "role.supervisor.md"), `---
+schema: pi-agent/v1
+kind: role
+id: role.supervisor
+name: Supervisor
+defaults:
+  model: test/model
+  effort: off
+---
+Use the configured Supervisor instructions to select a targeted check.
+`);
+    const timestamp = new Date(began).toISOString();
+    const transcript = [
+      { type: "session", version: 3, id: owner.sessionId, timestamp, cwd: root },
+      ...nativeBranch(),
+      { type: "custom", id: "settings-1", parentId: "watch-315", timestamp, customType: "pi-better-subagents-agent-settings",
+        data: { version: 1, id: "role.supervisor", key: "model", value: "test/escalated" } },
+    ].map(entry => JSON.stringify(entry)).join("\n") + "\n";
+    writeFileSync(sessionFile, transcript);
     host = await createBackgroundTools(root, "delivery-intake");
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -250,18 +294,34 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     assert.equal(deliveryDriftEvent(root, "other"), undefined);
     assert.equal(reviews.list().length, 0, "intake never records a missed-trigger review automatically");
     assert.equal(deliveryDriftSessionFile(root, firstEvent.source), sessionFile);
-    supervision.close();
+    await supervision.close();
     supervision = new RuntimeResultSupervision(root, "delivery-intake");
     await watch({ ...first, supervisorEvidence: { ...first.supervisorEvidence, dequeuedAtMs: firstEvent.source.evidence.capturedAt } });
     assert.deepEqual(deliveryDriftEvent(root, owner.sessionId), firstEvent);
     assert.equal(reviews.countPending(), 0);
     const untrustedProgress = { source: "operator", outcomeRevision: outcome.id, head, verifiedAtMs: Date.now() };
     const untrusted = { ...second, supervisorEvidence: { ...second.supervisorEvidence, progress: untrustedProgress } };
+    assert.equal(modelRequests.length, 0);
     await watch(untrusted);
+    await settleAdvice();
     assert.equal(reviews.countPending(), 1);
     const [summary] = reviews.list();
-    const review = reviews.get(summary!);
+    const review = reviews.get(summary!)!;
     assert.ok(review);
+    assert.equal(modelRequests.length, 1);
+    const [request] = modelRequests;
+    assert.equal(request!.model, "escalated");
+    assert.match(request!.messages.find(message => message.role === "system")!.content, /configured Supervisor instructions/);
+    const modelInput = JSON.parse(request!.messages.find(message => message.role === "user")!.content);
+    assert.equal(modelInput.candidate.headSha, head);
+    assert.equal(modelInput.outcome.acceptanceCriterion, "Pass the queue checks");
+    assert.deepEqual(modelInput.attempts.map((attempt: { jobs: Array<{ name: string }> }) => attempt.jobs[0]!.name), ["build", "smoke"]);
+    assert.match(review.reason, /Supervisor model selected/);
+    assert.match(review.originalText ?? "", /Compare the first failing steps in the selected jobs/);
+    assert.match(review.originalText ?? "", /\/actions\/runs\/2\/job\/2/);
+    assert.match(review.verification ?? "", /Pass the queue checks/);
+    assert.equal(review.delivery, null);
+    assert.equal(readFileSync(sessionFile, "utf8"), transcript);
     assert.equal(review.owner.sessionId, "native");
     assert.equal(review.owner.branchId, "watch-315");
     assert.equal(deliveryDriftSessionFile(root, review), sessionFile);
@@ -293,6 +353,8 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     assert.equal(currentDeliveryDriftRevision(root, review, { ...proof, owner: { ...owner, sessionId: "other" } }), undefined);
     assert.equal(currentDeliveryDriftRevision(root, review, { ...proof, state: "queued" }), undefined);
     assert.notEqual(currentDeliveryDriftRevision(root, review, { ...proof, head: "c".repeat(40) })?.evidenceRevision, review.evidenceRevision);
+    await supervision.close();
+    supervision = new RuntimeResultSupervision(root, "delivery-intake");
     await watch({ ...second, supervisorEvidence: { ...second.supervisorEvidence, dequeuedAtMs: latest.source.evidence.capturedAt } });
     assert.deepEqual(deliveryDriftEvent(root, owner.sessionId), latest);
     assert.equal(reviews.countPending(), 1, "replaying the current dequeue must not register another review");
@@ -309,7 +371,9 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     showCandidate(2);
     assert.deepEqual(await current(review), { outcomeRevision: review.outcomeRevision, evidenceRevision: review.evidenceRevision });
     await watch(verdict(3, began + 3, 0, "smoke"));
+    await settleAdvice();
     assert.equal(reviews.countPending(), 1, "new admission with equivalent evidence must not create a notification");
+    assert.equal(modelRequests.length, 1, "replay and equivalent admission must not call the provider again");
     assert.equal(deliveryDriftEvent(root, owner.sessionId)?.source.evidence.links[0], `${url}/pull/42#issuecomment-3`);
     for (const options of [{ candidate: batchHead }, { sessionId: "other" }, { anchor: "unrelated-branch" },
       { activeOutcome: { ...outcome, id: "outcome-2" } }, { activeOutcome: { ...outcome, doneWhen: ["Update docs"] } }]) {
@@ -323,7 +387,12 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     await watch(verdict(4, began + 4, 0, "different"));
     assert.equal(reviews.countPending(), 1, "a verified advance clears earlier failures from the comparison");
     await watch(verdict(5, began + 5, 0, "integration"));
+    await settleAdvice();
     assert.equal(reviews.countPending(), 2, "two new failures with changed job evidence produce a new review");
+    const [invalid] = reviews.list();
+    assert.equal(modelRequests.length, 2);
+    assert.match(invalid!.reason, /Deterministic fallback/);
+    assert.doesNotMatch(reviews.get(invalid!)!.originalText ?? "", /invented:1/);
     const recentReview = reviews.get(reviews.list()[0]!);
     assert.ok(recentReview);
     showCandidate(5);
@@ -351,7 +420,8 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     closeBackgroundObservation(pi);
     if (server.listening) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     await host?.close();
-    supervision.close();
+    await supervision.close();
+    if (modelServer.listening) await new Promise<void>(resolve => modelServer.close(() => resolve()));
     ports.delete(root);
     lease.release();
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

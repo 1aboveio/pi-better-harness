@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
 import { acquireMutationStore } from "./mutation-store.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
+import { DeliveryDriftAdvice } from "./delivery-drift-advice.ts";
 import { consumeDeliveryWatchTerminal } from "./delivery-drift-intake.ts";
 // @ts-expect-error Generated canonical supervisor.
 import { createLocalSupervisor } from "./domain/background/supervisor/supervisor.mjs";
@@ -49,6 +50,7 @@ export class RuntimeResultSupervision {
   get reason() { return this.assignmentCleanupReason ?? this.observationReason; }
   private verificationMs: number;
   private readonly root: string;
+  private deliveryDriftAdvice?: DeliveryDriftAdvice;
   constructor(root: string, epoch: string, verificationMs = 30_000) {
     this.root = root;
     this.verificationMs = verificationMs;
@@ -91,7 +93,10 @@ export class RuntimeResultSupervision {
     this.active.delete(id); this.dirty.delete(id);
     this.taskWatchers.get(id)?.close(); this.taskWatchers.delete(id);
   }
-  livenessReasons() { return [...this.active.values()].flatMap(entry => entry.reason ? [entry.reason] : []); }
+  livenessReasons() {
+    const operations = [...this.active.values()].flatMap(entry => entry.reason ? [entry.reason] : []);
+    return operations.concat(this.deliveryDriftAdvice?.livenessReasons() ?? []);
+  }
   manages(operationId: string) { return this.active.has(operationId); }
   canHandoffRunner(operationId: string, taskId: string) {
     const entry = this.active.get(operationId);
@@ -186,7 +191,14 @@ export class RuntimeResultSupervision {
         if (inspection.terminal) {
           const deliveryWatch = grant.capability.captured.deliveryWatch;
           if (deliveryWatch) {
-            try { consumeDeliveryWatchTerminal(this.root, this.store.supervisorReviews(), operation, deliveryWatch, inspection); }
+            try {
+              const reviews = this.store.supervisorReviews();
+              consumeDeliveryWatchTerminal(this.root, reviews, operation, deliveryWatch, inspection, undefined,
+                (record, review, sessionFile, current) => {
+                  this.deliveryDriftAdvice ??= new DeliveryDriftAdvice(this.root, reviews);
+                  this.deliveryDriftAdvice.enrich(record, review, sessionFile, current);
+                });
+            }
             catch (error) { this.observationReason = `Delivery drift evidence unavailable: ${String(error)}`; }
           }
           this.store.publishSupervisedResult({ operationId: operation.operationId,
@@ -281,8 +293,8 @@ export class RuntimeResultSupervision {
     this.closed = true; if (this.timer) clearTimeout(this.timer); this.watcher?.close();
     for (const watcher of this.taskWatchers.values()) watcher.close();
     this.taskWatchers.clear();
-    if (this.assignmentCleanup) {
-      this.closing = this.assignmentCleanup.then(() => this.releaseStore());
+    if (this.assignmentCleanup || this.deliveryDriftAdvice) {
+      this.closing = Promise.allSettled([this.assignmentCleanup, this.deliveryDriftAdvice?.close()]).then(() => this.releaseStore());
     } else {
       this.releaseStore();
       this.closing = Promise.resolve();

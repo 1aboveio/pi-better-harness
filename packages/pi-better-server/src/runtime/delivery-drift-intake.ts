@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { constants, closeSync, fstatSync, mkdirSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
-import type { SupervisorReviewDraft, SupervisorReviewSource } from "../../../operation-coordinator/src/supervisor-reviews.ts";
+import type { SupervisorReviews, SupervisorReviewSource } from "../../../operation-coordinator/src/supervisor-reviews.ts";
 import type { OperationRecord, OwnerIdentity } from "../../../operation-coordinator/src/types.ts";
 import type { ForegroundSandboxPolicy } from "../../../pi-better-background-tasks/src/sandbox.ts";
 import type { SupervisorInspection } from "../../../pi-better-background-tasks/src/supervisor/types.ts";
 import { classifyDeliveryDrift, type DeliveryDriftBinding, type DeliveryQueueObservation } from "./delivery-drift.ts";
+import type { EnrichDeliveryDriftDraft } from "./delivery-drift-advice.ts";
 import { deliveryWatchMaxAgeMs, deliveryWatchMaxStdout, deliveryWatchTarget, exactHead, parseDeliveryWatchTerminal, possibleDequeueReplay, sameDequeue, type DeliveryWatchTarget } from "./delivery-watch-terminal.ts";
 import { reviewRevision } from "./supervisor-admission.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
@@ -30,9 +31,6 @@ interface ReviewSource {
   subject: string;
   outcomeRevision: string;
   evidence: { capturedAt: number };
-}
-interface ReviewWriter {
-  recordReview(draft: SupervisorReviewDraft): unknown;
 }
 interface Capture {
   version: 1;
@@ -192,8 +190,8 @@ export function captureDeliveryWatch(root: string, input: {
 }
 
 /** Exact operation/result authority is checked by RuntimeResultSupervision before this call. */
-export function consumeDeliveryWatchTerminal(root: string, reviews: ReviewWriter,
-  operation: OperationRecord, capture: Capture, inspection: SupervisorInspection, now = Date.now()): void {
+export function consumeDeliveryWatchTerminal(root: string, reviews: Pick<SupervisorReviews, "recordReview">,
+  operation: OperationRecord, capture: Capture, inspection: SupervisorInspection, now = Date.now(), enrich?: EnrichDeliveryDriftDraft): void {
   if (capture?.version !== 1 || capture.operationId !== operation.operationId
       || capture.owner.kind !== operation.owner.kind || capture.owner.workspace !== operation.owner.workspace
       || capture.owner.sessionId !== operation.owner.sessionId || inspection.token !== operation.launchToken
@@ -218,7 +216,7 @@ export function consumeDeliveryWatchTerminal(root: string, reviews: ReviewWriter
   }
   if (event) {
     delete history.replayEndedAt;
-    recordObservedDequeue(root, reviews, history, event, now);
+    recordObservedDequeue(root, reviews, history, event, now, enrich);
   } else if (replayEndedAt !== undefined) {
     history.replayEndedAt = replayEndedAt;
   } else {
@@ -257,7 +255,7 @@ function projectDequeue(root: string, capture: Capture, event: FailedDequeue): v
   if (Buffer.byteLength(encoded) <= maxEventBytes) writeTextAtomic(sessionEventPath(root, sessionId), encoded);
 }
 
-function recordObservedDequeue(root: string, reviews: ReviewWriter, history: History, event: FailedDequeue, now: number) {
+function recordObservedDequeue(root: string, reviews: ReviewWriter, history: History, event: FailedDequeue, now: number, enrich?: EnrichDeliveryDriftDraft) {
   const { owner, outcome, outcomeAt, settings, target } = history.launch;
   const latest = history.queue.at(-1);
   // A valid replay settles the watch without changing the current evidence or its original timestamp.
@@ -280,11 +278,17 @@ function recordObservedDequeue(root: string, reviews: ReviewWriter, history: His
   const links = [...new Set(review.snapshot.dequeues.flatMap(attempt => [attempt.url, attempt.finalAttempt.candidateUrl,
     ...attempt.finalAttempt.reportedFailedJobs.slice(0, 6).map(job => job.url)]))];
   const summary = review.snapshot.dequeues.map(dequeueSummary).join("\n\n");
-  reviews.recordReview({ owner, scenario: deliveryDriftScenario, subject: subjectOf(target), outcomeRevision: outcome.revision,
+  const { created, record } = reviews.recordReview({ owner, scenario: deliveryDriftScenario, subject: subjectOf(target), outcomeRevision: outcome.revision,
     evidence: { revision: evidenceRevision, capturedAt: review.snapshot.asOfMs, summary, links },
-    reason: review.timingRationale, originalText: review.draftSteering, verification: review.verification });
+    reason: `${review.timingRationale} Deterministic fallback: no validated Supervisor model advice is available.`,
+    originalText: review.draftSteering, verification: review.verification });
   history.current = { evidenceRevision, admissionId: event.instanceId, batchHead: event.finalAttempt.candidateSha,
     head: event.candidate.headSha, observedAtMs: event.observedAtMs };
+  if (created) enrich?.(record, review, history.launch.supervisorSessionFile, () => {
+    const latest = readHistory(scopePath(root, owner, target));
+    return reviewRevision(root, deliveryDriftScenario) === settings && latest?.settled === true &&
+      latest.current?.evidenceRevision === evidenceRevision;
+  });
 }
 
 function progressPath(root: string, capture: Capture): string {

@@ -81,7 +81,7 @@ async function readSupervisorCandidate(root: string, target: DeliveryWatchTarget
 }
 
 /** Read the active persisted path without opening a writable SDK SessionManager. */
-async function readOwnerBranch(path: string, owner: SupervisorReviewRecord["owner"]): Promise<SessionEntry[] | undefined> {
+export async function readOwnerBranch(path: string, owner: SupervisorReviewRecord["owner"]): Promise<SessionEntry[] | undefined> {
   try {
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {

@@ -104,6 +104,18 @@ export class SupervisorReviews {
     recordReview(input) {
         return this.record(input, "review", requireMessageText("originalText", input.originalText, 8192), requireMessageText("verification", input.verification, 2048));
     }
+    /** Finalize a model draft only while the fallback has not been used for a decision or feedback. */
+    finalizeUnopenedDraft(ref, expectedRevision, draft) {
+        const reason = oneLine("reason", draft.reason, 1024);
+        const text = requireMessageText("originalText", draft.originalText, 8192);
+        const verification = requireMessageText("verification", draft.verification, 2048);
+        return this.update(ref, record => {
+            if (record.decision !== "pending" || record.revision !== expectedRevision || record.openedAt !== null ||
+                record.timingRatedAt !== null || record.adviceRatedAt !== null)
+                return;
+            run(this.ctx, `UPDATE supervisor_reviews SET reason = ?, original_text = ?, verification = ?, revision = revision + 1 WHERE seq = ?`, reason, text, verification, record.sequence);
+        });
+    }
     /** Use the event's stable revision and event timestamp for a missed trigger. */
     recordMissedTrigger(input) {
         return this.record(input, "missed-trigger", null, null);
