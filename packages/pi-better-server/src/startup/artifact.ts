@@ -43,6 +43,7 @@ export function createServerArchiveParts(platforms: readonly RuntimePlatform[], 
   const commonIdentity = {
     format: 1 as const, sourceDigest: digest(stable(files)), piSdkVersion: lock.packages[""].dependencies["@earendil-works/pi-coding-agent"],
     nodeVersion: PINNED_NODE_VERSION, dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
+    backgroundResultRecovery: 1 as const,
   };
   const headers = platforms.map(platform => {
     const identity = { ...commonIdentity, platform };
