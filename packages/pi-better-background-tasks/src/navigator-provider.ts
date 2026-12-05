@@ -15,11 +15,12 @@ import { Key, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { actionableFailures, failureLabel, readFailureState } from "./shared-failure-observations.js";
 import { failurePath, failureView } from "./failures.js";
 import { readLog } from "./logs.js";
-import { listMetasForOrigin, onMetaChanged, readMeta, writeMeta } from "./registry.js";
+import { isDirectTaskId, listMetasForOrigin, onMetaChanged, readMeta, writeMeta } from "./registry.js";
 import { getObservedWaitHost } from "./observed-wait-client.js";
 import { describeSupervisedProgress } from "./supervised-progress.js";
 import type { DurableTaskProjection } from "./observed-waits.js";
 import type { BackgroundTaskRuntime } from "./runtime.js";
+import type { DirectBackgroundFrontend } from "./direct-frontend.js";
 import { formatBackgroundTaskStall, observeBackgroundTaskStall } from "./stall.js";
 import type { BackgroundTaskCallbackOrigin, BackgroundTaskMeta, BackgroundTaskStatus } from "./types.js";
 
@@ -38,7 +39,7 @@ export interface ManagedBackgroundNavigator {
   detail(id: string, now: number, options?: {logTailLines?: number}): BackgroundWorkDetail | null;
   close(id: string): {action:string;providerId:string;id:string;status?:string};
 }
-export function createBackgroundTasksNavigator(runtime?: Pick<BackgroundTaskRuntime, "stopTask">, managed?: ManagedBackgroundNavigator) {
+export function createBackgroundTasksNavigator(runtime?: Pick<BackgroundTaskRuntime, "stopTask">, managed?: ManagedBackgroundNavigator, direct?: DirectBackgroundFrontend) {
 const owner = Symbol("background-tasks navigator factory");
 let unregister: (() => void) | undefined;
 let navigatorContext: ExtensionContext | undefined;
@@ -100,20 +101,49 @@ const provider: BackgroundWorkProvider = {
   visibleCount: () => {
     const now = Date.now();
     return (managed ? managed.rows().filter(row => row.status === "running").length : visibleMetas(now).filter((meta) => meta.status === "running").length)
+      + directMetas(now).filter(meta => meta.status === "running").length
       + visibleDurableTasks(now).filter((task) => task.active).length;
   },
   listRows: (now) => [
     ...(managed ? managed.rows() : visibleMetas(now).map((meta) => rowFromMeta(meta, now))),
+    ...directMetas(now).map(meta => ({
+      ...rowFromMeta(meta, now, false),
+      secondary: direct?.fallbackReason(meta.id) ? "Direct (Auto fallback)" : "Direct",
+    })),
     ...durableRows(visibleDurableTasks(now), now),
   ],
-  prepareDetail: (id,options) => managed?.prepareDetail(id,options),
+  prepareDetail: (id, options) => { if (!isDirectTaskId(id)) managed?.prepareDetail(id, options); },
   detail: (id, now, options) => {
+    if (direct && isDirectTaskId(id)) {
+      if (!direct.owns(id)) return null;
+      const detail = direct.read(() => detailFromMeta(readMeta(id), now, options));
+      if (!detail) return null;
+      detail.metadata?.push(
+        { label: "backend", value: "Direct (live foreground)" },
+        { label: "owner", value: activeNavigatorOrigin?.sessionId ?? "unknown" },
+        { label: "capabilities", value: "Live callbacks and local evidence" },
+      );
+      const reason = direct.fallbackReason(id);
+      if (reason) detail.metadata?.push({ label: "Auto fallback", value: reason });
+      return detail;
+    }
     const durable = durableTask(id);
     if (durable) return detailFromDurable(durable, options);
     return managed ? managed.detail(id,now,options) : detailFromMeta(readMeta(id), now, options);
   },
   armCloseLabel: (row) => row.status === "running" || row.status === "starting" ? "x again to stop" : "x again to dismiss",
   close: (id) => {
+    if (direct && isDirectTaskId(id)) {
+      const meta = direct.owns(id) ? direct.read(() => readMeta(id)) : undefined;
+      if (!meta) return { action: "missing", providerId: "background-tasks", id };
+      if (meta.status === "running") {
+        const pending = direct.read(() => direct.runtime.stopTask(piRef!, id));
+        void pending?.catch(error => navigatorContext?.ui.notify(String(error), "error"));
+        return { action: "requested", providerId: "background-tasks", id };
+      }
+      direct.read(() => writeMeta({ ...meta, dismissedAt: Date.now() }));
+      return { action: "dismissed", providerId: "background-tasks", id };
+    }
     if (durableTask(id)?.readOnly) return {action: "not-closable", providerId: "background-tasks", id};
     if(managed)return managed.close(id);
     const durable = durableTask(id);
@@ -304,6 +334,11 @@ function visibleMetas(now = Date.now()): BackgroundTaskMeta[] {
   return listMetasForOrigin(active).filter((meta) => meta.dismissedAt === undefined && belongsToActiveNavigatorSession(meta) && !isExpiredTerminalNavigatorRow(meta, now));
 }
 
+function directMetas(now: number): BackgroundTaskMeta[] {
+  return direct && activeNavigatorOrigin ? [...direct.records()].filter(meta => direct.owns(meta.id)
+    && meta.dismissedAt === undefined && belongsToActiveNavigatorSession(meta) && !isExpiredTerminalNavigatorRow(meta, now)) : [];
+}
+
 function getNavigatorOrigin(ctx: ExtensionContext): BackgroundTaskCallbackOrigin {
   let sessionId: string | undefined;
   try {
@@ -338,10 +373,10 @@ function isExpiredTerminalNavigatorRow(meta: BackgroundTaskMeta, now: number): b
   return typeof endedAt === "number" && now - endedAt >= TERMINAL_NAVIGATOR_RETENTION_MS;
 }
 
-export function rowFromMeta(meta: BackgroundTaskMeta, now: number): BackgroundWorkRow {
+export function rowFromMeta(meta: BackgroundTaskMeta, now: number, readFailures = true): BackgroundWorkRow {
   // Only a failure that needs action replaces the row's command; history stays in the detail view (#332).
-  const view = failureView(meta.id);
-  const failure = view.actionable ? view.text : "";
+  const view = readFailures ? failureView(meta.id) : undefined;
+  const failure = view?.actionable ? view.text : "";
   const elapsed = formatDuration((meta.endedAt ?? now) - meta.startedAt);
   return {
     providerId: "background-tasks",
@@ -355,7 +390,7 @@ export function rowFromMeta(meta: BackgroundTaskMeta, now: number): BackgroundWo
     command: commandLabel(meta),
     tool: compactCommandLabel(meta),
     secondary: secondaryLabel(meta),
-    facts: factsForMeta(meta, now),
+    facts: factsForMeta(meta, now, readFailures),
     sortStartedAt: meta.startedAt,
     expiresAt: meta.status === "running" || meta.endedAt === undefined
       ? undefined
@@ -452,12 +487,12 @@ function secondaryLabel(meta: BackgroundTaskMeta): string | undefined {
   return parts.length ? parts.join(" · ") : undefined;
 }
 
-function factsForMeta(meta: BackgroundTaskMeta, now: number): string[] {
+function factsForMeta(meta: BackgroundTaskMeta, now: number, readFailures = true): string[] {
   const facts: string[] = [];
-  const incident = actionableFailures(readFailureState(failurePath(meta.id)))[0];
+  const incident = readFailures ? actionableFailures(readFailureState(failurePath(meta.id)))[0] : undefined;
   if (incident) facts.push(`${failureLabel(incident)}: ${incident.summary}`);
   if (meta.status === "running") {
-    const activity = formatBackgroundTaskStall(observeBackgroundTaskStall(meta, now));
+    const activity = formatBackgroundTaskStall(observeBackgroundTaskStall(meta, now, readFailures));
     if (activity) facts.push(activity);
   }
   if (meta.kind === "command_watch" && meta.intervalMs) facts.push(`every ${formatDuration(meta.intervalMs)}`);

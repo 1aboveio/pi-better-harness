@@ -36,10 +36,10 @@ export const BACKGROUND_TASKS_PROMPT: string = [
 ].join("\n");
 
 /** Publish the guidance into `options.sections`; assignment keeps it idempotent across turns. */
-export function publishBackgroundTasksGuidance<T extends object>(options: T): T {
+export function publishBackgroundTasksGuidance<T extends object>(options: T, guidance = BACKGROUND_TASKS_PROMPT): T {
   const target = options as PromptSectionTarget;
   const sections = (target.sections ??= {});
-  sections[BACKGROUND_TASKS_SECTION] = BACKGROUND_TASKS_PROMPT;
+  sections[BACKGROUND_TASKS_SECTION] = guidance;
   return options;
 }
 
@@ -57,16 +57,21 @@ export interface BeforeAgentStartEvent {
  * renders no sections at all, so publishing there would silently deliver nothing;
  * returning the text is the behaviour those hosts already had.
  */
-export function deliverBackgroundTasksPrompt(event: BeforeAgentStartEvent): { systemPrompt: string } | undefined {
+const DIRECT_GUIDANCE = BACKGROUND_TASKS_PROMPT
+  .replace(". For a PR you just enqueued, `watch_delivery`.", ".")
+  .replace("`bg_task_spawn`, then `wait_for_operations`. Do not sleep and re-read the log.",
+    "`bg_task_spawn`, then keep Pi open for its completion callback. Inspect `bg_task_status` and the actual log evidence when notified. Direct tasks cannot register durable waits or park workers. `watch_delivery` requires Managed execution.");
+
+export function deliverBackgroundTasksPrompt(event: BeforeAgentStartEvent, direct = false): { systemPrompt: string } | undefined {
+  const guidance = direct ? DIRECT_GUIDANCE : BACKGROUND_TASKS_PROMPT;
   if (!supportsPromptSections(event.systemPromptOptions)) {
     // Several packages carry the same policy, so appending blindly would print it
     // once per publisher. The text path stays idempotent exactly as it used to be.
     const policy = event.systemPrompt.includes(EXECUTION_POLICY_TEXT) ? "" : `${EXECUTION_POLICY_TEXT}\n\n`;
-    const guidance = event.systemPrompt.includes(BACKGROUND_TASKS_PROMPT) ? "" : BACKGROUND_TASKS_PROMPT;
-    return { systemPrompt: `${event.systemPrompt}\n\n${policy}${guidance}` };
+    return { systemPrompt: `${event.systemPrompt}\n\n${policy}${event.systemPrompt.includes(guidance) ? "" : guidance}` };
   }
   const options = event.systemPromptOptions as { sections?: Record<string, string> };
   publishExecutionPolicy(options);
-  publishBackgroundTasksGuidance(options);
+  publishBackgroundTasksGuidance(options, guidance);
   return undefined;
 }

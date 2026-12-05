@@ -20,7 +20,7 @@ if (registry) {
 } else {
   const packs = resolve(process.argv[2]);
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-  assert.equal(candidates.length, process.argv.includes("--direct-only") ? 3 : 4);
+  assert.equal(candidates.length, 4);
   if (sandboxBaseline) {
     for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
   }
@@ -93,16 +93,26 @@ function verifyDirect(directory, entry) {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 180000,
   });
 }
+function verifyDirectBackground(directory, entries, autoCache) {
+  const fixture = "direct-background-tools.mjs";
+  copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), join(directory, fixture));
+  execFileSync(process.execPath, [fixture, ...entries], {
+    cwd: directory, env: { ...env, ...(autoCache && { PI_TEST_BACKGROUND_AUTO_CACHE: autoCache }) },
+    stdio: "inherit", windowsHide: true, timeout: 240000,
+  });
+}
 try {
   npmRun(install, ["install", ...candidates, ...sdk]);
   if (process.argv.includes("--direct-only")) {
     verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts");
+    verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`));
     const standalone = join(root, "standalone");
     mkdirSync(standalone);
-    const standalonePacks = candidates.filter(path => /pi-better-(?:server|subagents)-[^/\\]+\.tgz$/.test(path));
-    assert.equal(standalonePacks.length, 2);
+    const standalonePacks = candidates.filter(path => /pi-better-(?:server|subagents|background-tasks)-[^/\\]+\.tgz$/.test(path));
+    assert.equal(standalonePacks.length, 3);
     npmRun(standalone, ["install", ...standalonePacks, ...sdk]);
     verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts");
+    verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts"]);
   } else {
     if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
     const manifest = join(install, "node_modules/pi-better-harness/package.json");
@@ -124,6 +134,7 @@ try {
       verify(install);
       if (defaultCache) {
         assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache");
+        verifyDirectBackground(install, ["node_modules/pi-better-harness/extensions/background-tasks/index.ts"], defaultCache);
         verify(install, "fallback");
         assert.equal(existsSync(join(approvedCache, "releases")), false);
         verify(install, "switch-cache");

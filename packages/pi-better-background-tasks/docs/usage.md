@@ -1,9 +1,9 @@
 # pi-better-background-tasks
 
-Generic durable background tasks for [pi](https://pi.dev). The extension lets an
+Background commands and watches for [Pi](https://pi.dev). The extension lets an
 agent start long-running commands or command-based watchers without blocking the
-foreground turn. Task metadata and logs are stored under the OS temp directory,
-so status and logs remain available across `/reload` and ordinary session use.
+foreground turn. The Managed runtime keeps task evidence across reloads. The
+Direct runtime keeps task evidence in its live foreground session.
 
 The core is deliberately domain-neutral. GitHub, Cloud Build, Vercel, and
 similar integrations should be thin presets on top of the generic watcher,
@@ -445,3 +445,12 @@ Stop and timeout terminate the whole task tree on Windows via `taskkill /T /F`.
 If `taskkill` is unavailable or denied while the process is still alive, the
 task remains running with the failure recorded instead of reporting a false
 cancellation or timeout.
+## Background execution modes
+
+Set `piBetterHarness.backgroundTasks.executionMode` in your Pi agent `settings.json` to `managed`, `direct`, `auto`, or `inherit`. `inherit` uses `piBetterHarness.runtime.executionMode`, with Auto as the default. A mode change affects new launches. Use the task ID from the receipt to inspect or stop work through its original backend.
+
+Direct runs `bg_task_spawn`, `bg_task_spawn_batch`, `bg_task_watch` and the task inspection tools in the current Pi session. Keep that session open, leave `callback` enabled, and inspect `bg_task_status` and `bg_task_log` after the completion message. Direct can show elapsed silence and other basic stall observations. Direct status, logs and listing cover the owning live foreground. Each other Direct foreground has its own tasks.
+
+Reload, a session switch and graceful quit stop Direct supervision and attempt bounded cleanup. Available evidence is retained when cleanup cannot be verified. Pi does not recover Direct IDs after the owning foreground closes. A forced exit can lose evidence, and processes that leave their POSIX process group or remote SSH clients can outlive Pi. The remote tmux adapter supplies its own session and remote stop. The SSH `remote.session` setting is separate from Background execution mode.
+
+Managed supports durable waits, worker continuation and `watch_delivery`. Auto tries Managed first, and can use Direct after a recognized startup failure before submission. The launch receipt shows the chosen backend and any fallback reason. If submission is uncertain or a batch was partly admitted, inspect the original IDs and job outcomes before further action.
