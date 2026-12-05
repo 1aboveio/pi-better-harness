@@ -1,0 +1,25 @@
+Windows 11 Pro 25H2 x64, build 26200.9974. Standard account, limited batch task.
+SDK @microsoft/mxc-sdk@1.1.0. Candidate 7085ba60.
+Console fixture: https://github.com/1aboveio/pi-better-harness/tree/450a1bf9/scripts/fixtures/windows11-x64-mxc
+
+v24.21.0
+Ordinary Windows user PiMxcUser x64 v24.21.0
+SDK support {"isSupported":true,"reason":"","availableMethods":["processcontainer","hyperlight"],"isolationTier":"base-container","uiCapabilities":{"canBlockClipboardRead":true,"canBlockClipboardWrite":true,"canBlockInputInjection":true,"canBlockInputMethodChanges":true,"canBlockExternalUiObjects":true,"canBlockGlobalUiNamespace":true,"canBlockDesktopSwitching":true,"canBlockLogoffOrShutdown":true,"canBlockSystemParameterChanges":true,"canBlockDisplaySettingsChanges":true}}
+Native control system command {"exit":{"exitCode":0,"timedOut":false},"stdout":"ready\r\n","stderr":""}
+Native control node version {"exit":{"exitCode":-1073741502,"timedOut":false},"stdout":"","stderr":""}
+Native control node with read-only system runtime {"exit":{"exitCode":-1073741502,"timedOut":false},"stdout":"","stderr":""}
+Native control system command with Win32k permitted, diagnostic only {"exit":{"exitCode":0,"timedOut":false},"stdout":"ready\r\n","stderr":""}
+Native control node with Win32k permitted, diagnostic only {"exit":{"exitCode":-1073741502,"timedOut":false},"stdout":"","stderr":""}
+Win32k activation control: Error: ProcessContainer self-check exited with Windows status 0xC0000142 and returned 0 of 262144 expected stdout bytes.
+Inline Win32k control: Error: ProcessContainer self-check exited with Windows status 0xC0000142 and returned 0 of 262144 expected stdout bytes.
+Win32k cancellation {"pids":[],"before":[],"after":[],"exit":{"exitCode":-1073741502,"timedOut":false}}
+Activation refused, verified off: Error: ProcessContainer self-check exited with Windows status 0xC0000142 and returned 0 of 262144 expected stdout bytes.
+Loopback control {"ordinary":"connected","hits":1,"stdout":"","stderr":"","status":{"exitCode":-1073741502,"timedOut":false}}
+Console pipes and explicit file policy passed
+Console loopback {"hits":1,"out":"connect failed dial tcp4 127.0.0.1:62646: connectex: An attempt was made to access a socket in a way forbidden by its access permissions.","err":"","status":{"exitCode":0,"timedOut":false}}
+Console cancellation {"pids":[24920,32072],"before":[true,true],"after":[false,false],"result":{"exitCode":-1,"timedOut":false}}
+Task state=Ready exit=0
+Cleanup taskPresent=False
+Cleanup batch logon right removed
+Cleanup userPresent=False profilePresent=True
+Cleanup stagingPresent=False bundlePresent=False
