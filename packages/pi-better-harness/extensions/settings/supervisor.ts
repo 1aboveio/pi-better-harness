@@ -11,6 +11,7 @@ const options = new Map([
   ["shared-fault", "Shared daemon fault diagnosis"],
   ["shared-decisions", "Consolidate authorization requests"],
   ["commitment-followup", "Follow up on recovery commitments"],
+  ["delivery-drift", "Review repeated merge-queue failures"],
 ]);
 
 function decode(raw: unknown): { enabled: boolean; scenarios: string[]; revision?: string } {

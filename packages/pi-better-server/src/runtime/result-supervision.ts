@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
 import { acquireMutationStore } from "./mutation-store.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
+import { consumeDeliveryWatchTerminal } from "./delivery-drift-intake.ts";
 // @ts-expect-error Generated canonical supervisor.
 import { createLocalSupervisor } from "./domain/background/supervisor/supervisor.mjs";
 // @ts-expect-error Generated canonical durable stop records.
@@ -47,7 +48,9 @@ export class RuntimeResultSupervision {
   private assignmentCleanupReason?: string;
   get reason() { return this.assignmentCleanupReason ?? this.observationReason; }
   private verificationMs: number;
+  private readonly root: string;
   constructor(root: string, epoch: string, verificationMs = 30_000) {
+    this.root = root;
     this.verificationMs = verificationMs;
     this.epoch = epoch;
     this.hostId = `server:${epoch}`;
@@ -181,6 +184,11 @@ export class RuntimeResultSupervision {
           continue;
         }
         if (inspection.terminal) {
+          const deliveryWatch = grant.capability.captured.deliveryWatch;
+          if (deliveryWatch) {
+            try { consumeDeliveryWatchTerminal(this.root, this.store.supervisorReviews(), operation, deliveryWatch, inspection); }
+            catch (error) { this.observationReason = `Delivery drift evidence unavailable: ${String(error)}`; }
+          }
           this.store.publishSupervisedResult({ operationId: operation.operationId,
             epoch: this.epoch, publication: supervisorTerminalPublication(operation, inspection) });
           this.metrics.publications++; this.forget(id);

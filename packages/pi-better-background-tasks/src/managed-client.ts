@@ -50,11 +50,13 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
             throw new Error('Background tools require a native session identity');
         const version = hello.capabilities?.includes("runtime-background-admission-v2") ? 2 : 1;
         const start = version === 2 ? readAdmissionStartToken(process.pid) : readProcessStartTokenFresh(process.pid);
+        const outcome = ['bg_task_spawn', 'bg_task_watch', 'bg_task', '__background_poll', '__background_receipt', 'watch_delivery', supervisorConsultTool].includes(tool)
+            ? supervisorOutcome(branch) : undefined;
         const record = { version, id, secretHash: createHash('sha256').update(secret).digest('hex'), instanceId: hello.instanceId,
             owner: { kind: 'parent-session', sessionId, workspace: realpathSync(ctx.cwd) }, branchIds, projectTrusted: ctx.isProjectTrusted(),
             pid: process.pid, start, key, tool, params, parametersDigest: parameters === undefined ? undefined : backgroundParametersDigest(parameters), policy,
-            supervisorOutcome: ['bg_task_spawn', 'bg_task_watch', 'bg_task', '__background_poll', '__background_receipt', supervisorConsultTool].includes(tool)
-                ? supervisorOutcome(branch) : undefined };
+            supervisorOutcome: outcome, supervisorOutcomeAt: tool === 'watch_delivery' && outcome
+                ? branch.find(entry => entry.id === outcome.id)?.timestamp : undefined };
         const staged = `${path}.tmp`;
         writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
         renameSync(staged, path);
