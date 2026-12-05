@@ -14,9 +14,9 @@ Only a new journal entry can invoke the configured `role.supervisor`. The daemon
 
 ## Upstream watcher contract
 
-The source owner is [`1aboveio/ai`, `skills/cicd-pipeline/mergify/scripts/watch-pr-delivery-core.mjs`](https://github.com/1aboveio/ai/blob/535d8269/skills/cicd-pipeline/mergify/scripts/watch-pr-delivery-core.mjs). The installed watcher in `@1aboveio/skills` 0.50.37 has `session` and `enteredMs` inside `dequeueInfoFromComments`. Its terminal stdout omits them, the selected status-comment URL, and the exact final batch head. `deliveryHealth.lastReadable`, `ciProfile`, stderr and an uncorrelated failed batch cannot establish a current provider exit. Legacy verdicts still resolve their normal wait and generate zero Supervisor reviews.
+The source owner is [`1aboveio/ai`](https://github.com/1aboveio/ai/pull/2264). The Mergify skill at release 0.50.37, shipped in `@1aboveio/skills` 1.0.56, had `session` and `enteredMs` inside `dequeueInfoFromComments`. Its terminal stdout omitted them, the selected status-comment URL, and the exact final batch head. `deliveryHealth.lastReadable`, `ciProfile`, stderr and an uncorrelated failed batch cannot establish a current provider exit. Legacy verdicts still resolve their normal wait and generate zero Supervisor reviews.
 
-The upstream watcher must add the following `supervisorEvidence` object to the existing terminal stdout document. It should emit the object only for a readable `DEQUEUED` / `checks-failed` verdict with the PR still open and readable queue membership absent. The existing `pr` and `batchPr` objects must describe the same readable PR and exact final batch. This extension is additive to the watcher contract.
+Version-aware watchers add the following `supervisorEvidence` object to the existing terminal stdout document. They emit the object only for a readable `DEQUEUED` / `checks-failed` verdict with the PR still open and readable queue membership absent. The existing `pr` and `batchPr` objects must describe the same readable PR and exact final batch. This extension is additive to the watcher contract.
 
 | Field | Required evidence |
 | --- | --- |
