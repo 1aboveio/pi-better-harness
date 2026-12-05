@@ -41,7 +41,10 @@ if (process.argv.includes("--sandbox-baseline") && !recovering) {
 const sandboxBaselineRun = process.argv.includes("--sandbox-baseline");
 function savePermissions() {
   const settings = { piBetterHarness: { sandboxPermissions: { version: 1, permissions } } };
-  if (sandboxBaselineRun) settings.shellPath = join(process.env.ProgramFiles, "PiWinVM/git/bin/bash.exe");
+  if (sandboxBaselineRun) {
+    settings.shellPath = ["Git", "PiWinVM/git"].map(dir => join(process.env.ProgramFiles, dir, "bin/bash.exe")).find(existsSync);
+    assert.ok(settings.shellPath, "Expected Git Bash on the Windows host");
+  }
   writeFileSync(join(agent, "settings.json"), JSON.stringify(settings));
 }
 if (!recovering) savePermissions();
