@@ -15,6 +15,13 @@ import { formatOwnedProcessCleanup } from "./output.domain.mjs";
 import { verifyManagedFallbackState } from "./shared-runtime-fallback-state.domain.mjs";
 export const DIRECT_LIMIT = "Direct Background Tasks use live-session callbacks. Durable waits, worker continuation and watch_delivery require Managed execution.";
 export const DIRECT_CAPABILITIES = { callbacks: true, durableWaits: false, assignmentContinuation: false };
+export class DirectPreflightFailure extends Error {
+    failure;
+    constructor(reason, stage, message, options) {
+        super(message, options);
+        this.failure = { reason, stage, message, admission: "not-submitted" };
+    }
+}
 function loadPersistedPolicyReader() {
     const server = createRequire(import.meta.url).resolve("pi-better-server/package.json");
     const module = new URL("src/runtime/domain/sandbox-policy/permission-settings.domain.mjs", pathToFileURL(server));
@@ -51,8 +58,9 @@ export function createDirectBackgroundFrontend(pi) {
     }, undefined, true);
     function privateDirectory(path) {
         const stat = lstatSync(path);
-        if (!stat.isDirectory() || !isPrivateRuntimePath(path, stat))
-            throw new Error(`Unsafe Direct Background storage at ${path}`);
+        if (!stat.isDirectory() || !isPrivateRuntimePath(path, stat)) {
+            throw new DirectPreflightFailure("unsafe-trust-boundary", "direct-storage", `Unsafe Direct Background storage at ${path}`);
+        }
     }
     function open(context) {
         if (closed)
@@ -64,8 +72,9 @@ export function createDirectBackgroundFrontend(pi) {
         liveContext = context;
         if (!directory) {
             const configuredRoot = getAgentDir();
-            if (lstatSync(configuredRoot).isSymbolicLink())
-                throw new Error(`Unsafe Direct Background agent directory alias at ${configuredRoot}`);
+            if (lstatSync(configuredRoot).isSymbolicLink()) {
+                throw new DirectPreflightFailure("unsafe-trust-boundary", "direct-storage", `Unsafe Direct Background agent directory alias at ${configuredRoot}`);
+            }
             const root = realpathSync(configuredRoot);
             // Pi may create its config root with mode 0755. The root must reject
             // other writers, and the directory holding task data must be private.
@@ -73,7 +82,7 @@ export function createDirectBackgroundFrontend(pi) {
             if (!stat.isDirectory() || (process.platform === "win32"
                 ? !isPrivateRuntimePath(root, stat)
                 : stat.uid !== process.getuid?.() || Boolean(stat.mode & 0o022))) {
-                throw new Error(`Unsafe Direct Background agent directory at ${root}`);
+                throw new DirectPreflightFailure("unsafe-trust-boundary", "direct-storage", `Unsafe Direct Background agent directory at ${root}`);
             }
             const storage = join(root, "background-direct");
             try {
@@ -102,8 +111,15 @@ export function createDirectBackgroundFrontend(pi) {
         runtime,
         async preflight(context, signal, fallback = false) {
             signal?.throwIfAborted();
-            if (fallback)
-                await verifyManagedFallbackState(getAgentDir(), new URL("../runtime-client/src/runtime/", import.meta.url));
+            if (fallback) {
+                try {
+                    await verifyManagedFallbackState(getAgentDir(), new URL("../runtime-client/src/runtime/", import.meta.url));
+                }
+                catch (error) {
+                    const message = error instanceof Error ? error.message : String(error);
+                    throw new DirectPreflightFailure("unsafe-trust-boundary", "shared-runtime-state", message, { cause: error });
+                }
+            }
             const { readPermissionSettings } = await (policyReader ??= loadPersistedPolicyReader());
             const mandatory = readPermissionSettings({ agentDir: getAgentDir }).background;
             const captured = currentForegroundSandboxPolicy(pi);
@@ -112,7 +128,7 @@ export function createDirectBackgroundFrontend(pi) {
                 const expected = (key) => key === "shell" ? mandatory[key] !== false : mandatory[key] ?? null;
                 const actual = (key) => key === "shell" ? permissions?.shell !== false : permissions?.[key] ?? null;
                 if (captured?.state !== "enabled" || !permissions?.enabled || Object.keys(mandatory).some(key => expected(key) !== actual(key))) {
-                    throw new Error("Direct Background cannot verify the configured sandbox permissions. Load pi-better-sandbox and refresh the Background tasks profile in /harness-settings sandbox.");
+                    throw new DirectPreflightFailure("policy-refused", "direct-sandbox-policy", "Direct Background cannot verify the configured sandbox permissions. Load pi-better-sandbox and refresh the Background tasks profile in /harness-settings sandbox.");
                 }
             }
             signal?.throwIfAborted();

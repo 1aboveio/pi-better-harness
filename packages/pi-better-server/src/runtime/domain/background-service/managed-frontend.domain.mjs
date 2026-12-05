@@ -7,7 +7,7 @@ import { getCallbackBatcher } from "./shared-callback-batcher.domain.mjs";
 import { registerObservedWaitClient } from "./observed-wait-client.domain.mjs";
 import { observeNavigatorLaunch } from "./shared-navigator.domain.mjs";
 import { ciObservationRevision, requestCiRecoveryWake, supervisorConsultTool, supervisorOutcome, supervisorRecoveryType } from "./ci-observation.domain.mjs";
-import { DIRECT_CAPABILITIES, DIRECT_LIMIT } from "./direct-frontend.domain.mjs";
+import { DIRECT_CAPABILITIES, DIRECT_LIMIT, DirectPreflightFailure } from "./direct-frontend.domain.mjs";
 import { ManagedStartupFailure } from "./execution-mode.domain.mjs";
 import { readRuntimeModes } from "./shared-runtime-mode-settings.domain.mjs";
 import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST } from "./shared-runtime-mode.domain.mjs";
@@ -374,9 +374,12 @@ export function createManagedBackgroundFrontend(pi, routing) {
                                         await routing.direct.preflight(context, signal, Boolean(failure));
                                     }
                                     catch (error) {
+                                        signal?.throwIfAborted();
+                                        if (currentScope() && error instanceof DirectPreflightFailure) {
+                                            availability.direct = { status: 'unavailable', failure: error.failure };
+                                        }
                                         if (!failure)
                                             throw error;
-                                        signal?.throwIfAborted();
                                         throw new AggregateError([failure, error], `Managed startup failed before submission: ${failure.message}\nDirect refused: ${String(error)}`, { cause: failure });
                                     }
                                 }

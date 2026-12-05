@@ -19,10 +19,7 @@ export function readRuntimeModes(seams = {}) {
         try {
             subagents = settingsObject(JSON.parse(readFileSync(legacySubagentsPath(seams), "utf8")));
         }
-        catch (error) {
-            if (error.code !== "ENOENT")
-                throw error;
-        }
+        catch { /* An unreadable legacy override leaves the modern settings in force. */ }
     }
     const global = modeOf(settings.runtime);
     return {

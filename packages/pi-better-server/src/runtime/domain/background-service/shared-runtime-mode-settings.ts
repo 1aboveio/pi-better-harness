@@ -18,9 +18,7 @@ export function readRuntimeModes(seams: HarnessSettingsSeams = {}) {
   let subagents = settings.subagents;
   if (!Object.hasOwn(settings, "subagents")) {
     try { subagents = settingsObject(JSON.parse(readFileSync(legacySubagentsPath(seams), "utf8"))); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+    catch { /* An unreadable legacy override leaves the modern settings in force. */ }
   }
   const global = modeOf(settings.runtime);
   return {

@@ -5,6 +5,7 @@ vi.mock('./work-observation.js', () => ({ backgroundObservation: fixture.history
 vi.mock('./shared-callback-batcher.js', () => ({ getCallbackBatcher: () => ({ enqueue: fixture.enqueue,deliverUrgent:fixture.urgent }) }));
 import { createManagedBackgroundFrontend } from './managed-frontend.js';
 import { ManagedStartupFailure } from './execution-mode.js';
+import { DirectPreflightFailure } from './direct-frontend.js';
 import { resolveRuntimeMode, RUNTIME_MODE_STATUS_REQUEST, type RuntimeModeStatus } from './shared-runtime-mode.ts';
 import { createBackgroundTasksNavigator } from './navigator-provider.js';
 import { NAVIGATOR_PANEL_WIDGET_KEY, setNavigatorPanel } from './shared-navigator-panels.ts';
@@ -130,6 +131,20 @@ describe('Auto Background admission', () => {
         preflight.mockRejectedValueOnce(new Error('Unsafe Direct storage'));
         await expect(run()).rejects.toThrow(/startup unavailable\s+Direct refused: Error: Unsafe Direct storage/);
         expect(local).not.toHaveBeenCalled();
+        host.close();
+    });
+
+    it.each([false, true])('records unsafe Direct preflight in Doctor after prior launch=%s', async priorLaunch => {
+        const { host, run, preflight, local, status } = setup();
+        fixture.request.mockRejectedValue(startup('startup unavailable'));
+        if (priorLaunch) await run();
+        expect(status()?.backends.direct.availability.status).toBe(priorLaunch ? 'available' : 'untested');
+        const error = new DirectPreflightFailure('unsafe-trust-boundary', 'shared-runtime-state', 'Unsafe launch admission directory');
+        preflight.mockRejectedValueOnce(error);
+        await expect(run()).rejects.toThrow(/Unsafe launch admission directory/);
+        expect(status()?.backends.managed.availability.status).toBe('unavailable');
+        expect(status()?.backends.direct.availability).toEqual({ status: 'unavailable', failure: error.failure });
+        expect(local).toHaveBeenCalledTimes(priorLaunch ? 1 : 0);
         host.close();
     });
 });

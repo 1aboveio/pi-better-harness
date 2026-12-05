@@ -9,7 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { Script } from "node:vm";
 
-const root = mkdtempSync(join(tmpdir(), "pi-direct-background-"));
+// macOS's default temp path leaves little room for agent/server/pi-server.sock.
+const root = mkdtempSync(join(tmpdir(), "bg-"));
 const agentDir = join(root, "agent");
 mkdirSync(agentDir, { mode: 0o700 });
 process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -129,6 +130,7 @@ try {
   }, { cwd: root, agentDir, sessionManager: SessionManager.create(root, root) });
   runtime.setRebindSession(session => session.bindExtensions({ mode: "rpc" }));
   await runtime.session.bindExtensions({ mode: "rpc" });
+  const loader = runtime.services.resourceLoader;
   const manager = runtime.session.sessionManager;
   const call = async (name, args, signal) => {
     const runner = runtime.session.extensionRunner;
@@ -160,6 +162,10 @@ try {
   assertDirect(spawn);
   assertMode(spawn.details.runtimeMode, "inherit", "direct", "global");
   if (combined) {
+    const statuses = [];
+    loader.eventBus.emit("harness-runtime-mode:request-v1", { reply: status => statuses.push(status) });
+    assert.deepEqual(statuses.map(status => status.component).sort(), ["backgroundTasks", "subagents"]);
+    assert.ok(statuses.every(status => status.effectiveMode === "direct" && status.backends.managed.availability.status === "untested"));
     assertMode((await call("subagent_settings", {})).details.runtimeMode, "inherit", "direct", "global");
     assertMode((await runSubagent("Global Direct offline worker")).runtimeMode, "inherit", "direct", "global");
   }
@@ -258,6 +264,7 @@ try {
   if (combined && !autoCache) {
     const marker = join(root, "portable-auto-launches.txt");
     const once = spec(`require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'ran\\n')`);
+    new Script(once.argv[2], { filename: "Offline fallback fixture child" });
     mode("managed", "auto");
     assertMode((await call("subagent_settings", {})).details.runtimeMode, "auto", "auto", "component");
     await assert.rejects(() => call("bg_task_spawn", once), /Offline cache miss/);

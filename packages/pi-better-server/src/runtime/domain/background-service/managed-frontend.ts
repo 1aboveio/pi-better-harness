@@ -9,7 +9,7 @@ import { registerObservedWaitClient } from "./observed-wait-client.js";
 import type { ObservedWaitHost } from "./observed-waits.js";
 import { observeNavigatorLaunch } from './shared-navigator.ts';
 import { ciObservationRevision, requestCiRecoveryWake, supervisorConsultTool, supervisorOutcome, supervisorRecoveryType } from './ci-observation.js';
-import { DIRECT_CAPABILITIES, DIRECT_LIMIT, type DirectBackgroundFrontend } from './direct-frontend.js';
+import { DIRECT_CAPABILITIES, DIRECT_LIMIT, DirectPreflightFailure, type DirectBackgroundFrontend } from './direct-frontend.js';
 import { ManagedStartupFailure } from './execution-mode.js';
 import { readRuntimeModes } from './shared-runtime-mode-settings.ts';
 import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST, type ResolvedRuntimeMode, type RuntimeAvailability,
@@ -304,8 +304,11 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
                             if (spawning) {
                                 try { await routing.direct.preflight(context, signal, Boolean(failure)); }
                                 catch (error) {
-                                    if (!failure) throw error;
                                     signal?.throwIfAborted();
+                                    if (currentScope() && error instanceof DirectPreflightFailure) {
+                                        availability.direct = { status: 'unavailable', failure: error.failure };
+                                    }
+                                    if (!failure) throw error;
                                     throw new AggregateError([failure, error], `Managed startup failed before submission: ${failure.message}\nDirect refused: ${String(error)}`, { cause: failure });
                                 }
                             }

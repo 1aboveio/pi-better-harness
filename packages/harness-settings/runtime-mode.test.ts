@@ -72,6 +72,28 @@ test("Auto fallback requires infrastructure failure, no admission, and independe
   assert.equal(canFallbackToDirect({ ...eligible, cancelled: true }), false);
 });
 
+test("a truncated legacy Subagents file leaves modern Direct settings in force", t => {
+  const agentDir = mkdtempSync(join(tmpdir(), "runtime-legacy-invalid-"));
+  const seams = { agentDir: () => agentDir };
+  const path = join(agentDir, "settings.json");
+  setConfigPathForTests(path);
+  t.after(() => { setConfigPathForTests(undefined); rmSync(agentDir, { recursive: true, force: true }); });
+  mkdirSync(join(agentDir, "extensions"));
+  const legacy = join(agentDir, "extensions", "pi-better-subagents-config.json");
+  writeFileSync(legacy, "{");
+  writeFileSync(path, '{"piBetterHarness":{"runtime":{"executionMode":"direct"},"backgroundTasks":{"executionMode":"direct"}}}');
+
+  const inherited = { requestedMode: "inherit", effectiveMode: "direct", source: "global" };
+  const explicit = { requestedMode: "direct", effectiveMode: "direct", source: "component" };
+  assert.deepEqual(subagentRuntimeMode(), inherited);
+  assert.deepEqual(background.readRuntimeModes(seams).backgroundTasks, explicit);
+  assert.deepEqual(bundled.readRuntimeModes(seams), { global: "direct", subagents: inherited, backgroundTasks: explicit });
+  writeRuntimeMode("backgroundTasks", "managed", seams);
+  assert.equal(readRuntimeModes(seams).backgroundTasks.effectiveMode, "managed");
+  assert.throws(() => writeExecutionMode("auto"), SyntaxError);
+  assert.equal(readFileSync(legacy, "utf8"), "{");
+});
+
 test("startup evidence preserves the canonical #1044 phase and rejects untyped permission errors", () => {
   const typed = Object.assign(new Error("The executable cache refused access"), {
     code: "MANAGED_STARTUP_UNAVAILABLE", phase: "runtime-cache-root",
