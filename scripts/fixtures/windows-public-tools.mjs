@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { delimiter, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -11,6 +12,7 @@ import { continuationModels, startContinuationModel } from "./subagent-offline-m
 const execute = promisify(execFile);
 const root = process.argv[2], install = process.cwd();
 const harness = join(install, "node_modules/pi-better-harness");
+const installed = createRequire(join(harness, "package.json"));
 const agent = join(root, "agent"), workspace = join(root, "project"), session = join(root, "foreground.jsonl");
 const recovering = process.argv.includes("--recover");
 const switchingCache = process.argv.includes("--switch-cache");
@@ -161,7 +163,7 @@ try {
         while (existsSync(owner) && Date.now() < deadline) await delay(500);
         assert.ok(!existsSync(owner), "expected a second cold start");
       }
-      const cli = join(install, "node_modules", name, "runtime-client/src/runtime/status-cli.mjs");
+      const cli = join(dirname(installed.resolve(name + "/package.json")), "runtime-client/src/runtime/status-cli.mjs");
       const status = await execute(process.execPath, [cli], { cwd: workspace, env, windowsHide: true, timeout: 420000 })
         .catch(error => { console.error(name, error.stderr); throw error; });
       const identity = JSON.parse(status.stdout);

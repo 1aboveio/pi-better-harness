@@ -37,7 +37,8 @@ import {
 import { dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { exclusionReason } from "./exclusions.ts";
 
-export const BUNDLE_FORMAT_VERSION = 1;
+const LEGACY_BUNDLE_FORMAT_VERSION = 1;
+export const BUNDLE_FORMAT_VERSION = 2;
 
 // Match the existing 1 GiB git-output bound; compressed input must not expand beyond it.
 const MAX_BUNDLE_BYTES = 1024 * 1024 * 1024;
@@ -86,7 +87,7 @@ export interface WorktreeEntry {
 }
 
 export interface BundleManifest {
-  formatVersion: typeof BUNDLE_FORMAT_VERSION;
+  formatVersion: typeof LEGACY_BUNDLE_FORMAT_VERSION | typeof BUNDLE_FORMAT_VERSION;
   createdAt: string;
   /** The agent that produced the session files; the importing side decides whether it can read them. */
   agent: { kind: string; version: string; extensions: Record<string, string> };
@@ -121,6 +122,8 @@ export interface CreateBundleOptions {
   compression?: "gzip" | "none";
   /** Defaults to true. False carries only session/state and never calls git. */
   includeWorkspace?: boolean;
+  /** Emit a format 1 workspace only if it has equivalent exclusion rules. */
+  legacyWorkspace?: boolean;
   agent: BundleManifest["agent"];
   session: BundleManifest["session"];
   ownership: BundleManifest["ownership"];
@@ -137,6 +140,14 @@ export class BundleError extends Error {
     super(message);
     this.name = "BundleError";
   }
+}
+
+function workspaceScopeChanged(path: string): boolean {
+  return Boolean(exclusionReason(path, "legacy")) !== Boolean(exclusionReason(path));
+}
+
+function workspaceUpgrade(path: string): string {
+  return `Workspace exclusion rules differ for ${JSON.stringify(path)}. Update pi-better-server on both ends and retry the transfer`;
 }
 
 function git(cwd: string, args: string[], options: { input?: Buffer; allowFailure?: boolean } = {}): Buffer {
@@ -260,7 +271,7 @@ function isBsdTar(): boolean {
 }
 
 /** Stage workspace data without touching the source worktree. Only full-workspace bundles call this. */
-function stageWorkspace(cwd: string, scratch: string, files: BundleFile[], requestedBase?: string): Pick<BundleManifest, "repo" | "symlinks" | "excluded" | "worktree"> {
+function stageWorkspace(cwd: string, scratch: string, files: BundleFile[], requestedBase: string | undefined, legacyWorkspace: boolean): Pick<BundleManifest, "repo" | "symlinks" | "excluded" | "worktree"> {
   const root = gitText(cwd, ["rev-parse", "--show-toplevel"], true);
   if (!root) throw new BundleError(`${cwd} is not inside a git work tree; a session can only move with a git workspace`);
   if (resolve(root) !== resolve(cwd) && !existsSync(join(cwd, ".git"))) {
@@ -314,11 +325,22 @@ function stageWorkspace(cwd: string, scratch: string, files: BundleFile[], reque
       if (info.mode & 0o111) chmodSync(join(scratch, "untracked", path), info.mode & 0o777);
     }
   }
+  const worktree = digestWorktree(cwd);
+  if (legacyWorkspace) {
+    // Check the staged payload and digest. A clean path omitted from the digest
+    // can still reappear when the receiver checks out the exported commit.
+    const changedPath = worktree.find((entry) => workspaceScopeChanged(entry.path))?.path
+      ?? patchPaths.find(workspaceScopeChanged)
+      ?? files.find((file) => file.role === "untracked" && workspaceScopeChanged(file.path.slice("untracked/".length)))?.path.slice("untracked/".length)
+      ?? symlinks.find((link) => workspaceScopeChanged(link.path))?.path
+      ?? splitNul(git(cwd, ["ls-tree", "-rz", "--name-only", head])).find(workspaceScopeChanged);
+    if (changedPath !== undefined) throw new BundleError(workspaceUpgrade(changedPath));
+  }
   return {
     repo: { ...(remote ? { remote } : {}), ...(branch ? { branch } : {}), head, ...(baseRef ? { baseRef, baseSha } : {}) },
     symlinks,
     excluded: [...excluded].map(([path, reason]) => ({ path, reason })).sort((a, b) => a.path.localeCompare(b.path)),
-    worktree: digestWorktree(cwd),
+    worktree,
   };
 }
 
@@ -348,7 +370,7 @@ export function createBundle(options: CreateBundleOptions): BundleManifest {
     const files: BundleFile[] = [];
     const workspace = options.includeWorkspace === false
       ? { repo: { head: "" }, symlinks: [], excluded: [], worktree: [] }
-      : stageWorkspace(cwd, scratch, files, options.baseRef);
+      : stageWorkspace(cwd, scratch, files, options.baseRef, options.legacyWorkspace === true);
 
     for (const file of options.sessionFiles ?? []) {
       assertPlainName(file.name);
@@ -366,7 +388,7 @@ export function createBundle(options: CreateBundleOptions): BundleManifest {
       worktreeBytes: workspace.worktree.reduce((sum, entry) => sum + (entry.mode === "symlink" ? 0 : statSync(join(cwd, entry.path)).size), 0),
     };
     const manifest: BundleManifest = {
-      formatVersion: BUNDLE_FORMAT_VERSION,
+      formatVersion: options.includeWorkspace === false || options.legacyWorkspace ? LEGACY_BUNDLE_FORMAT_VERSION : BUNDLE_FORMAT_VERSION,
       createdAt: new Date().toISOString(),
       agent: options.agent,
       session: options.session,
@@ -491,8 +513,8 @@ function verifyTarBundle(archive: string, workDir: string): ExtractedBundle {
     } catch {
       throw new BundleError("Bundle manifest is not valid JSON");
     }
-    if (manifest.formatVersion !== BUNDLE_FORMAT_VERSION) {
-      throw new BundleError(`Unsupported bundle format ${String(manifest.formatVersion)}; this build reads format ${BUNDLE_FORMAT_VERSION}`);
+    if (manifest.formatVersion !== LEGACY_BUNDLE_FORMAT_VERSION && manifest.formatVersion !== BUNDLE_FORMAT_VERSION) {
+      throw new BundleError(`Unsupported bundle format ${String(manifest.formatVersion)}; this build reads formats ${LEGACY_BUNDLE_FORMAT_VERSION} and ${BUNDLE_FORMAT_VERSION}`);
     }
     assertWorkspaceIncluded(manifest);
     const listed = new Set<string>();
@@ -510,15 +532,51 @@ function verifyTarBundle(archive: string, workDir: string): ExtractedBundle {
     for (const found of walkFiles(dir)) {
       if (found !== "manifest.json" && !listed.has(found)) throw new BundleError(`Bundle holds ${found}, which the manifest does not list`);
     }
-    for (const entry of manifest.worktree) {
-      const reason = exclusionReason(entry.path);
-      if (reason) throw new BundleError(`Bundle worktree lists ${reason} path ${entry.path}`);
-    }
     assertSafeWorkspaceEntries(manifest);
+    assertAllowedWorkspaceContents(manifest);
     return { manifest, dir };
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
     throw error;
+  }
+}
+
+function assertAllowedBundlePath(path: string, where: string, formatVersion: BundleManifest["formatVersion"]): void {
+  const reason = exclusionReason(path);
+  if (!reason) return;
+  const upgrade = formatVersion === LEGACY_BUNDLE_FORMAT_VERSION && workspaceScopeChanged(path) ? `. ${workspaceUpgrade(path)}` : "";
+  throw new BundleError(`Bundle ${where} lists ${reason} path ${path}${upgrade}`);
+}
+
+function assertAllowedWorkspaceContents(manifest: BundleManifest): void {
+  const { formatVersion } = manifest;
+  for (const entry of manifest.worktree) assertAllowedBundlePath(entry.path, "worktree", formatVersion);
+  for (const file of manifest.files) {
+    if (file.role === "untracked") assertAllowedBundlePath(file.path.slice("untracked/".length), "untracked files", formatVersion);
+  }
+  for (const link of manifest.symlinks) assertAllowedBundlePath(link.path, "symlinks", formatVersion);
+  if (formatVersion === LEGACY_BUNDLE_FORMAT_VERSION && Array.isArray(manifest.excluded)) {
+    // Legacy exporters record dirty or untracked templates that they dropped.
+    const omitted = manifest.excluded.find((entry) => typeof entry?.path === "string" && !exclusionReason(entry.path) && workspaceScopeChanged(entry.path));
+    if (omitted) throw new BundleError(workspaceUpgrade(omitted.path));
+  }
+}
+
+function assertAllowedTrackedPatch(dest: string, patch: string, formatVersion: BundleManifest["formatVersion"]): void {
+  // Git reports the destination of a rename or a copy in forward numstat and
+  // its source in reverse numstat. Both inspections use the patch apply parser.
+  const seen = new Set<string>();
+  for (const direction of [[], ["--reverse"]]) {
+    const records = git(dest, ["apply", "--numstat", "-z", ...direction, patch]).toString("utf8").split("\0");
+    if (records.pop() !== "") throw new BundleError("Bundle tracked patch has an unterminated Git path record");
+    for (const record of records) {
+      const match = /^(?:\d+|-)\t(?:\d+|-)\t(.+)$/s.exec(record);
+      if (!match) throw new BundleError("Bundle tracked patch has an unrecognized Git path record");
+      const path = match[1]!;
+      if (seen.has(path)) continue;
+      assertAllowedBundlePath(path, "tracked patch", formatVersion);
+      seen.add(path);
+    }
   }
 }
 
@@ -718,7 +776,10 @@ export function materializeWorkspace(extracted: ExtractedBundle, destDir: string
     if (repo.remote) git(dest, ["remote", "add", "origin", repo.remote], { allowFailure: true });
 
     const patch = join(dir, "tracked.patch");
-    if (existsSync(patch)) git(dest, ["apply", "--binary", "--whitespace=nowarn", patch]);
+    if (existsSync(patch)) {
+      assertAllowedTrackedPatch(dest, patch, manifest.formatVersion);
+      git(dest, ["apply", "--binary", "--whitespace=nowarn", patch]);
+    }
 
     for (const file of manifest.files.filter((f) => f.role === "untracked")) {
       const relative = file.path.slice("untracked/".length);
@@ -741,6 +802,8 @@ export function materializeWorkspace(extracted: ExtractedBundle, destDir: string
     const restored = digestWorktree(dest);
     const mismatches = diffDigests(manifest.worktree, restored);
     if (mismatches.length > 0) {
+      const changedPath = manifest.formatVersion === LEGACY_BUNDLE_FORMAT_VERSION && mismatches.find(workspaceScopeChanged);
+      if (changedPath) throw new BundleError(workspaceUpgrade(changedPath));
       throw new BundleError(`Restored workspace differs from the bundle in ${mismatches.length} file(s): ${mismatches.slice(0, 5).join(", ")}`);
     }
     return { cwd: dest, files: restored.length, bytes: manifest.totals.worktreeBytes };

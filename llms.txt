@@ -8,6 +8,12 @@
 - [Extension comparison](docs/extension-comparison.md) — compare visual task tracking (pi-todotools), background processes (@aliou/pi-processes), goal continuation (pi-goal), and delegation (pi-subagents).
 - [Installation](packages/pi-better-harness/docs/usage.md#install) — `npx pi-better-harness install`, project-local `--local`, single bundle, individual packages, update and uninstall.
 
+## Workflow guides
+
+- [Finish Pi coding tasks against acceptance criteria](docs/guides/finish-coding-tasks-with-acceptance-criteria.md) — save a Goal, check a Todo, and verify each criterion before completion.
+- [Run builds and tests in the background in Pi](docs/guides/run-builds-and-tests-in-the-background.md) — keep the prompt available and inspect exit status and logs after a completion callback.
+- [Request an independent code review in a Pi subagent](docs/guides/request-an-independent-code-review.md) — start a read-only review and fetch the result while keeping foreground work separate.
+
 ## Packages and tools by task
 
 - [Fold and expand tool calls](packages/pi-better-harness/README.md#minimal-tool-output) — consecutive tool calls fold into one row by default in interactive Pi. Choose **Normal** under **Tool output** in `/harness-settings` for full output. Press Ctrl+O to inspect the original output. [Todo and tool call folding comparison](docs/native-pi-comparison.md#todo-and-tool-call-folding)

@@ -44,6 +44,7 @@ test("isolated daemon admits live owners, consolidates decisions and honors live
   writeFileSync(join(agent, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: agent, serverDir: server }));
   const oldDir = process.env.PI_CODING_AGENT_DIR;
   const native = await import(new URL("../../pi-better-subagents/supervisor-client.mjs", import.meta.url).href);
+  const { setSupervisorEnabled } = await import(new URL("../../pi-better-harness/extensions/settings/supervisor.ts", import.meta.url).href);
   try {
     process.env.PI_CODING_AGENT_DIR = agent;
     const ctx = { cwd: root, isProjectTrusted: () => true, sessionManager: {
@@ -54,7 +55,13 @@ test("isolated daemon admits live owners, consolidates decisions and honors live
       const permission = await standalone.review("scope-review", "begin");
       assert.ok(permission.token);
       assert.ok((await standalone.role())?.model);
-      assert.equal((await standalone.review("scope-review", "finish", permission.token)).status, "admitted");
+      // Neither toggle makes an RPC. The daemon sees enabled again with a new revision.
+      setSupervisorEnabled(false);
+      setSupervisorEnabled(true);
+      assert.equal((await standalone.review("scope-review", "finish", permission.token)).status, "stale");
+      const fresh = await standalone.review("scope-review", "begin");
+      assert.equal(fresh.status, "admitted");
+      assert.equal((await standalone.review("scope-review", "finish", fresh.token)).status, "admitted");
     } finally { standalone.close(); }
   } finally {
     if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldDir;

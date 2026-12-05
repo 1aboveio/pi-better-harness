@@ -4,6 +4,69 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.68.3] - 2026-12-05
+
+### Changed
+
+- The Todo, Subagents and Background Tasks comparisons now use 1080p animated WebP previews from the original 60 fps recordings. Each preview links to its MP4, with a text playback link available while the image loads.
+
+## [pi-better-harness@0.68.2] - 2026-12-05
+
+### Changed
+
+- The package README opens with a looping 1080p terminal demo encoded at 60 fps. Click it for the original 120 fps recording. The README ends with the MIT license.
+
+## [pi-better-harness@0.68.1] - 2026-12-05
+
+### Changed
+
+- Open the terminal demo from the top of the package README. Platform badges sit below the recording, followed by installation instructions and three feature demos.
+- Compare eight Harness features in an illustrated reference with links to each feature's behavior and configuration.
+
+## [pi-better-harness@0.68.0] - 2026-12-04
+
+### Changed
+
+- Choose managed, direct or automatic execution for Subagents. The bundled runtime includes the Windows cache and Git Bash startup fixes.
+- Model instruction templates appear in the system prompt under `model_instructions`.
+
+## [pi-better-server@0.11.12] - 2026-12-04
+
+### Fixed
+
+- Select a verified Windows runtime cache and recognize Windows system paths in workers started from Git Bash.
+- Keep subscriptions attached when a task transcript exceeds the detail size limit. Recheck retained workspace aliases asynchronously.
+
+## [pi-better-subagents@0.42.0] - 2026-12-04
+
+### Changed
+
+- Select managed, direct or automatic execution for each launch. Fix Git Bash startup and preserve a readable task transcript when another assignment is unverified.
+
+## [pi-better-background-tasks@0.21.21] - 2026-12-04
+
+### Fixed
+
+- Use the updated Windows runtime selection and scope transcript and workspace checks to active readers.
+
+## [pi-better-goal@0.18.7] - 2026-12-04
+
+### Changed
+
+- Open prompt settings in the Web console from the shared Harness settings page.
+
+## [pi-better-sandbox@0.15.6] - 2026-12-04
+
+### Changed
+
+- Use the shared Web prompt settings entry. The Windows tests exercise sandbox admission through registered tools.
+
+## [pi-better-harness@0.67.3] - 2026-12-04
+
+### Fixed
+
+- Play the Todo demo in the Pi gallery or select any of the three animated README previews to watch its full recording.
+
 ## [pi-better-harness@0.67.2] - 2026-12-04
 
 ### Changed

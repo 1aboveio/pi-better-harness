@@ -7,7 +7,7 @@ import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DaemonClient } from "../src/client.ts";
 import { createBundle, digestWorktree, materializeWorkspace, sha256File, verifyBundle } from "../src/core/bundle.ts";
-import { MoveError, moveSession } from "../src/move/orchestrate.ts";
+import { MoveError, moveSession, type MoveEndpoint } from "../src/move/orchestrate.ts";
 import { gate, llmCalls, makeEnv, spawnDaemon, waitFor, type Env } from "./helpers.ts";
 import { remoteBackend } from "./remote-host.ts";
 
@@ -193,6 +193,37 @@ describe("move: local daemon to local daemon", { concurrency: false }, () => {
     await waitFor("reply on source", async () => (await history(a.client, sessionId)).some((m) => m.text === "echo:still mine"));
   });
 
+  it("refuses to upload an affected export to a legacy target and resumes the source", async () => {
+    const [a, b] = [await startHost(), await startHost()];
+    const repo = makeRepo(a.env.root);
+    const sessionId = await newSession(a, repo);
+    const template = join(repo, ".env.example");
+    const edit = "REGION=example\n";
+    const commands: unknown[] = [];
+    const target: MoveEndpoint = {
+      server: { ...b.client.server!, capabilities: ["session-transfer-v1", "compressed-bundle-v1"] },
+      call: async (command) => { commands.push(command.type); return b.client.call(command); },
+    };
+
+    await assert.rejects(
+      moveSession(a.client, target, { sessionId, onProgress: (message) => {
+        if (message.startsWith("fenced")) writeFileSync(template, edit);
+      } }),
+      (error: unknown) => error instanceof MoveError && error.sourceUnfenced && error.targetOutcome === "not-committed"
+        && /\.env\.example.*Update pi-better-server on both ends/.test(error.message),
+    );
+    assert.deepEqual(commands, [], "the target received neither an admission request nor bundle data");
+    assert.equal(readFileSync(template, "utf8"), edit);
+    assert.deepEqual(readdirSync(join(a.env.serverDir, "moves")), []);
+    assert.equal((await summary(a.client, sessionId)).ownership, undefined);
+    assert.equal((await b.client.call({ type: "list_sessions" })).data.sessions.length, 0);
+    await a.client.call({ type: "prompt", sessionId, message: "after refused move" });
+    await waitFor("reply on source", async () => (await history(a.client, sessionId)).some((m) => m.text === "echo:after refused move"));
+
+    const result = await moveSession(a.client, b.client, { sessionId });
+    assert.equal(readFileSync(join(result.cwd, ".env.example"), "utf8"), edit);
+  });
+
   it("a checksum mismatch in transit is caught before anything is materialized and unfences the source", async () => {
     const [a, b] = [await startHost(), await startHost()];
     const repo = makeRepo(a.env.root);
@@ -316,10 +347,11 @@ describe("move: local daemon to local daemon", { concurrency: false }, () => {
 });
 
 describe("session bundle", { concurrency: false }, () => {
-  function bundleOf(repo: string, outFile: string) {
+  function bundleOf(repo: string, outFile: string, legacyWorkspace = false) {
     return createBundle({
       cwd: repo,
       outFile,
+      legacyWorkspace,
       agent: { kind: "test", version: "0.0.0", extensions: {} },
       session: { id: "s-1" },
       ownership: { epoch: 0, from: "d", moveId: "m" },
@@ -358,13 +390,34 @@ describe("session bundle", { concurrency: false }, () => {
     assert.deepEqual(manifest.excluded.filter((e) => e.reason === "credential").length, 8);
   });
 
+  it("restores edits to a tracked .env.example and leaves service-account downloads behind", () => {
+    const env = makeEnv();
+    const repo = makeRepo(env.root);
+    const template = join(repo, ".env.example");
+    writeFileSync(template, "REGION=example\n");
+    git(repo, "add", "-f", ".env.example");
+    git(repo, "commit", "-qm", "track example configuration");
+    writeFileSync(template, "REGION=updated-example\n");
+    const credentials = ["service-account2.json", "service_account (1).json"];
+    for (const name of credentials) writeFileSync(join(repo, name), "fixture credential\n");
+
+    const archive = join(env.root, "bundle.tar");
+    const manifest = bundleOf(repo, archive);
+    const restored = materializeWorkspace(verifyBundle(archive, join(env.root, "verified")), join(env.root, "dest"));
+    assert.equal(readFileSync(join(restored.cwd, ".env.example"), "utf8"), "REGION=updated-example\n");
+    for (const name of credentials) {
+      assert.ok(manifest.excluded.some(entry => entry.path === name && entry.reason === "credential"));
+      assert.equal(existsSync(join(restored.cwd, name)), false);
+    }
+  });
+
   it("verifyBundle rejects a member that changed after the manifest was written", () => {
     const env = makeEnv();
     const repo = makeRepo(env.root);
     const archive = join(env.root, "bundle.tar");
     bundleOf(repo, archive);
     const ok = verifyBundle(archive, join(env.root, "w1"));
-    assert.equal(ok.manifest.formatVersion, 1);
+    assert.equal(ok.manifest.formatVersion, 2);
 
     const tampered = join(env.root, "tampered");
     mkdirSync(tampered);
@@ -383,32 +436,37 @@ describe("session bundle", { concurrency: false }, () => {
   it("materialize refuses a non-empty destination and fails loudly when the rebuilt tree differs", () => {
     const env = makeEnv();
     const repo = makeRepo(env.root);
-    const archive = join(env.root, "bundle.tar");
-    bundleOf(repo, archive);
-    const extracted = verifyBundle(archive, join(env.root, "w"));
     const occupied = join(env.root, "occupied");
     mkdirSync(occupied);
     writeFileSync(join(occupied, "x"), "x");
-    assert.throws(() => materializeWorkspace(extracted, occupied), /not empty/);
 
-    extracted.manifest.worktree[0]!.sha256 = "0".repeat(64);
-    const dest = join(env.root, "dest");
-    assert.throws(() => materializeWorkspace(extracted, dest), /differs from the bundle/);
-    assert.equal(existsSync(dest), false, "a failed restore leaves no half-built workspace");
+    for (const format of [1, 2]) {
+      const archive = join(env.root, `bundle-v${format}.tar`);
+      bundleOf(repo, archive, format === 1);
+      const extracted = verifyBundle(archive, join(env.root, "w"));
+      assert.equal(extracted.manifest.formatVersion, format);
+      assert.throws(() => materializeWorkspace(extracted, occupied), /not empty/);
+
+      extracted.manifest.worktree.find((entry) => entry.path === "a.txt")!.sha256 = "0".repeat(64);
+      const dest = join(env.root, "dest");
+      assert.throws(() => materializeWorkspace(extracted, dest), /differs from the bundle in 1 file\(s\): a\.txt/);
+      assert.equal(existsSync(dest), false, "a failed restore leaves no half-built workspace");
+    }
   });
 
-  describe("refuses bundles that write into .git or outside the workspace", () => {
-    type Edit = (manifest: ReturnType<typeof bundleOf>, stage: string) => void;
+  describe("refuses unsafe workspace bundles", () => {
+    type Edit = (manifest: ReturnType<typeof bundleOf>, stage: string, repo: string) => void;
     /** Re-pack a valid bundle after `edit` changed its manifest or members; checksums are refreshed so only the path policy can refuse it. */
-    function forge(env: Env, edit: Edit): string {
+    function forge(env: Env, edit: Edit, prepare?: (repo: string) => void): string {
       const repo = makeRepo(env.root);
+      prepare?.(repo);
       const archive = join(env.root, "bundle.tar");
       bundleOf(repo, archive);
       const stage = join(env.root, "forge");
       mkdirSync(stage);
       execFileSync("tar", ["-xf", archive, "-C", stage]);
       const manifest = JSON.parse(readFileSync(join(stage, "manifest.json"), "utf8"));
-      edit(manifest, stage);
+      edit(manifest, stage, repo);
       manifest.totals.files = manifest.files.length;
       manifest.totals.bytes = manifest.files.reduce((sum: number, f: { size: number }) => sum + f.size, 0);
       writeFileSync(join(stage, "manifest.json"), JSON.stringify(manifest));
@@ -423,6 +481,13 @@ describe("session bundle", { concurrency: false }, () => {
       manifest.files.push({ path: `untracked/${path}`, role: "untracked", sha256: sha256File(full), size: Buffer.byteLength(content) });
       manifest.worktree.push({ path, sha256: sha256File(full), mode: "644" });
     }
+    function replaceTrackedPatch(manifest: ReturnType<typeof bundleOf>, stage: string, patch: Buffer): void {
+      const patchPath = join(stage, "tracked.patch");
+      writeFileSync(patchPath, patch);
+      const entry = manifest.files.find((file) => file.path === "tracked.patch")!;
+      entry.sha256 = sha256File(patchPath);
+      entry.size = patch.length;
+    }
     function expectRefused(env: Env, edit: Edit, pattern: RegExp, marker?: string): void {
       const forged = forge(env, edit);
       const dest = join(env.root, "dest");
@@ -434,6 +499,71 @@ describe("session bundle", { concurrency: false }, () => {
       if (marker) assert.equal(existsSync(marker), false, "the planted command never ran");
     }
     const fsmonitor = (marker: string) => `[core]\n\tfsmonitor = touch ${marker}\n`;
+
+    it("refuses a legacy template omission and legacy credential data absent from the worktree digest", () => {
+      expectRefused(makeEnv(), (manifest) => {
+        manifest.formatVersion = 1;
+        manifest.excluded.push({ path: ".env.example", reason: "credential" });
+      }, /\.env\.example.*Update pi-better-server on both ends/);
+      expectRefused(makeEnv(), (manifest, stage) => {
+        manifest.formatVersion = 1;
+        addUntracked(manifest, stage, "credentials", "synthetic fixture only\n");
+        manifest.worktree = manifest.worktree.filter((entry) => entry.path !== "credentials");
+      }, /Bundle untracked files lists credential path credentials.*Update pi-better-server on both ends/);
+    });
+
+    for (const formatVersion of [1, 2] as const) {
+      it(`checks credential and generated paths in format ${formatVersion} tracked patches`, () => {
+        const cases = [
+          { path: ".env.local", reason: "credential" },
+          { path: "credentials", reason: "credential", upgrade: formatVersion === 1 },
+          { path: "build/fixture.txt", reason: "generated" },
+        ];
+        for (const { path, reason, upgrade } of cases) {
+          const message = `Bundle tracked patch lists ${reason} path ${path}`;
+          const expected = upgrade
+            ? `${message}. Workspace exclusion rules differ for ${JSON.stringify(path)}. Update pi-better-server on both ends and retry the transfer`
+            : message;
+          const env = makeEnv();
+          const archive = forge(env, (manifest, stage, repo) => {
+            manifest.formatVersion = formatVersion;
+            writeFileSync(join(repo, path), "synthetic placeholder\n");
+            git(repo, "add", "-f", "--", path);
+            const patch = execFileSync("git", ["diff", "--cached", "--binary", "--no-renames", "--", path], { cwd: repo });
+            replaceTrackedPatch(manifest, stage, patch);
+          });
+          const dest = join(env.root, "dest");
+          const extracted = verifyBundle(archive, join(env.root, "w"));
+          assert.throws(() => materializeWorkspace(extracted, dest), { message: expected });
+          assert.equal(existsSync(dest), false);
+        }
+      });
+
+      it(`checks both paths of renames and copies in format ${formatVersion} tracked patches`, () => {
+        for (const operation of ["rename", "copy"] as const) {
+          for (const [from, to] of [["credentials", "fixture.txt"], ["fixture.txt", "credentials"]] as const) {
+            const env = makeEnv();
+            const archive = forge(env, (manifest, stage, repo) => {
+              manifest.formatVersion = formatVersion;
+              writeFileSync(join(repo, to), readFileSync(join(repo, from)));
+              if (operation === "rename") rmSync(join(repo, from));
+              git(repo, "add", "-A", "--", from, to);
+              const patch = execFileSync("git", ["diff", "--cached", "--binary", "-M", "-C", "--find-copies-harder", "--", from, to], { cwd: repo });
+              assert.ok(patch.toString().includes(`${operation} from ${from}\n${operation} to ${to}\n`));
+              replaceTrackedPatch(manifest, stage, patch);
+            }, (repo) => {
+              writeFileSync(join(repo, from), "synthetic placeholder\n");
+              git(repo, "add", "--", from);
+              git(repo, "commit", "-qm", "track fixture", "--", from);
+            });
+            const dest = join(env.root, "dest");
+            const extracted = verifyBundle(archive, join(env.root, "w"));
+            assert.throws(() => materializeWorkspace(extracted, dest), /Bundle tracked patch lists credential path credentials/);
+            assert.equal(existsSync(dest), false);
+          }
+        }
+      });
+    }
 
     it("refuses untracked/.git/config carrying core.fsmonitor, in any case", () => {
       for (const dir of [".git", ".GIT", ".Git"]) {
@@ -569,7 +699,7 @@ describe("session bundle", { concurrency: false }, () => {
       mkdirSync(stage);
       execFileSync("tar", ["-xf", archive, "-C", stage]);
       const manifest = JSON.parse(readFileSync(join(stage, "manifest.json"), "utf8"));
-      edit(manifest, stage);
+      edit(manifest, stage, repo);
       manifest.totals.files = manifest.files.length;
       manifest.totals.bytes = manifest.files.reduce((sum: number, f: { size: number }) => sum + f.size, 0);
       writeFileSync(join(stage, "manifest.json"), JSON.stringify(manifest));

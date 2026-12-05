@@ -53,7 +53,7 @@ export class LocalSource implements MoveEndpoint {
       case "move_fence":
         return { data: await this.fence(moveId!, typeof command.waitMs === "number" ? command.waitMs : 30_000) };
       case "move_export":
-        return { data: this.export(moveId!, command.includeWorkspace as boolean | undefined, command.compression as "gzip" | "none" | undefined) };
+        return { data: this.export(moveId!, command.includeWorkspace as boolean | undefined, command.compression as "gzip" | "none" | undefined, command.workspaceBundleV2 === true) };
       case "move_read": {
         const file = join(movesDir(this.options.stateDir), moveId!, "bundle.tar");
         if (!existsSync(file)) throw new Error(`No exported bundle for move ${moveId}`);
@@ -102,7 +102,7 @@ export class LocalSource implements MoveEndpoint {
     return { daemonId: localDaemonId(), epoch };
   }
 
-  private export(moveId: string, includeWorkspace?: boolean, compression?: "gzip" | "none"): { size: number; sha256: string; files: number; worktreeFiles: number; excluded: number } {
+  private export(moveId: string, includeWorkspace: boolean | undefined, compression: "gzip" | "none" | undefined, workspaceBundleV2: boolean): { size: number; sha256: string; files: number; worktreeFiles: number; excluded: number } {
     const { session, stateDir } = this.options;
     const record = readLocalRecord(stateDir, session.sessionId);
     if (record?.state !== "fenced" || record.moveId !== moveId) throw new Error(`Session ${session.sessionId} is not fenced by move ${moveId}`);
@@ -114,6 +114,7 @@ export class LocalSource implements MoveEndpoint {
     const manifest = createBundle({
       ...(includeWorkspace !== undefined ? { includeWorkspace } : {}),
       ...(compression !== undefined ? { compression } : {}),
+      legacyWorkspace: !workspaceBundleV2,
       cwd: session.cwd,
       outFile,
       agent: { kind: "pi", version: PI_VERSION, extensions: { ...SERVER_EXTENSION_VERSIONS } },

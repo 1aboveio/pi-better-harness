@@ -20,7 +20,7 @@ if (registry) {
 } else {
   const packs = resolve(process.argv[2]);
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-  assert.equal(candidates.length, process.argv.includes("--direct-only") ? 2 : 4);
+  assert.equal(candidates.length, process.argv.includes("--direct-only") ? 3 : 4);
   if (sandboxBaseline) {
     for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
   }
@@ -99,7 +99,9 @@ try {
     verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts");
     const standalone = join(root, "standalone");
     mkdirSync(standalone);
-    npmRun(standalone, ["install", candidates.find(path => /pi-better-subagents-[^/\\]+\.tgz$/.test(path)), ...sdk]);
+    const standalonePacks = candidates.filter(path => /pi-better-(?:server|subagents)-[^/\\]+\.tgz$/.test(path));
+    assert.equal(standalonePacks.length, 2);
+    npmRun(standalone, ["install", ...standalonePacks, ...sdk]);
     verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts");
   } else {
     if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");

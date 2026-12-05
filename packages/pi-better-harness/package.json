@@ -1,14 +1,16 @@
 {
   "name": "pi-better-harness",
-  "version": "0.67.2",
-  "description": "Pi extension bundle for a write sandbox, subagents, background tasks, SSH, Goals, and Todo lists.",
+  "version": "0.68.3",
+  "description": "Make Pi a reliable coding agent. Run background tasks, delegate code reviews to subagents, and track work with Goals and Todo. Includes an opt-in write sandbox and SSH tools.",
   "license": "MIT",
   "type": "module",
   "keywords": [
     "pi-package",
     "pi-extension",
     "pi-better-harness",
+    "coding-agent",
     "sandbox",
+    "write-sandbox",
     "subagents",
     "background-tasks",
     "ssh",
@@ -34,7 +36,8 @@
       "extensions/settings/index.ts",
       "extensions/harness-instructions/index.ts"
     ],
-    "image": "https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/pi-better-harness.png"
+    "image": "https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/pi-better-harness.png",
+    "video": "https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/background-task.mp4"
   },
   "repository": {
     "type": "git",
@@ -75,12 +78,12 @@
     "@xterm/xterm": "6.0.0",
     "marked": "18.0.5",
     "openai": "6.26.0",
-    "pi-better-background-tasks": "0.21.20",
-    "pi-better-goal": "0.18.6",
-    "pi-better-sandbox": "0.15.5",
-    "pi-better-server": "0.11.11",
+    "pi-better-background-tasks": "0.21.21",
+    "pi-better-goal": "0.18.7",
+    "pi-better-sandbox": "0.15.6",
+    "pi-better-server": "0.11.12",
     "pi-better-ssh": "0.1.7",
-    "pi-better-subagents": "0.41.13",
+    "pi-better-subagents": "0.42.0",
     "proper-lockfile": "^4.1.2",
     "shell-quote": "1.12.0",
     "smol-toml": "1.9.0",

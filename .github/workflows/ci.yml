@@ -284,7 +284,7 @@ jobs:
         if: env.AFFECTED == 'true'
         run: |
           New-Item -ItemType Directory packs | Out-Null
-          npm pack -w pi-better-harness -w pi-better-subagents --pack-destination packs
+          npm pack -w pi-better-server -w pi-better-subagents -w pi-better-harness --pack-destination packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly
 
@@ -417,6 +417,7 @@ jobs:
       - name: Install selected Pi SDK without changing the lockfile
         run: |
           npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ \
+            "rollup@$(node -p "require('./package-lock.json').packages['node_modules/rollup'].version")" \
             "@earendil-works/pi-coding-agent@$PI_SDK_VERSION" \
             "@earendil-works/pi-ai@$PI_SDK_VERSION" \
             "@earendil-works/pi-tui@$PI_SDK_VERSION"
@@ -664,7 +665,9 @@ jobs:
         env:
           PI_CODEMODE_TEST_REQUIRED: "1"
         run: |
-          npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ @earendil-works/pi-coding-agent@0.99.1 @earendil-works/pi-ai@0.99.1 @earendil-works/pi-tui@0.99.1
+          npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ \
+            "rollup@$(node -p "require('./package-lock.json').packages['node_modules/rollup'].version")" \
+            @earendil-works/pi-coding-agent@0.99.1 @earendil-works/pi-ai@0.99.1 @earendil-works/pi-tui@0.99.1
           node --import tsx --import ./packages/pi-better-subagents/tests/isolate-registry.mjs --test packages/pi-better-subagents/tests/codemode_batch.test.mjs
           node --import tsx --import ./scripts/isolate-registry.mjs --test scripts/goal-retry-runtime.test.mjs
 

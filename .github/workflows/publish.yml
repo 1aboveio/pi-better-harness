@@ -129,7 +129,7 @@ jobs:
           candidate_dir=$(mktemp -d)
           npm pack "pi-better-harness@$BASE" --registry=https://registry.npmjs.org/ --ignore-scripts --pack-destination "$base_dir"
           tar -xzf "$base_dir/pi-better-harness-$BASE.tgz" -C "$base_dir"
-          diff -u <(jq -S 'del(.version)' "$base_dir/package/package.json") <(jq -S 'del(.version)' "$WORKSPACE/package.json")
+          diff -u <(jq -S 'del(.version, .pi.video)' "$base_dir/package/package.json") <(jq -S 'del(.version, .pi.video)' "$WORKSPACE/package.json")
           mkdir -p "$WORKSPACE/node_modules"
           for component in "$base_dir/package/node_modules/"*; do
             destination="$WORKSPACE/node_modules/$(basename "$component")"
@@ -213,8 +213,9 @@ jobs:
               check_pack_file /tmp/package-pack.json node_modules/pi-ollama-cloud/index.ts
               ;;
             pi-better-server)
-              for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
-                check_pack_file /tmp/package-pack.json "runtime-artifacts/$platform.gz"
+              check_pack_file /tmp/package-pack.json runtime-artifacts/source.gz
+              for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
+                check_pack_file /tmp/package-pack.json "runtime-artifacts/$platform.build.gz"
               done
               check_pack_file /tmp/package-pack.json bin/pi-remote.mjs
               check_pack_file /tmp/package-pack.json bin/pi-sdk-loader.mjs
