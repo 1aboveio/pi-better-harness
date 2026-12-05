@@ -21,9 +21,9 @@ import { isDelegationMode, type DelegationMode } from "./delegation.ts";
 import { normalizeSkillExposure } from "./skills.ts";
 import { validatedTimingMinutes, type TimingSettings } from "./timing.ts";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.ts";
-
 import { readRuntimeModes, writeRuntimeMode } from "./shared-runtime-mode-settings.ts";
-import { resolveRuntimeMode, type ExecutionMode, type ExecutionOverride, type ResolvedRuntimeMode } from "./shared-runtime-mode.ts";
+import { legacySubagentsModePath, resolveRuntimeMode, type ExecutionMode, type ExecutionOverride, type ResolvedRuntimeMode } from "./shared-runtime-mode.ts";
+export { EXECUTION_MODES, isExecutionMode, type ExecutionMode } from "./shared-runtime-mode.ts";
 
 export interface SubagentConfig extends TimingSettings {
     executionMode?: ExecutionOverride;
@@ -146,7 +146,7 @@ function parseConfig(parsed: unknown): SubagentConfig {
 
 function savedConfig(): SubagentConfig {
     const user = readHarnessSetting("subagents", configSeams(), configPathForTests ? undefined : {
-        path: join(piAgentDir(), "extensions", "pi-better-subagents-config.json"), parse: parseConfig,
+        path: legacySubagentsModePath(piAgentDir()), parse: parseConfig,
     });
     return user === undefined ? {} : parseConfig(user);
 }
@@ -166,7 +166,8 @@ function bundledConfig(): SubagentConfig {
 }
 
 function configIdentity(): string {
-    const paths = [configPath(), bundledConfigPath(), join(dirname(configPath()), "extensions", "pi-better-subagents-config.json")];
+    const settingsPath = configPath();
+    const paths = [settingsPath, bundledConfigPath(), legacySubagentsModePath(dirname(settingsPath))];
     return JSON.stringify(paths.map(path => {
         if (!path) return null;
         try {

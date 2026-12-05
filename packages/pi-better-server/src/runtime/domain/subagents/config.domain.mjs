@@ -21,7 +21,8 @@ import { normalizeSkillExposure } from "./skills.domain.mjs";
 import { validatedTimingMinutes } from "./timing.domain.mjs";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.domain.mjs";
 import { readRuntimeModes, writeRuntimeMode } from "./shared-runtime-mode-settings.domain.mjs";
-import { resolveRuntimeMode } from "./shared-runtime-mode.domain.mjs";
+import { legacySubagentsModePath, resolveRuntimeMode } from "./shared-runtime-mode.domain.mjs";
+export { EXECUTION_MODES, isExecutionMode } from "./shared-runtime-mode.domain.mjs";
 /** Concurrency cap when config.json sets none. */
 export const DEFAULT_MAX_CONCURRENT = 6;
 export function isConcurrencyCap(value) {
@@ -69,7 +70,7 @@ function parseConfig(parsed) {
 }
 function savedConfig() {
     const user = readHarnessSetting("subagents", configSeams(), configPathForTests ? undefined : {
-        path: join(piAgentDir(), "extensions", "pi-better-subagents-config.json"), parse: parseConfig,
+        path: legacySubagentsModePath(piAgentDir()), parse: parseConfig,
     });
     return user === undefined ? {} : parseConfig(user);
 }
@@ -88,7 +89,8 @@ function bundledConfig() {
     }
 }
 function configIdentity() {
-    const paths = [configPath(), bundledConfigPath(), join(dirname(configPath()), "extensions", "pi-better-subagents-config.json")];
+    const settingsPath = configPath();
+    const paths = [settingsPath, bundledConfigPath(), legacySubagentsModePath(dirname(settingsPath))];
     return JSON.stringify(paths.map(path => {
         if (!path)
             return null;

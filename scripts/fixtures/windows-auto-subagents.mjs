@@ -31,6 +31,23 @@ function assertNoAdmission(root) {
 }
 
 if (mode === "auto") {
+    if (process.argv.includes("--doctor")) {
+        const doctor = spawnSync(process.execPath, [resolve("node_modules/pi-better-harness/bin/pi-better-doctor.mjs"), "--json"], {
+            env: { ...process.env, NODE_DISABLE_COMPILE_CACHE: "1" }, encoding: "utf8", timeout: 30_000, windowsHide: true,
+        });
+        if (doctor.error) throw doctor.error;
+        assert.equal(doctor.status, 0, doctor.stderr);
+        const report = JSON.parse(doctor.stdout);
+        const rejected = report.checks.filter(check => check.stage === "cache" && check.reason === "untrusted-allow");
+        assert.deepEqual(rejected.map(check => check.id), ["cache.local-app-data-cache", "cache.agent-cache", "cache.programs-cache"]);
+        for (const check of rejected) {
+            assert.equal(check.evidence.rightsMask, "0x1201bf");
+            assert.ok(report.primaryBlockers.includes(check.id));
+        }
+        assert.equal(report.checks.find(check => check.id === "auto.fallback")?.reason, "no-launch-receipt");
+        assert.deepEqual(readdirSync(agent), [], "Passive Doctor must not register or populate the agent");
+        console.log("Runtime Doctor matched the three corporate cache refusals without starting a runtime");
+    }
     const statusAgent = agent + "-status";
     const status = spawnSync(process.execPath, [join(runtimeClient, "status-cli.mjs")], {
         env: { ...process.env, PI_CODING_AGENT_DIR: statusAgent }, encoding: "utf8", timeout: 30_000, windowsHide: true,
