@@ -138,7 +138,7 @@ The product check records package hashes, versions, host Node and ordinary-user 
 
 Use the [native feasibility workflow](https://github.com/1aboveio/pi-better-harness/blob/1dea051b/.github/workflows/probe-windows-native.yml) to repeat the SDK, restricted-token and AppContainer checks on disposable GitHub Server runners. The workflow creates an ordinary local test account and removes it after use. The pinned fixtures, build numbers and launch results are in [ADR 0035](adr/0035-windows-sandbox-wsl.md).
 
-Required confinement currently refuses native Windows work before payload execution. Once a native backend passes feasibility, run the applicable [sandbox golden paths](tests/sandbox-compatibility.smoke.manifest.json) through the registered tools, including managed child stdio, protected state, Windows path aliases, cancellation and process cleanup. [#1020](https://github.com/1aboveio/pi-better-harness/issues/1020) tracks installed-product qualification. WSL inventory applies only to an explicitly selected Linux workload.
+Required confinement currently refuses native Windows work before payload execution. Once a native backend passes feasibility, run the applicable [sandbox golden paths](tests/sandbox-compatibility.smoke.manifest.json) through the registered tools, including managed child stdio, protected state, Windows path aliases, cancellation and process cleanup. [#1020](https://github.com/1aboveio/pi-better-harness/issues/1020) tracks installed-product qualification.
 
 ## Recover and clean up
 
