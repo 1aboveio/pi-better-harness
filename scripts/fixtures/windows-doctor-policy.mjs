@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 const unrelated = "PI_DOCTOR_PRIVATE_UNRELATED_EVENT";
+const unrelatedPath = `C:\\private\\${unrelated}.exe`;
 const denied = "PI_DOCTOR_PRIVATE_DENIED_CHANNEL";
 // Shadow only the OS log cmdlet in this test process. The production reader,
 // correlation script, and report formatting still run against its responses.
@@ -14,13 +15,14 @@ function Get-WinEvent {
     [Console]::Error.WriteLine('fixture-denied-read')
     throw [System.UnauthorizedAccessException]::new('${denied}')
   }
-  [Console]::Error.WriteLine('fixture-unrelated-event')
   if ($FilterHashtable.LogName -ne 'Microsoft-Windows-CodeIntegrity/Operational') {
     throw 'Unexpected policy channel'
   }
   $event = [pscustomobject]@{ Id = 3077 }
   $event | Add-Member -MemberType ScriptMethod -Name ToXml -PassThru -Value {
-    '<Event><EventData><Data Name="FileName">C:\private\${unrelated}.exe</Data></EventData></Event>'
+    $xml = '<Event><EventData><Data Name="FileName">${unrelatedPath}</Data></EventData></Event>'
+    [Console]::Error.WriteLine('fixture-unrelated-event:' + ([xml]$xml).Event.EventData.Data.'#text')
+    $xml
   }
 }
 `;
@@ -49,7 +51,7 @@ export async function verifyDoctorPolicyEvidence({ collectDoctorReport, formatDo
   });
   assert.equal(reads, 1);
   assert.ifError(commandError);
-  assert.deepEqual(inputs, ["fixture-denied-read", "fixture-unrelated-event"]);
+  assert.deepEqual(inputs, ["fixture-denied-read", `fixture-unrelated-event:${unrelatedPath}`]);
   const json = JSON.stringify(report);
   const text = formatDoctorReport(report);
   for (const [id, reason] of [["policy.applocker", "policy-unavailable"], ["policy.code-integrity", "policy-no-match"]]) {
