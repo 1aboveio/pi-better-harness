@@ -176,7 +176,7 @@ before(async () => {
     "../packages/pi-better-background-tasks/src/sandbox.ts"
   );
   initialForegroundPolicy = currentForegroundSandboxPolicy(backgroundPi);
-  await commands.get("sandbox").handler("on", ctx);
+  await commands.get("harness-settings").handler("sandbox on", ctx);
 });
 
 async function runTool(name, params) {
@@ -211,8 +211,9 @@ test("the harness loads every default extension and exposes the Todo tools", { s
     assert.ok(tools.has(name), `a harness session must have the ${name} tool`);
     assert.ok(activeTools.has(name), `a harness session must expose the ${name} tool`);
   }
-  assert.ok(commands.has("sandbox"), "the human-only /sandbox command must be registered");
-  assert.ok(commands.has("todo"), "the human-owned /todo command must be registered");
+  assert.ok(commands.has("harness-settings"));
+  assert.ok(commands.has("better-harness-settings"));
+  assert.equal(commands.has("sandbox") || commands.has("todo"), false);
   assert.ok(!commands.has("plan"), "the retired /plan command must not be registered");
   assert.ok(!tools.has("update_plan") && !tools.has("get_plan"), "the retired Plan tool names must not be registered");
 });
@@ -227,12 +228,12 @@ test("the harness starts unconfined, then Main and Background opt in independent
   assert.match(initialForegroundPolicy.reason, /Background tasks sandbox is off/);
 
   notifications.length = 0;
-  await commands.get("sandbox").handler("", { ...ctx, mode: "rpc" });
+  await commands.get("harness-settings").handler("sandbox", { ...ctx, mode: "rpc" });
   const text = notifications.join("\n");
 
-  assert.match(text, /enabled|on/i, `/sandbox must report protection as active: ${text}`);
-  assert.ok(text.includes(projectRoot), `/sandbox must name the canonical project root: ${text}`);
-  assert.ok(text.includes(support.executable), `/sandbox must name the resolved backend: ${text}`);
+  assert.match(text, /enabled|on/i, `/harness-settings sandbox must report protection as active: ${text}`);
+  assert.ok(text.includes(projectRoot), `/harness-settings sandbox must name the canonical project root: ${text}`);
+  assert.ok(text.includes(support.executable), `/harness-settings sandbox must name the resolved backend: ${text}`);
 
   // Main opt-in does not implicitly enable the independent Background profile.
   const { currentForegroundSandboxPolicy } = await import(
@@ -249,7 +250,7 @@ test("the harness starts unconfined, then Main and Background opt in independent
     await Promise.resolve();
     return null;
   };
-  try { await commands.get("sandbox").handler("", ctx); }
+  try { await commands.get("harness-settings").handler("sandbox", ctx); }
   finally { ctx.ui.custom = previousCustom; }
   const policy = currentForegroundSandboxPolicy(backgroundPi);
   assert.equal(policy.state, "enabled");

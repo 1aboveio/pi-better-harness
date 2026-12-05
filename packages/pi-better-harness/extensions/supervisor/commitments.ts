@@ -11,6 +11,7 @@ type Status = "accepted" | "attempted" | "failed" | "verified";
 type Commitment = { id: string; outcome: string; action: string; verification: string; status: Status;
   evidence?: string; observed?: string; reminder?: number; recheckAt?: number };
 type Branch = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
+export type FailureReview = { commitment: string; retry: boolean; stillFailed: (branch: Branch) => boolean };
 function outcomeId(branch: Branch) {
   for (let i = branch.length - 1; i >= 0; i--) {
     const e = branch[i]!;
@@ -40,18 +41,21 @@ function describe(c: Commitment) {
     `Next: ${nextStep[c.status]}`, c.reminder && `Reminder: ${new Date(c.reminder).toISOString()}`].filter(Boolean).join("\n");
 }
 export function registerCommitments(pi: ExtensionAPI, onFailure: (
-  ctx: ExtensionContext, observation: string, stillFailed: () => boolean
+  ctx: ExtensionContext, observation: string, failure: FailureReview
 ) => void) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let generation = 0;
   const enabled = () => enabledScenarios().includes("commitment-followup");
   function clear() { clearTimeout(timer); timer = undefined; }
-  function reviewFailure(ctx: ExtensionContext, c: Commitment) {
+  function reviewFailure(ctx: ExtensionContext, c: Commitment, retry: boolean) {
     const owner = generation;
-    onFailure(ctx, JSON.stringify({ commitment: c.id, failedRecovery: c.action, expected: c.verification, observed: c.observed }), () => {
-      if (generation !== owner || !enabled()) return false;
-      const item = records(ctx.sessionManager.getBranch()).get(c.id);
-      return item?.status === "failed" && item.evidence === c.evidence;
+    onFailure(ctx, JSON.stringify({ commitment: c.id, failedRecovery: c.action, expected: c.verification, observed: c.observed }), {
+      commitment: c.id, retry,
+      stillFailed(branch) {
+        if (generation !== owner) return false;
+        const item = records(branch).get(c.id);
+        return item?.status === "failed" && item.evidence === c.evidence;
+      },
     });
   }
   function schedule(ctx: ExtensionContext) {
@@ -76,7 +80,7 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
         if (check) delete next.recheckAt;
         pi.appendEntry(ENTRY, next);
         if (remind) pi.sendMessage({ customType: ENTRY, content: describe(next), display: true }, { triggerTurn: false });
-        if (check) reviewFailure(ctx, next);
+        if (check) reviewFailure(ctx, next, true);
       }
       schedule(ctx);
     }, Math.max(0, deadline - Date.now()));
@@ -153,7 +157,7 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
       if (next.status === "verified") delete next.reminder;
       pi.appendEntry(ENTRY, next);
       schedule(ctx);
-      if (next.status === "failed") reviewFailure(ctx, next);
+      if (next.status === "failed") reviewFailure(ctx, next, false);
       return reply(describe(next));
     },
   });

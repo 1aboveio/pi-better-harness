@@ -21,7 +21,7 @@ export async function handleDiagnosticsCommand(argument, ctx) {
             ctx.ui.notify(`Redacted sandbox diagnostics exported to ${exportDiagnostics()}. Nothing was uploaded.`, "info");
         }
         else {
-            ctx.ui.notify("Usage: /sandbox diagnostics [status|on|off|summary|export]", "error");
+            ctx.ui.notify("Usage: /harness-settings sandbox diagnostics [status|on|off|summary|export]", "error");
         }
     }
     catch {

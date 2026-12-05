@@ -1,3 +1,4 @@
+import { harnessMenu } from "../settings/commands.ts";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { SettingsControl } from "../settings/registry.ts";
 import { readHarnessSetting, updateHarnessSetting } from "../shared-harness-settings.ts";
@@ -34,6 +35,7 @@ export function installToolCallGuard(
 }
 
 export default function toolCallGuardExtension(pi: ExtensionAPI): void {
+  if (typeof pi.registerCommand === "function") harnessMenu(pi);
   let enabled = true;
 
   const read = (): void => {

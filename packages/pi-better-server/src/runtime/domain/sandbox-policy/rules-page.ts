@@ -1,5 +1,5 @@
 /**
- * The `/sandbox rules` page.
+ * The `/harness-settings sandbox rules` page.
  *
  * A compact keyboard-first editor for the write-deny rules: one selector
  * listing the rules in force in the open project, then any stored rule that
@@ -7,7 +7,7 @@
  * restore the packaged defaults). Arrow keys and enter drive it; escape closes
  * it. Nothing here validates a path, reads or
  * writes the override, or touches the controller — every action is one call
- * into `DenyRuleManager`, the same object `/sandbox deny …` drives, which is
+ * into `DenyRuleManager`, the same object `/harness-settings sandbox deny …` drives, which is
  * what makes the page and the commands incapable of disagreeing.
  *
  * The page is human-only in the same three ways the rest of the package is: it
@@ -16,6 +16,7 @@
  * silently applying a default answer.
  */
 
+import { chooseSettingsOption } from "./shared-harness-menu.ts";
 import { basename } from "node:path";
 
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
@@ -30,7 +31,7 @@ const ADD_PROMPT = "Deny writes to";
 const ADD_PLACEHOLDER = "project-relative path, ~/path, or /absolute/path";
 
 export const RULES_PAGE_NO_UI_REJECTION =
-    "/sandbox rules needs an interactive UI. Use /sandbox deny list, add, remove, or reset instead.";
+    "/harness-settings sandbox rules needs an interactive UI. Use /harness-settings sandbox deny list, add, remove, or reset instead.";
 
 /**
  * Open the rules page and run it until the human closes it.
@@ -62,10 +63,13 @@ export async function openSandboxRulesPage(
                 inertReason: rule.reason,
             });
         }
-        const options = [...choices.keys(), ADD_ACTION, RESTORE_ACTION, CLOSE_ACTION];
+        const options = [
+            ...Array.from(choices.keys(), label => ({ label, group: "Protected paths" })),
+            ...[ADD_ACTION, RESTORE_ACTION, CLOSE_ACTION].map(label => ({ label, group: "Actions" })),
+        ];
 
         // Escape returns undefined, which closes the page the same way Close does.
-        const chosen = await ctx.ui.select(pageTitle(report), options);
+        const chosen = await chooseSettingsOption(ctx, pageTitle(report), options);
         if (chosen === undefined || chosen === CLOSE_ACTION) return;
 
         if (chosen === ADD_ACTION) {

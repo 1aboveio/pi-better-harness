@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, chmodSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { gunzipSync } from "node:zlib";
 import { setTimeout as delay } from "node:timers/promises";
-import { digest, stable, validatePayload, validateStaged } from "./format.ts";
+import { digest, nodeDistribution, stable, validatePayload, validateStaged } from "./format.ts";
 
 const [work, installRoot, expectedSha, mode, expectedBuildId] = process.argv.slice(2) as [string, string, string, string, string | undefined];
 let lock: string | undefined;
@@ -17,9 +17,10 @@ function plainDirectory(path: string) {
   if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) throw new Error(`permission: unsafe directory ${path}`);
   mkdirSync(path, { recursive: true, mode: 0o700 });
 }
-function inventory(root: string): Record<string, string> {
+async function inventory(root: string): Promise<Record<string, string>> {
   const result: Record<string, string> = {};
-  function visit(path: string) {
+  function* files(path: string): Generator<{ rel: string; full: string; mode: number; size: number }> {
+    cancelled();
     for (const name of readdirSync(join(root, path)).sort()) {
       const rel = path ? `${path}/${name}` : name;
       if (rel === "integrity.json") continue;
@@ -27,14 +28,32 @@ function inventory(root: string): Record<string, string> {
       const stat = lstatSync(full);
       if (stat.isSymbolicLink()) {
         const target = realpathSync(full);
-        if (!target.startsWith(`${realpathSync(root)}/`)) throw new Error(`corrupt cache: symlink escape ${rel}`);
+        const relTarget = relative(realpathSync(root), target);
+        if (relTarget === ".." || relTarget.startsWith(`..${sep}`) || isAbsolute(relTarget)) throw new Error(`corrupt cache: symlink escape ${rel}`);
         result[rel] = `link:${readlinkSync(full)}`;
-      } else if (stat.isDirectory()) visit(rel);
-      else if (stat.isFile()) result[rel] = `${stat.mode & 0o111}:${digest(readFileSync(full))}`;
+      } else if (stat.isDirectory()) yield* files(rel);
+      else if (stat.isFile()) yield { rel, full, mode: stat.mode & 0o111, size: stat.size };
       else throw new Error(`corrupt cache: special file ${rel}`);
     }
   }
-  visit("");
+  let batch: Array<{ rel: string; full: string; mode: number; size: number }> = [];
+  let bytes = 0;
+  async function hashBatch() {
+    cancelled();
+    const reads = await Promise.allSettled(batch.map(async file => {
+      result[file.rel] = `${file.mode}:${digest(await readFile(file.full))}`;
+    }));
+    for (const read of reads) if (read.status === "rejected") throw read.reason;
+    batch = [];
+    bytes = 0;
+  }
+  // Overlap small reads on cold disks. Verify a large file in its own batch.
+  for (const file of files("")) {
+    if (batch.length && (batch.length >= 16 || bytes + file.size > 8 * 1024 * 1024)) await hashBatch();
+    batch.push(file);
+    bytes += file.size;
+  }
+  await hashBatch();
   return result;
 }
 function seal(root: string) {
@@ -81,17 +100,25 @@ try {
   let reportedWait = false;
   for (;;) {
     cancelled();
-    try { mkdirSync(lock, { mode: 0o700 }); acquired = true; break; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (lstatSync(lock).isSymbolicLink()) throw new Error("permission: unsafe build lock");
-      if (!reportedWait) { process.stderr.write("Waiting for runtime build owner; the lock will not be reclaimed by age.\n"); reportedWait = true; }
-      if (Date.now() >= deadline) throw new Error("build lock busy: owner was not reclaimed");
-      await delay(200);
+    // Published releases are immutable. A verifier can wait for an active
+    // publisher without leaving a writer lock if the verifier is terminated.
+    if (mode !== "reuse-only") {
+      try { mkdirSync(lock, { mode: 0o700 }); acquired = true; break; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     }
+    const owner = lstatSync(lock, { throwIfNoEntry: false });
+    if (!owner) {
+      if (mode === "reuse-only") break;
+      continue;
+    }
+    if (!owner.isDirectory() || owner.isSymbolicLink()) throw new Error("permission: unsafe build lock");
+    if (!reportedWait) { process.stderr.write("Waiting for runtime build owner; the lock will not be reclaimed by age.\n"); reportedWait = true; }
+    if (Date.now() >= deadline) throw new Error("build lock busy: owner was not reclaimed");
+    await delay(200);
   }
-  writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, work }), { flag: "wx", mode: 0o600 });
-  const runtime = validateStaged({ format: 1, build: payload.build, root: finalRoot, node: join(finalRoot, "node/bin/node"), entrypoint: join(finalRoot, "src/cli.ts"), manifestPath: join(finalRoot, "runtime.json"), installRoot });
+  if (acquired) writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, work }), { flag: "wx", mode: 0o600 });
+  const distribution = nodeDistribution(payload.build.platform);
+  const runtime = validateStaged({ format: 1, build: payload.build, root: finalRoot, node: join(finalRoot, distribution.nodePath), entrypoint: join(finalRoot, "src/cli.ts"), manifestPath: join(finalRoot, "runtime.json"), installRoot });
   const release = lstatSync(finalRoot, { throwIfNoEntry: false });
   if (release) {
     if (release.isSymbolicLink()) throw new Error("corrupt cache: release symlink");
@@ -99,9 +126,10 @@ try {
     for (const path of [runtime.manifestPath, join(finalRoot, "integrity.json"), ...payload.files.map((file) => join(finalRoot, file.path))]) {
       if (!existsSync(path) || !lstatSync(path).isFile() || lstatSync(path).isSymbolicLink()) throw new Error(`corrupt cache: expected regular file ${path}`);
     }
-    if (stable(inventory(finalRoot)) !== stable(JSON.parse(readFileSync(join(finalRoot, "integrity.json"), "utf8")))) throw new Error("corrupt cache: runtime closure integrity mismatch");
+    const verified = await inventory(finalRoot);
+    if (stable(verified) !== stable(JSON.parse(readFileSync(join(finalRoot, "integrity.json"), "utf8")))) throw new Error("corrupt cache: runtime closure integrity mismatch");
     if (stable(JSON.parse(readFileSync(runtime.manifestPath, "utf8"))) !== stable(runtime)) throw new Error("corrupt cache: manifest mismatch");
-    for (const file of payload.files) if (!readFileSync(join(finalRoot, file.path)).equals(Buffer.from(file.data, "base64"))) throw new Error(`corrupt cache: source mismatch ${file.path}`);
+    for (const file of payload.files) if (verified[file.path]?.split(":")[1] !== digest(Buffer.from(file.data, "base64"))) throw new Error(`corrupt cache: source mismatch ${file.path}`);
     cancelled();
     process.stdout.write(JSON.stringify(runtime));
   } else {
@@ -121,13 +149,14 @@ try {
     for (const file of ["package.json", "package-lock.json"]) cpSync(join(candidate, "scripts/private-runtime", file), join(deps, file));
     const home = join(work, "home");
     plainDirectory(home); plainDirectory(join(home, "agent"));
-    const env = { HOME: home, PATH: `${join(candidate, "node/bin") }:/usr/bin:/bin`, PI_CODING_AGENT_DIR: join(home, "agent"), PI_SERVER_DIR: join(home, "server"), npm_config_userconfig: join(home, "npmrc"), npm_config_globalconfig: join(home, "global-npmrc"), npm_config_cache: join(work, "npm-cache"), npm_config_registry: "https://registry.npmjs.org", npm_config_update_notifier: "false" };
+    const node = join(candidate, distribution.nodePath);
+    const npm = join(candidate, distribution.npmPath);
+    const system = process.platform === "win32" ? { SystemRoot: process.env.SystemRoot, USERPROFILE: home, TEMP: home, TMP: home } : {};
+    const env = { ...system, HOME: home, PATH: [dirname(node), ...(process.platform === "win32" ? [] : ["/usr/bin", "/bin"])].join(delimiter), PI_CODING_AGENT_DIR: join(home, "agent"), PI_SERVER_DIR: join(home, "server"), npm_config_userconfig: join(home, "npmrc"), npm_config_globalconfig: join(home, "global-npmrc"), npm_config_cache: join(work, "npm-cache"), npm_config_registry: "https://registry.npmjs.org", npm_config_update_notifier: "false" };
     writeFileSync(env.npm_config_userconfig, ""); writeFileSync(env.npm_config_globalconfig, "");
-    const node = join(candidate, "node/bin/node");
-    const npm = join(candidate, "node/lib/node_modules/npm/bin/npm-cli.js");
     function npmRun(args: string[]) {
       cancelled();
-      const child = spawnSync(node, [npm, ...args, "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: deps, env, encoding: "utf8", timeout: 240_000, maxBuffer: 4 * 1024 * 1024 });
+      const child = spawnSync(node, [npm, ...args, "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: deps, env, windowsHide: true, encoding: "utf8", timeout: 240_000, maxBuffer: 4 * 1024 * 1024 });
       cancelled();
       return child;
     }
@@ -147,13 +176,13 @@ try {
       renameSync(join(deps, "node_modules"), join(candidate, "node_modules"));
       writeFileSync(join(candidate, "managed-build.json"), stable(payload.build));
       writeFileSync(join(candidate, "runtime.json"), stable(runtime));
-      const check = spawnSync(node, ["--input-type=module", "-e", `const sdk = await import('@earendil-works/pi-coding-agent'); if (sdk.VERSION !== ${JSON.stringify(payload.build.piSdkVersion)}) throw new Error('SDK version mismatch'); await import('./src/server.ts');`], { cwd: candidate, env, encoding: "utf8", timeout: 60_000, maxBuffer: 1024 * 1024 });
+      const check = spawnSync(node, ["--input-type=module", "-e", `const sdk = await import('@earendil-works/pi-coding-agent'); if (sdk.VERSION !== ${JSON.stringify(payload.build.piSdkVersion)}) throw new Error('SDK version mismatch'); await import('./src/server.ts');`], { cwd: candidate, env, windowsHide: true, encoding: "utf8", timeout: 60_000, maxBuffer: 1024 * 1024 });
       if (check.status !== 0) throw new Error(`isolated import/version check: ${check.error ?? check.stderr}`);
       cancelled();
       seal(candidate);
       // macOS requires write permission on a directory while renaming it.
       chmodSync(candidate, 0o700);
-      writeFileSync(join(candidate, "integrity.json"), stable(inventory(candidate)), { mode: 0o400 });
+      writeFileSync(join(candidate, "integrity.json"), stable(await inventory(candidate)), { mode: 0o400 });
       cancelled();
       renameSync(candidate, finalRoot);
       candidate = undefined;
@@ -170,6 +199,6 @@ try {
   if (acquired && lock) rmSync(lock, { recursive: true, force: true });
   if (ownsWork) {
     rmSync(join(work, "installer.pid"), { force: true });
-    if (existsSync(join(work, "cancel"))) removeOwned(work);
+    if (existsSync(join(work, "cancel")) && process.argv[7] !== "--caller-cleans") removeOwned(work);
   }
 }

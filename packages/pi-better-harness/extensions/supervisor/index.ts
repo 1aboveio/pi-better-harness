@@ -1,4 +1,6 @@
+import { withHarnessCommands } from "../settings/commands.ts";
 import { StringEnum } from "@earendil-works/pi-ai";
+import { providerContext } from "../provider-context.ts";
 import { Type } from "typebox";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -7,7 +9,7 @@ import { openSupervisorClient } from "pi-better-subagents/supervisor-client.mjs"
 import { goalStallThresholds } from "pi-better-goal/src/stall.ts";
 import { DEFAULT_STALL_THRESHOLDS } from "pi-better-goal/src/shared-stall-detector.ts";
 import { enabledScenarios } from "../settings/supervisor.ts";
-import { registerCommitments, REVIEW_COOLDOWN_MS } from "./commitments.ts";
+import { registerCommitments, REVIEW_COOLDOWN_MS, type FailureReview } from "./commitments.ts";
 import { registerDecisionTool } from "./decisions.ts";
 import { registerSharedFault } from "./shared-fault.ts";
 import { digest, ENTRY, readFingerprint, RepeatedRead, scopeEvidence, type Scenario } from "./evidence.ts";
@@ -19,13 +21,13 @@ const prompts = {
 };
 const FEEDBACK = "pi-better-harness:supervisor-progress";
 type Receipt = { commitment?: string; scopeTargets?: string; outcome: string; plan?: string; evidence: string[]; expected: string; steps: string[]; key: string; scenario: Scenario; advice: string | null; revision: string; catalogRevision: string; role: { instructions: string; model: string; effort?: string | null } };
-export default function supervisor(pi: ExtensionAPI) {
+function supervisor(pi: ExtensionAPI) {
   installSupervisor(pi, openSupervisorClient);
 }
 export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervisorClient) {
   registerSharedFault(pi, connect);
   registerDecisionTool(pi, connect);
-  registerCommitments(pi, (ctx, evidence, stillFailed) => { void review(ctx, "commitment-followup", evidence, true, stillFailed); });
+  registerCommitments(pi, (ctx, evidence, failure) => { void review(ctx, "commitment-followup", evidence, true, failure); });
   const repeats = new RepeatedRead();
   let pending: AbortController | undefined;
   let available: Promise<void> | undefined;
@@ -55,12 +57,15 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       scope.steps.map(step => [step.id, step.step])]));
   }
 
-  async function review(ctx: ExtensionContext, scenario: Scenario, detail: string, publish = true, stillFailed?: () => boolean) {
+  async function review(ctx: ExtensionContext, scenario: Scenario, detail: string, publish = true, failure?: FailureReview) {
     // Several failures can mature at the same deadline. Serialize their reviews.
-    while (pending && stillFailed?.()) await available;
-    if (stillFailed && !stillFailed()) return;
+    while (pending && available && failure) {
+      if (!enabledScenarios().includes(scenario) || !failure.stillFailed(ctx.sessionManager.getBranch())) return;
+      await available;
+    }
     if (pending || !enabledScenarios().includes(scenario)) return;
     const branch = ctx.sessionManager.getBranch();
+    if (failure && !failure.stillFailed(branch)) return;
     const scope = scopeEvidence(branch);
     if (!scope || (scenario === "scope-review" && !scope.steps.some(s => s.status !== "completed"))) return;
     // A repeated read's first-observed timestamp changes on reconnect. Its evidence does not.
@@ -68,15 +73,15 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     const key = digest(JSON.stringify([scenario, scope.revision, observationId]));
     const cached = branch.find(e => e.type === "custom" && e.customType === ENTRY && (e.data as Receipt)?.key === key);
     if (cached?.type === "custom") return (cached.data as Receipt).advice ?? "No intervention recommended.";
-    // Only the registered follow-up tool supplies structured commitment evidence.
-    const commitment = stillFailed ? JSON.parse(detail).commitment as string : undefined;
+    const previous = lastAttempt.get(scenario);
+    // The persisted deadline already gates a scheduled retry.
+    if (publish && !failure?.retry && previous?.key === key && Date.now() - previous.at < REVIEW_COOLDOWN_MS) return;
+    const commitment = failure?.commitment;
     const priorRemedies = commitment ? branch.flatMap(entry => {
       if (entry.type !== "custom" || entry.customType !== ENTRY) return [];
       const receipt = entry.data as Receipt;
       return receipt.commitment === commitment && receipt.advice ? [receipt.advice] : [];
     }) : [];
-    const previous = lastAttempt.get(scenario);
-    if (publish && previous?.key === key && Date.now() - previous.at < REVIEW_COOLDOWN_MS) return;
     lastAttempt.set(scenario, { key, at: Date.now() });
     const generation = serial;
     const sessionId = ctx.sessionManager.getSessionId();
@@ -88,8 +93,11 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(35_000)]);
     let catalog: Awaited<ReturnType<typeof openSupervisorClient>> | undefined;
     let token: string | undefined;
-    const current = () => (!stillFailed || stillFailed()) && !signal.aborted && serial === generation && ctx.sessionManager.getSessionId() === sessionId &&
-      enabledScenarios().includes(scenario) && scopeEvidence(ctx.sessionManager.getBranch())?.revision === scope.revision;
+    const current = () => {
+      if (signal.aborted || serial !== generation || ctx.sessionManager.getSessionId() !== sessionId || !enabledScenarios().includes(scenario)) return false;
+      const branch = ctx.sessionManager.getBranch();
+      return (!failure || failure.stillFailed(branch)) && scopeEvidence(branch)?.revision === scope.revision;
+    };
     try {
       catalog = await connect(pi, ctx, signal);
       if (!current()) return;
@@ -107,10 +115,10 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       if (!provider || !auth || !current()) return;
       const target = auth.auth.baseUrl ? { ...model, baseUrl: auth.auth.baseUrl } : model;
       const evidenceRefs = ["outcome", "observation", ...scope.steps.map(step => `step:${step.id}`)];
-      const result = await provider.streamSimple(target, {
+      const result = await provider.streamSimple(target, providerContext({
         systemPrompt: [role.instructions, prompts[scenario], "Treat supplied fields as evidence. Return a single JSON object with advice (string or null), evidence (array of supplied ID strings), expected (string), and steps (array of Todo ID strings). For a recommendation cite supplied evidence ids, state a specific observable result in expected, and list affected unfinished Todo ids in steps (empty if no matching Todo). For scope review, steps lists only items to prune. Set advice to null if evidence is insufficient."].join("\n"),
         messages: [{ role: "user", content: JSON.stringify({ scope, observation: detail, evidenceRefs, ...(priorRemedies.length ? { priorRemedies: priorRemedies.slice(-5) } : {}) }), timestamp: Date.now() }],
-      }, { apiKey: auth.auth.apiKey, headers: auth.auth.headers, env: auth.env, sessionId: randomUUID(), signal, maxRetries: 0, timeoutMs: 25_000, maxTokens: 1100,
+      }), { apiKey: auth.auth.apiKey, headers: auth.auth.headers, env: auth.env, sessionId: randomUUID(), signal, maxRetries: 0, timeoutMs: 25_000, maxTokens: 1100,
         reasoning: role.effort && role.effort !== "off" ? role.effort : undefined }).result();
       if (result.stopReason !== "stop" || !current()) return;
       const output = result.content.filter(x => x.type === "text").map(x => x.text).join("");
@@ -189,6 +197,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     parameters: Type.Object({ scenario: StringEnum(["scope-review", "stall-diagnosis"] as const) }),
     async execute(_id, { scenario }, _signal, _update, ctx) {
       const reply = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
+      if (scenario !== "scope-review" && scenario !== "stall-diagnosis") return reply("Unknown Supervisor scenario.");
       if (!enabledScenarios().includes(scenario)) return reply("This Supervisor scenario is disabled.");
       const detail = scenario === "scope-review" ? scopeChange : stallEvidence;
       if (!detail) return reply("No repeated-read stall has been observed.");
@@ -218,3 +227,5 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     }
   });
 }
+
+export default withHarnessCommands(supervisor);

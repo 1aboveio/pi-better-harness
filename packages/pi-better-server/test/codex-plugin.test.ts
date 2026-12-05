@@ -64,7 +64,8 @@ describe("Codex plugin (real codex plugin add, real codex exec, mock model)", { 
   it("installs with codex plugin add, ships its skill, and exposes the four tools", async () => {
     const host = await startHost("pl1");
     await installPlugin(host);
-    const { requests } = await execToolCall(host, "remote_ls", {});
+    const { requests, output } = await execToolCall(host, "remote_ls", {}, { PI_BETTER_SERVER_ENABLE_REMOTE: "0" });
+    assert.match(output, /pi-remote is disabled.*PI_BETTER_SERVER_ENABLE_REMOTE=1/);
     const first = requests[0]!;
     const namespace = first.tools?.find((tool) => tool.name === NAMESPACE);
     assert.deepEqual(namespace?.tools.map((tool: { name: string }) => tool.name).sort(), ["remote_detach", "remote_ls", "remote_return", "remote_steer"]);

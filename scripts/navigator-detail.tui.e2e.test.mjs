@@ -253,6 +253,26 @@ test("plain left clicks open each provider's own detail while headers, blanks an
   waitForScreen((screen) => screen.includes("subagent golden path") && screen.includes("background golden path") && /^› /m.test(screen));
   sendKey("Left");
   waitForScreen((screen) => screen.includes("subagent golden path") && screen.includes("background golden path") && screen.includes("← work navigator") && !/^› /m.test(screen));
+  // A real terminal sends one-based SGR coordinates for moves, presses and releases.
+  const layoutPointer = (label, button, event) => {
+    const y = rowY(label);
+    const line = captureScreen().split("\n")[y];
+    const x = visibleWidth(line.slice(0, line.indexOf(label))) + 1;
+    sendLiteral(`\x1b[<${button};${x};${y + 1}${event}`);
+  };
+  const styledSwitchRow = () => execFileSync("tmux", [...tmuxArgs, "capture-pane", "-t", session, "-pe"], { encoding: "utf8" })
+    .split("\n")[rowY("[Flat] / Tree")];
+  const unhighlighted = styledSwitchRow();
+  layoutPointer("[Flat] / Tree", 35, "M");
+  waitForScreen(() => styledSwitchRow() !== unhighlighted);
+  sendLiteral("\x1b[<35;1;1M"); // Move outside the entire Navigator.
+  waitForScreen(() => styledSwitchRow() === unhighlighted);
+  for (const [from, to, value] of [["[Flat] / Tree", "Flat / [Tree]", "tree"], ["Flat / [Tree]", "[Flat] / Tree", "flatten"]]) {
+    layoutPointer(from, 0, "M");
+    layoutPointer(from, 0, "m");
+    waitForScreen(screen => screen.includes(to));
+    assert.equal(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")).piBetterHarness.navigatorView, value);
+  }
   const subagentY = rowY("subagent golden path");
   const taskY = rowY("background golden path");
   const headerY = rowY("subagents");
@@ -274,7 +294,7 @@ test("plain left clicks open each provider's own detail while headers, blanks an
   sendKey("Escape");
   waitForScreen((screen) => !screen.includes("provider ") && screen.includes("← work navigator"));
 
-  // Headers, the separator blank row and the shortcut line have no click target.
+  // Headers, the blank separator and the shortcut text to the left of the switch are inert.
   for (const y of [headerY, blankY, shortcutY]) {
     click(y);
     assertNoDetail(300);

@@ -24,7 +24,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { readFile, readdir } from "node:fs/promises";
+import { setImmediate as yieldToIO } from "node:timers/promises";
 import { tmpdir } from "node:os";
+import { directStorage } from "./session-store.ts";
 import { basename, dirname, join } from "node:path";
 import { processExists } from "./spawn.ts";
 import type { LifecycleClassification } from "./lifecycle.ts";
@@ -309,6 +311,8 @@ export interface RunMeta {
 
 /** Root of the VOLATILE runtime registry, deliberately OUTSIDE any repo. */
 export function baseDir(): string {
+    const direct = directStorage.getStore();
+    if (direct) return direct;
     return join(realpathSync(tmpdir()), "pi-better-subagents");
 }
 /**
@@ -527,14 +531,15 @@ export function isPendingPark(record: Pick<ParkRecord, "phase">): boolean {
  * Runs whose park disposition can still resume. Used by cleanup protection and
  * by resume reconciliation; a consumed or cancelled park is not included.
  */
-export function listPendingParkedRuns(metas: readonly RunMeta[] = listMetas()) {
-    return listParkRecordCandidates(metas, isPendingPark);
+export function listPendingParkedRuns(metas: readonly RunMeta[] = listMetas(), purpose?: "cleanup") {
+    return listParkRecordCandidates(metas, isPendingPark, purpose);
 }
 
 /** Read live sidecars before consulting the listed disposition of a reclaimed run. */
 export function listParkRecordCandidates(
     metas: readonly RunMeta[] = listMetas(),
     include?: (record: ParkRecord) => boolean,
+    purpose?: "cleanup",
 ): Array<RunMeta & { park: ParkRecord }> {
     const runs = join(baseDir(), "runs");
     let volatileIds: Set<string> | undefined;
@@ -545,7 +550,7 @@ export function listParkRecordCandidates(
         let record = meta.park;
         if (!volatileIds || volatileIds.has(meta.id)) {
             if (!record && !existsSync(join(runs, meta.id, "park.json"))) continue;
-            record = readParkRecord(meta.id, meta);
+            record = readParkRecord(meta.id, meta) ?? (purpose === "cleanup" ? meta.park : undefined);
         }
         if (record && (!include || include(record))) parked.push({ ...meta, park: record });
     }
@@ -574,6 +579,7 @@ export async function* scanParkRecords(
             if (record && (!include || include(record))) return { meta, record };
         }));
         for (const entry of batch) if (entry) yield entry;
+        if (offset + batchSize < metas.length) await yieldToIO();
     }
 }
 

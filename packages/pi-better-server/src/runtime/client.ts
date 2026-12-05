@@ -1,15 +1,34 @@
 import { spawn } from "node:child_process";
-import { closeSync, openSync, readFileSync } from "node:fs";
-import { connect } from "node:net";
+import { closeSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { checkWindowsContents, checkWindowsFile } from "./windows-directory.ts";
+import { readFile } from "node:fs/promises";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
+import { createRequire } from "node:module";
+import { connectRuntimeSocket as connect, windowsSystemRoot } from "./windows-native.ts";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { stageRuntime } from "../startup/install.ts";
+import { stageLocalRuntime } from "../startup/stage-local.ts";
 import { inspectDaemonOwner } from "../daemon-owner.ts";
-import type { RunRemote, ServerArtifact } from "../startup/managed-types.ts";
+import { decodeServerArtifact } from "../startup/artifact.ts";
+import type { RuntimePlatform, ServerArtifact } from "../startup/managed-types.ts";
 import { runtimeRoot } from "./root.ts";
 import { socketPathFor } from "./socket.ts";
 export { WorkClient } from "./work-client.mjs";
+
+// End-to-end release support. Building an artifact for a new target does not enable it here.
+const releasedManagedPlatforms: readonly string[] = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"] satisfies RuntimePlatform[];
+
+function supportedPlatform() {
+  const platform = `${process.platform}-${process.arch}`;
+  if (!releasedManagedPlatforms.includes(platform)) {
+    const tracking = process.platform === "win32" ? " Track native Windows support at https://github.com/1aboveio/pi-better-harness/issues/917" : "";
+    throw new Error(`runtime-unavailable: this release does not support managed Subagents and Background Tasks on ${platform}. `
+      + `Use a supported host (${releasedManagedPlatforms.join(", ")}).${tracking}`);
+  }
+  return platform;
+}
 
 export interface RuntimeOptions {
   agentDir: string;
@@ -19,6 +38,63 @@ export interface RuntimeOptions {
   signal?: AbortSignal;
   onProgress?: (stage: string) => void;
   offline?: boolean;
+}
+
+function reportWindowsRuntimeRoot(root: string, preferred?: string) {
+  const fallback = preferred && preferred.toLowerCase() !== root.toLowerCase();
+  // Both standalone clients may finish the same cold start concurrently.
+  try { closeSync(openSync(join(root, fallback ? ".fallback-reported" : ".location-reported"), "wx", 0o600)); }
+  catch { return; }
+  process.stderr.write(fallback
+    ? `Pi: PI_SERVER_RUNTIME_ROOT was unavailable. Using runtime cache ${root}\n`
+    : `Pi: Using runtime cache ${root}\n`);
+}
+
+type Startup = { worker: Worker; waiters: number };
+const startupKey = Symbol.for("pi-better-runtime.foreground-starts.v1");
+const starts = (globalThis as typeof globalThis & { [startupKey]?: Map<string, Startup> })[startupKey] ??= new Map<string, Startup>();
+
+/** Both standalone packages can join the same cold start without staging an archive on Pi's event loop. */
+export async function ensureRuntimeInBackground({ agentDir, serverDir = process.env.PI_SERVER_DIR, timeoutMs, signal }:
+  Pick<RuntimeOptions, "agentDir" | "serverDir" | "timeoutMs" | "signal">): Promise<void> {
+  signal?.throwIfAborted();
+  const platform = supportedPlatform();
+  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000))
+    throw new Error("Runtime timeout must be from 1 to 120000 ms");
+  const deadline = timeoutMs === undefined ? signal : AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]);
+  const pin = await readFile(new URL(`../../artifacts/${platform}.json`, import.meta.url), { encoding: "utf8", signal: deadline });
+  deadline?.throwIfAborted();
+  const offline = process.env.PI_OFFLINE === "1";
+  const windowsEnv = process.platform === "win32" ? { SystemRoot: windowsSystemRoot(), LOCALAPPDATA: process.env.LOCALAPPDATA ?? "",
+    PI_SERVER_RUNTIME_ROOT: process.env.PI_SERVER_RUNTIME_ROOT ?? "" } : undefined;
+  const key = JSON.stringify([agentDir, pin, offline, windowsEnv]);
+  let start = starts.get(key);
+  if (!start) {
+    const worker = new Worker(new URL("./startup-worker.mjs", import.meta.url), {
+      // Windows workers have case-sensitive environment copies. Git Bash can
+      // supply SYSTEMROOT while the native DLL and tar loaders use SystemRoot.
+      ...(windowsEnv ? { env: { ...process.env, ...windowsEnv } } : {}),
+      execArgv: [], workerData: { client: import.meta.url, options: { agentDir, serverDir, offline, timeoutMs: 120000 } },
+    });
+    worker.setMaxListeners(0);
+    // All waiters can abort before the worker reports a staging error.
+    worker.on("error", () => {});
+    start = { worker, waiters: 0 };
+    starts.set(key, start);
+  }
+  start.waiters++;
+  try {
+    const [code] = await once(start.worker, "exit", { signal: deadline });
+    if (code !== 0) throw new Error(`runtime-unavailable: startup worker exited with code ${code}`);
+  } finally {
+    if (--start.waiters === 0) {
+      starts.delete(key);
+      if (deadline?.aborted) {
+        start.worker.postMessage("abort");
+        start.worker.unref();
+      }
+    }
+  }
 }
 
 /** One bounded LF-JSON exchange; importing this module never loads the Pi SDK. */
@@ -57,30 +133,22 @@ export async function runtimeStatus(socketPath: string, agentDir: string, artifa
   });
 }
 
-const runLocal: RunRemote = (command, input, timeoutMs) => new Promise((resolve, reject) => {
-  const child = spawn("/bin/sh", ["-c", command], { stdio: "pipe", timeout: timeoutMs });
-  let stdout = "", stderr = "";
-  child.stdout.on("data", chunk => { stdout += chunk; });
-  child.stderr.on("data", chunk => { stderr += chunk; });
-  child.on("error", reject);
-  child.stdin.on("error", () => undefined);
-  child.on("close", (exitCode, signal) => resolve({ stdout, stderr, exitCode, timedOut: signal === "SIGTERM" }));
-  child.stdin.end(input);
-});
-
 export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   options.signal?.throwIfAborted();
   const timeoutMs = options.timeoutMs ?? 15000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) throw new Error("Runtime timeout must be from 1 to 120000 ms");
-  const platform = `${process.platform}-${process.arch}`;
+  const platform = supportedPlatform();
   const directory = fileURLToPath(new URL("../../artifacts/", import.meta.url));
   let artifact: ServerArtifact;
   try {
     const manifest = JSON.parse(readFileSync(join(directory, `${platform}.json`), "utf8"));
-    artifact = { ...manifest, bytes: readFileSync(join(directory, `${platform}.gz`)) };
-  } catch (error) { throw new Error(`runtime-unavailable: cannot read pinned artifact for ${platform}; reinstall the standalone package. ${String(error)}`); }
-  const { decodeServerArtifact } = await import("../startup/artifact.ts");
-  decodeServerArtifact(artifact);
+    const archive = createRequire(import.meta.url).resolve(`pi-better-server/runtime-artifacts/${platform}.gz`);
+    artifact = { ...manifest, bytes: readFileSync(archive) };
+    decodeServerArtifact(artifact);
+    if (artifact.build.platform !== platform) throw new Error(`Artifact targets ${artifact.build.platform}, expected ${platform}`);
+  } catch (error) {
+    throw new Error(`runtime-unavailable: invalid managed runtime installation for ${platform}. Reinstall the task package and its pinned pi-better-server dependency together. ${String(error)}`, { cause: error });
+  }
   const root = runtimeRoot(options.agentDir, options.serverDir ?? join(options.agentDir, "server"));
   const socketPath = socketPathFor(root.serverDir);
   const query = () => runtimeStatus(socketPath, root.agentDir, artifact, Math.min(timeoutMs, 2000));
@@ -91,20 +159,29 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   const recovered = await waitForRuntimeOwner(root.serverDir, query, timeoutMs, options.signal);
   if (recovered !== undefined) return recovered;
   let runtime;
-  try { runtime = await stageRuntime({ run: runLocal, artifact, installRoot: options.installRoot ?? join(root.agentDir, "managed-runtime"), signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
-  catch (error) { throw new Error(`runtime-unavailable: ${String(error)}. Connect to the network to cache the pinned runtime, or repair the reported corrupt cache; no fallback manager was started.`); }
+  try { runtime = await stageLocalRuntime({ artifact, agentDir: root.agentDir, installRoot: options.installRoot, signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
+  catch (error) {
+    const guidance = error instanceof Error && error.message.startsWith("permission:") ? "" : " Connect to the network to cache the pinned runtime, or repair the reported corrupt cache.";
+    throw new Error(`runtime-unavailable: ${String(error)}.${guidance} No fallback manager was started.`, { cause: error });
+  }
   options.signal?.throwIfAborted();
-  const fd = openSync(join(root.serverDir, "daemon.log"), "a", 0o600);
+  const logPath = join(root.serverDir, "daemon.log");
+  if (process.platform === "win32" && lstatSync(logPath, { throwIfNoEntry: false })) checkWindowsFile(logPath);
+  const fd = openSync(logPath, "a", 0o600);
   try {
     const env = { ...process.env, PI_SERVER_DIR: root.serverDir, PI_CODING_AGENT_DIR: root.agentDir, PI_SERVER_AGENT: "pi" };
     for (const key of ["NODE_OPTIONS", "PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT"]) delete (env as NodeJS.ProcessEnv)[key];
-    const child = spawn(runtime.node, [runtime.entrypoint, "--agent", "pi"], { cwd: root.serverDir, env, detached: true, stdio: ["ignore", fd, fd] });
+    const child = spawn(runtime.node, [runtime.entrypoint, "--agent", "pi"], { cwd: root.serverDir, env, detached: true, windowsHide: true, stdio: ["ignore", fd, fd] });
     child.on("error", () => undefined); child.unref();
   } finally { closeSync(fd); }
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     options.signal?.throwIfAborted();
-    try { return await query(); }
+    try {
+      const status = await query();
+      if (process.platform === "win32") reportWindowsRuntimeRoot(runtime.installRoot, options.installRoot ?? process.env.PI_SERVER_RUNTIME_ROOT);
+      return status;
+    }
     catch (error) { if (!["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
     await delay(50, undefined, { signal: options.signal });
   }
@@ -116,6 +193,7 @@ export async function waitForRuntimeOwner(serverDir: string, query: () => Promis
   // A draining owner can outlive its listening socket. Wait for it rather than
   // treating the handoff window as failure or starting a competing writer.
   const ownerDeadline = Date.now() + timeoutMs;
+  if (process.platform === "win32") checkWindowsContents(serverDir, ["daemon-owner"]);
   let backoff = 100;
   for (;;) {
     const owner = inspectDaemonOwner(serverDir);

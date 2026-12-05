@@ -1,5 +1,5 @@
 /**
- * Real Pi TUI proof for the `/agents` skill-configuration row (#664).
+ * Real Pi TUI proof for the `/harness-settings agents` skill-configuration row (#664).
  *
  * Drives the actual extension in tmux: open an agent, choose No skill catalog,
  * reload, reopen, choose Selected skills, then restore inheritance, and read the
@@ -28,7 +28,7 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const EVIDENCE = join(ROOT, "packages/pi-better-subagents/docs/evidence/664-skill-catalog-tui");
 const hasTmux = spawnSync("tmux", ["-V"], { stdio: "ignore" }).status === 0;
 
-test("the real /agents TUI configures, persists, reloads, and restores skill exposure", { skip: !hasTmux }, async (t) => {
+test("the real /harness-settings agents TUI configures, persists, reloads, and restores skill exposure", { skip: !hasTmux }, async (t) => {
     const fixture = mkdtempSync(join(tmpdir(), "pi-agents-skills-"));
     const agentDir = join(fixture, "agent");
     let runtimeOwner;
@@ -71,7 +71,7 @@ test("the real /agents TUI configures, persists, reloads, and restores skill exp
         return screen;
     };
     const open = () => {
-        literal("/agents inspect agent.fixture"); key("Tab"); key("Enter");
+        literal("/harness-settings agents inspect agent.fixture"); key("Tab"); key("Enter");
         wait(/Agents \/ Fixture Agent/);
         wait(/> Model/);
     };

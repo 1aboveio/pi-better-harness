@@ -22,6 +22,46 @@ async function ready(client: WorkClient) {
   });
 }
 
+test("blocked upgrade polls leave the subscription queue free of history inventories", async () => {
+  const f = await fixture();
+  const { openStore } = await import(new URL("../../operation-coordinator/index.ts", import.meta.url).href);
+  const store = openStore({ path: join(f.root, "operation-coordinator.sqlite") });
+  const owner = { kind: "parent-session", sessionId: "parent", workspace: f.root };
+  try {
+    const run = join(f.root, "runs", "sa_history");
+    mkdirSync(run);
+    writeFileSync(join(run, "meta.json"), JSON.stringify({ id: "sa_history", cwd: f.root, status: "completed", startedAt: 1 }));
+    store.registerOperation({ operationId: "active", taskId: "task", launchToken: "token", owner,
+      observer: { kind: "background-tasks", version: "1" } });
+    const client = await f.client();
+    await ready(client);
+    await f.executor.livenessReasons();
+    const baseline = f.executor.metrics().inventories!;
+    for (let i = 0; i < 3; i++) {
+      const [blockers] = await Promise.all([f.executor.upgradeObligations(), client.subscribe({ cwd: f.root, sessionId: "parent" })]);
+      assert.ok(blockers.some(reason => reason.operationId === "active"));
+    }
+    assert.equal(f.executor.metrics().inventories, baseline);
+    store.recordTerminalOutcome({ operationId: "active", eventId: "done", owner, outcome: "succeeded",
+      evidence: [{ kind: "summary", ref: "result", summary: "Finished" }] });
+    assert.deepEqual(await f.executor.upgradeObligations(), []);
+    assert.ok(f.executor.metrics().inventories! > baseline, "activation still requires fresh writer coverage");
+  } finally { store.close(); await f.close(); }
+});
+
+async function postAndWaitForWorker(worker: Worker, command: object, receipt: string) {
+  const messages = on(worker, "message", { close: ["exit"], signal: AbortSignal.timeout(5000) });
+  try {
+    worker.postMessage(command);
+    for await (const [message] of messages) {
+      if (message.type === receipt) return;
+    }
+    throw new Error(`Query fixture worker exited before ${receipt}`);
+  } finally {
+    await messages.return?.();
+  }
+}
+
 test("query fixture cancellation closes live and already-ended resources without retaining the process", { timeout: 20000 }, () => {
   // The host supports Node 22; this no-isolation control uses the already
   // provisioned private Node 24, as does the managed mutation-store test.
@@ -141,7 +181,9 @@ test("a dropped same-consumer snapshot reports a gap while unrelated global comm
     write("sa_a", join(f.root, "a"), "unrelated"); await f.executor.livenessReasons();
     write("sa_b", scope.cwd, "after-unrelated"); await f.executor.livenessReasons();
     await wait(() => consumer!.snapshot?.rows[0]?.meta.name === "after-unrelated");
-    assert.equal(seen.some(value => value.resyncReason === "sequence-gap"), false);
+    assert.equal(seen.length, 1, "only the subscribed scope's change should notify the client");
+    assert.equal(seen[0].status, "ready");
+    assert.ok(!seen[0].resyncRequired);
     seen.length = 0;
     write("sa_b", scope.cwd, "gap-one"); await f.executor.livenessReasons(); await wait(() => dropped);
     write("sa_b", scope.cwd, "gap-two"); await f.executor.livenessReasons();
@@ -486,7 +528,8 @@ test("an 800 ms setup subscription cannot verify a source while fixture bootstra
     parentPort.off("message", buffer);
     for (const message of deferred) parentPort.emit("message", message);
   `)}`);
-  const f = await fixture({ timeoutMs: 800, watchdogMs: 2500, capacity: 2, workerUrl });
+  // The caller deadline is under test. Allow the cold worker to finish its first inventory.
+  const f = await fixture({ timeoutMs: 800, startupWatchdogMs: 10000, capacity: 2, workerUrl });
   try {
     const client = await f.client();
     await assert.rejects(ready(client), /runtime-timeout: caller read deadline exceeded; source was not verified/);
@@ -498,6 +541,7 @@ test("an 800 ms setup subscription cannot verify a source while fixture bootstra
     f.worker.postMessage({ type: "release-bootstrap" });
     await f.bootstrapped;
     await f.waitForSourceReady();
+    f.armWatchdog();
     await ready(client);
     assert.equal(client.snapshot?.status, "ready");
     assert.equal(f.executor.metrics().executor.callerTimeouts, 1);
@@ -508,7 +552,7 @@ test("an 800 ms setup subscription cannot verify a source while fixture bootstra
 });
 
 test("shared callers have separate deadlines and queue timeouts retain bounded admission", { timeout: 10000 }, async t => {
-  const f = await fixture({ timeoutMs: 800, watchdogMs: 2500, capacity: 2,
+  const f = await fixture({ timeoutMs: 800, startupWatchdogMs: 10000, capacity: 2,
     workerUrl: new URL("./support/cancellable-query-worker.mjs", import.meta.url) });
   let phase = "fixture-bootstrap";
   try {
@@ -516,6 +560,7 @@ test("shared callers have separate deadlines and queue timeouts retain bounded a
     await f.bootstrapped;
     phase = "verified-source-inventory";
     await f.waitForSourceReady();
+    f.armWatchdog();
     phase = "client-hello";
     const a = await f.client(), b = await f.client(), c = await f.client();
     phase = "initial-ready-subscription";
@@ -583,7 +628,7 @@ test("responsive fixture imports outlive the wedge watchdog without source readi
 });
 
 test("watchdog recovers a genuinely wedged worker while socket control stays responsive", { timeout: 10000 }, async t => {
-  const f = await fixture({ timeoutMs: 400, watchdogMs: 1200,
+  const f = await fixture({ timeoutMs: 400, watchdogMs: 1200, startupWatchdogMs: 4000,
     workerUrl: new URL("./support/cancellable-query-worker.mjs", import.meta.url) });
   try {
     // The 400 ms read deadline tests the wedge, not cold worker imports.
@@ -596,8 +641,8 @@ test("watchdog recovers a genuinely wedged worker while socket control stays res
     await f.waitForSourceReady();
     const a = await f.client(), b = await f.client(); await ready(a); await ready(b);
     const epoch = b.snapshot!.instanceId;
-    const wedged = new Promise<void>(resolve => f.worker.on("message", message => { if (message.type === "wedged") resolve(); }));
-    f.worker.postMessage({ type: "wedge" }); await wedged;
+    f.armWatchdog();
+    await postAndWaitForWorker(f.worker, { type: "wedge" }, "wedged");
     const began = performance.now();
     await assert.rejects(a.get({ limit: 1 }), /deadline exceeded/);
     const control = performance.now(); assert.equal((await b.request("ping")).ok, true);
@@ -631,21 +676,17 @@ test("cold bootstrap caller deadline does not imply a wedged read worker", { tim
   } finally { await f.close(); }
 });
 
-test("system sleep gives the worker time to resume before the watchdog fires", async () => {
-  const f = await fixture({ watchdogMs: 800, workerUrl: new URL("./support/cancellable-query-worker.mjs", import.meta.url) });
+test("system sleep gives the worker time to resume before the watchdog fires", { timeout: 10000 }, async () => {
+  const f = await fixture({ watchdogMs: 800, startupWatchdogMs: 4000,
+    workerUrl: new URL("./support/cancellable-query-worker.mjs", import.meta.url) });
   try {
     await f.bootstrapped;
+    await f.waitForSourceReady();
     const client = await f.client();
     await ready(client);
     const gate = new Int32Array(new SharedArrayBuffer(4));
-    const sleeping = new Promise<void>(resolve => {
-      const listener = (message: any) => {
-        if (message.type === "sleeping") { f.worker.off("message", listener); resolve(); }
-      };
-      f.worker.on("message", listener);
-    });
-    f.worker.postMessage({ type: "sleep", gate });
-    await sleeping;
+    f.armWatchdog();
+    await postAndWaitForWorker(f.worker, { type: "sleep", gate }, "sleeping");
     Atomics.wait(gate, 0, 0, 1100);
     // The parent resumes first, while the worker heartbeat is still stale.
     await new Promise(resolve => setTimeout(resolve, 250));
@@ -656,15 +697,16 @@ test("system sleep gives the worker time to resume before the watchdog fires", a
   } finally { await f.close(); }
 });
 
-test("repeated parent stalls grant only one grace period to the same wedged worker", async () => {
+test("repeated parent stalls grant only one grace period to the same wedged worker", { timeout: 10000 }, async () => {
   const reports: string[] = [];
-  const f = await fixture({ watchdogMs: 800, workerUrl: new URL("./support/cancellable-query-worker.mjs", import.meta.url),
+  const f = await fixture({ watchdogMs: 800, startupWatchdogMs: 4000,
+    workerUrl: new URL("./support/cancellable-query-worker.mjs", import.meta.url),
     logWatchdog: line => reports.push(line) });
   try {
     await f.bootstrapped;
-    const wedged = new Promise<void>(resolve => f.worker.on("message", message => { if (message.type === "wedged") resolve(); }));
-    f.worker.postMessage({ type: "wedge" });
-    await wedged;
+    await f.waitForSourceReady();
+    f.armWatchdog();
+    await postAndWaitForWorker(f.worker, { type: "wedge" }, "wedged");
     const gate = new Int32Array(new SharedArrayBuffer(4));
     const stall = async () => {
       Atomics.wait(gate, 0, 0, 1050);
@@ -1348,7 +1390,7 @@ test("diagnostic observation uses pushed state without initiating another invent
   } finally { await f.close(); }
 });
 
-test('Subagents and Background share one coordinator read connection in the query worker', async t => {
+test('Subagents and Background share one coordinator read connection in the query worker', { timeout: 10000 }, async t => {
   const f = await fixture();
   const { openStore } = await import(new URL('../../operation-coordinator/index.ts', import.meta.url).href);
   const store = openStore({ path: join(f.root, 'operation-coordinator.sqlite') }); store.close();

@@ -64,6 +64,40 @@ test("run_application passes literal argv without shell parsing", async (t) => {
     assert.equal((result.details as any).exitCode, 0);
 });
 
+test("confined run_application under standalone Pi uses the configured Node for literal argv", { skip: process.platform === "win32" }, async (t) => {
+    const f = fixture(t, { shell: false });
+    const node = process.execPath;
+    const pi = join(f.base, "pi");
+    writeFileSync(pi, "#!/bin/sh\nexit 42\n", { mode: 0o755 });
+    const originalOverride = process.env.PI_BETTER_SANDBOX_NODE;
+    const execPath = Object.getOwnPropertyDescriptor(process, "execPath")!;
+    const bun = Object.getOwnPropertyDescriptor(process.versions, "bun");
+    Object.defineProperty(process, "execPath", { ...execPath, value: pi });
+    Object.defineProperty(process.versions, "bun", { configurable: true, value: "standalone" });
+    t.after(() => {
+        Object.defineProperty(process, "execPath", execPath);
+        if (bun) Object.defineProperty(process.versions, "bun", bun);
+        else Reflect.deleteProperty(process.versions, "bun");
+        if (originalOverride === undefined) delete process.env.PI_BETTER_SANDBOX_NODE;
+        else process.env.PI_BETTER_SANDBOX_NODE = originalOverride;
+    });
+
+    const params = { executable: "/usr/bin/printf", args: ["%s", "$HOME with spaces"] };
+    process.env.PI_BETTER_SANDBOX_NODE = node;
+    const result = await runTool(f.tool, params);
+    assert.equal(result.content[0].text, "$HOME with spaces");
+
+    await assert.rejects(runTool(f.tool, { executable: "/usr/bin/false" }), /Command exited with code 1/);
+    await assert.rejects(runTool(f.tool, { executable: "/bin/sleep", args: ["10"], timeout: 0.2 }), /Command timed out/);
+
+    const nonExecutable = join(f.base, "node-without-execute-permission");
+    writeFileSync(nonExecutable, "", { mode: 0o644 });
+    for (const invalid of ["./node", join(f.base, "missing-node"), nonExecutable, pi]) {
+        process.env.PI_BETTER_SANDBOX_NODE = invalid;
+        await assert.rejects(runTool(f.tool, params), /PI_BETTER_SANDBOX_NODE/);
+    }
+});
+
 test("run_application runs in the tool factory working directory", async (t) => {
     const f = fixture(t, {}, false);
     const result = await runTool(f.tool, { executable: pwd });

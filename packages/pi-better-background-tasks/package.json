@@ -1,6 +1,6 @@
 {
   "name": "pi-better-background-tasks",
-  "version": "0.21.3",
+  "version": "0.21.21",
   "description": "Pi extension for durable background shell tasks, watchers, logs, and status inspection.",
   "license": "MIT",
   "type": "module",
@@ -34,7 +34,7 @@
   },
   "scripts": {
     "pretest": "node ../../scripts/sync-shared-log-utils.mjs && node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-shared-sandbox-core.mjs",
-    "prepack": "node ../../scripts/sync-shared-log-utils.mjs && node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-shared-sandbox-core.mjs && node ../../scripts/sync-runtime-client.mjs",
+    "prepack": "node ../../scripts/sync-shared-log-utils.mjs && node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-shared-sandbox-core.mjs && node ../../scripts/sync-runtime-client.mjs pi-better-background-tasks",
     "pretypecheck": "node ../../scripts/sync-shared-sandbox-core.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
@@ -50,6 +50,7 @@
     "src/**/*.ts",
     "src/shared-operation-coordinator/assignment-observation.mjs",
     "src/shared-work-client.mjs",
+    "src/shared-windows-native.mjs",
     "src/supervisor/**/*.mjs",
     "src/supervisor/**/*.js",
     "!src/**/*.test.ts",
@@ -59,6 +60,7 @@
   ],
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
   "devDependencies": {
@@ -68,6 +70,7 @@
     "vitest": "^3.0.0"
   },
   "dependencies": {
+    "pi-better-server": "0.11.12",
     "proper-lockfile": "^4.1.2"
   }
 }

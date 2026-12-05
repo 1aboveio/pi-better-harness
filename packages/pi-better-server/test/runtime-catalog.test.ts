@@ -92,12 +92,17 @@ test("real daemon catalog isolates two projects, freezes branch reads, rejects s
     const settingsPath = new URL("../../pi-better-subagents/agent-session-settings.ts", import.meta.url).href;
     const runtimePath = new URL("../../pi-better-subagents/catalog-runtime.ts", import.meta.url).href;
     const { createAgentSessionSettings } = await import(settingsPath);
-    const { loadSharedLaunchSnapshot } = await import(runtimePath);
+    const { loadSharedLaunchSnapshot, readConsoleCatalog } = await import(runtimePath);
     const branchEntries: unknown[] = [];
     const sessionSettings = createAgentSessionSettings({ appendEntry: (...entry: unknown[]) => branchEntries.push(entry) });
     sessionSettings.change("role.fixture", "model", "openai/gpt-6.1-sol");
     sessionSettings.change("role.fixture", "effort", "medium");
     noteCatalogHostContext({ cwd: projects[0], isProjectTrusted: () => true }, () => sessionSettings.snapshot());
+    const host = {cwd:projects[0],userRoot:agent};
+    const projectRoles = await readConsoleCatalog({...host,projectTrusted:true});
+    const personalRoles = await readConsoleCatalog({...host,projectTrusted:false});
+    assert.match(projectRoles.find((row: any)=>row.id === "role.fixture").instructions,/Project0 instructions/);
+    assert.match(personalRoles.find((row: any)=>row.id === "role.fixture").instructions,/Personal instructions/);
     const uiSaved = await executeAgentsCommand("inspect role.fixture", {
       cwd: projects[0], isProjectTrusted: () => true, hasUI: true, mode: "tui",
       ui: { setWidget() {}, notify() {}, custom(factory: Function) {

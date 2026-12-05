@@ -11,16 +11,13 @@
  * refused by requested and resolved identity. Descendants of an application can
  * still start a shell: this is an interface restriction, not an OS exec deny.
  */
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
-const { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } = PiCodingAgent;
+const { createBashToolDefinition, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } = PiCodingAgent;
 import { validateTimeout } from "./shared-task-exec.domain.mjs";
 export const RUN_APPLICATION_TOOL = "run_application";
 const MAX_EXECUTABLE_CHARS = 4096;
 const MAX_ARGS = 1024;
 const MAX_ARG_CHARS = 131_072;
-const UPDATE_THROTTLE_MS = 100;
 const parameters = {
     type: "object",
     additionalProperties: false,
@@ -70,116 +67,26 @@ export function createRunApplicationToolDefinition(cwd, run) {
         description: `Run one executable directly with a literal argument list. No shell parses the arguments, so pipes, redirects, globs, variables and quoting are not interpreted. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first); if truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.`,
         promptSnippet: "Run an executable directly with literal arguments (no shell parsing).",
         parameters,
-        async execute(_toolCallId, params, signal, onUpdate) {
+        async execute(id, params, signal, onUpdate, ctx) {
             const { executable, args, timeout } = validateRunApplicationParams(params);
-            const { OutputAccumulator } = await import(pathToFileURL(join(PiCodingAgent.getPackageDir(), "dist", "core", "tools", "output-accumulator.js")).href);
-            const output = new OutputAccumulator({ tempFilePrefix: "pi-run-application" });
-            let acceptingOutput = true;
-            let updateTimer;
-            let updateDirty = false;
-            let lastUpdateAt = 0;
-            const emitOutputUpdate = () => {
-                if (!onUpdate || !updateDirty)
-                    return;
-                updateDirty = false;
-                lastUpdateAt = Date.now();
-                const snapshot = output.snapshot({ persistIfTruncated: true });
-                onUpdate({
-                    content: [{ type: "text", text: snapshot.content || "" }],
-                    details: {
-                        truncation: snapshot.truncation.truncated ? snapshot.truncation : undefined,
-                        fullOutputPath: snapshot.fullOutputPath,
-                    },
-                });
-            };
-            const scheduleOutputUpdate = () => {
-                if (!onUpdate)
-                    return;
-                updateDirty = true;
-                const delay = UPDATE_THROTTLE_MS - (Date.now() - lastUpdateAt);
-                if (delay <= 0) {
-                    if (updateTimer) {
-                        clearTimeout(updateTimer);
-                        updateTimer = undefined;
-                    }
-                    emitOutputUpdate();
-                    return;
-                }
-                updateTimer ??= setTimeout(() => { updateTimer = undefined; emitOutputUpdate(); }, delay);
-            };
-            onUpdate?.({ content: [], details: undefined });
-            const handleData = (data) => {
-                if (!acceptingOutput)
-                    return;
-                output.append(data);
-                scheduleOutputUpdate();
-            };
-            let finishing;
-            const finishOutput = () => finishing ??= (async () => {
-                acceptingOutput = false;
-                output.finish();
-                if (updateTimer) {
-                    clearTimeout(updateTimer);
-                    updateTimer = undefined;
-                }
-                emitOutputUpdate();
-                const snapshot = output.snapshot({ persistIfTruncated: true });
-                await output.closeTempFile();
-                return snapshot;
-            })();
-            const formatOutput = (snapshot, emptyText = "(no output)") => {
-                const truncation = snapshot.truncation;
-                let text = snapshot.content || emptyText;
-                let details;
-                if (truncation.truncated) {
-                    details = { truncation, fullOutputPath: snapshot.fullOutputPath };
-                    const startLine = truncation.totalLines - truncation.outputLines + 1;
-                    const endLine = truncation.totalLines;
-                    if (truncation.lastLinePartial) {
-                        const lastLineSize = formatSize(output.getLastLineBytes());
-                        text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${endLine} (line is ${lastLineSize}). Full output: ${snapshot.fullOutputPath}]`;
-                    }
-                    else if (truncation.truncatedBy === "lines") {
-                        text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines}. Full output: ${snapshot.fullOutputPath}]`;
-                    }
-                    else {
-                        text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Full output: ${snapshot.fullOutputPath}]`;
-                    }
-                }
-                return { text, details };
-            };
-            const appendStatus = (text, status) => `${text ? `${text}\n\n` : ""}${status}`;
-            try {
-                let exitCode;
-                try {
-                    const result = await run({ kind: "argv", execPath: executable, execArgs: args }, cwd, { onData: handleData, signal, timeout });
-                    exitCode = result.exitCode;
-                }
-                catch (error) {
-                    const snapshot = await finishOutput();
-                    const { text } = formatOutput(snapshot, "");
-                    if (error instanceof Error && error.message === "aborted") {
-                        throw new Error(appendStatus(text, "Command aborted"));
-                    }
-                    if (error instanceof Error && error.message.startsWith("timeout:")) {
-                        const timeoutSeconds = error.message.split(":")[1];
-                        throw new Error(appendStatus(text, `Command timed out after ${timeoutSeconds} seconds`));
-                    }
-                    throw error;
-                }
-                const snapshot = await finishOutput();
-                const { text, details } = formatOutput(snapshot);
-                if (exitCode !== 0 && exitCode !== null) {
-                    throw new Error(appendStatus(text, `Command exited with code ${exitCode}`));
-                }
-                return { content: [{ type: "text", text }], details: { ...details, exitCode } };
-            }
-            finally {
-                if (updateTimer) {
-                    clearTimeout(updateTimer);
-                    updateTimer = undefined;
-                }
-            }
+            let exitCode = null;
+            // The SDK owns streaming, truncation and spill files, including in its
+            // standalone binary. The operation runs the captured argv directly.
+            const output = createBashToolDefinition(cwd, {
+                exposeSessionEnvironment: false,
+                operations: { async exec(_command, directory, options) {
+                        const result = await run({ kind: "argv", execPath: executable, execArgs: args }, directory, { onData: options.onData, signal: options.signal, timeout: options.timeout });
+                        exitCode = result.exitCode;
+                        return result;
+                    } },
+            });
+            const command = timeout === undefined ? { command: executable } : { command: executable, timeout };
+            const result = await output.execute(id, command, signal, onUpdate, ctx);
+            const text = result.content.find(block => block.type === "text")?.text ?? "(no output)";
+            // Some SDK versions return a tool error and others throw it.
+            if (exitCode !== null && exitCode !== 0)
+                throw new Error(text);
+            return { content: [{ type: "text", text }], details: { ...result.details, exitCode } };
         },
     };
 }

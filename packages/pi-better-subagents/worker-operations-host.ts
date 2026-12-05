@@ -12,6 +12,7 @@
  * Background profile. Passing a token proves only that this is the registered
  * child; it does not grant the right to launch or observe anything.
  */
+import { listenPrivateWindowsPipe } from "./shared-windows-native.mjs";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -54,6 +55,7 @@ import {
     validateJsonSchemaSupport,
     validateParkFailedParams,
     validateRequestEnvelope,
+    windowsOperationPipe,
 } from "./operation-bridge-types.ts";
 
 export interface OperationBridgeLogEvent {
@@ -173,6 +175,7 @@ export interface CreateOperationBridgeHostOptions {
     socketDir?: string;
     /** Explicit Unix socket path. Defaults to `<socketDir>/operations.sock`. */
     socketPath?: string;
+    pipeName?: string;
     maxRequestBytes?: number;
     maxResponseBytes?: number;
     requestTimeoutMs?: number;
@@ -187,7 +190,7 @@ export interface CreateOperationBridgeHostOptions {
 
 export interface OperationBridgeHost {
     readonly endpoint: string;
-    readonly transport: "unix" | "tcp";
+    readonly transport: "unix" | "tcp" | "pipe";
     readonly limits: OperationBridgeLimits;
     registerRun(registration: OperationRunRegistration): OperationRunHandle;
     /**
@@ -268,7 +271,7 @@ const UNIX_PATH_LIMIT = 100;
 export async function createOperationBridgeHost(
     options: CreateOperationBridgeHostOptions = {},
 ): Promise<OperationBridgeHost> {
-    const transport = options.transport ?? (process.platform === "win32" ? "tcp" : "unix");
+    const transport = options.pipeName ? "pipe" : options.transport ?? (process.platform === "win32" ? "tcp" : "unix");
     const limits: OperationBridgeLimits = Object.freeze({
         maxRequestBytes: positiveInteger(options.maxRequestBytes, DEFAULT_MAX_REQUEST_BYTES, "maxRequestBytes"),
         maxResponseBytes: positiveInteger(options.maxResponseBytes, DEFAULT_MAX_RESPONSE_BYTES, "maxResponseBytes"),
@@ -293,7 +296,10 @@ export async function createOperationBridgeHost(
     let ownsSocketDir = false;
     let socketPath: string | undefined;
     let endpoint: string;
-    if (transport === "unix") {
+    if (transport === "pipe") {
+        socketPath = windowsOperationPipe(options.pipeName!);
+        endpoint = `pipe://${options.pipeName}`;
+    } else if (transport === "unix") {
         if (options.socketPath) {
             socketPath = options.socketPath;
         } else if (options.socketDir) {
@@ -327,8 +333,11 @@ export async function createOperationBridgeHost(
         handleConnection(socket);
     });
 
+    let closePipe: (() => Promise<void>) | undefined;
     try {
-        await listen(server, transport, socketPath);
+        if (transport === "pipe") {
+            closePipe = listenPrivateWindowsPipe(socketPath!, socket => server.emit("connection", socket), error => server.emit("error", error));
+        } else await listen(server, transport, socketPath);
     } catch (error) {
         if (ownsSocketDir && socketDir) {
             try { rmSync(socketDir, { recursive: true, force: true }); } catch { /* best effort */ }
@@ -1106,9 +1115,10 @@ export async function createOperationBridgeHost(
             run.sockets.clear();
         }
         closePromise = new Promise<void>((resolveClose) => {
-            server.close(() => resolveClose());
+            if (closePipe) void closePipe().then(resolveClose);
+            else server.close(() => resolveClose());
         }).then(() => {
-            if (socketPath) {
+            if (transport === "unix" && socketPath) {
                 try { if (existsSync(socketPath)) unlinkSync(socketPath); } catch { /* best effort */ }
             }
             if (ownsSocketDir && socketDir) {

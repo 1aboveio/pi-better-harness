@@ -13,6 +13,7 @@ Use `pi-better-background-tasks` when a command should keep running while the fo
 Run `pi-background-runtime-status` to ensure the manifest-pinned local server and
 print its canonical agent root, build, Node version, instance and capabilities as JSON.
 This command does not create a hosted Pi session or require Harness.
+The package pins its `pi-better-server` dependency and verifies the shared runtime archive against its own manifest.
 The first use installs a verified private Node 24 and locked server dependencies.
 Set `PI_OFFLINE=1` to require the cached runtime without downloads.
 `PI_CODING_AGENT_DIR` selects the agent root; `PI_SERVER_DIR` selects the initial
@@ -39,7 +40,7 @@ The API is `runtime-client/src/runtime/client.mjs`, exporting `ensureRuntime`.
 
 When [`pi-better-sandbox`](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-sandbox#readme)
 is installed, local tasks follow the independent **Background tasks** column in
-`/sandbox`. Its Sandbox switch starts Off for fresh settings. When enabled,
+`/harness-settings sandbox`. Its Sandbox switch starts Off for fresh settings. When enabled,
 commands run under macOS Seatbelt or Linux Bubblewrap with that column's project,
 outside-project, credential-file, command and network permissions. Protected
 paths remain denied. Run applications is the master execution switch. With it
@@ -55,7 +56,7 @@ to No limit, including for legacy settings.
 
 The policy is captured once at launch. Later settings changes affect only new
 tasks. An existing process, including a watcher resumed in a later Pi session,
-keeps its launch policy. `/sandbox on|off` and `/sandbox default on|off` now
+keeps its launch policy. `/harness-settings sandbox on|off` and `/harness-settings sandbox default on|off` now
 change Main only; use the Background tasks column to change new task launches.
 Older settings migrate by copying Main's values into Background tasks once.
 
@@ -181,7 +182,7 @@ are excluded from task progress.
 
 ## Launch Policy And Diagnostics
 
-`/sandbox` has an independent **Background tasks** column. New tasks capture
+`/harness-settings sandbox` has an independent **Background tasks** column. New tasks capture
 that column at launch; subsequent changes do not alter an existing process or
 its future watch polls. Older saved settings copy Main into Background tasks
 once so the migration preserves behavior. Older sandbox publishers without the
@@ -466,6 +467,7 @@ Do not use it for short commands where the foreground session should wait for th
 |-------------|---------|
 | Pi | Required |
 | Install method | `pi install npm:pi-better-background-tasks` |
+| Managed background task execution | macOS and Linux on x64 or arm64. Windows x64 support starts with Background Tasks 0.21.16 for tasks that can run without kernel sandboxing. [Windows Server 2022 acceptance (#917)](https://github.com/1aboveio/pi-better-harness/issues/917) |
 | Development runtime | Node.js 22+ |
 
 ## Update Or Remove

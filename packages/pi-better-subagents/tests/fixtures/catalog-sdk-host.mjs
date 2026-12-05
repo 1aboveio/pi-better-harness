@@ -13,7 +13,7 @@ await resourceLoader.reload();
 const { session } = await createAgentSession({ cwd, agentDir, resourceLoader, settingsManager, sessionManager, noTools: "all" });
 await session.bindExtensions({ mode: "print" });
 const ctx = session.extensionRunner.createContext();
-const command = session.extensionRunner.getRegisteredCommands().find(command => command.name === "agents");
+const command = session.extensionRunner.getRegisteredCommands().find(command => command.name === "harness-settings");
 const base = sessionManager.appendCustomEntry("catalog-fixture-base", {});
 let frozen;
 process.send({ ready: true });
@@ -28,7 +28,7 @@ process.on("message", async request => {
             await session.extensionRunner.emit({ type: "session_tree" });
         }
         if (request.action === "revoke") settingsManager.setProjectTrusted(false);
-        await command.handler("list", ctx);
+        await command.handler("agents list", ctx);
         const remote = await openSharedCatalog(cwd, agentDir);
         try {
             const snapshot = await remote.get();

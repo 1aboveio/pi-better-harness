@@ -244,7 +244,7 @@ describe("/detach and return between a local session and a daemon", { concurrenc
     for (const line of lines) assert.match(line, /--host r9 --remote-dir '\/srv\/pi dir'/);
     const commands: string[] = [];
     let onInput: ((event: unknown, ctx: any) => any) | undefined;
-    detachExtension({ registerCommand: (name: string) => commands.push(name), on: (event: string, handler: any) => void (event === "input" && (onInput = handler)) } as never);
+    registerDetach({ registerCommand: (name: string) => commands.push(name), on: (event: string, handler: any) => void (event === "input" && (onInput = handler)) } as never);
     assert.deepEqual(commands, ["detach"]);
 
     const local = makeLocal();

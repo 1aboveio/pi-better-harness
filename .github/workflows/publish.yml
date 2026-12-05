@@ -16,10 +16,13 @@ on:
           - pi-better-server
           - pi-better-model-router
           - pi-better-harness
+      harness_docs_base:
+        description: "For a Harness documentation patch, reuse all runtime files from this published Harness version"
+        required: false
+        type: string
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: npm-publish-${{ inputs.package }}
@@ -28,15 +31,29 @@ concurrency:
 jobs:
   publish:
     name: publish ${{ inputs.package }}
-    # Same image as CI: ubuntu-26.04 fails the confinement proofs that
-    # `npm run verify` runs, so a release must not be the first to find out.
     runs-on: ubuntu-24.04
-    if: github.ref == 'refs/heads/main'
     timeout-minutes: 60
     environment: npm-publish
-
+    permissions:
+      contents: write
+      id-token: write
+      actions: read
     steps:
+      - name: Require the selected green main SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/main && "$GITHUB_REF" != "refs/tags/green/$GITHUB_SHA" ]]; then
+            echo "::error::Select main or the green tag for the release SHA."
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-green.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&status=success" |
+            jq -e '.total_count > 0' || { echo "::error::No successful green run for $GITHUB_SHA."; exit 1; }
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -56,27 +73,6 @@ jobs:
         # npm 11 defaults allow-remote=none, so allow committed lockfile URLs
         # during install while publish still targets registry.npmjs.org below.
         run: npm ci --allow-remote=all
-
-      - name: Install TUI and sandbox test dependencies
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes tmux bubblewrap
-          if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          bwrap --ro-bind / / -- /bin/true
-          npm install --global @openai/codex@0.159.2
-          test "$(codex --version)" = "codex-cli 0.159.2"
-
-      - name: Require the Linux Bubblewrap backend
-        run: node --import tsx scripts/require-sandbox-backend.mjs linux-bubblewrap
-
-      - name: Verify workspace
-        run: npm run verify
-
-      - name: Verify transcript in real Pi TUI
-        run: npm run test:tui-e2e
 
       - name: Resolve package
         id: package
@@ -105,19 +101,50 @@ jobs:
             echo "tag=$TAG"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Check published version
-        id: registry
+      - name: Read the published Server archives pinned by the client
+        if: contains(fromJSON('["pi-better-subagents","pi-better-background-tasks","pi-better-harness"]'), inputs.package)
         env:
-          PACKAGE: ${{ steps.package.outputs.name }}
-          VERSION: ${{ steps.package.outputs.version }}
+          WORKSPACE: ${{ steps.package.outputs.workspace }}
         run: |
-          if npm view "${PACKAGE}@${VERSION}" version --registry=https://registry.npmjs.org/ >/dev/null 2>&1; then
-            echo "${PACKAGE}@${VERSION} is already published; npm publish will be skipped."
-            echo "published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "${PACKAGE}@${VERSION} is not published yet."
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          version=$(node -p "require('./$WORKSPACE/package.json').dependencies['pi-better-server']")
+          package_dir=$(mktemp -d)
+          npm pack "pi-better-server@$version" --ignore-scripts --registry=https://registry.npmjs.org/ --pack-destination "$package_dir"
+          tar -xzf "$package_dir/pi-better-server-$version.tgz" -C "$package_dir"
+          echo "PI_RUNTIME_SERVER_PACKAGE_DIR=$package_dir/package" >> "$GITHUB_ENV"
+
+      - name: Use the repository homepage as the published Harness README
+        if: inputs.package == 'pi-better-harness'
+        run: cp README.md packages/pi-better-harness/README.md
+
+      - name: Prepare and verify the documentation-only Harness tarball
+        if: inputs.harness_docs_base != ''
+        env:
+          BASE: ${{ inputs.harness_docs_base }}
+          WORKSPACE: ${{ steps.package.outputs.workspace }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKSPACE" == packages/pi-better-harness && "$BASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          base_dir=$(mktemp -d)
+          candidate_dir=$(mktemp -d)
+          npm pack "pi-better-harness@$BASE" --registry=https://registry.npmjs.org/ --ignore-scripts --pack-destination "$base_dir"
+          tar -xzf "$base_dir/pi-better-harness-$BASE.tgz" -C "$base_dir"
+          diff -u <(jq -S 'del(.version, .pi.video)' "$base_dir/package/package.json") <(jq -S 'del(.version, .pi.video)' "$WORKSPACE/package.json")
+          mkdir -p "$WORKSPACE/node_modules"
+          for component in "$base_dir/package/node_modules/"*; do
+            destination="$WORKSPACE/node_modules/$(basename "$component")"
+            rm -rf "$destination"
+            cp -a "$component" "$destination"
+          done
+          node scripts/generate-harness-changelog.mjs
+          cp "$WORKSPACE/README.md" "$WORKSPACE/CHANGELOG.md" "$WORKSPACE/package.json" "$base_dir/package/"
+          archive="$candidate_dir/pi-better-harness-docs.tgz"
+          tar -tzf "$base_dir/pi-better-harness-$BASE.tgz" > "$candidate_dir/files"
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C "$base_dir" -T "$candidate_dir/files"
+          tar -xzf "$archive" -C "$candidate_dir"
+          diff -qr "$base_dir/package" "$candidate_dir/package"
+          echo "HARNESS_DOCS_TARBALL=$archive" >> "$GITHUB_ENV"
+          echo "npm_config_ignore_scripts=true" >> "$GITHUB_ENV"
 
       - name: Pack dry run
         env:
@@ -186,6 +213,11 @@ jobs:
               check_pack_file /tmp/package-pack.json node_modules/pi-ollama-cloud/index.ts
               ;;
             pi-better-server)
+              for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+                check_pack_file /tmp/package-pack.json "runtime-artifacts/$platform.gz"
+              done
+              check_pack_file /tmp/package-pack.json bin/pi-remote.mjs
+              check_pack_file /tmp/package-pack.json bin/pi-sdk-loader.mjs
               check_pack_file /tmp/package-pack.json src/index.ts
               check_pack_file /tmp/package-pack.json src/cli.ts
               check_pack_file /tmp/package-pack.json src/remote-cli.ts
@@ -207,6 +239,9 @@ jobs:
                 extensions/subagents/index.ts \
                 extensions/background-tasks/index.ts \
                 extensions/ssh/index.ts \
+                extensions/server/remote.ts \
+                extensions/server/detach.ts \
+                bin/pi-remote.mjs \
                 extensions/goal/index.ts \
                 extensions/task-context/index.ts \
                 extensions/project-context/index.ts \
@@ -219,6 +254,14 @@ jobs:
                 node_modules/pi-better-subagents/supervisor-client.mjs \
                 extensions/recap/summary.ts \
                 extensions/settings/index.ts \
+                extensions/harness-instructions/index.ts \
+                extensions/harness-instructions/AGENTS.md \
+                extensions/harness-instructions/modules/communication.md \
+                extensions/harness-instructions/modules/decisions.md \
+                extensions/harness-instructions/modules/engineering.md \
+                extensions/harness-instructions/modules/ownership.md \
+                extensions/harness-instructions/modules/verification.md \
+                extensions/harness-instructions/modules/collaboration.md \
                 extensions/execution-policy.ts \
                 node_modules/pi-better-sandbox/index.ts \
                 node_modules/pi-better-sandbox/shared-sandbox-core.ts \
@@ -301,6 +344,8 @@ jobs:
           # publish by minutes: a rerun after a slow publish must skip, not republish.
           if node scripts/npm-version-visible.mjs "$PACKAGE" "$VERSION"; then
             echo "Skipping ${PACKAGE}@${VERSION}; already published."
+          elif [[ -n "${HARNESS_DOCS_TARBALL:-}" ]]; then
+            npm publish "$HARNESS_DOCS_TARBALL" --registry=https://registry.npmjs.org/
           else
             npm publish -w "$WORKSPACE" --registry=https://registry.npmjs.org/
           fi
@@ -315,7 +360,7 @@ jobs:
         run: node scripts/npm-version-visible.mjs "$PACKAGE" "$VERSION" --wait-seconds 600
 
       - name: Verify existing package provenance
-        # Check every visible version, including one found by the second registry lookup.
+        # Check every visible version, including a version found on a rerun.
         # Attestations can become visible after the version document.
         timeout-minutes: 3
         env:

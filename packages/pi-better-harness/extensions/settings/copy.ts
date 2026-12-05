@@ -19,7 +19,8 @@ export const controlCopy = new Map<string, SettingCopy>([
     description: "Blocks recognized shell waits, such as watching CI or following logs. Pi gets a prompt to run them in the background so the session stays responsive.",
   }],
   ["dynamic-workflow", {
-    description: "Choose when Pi can plan a workflow automatically. Adaptive uses workflows for dependencies, handoffs or review. /dynamic-workflow starts one run in every mode.",
+    description: "Let Pi plan a workflow for tasks with dependencies, handoffs or review. Use /harness-settings dynamic-workflow to start one manually.",
+    values: { on: "On", off: "Off" },
   }],
   ["outcome-todo", {
     label: "Goal and Todo tools",
@@ -27,7 +28,7 @@ export const controlCopy = new Map<string, SettingCopy>([
   }],
   ["outcome-todo-ledger", {
     label: "Project work ledger",
-    description: "Lets sessions attach a saved project checklist and carry its progress across sessions. Use /ledger to list or attach a ledger.",
+    description: "Lets sessions attach a saved project checklist and carry its progress across sessions. Use /harness-settings ledger to list or attach a ledger.",
   }],
   ["outcome-todo-display", {
     label: "Goal and Todo panel",
@@ -36,11 +37,6 @@ export const controlCopy = new Map<string, SettingCopy>([
   ["navigator-sticky", {
     label: "Pin work panels",
     description: "Keeps the work panels above the editor as the conversation scrolls. Off lets them scroll with the conversation on supported Pi versions.",
-  }],
-  ["navigator-view", {
-    label: "Navigator layout",
-    description: "Tree nests tasks under their agent. Flat list groups rows by work type.",
-    values: { tree: "Tree", flatten: "Flat list" },
   }],
   ["tool-output", {
     description: "Normal shows the usual tool transcript. Compact groups completed calls and hides their details until you expand the group.",

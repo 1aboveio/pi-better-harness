@@ -1,5 +1,5 @@
 /**
- * /detach and `pi-remote return`: the two directions of moving a plain local Pi
+ * /harness-settings detach and `pi-remote return`: the two directions of moving a plain local Pi
  * session. Both are the shared `moveSession` with one end replaced by this machine
  * (LocalSource / LocalSink), preceded by a preflight that runs before anything is fenced.
  */
@@ -87,7 +87,7 @@ export interface ReturnResult extends MoveResult {
 }
 
 /**
- * The workspace is rebuilt from the bundle and needs an empty directory. /detach leaves the original
+ * The workspace is rebuilt from the bundle and needs an empty directory. /harness-settings detach leaves the original
  * workspace in place, so when it is still there the session comes back beside it instead of over it:
  * nothing in the original is touched or guessed about.
  */

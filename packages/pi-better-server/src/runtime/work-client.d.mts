@@ -1,5 +1,7 @@
 import type { WorkScope, WorkSnapshot } from "./read-model.ts";
+export function socketPathFor(serverDir: string, platform?: NodeJS.Platform): string;
 export class WorkClient {
+  lastSubscriptionTrace?: { id: string; sentAt: number; receivedAt?: number; timedOutAt?: number };
   readonly closed: boolean;
   constructor(socketPath: string | import("node:stream").Duplex, agentDir: string, requiredCapabilities?: string[]);
   snapshot?: WorkSnapshot;

@@ -52,10 +52,13 @@ for (const usePath of [false, true]) {
 }
 
 test('launcher spawn errors are reported as bootstrap failures', t => {
-  const { root } = fixture(t, '#!/bin/sh\nexit 0\n');
-  const result = spawnSync(process.execPath, [runtime, join(root, 'missing')], { encoding: 'utf8', timeout: 10000 });
+  const root = mkdtempSync(join(tmpdir(), 'child-runtime-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const missing = join(root, 'missing pi');
+  const result = spawnSync(process.execPath, [runtime, missing], { encoding: 'utf8', timeout: 10000 });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Subagent bootstrap failed:.*ENOENT/);
+  assert.ok(result.stderr.includes(missing), result.stderr);
 });
 
 test('preflight module import failure prevents the selected launcher from starting', t => {

@@ -7,6 +7,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { test } from "node:test";
 import { createServerArtifact, ownPackageDir, readStagedRuntime } from "../src/startup/artifact.ts";
 import { digest } from "../scripts/private-runtime/format.ts";
+import { stageLocalRuntime } from "../src/startup/stage-local.ts";
 import { stageRuntime } from "../src/startup/install.ts";
 import type { RunRemote, RuntimePlatform } from "../src/startup/managed-types.ts";
 import { privateRuntimeNode } from "./private-runtime-node.ts";
@@ -350,6 +351,27 @@ for (const state of ["missing", "directory", "not-executable"] as const) {
   });
 }
 
+test("interrupted verification of a published runtime leaves the build available offline", async t => {
+  const setup = await cachedFixture(t);
+  const work = setup.work("interrupted-reader");
+  const hook = join(work, "interrupt-verification.mjs");
+  writeFileSync(hook, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const read = fs.readFileSync;
+fs.readFileSync = function(path, ...args) {
+  if (path === ${JSON.stringify(join(setup.runtime.root, "integrity.json"))}) process.exit(37);
+  return read.call(this, path, ...args);
+};
+syncBuiltinESMExports();`);
+  const result = await execute(join(work, "node/bin/node"), ["--import", hook, join(work, "installer.ts"),
+    work, setup.root, setup.artifact.sha256, "reuse-only", setup.artifact.build.contentId], { HOME: setup.home, PATH: process.env.PATH });
+  assert.equal(result.exitCode, 37, result.stderr);
+  assert.deepEqual(readdirSync(join(setup.root, "locks")), []);
+  const retry = await setup.install(setup.work("next-reader"), undefined, "reuse-only");
+  assert.equal(retry.exitCode, 0, retry.stderr);
+  assert.deepEqual(JSON.parse(retry.stdout), setup.runtime);
+});
+
 test("cached stageRuntime waits on the existing build lock and cancellation keeps its owner intact", { timeout: 15_000 }, async t => {
   const setup = await cachedFixture(t);
   const lock = join(setup.root, "locks", setup.artifact.build.contentId); mkdirSync(lock);
@@ -379,6 +401,30 @@ for (const state of ["absent", "dangling-symlink"] as const) {
     assert.deepEqual(readdirSync(join(setup.root, "locks")), []);
   });
 }
+
+test("local staging verifies the cached release without a shell or download", async t => {
+  const setup = await cachedFixture(t);
+  const options = { artifact: setup.artifact, installRoot: setup.root, offline: true };
+  assert.deepEqual(await stageLocalRuntime(options), setup.runtime);
+  const lock = join(setup.root, "locks", setup.artifact.build.contentId);
+  mkdirSync(lock);
+  const controller = new AbortController();
+  const pending = stageLocalRuntime({ ...options, signal: controller.signal, onProgress(stage) {
+    if (stage === "verifying") setTimeout(() => controller.abort(), 250);
+  } });
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.ok(existsSync(lock));
+  assert.deepEqual(readdirSync(setup.root).filter(name => name.startsWith(".stage-")), []);
+  rmSync(lock, { recursive: true });
+  const empty = join(setup.home, "separate cache");
+  await assert.rejects(stageLocalRuntime({ ...options, installRoot: empty }), /Offline cache miss/);
+  symlinkSync(setup.root, join(setup.home, "linked"));
+  await assert.rejects(stageLocalRuntime({ ...options, installRoot: join(setup.home, "linked", "new") }), /unsafe directory/);
+  assert.equal(existsSync(join(setup.root, "new")), false);
+  chmodSync(setup.runtime.node, 0o600);
+  writeFileSync(setup.runtime.node, "corrupt executable");
+  await assert.rejects(stageLocalRuntime(options), /Node executable integrity mismatch/);
+});
 
 test("first install and same-build connectors publish once, isolate imports, and reject corrupted cache", async (t) => {
   const setup = fixture(t);

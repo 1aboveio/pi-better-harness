@@ -28,7 +28,7 @@ function skillFile(t, name) {
 }
 
 function pickerOpen(page) {
-    return /Apply selection|0 checked applies No skill catalog/.test(stripAnsi(page.render(160).join("\n")));
+    return /Apply selection|Applying an empty selection loads no skills/.test(stripAnsi(page.render(160).join("\n")));
 }
 
 function selectEntry(page, text) {
@@ -139,7 +139,7 @@ test("an explicit session empty draft is an error, not none or discovery", t => 
     writeFileSync(join(roles, "role.empty.md"), "---\nschema: pi-agent/v1\nkind: role\nid: role.empty\nname: Empty\n---\nInspect empty defaults.\n");
     const snapshot = loadCatalog({ cwd: root, userRoot: join(root, "user"), bundledRoot: roles, projectTrusted: true });
     const view = presentCatalogEntry(snapshot, "role.empty", undefined, () => ({
-        value: [], source: "session", error: "Selected skills has no paths. Add at least one skill path or choose No skill catalog.",
+        value: [], source: "session", error: "Selected skills has no paths. Add at least one skill path or choose Load no skills.",
     }));
     assert.equal(view.skills.effective.mode, "error");
     assert.equal(view.skills.effective.source, "session");

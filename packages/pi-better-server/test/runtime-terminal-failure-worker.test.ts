@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync, existsSync, truncateSync } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -69,7 +69,8 @@ test("large cold log folding stays off the socket thread and drains overflow wit
     await client.request("runtime_get_snapshot", { scope: { cwd } });
     for (const id of ids) {
       mkdirSync(runDir(id), { recursive: true });
-      if (id === ids[0]) { writeFileSync(logPathFor(id), Buffer.alloc(128 * 1024 * 1024, 120)); appendFileSync(logPathFor(id), "\n{malformed\n"); }
+      // Publish the cold log last so the probe can overlap its scan on fast machines.
+      if (id === ids.at(-1)) { writeFileSync(logPathFor(id), Buffer.alloc(128 * 1024 * 1024, 120)); appendFileSync(logPathFor(id), "\n{malformed\n"); }
       else writeFileSync(logPathFor(id), "{malformed\n");
       writeMeta({ id, sessionId: id, status: "lost", cwd, startedAt: Date.now() - 120000, endedAt: Date.now() - 60000,
         lostCallbackSentAt: Date.now() - 60000, callback: true, pid: 0, spawnPid: 0, promptPreview: "fixture", logPath: logPathFor(id),
@@ -115,4 +116,51 @@ test("replacement manager revokes queued mechanical folds and close releases the
     await second.foldTerminalFailures([id]);
     assert.ok(existsSync(failurePath(id)), "current journal owner can fold the retained obligation");
   } finally { await first.close(); await second?.close(); }
+});
+
+test("a stalled failure worker can be replaced by the same journal owner", { timeout: 30000 }, async (t) => {
+  if (Number(process.versions.node.split(".")[0]) < 24) {
+    const executable = process.env.PI_TEST_PRIVATE_RUNTIME_NODE;
+    assert.ok(executable, "managed runtime tests require the pinned Node 24 executable");
+    execFileSync(executable, ["--import", "tsx", "--import", fileURLToPath(new URL("../../../scripts/isolate-registry.mjs", import.meta.url)), "--test", "--test-name-pattern=a stalled failure worker", fileURLToPath(import.meta.url)], { timeout: 20000, env: process.env });
+    return;
+  }
+  const { createSubagentLaunch } = await import("../src/runtime/subagent-launch.ts");
+  const root = process.env.PI_CODING_AGENT_DIR!, id = "fold_retry";
+  mkdirSync(root, { recursive: true });
+  const windowMs = 40;
+  const host = await createSubagentLaunch(root, "same-owner", {}, windowMs);
+  try {
+    mkdirSync(runDir(id), { recursive: true });
+    writeFileSync(logPathFor(id), "");
+    truncateSync(logPathFor(id), 128 * 1024 * 1024);
+    appendFileSync(logPathFor(id), "\n{malformed\n");
+    writeMeta({ id, sessionId: id, status: "failed", cwd: root, pid: 0, spawnPid: 0,
+      startedAt: 1, endedAt: 2, callback: false, promptPreview: "fixture", logPath: logPathFor(id),
+      management: { root, instance: "same-owner", epoch: host.status().runtimeEpoch } });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const first = assert.rejects(host.foldTerminalFailures([id]), /failure-fold-verification-deadline/);
+    // Advance the owner's deadline before the new thread can acknowledge its first batch.
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(host.status().failureFold.inFlight, true);
+    t.mock.timers.tick(windowMs);
+    await first;
+    const retry = host.foldTerminalFailures([id]);
+    const fold = () => host.lifecycleReasons().find((reason: any) => reason.kind === "failure-fold");
+    const waitFor = async (predicate: () => boolean) => {
+      const until = Date.now() + 10000;
+      while (!predicate()) {
+        assert.ok(Date.now() < until, "no progress from the replacement worker");
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+    };
+    await waitFor(() => Boolean(fold()));
+    const started = fold().lastProgressAt;
+    t.mock.timers.tick(windowMs - 1);
+    await waitFor(() => Boolean(fold() && fold().lastProgressAt > started));
+    // The cold scan outlives its initial deadline, but a verified advance renewed it.
+    t.mock.timers.tick(2);
+    await retry;
+    assert.ok(pendingFailureAttention(readRunFailures(id), Date.now(), { terminal: true }));
+  } finally { t.mock.timers.reset(); await host.close(); }
 });

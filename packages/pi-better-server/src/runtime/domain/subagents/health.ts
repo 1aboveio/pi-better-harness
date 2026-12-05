@@ -1,3 +1,4 @@
+import { windowsProcessStart } from "./shared-windows-native.mjs";
 /**
  * Subagent health reconciliation (issue #63) — durable supervision statuses.
  *
@@ -319,8 +320,9 @@ export type {
 
 export const realProcessProbe: ProcessProbe = {
     pidExists: (pid) => processExists(pid),
-    startToken: (pid) => linuxStartToken(pid) ?? psStartToken(pid),
+    startToken: (pid) => process.platform === "win32" ? windowsProcessStart(pid) : linuxStartToken(pid) ?? psStartToken(pid),
     groupId: (pid) => {
+        if (process.platform === "win32") return undefined;
         try {
             if (typeof process.getpgid === "function") return process.getpgid(pid);
         } catch {
