@@ -1,10 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createEventBus, type AgentSession, type EventBus, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 
+type ActivityItem = { active: boolean; id?: string; details?: Record<string, unknown> };
+
 interface ActivityProvider {
   id: string;
   scope?: "session";
-  getActivity(ctx: ExtensionContext): { items: Array<{ active: boolean }> } | Promise<{ items: Array<{ active: boolean }> }>;
+  getActivity(ctx: ExtensionContext): { items: ActivityItem[] } | Promise<{ items: ActivityItem[] }>;
   onActivityChanged?(notify: () => void): () => void;
 }
 
@@ -75,6 +77,7 @@ export class SessionActivity {
   private refreshing: Promise<void> | undefined;
   private disposed = false;
   private active = false;
+  private activeBackground: ActivityItem[] | undefined;
   private unobservable = false;
   private legacySubagentsLogged = false;
   private readonly log: (message: string) => void;
@@ -146,6 +149,13 @@ export class SessionActivity {
   }
 
   get busy(): boolean { return this.unobservable || this.active || this.pendingHandlers > 0; }
+  busyForUpgrade(runners: ReadonlyMap<string, string>): boolean {
+    if (this.unobservable || this.pendingHandlers > 0) return true;
+    if (!this.active) return false;
+    return !this.activeBackground?.every(item => item.details?.durable === true
+      && typeof item.details.operationId === "string" && typeof item.id === "string"
+      && runners.get(item.details.operationId) === item.id);
+  }
   get checking(): boolean { return this.refreshing !== undefined; }
 
   /** After shutdown, before any new factories run; the host admission guard has already proved idleness. */
@@ -159,6 +169,7 @@ export class SessionActivity {
     this.providers.clear();
     this.providerRecords.clear();
     this.active = false;
+    this.activeBackground = undefined;
     this.revision++;
   }
 
@@ -194,31 +205,39 @@ export class SessionActivity {
       do {
         observed = this.revision;
         let active = false;
+        let background: ActivityItem[] | undefined;
+        let otherActivity = false;
         try {
           const ctx = this.session!.extensionRunner.createContext();
           this.providerRecords.delete('@context');
           for (const provider of this.providers.values()) {
             try {
               const snapshot = await provider.getActivity(ctx);
-              const busy = snapshot.items.some((item) => item.active);
+              const activeItems = provider.id === "background-tasks" ? snapshot.items.filter(item => item.active) : undefined;
+              const busy = activeItems ? activeItems.length > 0 : snapshot.items.some(item => item.active);
+              if (busy && activeItems) background = activeItems;
+              else otherActivity ||= busy;
               if (busy && !this.providerRecords.has(provider.id)) this.providerRecords.set(provider.id, { lastProgressAt: Date.now(), state: 'active' });
               if (!busy) this.providerRecords.delete(provider.id);
               active ||= busy;
             } catch (error) {
               // An unavailable owned-work observation cannot establish that work finished.
               active = true;
+              otherActivity = true;
               if (!this.providerRecords.has(provider.id)) this.providerRecords.set(provider.id, { lastProgressAt: Date.now(), state: 'observation-unavailable' });
               this.log(`session activity provider ${provider.id} failed: ${String(error)}`);
             }
           }
         } catch (error) {
           active = true;
+          otherActivity = true;
           if (!this.providerRecords.has('@context')) this.providerRecords.set('@context', { lastProgressAt: Date.now(), state: 'context-observation-unavailable' });
           this.log(`session activity observation failed: ${String(error)}`);
         }
         if (this.disposed) return;
         const wasBusy = this.busy;
         this.active = active;
+        this.activeBackground = otherActivity ? undefined : background;
         if (this.busy !== wasBusy) this.changed();
       } while (observed !== this.revision);
     });

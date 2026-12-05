@@ -280,7 +280,8 @@ export class HostMaintenance {
     return () => { if (!released) { released = true; this.operations--; finishRecord(); } };
   }
 
-  async withIdleSessions<T>(purpose: MaintenancePurpose, run: (sessions: HostedSession[], lease: IdleSessionsLease) => Promise<T>): Promise<T> {
+  async withIdleSessions<T>(purpose: MaintenancePurpose, run: (sessions: HostedSession[], lease: IdleSessionsLease) => Promise<T>,
+    backgroundHandoff?: () => ReadonlyMap<string, string>): Promise<T> {
     this.assertAdmission();
     if (this.operations || this.registry.hasPendingOperations) throw new MaintenanceBusyError("operations", "Remote session operations are already in progress");
     const sessions = this.registry.list().filter(item => item.live).map(item => this.registry.get(item.sessionId)!);
@@ -296,7 +297,9 @@ export class HostMaintenance {
         if (hosted.needsInput.length) throw new MaintenanceBusyError("dialog", "Wait for remote dialogs to finish before reloading or upgrading");
         if (hosted.activityChecking) throw new MaintenanceBusyError("activity", "Wait for remote activity observation to finish before reloading or upgrading");
         // Reload continues to allow passive snapshots. Upgrade must also wait for their auth/read awaits.
-        if (warming !== "idle" || hosted.executionActive || (purpose === "upgrade" && hosted.operationsActive) || hostedSdkCalls(hosted.session) || hosted.session.pendingMessageCount || !hosted.session.isIdle) {
+        const executionActive = purpose === "upgrade" && backgroundHandoff
+          ? hosted.executionActiveForUpgrade(backgroundHandoff()) : hosted.executionActive;
+        if (warming !== "idle" || executionActive || (purpose === "upgrade" && hosted.operationsActive) || hostedSdkCalls(hosted.session) || hosted.session.pendingMessageCount || !hosted.session.isIdle) {
           throw new MaintenanceBusyError("work", "Wait for remote model, tool, bash, compaction, background work and dialogs to finish before reloading or upgrading");
         }
       }

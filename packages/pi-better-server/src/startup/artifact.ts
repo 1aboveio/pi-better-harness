@@ -38,6 +38,7 @@ export function createServerArtifact(options: { platform: RuntimePlatform; packa
   const identity = {
     format: 1 as const, sourceDigest: digest(stable(files)), piSdkVersion: lock.packages[""].dependencies["@earendil-works/pi-coding-agent"],
     nodeVersion: PINNED_NODE_VERSION, platform: options.platform, dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
+    backgroundResultRecovery: 1 as const,
   };
   const build: ServerBuild = { ...identity, contentId: digest(stable(identity)) };
   const payload = { format: 1 as const, build, files };

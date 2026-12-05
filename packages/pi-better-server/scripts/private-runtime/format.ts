@@ -53,6 +53,7 @@ export function validateBuild(value: any): ServerBuild {
   if (!value || value.format !== 1 || !Object.hasOwn(NODE_DISTRIBUTIONS, value.platform) || value.nodeVersion !== PINNED_NODE_VERSION
     || !/^\d+\.\d+\.\d+$/.test(value.piSdkVersion) || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(value.serverVersion)
     || !Number.isSafeInteger(value.protocolVersion) || value.protocolVersion < 1
+    || (value.backgroundResultRecovery !== undefined && value.backgroundResultRecovery !== 1)
     || ![value.contentId, value.sourceDigest, value.dependencyLockDigest].every((v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v))) throw new Error("Artifact: invalid build metadata or unsupported platform");
   const { contentId, ...identity } = value;
   if (digest(stable(identity)) !== contentId) throw new Error("Artifact: content identity mismatch");

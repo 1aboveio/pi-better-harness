@@ -233,8 +233,8 @@ export class WorkQueryExecutor {
 
   async snapshot(scope: Record<string, unknown>): Promise<any> { return JSON.parse((await this.request(0, {type:"runtime_get_snapshot",scope})).json); }
 
-  async upgradeObligations(): Promise<any[]> {
-    return JSON.parse((await this.request(0, { type: "runtime_get_upgrade_obligations" })).json);
+  async upgradeObligations(verifyBackgroundRunners = false): Promise<any[]> {
+    return JSON.parse((await this.request(0, { type: "runtime_get_upgrade_obligations", verifyBackgroundRunners })).json);
   }
   async livenessReasons(): Promise<any[]> {
     const result = await this.request(0, { type: "runtime_get_liveness" });
