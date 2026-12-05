@@ -57,7 +57,8 @@ export async function consoleDaemon(dir,args) {
     return {status:error.name === "HandshakeError" ? "Incompatible" : "Unreachable",reason:error.message,dir,serverDir,observedAt:new Date().toISOString()};
   }
   const observedAt = new Date().toISOString();
-  const timer = setTimeout(() => client.close(),5000);
+  const timeout = args.action === "supervisor_reviews" && args.op === "confirm" ? 16_000 : 5000;
+  const timer = setTimeout(() => client.close(),timeout);
   const call = async (type,fields) => (await client.call({type,...fields})).data;
   try {
     if (args.action === "supervisor_reviews") {

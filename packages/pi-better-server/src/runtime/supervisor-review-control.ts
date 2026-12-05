@@ -54,11 +54,12 @@ function rating<T extends string>(value: unknown, options: readonly T[], field: 
 }
 
 /** The agent-directory Console owns human decisions; recipients are always resolved from SQLite. */
-export function supervisorReviewControl(reviews: Reviews, sources: ReviewSources) {
+export function supervisorReviewControl(reviews: Reviews, sources: ReviewSources, confirmed?: (record: SupervisorReviewRecord) => void) {
   return {
     event(sessionId: string) { return sources.event(sessionId)?.display; },
     async handle(command: Record<string, unknown>) {
       const op = command.op;
+      if (op === "event") return sources.event(text(command.sessionId, "sessionId"))?.display ?? null;
       if (op === "pending") return { pendingCount: reviews.countPending() };
       if (op === "list") {
         const before = command.cursor === undefined ? undefined : integer(command.cursor, "cursor");
@@ -95,7 +96,9 @@ export function supervisorReviewControl(reviews: Reviews, sources: ReviewSources
       // require the trusted producer's current scope and candidate observation.
       const current = row.decision === "confirmed" ? row : await sources.current(row);
       if (!current) throw new Error("Supervisor cannot verify the current Outcome and candidate. Try again when evidence is available.");
-      return detail(reviews.decide(ref, { action: "confirm", expectedReviewRevision, expectedEvidenceRevision, current, approvedText }));
+      const updated = reviews.decide(ref, { action: "confirm", expectedReviewRevision, expectedEvidenceRevision, current, approvedText });
+      if (updated.decision === "confirmed") confirmed?.(updated);
+      return detail(updated);
     },
   };
 }

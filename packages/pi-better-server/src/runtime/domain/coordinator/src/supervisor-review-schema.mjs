@@ -1,4 +1,8 @@
 // Generated canonical coordinator. Do not edit directly.
+export const SUPERVISOR_RECIPIENT_INDEX = `CREATE INDEX IF NOT EXISTS supervisor_recipient ON supervisor_reviews(
+    json_extract(owner_json, '$.workspace'), json_extract(owner_json, '$.sessionId'), seq)
+    WHERE decision = 'confirmed' AND json_extract(owner_json, '$.kind') = 'parent-session'
+    AND json_extract(owner_json, '$.assignmentId') IS NULL`;
 export const SUPERVISOR_REVIEW_DDL = [
     `CREATE TABLE IF NOT EXISTS supervisor_reviews (
         seq INTEGER PRIMARY KEY,
@@ -28,6 +32,7 @@ export const SUPERVISOR_REVIEW_DDL = [
     `CREATE INDEX IF NOT EXISTS supervisor_pending_owner ON supervisor_reviews(owner_json, seq) WHERE decision = 'pending'`,
     `CREATE INDEX IF NOT EXISTS supervisor_pending ON supervisor_reviews(seq) WHERE decision = 'pending'`,
     `CREATE INDEX IF NOT EXISTS supervisor_history_owner ON supervisor_reviews(owner_json, seq)`,
+    SUPERVISOR_RECIPIENT_INDEX,
     `CREATE TABLE IF NOT EXISTS supervisor_review_deliveries (
         review_seq INTEGER PRIMARY KEY REFERENCES supervisor_reviews(seq),
         delivery_id TEXT NOT NULL UNIQUE,

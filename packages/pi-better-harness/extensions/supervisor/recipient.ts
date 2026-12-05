@@ -124,7 +124,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
     const current = () => ctx === active && connection === client ? active : undefined;
     const idle = () => current() && active.isIdle();
     const request = async (action: string, fields: Record<string, unknown>) => {
-      const timeout = setTimeout(() => client.close(), 5000);
+      const timeout = setTimeout(() => client.close(), action === "check" || action === "claim" ? 16_000 : 5000);
       timeout.unref();
       try { return (await client.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action, ...fields })).data; }
       finally { clearTimeout(timeout); }
@@ -209,18 +209,19 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
   });
 }
 
-const directoryWatches = new Map<string, { handle: FSWatcher; listeners: Set<(filename: string | null) => void> }>();
+const directoryWatches = new Map<string, { handle: FSWatcher; byName: Map<string, Set<() => void>> }>();
 
-/** Share filesystem notification sources across hosted sessions in this process. */
+/** Route ordinary filesystem events to the name's listeners, even when many sessions share the directory. */
 function observeNames(directory: string, names: readonly string[], changed: () => void) {
   let source = directoryWatches.get(directory);
   if (!source) {
     try {
-      const listeners = new Set<(filename: string | null) => void>();
+      const byName = new Map<string, Set<() => void>>();
       const handle = watch(directory, { persistent: false }, (_event, filename) => {
-        for (const listener of listeners) listener(filename);
+        const listeners = filename === null ? new Set([...byName.values()].flatMap(group => [...group])) : byName.get(filename);
+        for (const listener of listeners ?? []) listener();
       });
-      source = { handle, listeners };
+      source = { handle, byName };
       const subscribed = source;
       handle.on("error", () => {
         handle.close();
@@ -230,13 +231,18 @@ function observeNames(directory: string, names: readonly string[], changed: () =
     } catch { return; }
   }
   const observed = source;
-  const listener = (filename: string | null) => {
-    if (filename === null || names.includes(filename)) changed();
-  };
-  observed.listeners.add(listener);
+  for (const name of names) {
+    const listeners = observed.byName.get(name) ?? new Set();
+    listeners.add(changed);
+    observed.byName.set(name, listeners);
+  }
   return () => {
-    observed.listeners.delete(listener);
-    if (observed.listeners.size) return;
+    for (const name of names) {
+      const listeners = observed.byName.get(name);
+      listeners?.delete(changed);
+      if (!listeners?.size) observed.byName.delete(name);
+    }
+    if (observed.byName.size) return;
     observed.handle.close();
     if (directoryWatches.get(directory) === observed) directoryWatches.delete(directory);
   };

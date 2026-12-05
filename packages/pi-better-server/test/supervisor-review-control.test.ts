@@ -30,12 +30,12 @@ test("Console operations use trusted review ownership and independently persist 
   const read = { reviewId: record.id };
   const decision = { ...read, expectedRevision: record.revision, evidenceRevision: record.evidenceRevision };
   const listed = await control.handle({ op: "list" });
-  assert.ok("pendingCount" in listed);
+  assert.ok(listed && "pendingCount" in listed);
   assert.equal(listed.pendingCount, 1);
   const opened = await control.handle({ op: "open", ...read });
-  assert.ok("readAt" in opened && opened.readAt !== null);
+  assert.ok(opened && "readAt" in opened && opened.readAt !== null);
   const rated = await control.handle({ op: "rate", ...read, timing: "too_late" });
-  assert.ok("timing" in rated);
+  assert.ok(rated && "timing" in rated);
   assert.equal(rated.timing, "too_late");
   assert.equal(rated.advice, null);
   assert.deepEqual(reviews.listPendingDeliveries(), []);
@@ -44,7 +44,7 @@ test("Console operations use trusted review ownership and independently persist 
   current = record;
   const edited = { op: "confirm", ...decision, editedText: "  Compare the first failing steps.\n", owner: { ...owner, sessionId: "wrong-session" } };
   const confirmed = await control.handle(edited);
-  assert.ok("approvedText" in confirmed);
+  assert.ok(confirmed && "approvedText" in confirmed);
   assert.equal(confirmed.approvedText, edited.editedText);
   assert.equal(confirmed.draft, draft.originalText);
   assert.equal(confirmed.delivery, "pending");
@@ -60,13 +60,13 @@ test("Console operations use trusted review ownership and independently persist 
   const stale = reviews.recordReview({ ...draft, evidence: { ...evidence, revision: "queue-evidence-c" } }).record;
   assert.ok(current);
   const refreshed = await control.handle({ op: "confirm", reviewId: stale.id, expectedRevision: stale.revision, evidenceRevision: stale.evidenceRevision });
-  assert.ok("decision" in refreshed);
+  assert.ok(refreshed && "decision" in refreshed);
   assert.equal(refreshed.decision, "stale");
   assert.equal(reviews.listPendingDeliveries().length, 1);
 
   await assert.rejects(control.handle({ ...event, eventId: "forged-event", op: "missed" }), /observed event changed/);
   const missed = await control.handle({ ...event, op: "missed" });
-  assert.ok("kind" in missed);
+  assert.ok(missed && "kind" in missed);
   assert.equal(missed.kind, "missed-trigger");
   assert.deepEqual(await control.handle({ ...event, op: "missed" }), missed);
 });

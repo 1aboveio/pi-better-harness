@@ -13,6 +13,9 @@ import { OUTCOME_ENTRY } from "../extensions/task-context/outcome-state.ts";
 import { registerSupervisorRecipient } from "../extensions/supervisor/recipient.ts";
 import { openStore } from "../../operation-coordinator/src/store.ts";
 import { DaemonClient } from "../../pi-better-server/src/client.ts";
+import { startDaemon } from "../../pi-better-server/src/server.ts";
+import { waitFor } from "../../pi-better-server/test/helpers.ts";
+import { startPromptWeb } from "../lib/prompt-web.mjs";
 import { CatalogAdmission } from "../../pi-better-server/src/runtime/catalog-admission.ts";
 import { socketPathFor } from "../../pi-better-server/src/runtime/socket.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SupervisorRecipientRuntime } from "../../pi-better-server/src/runtime/supervisor-recipient.ts";
@@ -171,6 +174,79 @@ for (const mode of ["tui", "rpc"]) {
     assert.deepEqual(owner.errors, []);
   });
 }
+
+test("the real daemon queues Console confirmations and delivers after restart to the recorded session only", { timeout: 20_000 }, async t => {
+  const root = realpathSync(mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", "pbh-review-")));
+  const serverDir = join(root, "server");
+  const old = { agent: process.env.PI_CODING_AGENT_DIR, dir: process.env.PI_SERVER_DIR, web: process.env.PI_HARNESS_WEB_UI };
+  Object.assign(process.env, { PI_CODING_AGENT_DIR: root, PI_SERVER_DIR: serverDir, PI_HARNESS_WEB_UI: "1" });
+  let daemon, web, db;
+  t.after(async () => {
+    web?.close();
+    db?.close();
+    await daemon?.stop();
+    for (const [name, value] of [["PI_CODING_AGENT_DIR", old.agent], ["PI_SERVER_DIR", old.dir], ["PI_HARNESS_WEB_UI", old.web]]) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+  const owner = await fixture(t, { workspace: root });
+  const sibling = await fixture(t, { workspace: root });
+  const ownerFile = owner.manager.getSessionFile();
+  const siblingFile = sibling.manager.getSessionFile();
+  const recipient = { kind: "parent-session", ...owner.delivery.owner };
+  let superseded = false;
+  const options = { serverDir, supervisorReviewSources: {
+    current: review => ({ outcomeRevision: owner.delivery.outcomeId, evidenceRevision: superseded ? "superseded" : review.evidenceRevision }),
+    event: () => undefined,
+  } };
+  daemon = await startDaemon(options);
+  writeFileSync(join(root, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: root, serverDir }));
+  writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["delivery-drift"] } } }));
+  web = await startPromptWeb(root);
+  const origin = new URL(web.url).origin;
+  const api = async (op, fields) => {
+    const response = await fetch(new URL("/api", origin), { method: "POST", headers: { origin,
+      authorization: `Bearer ${web.token}`, "content-type": "application/json" }, body: JSON.stringify({ action: "supervisor_reviews", op, ...fields }) });
+    const body = await response.json();
+    assert.ok(response.ok, body.error);
+    return body.result;
+  };
+  db = openStore({ path: join(root, "operation-coordinator.sqlite") });
+  const journal = db.supervisorReviews();
+  const record = n => journal.recordReview({ owner: recipient, scenario: "delivery-drift", subject: `example/repo#${n}`,
+    outcomeRevision: owner.delivery.outcomeId, reason: "Repeated queue failures", originalText: `Original steering ${n}.`,
+    evidence: { revision: `observed-${n}`, capturedAt: Date.now(), summary: "Two failed checks.", links: [] },
+    verification: "Compare the failed job." }).record;
+  const reviewRequest = row => ({ id: row.id, expectedRevision: row.revision, evidenceRevision: row.evidenceRevision });
+  const dismissed = record(1), original = record(2), edited = record(3), stale = record(4);
+  const approved = "  Compare the first failed steps.\n";
+  await api("open", { id: dismissed.id });
+  await api("rate", { id: dismissed.id, advice: "reject" });
+  await api("dismiss", reviewRequest(dismissed));
+  assert.equal(journal.listPendingDeliveries().length, 0);
+  assert.equal((await api("confirm", reviewRequest(original))).delivery, "pending");
+  const editRequest = { ...reviewRequest(edited), editedText: approved };
+  const [first, replay] = await Promise.all([api("confirm", editRequest), api("confirm", editRequest)]);
+  assert.equal(first.approvedText, approved);
+  assert.equal(replay.draft, edited.originalText);
+  superseded = true;
+  assert.equal((await api("confirm", reviewRequest(stale))).decision, "stale");
+  superseded = false;
+  assert.deepEqual(journal.listPendingDeliveries().map(item => item.id), [original.id, edited.id]);
+  assert.deepEqual(messages(owner.manager), []);
+  await daemon.stop();
+  daemon = await startDaemon(options);
+  const attachedOwner = await fixture(t, { reopen: SessionManager.open(ownerFile), register: registerSupervisorRecipient, mode: "tui" });
+  const attachedSibling = await fixture(t, { reopen: SessionManager.open(siblingFile), register: registerSupervisorRecipient, mode: "rpc" });
+  await waitFor("both confirmed reviews have receipts", () => [original, edited].every(review => journal.get(review)?.deliveryStatus === "delivered"));
+  assert.deepEqual(messages(SessionManager.open(ownerFile)).map(entry => entry.content), [original.originalText, approved]);
+  assert.deepEqual(messages(SessionManager.open(siblingFile)), []);
+  assert.equal((await api("open", { id: dismissed.id })).advice, "reject");
+  assert.equal((await api("open", { id: edited.id })).receipt.entryId, messages(attachedOwner.manager)[1].id);
+  assert.equal(attachedOwner.calls + attachedSibling.calls, 0);
+});
 
 async function fixture(t, { seed = true, reopen, workspace, register, mode = "print" } = {}) {
   const root = mkdtempSync(join(tmpdir(), "pi-supervisor-delivery-"));

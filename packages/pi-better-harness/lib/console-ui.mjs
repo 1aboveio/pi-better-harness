@@ -395,9 +395,38 @@ function runtimeCards(data) {
 const sessionList = !sessionId && ["sessions","server"].includes(page) ? sessions() : undefined;
 const inspect = ["catalog","mcp","skills","tools"].includes(page);
 const requestReview = (op, fields) => api("supervisor_reviews", {op,...fields});
-function observeSession(info) { return observeSupervisorSession(info, requestReview, loadReviews); }
+let refreshLocalSupervisorEvent;
+function observeSession(info) {
+  const observe = observeSupervisorSession(info, requestReview, loadReviews);
+  if (!sessionId?.startsWith("local-")) return observe;
+  let currentId, fetching, lastEvent;
+  refreshLocalSupervisorEvent = async () => {
+    if (!currentId || fetching === currentId) return;
+    const requested = fetching = currentId;
+    try {
+      const event = await requestReview("event", {sessionId: requested});
+      if (currentId === requested) {
+        lastEvent = event;
+        observe(requested, event);
+      }
+    } catch { /* Keep the last verified event while the daemon is unavailable. */ }
+    finally { if (fetching === requested) fetching = undefined; }
+  };
+  return (id, event) => {
+    if (id !== currentId) {
+      currentId = id;
+      lastEvent = undefined;
+      if (id && !event) void refreshLocalSupervisorEvent();
+    }
+    if (event) lastEvent = event;
+    observe(id, lastEvent);
+  };
+}
 const {setSupervisorPending} = mountShell(sessionList, observeSession);
-if (token) observeSupervisorPending(() => requestReview("pending"), setSupervisorPending);
+if (token) observeSupervisorPending(() => {
+  void refreshLocalSupervisorEvent?.();
+  return requestReview("pending");
+}, setSupervisorPending);
 let reviewObservation = 0;
 async function loadReviews(cursor) {
   const request = ++reviewObservation;

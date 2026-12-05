@@ -30,6 +30,8 @@ import { acquireMutationStore, mutationStoreMetrics } from "./runtime/mutation-s
 import { WorkQueryExecutor, type SubscriptionTrace } from "./runtime/query-executor.ts";
 import { createSubagentLaunch } from "./runtime/subagent-launch.ts";
 import { supervisorReviewControl } from "./runtime/supervisor-review-control.ts";
+import { createDeliveryReviewVerifier } from "./runtime/supervisor-delivery-verifier.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SupervisorRecipientRuntime } from "./runtime/supervisor-recipient.ts";
 
 export interface DaemonOptions extends Partial<LifecycleConfig> {
   /** Defaults to `~/.pi/agent/server` (or `$PI_SERVER_DIR`). */
@@ -117,9 +119,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     })();
     let cancellations: RuntimeCancellation | undefined;
     const controlStore = acquireMutationStore(realpathSync(getAgentDir()));
-    const reviewControl = supervisorReviewControl(controlStore.store.supervisorReviews(), options.supervisorReviewSources ?? {
-      current: () => undefined, event: () => undefined,
-    });
     let resultSupervision: RuntimeResultSupervision | undefined;
     const resultPortKey = Symbol.for("pi-better-server:result-supervision-ports-v1");
     const resultPorts: Map<string, any> = (globalThis as any)[resultPortKey] ??= new Map();
@@ -208,6 +207,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     if(controlStore.store.backgroundRequests().hasPending()) void initializeBackground().catch(error => log(`Background request recovery unavailable: ${String(error)}`));
     const reconnectControllers = new Map<ConnectionControl, boolean>();
     let upgradeFenced = false;
+    const currentReview = options.supervisorReviewSources?.current ?? createDeliveryReviewVerifier(resultRoot, {
+      sessionFile: () => undefined,
+      liveSession: review => registry.get(review.owner.sessionId)?.session.sessionManager,
+      allowed: review => !upgradeFenced && !registry.ownership.blockedReason(review.owner.sessionId),
+    });
+    const recipients = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => controlStore.store.supervisorReviews(), currentReview);
+    const reviewControl = supervisorReviewControl(controlStore.store.supervisorReviews(), options.supervisorReviewSources ?? {
+      current: currentReview, event: () => undefined,
+    }, record => recipients.notify(record));
     const setUpgradeFence = (epoch: string | null) => {
       const lease = acquireMutationStore(realpathSync(getAgentDir()));
       try { lease.store.setUpgradeFence(epoch); } finally { lease.release(); }
@@ -427,6 +435,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             catalogSubscription = subscription;
             return reply({ data: subscription.snapshot });
           }
+          if (type === SUPERVISOR_RECIPIENT_COMMAND) {
+            if (!greeted) throw new Error("Supervisor recipient requires hello.");
+            if (runtimeInFlight >= 32 || socket.writableLength > 4 * 1024 * 1024) throw new Error("runtime-overloaded");
+            const releaseControl = controlStore.budget.enter("control");
+            if (!releaseControl) throw new Error("runtime-overloaded: control source capacity");
+            runtimeInFlight++;
+            try {
+              return reply({ data: await recipients.handle(socket, command, reviewId => {
+                if (socket.writableLength > 4 * 1024 * 1024) socket.destroy();
+                else send({ type: "event", event: { type: SUPERVISOR_RECIPIENT_EVENT, reviewId } } as unknown as ServerMessage);
+              }) });
+            } finally { runtimeInFlight--; releaseControl(); }
+          }
           if (["runtime_register_catalog", "runtime_get_catalog", "runtime_get_catalog_scope", "runtime_edit_catalog", "runtime_supervisor_review"].includes(type)) {
             if (!greeted) throw new Error(`${type} requires hello`);
             return reply({ data: catalogCommand(command) });
@@ -643,6 +664,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       socket.on("error", () => undefined);
       socket.on("close", () => {
         catalogSubscription?.close();
+        recipients.close(socket);
         catalog.admission.close(socket);
         workQueries?.close();
         sockets.delete(socket);
