@@ -488,6 +488,9 @@ function isCredential(path, policy) {
     return (policy.credentialPaths ?? []).some((credential) => contains(credential, path));
 }
 function runtimeRoots(seams) {
+    // Windows resolves Unix root-relative names against the current drive.
+    if (currentPlatform(seams) === "win32")
+        return [];
     return [...new Set(READ_RUNTIME_ROOTS.map((path) => canonicalizePath(path, seams)))];
 }
 /** Decide read access using the same canonical path and capability precedence as writes. */
