@@ -184,7 +184,9 @@ test("the recipient rechecks permissions after confirmation and preserves the pe
   assert.equal(f.getReview().delivery?.status, "pending");
   assert.equal(f.getReview().delivery?.attempts, 0);
   f.foreground({});
-  assert.deepEqual(await recipient.handle(socket, claim, wake), { status: "claimed" });
+  const accepted = await recipient.handle(socket, claim, wake);
+  assert.equal(accepted.status, "claimed");
+  assert.ok("claimId" in accepted && accepted.claimId);
   assert.equal(f.reads(), 2);
 });
 
