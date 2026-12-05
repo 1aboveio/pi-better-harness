@@ -1,7 +1,7 @@
 name: Windows 11 ordinary-user MXC check
 on:
   push:
-    branches: [verify/windows11-mxc-node-entry-344]
+    branches: [verify/windows11-volume-policy-344]
 permissions:
   contents: read
 jobs:
@@ -25,12 +25,26 @@ jobs:
           $password = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'aZ9!') -AsPlainText -Force
           $user = New-LocalUser -Name 'PiMxcUser' -Password $password
           try {
-            Copy-Item packages/pi-better-sandbox/mxc-beta.ts,scripts/fixtures/windows11-mxc-entry.mjs -Destination $root.FullName
+            Copy-Item scripts/fixtures/windows11-two-volumes.mjs -Destination $root.FullName
+            $system = Get-Volume -DriveLetter $env:SystemDrive[0]
+            $second = Get-Volume | Where-Object {$_.DriveLetter -and $_.UniqueId -ne $system.UniqueId -and $_.DriveType -eq 'Fixed' -and $_.FileSystem -eq 'NTFS'} | Select-Object -First 1
+            if (!$second) { throw 'Two distinct mounted NTFS volumes required' }
+            $other = New-Item -ItemType Directory -Path ("{0}:\pi-mxc-{1}" -f $second.DriveLetter,[guid]::NewGuid())
+            Write-Output "Testing volumes $($system.DriveLetter): and $($second.DriveLetter):"
+            foreach ($base in @($root,$other)) {
+              $project = New-Item -ItemType Directory -Path "$base\project"
+              icacls.exe $project.FullName /grant ("*{0}:(OI)(CI)M" -f $user.SID.Value) | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'Project ACL failed' }
+              Set-Content "$base\outside.txt" 'public test marker' -Encoding ascii
+              icacls.exe "$base\outside.txt" /grant '*S-1-15-2-1:R' ("*{0}:R" -f $user.SID.Value) | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'Marker ACL failed' }
+            }
+            Set-Content "$root\second-volume.txt" $other.FullName -Encoding ascii
             Copy-Item (Get-Command node.exe).Source "$root/node.exe"
             npm.cmd install --prefix $root.FullName --no-audit --no-fund --ignore-scripts @microsoft/mxc-sdk@1.1.0
             if ($LASTEXITCODE -ne 0) { throw 'Failed to install the MXC SDK.' }
             $credential = [pscredential]::new("$env:COMPUTERNAME\PiMxcUser", $password)
-            $child = Start-Process "$root/node.exe" -WorkingDirectory $root.FullName -ArgumentList windows11-mxc-entry.mjs -LoadUserProfile -Credential $credential -PassThru -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+            $child = Start-Process "$root/node.exe" -WorkingDirectory $root.FullName -ArgumentList windows11-two-volumes.mjs -LoadUserProfile -Credential $credential -PassThru -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
             $null = $child.Handle
             if (!$child.WaitForExit(90000)) { $child.Kill(); throw 'Windows 11 capability check timed out.' }
             if ($child.ExitCode -ne 0) { throw "Capability check exited $($child.ExitCode)." }
@@ -38,5 +52,6 @@ jobs:
             if (Test-Path "$root/out.log") { Get-Content "$root/out.log" }
             if (Test-Path "$root/err.log") { Get-Content "$root/err.log" }
             Remove-LocalUser -SID $user.SID
+            if ($other) { Remove-Item $other.FullName -Recurse -Force }
             Remove-Item $root.FullName -Recurse -Force
           }
