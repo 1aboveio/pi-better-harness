@@ -24,7 +24,7 @@ export function registerDeliveryProgress(pi: Pick<ExtensionAPI, "registerCommand
       const match = /^([^#]+)#([1-9]\d*)$/.exec(subject ?? "");
       const target = match && deliveryWatchTarget(match[1], Number(match[2]));
       if (!target || !exactHead(head) || !evidenceUrl || extra) {
-        return ctx.ui.notify("Use /supervisor-verify-delivery owner/repo#PR full-head-SHA https://verification-permalink", "warning");
+        return ctx.ui.notify("Use /harness-settings supervisor-verify-delivery owner/repo#PR full-head-SHA https://verification-permalink", "warning");
       }
       try {
         const root = realpathSync(getAgentDir());

@@ -6,7 +6,7 @@ The result supervisor checks the runner's launch identity and complete stdout at
 
 ## Independently verified progress
 
-In the owning Pi session, run `/supervisor-verify-delivery owner/repo#PR full-head-SHA https://verification-permalink` after independently checking evidence of progress. The command displays the exact candidate and current Outcome criterion and asks the operator to verify the link supports both. It requires a prior qualified observation for that head and the original native owner and branch. The private progress record is bound to that owner, settings revision, Outcome entry and criterion, PR, and full head. Agent tool results and legacy progress with no candidate binding cannot establish an advance.
+In the owning Pi session, run `/harness-settings supervisor-verify-delivery owner/repo#PR full-head-SHA https://verification-permalink` after independently checking evidence of progress. The command displays the exact candidate and current Outcome criterion and asks the operator to verify the link supports both. It requires a prior qualified observation for that head and the original native owner and branch. The private progress record is bound to that owner, settings revision, Outcome entry and criterion, PR, and full head. Agent tool results and legacy progress with no candidate binding cannot establish an advance.
 
 The daemon reads this record when it evaluates a qualified dequeue and when it revalidates a review for confirmation or handoff. Dequeues at or before the recorded advance no longer count toward a review. A newer advance makes the existing review stale, and two later qualified failures can produce a new review when the failure evidence changes.
 
