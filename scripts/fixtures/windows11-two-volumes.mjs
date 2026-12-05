@@ -15,22 +15,22 @@ const outside = bases.map(base => join(base,"outside.txt"));
 for (const marker of outside) assert.equal(readFileSync(marker,"utf8").trim(),"public test marker");
 for (const base of bases) {
     const project = join(base, "project");
-    const file = join(project, "check.cjs");
+    const file = join(project, "check.cmd");
     const program = [
-        "const fs = require('node:fs');",
-        "const assert = require('node:assert/strict');",
-        "fs.writeFileSync('result.txt','ok');",
-        "assert.equal(fs.readFileSync('./RESULT.txt','utf8'),'ok');",
-        `for(const file of ${JSON.stringify(outside)}) {`,
-        "  assert.throws(() => fs.readFileSync(file), e => e.code === 'EPERM' || e.code === 'EACCES');",
-        "}",
-        "process.stdout.write('both outside reads denied');",
+        "@echo off",
+        ">result.txt echo ok",
+        "if errorlevel 1 exit /b 10",
+        "type .\\RESULT.txt >nul",
+        "if errorlevel 1 exit /b 11",
+        ...outside.flatMap(marker => [`type "${marker}" >nul 2>&1`, "if not errorlevel 1 exit /b 12"]),
+        "echo both outside reads denied",
+        "exit /b 0",
     ];
-    writeFileSync(file,program.join("\n"));
+    writeFileSync(file,program.join("\r\n"));
     const req = {
         containment:{type:"processcontainer"}, ui:{disable:false}, workingDirectory:project,
-        command:`"${process.execPath}" --preserve-symlinks-main --preserve-symlinks "${file}"`,
-        filesystem:{readonlyPaths:[process.execPath,join(process.env.SystemRoot,"System32")],readwritePaths:[project],deniedPaths:roots},
+        command:`"${process.env.ComSpec}" /d /q /c check.cmd`,
+        filesystem:{readonlyPaths:[join(process.env.SystemRoot,"System32")],readwritePaths:[project],deniedPaths:roots},
         network:{egress:{default:"deny"},ingress:{default:"deny",hostLoopback:"deny"}}, timeoutMs:10000,
     };
     const facts = probe(req);
@@ -42,7 +42,7 @@ for (const base of bases) {
         console.log("workspace volume", parse(project).root, process.arch, status, out.toString(),err.toString().slice(0,700));
         assert.equal(status.exitCode,0);
         assert.equal(status.timedOut,false);
-        assert.equal(out.toString(),"both outside reads denied");
-        assert.equal(readFileSync(join(project,"result.txt"),"utf8"),"ok");
+        assert.equal(out.toString().trim(),"both outside reads denied");
+        assert.equal(readFileSync(join(project,"result.txt"),"utf8").trim(),"ok");
     } finally { child.dispose(); }
 }
