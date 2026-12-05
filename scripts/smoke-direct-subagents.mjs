@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { userInfo } from "node:os";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { continuationModels, startContinuationModel } from "../packages/pi-better-server/test/support/subagent-offline-model.ts";
 
@@ -19,8 +19,11 @@ process.env.PI_BETTER_CALLBACK_BATCH_MS = "50";
 process.env.PI_OFFLINE = "1";
 process.env.PATH = [resolve("node_modules/.bin"), process.env.PATH].join(delimiter);
 for (const key of ["TMPDIR", "TEMP", "TMP"]) process.env[key] = dir;
-const model = await startContinuationModel(dir);
-const serverDir = realpathSync(dir);
+const requests = [];
+const model = await startContinuationModel(dir, prompt => requests.push(prompt));
+const transportDir = join(realpathSync(dir), "transport");
+mkdirSync(transportDir);
+const serverDir = process.platform === "win32" ? transportDir : relative(process.cwd(), transportDir);
 const pipeHash = createHash("sha256").update(userInfo().homedir.toLowerCase()).update("\0").update(serverDir.toLowerCase()).digest("hex");
 const socketPath = process.platform === "win32" ? "\\\\.\\pipe\\pi-better-server-" + pipeHash : join(serverDir, "pi-server.sock");
 let managedConnections = 0;
@@ -35,7 +38,7 @@ const probe = createServer(socket => {
         const { id, type, requiredCapabilities } = JSON.parse(line);
         const reply = (data) => socket.write(JSON.stringify({ id, success: true, data }) + "\n");
         const refuse = (error) => socket.write(JSON.stringify({ id, success: false, error }) + "\n");
-        if (type === "hello" && runtime === "offline") return refuse("runtime-unavailable: fixture offline");
+        if (type === "hello" && runtime === "offline") return refuse("runtime-unhealthy: hello timed out");
         if (type === "hello" && runtime === "catalog only" && requiredCapabilities.includes("runtime-subagent-launch-v1")) {
             return refuse("capability-mismatch: required runtime capability is unavailable");
         }
@@ -44,7 +47,7 @@ const probe = createServer(socket => {
         if (type !== "runtime_launch_subagent") return refuse("Unsupported fixture request");
         submissions++;
         if (runtime === "lost receipt") return socket.destroy();
-        if (runtime === "refused") return refuse("Launch denied by policy");
+        if (runtime === "refused") return refuse("runtime-unavailable: launch denied by policy");
         return reply({ content: [{type: "text", text: "Managed receipt"}], details: { launched: true, runId: "managed-fixture" } });
     });
 });
@@ -63,9 +66,10 @@ try {
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "test", defaultModel: "model",
         piBetterHarness: { subagents: { executionMode: "direct" } } }));
     writeFileSync(join(agentDir, "models.json"), JSON.stringify(continuationModels(model.baseUrl)));
-    const { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+    const { createAgentSession, createEventBus, DefaultResourceLoader, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+    const eventBus = createEventBus();
     const settingsManager = SettingsManager.create(dir, agentDir);
-    const loader = new DefaultResourceLoader({ cwd: dir, agentDir, settingsManager, noExtensions: true,
+    const loader = new DefaultResourceLoader({ cwd: dir, agentDir, settingsManager, eventBus, noExtensions: true,
         additionalExtensionPaths: [extension], noSkills: true, noContextFiles: true });
     await loader.reload();
     const manager = SessionManager.create(dir, dir);
@@ -91,6 +95,8 @@ try {
     const batch = await call("subagent_spawn_batch", { shared: options,
         jobs: ["explorer", "reviewer"].map(role => ({ role, prompt: "Return the deterministic answer." })) });
     assert.equal(batch.details.launched.length, 2, JSON.stringify(batch));
+    assert.equal(batch.details.executionMode, "direct");
+    assert.equal(batch.details.requestedExecutionMode, "direct");
     for (const {id} of batch.details.launched) {
         await waitFor(async () => {
             const result = await call("subagent_result", { id });
@@ -113,20 +119,36 @@ try {
     assert.equal((await call("subagent_result", { id: slow.details.runId })).details.status, "cancelled");
     assert.equal(managedConnections, 0, "Direct operations must not connect to a registered daemon");
     assert.ok(!existsSync(join(agentDir, "subagent-launch-admission")));
+    const directRunIds = async () => (await call("subagent_list", { source: "direct", limit: 10, max_bytes: 4096 })).content[0].text.match(/sa_[a-z0-9]+_[a-z0-9]+/g);
+    const beforeRefusedRuns = await directRunIds();
     assert.equal((await call("subagent_settings", {})).details.executionMode, "managed");
+    await assert.rejects(() => call("subagent_spawn", { ...options, prompt: "Refuse unavailable explicit Managed." }), /hello timed out/);
     writeFileSync(registration, "{}");
     await assert.rejects(() => call("subagent_spawn", { ...options, prompt: "Refuse managed admission." }), /registration/i);
     delete saved.piBetterHarness.subagents.executionMode;
     writeFileSync(settingsPath, JSON.stringify(saved));
     assert.equal((await call("subagent_settings", {})).details.executionMode, "auto");
-    const spawn = () => call("subagent_spawn", { ...options, prompt: "Return the deterministic answer.", callback: false });
+    const spawn = (prompt = "Return the deterministic answer.") => call("subagent_spawn", { ...options, prompt, callback: false });
     await assert.rejects(spawn, /registration/i);
     writeFileSync(registration, JSON.stringify({ version: 1, agentDir: realpathSync(agentDir), serverDir }));
     await assert.rejects(() => call("subagent_spawn", { ...options, session_id: "prior", prompt: "Resume." }), /continuation requires Managed/);
+    await assert.rejects(() => call("subagent_spawn_batch", { shared: { ...options, allow_nested: true }, jobs: [{ prompt: "Nested job." }] }), /Nested delegation requires Managed/);
+    await assert.rejects(() => call("subagent_spawn", { ...options, workflow: { runId: "inactive", step: "1" } }), /No active workflow authorized/);
     await assert.rejects(() => call("subagent_spawn", { ...options, prompt: "Cancelled." }, AbortSignal.abort()), /abort/i);
+    if (process.platform === "win32") {
+        await assert.rejects(() => call("subagent_spawn", { ...options, sandbox: true, prompt: "Auto must honor required confinement." }), /sandbox unavailable/i);
+    }
+    const policyChannel = "pi-better-sandbox:policy";
+    eventBus.emit(policyChannel, { state: "enabled", permissions: { enabled: true, commands: false, network: false,
+        projectFiles: "read", outsideProject: "off", storedCredentials: "off" } });
+    await assert.rejects(() => spawn("Forbidden by the Main sandbox."), /Main sandbox profile disables commands/);
+    eventBus.emit(policyChannel, { state: "inactive" });
+    assert.deepEqual(await directRunIds(), beforeRefusedRuns);
     assert.match(JSON.stringify(await call("agents_catalog", { action: "list" })), /role\.explorer/);
     const fallback = await spawn();
     assert.equal(fallback.details.executionMode, "direct");
+    assert.equal(fallback.details.requestedExecutionMode, "auto");
+    assert.equal(fallback.details.fallback.phase, "catalog-connection");
     await waitFor(async () => (await call("subagent_result", { id: fallback.details.runId })).details.status === "completed");
     assert.match((await call("subagent_list", {})).content[0].text, new RegExp(fallback.details.runId));
     assert.equal(submissions, 0);
@@ -136,20 +158,29 @@ try {
         { role: "explorer", prompt: "Return the deterministic answer." },
     ] });
     assert.equal(autoBatch.details.executionMode, "direct");
+    assert.equal(autoBatch.details.fallback.phase, "launch-connection");
     assert.equal(autoBatch.details.launched.length, 2);
     for (const {id} of autoBatch.details.launched) {
         await waitFor(async () => (await call("subagent_result", { id })).details.status === "completed");
     }
     assert.equal(submissions, 0);
+    const beforeManaged = await directRunIds();
     runtime = "online";
-    assert.equal((await spawn()).details.runId, "managed-fixture");
+    const managed = await spawn();
+    assert.equal(managed.details.runId, "managed-fixture");
+    assert.equal(managed.details.executionMode, "managed");
     runtime = "refused";
-    await assert.rejects(spawn, /Launch denied by policy/);
+    await assert.rejects(() => spawn("Managed policy refusal control."), /launch denied by policy/);
     runtime = "lost receipt";
-    await assert.rejects(spawn, /outcome_unknown/);
+    await assert.rejects(() => spawn("Lost managed receipt control."), /outcome_unknown/);
     assert.equal(submissions, 3);
+    assert.deepEqual(await directRunIds(), beforeManaged, "A managed refusal or lost receipt must not launch Direct");
+    assert.deepEqual(requests.filter(prompt => ["Managed policy refusal control.", "Lost managed receipt control.",
+        "Forbidden by the Main sandbox."].includes(prompt)), []);
     assert.equal((await call("subagent_result", { id: fallback.details.runId })).details.status, "completed");
-    assert.match((await call("subagent_list", { source: "direct" })).content[0].text, new RegExp(fallback.details.runId));
+    for (const id of [fallback.details.runId, ...autoBatch.details.launched.map(run => run.id)]) {
+        assert.ok((await directRunIds()).includes(id), `Direct run ${id} is missing from the foreground list`);
+    }
     console.log("Direct workers and auto routing passed: single and batch fallback, recovery, policy refusal and lost receipt.", extension);
 } finally {
     await session?.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });

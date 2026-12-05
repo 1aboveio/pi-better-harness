@@ -30,6 +30,14 @@ function checkDirectory(path: string, create: boolean): boolean {
 
 type LocalRoot = { installRoot: string; agentDir?: string } | { agentDir: string; installRoot?: string };
 
+export class RuntimeCacheUnavailable extends Error {
+  readonly phase: "runtime-cache-root" | "runtime-cache-miss";
+  constructor(phase: RuntimeCacheUnavailable["phase"], message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.phase = phase;
+  }
+}
+
 function prepareRoot(path: string): string {
   const root = resolve(path);
   if (!isAbsolute(path) || root === parse(root).root || root.toLowerCase().split(sep).includes("node_modules") || /[\0\r\n]/.test(root))
@@ -69,13 +77,13 @@ export function prepareLocalRuntimeRoot(options: LocalRoot): string {
     legacy,
     local && isAbsolute(local) ? join(local, "Programs", "PiBetter", "managed-runtime") : undefined,
   ];
-  const failures: string[] = [];
+  const failures: Error[] = [];
   for (const path of new Set(candidates)) {
     if (!path) continue;
     try { return prepareRoot(path); }
-    catch (error) { failures.push(`${path}: ${error instanceof Error ? error.message : String(error)}`); }
+    catch (cause) { failures.push(new Error(`${path}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause })); }
   }
-  throw new Error(`permission: no usable Windows runtime root. ${failures.join("\n")}\nSet PI_SERVER_RUNTIME_ROOT to an approved private directory before starting pi.`);
+  throw new RuntimeCacheUnavailable("runtime-cache-root", `permission: no usable Windows runtime root. ${failures.map(error => error.message).join("\n")}\nSet PI_SERVER_RUNTIME_ROOT to an approved private directory before starting pi.`, { cause: failures });
 }
 
 export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot): Promise<StagedRuntime> {
@@ -126,7 +134,7 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
       mkdirSync(dirname(node), { recursive: true, mode: 0o700 });
       copyFileSync(cachedNode, node);
     } else {
-      if (options.offline) throw new Error(`Offline cache miss: connect once to install the pinned runtime at ${finalRoot}`);
+      if (options.offline) throw new RuntimeCacheUnavailable("runtime-cache-miss", `Offline cache miss: connect once to install the pinned runtime at ${finalRoot}`);
       onProgress?.("node-download");
       const archive = join(work, "node.archive");
       writeFileSync(archive, await download(distribution.url, `sha256-${distribution.archiveSha256}`, signal));
