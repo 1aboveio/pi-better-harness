@@ -1,6 +1,6 @@
 {
   "name": "pi-better-harness",
-  "version": "0.68.2",
+  "version": "0.68.3",
   "description": "Pi extension bundle for a write sandbox, subagents, background tasks, SSH, Goals, and Todo lists.",
   "license": "MIT",
   "type": "module",
