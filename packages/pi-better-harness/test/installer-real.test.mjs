@@ -12,13 +12,16 @@ const BUNDLED_EXTENSIONS = [
   "extensions/subagents/index.ts",
   "extensions/background-tasks/index.ts",
   "extensions/ssh/index.ts",
+  "extensions/server/remote.ts",
+  "extensions/server/detach.ts",
   "extensions/goal/index.ts",
   ...harnessExtensionFilters,
 ];
 
 const STANDALONE = [
   ["pi-better-sandbox", "index.ts"],
-  ["pi-better-subagents", "src/index.ts"],
+  ["pi-better-subagents", "index.ts"],
+  ["pi-better-server", "src/detach/extension.ts", "src/remote-client/extension.ts"],
   ["pi-better-background-tasks", "src/index.ts"],
   ["pi-better-ssh", "src/index.ts"],
   ["pi-better-goal", "src/index.ts"],
@@ -59,7 +62,7 @@ function prepareInstallation(root) {
   mkdirSync(npmRoot, { recursive: true });
 
   writeFixturePackage(npmRoot, "pi-better-harness", BUNDLED_EXTENSIONS);
-  for (const [name, entry] of STANDALONE) writeFixturePackage(npmRoot, name, [entry]);
+  for (const [name, ...entries] of STANDALONE) writeFixturePackage(npmRoot, name, entries);
 
   const settingsPath = join(project, ".pi", "settings.json");
   writeFileSync(settingsPath, JSON.stringify({
@@ -99,7 +102,7 @@ async function withRealPi(fn) {
 
 function expectedEnabled(project) {
   return [
-    ...STANDALONE.map(([name, entry]) => posix(relative(project, join(project, ".pi", "npm", "node_modules", name, entry)))),
+    ...STANDALONE.flatMap(([name, ...entries]) => entries.map(entry => posix(relative(project, join(project, ".pi", "npm", "node_modules", name, entry))))),
     ...harnessExtensionFilters.map((entry) => posix(relative(project, join(project, ".pi", "npm", "node_modules", "pi-better-harness", entry)))),
   ].sort();
 }

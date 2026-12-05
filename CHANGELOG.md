@@ -4,6 +4,638 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.68.3] - 2026-12-05
+
+### Changed
+
+- The Todo, Subagents and Background Tasks comparisons now use 1080p animated WebP previews from the original 60 fps recordings. Each preview links to its MP4, with a text playback link available while the image loads.
+
+## [pi-better-harness@0.68.2] - 2026-12-05
+
+### Changed
+
+- The package README opens with a looping 1080p terminal demo encoded at 60 fps. Click it for the original 120 fps recording. The README ends with the MIT license.
+
+## [pi-better-harness@0.68.1] - 2026-12-05
+
+### Changed
+
+- Open the terminal demo from the top of the package README. Platform badges sit below the recording, followed by installation instructions and three feature demos.
+- Compare eight Harness features in an illustrated reference with links to each feature's behavior and configuration.
+
+## [pi-better-harness@0.68.0] - 2026-12-04
+
+### Changed
+
+- Choose managed, direct or automatic execution for Subagents. The bundled runtime includes the Windows cache and Git Bash startup fixes.
+- Model instruction templates appear in the system prompt under `model_instructions`.
+
+## [pi-better-server@0.11.12] - 2026-12-04
+
+### Fixed
+
+- Select a verified Windows runtime cache and recognize Windows system paths in workers started from Git Bash.
+- Keep subscriptions attached when a task transcript exceeds the detail size limit. Recheck retained workspace aliases asynchronously.
+
+## [pi-better-subagents@0.42.0] - 2026-12-04
+
+### Changed
+
+- Select managed, direct or automatic execution for each launch. Fix Git Bash startup and preserve a readable task transcript when another assignment is unverified.
+
+## [pi-better-background-tasks@0.21.21] - 2026-12-04
+
+### Fixed
+
+- Use the updated Windows runtime selection and scope transcript and workspace checks to active readers.
+
+## [pi-better-goal@0.18.7] - 2026-12-04
+
+### Changed
+
+- Open prompt settings in the Web console from the shared Harness settings page.
+
+## [pi-better-sandbox@0.15.6] - 2026-12-04
+
+### Changed
+
+- Use the shared Web prompt settings entry. The Windows tests exercise sandbox admission through registered tools.
+
+## [pi-better-harness@0.67.3] - 2026-12-04
+
+### Fixed
+
+- Play the Todo demo in the Pi gallery or select any of the three animated README previews to watch its full recording.
+
+## [pi-better-harness@0.67.2] - 2026-12-04
+
+### Changed
+
+- npm and pi.dev now use the GitHub homepage README with three feature recordings and the installation guide.
+
+## [pi-better-harness@0.67.1] - 2026-12-04
+
+### Changed
+
+- The package README opens with a 12-second terminal demo and links to installation, the feature index and the extension comparison.
+
+## [pi-better-harness@0.67.0] - 2026-12-04
+
+### Changed
+
+- Use **Prompts → Model instruction templates** in the local Web console to browse the official Codex text and enable it for matching OpenAI models. Changes apply on the next prompt.
+- Open **Manage prompts** from a Web-enabled Pi session to edit Harness instructions, manage revisions and connect the session for replay. The terminal Prompt manager has been removed.
+
+## [pi-better-harness@0.66.1] - 2026-12-04
+
+### Changed
+
+- Pi starts the local task server in the background. You can enter a prompt while the server starts, and the first task reuses the connection.
+
+## [pi-better-server@0.11.11] - 2026-12-04
+
+### Changed
+
+- Verify and stage the pinned runtime in a worker thread when a Pi extension starts the server. Concurrent requests from Subagents and Background Tasks share the startup.
+
+## [pi-better-subagents@0.41.13] - 2026-12-04
+
+### Changed
+
+- Connect to the server after Pi opens and subscribe when a fresh session needs task updates. Restored sessions resume their subscriptions in the background.
+- Refresh the Navigator transcript when the conversation changes during a detail read.
+
+## [pi-better-background-tasks@0.21.20] - 2026-12-04
+
+### Changed
+
+- Join a cold server startup already in progress and run runtime installation off the foreground Pi thread.
+
+## [pi-better-harness@0.66.0] - 2026-12-04
+
+### Changed
+
+- Open **OpenAI Optimization** in `/harness-settings` to change two independent switches. **Responses compaction** defaults to On. **Model instruction (Beta)** defaults to Off and applies to the next prompt for a matching OpenAI model.
+- Edit Subagent settings directly under **Agents**. Open **Sandbox** from its own tab. Settings stay in a fixed-height menu with grouped rows and arrow-key scrolling.
+- Click the layout switch at the right edge of the Navigator to change between **Flat** and **Tree**, or press **v** while the Navigator has focus.
+
+## [pi-better-server@0.11.10] - 2026-12-04
+
+### Changed
+
+- Use the grouped settings menu for the Remote extension and include the updated Subagents and Sandbox settings in the packaged runtime.
+
+## [pi-better-subagents@0.41.12] - 2026-12-04
+
+### Changed
+
+- Edit delegation, concurrency, run limits, and skills directly in the **Agents** tab. Switch layouts on the Navigator itself.
+
+## [pi-better-background-tasks@0.21.19] - 2026-12-04
+
+### Changed
+
+- Switch between Flat and Tree on the Navigator and browse Background settings in the shared scrolling menu.
+
+## [pi-better-sandbox@0.15.5] - 2026-12-04
+
+### Changed
+
+- Open Sandbox settings from their own tab. Scroll through permissions, protected paths, and diagnostics in a fixed-height menu.
+
+## [pi-better-goal@0.18.6] - 2026-12-04
+
+### Changed
+
+- Use the shared scrolling menu for Goal execution settings. The execution controls support the existing keyboard shortcuts.
+
+## [pi-better-harness@0.65.2] - 2026-12-04
+
+### Changed
+
+- Interactive Pi sessions fold tool calls by default. Choose **Normal** under **Tool output** in `/harness-settings` to see full output. Harness respects saved preferences.
+
+## [pi-better-harness@0.65.1] - 2026-12-04
+
+### Fixed
+
+- Preserve a successful detached assignment when Windows reports that its worker exited before the managed service receives the exit callback (#917).
+
+## [pi-better-server@0.11.9] - 2026-12-04
+
+### Fixed
+
+- Let the worker's exit observer commit its assignment outcome when a health check sees the process disappear first (#1007).
+
+## [pi-better-subagents@0.41.11] - 2026-12-04
+
+### Fixed
+
+- Keep the retained result of a successful assignment available after the foreground exits (#1007).
+
+## [pi-better-background-tasks@0.21.18] - 2026-12-04
+
+### Changed
+
+- Use Server 0.11.9 alongside Subagents and Harness.
+
+## [pi-better-harness@0.65.0] - 2026-12-04
+
+### Added
+
+- Load the official Codex instructions for a matching OpenAI model and keep the release pinned across compaction, resume, and forks (#1012).
+- Browse the original template text by release and model in **Prompts → Model templates**, or inspect the last template loaded by a connected session (#1013).
+
+## [pi-better-server@0.11.8] - 2026-12-04
+
+### Added
+
+- Load the installed Harness model prompt in isolated subagents started by the managed runtime (#1012).
+
+## [pi-better-subagents@0.41.10] - 2026-12-04
+
+### Added
+
+- Load the Harness model prompt in new isolated workers and retain the extension list of existing continuations (#1012).
+
+## [pi-better-background-tasks@0.21.17] - 2026-12-04
+
+### Changed
+
+- Use the same Server 0.11.8 runtime as Harness and Subagents.
+
+## [pi-better-harness@0.64.0] - 2026-12-04
+
+### Changed
+
+- Open the tabbed settings menu with `/harness-settings` or `/better-harness-settings`. The direct `/goal` and `/subagents` commands remain available. Other extension actions are under settings.
+- With Web UI enabled, open the personal agent defaults editor or prompt editor from the first row of Agents or Prompts.
+
+## [pi-better-goal@0.18.5] - 2026-12-04
+
+### Fixed
+
+- Keep a Goal active when its workflow binds a different plan or run while the scheduler checks completion. Goal settings are available in the shared tabbed menu.
+
+## [pi-better-server@0.11.7] - 2026-12-04
+
+### Fixed
+
+- Refresh background workspace aliases independently, report a failed resolution only to the affected scope, and restart history pagination when the physical directory changes.
+- Open remote session actions from the Remote settings tab.
+
+## [pi-better-subagents@0.41.9] - 2026-12-04
+
+### Changed
+
+- Group agent configuration in Harness settings, retain the direct subagents command and ship the client for Server 0.11.7.
+
+## [pi-better-background-tasks@0.21.16] - 2026-12-04
+
+### Changed
+
+- Move background task actions to the tabbed settings menu and ship the client for Server 0.11.7.
+
+## [pi-better-sandbox@0.15.4] - 2026-12-04
+
+### Changed
+
+- Open sandbox policies, activation and diagnostics through the Agents settings tab.
+
+## [pi-better-harness@0.63.6] - 2026-12-03
+
+### Fixed
+
+- Bundle the native Windows x64 runtime and the subagent launcher fix. Workers use Pi's installed CLI and start with hidden console windows (#921, #1002).
+- Include the fix for confined application launches under standalone Pi (#1003).
+
+## [pi-better-server@0.11.6] - 2026-12-03
+
+### Added
+
+- Ship the native Windows x64 runtime archive and distinguish unsupported hosts from damaged installations (#921, #1008).
+
+### Fixed
+
+- Resolve the installed Pi CLI when launching a Windows worker and hide its bootstrap and nested CLI windows (#1002).
+
+## [pi-better-subagents@0.41.8] - 2026-12-03
+
+### Fixed
+
+- Launch the installed Pi CLI through Node on Windows, including installations in paths with spaces. Use the matching Server 0.11.6 runtime (#1002).
+
+## [pi-better-background-tasks@0.21.15] - 2026-12-03
+
+### Changed
+
+- Use Server 0.11.6 and its Windows x64 runtime archive (#921).
+
+## [pi-better-sandbox@0.15.3] - 2026-12-03
+
+### Fixed
+
+- Run confined applications with the standalone Pi executable (#1003).
+
+## [pi-better-harness@0.63.5] - 2026-12-03
+
+### Fixed
+
+- Bundle the fix for requests that Basalt and llama.cpp rejected when the background watch tools were available (#991).
+
+## [pi-better-server@0.11.5] - 2026-12-03
+
+### Fixed
+
+- Accept the updated watch schemas while preserving the schema digest used by older Background Tasks clients (#991).
+
+## [pi-better-subagents@0.41.7] - 2026-12-03
+
+### Changed
+
+- Use Server 0.11.5 so Subagents and Background Tasks share the same runtime.
+
+## [pi-better-background-tasks@0.21.14] - 2026-12-03
+
+### Fixed
+
+- Use a grammar-compatible JSON path pattern in `bg_task_watch` and `bg_task` so grammar-constrained backends can accept requests that include these tools (#991).
+
+## [pi-better-harness@0.63.4] - 2026-12-01
+
+### Fixed
+
+- Update the shared Server and task extensions to recover archived task status after temporary metadata disappears and show complete status diagnostics.
+
+## [pi-better-server@0.11.4] - 2026-12-01
+
+### Fixed
+
+- Recheck a task whose temporary metadata disappears during snapshot verification. When its durable archive is available, publish the verified archived result.
+
+## [pi-better-subagents@0.41.6] - 2026-12-01
+
+### Fixed
+
+- Show the full status diagnostic in task details and wrap long file paths across lines.
+
+## [pi-better-background-tasks@0.21.13] - 2026-12-01
+
+### Fixed
+
+- Include the shared Navigator update and use Server 0.11.4 for task status.
+
+## [pi-better-harness@0.63.3] - 2026-11-30
+
+### Fixed
+
+- Update the shared Server and task packages so a slow terminal log can finish processing and a stalled log worker can recover.
+
+## [pi-better-server@0.11.3] - 2026-11-30
+
+### Fixed
+
+- Recover the terminal log worker after a timeout. A long scan that keeps making progress can finish without repeatedly restarting the task inventory.
+
+## [pi-better-subagents@0.41.5] - 2026-11-30
+
+### Fixed
+
+- Keep the manager's authority to process terminal logs after a stalled worker exits. Renew the verification deadline when a scan advances.
+
+## [pi-better-background-tasks@0.21.12] - 2026-11-30
+
+### Fixed
+
+- Use Server 0.11.3 for shared task status and upgrade checks.
+
+## [pi-better-harness@0.63.2] - 2026-11-30
+
+### Fixed
+
+- Update the shared server, Subagents, and Background Tasks together. Extension updates can complete while a previous server upgrade waits for active work.
+
+## [pi-better-server@0.11.2] - 2026-11-30
+
+### Fixed
+
+- Let npm finish when another server upgrade is waiting for active work. The latest queued local install activates after the earlier upgrade releases the daemon.
+
+## [pi-better-subagents@0.41.4] - 2026-11-30
+
+### Fixed
+
+- Pin Server 0.11.2 so standalone Subagents installations use the queued local update.
+
+## [pi-better-background-tasks@0.21.11] - 2026-11-30
+
+### Fixed
+
+- Pin Server 0.11.2 so standalone Background Tasks installations use the queued local update.
+
+## [pi-better-harness@0.63.1] - 2026-11-30
+
+### Fixed
+
+- Install Goal 0.18.4 in both install modes. A plain Goal can inspect and finish its existing checklist while another workflow owns planning.
+- Uninstall removes the components registered in the selected scope, including on older installations that predate the shared Server package.
+
+## [pi-better-goal@0.18.4] - 2026-11-30
+
+### Fixed
+
+- Keep a Goal paused when its skill alias points to a different coordinator. Restoring the original binding makes it resumable.
+
+## [pi-better-server@0.11.1] - 2026-11-30
+
+### Fixed
+
+- Forward the remote-session opt-in to the tmux companion on attach.
+- Deliver durable background updates to sessions opened through workspace symlinks and retain access to their legacy tasks.
+- Retry a transcript read when the run log changes during indexing and refresh cached transcripts after log replacement.
+
+## [pi-better-subagents@0.41.3] - 2026-11-30
+
+### Fixed
+
+- Use Server 0.11.1 for live transcript reads and log replacement.
+
+## [pi-better-background-tasks@0.21.10] - 2026-11-30
+
+### Fixed
+
+- Use Server 0.11.1 for background notifications in symlinked workspaces.
+
+## [pi-better-harness@0.63.0] - 2026-11-30
+
+### Changed
+
+- Include the shared server in both Harness install modes. Set `PI_BETTER_SERVER_ENABLE_REMOTE=1` before starting Pi to enable `/remote`, `/detach` and `pi-remote`.
+
+## [pi-better-server@0.11.0] - 2026-11-30
+
+### Changed
+
+- Ship one verified task runtime archive per supported platform for both standalone task packages. Remote session commands now require `PI_BETTER_SERVER_ENABLE_REMOTE=1`. Previously transferred local transcripts retain their ownership protection.
+
+## [pi-better-subagents@0.41.2] - 2026-11-30
+
+### Changed
+
+- Load the runtime archive from the pinned shared server package and verify it against the Subagents manifest.
+
+## [pi-better-background-tasks@0.21.9] - 2026-11-30
+
+### Changed
+
+- Load the runtime archive from the pinned shared server package and verify it against the Background Tasks manifest.
+
+## [pi-better-harness@0.62.0] - 2026-11-30
+
+### Added
+
+- Open Sessions in the opt-in Web UI to interact with a local Pi terminal at its original size. Both the terminal and browser share the same Work Navigator, keyboard input and conversation. Closing the last console tab releases the connection.
+- Browse host prompts, agents, skills, tools and MCP servers without selecting a session. Skills show their loading paths or packages, Tools groups start collapsed, and MCP servers that support OAuth can be authenticated from the console.
+- Preview prompt modules as separate Markdown sections while editing.
+
+## [pi-better-harness@0.61.4] - 2026-11-29
+
+### Fixed
+
+- A saved Goal shows **Resume** in the Todo panel, even without a checklist. Click it or press Alt+G to start the Goal.
+- `update_todo` reports whether the Goal is saved or running. If auto-start needs completion criteria, the reply names `goal.doneWhen` and shows the manual start command.
+
+## [pi-better-goal@0.18.3] - 2026-11-29
+
+### Fixed
+
+- Report the execution state to Harness when it saves a Goal, including why an automatic start was skipped and how to start manually.
+
+## [pi-better-harness@0.61.3] - 2026-11-29
+
+### Fixed
+
+- Open **Skill exposure** in Subagent settings to choose all skills, no skills, or only selected skills. Choosing selected skills opens the checkbox list.
+
+## [pi-better-subagents@0.41.1] - 2026-11-29
+
+### Fixed
+
+- Choose any of the three skill loading modes from the **Skill exposure** row. The choice applies to new subagents in the current session. Press Ctrl+S to save it as the default.
+
+## [pi-better-server@0.10.2] - 2026-11-29
+
+### Changed
+
+- Include the three skill loading options in the managed Subagent settings page.
+
+## [pi-better-background-tasks@0.21.8] - 2026-11-29
+
+### Changed
+
+- Bundle the same managed runtime as Subagents 0.41.1 and Server 0.10.2.
+
+## [pi-better-harness@0.61.2] - 2026-11-29
+
+### Changed
+
+- Align the opt-in local console with its approved screen designs. The Server overview shows runtime and upgrade status alongside hosted sessions. Prompts provides a module list, a focused editor and a composed preview.
+
+## [pi-better-server@0.10.1] - 2026-11-29
+
+### Fixed
+
+- Installing the Server in Pi's npm directory stages its managed runtime and requests a live upgrade. A cancelled preparation can be superseded after the installer verifies the previous owner. Background tasks can continue while an upgrade waits for idle sessions.
+
+## [pi-better-harness@0.61.1] - 2026-11-29
+
+### Fixed
+
+- Reopening a completed Goal restores the workflow plan bound after its most recent handback and resume. Bundles Goal 0.18.2.
+
+### Changed
+
+- Carry the workflow's acceptance criteria into worker assignments.
+
+## [pi-better-goal@0.18.2] - 2026-11-29
+
+### Fixed
+
+- Restore the resumed workflow run when reopening a Goal after handback.
+
+## [pi-better-harness@0.61.0] - 2026-11-29
+
+### Added
+
+- Manage prompt revisions from the Pi Prompt manager. For local testing, run `PI_HARNESS_WEB_UI=1 pi-better-harness web` to inspect the daemon, view sessions and try prompt experiments in the browser. Web commands, browser actions and session sharing are disabled by default.
+
+## [pi-better-server@0.10.0] - 2026-11-29
+
+### Added
+
+- Support read-only session frames and inventory queries for the local Harness console.
+
+## [pi-better-subagents@0.41.0] - 2026-11-29
+
+### Added
+
+- Let the local Harness console inspect the agent catalog available to a connected session.
+
+## [pi-better-harness@0.60.0] - 2026-11-28
+
+### Changed
+
+- Mark Dynamic Workflow, Harness Instructions and Supervisor Mode as beta in Harness settings. Automatic dynamic workflows now use On and Off. Existing Adaptive preferences map to On.
+- Sequential dynamic workflows use the full Todo width. Branches and review loops keep their diagram and support short node labels.
+- Session recaps show the summary and optional next step together in the transcript. Running background children use a single `>` in Work Navigator.
+- Include the modular Harness instructions and prompt replay tools from the main branch.
+
+## [pi-better-server@0.9.0] - 2026-11-28
+
+### Changed
+
+- Run managed Pi sessions with Pi 1.7.0.
+
+## [pi-better-background-tasks@0.21.7] - 2026-11-28
+
+### Changed
+
+- Show running child tasks with a single `>` aligned with completed tasks.
+
+## [pi-better-subagents@0.40.3] - 2026-11-28
+
+### Changed
+
+- Use a single `>` for running background children in the shared Work Navigator.
+
+## [pi-better-harness@0.59.3] - 2026-11-28
+
+### Fixed
+
+- Bundled Subagents now waits up to two minutes for a managed launch receipt, so a batch that takes longer than five seconds can report which workers started.
+
+## [pi-better-subagents@0.40.2] - 2026-11-28
+
+### Fixed
+
+- Keep the launch grant available while waiting up to two minutes for a batch receipt. Previously, a five-second timeout could revoke the grant between workers.
+
+## [pi-better-background-tasks@0.21.6] - 2026-11-28
+
+### Changed
+
+- Update the bundled shared client with the managed subagent launch timeout. Background task reads retain their five-second timeout.
+
+## [pi-better-server@0.8.6] - 2026-11-28
+
+### Fixed
+
+- Allow two minutes for a managed subagent launch receipt. Ordinary runtime requests keep their five-second timeout.
+
+## [pi-better-harness@0.59.2] - 2026-11-28
+
+### Fixed
+
+- The bundled runtime recovers when a task archive changes during snapshot verification, even if the file watcher reports only the live task record.
+- The subagent task view reconnects if its initial subscription times out.
+
+## [pi-better-harness@0.59.1] - 2026-11-27
+
+### Fixed
+
+- Bundle the Goal workflow, interrupted subagent launch, and Windows cleanup fixes from Goal 0.18.1, Subagents 0.40.1, and Background Tasks 0.21.5.
+
+## [pi-better-goal@0.18.1] - 2026-11-27
+
+### Fixed
+
+- Reopening a Goal restores the coordinator it started with, including in older sessions. Completing a Goal manually preserves any other coordinator the user has since invoked.
+
+## [pi-better-subagents@0.40.1] - 2026-11-27
+
+### Fixed
+
+- If the connection drops after a batch launch is sent, the tool tells you to check `subagent_list` before retrying. A failure to remove the launch grant is reported to the caller.
+
+## [pi-better-background-tasks@0.21.5] - 2026-11-27
+
+### Fixed
+
+- On Windows, keep an outstanding stop for a lost task whose process identity cannot be verified. Retry the stop when the identity can be confirmed.
+
+## [pi-better-server@0.8.5] - 2026-11-27
+
+### Fixed
+
+- The managed runtime reports an unknown launch outcome if the connection drops before a subagent receipt arrives. It also picks up the Background Tasks cleanup fix for Windows.
+- Snapshot retries reread the file that changed during verification, allowing the task view to recover after writes stop.
+
+## [pi-better-harness@0.59.0] - 2026-11-27
+
+### Changed
+
+- Browse Harness settings by function. Switches show their current value, page links show `›`, and prompt editors show **Edit…**. Narrow terminals display values below their labels.
+- Use **Supervisor mode** to turn supervision on or off. **Supervisor scenarios** lets you choose scenarios even while supervision is off.
+
+## [pi-better-subagents@0.40.0] - 2026-11-27
+
+### Changed
+
+- Group delegation, run limits and alerts, skills and agents, and session defaults in Subagent settings. Returning from **Agent catalog** restores focus to its row.
+- Reuse the settings snapshot while navigating and resizing the menu.
+
+## [pi-better-background-tasks@0.21.4] - 2026-11-27
+
+### Changed
+
+- Bundle the managed runtime that points users to **Supervisor scenarios** when CI observation recovery is disabled.
+
+## [pi-better-server@0.8.4] - 2026-11-27
+
+### Changed
+
+- Update the settings path in the CI observation recovery message and include the grouped Subagent settings in the hosted runtime.
+
 ## [pi-better-harness@0.58.0] - 2026-11-27
 
 ### Changed

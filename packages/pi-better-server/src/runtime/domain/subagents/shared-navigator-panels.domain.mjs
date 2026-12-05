@@ -33,6 +33,7 @@ function disposePanels(s) {
         panel.component = undefined;
     }
     s.ranges = [];
+    s.pointerPanel = undefined;
 }
 function orderedPanels(s) {
     const rank = (key) => key === "pi-better-goal" ? 0 : key === "pi-better-plan" ? 1 : 2;
@@ -78,7 +79,16 @@ function renderPanels(s, width) {
 }
 function mouse(s, event) {
     const range = s.ranges.find(range => event.y >= range.start && event.y < range.end);
-    return range?.component.handleMouse?.({ ...event, y: event.y - range.start });
+    const panel = event.type === "leave" ? undefined : range?.component;
+    const previous = s.pointerPanel;
+    let cleared = false;
+    if (event.type === "move" || event.type === "leave") {
+        if (previous && previous !== panel)
+            cleared = previous.handleMouse?.({ ...event, type: "leave" })?.render === true;
+        s.pointerPanel = panel;
+    }
+    const result = range && panel?.handleMouse?.({ ...event, y: event.y - range.start });
+    return cleared ? { handled: true, render: true } : result;
 }
 function restoreAnchor(ctx) {
     let anchor;

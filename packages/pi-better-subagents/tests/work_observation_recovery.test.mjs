@@ -6,14 +6,76 @@ import { mkdtempSync, writeFileSync, rmSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { WorkClient } from "../shared-work-client.mjs";
-import { startWorkObservation, stopWorkObservation, workObservation } from "../work-observation.ts";
+import { startWorkObservation, stopWorkObservation, workObservation, observeWorkDetail, requestWorkDetail } from "../work-observation.ts";
+
+test("an open detail receives transcript-only changes without collecting the session list", async t => {
+    const root = realpathSync(mkdtempSync("/tmp/pi-transcript-"));
+    let detailSocket, transcript = "initial", listReads = 0, seq = 1;
+    let reason, rejectDetail = false, detailRequests = 0;
+    const detail = () => ({ instanceId: "fixture", seq, status: reason ? "degraded" : "ready", reason, rows: [{ meta: { id: "run" }, detail: { transcript } }] });
+    const server = createServer(socket => {
+        let buffer = "";
+        socket.on("close", () => { if (detailSocket === socket) detailSocket = undefined; });
+        socket.on("data", chunk => {
+            buffer += chunk;
+            while (buffer.includes("\n")) {
+                const end = buffer.indexOf("\n"), command = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
+                let data = { instanceId: "fixture", seq: 1, scopeRevision: "list", status: "ready", rows: [], totalMatching: 0 };
+                if (command.type === "hello") data = { capabilities: [] };
+                if (command.type === "runtime_get_snapshot") listReads++;
+                if (command.type === "runtime_subscribe" && command.scope.detail) {
+                    assert.equal(command.scope.id, "run");
+                    detailRequests++;
+                    if (rejectDetail) {
+                        socket.write(JSON.stringify({ id: command.id, success: false, error: "state-degraded: detail exceeds the bounded snapshot allowance" }) + "\n");
+                        continue;
+                    }
+                    detailSocket = socket; data = detail();
+                }
+                socket.write(JSON.stringify({ id: command.id, success: true, data }) + "\n");
+            }
+        });
+    });
+    try {
+        server.listen(join(root, "pi-server.sock")); await once(server, "listening");
+        writeFileSync(join(root, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: root, serverDir: root }));
+        await startWorkObservation(root, { cwd: root, sessionId: "parent" }, () => {});
+        const stop = observeWorkDetail("run", () => {});
+        await t.waitFor(() => assert.equal(requestWorkDetail("run")?.detail?.transcript, "initial"));
+        const reads = listReads;
+        transcript = "appended"; seq++;
+        reason = "An unrelated assignment is unverified.";
+        detailSocket.write(JSON.stringify({ type: "event", event: { type: "runtime_snapshot", snapshot: detail() } }) + "\n");
+        await t.waitFor(() => assert.equal(requestWorkDetail("run")?.detail?.transcript, "appended"));
+        assert.equal(requestWorkDetail("run").observationError, reason);
+        assert.equal(requestWorkDetail("run").meta.id, "run");
+        stop();
+        await t.waitFor(() => assert.equal(detailSocket, undefined));
+        rejectDetail = true;
+        const stopRejected = observeWorkDetail("run", () => {});
+        await t.waitFor(() => assert.match(requestWorkDetail("run")?.observationError ?? "", /detail exceeds/));
+        const rejectedCount = detailRequests;
+        await delay(250);
+        assert.equal(detailRequests, rejectedCount, "a permanent rejection cannot schedule another subscription");
+        stopRejected();
+        rejectDetail = false;
+        reason = undefined;
+        transcript = "written while closed"; seq++;
+        observeWorkDetail("run", () => {});
+        await t.waitFor(() => assert.equal(requestWorkDetail("run")?.detail?.transcript, transcript));
+        assert.equal(listReads, reads);
+        assert.equal(workObservation().seq, 1);
+    } finally {
+        stopWorkObservation(); server.close(); await once(server, "close"); rmSync(root, { recursive: true, force: true });
+    }
+});
 
 // An external query transport deterministically advances between bounded pages.
 // The collector must preserve its final notification, without another event.
-for (const mode of ["recover", "stop", "final-page-stop", "final-anchor-stop", "no-new-event", "transient-read"]) test(`shared observation pagination recovery: ${mode}`, async () => {
+for (const mode of ["recover", "stop", "final-page-stop", "final-anchor-stop", "no-new-event", "transient-read", "subscribe-timeout"]) test(`shared observation pagination recovery: ${mode}`, async () => {
     const stopDuringRecovery = mode === "stop";
     const root = realpathSync(mkdtempSync("/tmp/pi-obs-retry-"));
-    let sequence = 0, conflicts = 0, historyReads = 0, anchorReads = 0;
+    let sequence = 0, conflicts = 0, historyReads = 0, anchorReads = 0, subscriptions = 0;
     const originalGet = WorkClient.prototype.get;
     if (["final-page-stop", "final-anchor-stop"].includes(mode)) WorkClient.prototype.get = async function(scope) {
         const result = await originalGet.call(this, scope);
@@ -29,6 +91,10 @@ for (const mode of ["recover", "stop", "final-page-stop", "final-anchor-stop", "
             buffer += chunk;
             while (buffer.includes("\n")) {
                 const end = buffer.indexOf("\n"), command = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
+                if (mode === "subscribe-timeout" && command.type === "runtime_subscribe" && ++subscriptions === 1) {
+                    socket.write(JSON.stringify({ id: command.id, success: false, error: "runtime-unhealthy: runtime_subscribe timed out" }) + "\n");
+                    continue;
+                }
                 if (command.type === "runtime_get_snapshot" && command.scope.active === false) {
                     historyReads++;
                     if (mode === "no-new-event" || mode === "transient-read" && historyReads <= 4) {
@@ -59,6 +125,13 @@ for (const mode of ["recover", "stop", "final-page-stop", "final-anchor-stop", "
             assert.equal(workObservation()?.status, "degraded");
             assert.equal(historyReads, reads, "without a new notification, failure must not schedule retries");
             assert.ok(reads <= 4, "only the initial and already coalesced subscription demand may run");
+            return;
+        }
+        if (mode === "subscribe-timeout") {
+            const deadline = Date.now() + 2000;
+            while (workObservation()?.status !== "ready" && Date.now() < deadline) await delay(10);
+            assert.equal(subscriptions, 2);
+            assert.equal(workObservation()?.status, "ready");
             return;
         }
         if (mode === "transient-read") {

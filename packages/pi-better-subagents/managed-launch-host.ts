@@ -1,3 +1,4 @@
+import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
@@ -26,8 +27,8 @@ const failureFoldRevocations = new Map<string, Int32Array>();
 export class ManagedSubagentHost {
     private foldRevocation = new Int32Array(new SharedArrayBuffer(4));
     private failureWorker?: Worker;
-    private failureWorkerError?: Error;
-    private failureResponse?: { resolve(): void; reject(error: Error): void };
+    private failureWorkerExit?: Promise<number>;
+    private failureResponse?: { resolve(): void; reject(error: Error): void; progress(): void };
     private current: any;
     private api!: ExtensionAPI;
     private session: any;
@@ -153,7 +154,7 @@ export class ManagedSubagentHost {
         listActiveMetasForParent(pid).filter(meta => meta.spawnPidStartTime === start && effectiveStatus(meta) === "running").length
         + this.journal.unresolvedAttempts().filter((attempt: any) => attempt.capacityOwner?.pid === pid && attempt.capacityOwner?.start === start && !readMeta(attempt.id)).length);
     get cleaningRegistry() { return this.registryCleanup !== undefined; }
-    get busy() { return this.pending > 0 || Boolean(this.failureResponse) || this.cleaningRegistry; }
+    get busy() { return this.pending > 0 || Boolean(this.failureResponse || this.failureWorkerExit) || this.cleaningRegistry; }
     status() {
         return { owner: "server", instanceId: this.instance, runtimeEpoch: this.epoch,
             lifecycle: { ...this.lifecycleMetrics, activeDeadlines: this.healthDue.size },
@@ -245,8 +246,8 @@ export class ManagedSubagentHost {
         if (!authority || !/^[a-f0-9-]{36}$/.test(authority.id) || !/^[a-f0-9]{64}$/.test(authority.secret)) throw new Error("launch-authority-refused");
         const directory = join(this.root, "subagent-launch-admission"), path = join(directory, `${authority.id}.json`);
         const dir = lstatSync(directory), stat = lstatSync(path);
-        if (!dir.isDirectory() || dir.isSymbolicLink() || dir.uid !== process.getuid?.() || (dir.mode & 0o077)
-            || !stat.isFile() || stat.isSymbolicLink() || stat.uid !== dir.uid || (stat.mode & 0o077) || stat.size > 1024 * 1024) throw new Error("launch-authority-refused");
+        if (!dir.isDirectory() || !isPrivateRuntimePath(directory, dir)
+            || !stat.isFile() || !isPrivateRuntimePath(path, stat) || stat.size > 1024 * 1024) throw new Error("launch-authority-refused");
         const record = JSON.parse(readFileSync(path, "utf8"));
         const digest = createHash("sha256").update(authority.secret).digest("hex");
         if (record.version !== 1 || record.instanceId !== this.instance || record.id !== authority.id || typeof record.secretHash !== "string"
@@ -460,48 +461,64 @@ export class ManagedSubagentHost {
         let release: (() => void) | undefined;
         let physicalExit: Promise<number> | undefined;
         const result = this.tail.catch(() => undefined).then(async () => {
+            if (this.failureWorkerExit) await this.failureWorkerExit;
             release = this.enterControl?.();
             if (this.enterControl && !release) throw new Error("runtime-overloaded: failure fold source capacity");
             this.journal.current(this.epoch);
             if (Atomics.load(this.foldRevocation, 0)) throw new Error("failure-fold-owner-revoked");
-            if (this.failureWorkerError) throw this.failureWorkerError;
             if (ids.length > 128) throw new Error("failure-fold-batch-overflow");
             if (!this.failureWorker) {
                 const worker = this.failureWorker = new Worker(new URL("./managed-failure-worker.mjs", import.meta.url), {
-                    execArgv: [], workerData: { root: this.root, epoch: this.epoch, revocation: this.foldRevocation.buffer },
+                    execArgv: [], workerData: { root: this.root, epoch: this.epoch, revocation: this.foldRevocation.buffer,
+                        progressIntervalMs: Math.max(1, Math.floor(this.verificationMs / 4)) },
                 });
-                const fail = (error: Error) => {
-                    this.failureWorkerError = error;
-                    this.failureResponse?.reject(error); this.failureResponse = undefined;
-                };
+                let failure: Error | undefined;
+                worker.on("error", error => { failure = error; });
+                worker.on("exit", code => {
+                    if (this.failureWorker !== worker) return;
+                    this.failureWorker = undefined;
+                    this.failureResponse?.reject(failure ?? new Error(`failure-fold-worker-exited: ${code}`));
+                });
                 worker.on("message", message => {
-                    const response = this.failureResponse; this.failureResponse = undefined;
-                    if (message.error) response?.reject(new Error(message.error)); else response?.resolve();
+                    if (message.progress) this.failureResponse?.progress();
+                    else if (message.error) this.failureResponse?.reject(new Error(message.error));
+                    else if (message.complete) this.failureResponse?.resolve();
                 });
-                worker.on("error", fail);
-                worker.on("exit", code => fail(new Error(`failure-fold-worker-exited: ${code}`)));
                 worker.unref();
             }
+            const worker = this.failureWorker;
+            const cancelled = new Int32Array(new SharedArrayBuffer(4));
+            const now = Date.now();
+            const record = this.foldRecord = { kind: 'failure-fold', ids: [...ids], lastProgressAt: now, nextDeadline: now + this.verificationMs,
+                recovery: 'revoke-unacknowledged-fold-generation-at-existing-verification-deadline' };
             let timer: ReturnType<typeof setTimeout> | undefined;
             try {
                 await new Promise<void>((resolve, reject) => {
-                    this.failureResponse = { resolve, reject };
-                    this.foldRecord = { kind: 'failure-fold', ids: [...ids], lastProgressAt: Date.now(), nextDeadline: Date.now() + this.verificationMs,
-                        recovery: 'revoke-unacknowledged-fold-generation-at-existing-verification-deadline' };
-                    timer = setTimeout(() => {
-                        const error = new Error("failure-fold-verification-deadline: source worker did not acknowledge");
-                        Atomics.store(this.foldRevocation, 0, 1);
-                        this.failureWorkerError = error;
+                    const onStall = () => {
+                        // This batch lost its worker. The journal owner can retry after it exits.
+                        Atomics.store(cancelled, 0, 1);
+                        physicalExit = this.failureWorkerExit = worker.terminate();
                         this.failureResponse = undefined;
-                        physicalExit = this.failureWorker?.terminate();
-                        reject(error);
-                    }, this.verificationMs);
-                    this.failureWorker!.postMessage({ ids });
+                        reject(new Error("failure-fold-verification-deadline: source worker did not acknowledge"));
+                    };
+                    timer = setTimeout(onStall, this.verificationMs);
+                    this.failureResponse = { resolve, reject, progress: () => {
+                        record.lastProgressAt = Date.now();
+                        record.nextDeadline = record.lastProgressAt + this.verificationMs;
+                        clearTimeout(timer);
+                        timer = setTimeout(onStall, this.verificationMs);
+                    } };
+                    worker.postMessage({ ids, cancelled });
                 });
-            } finally { this.foldRecord = undefined; if (timer) clearTimeout(timer); }
+            } finally {
+                this.failureResponse = undefined;
+                this.foldRecord = undefined;
+                if (timer) clearTimeout(timer);
+            }
         }).finally(() => {
-            if (physicalExit) void physicalExit.then(() => release?.(), () => undefined);
-            else release?.();
+            if (physicalExit) {
+                void physicalExit.then(() => { this.failureWorkerExit = undefined; release?.(); }, () => undefined);
+            } else release?.();
         });
         this.tail = result;
         return result;

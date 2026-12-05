@@ -1,3 +1,4 @@
+import { withHarnessCommands } from "./shared-harness-commands.ts";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveReadAloudConfig, type ReadAloudConfigInput } from "./config.js";
@@ -32,7 +33,7 @@ const ReadLastParams = Type.Object({
 
 const StopParams = Type.Object({});
 
-export default function readAloudExtension(pi: ExtensionAPI): void {
+function readAloudExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "read_aloud",
     label: "Read Aloud",
@@ -119,3 +120,5 @@ function resolveMaxChars(params: ReadAloudConfigInput): number | undefined {
 function text(content: string) {
   return { content: [{ type: "text" as const, text: content }], details: undefined };
 }
+
+export default withHarnessCommands(readAloudExtension);

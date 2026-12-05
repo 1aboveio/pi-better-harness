@@ -13,11 +13,14 @@ const packageName = bundle ? 'pi-better-harness' : 'pi-better-subagents';
 const packageRoot = fileURLToPath(new URL(`../packages/${packageName}/`, import.meta.url));
 try {
     if (bundle) stageHarnessDependencies({ ignoreScripts: true });
-    const packed = JSON.parse(execFileSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', root], {
-        cwd: packageRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-    }))[0];
+    const tarballs = [packageRoot, fileURLToPath(new URL('../packages/pi-better-server/', import.meta.url))].map(cwd => {
+        const [packed] = JSON.parse(execFileSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', root], {
+            cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+        }));
+        return join(root, packed.filename);
+    });
     const installation = join(root, 'installation');
-    execFileSync('npm', ['install', '--prefix', installation, '--offline', '--ignore-scripts', '--legacy-peer-deps', '--no-audit', '--no-fund', join(root, packed.filename)], {
+    execFileSync('npm', ['install', '--prefix', installation, '--offline', '--ignore-scripts', '--legacy-peer-deps', '--no-audit', '--no-fund', ...tarballs], {
         encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     });
     const request = {

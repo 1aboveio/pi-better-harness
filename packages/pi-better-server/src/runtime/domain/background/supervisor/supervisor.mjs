@@ -1,3 +1,4 @@
+import { stopWindowsProcess } from "../shared-windows-native.mjs";
 /**
  * Caller-side API for detached local supervision: `start`, `inspect`, `stop`.
  *
@@ -621,7 +622,10 @@ class Supervisor {
                 if (!identityAllowsSignals(current))
                     return false;
                 try {
-                    stopProcessGroup(command.pid, pgid, signal);
+                    if (process.platform === "win32")
+                        stopWindowsProcess(command.pid, command.pidStartTime);
+                    else
+                        stopProcessGroup(command.pid, pgid, signal);
                     signals.push(signal);
                     signalledWhileVerified = true;
                     return true;

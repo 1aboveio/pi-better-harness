@@ -2,7 +2,7 @@
 /**
  * The one place write-deny rules are validated, stored, and put into force.
  *
- * `/sandbox deny list|add|remove|reset` and the `/sandbox rules` page are two
+ * `/harness-settings sandbox deny list|add|remove|reset` and the `/harness-settings sandbox rules` page are two
  * presentations of this module and nothing else: neither validates a path,
  * touches the override file, or talks to the controller on its own. That is
  * what keeps the slash commands and the settings page from drifting apart.
@@ -162,7 +162,7 @@ export function planDenyRuleAddition(entry, templates, projectRoot, seams = {}) 
     const template = normalizeDenyRuleTemplate(entry);
     const path = resolveDenyWriteTemplate(template, projectRoot, seams);
     if (ruleDenies(path, projectRoot, seams)) {
-        throw new DenyRuleError("unsafe", `${template} resolves to ${path}, which contains the project root ${projectRoot}. Denying it would make every write in the project fail. Deny a path inside the project instead, or use /sandbox off if you meant to turn protection off.`);
+        throw new DenyRuleError("unsafe", `${template} resolves to ${path}, which contains the project root ${projectRoot}. Denying it would make every write in the project fail. Deny a path inside the project instead, or use /harness-settings sandbox off if you meant to turn protection off.`);
     }
     for (const existing of describeDenyRules(templates, projectRoot, seams)) {
         if (existing.path === path) {
@@ -174,7 +174,7 @@ export function planDenyRuleAddition(entry, templates, projectRoot, seams = {}) 
             throw new DenyRuleError("overlapping", `${path} is already inside the write-denied directory ${existing.path} (rule ${existing.template}), so the new rule would change nothing.`);
         }
         if (ruleDenies(path, existing.path, seams)) {
-            throw new DenyRuleError("overlapping", `${path} would cover the narrower rule ${existing.template} (${existing.path}). Remove that rule first with /sandbox deny remove ${existing.template}, then add this one.`);
+            throw new DenyRuleError("overlapping", `${path} would cover the narrower rule ${existing.template} (${existing.path}). Remove that rule first with /harness-settings sandbox deny remove ${existing.template}, then add this one.`);
         }
     }
     return { template, path, templates: [...templates, template].sort() };
@@ -370,7 +370,7 @@ export class DenyRuleManager {
     #requireWritableOverride() {
         if (this.#overrideProblem === undefined)
             return;
-        throw new DenyRuleError("unreadable-override", `${this.#overrideProblem} The packaged defaults are in force. Fix that file by hand, or run /sandbox deny reset to discard it.`);
+        throw new DenyRuleError("unreadable-override", `${this.#overrideProblem} The packaged defaults are in force. Fix that file by hand, or run /harness-settings sandbox deny reset to discard it.`);
     }
     #requireProjectRoot() {
         const projectRoot = this.#controller.status().projectRoot;
@@ -420,7 +420,7 @@ export class DenyRuleManager {
             : "Write-deny rules from the packaged defaults; no override has been created.";
     }
 }
-/** Render a rule set for `/sandbox deny list` and the `/sandbox` report. */
+/** Render a rule set for `/harness-settings sandbox deny list` and the `/harness-settings sandbox` report. */
 export function formatDenyRuleReport(report) {
     const lines = [report.summary, ""];
     if (report.rules.length === 0)

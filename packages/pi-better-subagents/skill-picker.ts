@@ -326,7 +326,7 @@ export function createSkillPicker(options: SkillPickerOptions): Tui.Component & 
             const hiddenChecked = [...checked.keys()].filter((key) => !visibleChecked.has(key)).length;
             const footer = [
                 theme.fg("dim", `  ${checked.size} checked${hiddenChecked ? ` · ${hiddenChecked} checked hidden by filter` : ""}`),
-                theme.fg("dim", "  0 checked applies No skill catalog, not discovery."),
+                theme.fg("dim", "  Applying an empty selection loads no skills."),
             ];
             if (message) footer.unshift(theme.fg(error ? "error" : "muted", "  " + message.replace(/[\r\n]+/g, " ")));
             if (height < header.length + footer.length + 1) {

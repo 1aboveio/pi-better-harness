@@ -31,10 +31,10 @@ export function taskExecutionEnvironment(input) {
 const MAX_TIMEOUT_MS = 2_147_483_647;
 /** The profile's documented command-time-limit ceiling, in seconds. */
 const MAX_COMMAND_TIMEOUT_SECONDS = 2_147_483;
-export const SHELL_SCRIPTS_OFF = "Sandbox: Shell scripts are Off. Use run_application for a direct executable, or turn Shell scripts on in /sandbox.";
+export const SHELL_SCRIPTS_OFF = "Sandbox: Shell scripts are Off. Use run_application for a direct executable, or turn Shell scripts on in /harness-settings sandbox.";
 export function shellInterpreterOff(interpreter) {
     return `Sandbox: Shell scripts are Off; run_application cannot launch the shell interpreter ${interpreter}. ` +
-        "Run an application directly, or turn Shell scripts on in /sandbox.";
+        "Run an application directly, or turn Shell scripts on in /harness-settings sandbox.";
 }
 /** The SDK's timeout contract, kept verbatim so callers keep their error text. */
 export function validateTimeout(timeout) {
@@ -141,11 +141,58 @@ export function directShellInterpreter(executable, env = process.env, cwd = proc
     catch { /* A missing file fails when spawn runs it. */ }
     return undefined;
 }
-/** Spawn one process group, drain both pipes, and stop the group on cancel or timeout. */
-async function spawnTracked(file, fileArgs, options) {
+// The standalone SDK embeds its child-process utilities in the binary. Keep one
+// exit hook for live groups and drain output until inherited pipes go quiet.
+const standaloneGroups = new Set();
+function killStandaloneGroups() {
+    for (const pid of standaloneGroups) {
+        try {
+            process.kill(-pid, "SIGKILL");
+        }
+        catch { /* The group already exited. */ }
+    }
+}
+const standaloneChildren = {
+    trackDetachedChildPid(pid) {
+        if (!standaloneGroups.size)
+            process.on("exit", killStandaloneGroups);
+        standaloneGroups.add(pid);
+    },
+    untrackDetachedChildPid(pid) {
+        standaloneGroups.delete(pid);
+        if (!standaloneGroups.size)
+            process.off("exit", killStandaloneGroups);
+    },
+    waitForChildProcess(child) {
+        return new Promise((resolve, reject) => {
+            let idle;
+            const refresh = () => idle?.refresh();
+            child.stdout?.on("data", refresh);
+            child.stderr?.on("data", refresh);
+            child.once("exit", () => {
+                idle = setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy(); }, 100);
+            });
+            child.once("error", reject);
+            child.once("close", code => {
+                clearTimeout(idle);
+                child.stdout?.off("data", refresh);
+                child.stderr?.off("data", refresh);
+                resolve(code);
+            });
+        });
+    },
+};
+async function childProcessLifecycle() {
+    if (process.versions.bun)
+        return standaloneChildren;
     const sdkUtils = join(PiCodingAgent.getPackageDir(), "dist", "utils");
     const { waitForChildProcess } = await import(pathToFileURL(join(sdkUtils, "child-process.js")).href);
     const { trackDetachedChildPid, untrackDetachedChildPid } = await import(pathToFileURL(join(sdkUtils, "shell.js")).href);
+    return { waitForChildProcess, trackDetachedChildPid, untrackDetachedChildPid };
+}
+/** Spawn one process group, drain both pipes, and stop the group on cancel or timeout. */
+async function spawnTracked(file, fileArgs, options) {
+    const { waitForChildProcess, trackDetachedChildPid, untrackDetachedChildPid } = await childProcessLifecycle();
     if (options.signal?.aborted)
         throw new Error("aborted");
     return await new Promise((resolvePromise, reject) => {

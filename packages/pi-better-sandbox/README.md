@@ -13,8 +13,8 @@ pi install npm:pi-better-sandbox
 Either way you keep starting Pi the way you always have — `pi`. There is
 no launcher or wrapper command. Main, Subagents, and Background tasks all start
 inactive in fresh settings. Saved global profiles and session choices, including
-enabled switches, keep their values. Open `/sandbox` to change any column, or use
-`/sandbox on` for the current Main session. Edits apply immediately and are
+enabled switches, keep their values. Open `/harness-settings sandbox` to change any column, or use
+`/harness-settings sandbox on` for the current Main session. Edits apply immediately and are
 saved to the current session branch. **Ctrl+S** saves all three profiles as
 defaults for new sessions.
 
@@ -116,7 +116,7 @@ A task can therefore plant code that a later git command runs, through any
 repository's `.git/hooks` or `.git/config` (`core.hooksPath`, `core.fsmonitor`,
 `diff.external`, filters, aliases), submodule hooks in `.git/modules/*/hooks`,
 `gitdir:` redirects, or files that `~/.gitconfig` pulls in with `[include]`.
-`~/.gitconfig`, `~/.config/git`, and `~/.git-templates` themselves stay protected. Add your own paths to the deny list with `/sandbox deny add <path>`. Under
+`~/.gitconfig`, `~/.config/git`, and `~/.git-templates` themselves stay protected. Add your own paths to the deny list with `/harness-settings sandbox deny add <path>`. Under
 Write, those paths are also protected from removal and renaming.
 
 Space applies every change immediately, including higher permission levels,
@@ -141,7 +141,10 @@ prevent all descendant shells or guarantee an application finishes.
 
 Direct execution requires Node.js with `process.execve` (22.15+ or 24+) so an
 unsupported executable cannot fall back to a shell. Older runtimes refuse the
-launch rather than weaken the restriction.
+launch rather than weaken the restriction. Standalone Pi looks for Node in
+`/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, and `/bin`, in that order.
+For a custom installation, set `PI_BETTER_SANDBOX_NODE` to the absolute path
+of the Node executable before starting Pi.
 
 Command time limit is a hard maximum for each command: a model cannot raise it
 or bypass it by omitting a timeout, and a smaller requested timeout wins. Cleanup
@@ -197,10 +200,10 @@ literal name filtering and a bounded result limit. It does not expose command
 arguments, environment variables, debugger attachment, signals, termination,
 or emulator/ADB operations. Explicit saved values are preserved, and legacy
 saved profiles without this setting stay Off until a human enables Read;
-subagents snapshot the setting at launch. Use `/sandbox status` to see Main's
+subagents snapshot the setting at launch. Use `/harness-settings sandbox status` to see Main's
 `process_list` setting and where this session got it. While Main confinement is
 Off, its retained Process access setting cannot deny the fixed inventory tool.
-To change the value for confined use, edit **Main > Process access** in `/sandbox`
+To change the value for confined use, edit **Main > Process access** in `/harness-settings sandbox`
 (Main confinement must be On to edit the detail rows).
 No restart is needed for a local edit. Defaults saved in another session do not
 change an already running session, and reloading a saved branch restores its
@@ -318,15 +321,15 @@ operations underneath them are replaced.
 
 ## Local Permission Diagnostics
 
-Opt in with `/sandbox diagnostics on`. Saved in global `settings.json`, this
+Opt in with `/harness-settings sandbox diagnostics on`. Saved in global `settings.json`, this
 collects redacted local observations from foreground guards, guarded file
 operations, and background launch preflight, plus redacted worker reports.
 Collection is off by default and never changes permissions or uploads data.
 
-- `/sandbox diagnostics status`: show collection state and retained evidence.
-- `/sandbox diagnostics summary`: group denials and observed recoveries.
-- `/sandbox diagnostics export`: write a redacted local JSON export for sharing.
-- `/sandbox diagnostics off`: stop collection without deleting retained evidence.
+- `/harness-settings sandbox diagnostics status`: show collection state and retained evidence.
+- `/harness-settings sandbox diagnostics summary`: group denials and observed recoveries.
+- `/harness-settings sandbox diagnostics export`: write a redacted local JSON export for sharing.
+- `/harness-settings sandbox diagnostics off`: stop collection without deleting retained evidence.
 
 The bounded journal lives under `<agent-dir>/diagnostics/sandbox`: at most 2,000
 observations, 1 MiB, and 30 days. Records contain resource categories, package
@@ -350,25 +353,25 @@ directory. Existing evidence is retained; enforcement is unaffected.
 ## Commands
 
 ```text
-/sandbox                     open the permission table (text status outside TUI)
-/sandbox on                  enable protection for operations started from now on
-/sandbox off                 turn protection off for this session (interactive confirmation)
-/sandbox default on          persist opt-in and enable it now
-/sandbox default off         persist opt-out (interactive confirmation)
-/sandbox deny list           show the write-denied paths
-/sandbox deny add <path>     stop allowing writes to a path
-/sandbox deny remove <path>  allow writes to a path again
-/sandbox deny reset          drop your changes and restore the packaged defaults
-/sandbox rules               open the write-denied paths editor
+/harness-settings sandbox                     open the permission table (text status outside TUI)
+/harness-settings sandbox on                  enable protection for operations started from now on
+/harness-settings sandbox off                 turn protection off for this session (interactive confirmation)
+/harness-settings sandbox default on          persist opt-in and enable it now
+/harness-settings sandbox default off         persist opt-out (interactive confirmation)
+/harness-settings sandbox deny list           show the write-denied paths
+/harness-settings sandbox deny add <path>     stop allowing writes to a path
+/harness-settings sandbox deny remove <path>  allow writes to a path again
+/harness-settings sandbox deny reset          drop your changes and restore the packaged defaults
+/harness-settings sandbox rules               open the write-denied paths editor
 ```
 
-Sandbox status is not displayed in the footer. Use `/sandbox` to inspect the
+Sandbox status is not displayed in the footer. Use `/harness-settings sandbox` to inspect the
 permission table, or the text status report outside the TUI. Explicitly enabled
 sessions still warn when protection cannot be applied. Status reports describe
 what the runtime actually resolved, including the backend and executable, never
 what was merely configured.
 
-`/sandbox off` and `/sandbox default off` need interactive confirmation and are
+`/harness-settings sandbox off` and `/harness-settings sandbox default off` need interactive confirmation and are
 refused outright when there is no interactive UI. There is no tool for changing
 sandbox state or its rules, so the model cannot change confinement or edit the
 paths it is confined away from.
@@ -393,7 +396,7 @@ and the editor always show the canonical absolute path a rule currently resolves
 to. A directory denies its whole subtree; a file denies that exact file, whether
 or not it exists yet.
 
-`/sandbox rules` opens a compact keyboard-driven editor over the same rules:
+`/harness-settings sandbox rules` opens a compact keyboard-driven editor over the same rules:
 arrow keys to move, enter to remove the highlighted rule, or pick *Add* to type
 a new one and *Restore the packaged defaults* to start over. The slash commands
 and the editor are two front ends over one validation and persistence module, so
@@ -420,7 +423,7 @@ Your changes are written to `~/.pi/agent/settings.json` (under
 
 The override key appears the first time you add or remove a rule, or when an
 existing legacy override is migrated; installation alone writes nothing.
-`/sandbox deny reset` sets `sandboxDenyRules` to `null` and puts the defaults
+`/harness-settings sandbox deny reset` sets `sandboxDenyRules` to `null` and puts the defaults
 shipped by the installed package version back in force. The sentinel prevents a
 retained legacy file from being imported again and does not store a stale copy
 of the packaged defaults. Other Pi and harness settings remain unchanged.
@@ -442,7 +445,7 @@ settings to repair the file.
   that rule so you can remove it deliberately instead of losing it silently.
 - **A rule that contains the project root** — `.`, `..`, `/`, or `~` when your
   project lives under home. Denying it would make every write in the project
-  fail. `/sandbox off` is the thing you actually want there.
+  fail. `/harness-settings sandbox off` is the thing you actually want there.
 
 A global rule that turns out to contain the root of a *different* project stays
 in your rule set but is held out in that project, with a message saying so.
@@ -477,7 +480,7 @@ replaced by Main or fresh defaults.
 A saved permission profile keeps its values: a saved `read-write` is now shown as Write & delete, and a saved
 Subagents Outside project = Read stays Read. Only a fresh configuration, or
 **Ctrl+S** after you choose Write, uses the new Subagents default. To
-adopt it, open `/sandbox`, set Subagents → Outside project to Write, and save.
+adopt it, open `/harness-settings sandbox`, set Subagents → Outside project to Write, and save.
 
 `~/.pi/agent/sandbox.json` (`filesystem.allowWrite`, `allowRead`,
 `network.allowedDomains`) is the format of Pi's example sandbox extension. This
@@ -486,7 +489,7 @@ package never reads it, and it has no effect on the harness.
 ## Lifecycle
 
 All three sandbox switches are inactive in fresh settings. Permission edits, including
-Sandbox switches and `/sandbox on|off`, auto-persist as Pi custom entries on the
+Sandbox switches and `/harness-settings sandbox on|off`, auto-persist as Pi custom entries on the
 current session branch, not as global defaults. Resume, fork, reload and session
 tree navigation restore the latest policy on the active branch. A branch with
 no permission entry and a new session inherit saved global settings. Invalid
@@ -495,14 +498,14 @@ Ctrl+S writes all three profiles to `piBetterHarness.sandboxPermissions` in glob
 `settings.json`. When no saved profile exists, the Main switch inherits the
 activation preference from `piBetterHarness.sandbox`, including migrated legacy
 activation preferences. Background tasks initially inherits that Main profile.
-`/sandbox default on|off` remains available and updates only Main's saved switch.
+`/harness-settings sandbox default on|off` remains available and updates only Main's saved switch.
 After migration, Main changes never change Background tasks. Enable Background
 tasks while Main is Off to confine new local background launches independently.
 Running tasks keep their launch policy. The Subagents column and Tools section
 remain independent and unchanged.
 Failed default saves leave the current session's edits intact. Write-deny rules
 retain their global persistence in `piBetterHarness.sandboxDenyRules` through
-`/sandbox deny` and `/sandbox rules`. Session entries and runtime control-plane
+`/harness-settings sandbox deny` and `/harness-settings sandbox rules`. Session entries and runtime control-plane
 protections are unchanged.
 
 Toggles apply to operations launched after the change. A command already running

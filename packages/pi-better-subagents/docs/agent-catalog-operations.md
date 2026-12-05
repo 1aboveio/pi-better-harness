@@ -42,9 +42,9 @@ store. Grants remain control metadata, never definition fields, index rows,
 protocol logs, or launch recipes. As in the server's existing security model,
 a process fully controlling the same UID is outside this boundary.
 
-`/agents` is one Pi command. Dialogs use `ctx.ui.select`, `confirm`, `input`, and `editor`. `ctx.hasUI` is false in print and JSON mode. When a choice or confirmation is required there, the command returns `clarification-needed` and writes nothing.
+`/harness-settings agents` is one Pi command. Dialogs use `ctx.ui.select`, `confirm`, `input`, and `editor`. `ctx.hasUI` is false in print and JSON mode. When a choice or confirmation is required there, the command returns `clarification-needed` and writes nothing.
 
-In an interactive TUI, `/agents`, `/agents list`, and `/agents show` open a focused catalog view instead of leaving the listing in a persistent widget. Rows align name, effective model, source, and launch state; narrow terminals retain name and model. The model is the resolved actual model when available, otherwise the requested or inherited preference, or `not resolved`. Type to filter by id, name, description, or base role; use Up/Down and Enter to inspect. The detail view opens **Settings**, with Model, Effort, Skills, launch resolution, and diagnostics. **Instructions** contains the complete effective prompt (role plus agent in add mode, agent text in replace mode); this is not the task-specific launch prompt. **Files** shows definition and saved-config sources plus current session edits. Tab and Shift+Tab cycle between these pages; `p` opens Instructions. Up/Down selects settings or scrolls the current page. Left or Escape returns to Settings, then list, clears the filter, then closes. `/agents show <id>` opens that definition directly. Print/JSON callers still receive the complete text and structured result; bare `/agents` still returns help outside the custom TUI.
+In an interactive TUI, `/harness-settings agents`, `/harness-settings agents list`, and `/harness-settings agents show` open a focused catalog view instead of leaving the listing in a persistent widget. Rows align name, effective model, source, and launch state; narrow terminals retain name and model. The model is the resolved actual model when available, otherwise the requested or inherited preference, or `not resolved`. Type to filter by id, name, description, or base role; use Up/Down and Enter to inspect. The detail view opens **Settings**, with Model, Effort, Skills, launch resolution, and diagnostics. **Instructions** contains the complete effective prompt (role plus agent in add mode, agent text in replace mode); this is not the task-specific launch prompt. **Files** shows definition and saved-config sources plus current session edits. Tab and Shift+Tab cycle between these pages; `p` opens Instructions. Up/Down selects settings or scrolls the current page. Left or Escape returns to Settings, then list, clears the filter, then closes. `/harness-settings agents show <id>` opens that definition directly. Print/JSON callers still receive the complete text and structured result; bare `/harness-settings agents` still returns help outside the custom TUI.
 
 ### Model and effort edits
 
@@ -123,11 +123,11 @@ New launches and `agents_catalog` discovery use the same session overlay. Explic
 
 | Invocation | Effect |
 | --- | --- |
-| `/agents list` | Fresh read of project, personal, and bundled definitions. One bad file does not hide the others. |
-| `/agents show <id>` or `/agents inspect <id>` | Identity, role, winning source, shadowed files, inherited versus explicit fields, validation, restrictions, and launchability. |
-| `/agents create` | Named agent. Personal storage unless `--scope project`. Stores `roleId`, instruction mode, and only the overrides that were set. |
-| `/agents reload` | Inspection refresh. The next launch reads files again without this command. |
-| `/agents import-codex <file.toml>` | Explicit import of one Codex TOML file. Does not scan `.codex/agents`. |
+| `/harness-settings agents list` | Fresh read of project, personal, and bundled definitions. One bad file does not hide the others. |
+| `/harness-settings agents show <id>` or `/harness-settings agents inspect <id>` | Identity, role, winning source, shadowed files, inherited versus explicit fields, validation, restrictions, and launchability. |
+| `/harness-settings agents create` | Named agent. Personal storage unless `--scope project`. Stores `roleId`, instruction mode, and only the overrides that were set. |
+| `/harness-settings agents reload` | Inspection refresh. The next launch reads files again without this command. |
+| `/harness-settings agents import-codex <file.toml>` | Explicit import of one Codex TOML file. Does not scan `.codex/agents`. |
 
 `--scope project` is refused when `ctx.isProjectTrusted()` is false. `--scope user` and the default are the personal catalog under `$PI_CODING_AGENT_DIR/agents` (`~/.pi/agent` when unset).
 
@@ -163,7 +163,7 @@ Codex applies the agent file's model and `model_reasoning_effort` ahead of the c
 
 ## Discovery tool
 
-`agents_catalog` accepts `list` and `inspect` only. It uses the same inspection view as `/agents show`. It has no write path. Launch remains `subagent_spawn` or the batch tool, with at most one `agent` or `role` selector. Those selectors are lifecycle's wiring, not this tool.
+`agents_catalog` accepts `list` and `inspect` only. It uses the same inspection view as `/harness-settings agents show`. It has no write path. Launch remains `subagent_spawn` or the batch tool, with at most one `agent` or `role` selector. Those selectors are lifecycle's wiring, not this tool.
 
 A list line names a role by its short name (`role developer "Developer" …`), the form the `role` field takes; the inspect header, `identity.id`, and the structured `id` keep the stored id `role.developer`. Named agents show their full `agent.<slug>` id in both. Each list line and the inspect header end with the definition's default model and effort when one is set, such as `default openai/gpt-6.1-sol@high`: a role's own default, or a named agent's override or inherited role default. The structured view carries the same value as `defaults: { model, effort, label }`, or `null` when neither is set. A spawn that omits `model` and `thinking` uses it. When a catalog launch's model or effort differs from it, the launch line (and each batch job line) adds a note such as `model openai/gpt-6-astra@high (role developer default openai/gpt-6.1-sol@high)`; a named agent's note reads `agent default …`. Only the fields the definition sets are compared. The note names the cause: a fallback from an unavailable default reads `(role developer default openai/gpt-6.1-sol@high unavailable; foreground fallback)` (or `same-tier` / `configured-default`), and an effort the model cannot run adds `effort capped at <level> by the model`.
 

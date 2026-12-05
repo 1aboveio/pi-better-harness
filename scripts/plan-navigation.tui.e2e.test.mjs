@@ -55,14 +55,14 @@ test("golden path: the todo stays passive and right arrow remains editor input",
   waitForScreen((screen) => screen.includes("draft"));
   assert.doesNotMatch(captureScreen(), /^› /m, "typing does not focus the todo");
   sendKey("C-u");
-  sendLiteral("\x1b[200~/todo hide\x1b[201~");
+  sendLiteral("\x1b[200~/harness-settings todo hide\x1b[201~");
   sendKey("Enter");
   waitForScreen((screen) => !/^todo(?:\s|$)/m.test(screen));
-  sendLiteral("/todo");
+  sendLiteral("/harness-settings todo");
   sendKey("Enter");
   const revealed = waitForScreen((screen) => /^todo  1\/3 complete/im.test(screen) &&
     screen.includes("Implement todo navigation") && !/^› /m.test(screen));
-  assert.doesNotMatch(revealed, /after: step_1|↑↓ navigate/, "/todo must reveal the compact overview, not the removed detail view");
+  assert.doesNotMatch(revealed, /after: step_1|↑↓ navigate/, "/harness-settings todo must reveal the compact overview, not the removed detail view");
 });
 
 // @covers todo.workflow-projection
@@ -98,7 +98,7 @@ test("golden path: Rush-owned units appear in the real todo widget", () => {
   assert.equal(tasks[0].indexOf("│"), 49);
   assert.doesNotMatch(widget, /Old generic step/);
   const dividerAt = (screen, column) => screen.split("\n").some(line => line.includes("#214") && line.indexOf("│") === column);
-  sendLiteral("\x1b[200~/todo split 3:2\x1b[201~");
+  sendLiteral("\x1b[200~/harness-settings todo split 3:2\x1b[201~");
   sendKey("Enter");
   let adjusted = waitForScreen(screen => dividerAt(screen, 59));
   if (process.env.PI_TODO_TUI_MOUSE === "1" || process.env.PI_PLAN_TUI_MOUSE === "1") {
@@ -113,13 +113,13 @@ test("golden path: Rush-owned units appear in the real todo widget", () => {
     adjusted = waitForScreen(screen => dividerAt(screen, 39));
     assert.match(adjusted, /#215 Add mux support/);
   }
-  sendLiteral("\x1b[200~/todo split 1:1\x1b[201~");
+  sendLiteral("\x1b[200~/harness-settings todo split 1:1\x1b[201~");
   sendKey("Enter");
   waitForScreen(screen => dividerAt(screen, 49));
-  sendLiteral("\x1b[200~/todo hide\x1b[201~");
+  sendLiteral("\x1b[200~/harness-settings todo hide\x1b[201~");
   sendKey("Enter");
   waitForScreen((screen) => !/^todo(?:\s|$)/m.test(screen));
-  sendLiteral("/todo");
+  sendLiteral("/harness-settings todo");
   sendKey("Enter");
   const revealed = waitForScreen((screen) => screen.includes("rush-issues · rev 7") &&
     /^todo  0\/2 complete/im.test(screen) && !/^› /m.test(screen));
@@ -154,7 +154,7 @@ test("long todos fold through commands, survive reload, and accept fullscreen mo
   let screen = waitForScreen((value) => value.includes("... 4 more steps"));
   assert.doesNotMatch(screen, /Long task 9/);
   assert.equal(todoHeader(screen), "todo ▸  0/9 complete", "the fold caret follows the Todo title at the compact width");
-  sendLiteral("\x1b[200~/todo expand\x1b[201~");
+  sendLiteral("\x1b[200~/harness-settings todo expand\x1b[201~");
   sendKey("Enter");
   screen = waitForScreen((value) => /○\s+9\s+Long task 9/.test(value));
   assert.equal(todoHeader(screen), "todo ▾  0/9 complete");
@@ -162,7 +162,7 @@ test("long todos fold through commands, survive reload, and accept fullscreen mo
   sendKey("Enter");
   screen = waitForScreen((value) => value.includes("Reloaded") && /○\s+9\s+Long task 9/.test(value));
   assert.equal(todoHeader(screen), "todo ▾  0/9 complete", "reload keeps the expanded Todo and its caret state");
-  sendLiteral("\x1b[200~/todo collapse\x1b[201~");
+  sendLiteral("\x1b[200~/harness-settings todo collapse\x1b[201~");
   sendKey("Enter");
   screen = waitForScreen((value) => value.includes("... 4 more steps") && !/○\s+9\s+Long task 9/.test(value));
   assert.equal(todoHeader(screen), "todo ▸  0/9 complete");
@@ -214,7 +214,7 @@ test("dynamic Todo keeps tasks beside the review loop and reflows in a narrow te
   assert.match(narrow, /^✓ Draft[^│\n]*│ ✓ Draft report/m);
   execFileSync("tmux", ["resize-window", "-t", session, "-x", "30", "-y", "35"]);
   waitForScreen(screen => screen.includes("↺ Review draft") && /^✓ Draft report *$/m.test(screen) && !screen.includes("│ ✓ Draft report"));
-  sendLiteral("\x1b[200~/todo split 2:1\x1b[201~");
+  sendLiteral("\x1b[200~/harness-settings todo split 2:1\x1b[201~");
   sendKey("Enter");
   execFileSync("tmux", ["resize-window", "-t", session, "-x", "120", "-y", "35"]);
   waitForScreen(screen => screen.split("\n").some(line => line.startsWith("✓ Draft report") && line.indexOf("│") === 79));

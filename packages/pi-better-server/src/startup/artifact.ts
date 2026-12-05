@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync, gunzipSync } from "node:zlib";
 import type { ServerArtifact, ServerBuild, RuntimePlatform, StagedRuntime } from "./managed-types.ts";
-import { digest, stable, validateBuild, validatePayload, validateStaged, type ArtifactPayload } from "../../scripts/private-runtime/format.ts";
+import { PINNED_NODE_VERSION, digest, stable, validateBuild, validatePayload, validateStaged, type ArtifactPayload } from "../../scripts/private-runtime/format.ts";
 
 export const ownPackageDir = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -37,7 +37,7 @@ export function createServerArtifact(options: { platform: RuntimePlatform; packa
   files.sort((a, b) => a.path.localeCompare(b.path, "en"));
   const identity = {
     format: 1 as const, sourceDigest: digest(stable(files)), piSdkVersion: lock.packages[""].dependencies["@earendil-works/pi-coding-agent"],
-    nodeVersion: "24.14.1", platform: options.platform, dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
+    nodeVersion: PINNED_NODE_VERSION, platform: options.platform, dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
   };
   const build: ServerBuild = { ...identity, contentId: digest(stable(identity)) };
   const payload = { format: 1 as const, build, files };
@@ -46,9 +46,14 @@ export function createServerArtifact(options: { platform: RuntimePlatform; packa
   return { build, bytes, sha256: digest(bytes) };
 }
 
+export function decodeServerArchive(bytes: Buffer): ArtifactPayload {
+  if (bytes.length > 32 * 1024 * 1024) throw new Error("Artifact: compressed size limit");
+  return validatePayload(JSON.parse(gunzipSync(bytes, { maxOutputLength: 64 * 1024 * 1024 }).toString("utf8")));
+}
+
 export function decodeServerArtifact(artifact: ServerArtifact): ArtifactPayload {
   if (artifact.bytes.length > 32 * 1024 * 1024 || digest(artifact.bytes) !== artifact.sha256) throw new Error("Artifact: compressed integrity mismatch or size limit");
-  const payload = validatePayload(JSON.parse(gunzipSync(artifact.bytes, { maxOutputLength: 64 * 1024 * 1024 }).toString("utf8")));
+  const payload = decodeServerArchive(artifact.bytes);
   if (stable(payload.build) !== stable(artifact.build)) throw new Error("Artifact: build identity mismatch");
   return payload;
 }

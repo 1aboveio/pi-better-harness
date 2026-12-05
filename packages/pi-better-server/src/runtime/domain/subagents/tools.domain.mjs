@@ -256,6 +256,7 @@ export function subagentListTool(Type, baseSession = {}) {
         promptSnippet: "List background subagent runs and their status",
         parameters: Type.Object({
             all: Type.Optional(Type.Boolean({ description: "If true, list every run on this machine. Default false = current folder and its descendants, regardless of foreground session." })),
+            source: Type.Optional(Type.String({ description: "List managed or direct runs. In auto mode the default is the backend of the last launch. Use the same source when continuing a page." })),
             limit: Type.Optional(Type.Number({ description: `Maximum rows to display (default ${SUBAGENT_LIST_DEFAULT_LIMIT}, max ${SUBAGENT_LIST_MAX_LIMIT}; larger values are clamped).` })),
             status: Type.Optional(Type.Array(Type.String(), { description: `Effective statuses to include: ${SUBAGENT_LIST_STATUSES.join(", ")}.` })),
             cursor: Type.Optional(Type.String({ description: "Caller-owned page or status cursor from a previous list response." })),

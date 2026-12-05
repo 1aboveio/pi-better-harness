@@ -38,7 +38,7 @@ for (const failure of ["throw", "explicit"]) {
     const before = messages.length;
     state = "unknown"; notify(); await flush();
     assert.equal(snapshots.at(-1)?.coverage, "unverified");
-    await commands.get("better-activity").handler("", ctx);
+    await commands.get("harness-settings").handler("better-activity", ctx);
     assert.equal(snapshots.at(-1)?.coverage, "unverified", "a failed read must not resurrect a verified cache");
     await handlers.get("agent_settled")({}, ctx);
     const unknownReads = reads;
@@ -94,7 +94,7 @@ for (const inspection of ["command", "tool", "registration", "replacement"]) {
     if (registering) {
       // Expire the cache without firing timers, then start an explicit read.
       t.mock.timers.setTime(100_001);
-      oldInspection = commands.get("better-activity").handler("", ctx);
+      oldInspection = commands.get("harness-settings").handler("better-activity", ctx);
     } else notify(); // A captures running, then waits while the task completes.
     assert.equal(typeof resolveOld, "function");
     defer = false;
@@ -104,14 +104,14 @@ for (const inspection of ["command", "tool", "registration", "replacement"]) {
       // Re-registering even the same object invalidates its in-flight reads.
       events.emit("pi-better-goal:register-provider", inspection === "replacement" ? { ...provider } : provider);
       await flush();
-    } else if (inspection === "command") await commands.get("better-activity").handler("", ctx);
+    } else if (inspection === "command") await commands.get("harness-settings").handler("better-activity", ctx);
     else await tools.get("get_background_activity").execute("inspect", {}, undefined, undefined, ctx);
     if (inspection !== "registration") assert.equal(snapshots.at(-1)?.backgroundRunning, false);
     resolveOld({ providerId: "subagents", nextDeadline: null,
       items: [{ id: "worker", status: "running", active: true }] });
     await oldInspection;
     await flush();
-    if (registering) await commands.get("better-activity").handler("", ctx);
+    if (registering) await commands.get("harness-settings").handler("better-activity", ctx);
     assert.equal(snapshots.at(-1)?.backgroundRunning, false, "pending pass must not reuse the older running result");
     const settledReads = reads, beforeWake = messages.length;
     t.mock.timers.tick(60_000);

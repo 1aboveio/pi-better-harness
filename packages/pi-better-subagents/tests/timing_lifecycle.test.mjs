@@ -285,6 +285,7 @@ describe("harness timing: launch", () => {
             assert.ok(log, "the fake child recorded its arguments");
             assert.match(log, /--extension \S*child-steer\.ts/);
             assert.match(log, /--extension \S*child-ownership\.ts/, "single clean launches carry ownership enforcement");
+            assert.match(log, /--extension \S*codex-model-prompt[/\\]index\.ts/, "isolated workers load the model prompt without loading foreground tools");
             assert.ok(log.includes(`"steerFile":"${steerPath(run.id)}"`), "the child learns where its steer requests appear");
             await reap(run);
         } finally { await h.shutdown(); }

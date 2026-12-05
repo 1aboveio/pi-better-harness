@@ -1,4 +1,6 @@
+import { withHarnessCommands } from "../shared-harness-commands.ts";
 import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { registerOnce, remoteSessionsEnabled } from "../remote-feature.ts";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { DaemonClient } from "../client.ts";
@@ -18,7 +20,7 @@ import { browseRemoteFolders } from "./folder-browser.ts";
 import { showRemoteProgress } from "./remote-progress.ts";
 import { NATIVE_RECONNECT_CAPABILITIES, openUpgradeTransport } from "./upgrade-transport.ts";
 
-const USAGE = "/remote connect <ssh-alias|localhost> [--cwd <remote-path>] [--session <id>] [--remote-dir <server-dir>]";
+const USAGE = "/harness-settings remote connect <ssh-alias|localhost> [--cwd <remote-path>] [--session <id>] [--remote-dir <server-dir>]";
 /** `localhost` names the daemon on this machine: a plain Unix socket, no SSH setup. */
 export { LOCAL_HOST };
 export const isLocalHost = (host: string): boolean => host === LOCAL_HOST;
@@ -84,7 +86,7 @@ export function registerRemoteClient(pi: ExtensionAPI, dependencies: RemoteClien
       const ui = ctx.ui;
       try {
         if (bridgeError) throw bridgeError;
-        if (!ctx.hasUI) throw new Error("/remote requires Pi's interactive terminal UI");
+        if (!ctx.hasUI) throw new Error("/harness-settings remote requires Pi's interactive terminal UI");
         if (/^pull(?:\s|$)/.test(args.trim())) {
           const transfer = parseRemoteTransferArgs(args);
           const header = ctx.sessionManager.getHeader();
@@ -106,7 +108,7 @@ export function registerRemoteClient(pi: ExtensionAPI, dependencies: RemoteClien
         if (!options) return;
         if (!ctx.isIdle()) throw new Error("Wait for the local session to finish or abort it before connecting remotely");
         const bridge = getPi12Bridge(ctx.sessionManager);
-        if (!bridge) throw new Error("The Pi native remote bridge was not captured. Load this extension at Pi startup, then try /remote again.");
+        if (!bridge) throw new Error("The Pi native remote bridge was not captured. Load this extension at Pi startup, then try /harness-settings remote again.");
         // Only plain data and stable UI bindings survive the local runtime replacement.
         const header = ctx.sessionManager.getHeader();
         const localSession: TransferFrontend["localSession"] = ctx.sessionManager.getEntries().length ? {
@@ -215,12 +217,12 @@ export async function connectHost(options: RemoteOptions, local: LocalFrontend):
           pendingClient = await DaemonClient.connect(pendingTarget.socketPath, { signal, hello: { capabilities: [...NATIVE_RECONNECT_CAPABILITIES] } });
         } catch (error) {
           if (!localConnect) throw error;
-          throw new Error(`Could not reach the local Pi server at ${pendingTarget.socketPath}: ${error instanceof Error ? error.message : String(error)}. Start it with the pi-better-server CLI or install the native runtime, then retry /remote connect localhost.`);
+          throw new Error(`Could not reach the local Pi server at ${pendingTarget.socketPath}: ${error instanceof Error ? error.message : String(error)}. Start it with the pi-better-server CLI or install the native runtime, then retry /harness-settings remote connect localhost.`);
         }
         signal.throwIfAborted();
         stage("checking server compatibility...");
         const capabilities = pendingClient.server?.capabilities ?? [];
-        if (!["native-client-v1", "session-browser-v1"].every(capability => capabilities.includes(capability))) throw new Error("This daemon does not support the /remote session browser yet. Update pi-better-server on the remote host; the local session is unchanged.");
+        if (!["native-client-v1", "session-browser-v1"].every(capability => capabilities.includes(capability))) throw new Error("This daemon does not support the /harness-settings remote session browser yet. Update pi-better-server on the remote host; the local session is unchanged.");
         return { target: pendingTarget, client: pendingClient };
       } catch (error) {
         pendingClient?.close();
@@ -274,12 +276,26 @@ export async function connectHost(options: RemoteOptions, local: LocalFrontend):
           void closeInitialTransport().catch(error => ui.notify(`Remote tunnel cleanup: ${String(error)}`, "warning"));
         },
         onDisconnect: () => {
-          ui.notify(`Disconnected from ${options.host}. Remote work has not been aborted. Use /remote disconnect to return locally, then reconnect.`, "warning");
+          ui.notify(`Disconnected from ${options.host}. Remote work has not been aborted. Use /harness-settings remote disconnect to return locally, then reconnect.`, "warning");
         },
         localCommandCompletions: (prefix) => argumentCompletions(prefix, true),
         onLocalCommand: async (text) => {
-          if (!/^\/remote(?:\s|$)/.test(text)) return false;
-          const args = text.replace(/^\/remote(?:\s|$)/, "").trim();
+          const match = /^\/(?:better-)?harness-settings(?:\s+(.*))?$/s.exec(text.trim());
+          if (!match) return false;
+          const route = match[1]?.trim() ?? "";
+          if (route && !/^remote(?:\s|$)/.test(route)) return false;
+          let args = route.slice("remote".length).trim();
+          if (!route) {
+            const { createSettingsMenu } = await import("../shared-harness-menu.ts");
+            const rows = remoteArgumentCompletions("", true) ?? [];
+            const selection = await ui.custom<string | undefined>((tui, theme, _kb, done) => createSettingsMenu({
+              title: "Harness settings", theme, height: () => tui.terminal.rows,
+              sections: [{ title: "Remote", items: rows.map(row => ({ id: row.value, label: row.description ?? row.label, kind: "page" })) }],
+              back: () => done(undefined), activate: item => done(item.id),
+            }));
+            if (!selection) return true;
+            args = selection;
+          }
           if (/^pull(?:\s|$)/.test(args)) {
             await pullAttachedSession(parseRemoteTransferArgs(args), {
               ui, cwd: local.cwd, resolveTarget: local.dependencies.resolveTarget,
@@ -308,7 +324,7 @@ export async function connectHost(options: RemoteOptions, local: LocalFrontend):
     await bridge.attach(remote);
     endBrowse = undefined;
     attached = true;
-    ui.notify(`Attached to ${options.host}:${cwd}. /remote opens the server's sessions; /remote disconnect returns locally.`, "info");
+    ui.notify(`Attached to ${options.host}:${cwd}. /harness-settings remote opens the server's sessions; /harness-settings remote disconnect returns locally.`, "info");
   } finally {
     try { endBrowse?.(); }
     finally { if (!attached) await closeInitialTransport(); }
@@ -407,4 +423,9 @@ export async function syncPackages(
   return true;
 }
 
-export default function remoteClientExtension(pi: ExtensionAPI): void { registerRemoteClient(pi); }
+function remoteClientExtension(pi: ExtensionAPI): void {
+  if (remoteSessionsEnabled()) registerOnce(pi, "remote", () => registerRemoteClient(pi));
+  else registerLocalOwnershipGuard(pi);
+}
+
+export default withHarnessCommands(remoteClientExtension);

@@ -5,7 +5,6 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import background from "../packages/pi-better-background-tasks/src/index.ts";
@@ -88,6 +87,7 @@ for (const resumed of [false, true]) {
     ({ session } = await createAgentSession({ cwd: root, agentDir: root, sessionManager: manager, settingsManager, resourceLoader,
       modelRuntime, model: modelRuntime.getModel("startup-test", "offline") }));
     await session.bindExtensions({ mode: "rpc" });
+    await t.waitFor(() => assert.ok(requests.includes("hello")));
     await session.prompt("ordinary input");
     assert.equal(session.messages.at(-1)?.content[0]?.text, "fixture reply");
     for (const name of ["subagent_list", "bg_task_list"]) {
@@ -100,8 +100,8 @@ for (const resumed of [false, true]) {
       await t.waitFor(() => assert.ok(subscriptions.some(scope => scope.background) && subscriptions.some(scope => !scope.background)));
       assert.ok(subscriptions.every(scope => scope.sessionId === manager.getSessionId()));
     } else {
-      await delay(50);
-      assert.deepEqual(requests, []);
+      await t.waitFor(() => assert.deepEqual(requests, ["hello"]));
+      assert.deepEqual(subscriptions, [], "an idle session warms the transport without subscribing");
       const ctx = session.extensionRunner.createContext();
       const list = session.getToolDefinition("subagent_list");
       const results = Promise.all(["a", "b"].map(key => list.execute(key, { limit: 1 }, undefined, undefined, ctx)));

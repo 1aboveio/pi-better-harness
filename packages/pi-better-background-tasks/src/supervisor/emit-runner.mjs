@@ -35,6 +35,7 @@ const outputDir = process.argv[2] ? resolve(process.argv[2]) : join(here, "gener
 
 /** Runtime entry first; everything else is reachable from it. */
 const CLOSURE = [
+  { source: join(here, "..", "shared-windows-native.mjs"), out: "shared-windows-native.mjs" },
   { source: join(here, "..", "shared-operation-coordinator", "src", "task-lifetime.ts"), out: "task-lifetime.mjs" },
   { source: join(here, "runner.ts"), out: "runner.mjs" },
   { source: join(here, "store.ts"), out: "store.mjs" },
@@ -72,7 +73,7 @@ function rewriteSpecifiers(code, sourcePath) {
     }
     return `${prefix}./${target}${suffix}`;
   };
-  const rewritten = code.replace(/(from\s*")((?:\.\.?\/)[^"]*\.ts)(")/g, replace);
+  const rewritten = code.replaceAll('from "../shared-windows-native.mjs"', 'from "./shared-windows-native.mjs"').replace(/(from\s*")((?:\.\.?\/)[^"]*\.ts)(")/g, replace);
   const dynamicRewritten = rewritten.replace(/(import\s*\(\s*")((?:\.\.?\/)[^"]*\.ts)(")/g, replace);
   const leftover = dynamicRewritten.match(/(?:from\s*"|import\s*\(\s*")((?:\.\.?\/)[^"]*\.ts)"/);
   if (leftover) {

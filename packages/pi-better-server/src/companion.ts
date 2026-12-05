@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 export interface CompanionInfo {
@@ -58,6 +59,17 @@ export class CompanionManager {
     return (await run("tmux", this.tmux("has-session", "-t", `=${name}`))).code === 0;
   }
 
+  async frame(sessionId: string) {
+    if (!this.options.isReady(sessionId)) return null;
+    const target = "=" + CompanionManager.sessionName(sessionId) + ":";
+    const tmux = (...args: string[]) => promisify(execFile)("tmux", this.tmux(...args), { timeout: 1500 });
+    const {stdout: position} = await tmux("display-message", "-p", "-t", target, "#{pane_id} #{cursor_x} #{cursor_y} #{cursor_flag}");
+    const [pane, x, y, visible] = position.trim().split(" ");
+    if (!pane || !/^%\d+$/.test(pane)) throw new Error("Companion pane is unavailable");
+    const {stdout: screen} = await tmux("capture-pane", "-p", "-N", "-t", pane);
+    return { kind:"companion", screen, cursor:visible === "1" ? {x:Number(x), y:Number(y)} : null };
+  }
+
   /** Start the companion for a session, or return the one already running. Calls for one session are serialized. */
   start(sessionId: string, cwd: string): Promise<CompanionInfo> {
     const running = this.inFlight.get(sessionId);
@@ -73,7 +85,7 @@ export class CompanionManager {
     if (await this.exists(name)) return { tmuxSession: name, attach, created: false };
 
     const command = this.options.command?.(sessionId, this.options.socketPath) ?? [process.execPath, REMOTE_CLI, "console", sessionId, "--companion", "--socket", this.options.socketPath];
-    const made = await run("tmux", this.tmux("new-session", "-d", "-s", name, "-x", "200", "-y", "50", "-c", cwd, "--", ...command));
+    const made = await run("tmux", this.tmux("new-session", "-d", "-e", "PI_BETTER_SERVER_ENABLE_REMOTE=1", "-s", name, "-x", "200", "-y", "50", "-c", cwd, "--", ...command));
     if (made.code !== 0) {
       throw new Error(made.code === 127 ? "tmux is not installed on this host; attach needs it" : `tmux could not start the companion: ${made.stderr.trim() || `exit ${made.code}`}`);
     }

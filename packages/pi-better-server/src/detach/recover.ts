@@ -1,5 +1,5 @@
 /**
- * Recovery for a local session a failed /detach left fenced. Acts on the local
+ * Recovery for a local session a failed /harness-settings detach left fenced. Acts on the local
  * record (no daemon owns a local session's fence) and first asks the daemon
  * whether it holds the session, so a recovery never leaves two live writers.
  */

@@ -10,6 +10,12 @@ interface ActivityProvider {
 
 /** One bus per hosted session; legacy providers may conservatively report process-wide work. */
 export class SessionActivity {
+  private mcpServers?: Array<{name: string; status: string; source: string; toolCount?: number}>;
+
+  observedMcpServers() {
+    if (!this.mcpServers || this.runtimeRevoked) throw new Error("MCP provider inventory is unavailable in this session.");
+    return this.mcpServers;
+  }
   private recordCounter = 0;
   private handlerRecords = new Map<number, number>();
   private providerRecords = new Map<string, { lastProgressAt: number; state: string }>();
@@ -82,6 +88,18 @@ export class SessionActivity {
     this.enterTool = enterTool;
     this.enterCommand = enterCommand;
     this.log = log;
+    this.events.on("pi-mcp-adapter/status/v1", (value: unknown) => {
+      const snapshot = value as {version?: unknown; servers?: unknown} | null;
+      this.mcpServers = undefined;
+      if (snapshot?.version !== 1 || !Array.isArray(snapshot.servers)) return;
+      const servers = [];
+      for (const server of snapshot.servers) {
+        if (typeof server?.name !== "string" || !["connected","not-connected","cached","failed","disabled","needs-auth"].includes(server.status)) return;
+        servers.push({name:server.name, status:server.status, source:"Configured providers",
+          ...(Number.isSafeInteger(server.toolCount) && server.toolCount >= 0 && {toolCount:server.toolCount})});
+      }
+      this.mcpServers = servers;
+    });
     this.events.on("pi-better-runtime:connect", (request: any) => {
       if (!workClient || this.disposed || this.runtimeRevoked || typeof request?.accept !== "function") return;
       try {
@@ -132,6 +150,7 @@ export class SessionActivity {
 
   /** After shutdown, before any new factories run; the host admission guard has already proved idleness. */
   resetRuntime(): void {
+    this.mcpServers = undefined;
     for (const client of this.workClients) client.close();
     this.workClients.clear();
     for (const unsubscribe of this.unsubscribers.values()) unsubscribe();

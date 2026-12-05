@@ -16,6 +16,8 @@ export type GoalPanelStartRequest =
 
 export interface OutcomeAcceptedEvent {
   sessionId: string;
+  /** The Goal extension fills this in synchronously for the update_todo reply. */
+  feedback?: string;
   reopenedGoalId?: string;
   outcome: {
     objective: string;
@@ -44,6 +46,7 @@ export function canStartGoalFromOutcome(value: unknown, reopenedGoal?: Pick<Goal
  */
 export interface TaskContextRequest {
   action: TaskContextAction;
+  auditHandled?: boolean;
   savedGoal?: { objective: string; status: string; goalId?: string; reopenedGoalId?: string };
   handoffOwner?: string;
   manual?: boolean;

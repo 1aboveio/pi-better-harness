@@ -34,10 +34,16 @@ test("packed standalone packages use one pinned socket runtime, including cached
   delete env.PI_SERVER_COMMAND; delete env.PI_SERVER_LAUNCHER;
   const downloadTrace = join(evidence, "node-downloads");
   if (env.PI_TEST_NODE_ARCHIVE) {
-    const tools = join(evidence, "tools"); mkdirSync(tools);
-    // Only the external download is substituted; the installer authenticates the official archive.
-    writeFileSync(join(tools, "curl"), `#!/bin/sh\nprintf 'download\\n' >> "$PI_TEST_DOWNLOAD_TRACE"\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = -o ]; then shift; cp "$PI_TEST_NODE_ARCHIVE" "$1"; exit $?; fi\n  shift\ndone\nexit 1\n`, { mode: 0o700 });
-    env.PATH = `${tools}:${env.PATH}`; env.PI_TEST_DOWNLOAD_TRACE = downloadTrace;
+    const preload = join(evidence, "pinned-download.mjs");
+    writeFileSync(preload, `
+      import { appendFileSync, readFileSync } from "node:fs";
+      const fetch = globalThis.fetch;
+      globalThis.fetch = (url, options) => {
+        if (!String(url).startsWith("https://nodejs.org/dist/")) return fetch(url, options);
+        appendFileSync(${JSON.stringify(downloadTrace)}, "download\\n");
+        return Promise.resolve(new Response(readFileSync(process.env.PI_TEST_NODE_ARCHIVE)));
+      };`);
+    env.NODE_OPTIONS = [env.NODE_OPTIONS, "--import", pathToFileURL(preload).href].filter(Boolean).join(" ");
   }
   const stop = async () => {
     const owner = inspectDaemonOwner(serverDir);
@@ -67,6 +73,9 @@ test("packed standalone packages use one pinned socket runtime, including cached
   for (const name of ["packages", "scripts"]) cpSync(join(workspace, name), join(packWorkspace, name), { recursive: true, filter: include });
   for (const name of ["package.json", "package-lock.json"]) cpSync(join(workspace, name), join(packWorkspace, name));
   symlinkSync(join(workspace, "node_modules"), join(packWorkspace, "node_modules"), "dir");
+  const packedServer = await execute("npm", ["pack", "--json", "--pack-destination", evidence], join(packWorkspace, "packages/pi-better-server"), env);
+  assert.equal(packedServer.code, 0, packedServer.stderr);
+  const serverArchive = join(evidence, JSON.parse(packedServer.stdout.slice(packedServer.stdout.indexOf("[")))[0].filename);
   for (const name of ["pi-better-subagents", "pi-better-background-tasks"]) {
     const packed = await execute("npm", ["pack", "--json", "--pack-destination", evidence], join(packWorkspace, "packages", name), env);
     writeFileSync(join(evidence, `${name}-pack.log`), packed.stderr);
@@ -75,7 +84,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
     archives.push(join(evidence, record.filename));
     const install = join(evidence, name); mkdirSync(install);
     writeFileSync(join(install, "package.json"), JSON.stringify({ private: true, type: "module" }));
-    const result = await execute("npm", ["install", "--prefix", install, "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", join(evidence, record.filename)], install, env);
+    const result = await execute("npm", ["install", "--prefix", install, "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", serverArchive, join(evidence, record.filename)], install, env);
     writeFileSync(join(evidence, `${name}-install.log`), result.stdout + result.stderr);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(existsSync(join(install, "node_modules/@earendil-works/pi-coding-agent")), false, "query installation needs no SDK");
@@ -100,14 +109,22 @@ test("packed standalone packages use one pinned socket runtime, including cached
     const readyActivity=(context=ctx)=>goalActivityWhenReady(provider,context,value=>backgroundGoalObservation(pi,value));
   `;
   const coldScript = entryScript + `
+    const observation=await jiti.import(pathToFileURL(${JSON.stringify(join(dirname(clients[0]!), "../../../work-observation.ts"))}).href);
+    let startupWorkers=0;
+    process.on('worker',()=>startupWorkers++);
     try {
       registerTools(pi); registerBackgroundTasksGoalProvider(pi);
+      observation.configureWorkObservation(process.env.PI_CODING_AGENT_DIR,{cwd:ctx.cwd,sessionId:'parent'},()=>{});
+      observation.warmWorkRuntime();
       const listed=await tools.get('bg_task_list').execute('cold',{},undefined,undefined,ctx);
+      await observation.activateWorkObservation();
+      assert.equal(observation.workObservation()?.status,'ready');
+      assert.equal(startupWorkers,1,'Subagents and Background share one cold-start worker');
       assert.match(listed.content[0].text,/No background tasks found \\(current session\\)/);
       const activity=await readyActivity(); assert.deepEqual(activity.items,[]);
       const foreign=await readyActivity({...ctx,sessionManager:{getSessionId:()=> 'foreign'}}); assert.deepEqual(foreign.items,[]);
       console.log(JSON.stringify({list:listed,activity,foreign}));
-    } finally {closeBackgroundObservation(pi)}
+    } finally {observation.stopWorkObservation();closeBackgroundObservation(pi)}
   `;
   const cold = await execute(process.execPath, ["--input-type=module", "-e", coldScript], workspace, env, t.signal);
   writeFileSync(join(evidence, "cold-background-entry.log"), cold.stdout + cold.stderr);
@@ -154,7 +171,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
   assert.equal(JSON.parse(second.stdout).serverDir, status.serverDir);
   const duplicate = join(evidence, "duplicate"); mkdirSync(duplicate);
   writeFileSync(join(duplicate, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  const copy = await execute("npm", ["install", "--prefix", duplicate, "--offline", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", archives[0]!], duplicate, env);
+  const copy = await execute("npm", ["install", "--prefix", duplicate, "--offline", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", serverArchive, archives[0]!], duplicate, env);
   assert.equal(copy.code, 0, copy.stderr);
   const copyStatus = await execute(process.execPath, [join(duplicate, "node_modules/pi-better-subagents/runtime-client/src/runtime/status-cli.mjs")], workspace, env);
   assert.equal(copyStatus.code, 0, copyStatus.stderr);
@@ -177,18 +194,19 @@ test("packed standalone packages use one pinned socket runtime, including cached
   writeFileSync(join(alternativeSource, "package.json"), JSON.stringify({ name: "incompatible-build-fixture", version: "9.0.0", type: "module" }));
   const alternative = createServerArtifact({ platform: `${process.platform}-${process.arch}` as RuntimePlatform, packageDir: alternativeSource });
   const artifactBase = join(dirname(clients[0]!), "../../artifacts", alternative.build.platform);
-  const originalManifest = readFileSync(`${artifactBase}.json`), originalArchive = readFileSync(`${artifactBase}.gz`);
+  const archivePath = createRequire(clients[0]!).resolve(`pi-better-server/runtime-artifacts/${alternative.build.platform}.gz`);
+  const originalManifest = readFileSync(`${artifactBase}.json`), originalArchive = readFileSync(archivePath);
   const compatibleOwner = inspectDaemonOwner(serverDir);
   try {
     writeFileSync(`${artifactBase}.json`, JSON.stringify({ build: alternative.build, sha256: alternative.sha256 }));
-    writeFileSync(`${artifactBase}.gz`, alternative.bytes);
+    writeFileSync(archivePath, alternative.bytes);
     const incompatible = await execute(process.execPath, [clients[0]!], workspace, { ...env, PI_SERVER_DIR: join(evidence, "incompatible-alternate") });
     writeFileSync(join(evidence, "incompatible-status.log"), incompatible.stdout + incompatible.stderr);
     assert.notEqual(incompatible.code, 0); assert.match(incompatible.stderr, /capability-mismatch/);
     assert.deepEqual(inspectDaemonOwner(serverDir), compatibleOwner);
     assert.equal(existsSync(join(evidence, "incompatible-alternate")), false);
   } finally {
-    writeFileSync(`${artifactBase}.json`, originalManifest); writeFileSync(`${artifactBase}.gz`, originalArchive);
+    writeFileSync(`${artifactBase}.json`, originalManifest); writeFileSync(archivePath, originalArchive);
   }
   await stop();
   // R1: durable transport registration survives both clean exit and a crashed cached connection.
