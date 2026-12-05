@@ -57,9 +57,20 @@ export async function consoleDaemon(dir,args) {
     return {status:error.name === "HandshakeError" ? "Incompatible" : "Unreachable",reason:error.message,dir,serverDir,observedAt:new Date().toISOString()};
   }
   const observedAt = new Date().toISOString();
-  const timer = setTimeout(() => client.close(),5000);
+  const timeout = args.action === "supervisor_reviews" && args.op === "confirm" ? 16_000 : 5000;
+  const timer = setTimeout(() => client.close(),timeout);
   const call = async (type,fields) => (await client.call({type,...fields})).data;
   try {
+    if (args.action === "supervisor_reviews") {
+      const {op, id:reviewId, cursor, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at} = args;
+      const payload = {op,reviewId,cursor,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at};
+      const {prepareSupervisorConsoleGrant} = await serverModule(dir,"runtime/supervisor-console-admission.ts");
+      const {instanceId,agentDir} = client.server;
+      if (!instanceId || !agentDir) throw Error("Supervisor review requires a current daemon.");
+      const grant = prepareSupervisorConsoleGrant(agentDir, instanceId, payload);
+      try { return await call("console_supervisor_reviews", {payload,authority:grant.authority}); }
+      finally { grant.close(); }
+    }
     if (args.action === "console_frame") return await call("console_frame",{sessionId:args.sessionId});
     if (args.action === "console_inventory") return await call("console_inventory",{sessionId:args.sessionId,inventory:args.inventory});
     const {sessions} = await call("list_sessions");
