@@ -16,7 +16,7 @@
 import { SCHEMA_VERSION } from "./types.ts";
 import { StoreError } from "./errors.ts";
 import { columnText, getRow, getRows, run, type StoreContext } from "./sqlite.ts";
-import { SUPERVISOR_RECIPIENT_INDEX, SUPERVISOR_REVIEW_DDL } from "./supervisor-review-schema.ts";
+import { SUPERVISOR_DELIVERY_CLAIMS_DDL, SUPERVISOR_RECIPIENT_INDEX, SUPERVISOR_REVIEW_DDL } from "./supervisor-review-schema.ts";
 
 // Enforce the handoff even for an older process still using its bundled store.
 // Unknown legacy scopes conservatively conflict with any managed root scope.
@@ -426,6 +426,7 @@ export function ensureSchema(ctx: StoreContext): void {
         ctx.transaction(() => { for (const statement of SUPERVISOR_REVIEW_DDL) ctx.db.exec(statement); });
     } else {
         ctx.db.exec(SUPERVISOR_RECIPIENT_INDEX);
+        if (!tables.includes("supervisor_delivery_claims")) ctx.db.exec(SUPERVISOR_DELIVERY_CLAIMS_DDL);
     }
 }
 

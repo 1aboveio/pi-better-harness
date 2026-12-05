@@ -253,15 +253,37 @@ test("wrong owner or mismatched recipient evidence cannot mutate a review or mar
 test("the production claim is never granted again after an unproven send", (t) => {
     const { reviews, reopen } = setup(t);
     const dispatch = reviews.decide(reviews.recordReview(draft).record, confirm).delivery!;
-    assert.equal(reviews.claimDelivery(dispatch, current).started, true);
+    assert.equal(reviews.claimDelivery(dispatch, current, "original-writer").started, true);
 
     const restarted = reopen();
-    assert.equal(restarted.claimDelivery(dispatch, current).started, false);
+    assert.equal(restarted.claimDelivery(dispatch, current, "replacement-writer").started, false);
     assert.equal(restarted.startDeliveryAttempt(dispatch, { attemptId: "another-attempt", current }).started, false);
     const pending = restarted.get(dispatch)?.delivery;
     assert.equal(pending?.attempts, 1);
     assert.equal(pending?.status, "pending");
     assert.equal(pending?.receipt, null);
+});
+
+test("only the exact unreceipted claim can be released by the claiming writer", (t) => {
+    const { h, reviews, reopen } = setup(t);
+    const dispatch = reviews.decide(reviews.recordReview(draft).record, confirm).delivery!;
+    const writerId = "original-writer";
+    const first = reviews.claimDelivery(dispatch, current, writerId);
+    assert.ok(first.claimId);
+    const fence = { claimId: first.claimId, writerId };
+    assert.equal(reviews.releaseUnsentDeliveryClaim(dispatch, { ...fence, writerId: "replacement-writer" }), false);
+    assert.equal(reviews.releaseUnsentDeliveryClaim(dispatch, fence), true);
+
+    const restarted = reopen();
+    assert.deepEqual(restarted.get(dispatch)?.delivery, dispatch);
+    const second = restarted.claimDelivery(dispatch, current, writerId);
+    assert.ok(second.claimId);
+    assert.equal(restarted.releaseUnsentDeliveryClaim(dispatch, fence), false);
+    assert.equal(restarted.get(dispatch)?.delivery?.attempts, 1);
+    restarted.recordDeliveryReceipt(dispatch, { recipient: owner, entryId: "native-entry", deliveryId: dispatch.deliveryId,
+        approvedText: dispatch.approvedText, deliveredAt: 1_010 });
+    assert.equal(restarted.releaseUnsentDeliveryClaim(dispatch, { claimId: second.claimId, writerId }), false);
+    assert.equal(h.store.supervisorReviews().get(dispatch)?.delivery?.receipt?.entryId, "native-entry");
 });
 
 test("superseding evidence stops retries and preserves a verified prior handoff", (t) => {
@@ -285,7 +307,7 @@ test("installs the additive schema on an existing coordinator database", (t) => 
     h.closeStore();
     const db = new DatabaseSync(h.path);
     try {
-        db.exec("DROP TABLE supervisor_review_attempts; DROP TABLE supervisor_review_deliveries; DROP TABLE supervisor_reviews");
+        db.exec("DROP TABLE supervisor_delivery_claims; DROP TABLE supervisor_review_attempts; DROP TABLE supervisor_review_deliveries; DROP TABLE supervisor_reviews");
     } finally {
         db.close();
     }
@@ -296,4 +318,18 @@ test("installs the additive schema on an existing coordinator database", (t) => 
     expectStoreError(() => migrated.recordReview({ ...draft, evidence: { ...draft.evidence, links: Array(17).fill("ref") } }), "validation");
     expectStoreError(() => migrated.recordReview({ ...draft, originalText: " ".repeat(8193) }), "validation");
     assert.equal(migrated.countPending(), 1);
+});
+
+test("opening an earlier review journal keeps its outstanding claim fenced", (t) => {
+    const { h, reviews, reopen } = setup(t);
+    const dispatch = reviews.decide(reviews.recordReview(draft).record, confirm).delivery!;
+    assert.equal(reviews.claimDelivery(dispatch, current).started, true);
+    h.closeStore();
+    const db = new DatabaseSync(h.path);
+    try { db.exec("DROP TABLE supervisor_delivery_claims"); } finally { db.close(); }
+
+    const restarted = reopen();
+    assert.equal(restarted.releaseUnsentDeliveryClaim(dispatch, { claimId: dispatch.deliveryId, writerId: "new-writer" }), false);
+    assert.equal(restarted.claimDelivery(dispatch, current, "new-writer").started, false);
+    assert.equal(restarted.get(dispatch)?.delivery?.attempts, 1);
 });

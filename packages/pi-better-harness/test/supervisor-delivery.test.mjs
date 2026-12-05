@@ -17,6 +17,7 @@ import { startDaemon } from "../../pi-better-server/src/server.ts";
 import { waitFor } from "../../pi-better-server/test/helpers.ts";
 import { startPromptWeb } from "../lib/prompt-web.mjs";
 import { CatalogAdmission } from "../../pi-better-server/src/runtime/catalog-admission.ts";
+import { prepareCatalogHostGrant } from "../../pi-better-subagents/catalog-host-admission.ts";
 import { socketPathFor } from "../../pi-better-server/src/runtime/socket.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SupervisorRecipientRuntime } from "../../pi-better-server/src/runtime/supervisor-recipient.ts";
 
@@ -26,8 +27,8 @@ const outcome = (manager, status = "active") => manager.appendCustomEntry(OUTCOM
 });
 const messages = manager => manager.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === SUPERVISOR_DELIVERY);
 
-for (const mode of ["tui", "rpc"]) {
-  test(`${mode} recipient uses the exact Pi attachment and reconciles a lost receipt after daemon replacement`, { timeout: 10_000 }, async t => {
+for (const [mode, boundary] of [["tui", "busy"], ["rpc", "settled"]]) {
+  test(`${mode} recipient retries a claim interrupted by a ${boundary} boundary and reconciles a lost receipt`, { timeout: 10_000 }, async t => {
     const root = realpathSync(mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", "pbh-sr-")));
     const socketPath = socketPathFor(root);
     const db = join(root, "reviews.sqlite");
@@ -38,6 +39,8 @@ for (const mode of ["tui", "rpc"]) {
     const sockets = new Set();
     const firstReceipt = Promise.withResolvers();
     const recovered = Promise.withResolvers();
+    const heldClaim = { durable: Promise.withResolvers(), reply: Promise.withResolvers() };
+    const releases = [];
     let instanceId = "first-daemon";
     let store = openStore({ path: db });
     let admission, runtime, exactGrant;
@@ -97,6 +100,11 @@ for (const mode of ["tui", "rpc"]) {
             woken.push(sessionId);
             send({ type: "event", event: { type: SUPERVISOR_RECIPIENT_EVENT, reviewId } });
           });
+          if (command.action === "claim" && data.status === "claimed") {
+            heldClaim.durable.resolve();
+            await heldClaim.reply.promise;
+          }
+          if (command.action === "release-unsent") releases.push(data.status);
           reply(data);
           if (command.action === "list" && !command.reviewId) waiters.get(sessionId)?.resolve();
           if (command.action === "claim") claimReplies.get(command.reviewId)?.resolve(data);
@@ -149,7 +157,19 @@ for (const mode of ["tui", "rpc"]) {
     assert.equal(messages(owner.manager).length, 0);
     runtime.notify(confirmed);
     runtime.notify(confirmed);
+    await heldClaim.durable.promise;
+    assert.equal(store.supervisorReviews().get(confirmed).delivery.attempts, 1);
+    const finish = await owner.startStreaming();
+    if (boundary === "settled") await finish();
+    heldClaim.reply.resolve();
+    if (boundary === "busy") {
+      await waitFor("the pre-send claim to be released while Pi is busy",
+        () => store.supervisorReviews().get(confirmed).delivery.attempts === 0, 1500);
+      assert.deepEqual(messages(SessionManager.open(owner.manager.getSessionFile())), []);
+      await finish();
+    }
     const entryId = await firstReceipt.promise;
+    assert.deepEqual(releases, ["released"]);
     stale = true;
     assert.deepEqual(await recovered.promise, { status: "recorded" });
     const result = store.supervisorReviews().get(confirmed).delivery;
@@ -170,8 +190,32 @@ for (const mode of ["tui", "rpc"]) {
     assert.equal(stopped.status, "stale");
     assert.equal(stopped.attempts, 0);
     assert.equal(messages(owner.manager).length, 1);
-    assert.equal(owner.calls, 1);
+    assert.equal(owner.calls, 2);
     assert.deepEqual(owner.errors, []);
+
+    if (mode === "rpc") {
+      stale = false;
+      const dispatch = confirm("example/repo#3").delivery;
+      const call = (client, action, fields = {}) => client.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action,
+        reviewId: dispatch.id, deliveryId: dispatch.deliveryId, ...fields }).then(reply => reply.data);
+      async function attachWriter() {
+        const client = await DaemonClient.connect(socketPath);
+        t.after(() => client.close());
+        const { authority } = prepareCatalogHostGrant(root, instanceId, owner.recipient.currentContext());
+        await client.call({ type: "runtime_bind_catalog_host", authority });
+        await call(client, "attach", { authority });
+        return client;
+      }
+      const original = await attachWriter();
+      const { status, claimId } = await call(original, "claim");
+      assert.equal(status, "claimed");
+      assert.ok(claimId);
+      const replacement = await attachWriter();
+      for (const writer of [original, replacement]) {
+        assert.deepEqual(await call(writer, "release-unsent", { claimId }), { status: "unavailable" });
+      }
+      assert.equal(store.supervisorReviews().get(dispatch).delivery.attempts, 1);
+    }
   });
 }
 
@@ -375,11 +419,14 @@ test("validates exact owner, branch and Outcome, and leaves no-turn policy to th
   recipient.allowsNoTurnAppend = () => true;
   const claimStarted = Promise.withResolvers(), releaseClaim = Promise.withResolvers();
   recipient.claimPending = () => { claimStarted.resolve(); return releaseClaim.promise; };
+  let released = false;
+  recipient.releaseUnsentClaim = async () => { released = true; };
   const attempt = f.reconcile();
   await claimStarted.promise;
   outcome(manager, "paused");
   releaseClaim.resolve(true);
   assert.deepEqual(await attempt, outOfScope);
+  assert.equal(released, true);
   assert.equal(f.sends, 0);
   assert.equal(messages(manager).length, 0);
 });
@@ -391,9 +438,19 @@ test("reattaching the same session during a claim invalidates the original sende
     f.recipient.currentContext = reopened.recipient.currentContext;
     return true;
   };
+  f.recipient.releaseUnsentClaim = async () => assert.fail("the replacement cannot release the original claim");
   assert.deepEqual(await f.reconcile(), { status: "pending", reason: "recipient-unavailable" });
   assert.equal(f.sends, 0);
   assert.equal(reopened.sends, 0);
+});
+
+test("a lost claim acknowledgement cannot authorize an append or release", { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const error = new Error("Connection closed after the claim was committed");
+  f.recipient.claimPending = async () => { throw error; };
+  f.recipient.releaseUnsentClaim = async () => assert.fail("the writer has no acknowledged claim");
+  assert.deepEqual(await f.reconcile(), { status: "indeterminate", reason: "claim-failed", error });
+  assert.equal(f.sends, 0);
 });
 
 test("0.82.1 keeps streaming steer in memory, and recovery waits for the original receiver's append", { timeout: 5000 }, async t => {
@@ -437,6 +494,7 @@ test("a fresh SessionManager may expose an idle custom message before the transc
 test("a Pi append error leaves the attempt indeterminate even with an in-memory entry", { timeout: 5000 }, async t => {
   const f = await fixture(t);
   const file = f.manager.getSessionFile();
+  f.recipient.releaseUnsentClaim = async () => assert.fail("the send was already invoked");
   const backup = `${file}.fixture-backup`;
   const sender = { sendMessage(...args) {
     renameSync(file, backup);

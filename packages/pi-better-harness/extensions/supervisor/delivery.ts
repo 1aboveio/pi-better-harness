@@ -25,6 +25,8 @@ type DeliveryRecipient = {
   allowsNoTurnAppend(ctx: RecipientContext): boolean;
   /** Atomically and durably move this exact delivery from never-attempted pending to in-flight. */
   claimPending(delivery: ApprovedSupervisorDelivery): Promise<boolean>;
+  /** Attest that the same writer returned before invoking sendMessage. */
+  releaseUnsentClaim?(delivery: ApprovedSupervisorDelivery): Promise<void>;
 };
 
 function inScope(leaf: string | null, entries: Map<string, SessionEntry>, delivery: ApprovedSupervisorDelivery) {
@@ -79,8 +81,8 @@ function inspectTranscript(ctx: RecipientContext, delivery: ApprovedSupervisorDe
 
 /** Call at a recipient delivery boundary. The context and send API must belong to the same attachment.
  * The caller owns the immutable approval and a durable claim that survives reconnect and lease expiry.
- * A pending result after a successful claim means this invocation stopped before send. An orphaned
- * claim stays in flight or indeterminate until the previous writer is fenced and reconciled. */
+ * Only a confirmed pre-send refusal on the claiming writer can release the claim. An orphaned
+ * claim is reconciled from persisted transcript evidence. */
 export async function reconcileSupervisorDelivery(
   pi: Pick<ExtensionAPI, "sendMessage">,
   recipient: DeliveryRecipient,
@@ -114,8 +116,15 @@ export async function reconcileSupervisorDelivery(
   }
 
   const current = observe(true);
-  if (current.status !== "ready") return current;
-  if (current.ctx.sessionManager !== manager) return { status: "pending", reason: "recipient-unavailable" };
+  if (current.status !== "ready") {
+    if (current.status === "pending" && current.reason !== "recipient-unavailable"
+      && recipient.currentContext() === initial.ctx && initial.ctx.sessionManager === manager) {
+      await recipient.releaseUnsentClaim?.(delivery);
+    }
+    return current;
+  }
+  if (current.ctx !== initial.ctx || current.ctx.sessionManager !== manager)
+    return { status: "pending", reason: "recipient-unavailable" };
   let error: unknown;
   try {
     pi.sendMessage({ customType: SUPERVISOR_DELIVERY, content: delivery.approvedText, display: true,

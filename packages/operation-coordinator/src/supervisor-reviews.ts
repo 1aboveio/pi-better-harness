@@ -390,12 +390,16 @@ export class SupervisorReviews {
         return this.startAttempt(ref, input, false);
     }
 
-    /** The Pi adapter gets one durable send grant. An earlier attempt of any ID consumes that grant. */
-    claimDelivery(ref: SupervisorReviewDeliveryRef, current: SupervisorReviewRevision) {
-        return this.startAttempt(ref, { attemptId: ref.deliveryId, current }, true);
+    /** An earlier attempt consumes the send grant. Only a fenced claim can be released before send. */
+    claimDelivery(ref: SupervisorReviewDeliveryRef, current: SupervisorReviewRevision, writerId?: string):
+        { started: boolean; delivery: SupervisorReviewDelivery; claimId?: string } {
+        const fence = writerId === undefined ? undefined : { claimId: randomUUID(), writerId: requireId("writerId", writerId) };
+        const attempt = this.startAttempt(ref, { attemptId: ref.deliveryId, current }, true, fence);
+        return attempt.started && fence ? { ...attempt, claimId: fence.claimId } : attempt;
     }
 
-    private startAttempt(ref: SupervisorReviewDeliveryRef, input: { attemptId: string; current: SupervisorReviewRevision }, once: boolean) {
+    private startAttempt(ref: SupervisorReviewDeliveryRef, input: { attemptId: string; current: SupervisorReviewRevision },
+        once: boolean, fence?: { claimId: string; writerId: string }) {
         const attemptId = requireId("attemptId", input.attemptId);
         let started = false;
         const record = this.update(ref, (record) => {
@@ -413,9 +417,30 @@ export class SupervisorReviews {
             if (started) {
                 run(this.ctx, `UPDATE supervisor_review_deliveries SET attempts = attempts + 1, last_attempt_at = ? WHERE review_seq = ?`,
                     now, record.sequence);
+                if (fence) run(this.ctx, `INSERT INTO supervisor_delivery_claims (review_seq, claim_id, writer_id) VALUES (?, ?, ?)`,
+                    record.sequence, fence.claimId, fence.writerId);
             }
         });
         return { started, delivery: record.delivery! };
+    }
+
+    /** Only the original authenticated writer may attest that this exact claim stopped before send. */
+    releaseUnsentDeliveryClaim(ref: SupervisorReviewDeliveryRef, claim: { claimId: string; writerId: string }): boolean {
+        const claimId = requireId("claimId", claim.claimId);
+        const writerId = requireId("writerId", claim.writerId);
+        let released = false;
+        this.update(ref, (record) => {
+            const delivery = this.requireDelivery(record, ref.deliveryId);
+            if (delivery.status !== "pending" || delivery.attempts !== 1) return;
+            const removed = run(this.ctx, `DELETE FROM supervisor_review_attempts WHERE review_seq = ? AND attempt_id = ? AND EXISTS (
+                SELECT 1 FROM supervisor_delivery_claims WHERE review_seq = ? AND claim_id = ? AND writer_id = ?
+            )`, record.sequence, delivery.deliveryId, record.sequence, claimId, writerId);
+            if (!removed) return;
+            run(this.ctx, `DELETE FROM supervisor_delivery_claims WHERE review_seq = ?`, record.sequence);
+            run(this.ctx, `UPDATE supervisor_review_deliveries SET attempts = 0, last_attempt_at = NULL WHERE review_seq = ?`, record.sequence);
+            released = true;
+        });
+        return released;
     }
 
     /** Only the adapter that verified the recipient's durable message supplies this evidence. */
@@ -443,6 +468,7 @@ export class SupervisorReviews {
             // Reconciliation preserves the historical fact without scheduling a retry.
             run(this.ctx, `UPDATE supervisor_review_deliveries SET status = 'delivered', entry_id = ?, delivered_at = ?, receipted_at = ?
                 WHERE review_seq = ?`, entryId, deliveredAt, this.ctx.now(), record.sequence);
+            run(this.ctx, `DELETE FROM supervisor_delivery_claims WHERE review_seq = ?`, record.sequence);
         });
         return record.delivery!;
     }

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { SupervisorReviewRecord, SupervisorReviewRevision, SupervisorReviews } from "../../../operation-coordinator/src/supervisor-reviews.ts";
 import type { CatalogAdmission } from "./catalog-admission.ts";
 import { reviewRevision } from "./supervisor-admission.ts";
@@ -7,8 +8,8 @@ export const SUPERVISOR_RECIPIENT_PAGE_SIZE = 16;
 export const SUPERVISOR_RECIPIENT_EVENT = "runtime_supervisor_recipient_ready";
 
 type RecipientScope = { workspace: string; sessionId: string };
-type Attachment = { authority: unknown; scope: RecipientScope; wake: (id: string) => void };
-type Journal = Pick<SupervisorReviews, "recipientDeliveries" | "claimDelivery" | "recordDeliveryReceipt" | "invalidate">;
+type Attachment = { authority: unknown; scope: RecipientScope; wake: (id: string) => void; writerId: string; superseded: boolean };
+type Journal = Pick<SupervisorReviews, "recipientDeliveries" | "claimDelivery" | "releaseUnsentDeliveryClaim" | "recordDeliveryReceipt" | "invalidate">;
 
 /** Daemon authority only. Supply fresh revisions from the same authoritative sources used by
  * confirmation. An absent observation leaves delivery pending. Never echo the review's revisions. */
@@ -47,15 +48,17 @@ export class SupervisorRecipientRuntime {
   }
 
   async handle(socket: object, command: Record<string, unknown>, wake: (id: string) => void) {
-    const { action, authority, reviewId, after, deliveryId, entryId, deliveredAt } = command;
+    const { action, authority, reviewId, after, deliveryId, claimId, entryId, deliveredAt } = command;
     if (action === "attach") {
       const grant = this.admission.verify(authority, socket);
       this.close(socket);
       const scope = { workspace: grant.cwd, sessionId: grant.sessionId };
-      const attachment = { authority, scope, wake };
-      this.sockets.set(socket, attachment);
+      const attachment = { authority, scope, wake, writerId: randomUUID(), superseded: false };
       const key = this.key(scope);
       const recipients = this.recipients.get(key) ?? new Set<Attachment>();
+      // Earlier attachments may still report a durable receipt for a send they already made.
+      for (const previous of recipients) previous.superseded = true;
+      this.sockets.set(socket, attachment);
       recipients.add(attachment);
       this.recipients.set(key, recipients);
       return { status: "attached" };
@@ -71,25 +74,32 @@ export class SupervisorRecipientRuntime {
         scenario: review.scenario, delivery: review.delivery!,
       })) };
     }
-    if (action !== "claim" && action !== "receipt" && action !== "check") throw new Error("Unknown Supervisor recipient action");
+    if (action !== "claim" && action !== "release-unsent" && action !== "receipt" && action !== "check") throw new Error("Unknown Supervisor recipient action");
     if (typeof reviewId !== "string" || typeof deliveryId !== "string") throw new Error("Invalid Supervisor delivery reference");
     const [review] = reviews.recipientDeliveries(attachment.scope, { id: reviewId });
     const delivery = review?.delivery;
     if (!delivery || delivery.deliveryId !== deliveryId) return { status: "unavailable" };
+    if (action === "release-unsent") {
+      if (typeof claimId !== "string") throw new Error("Invalid Supervisor delivery claim");
+      const released = !attachment.superseded && reviews.releaseUnsentDeliveryClaim(delivery, { claimId, writerId: attachment.writerId });
+      return { status: released ? "released" : "unavailable" };
+    }
     if (action === "receipt") {
       if (typeof entryId !== "string" || typeof deliveredAt !== "number") throw new Error("Invalid Supervisor recipient receipt");
       reviews.recordDeliveryReceipt(delivery, { entryId, deliveredAt, deliveryId, recipient: delivery.owner, approvedText: delivery.approvedText });
       return { status: "recorded" };
     }
     const revision = reviewRevision(this.agentDir, review.scenario);
-    if (!revision || delivery.status !== "pending" || delivery.attempts) return { status: "unavailable" };
+    if (!revision || delivery.status !== "pending" || delivery.attempts || (action === "claim" && attachment.superseded)) return { status: "unavailable" };
     let current: SupervisorReviewRevision | undefined;
     try { current = await this.current(review); } catch { return { status: "unavailable" }; }
     if (!current || this.sockets.get(socket) !== attachment || reviewRevision(this.agentDir, review.scenario) !== revision)
       return { status: "unavailable" };
     this.admission.verify(attachment.authority, socket);
     if (action === "check") return { status: reviews.invalidate(delivery, current).delivery?.status };
-    return { status: reviews.claimDelivery(delivery, current).started ? "claimed" : "unavailable" };
+    if (attachment.superseded) return { status: "unavailable" };
+    const claim = reviews.claimDelivery(delivery, current, attachment.writerId);
+    return claim.started ? { status: "claimed", claimId: claim.claimId } : { status: "unavailable" };
   }
 
   private key({ workspace, sessionId }: RecipientScope) {

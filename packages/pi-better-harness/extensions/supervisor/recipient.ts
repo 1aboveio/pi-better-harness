@@ -27,6 +27,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
   let draining = false;
   let full = false;
   let deferred = false;
+  let boundaryGeneration = 0;
   const wakes = new Set<string>();
 
   function runtimeChanged() {
@@ -133,15 +134,28 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
       const { id: reviewId, deliveryId, owner, outcomeRevision, approvedText, attempts } = delivery;
       if (!owner.branchId || !current()) return;
       const revision = scenarioRevision(scenario);
+      const generation = boundaryGeneration;
       const binding = { reviewId, deliveryId };
       let claimed = false;
+      let claimId: string | undefined;
       const result = await reconcileSupervisorDelivery(pi, {
         currentContext: current,
-        allowsNoTurnAppend: () => !!revision && scenarioRevision(scenario) === revision &&
+        allowsNoTurnAppend: () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario) === revision &&
           !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId),
         async claimPending() {
-          if (idle()) claimed = (await request("claim", binding)).status === "claimed";
+          if (idle()) {
+            const reply = await request("claim", binding);
+            claimed = reply.status === "claimed";
+            if (claimed && typeof reply.claimId === "string") claimId = reply.claimId;
+          }
           return claimed;
+        },
+        async releaseUnsentClaim() {
+          if (!claimId || !current()) return;
+          const { status } = await request("release-unsent", { ...binding, claimId });
+          if (status !== "released" || !current()) return;
+          wakes.delete(reviewId);
+          defer(generation);
         },
       }, { deliveryId, owner: { workspace: owner.workspace, sessionId: owner.sessionId, branchId: owner.branchId }, outcomeId: outcomeRevision, approvedText },
       attempts ? "indeterminate" : "pending");
@@ -150,7 +164,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
       }
       if (result.status === "pending" && current()) {
         const status = !claimed && result.reason === "scope-changed" ? (await request("check", binding)).status : undefined;
-        if (!claimed && status !== "stale") deferred = true;
+        if (!claimed && status !== "stale" && current()) defer(generation);
       }
     };
     try {
@@ -180,7 +194,14 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
     finally { draining = false; if (full || wakes.size) schedule(); }
   }
 
+  function defer(generation: number) {
+    deferred = true;
+    // Pi may have reached its next idle boundary while the drain was awaiting the reply.
+    if (generation !== boundaryGeneration) full = true;
+  }
+
   function boundary() {
+    boundaryGeneration++;
     if (reconnects >= 7) reconnects = 0;
     if (deferred) full = true;
     schedule();
