@@ -5,8 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { createRequire } from "node:module";
 import { release, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { verifyDoctorPolicyEvidence } from "./fixtures/windows-doctor-policy.mjs";
+import { fileURLToPath } from "node:url";
 
 assert.equal(process.platform + "-" + process.arch, "win32-x64");
 const { homedir, username } = userInfo();
@@ -94,7 +93,7 @@ function verifyDirect(directory, entry) {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 180000,
   });
 }
-async function verifyDoctor(directory) {
+function verifyDoctor(directory) {
   const agent = join(root, "doctor private agent");
   const transport = join(root, "doctor private transport");
   const doctorEnv = { ...env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: transport, NODE_DISABLE_COMPILE_CACHE: "1",
@@ -123,10 +122,11 @@ async function verifyDoctor(directory) {
     assert.equal(json.toLowerCase().includes(secret.toLowerCase()), false);
     assert.equal(text.toLowerCase().includes(secret.toLowerCase()), false);
   }
-  const harnessManifest = join(directory, "node_modules", "pi-better-harness", "package.json");
-  const resolveInstalled = createRequire(harnessManifest);
-  const engine = await import(pathToFileURL(resolveInstalled.resolve("pi-better-server/dist/doctor.mjs")).href);
-  await verifyDoctorPolicyEvidence(engine, { harnessManifest, agentDir: agent });
+  // The installed native addon stays mapped for the lifetime of its Node process.
+  const policyFixture = fileURLToPath(new URL("./fixtures/windows-doctor-policy.installed.mjs", import.meta.url));
+  execFileSync(process.execPath, [policyFixture], {
+    cwd: directory, env: doctorEnv, stdio: "inherit", windowsHide: true, timeout: 30000,
+  });
   console.log("Installed Runtime Doctor reports denied policy log reads as unknown and excludes unrelated event evidence in JSON and text.");
   if (approvedCache) {
     assert.ok(report.primaryBlockers.includes("cache.configured-cache"), json);
@@ -150,7 +150,7 @@ async function verifyDoctor(directory) {
 }
 try {
   npmRun(install, ["install", ...candidates, ...sdk]);
-  if (!registry) await verifyDoctor(install);
+  if (!registry) verifyDoctor(install);
   if (process.argv.includes("--direct-only")) {
     verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts");
     const standalone = join(root, "standalone");

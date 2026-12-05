@@ -114,6 +114,7 @@ test("Runtime Doctor changes select the existing native and POSIX checks", () =>
   assert.equal(extension.extensions, true);
   assert.equal(selectAreas(["scripts/verify-windows-product.mjs"]).windows, true);
   assert.equal(selectAreas(["scripts/fixtures/windows-doctor-policy.mjs"]).windows, true);
+  assert.equal(selectAreas(["scripts/fixtures/windows-doctor-policy.installed.mjs"]).windows, true);
 });
 
 test("resource measurements follow their runtime, fixtures and packaging inputs", () => {
