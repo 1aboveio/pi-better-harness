@@ -83,6 +83,11 @@ test("console launcher observes a stopped daemon, explicitly starts its owner an
   const unauthenticated = await fetch(url.origin+"/api",{method:"POST",headers:{origin:url.origin,"content-type":"application/json"},
     body:JSON.stringify({action:"supervisor_reviews",op:"list"})});
   assert.equal(unauthenticated.status,403);
+  const genericClient = await DaemonClient.connect(socket,{hello:{runtimeRoot:overview.dir}});
+  try {
+    await assert.rejects(genericClient.call({type:"console_supervisor_reviews",payload:{op:"list"}}),/authenticated local Web Console/);
+    await assert.rejects(genericClient.call({type:"console_supervisor_reviews",payload:{op:"confirm",reviewId:"known-id"}}),/authenticated local Web Console/);
+  } finally { genericClient.close(); }
   mkdirSync(join(env.agentDir,"skills","host-probe"),{recursive:true});
   writeFileSync(join(env.agentDir,"skills","host-probe","SKILL.md"),"---\nname: host-probe\ndescription: Host test skill\n---\nTest instructions.\n");
   if (browserEnabled) {

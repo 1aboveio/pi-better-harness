@@ -63,7 +63,13 @@ export async function consoleDaemon(dir,args) {
   try {
     if (args.action === "supervisor_reviews") {
       const {op, id:reviewId, cursor, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at} = args;
-      return await call("console_supervisor_reviews", {op,reviewId,cursor,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at});
+      const payload = {op,reviewId,cursor,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at};
+      const {prepareSupervisorConsoleGrant} = await serverModule(dir,"runtime/supervisor-console-admission.ts");
+      const {instanceId,agentDir} = client.server;
+      if (!instanceId || !agentDir) throw Error("Supervisor review requires a current daemon.");
+      const grant = prepareSupervisorConsoleGrant(agentDir, instanceId, payload);
+      try { return await call("console_supervisor_reviews", {payload,authority:grant.authority}); }
+      finally { grant.close(); }
     }
     if (args.action === "console_frame") return await call("console_frame",{sessionId:args.sessionId});
     if (args.action === "console_inventory") return await call("console_inventory",{sessionId:args.sessionId,inventory:args.inventory});

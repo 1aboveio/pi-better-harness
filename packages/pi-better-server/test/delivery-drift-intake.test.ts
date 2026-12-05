@@ -8,8 +8,10 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { requestBackgroundTool } from "../../pi-better-background-tasks/src/managed-client.ts";
-import { closeBackgroundObservation } from "../../pi-better-background-tasks/src/work-observation.ts";
+// @ts-expect-error Fixed generated native client used by the managed runtime.
+import { requestBackgroundTool } from "../src/runtime/domain/background-service/managed-client.domain.mjs";
+// @ts-expect-error Fixed generated native client observation.
+import { closeBackgroundObservation } from "../src/runtime/domain/background-service/work-observation.domain.mjs";
 import { createBackgroundTools } from "../src/runtime/background-tools.ts";
 import { currentDeliveryDriftRevision, deliveryDriftEvent, deliveryDriftSessionFile, recordDeliveryDriftAdvance } from "../src/runtime/delivery-drift-intake.ts";
 import { parseDeliveryWatchTerminal } from "../src/runtime/delivery-watch-terminal.ts";
@@ -229,7 +231,7 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     assert.notEqual(latest.display.eventId, firstEvent.display.eventId);
     assert.deepEqual(latest.source.owner, review.owner);
     assert.equal(latest.source.evidence.links[0], `${url}/pull/42#issuecomment-2`);
-    assert.deepEqual(reviews.list().map(row => row.kind), ["review"]);
+    assert.deepEqual(reviews.list().map((row: { kind: string }) => row.kind), ["review"]);
     const control = supervisorReviewControl(reviews, { current: () => undefined, event: sessionId => deliveryDriftEvent(root, sessionId) });
     await assert.rejects(control.handle({ op: "missed", ...firstEvent.display }), /observed event changed/);
     const proof = { owner: review.owner, outcomeRevision: outcome.id, target, head, state: "open-unqueued" as const,

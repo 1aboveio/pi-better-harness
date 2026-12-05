@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { openStore, type SupervisorReviewDraft } from "../../operation-coordinator/index.ts";
 import { supervisorReviewControl } from "../src/runtime/supervisor-review-control.ts";
+import { acceptSupervisorConsoleGrant, prepareSupervisorConsoleGrant } from "../src/runtime/supervisor-console-admission.ts";
 
 const owner = { kind: "parent-session", workspace: "/work", sessionId: "owner-session", branchId: "bound-branch" } as const;
 const evidence = {
@@ -14,6 +15,19 @@ const draft: SupervisorReviewDraft = {
   owner, evidence, outcomeRevision: "outcome-a", scenario: "delivery-drift", subject: "owner/repo#42",
   reason: "Repeated dequeue", originalText: "Check both jobs.", verification: "Find the first failed step in each job.",
 };
+
+test("Console grants are single-use and bound to the request and daemon incarnation", t => {
+  const root = mkdtempSync(join(tmpdir(), "pi-console-grant-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const payload = { op: "confirm", reviewId: "review-a", editedText: "Exact approved text.\n" };
+  const grant = prepareSupervisorConsoleGrant(root, "daemon-a", payload);
+  t.after(grant.close);
+  const accept = (instance: string, request: unknown) => acceptSupervisorConsoleGrant(root, instance, grant.authority, request);
+  assert.throws(() => accept("daemon-b", payload), /authenticated local Web Console/);
+  assert.throws(() => accept("daemon-a", { ...payload, editedText: "Substituted text." }), /authenticated local Web Console/);
+  assert.deepEqual(accept("daemon-a", payload), payload);
+  assert.throws(() => accept("daemon-a", payload), /authenticated local Web Console/);
+});
 
 test("Console operations use trusted review ownership and independently persist ratings, decisions and missed events", async t => {
   const root = mkdtempSync(join(tmpdir(), "pi-supervisor-console-"));

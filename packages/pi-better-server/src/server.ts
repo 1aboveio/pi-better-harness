@@ -30,6 +30,7 @@ import { acquireMutationStore, mutationStoreMetrics } from "./runtime/mutation-s
 import { WorkQueryExecutor, type SubscriptionTrace } from "./runtime/query-executor.ts";
 import { createSubagentLaunch } from "./runtime/subagent-launch.ts";
 import { supervisorReviewControl } from "./runtime/supervisor-review-control.ts";
+import { acceptSupervisorConsoleGrant } from "./runtime/supervisor-console-admission.ts";
 import { createDeliveryReviewVerifier } from "./runtime/supervisor-delivery-verifier.ts";
 import { deliveryDriftEvent, deliveryDriftSessionFile } from "./runtime/delivery-drift-intake.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SupervisorRecipientRuntime } from "./runtime/supervisor-recipient.ts";
@@ -345,12 +346,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             return;
           }
           if (type === "console_supervisor_reviews") {
-            if (!greetedForAgentDirectory) throw new Error("Supervisor review requires the current agent directory.");
+            if (!greetedForAgentDirectory || !instanceId) throw new Error("Supervisor review requires the current agent directory.");
             if (runtimeInFlight >= 32 || socket.writableLength > 4 * 1024 * 1024) throw new Error("runtime-overloaded");
             const releaseControl = controlStore.budget.enter("control");
             if (!releaseControl) throw new Error("runtime-overloaded: control source capacity");
             runtimeInFlight++;
-            try { return reply({ data: await reviewControl.handle(command) }); }
+            try {
+              const request = acceptSupervisorConsoleGrant(resultRoot, instanceId, command.authority, command.payload);
+              return reply({ data: await reviewControl.handle(request) });
+            }
             finally { releaseControl(); runtimeInFlight--; }
           }
           if (type === "runtime_get_status") {
