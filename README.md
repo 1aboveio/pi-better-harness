@@ -2,7 +2,9 @@
 
 <p align="center">Track each step in <a href="https://pi.dev">Pi</a> and keep using the prompt while tests run or a second Pi reviews your code.</p>
 
-[![Pi Better Harness runs a CSV release check in the terminal. Open the full recording.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/cc9cacca5878584f30bf601f9c62c5864a40ee22/docs/images/package-gallery/csv-release-check-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4)
+[Watch the terminal demo · MP4, 31s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4) · The HD preview plays as it loads.
+
+[![Pi Better Harness runs a CSV release check in the terminal.](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-previews-v1/csv-release-check-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4)
 
 <div align="right">
 
@@ -39,25 +41,31 @@ Each recording uses the same CSV exporter project. **Native Pi** is on the left 
 
 Watch the checklist go from **0/2 to 2/2** as Pi inspects the exporter and runs its tests. When Pi finishes, Harness folds the eight tool calls into one line by default.
 
-[![Play the Todo and tool call folding comparison](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/todo-preview.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/todo.mp4)
+[Watch the Todo comparison · MP4, 18s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/todo.mp4)
 
-[Todo setup](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/docs/usage.md#goal--todo) · [Tool output settings](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#minimal-tool-output) · [MP4 · 18s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/todo.mp4)
+[![Native Pi and Harness run the exporter tests side by side.](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-previews-v1/compare/todo-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/todo.mp4)
+
+[Todo setup](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/docs/usage.md#goal--todo) · [Tool output settings](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#minimal-tool-output)
 
 ### Subagents
 
 Ask a second Pi to review how the exporter handles commas. **The main prompt is ready** while the reviewer works. Its findings come back to the same conversation.
 
-[![Play the subagent review comparison](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/subagent-preview.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/subagent.mp4)
+[Watch the subagent comparison · MP4, 21s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/subagent.mp4)
 
-[Subagent tools](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#tools) · [MP4 · 21s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/subagent.mp4)
+[![A second Pi reviews the exporter while the main prompt stays available.](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-previews-v1/compare/subagent-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/subagent.mp4)
+
+[Subagent tools](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#tools)
 
 ### Background tasks
 
 Ask Pi a question while `npm test` runs. The task row shows elapsed time, and **Pi reports the result** when all three tests pass. An active Goal can check that result against its acceptance criteria.
 
-[![Play the background task comparison](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/background-task-preview.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/background-task.mp4)
+[Watch the background task comparison · MP4, 37s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/background-task.mp4)
 
-[Background task tools](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#tools) · [Completion callbacks](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#completion-callbacks) · [MP4 · 37s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/background-task.mp4)
+[![The exporter tests run in the background while the conversation continues.](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-previews-v1/compare/background-task-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/background-task.mp4)
+
+[Background task tools](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#tools) · [Completion callbacks](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#completion-callbacks)
 
 ## Feature Reference
 

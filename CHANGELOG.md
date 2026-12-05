@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.68.3] - 2026-12-05
+
+### Changed
+
+- The Todo, Subagents and Background Tasks comparisons now use 1080p animated WebP previews from the original 60 fps recordings. Each preview links to its MP4, with a text playback link available while the image loads.
+
 ## [pi-better-harness@0.68.2] - 2026-12-05
 
 ### Changed
