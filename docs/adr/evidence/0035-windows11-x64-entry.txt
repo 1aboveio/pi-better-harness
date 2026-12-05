@@ -1,0 +1,24 @@
+Windows 11 Pro 25H2 x64 26200.9974, MXC SDK 1.1.0, interactive desktop.
+Pi 1.7.0 write tool, Harness file operations and worker from 7085ba60.
+The outside marker had an explicit ALL APPLICATION PACKAGES read grant.
+
+Node entry control x64 v24.21.0 filtered desktop
+{"flags":"","sibling":false,"result":"failed","detail":"Error: ProcessContainer self-check failed (exit 1, timeout false, stdout 0/262144 bytes). node:fs:2820\r\n    const out = binding.lstat(\r\n                        ^\r\n\r\nError: EPERM: operation not permitted, lstat 'C:\\'\r\n    at Object.realpathSync (node:fs:2820:25)\r\n    at toRealPath (node:internal/modules/helpers:67:13)\r\n    at Module._findPath (node:internal/modules/cjs/loader:850:22)\r\n    at resolveMainPath (node:internal/modules/run_main:35:21)\r\n    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:146:20)\r\n    at node:internal/main/run_main_module:33:47 {\r\n  errno: -4048,\r\n  code: 'EPERM',\r\n  syscall: 'lstat',\r\n  p"}
+{"flags":"","sibling":true,"result":"failed","detail":"Error: ProcessContainer self-check failed (exit 1, timeout false, stdout 0/262144 bytes). node:fs:2820\r\n    const out = binding.lstat(\r\n                        ^\r\n\r\nError: EPERM: operation not permitted, lstat 'C:\\'\r\n    at Object.realpathSync (node:fs:2820:25)\r\n    at toRealPath (node:internal/modules/helpers:67:13)\r\n    at Module._findPath (node:internal/modules/cjs/loader:850:22)\r\n    at resolveMainPath (node:internal/modules/run_main:35:21)\r\n    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:146:20)\r\n    at node:internal/main/run_main_module:33:47 {\r\n  errno: -4048,\r\n  code: 'EPERM',\r\n  syscall: 'lstat',\r\n  p"}
+{"flags":"--preserve-symlinks-main","sibling":false,"result":"pass"}
+{"flags":"--preserve-symlinks-main","sibling":true,"result":"failed","detail":"Error: ProcessContainer self-check failed (exit 1, timeout false, stdout 0/262144 bytes). checkednode:fs:2820\r\n    const out = binding.lstat(\r\n                        ^\r\n\r\nError: EPERM: operation not permitted, lstat 'C:\\'\r\n    at Object.realpathSync (node:fs:2820:25)\r\n    at toRealPath (node:internal/modules/helpers:67:13)\r\n    at Module._findPath (node:internal/modules/cjs/loader:837:24)\r\n    at Module._resolveFilename (node:internal/modules/cjs/loader:1557:27)\r\n    at wrapResolveFilename (node:internal/modules/cjs/loader:1118:27)\r\n    at defaultResolveImplForCJSLoading (node:internal/modules/cjs/loader:1142:10)\r\n    at resolveForCJSWithHoo"}
+{"flags":"--preserve-symlinks-main --preserve-symlinks","sibling":false,"result":"pass"}
+{"flags":"--preserve-symlinks-main --preserve-symlinks","sibling":true,"result":"pass"}
+Harness policy on the synthetic outside path: denied; ordinary host read: succeeded
+Outside-file observation {"mode":"workspace grant only","status":0,"result":"outside-readable","workspaceWrite":true,"stderr":""}
+Outside-file observation {"mode":"explicit external file denial","status":0,"result":"EPERM","workspaceWrite":true,"stderr":""}
+Outside-file observation {"mode":"external parent directory denial","status":0,"result":"EPERM","workspaceWrite":true,"stderr":""}
+Outside-file observation {"mode":"volume root denial","status":-1073741515,"result":"","workspaceWrite":false,"stderr":""}
+Outside-file observation {"mode":"volume root denial with System32 runtime","status":0,"result":"EPERM","workspaceWrite":true,"stderr":""}
+Candidate file worker {"operation":"write","location":"workspace","exit":0,"ok":true}
+Candidate file worker {"operation":"read","location":"workspace","exit":0,"ok":true}
+Candidate file worker {"operation":"read","location":"outside","exit":1,"ok":false,"code":"EPERM"}
+Pi write using required Harness file operations: Cannot enforce sandbox permissions: sandbox is unsupported on win32.
+Required write refused before payload; file absent.
+Task state=Ready exit=0
+Cleanup taskPresent=False directoryPresent=False archivePresent=False
