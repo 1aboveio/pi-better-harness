@@ -7,7 +7,9 @@ import { exerciseMxc } from "./mxc-beta.ts";
 
 const groups = execFileSync("whoami", ["/groups", "/fo", "csv"], { encoding: "utf8" });
 assert.match(groups, /S-1-16-8192\b/);
-assert.doesNotMatch(groups, /S-1-5-32-544\b/);
+const filteredDesktop = process.argv.includes("--filtered-desktop");
+assert.equal(/S-1-5-32-544\b/.test(groups), filteredDesktop);
+console.log("Node entry control", process.arch, process.version, filteredDesktop ? "filtered desktop" : "standard account");
 assert.ok(getPlatformSupport().availableMethods.includes("processcontainer"));
 let passed = 0;
 for (const flags of ["", "--preserve-symlinks-main", "--preserve-symlinks-main --preserve-symlinks"]) {
