@@ -697,6 +697,8 @@ function isCredential(path: string, policy: CompiledSandboxWritePolicy): boolean
 }
 
 function runtimeRoots(seams: SandboxSeams): string[] {
+    // Windows resolves Unix root-relative names against the current drive.
+    if (currentPlatform(seams) === "win32") return [];
     return [...new Set(READ_RUNTIME_ROOTS.map((path) => canonicalizePath(path, seams)))];
 }
 
