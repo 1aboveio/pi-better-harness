@@ -153,22 +153,8 @@ export default function(pi){
     key("Escape");
     wait(pane => !pane.includes("Harness settings"));
     const navigator = wait(pane => pane.includes("≡ [Flat] / Tree   ⚒ [Compact] / Full"));
-    const clickOption = (pane, option) => {
-      const lines = pane.split("\n");
-      const y = lines.findIndex(line => line.includes(" / Tree ") || line.includes(" / [Tree] "));
-      assert.ok(y >= 0);
-      const x = lines[y].indexOf(option);
-      assert.ok(x >= 0);
-      send(`\x1b[<0;${x + 2};${y + 1}M`); send(`\x1b[<0;${x + 2};${y + 1}m`);
-    };
     assert.match(navigator, / {2,}≡ \[Flat\] \/ Tree {3}⚒ \[Compact\] \/ Full$/m);
-    if (mouseRouting) {
-      clickOption(navigator, "Tree");
-      const tree = wait(pane => pane.includes("≡ Flat / [Tree]   ⚒ [Compact] / Full") && pane.includes("2 tool calls"));
-      clickOption(tree, "Full");
-      const full = wait(pane => pane.includes("≡ Flat / [Tree]   ⚒ Compact / [Full]") && !pane.includes("2 tool calls"));
-      clickOption(full, "Flat");
-    } else key("M-t");
+    key("M-t");
     wait(pane => pane.includes("≡ [Flat] / Tree   ⚒ Compact / [Full]") && !pane.includes("2 tool calls"));
     key("M-t");
     const folded = wait(pane => pane.includes("≡ [Flat] / Tree   ⚒ [Compact] / Full") && pane.includes("2 tool calls") && pane.includes("Settings journey answer"));

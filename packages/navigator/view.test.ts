@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import { getNavigatorView, setNavigatorView, loadNavigatorView, treeRows, mergeAgentAttempts, ensureBackgroundWorkNavigator,
-  disposeBackgroundWorkNavigator, registerBackgroundWorkProvider, type BackgroundWorkRow } from './index.ts';
+  disposeBackgroundWorkNavigator, registerBackgroundWorkProvider, registerNavigatorToolStyle, type BackgroundWorkRow } from './index.ts';
 const row = (providerId: string, id: string, extra: Partial<BackgroundWorkRow> = {}): BackgroundWorkRow => ({providerId,id,name:id,status:'running',statusTone:'running',kind:'task',elapsed:'2m',primary:'running',sortStartedAt:1,...extra});
 
 test('tree keeps agents as peers, attaches tasks once and retains children with absent agents', () => {
@@ -69,6 +69,25 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
     assert.equal(getNavigatorView(),'flatten');
     assert.match(render(100).join('\n'),/background tasks/);assert.doesNotMatch(render(100).join('\n'),/└─/);
     assert.throws(()=>setNavigatorView('nested'),/tree or flatten/);
+
+    let compact = true;
+    const style = registerNavigatorToolStyle(ctx, { enabled: () => compact, select: value => { compact = value; } });
+    try {
+      const clickSwitch = (label: string) => {
+        const lines = render(100);
+        const y = lines.findIndex(line => line.includes('⚒'));
+        assert.ok(y >= 0);
+        const x = lines[y]!.indexOf(label);
+        assert.ok(x >= 0);
+        const event = { button: 'left', x, y, width: 100 };
+        assert.deepEqual(mounted.handleMouse({ ...event, type: 'press' }), { handled: true, render: false });
+        assert.deepEqual(mounted.handleMouse({ ...event, type: 'click' }), { handled: true, render: true });
+      };
+      clickSwitch('Tree');
+      assert.match(render(100).join('\n'), /≡ Flat \/ \[Tree\] {3}⚒ \[Compact\] \/ Full/);
+      clickSwitch('Full');
+      assert.match(render(100).join('\n'), /≡ Flat \/ \[Tree\] {3}⚒ Compact \/ \[Full\]/);
+    } finally { style.dispose(); }
   } finally {disposeBackgroundWorkNavigator(ctx);offA();offB();process.env.PI_CODING_AGENT_DIR=prior; if(prior===undefined) delete process.env.PI_CODING_AGENT_DIR;rmSync(root,{recursive:true,force:true});}
 });
 
