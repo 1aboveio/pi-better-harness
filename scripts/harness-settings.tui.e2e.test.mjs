@@ -12,6 +12,7 @@ const installed = process.env.PI_HARNESS_SETTINGS_PACKAGE_DIR;
 const settingsExtension = installed ? join(installed, "extensions/settings/index.ts") : join(root, "packages/pi-better-harness/extensions/settings/index.ts");
 const toolOutputExtension = installed ? join(installed, "extensions/minimal-output/index.ts") : join(root, "packages/pi-better-harness/extensions/minimal-output/index.ts");
 const goalExtension = installed ? join(installed, "extensions/goal/index.ts") : join(root, "packages/pi-better-goal/src/index.ts");
+const backgroundExtension = createRequire(settingsExtension).resolve("pi-better-background-tasks/src/index.ts");
 const piCli = process.env.PI_HARNESS_SETTINGS_CLI ?? join(root, "node_modules/.bin/pi");
 const mouseRouting = existsSync(join(dirname(createRequire(realpathSync(piCli)).resolve("@earendil-works/pi-tui")), "tui-alt-screen.js"));
 const q = text => `'${text.replaceAll("'", "'\\''")}'`;
@@ -65,6 +66,11 @@ export default function(pi){
     }
     throw new Error(`TUI condition timed out:\n${screen()}\nANSI: ${JSON.stringify(ansiScreen())}\n${existsSync(log) ? readFileSync(log, "utf8") : "no calls"}`);
   };
+  const selectedTab = () => {
+    const lines = ansiScreen().split("\n");
+    const heading = lines.findIndex(line => line.includes("Harness settings"));
+    return heading < 0 ? undefined : lines[heading + 1]?.match(/\x1b\[7m\s+([^\x1b]+?)\s+\x1b\[/)?.[1];
+  };
   const select = label => {
     const target = new RegExp("^> " + label + "(?:  |$)", "m");
     const visible = new RegExp("^[> ] " + label + "(?:  |$)", "m");
@@ -78,8 +84,13 @@ export default function(pi){
           pane = wait(next => !next.split("\n").includes(active));
         }
       }
+      wait(() => selectedTab() !== undefined);
+      const previous = selectedTab();
       key("Right");
-      wait(next => next !== pane);
+      wait(() => {
+        const current = selectedTab();
+        return current !== undefined && current !== previous;
+      });
     }
     assert.fail(`Could not select ${label}`);
   };
@@ -87,7 +98,7 @@ export default function(pi){
   try {
     const command = ["exec env", `PI_CODING_AGENT_DIR=${q(agent)}`, "PI_OFFLINE=1", q(piCli),
       "--approve --no-skills --no-context-files", "-e", q(goalExtension),
-      "-e", q(settingsExtension), "-e", q(toolOutputExtension), "-e", q(fixture)].join(" ");
+      "-e", q(settingsExtension), "-e", q(toolOutputExtension), "-e", q(backgroundExtension), "-e", q(fixture)].join(" ");
     tmux("new-session", "-d", "-s", "test", "-x", "100", "-y", "32", command);
     tmux("set-option", "-w", "-t", "test", "remain-on-exit", "on");
     wait(() => existsSync(ready));
@@ -136,17 +147,17 @@ export default function(pi){
     select("Tool output");
     wait(pane => /^> Tool output\s+Compact/m.test(pane));
     key("Space");
-    wait(pane => /Tool output\s+Normal/.test(pane) && pane.includes("Setting saved"));
+    wait(pane => /Tool output\s+Full/.test(pane) && pane.includes("Setting saved"));
     key("Space");
     wait(pane => /Tool output\s+Compact/.test(pane) && pane.includes("Setting saved"));
-    select("Tool progress animation");
-    wait(pane => /^> Tool progress animation\s+On/m.test(pane));
-    key("Space");
-    wait(pane => /Tool progress animation\s+Off/.test(pane));
-    assert.equal(JSON.parse(readFileSync(preferences, "utf8")).piBetterHarness.toolAnimation.enabled, false);
     key("Escape");
     wait(pane => !pane.includes("Harness settings"));
-    const folded = wait(pane => pane.includes("2 tool calls") && pane.includes("Settings journey answer"));
+    const navigator = wait(pane => pane.includes("≡ [Flat] / Tree   ⚒ [Compact] / Full"));
+    assert.match(navigator, / {2,}≡ \[Flat\] \/ Tree {3}⚒ \[Compact\] \/ Full$/m);
+    key("M-t");
+    wait(pane => pane.includes("≡ [Flat] / Tree   ⚒ Compact / [Full]") && !pane.includes("2 tool calls"));
+    key("M-t");
+    const folded = wait(pane => pane.includes("≡ [Flat] / Tree   ⚒ [Compact] / Full") && pane.includes("2 tool calls") && pane.includes("Settings journey answer"));
     assert.equal(folded.includes("TOOL_DETAIL_SENTINEL"), false);
     assert.match(folded, /^ {3}\u25b8 2 tool calls/m);
     if (mouseRouting) {
@@ -185,8 +196,7 @@ export default function(pi){
     select("Tool output");
     const reloaded = wait(pane => /Tool output\s+Compact/.test(pane));
     assert.equal((reloaded.match(/Tool output/g) ?? []).length, 1, "reload must not duplicate the tool-output contribution");
-    assert.equal((reloaded.match(/Tool progress animation/g) ?? []).length, 1);
-    assert.match(reloaded, /Tool progress animation\s+Off/);
+    assert.doesNotMatch(reloaded, /Tool progress animation/);
     select("Auto-start Goals");
     assert.equal((screen().match(/Auto-start Goals/g) ?? []).length, 1);
     assert.match(screen(), /Auto-start Goals\s+Off/);
@@ -207,8 +217,8 @@ export default function(pi){
     key("Enter");
     wait(pane => /Completion delivery\s+When idle/.test(pane) && pane.includes("Session setting saved"));
     select("Tool output"); key("Space");
-    wait(pane => /Tool output\s+Normal/.test(pane) && pane.includes("Setting saved"));
-    assert.equal(JSON.parse(readFileSync(preferences, "utf8")).piBetterHarness.toolOutput.enabled, false);
+    wait(pane => /Tool output\s+Full/.test(pane) && pane.includes("Setting saved"));
+    assert.equal(JSON.parse(readFileSync(preferences, "utf8")).piBetterHarness.toolStyle.enabled, false);
     key("Escape");
     rmSync(ready);
     tmux("new-window", "-t", "test", "-n", "resumed-session", `${command} --session ${q(originalSessionFile)}`);
