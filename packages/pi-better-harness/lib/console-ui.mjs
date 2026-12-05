@@ -395,12 +395,11 @@ function runtimeCards(data) {
 const sessionList = !sessionId && ["sessions","server"].includes(page) ? sessions() : undefined;
 const inspect = ["catalog","mcp","skills","tools"].includes(page);
 const requestReview = (op, fields) => api("supervisor_reviews", {op,...fields});
-let refreshLocalSupervisorEvent;
+let refreshSupervisorEvent;
 function observeSession(info) {
   const observe = observeSupervisorSession(info, requestReview, loadReviews);
-  if (!sessionId?.startsWith("local-")) return observe;
   let currentId, fetching, lastEvent;
-  refreshLocalSupervisorEvent = async () => {
+  refreshSupervisorEvent = async () => {
     if (!currentId || fetching === currentId) return;
     const requested = fetching = currentId;
     try {
@@ -416,7 +415,7 @@ function observeSession(info) {
     if (id !== currentId) {
       currentId = id;
       lastEvent = undefined;
-      if (id && !event) void refreshLocalSupervisorEvent();
+      if (id && !event) void refreshSupervisorEvent();
     }
     if (event) lastEvent = event;
     observe(id, lastEvent);
@@ -424,7 +423,7 @@ function observeSession(info) {
 }
 const {setSupervisorPending} = mountShell(sessionList, observeSession);
 if (token) observeSupervisorPending(() => {
-  void refreshLocalSupervisorEvent?.();
+  void refreshSupervisorEvent?.();
   return requestReview("pending");
 }, setSupervisorPending);
 let reviewObservation = 0;

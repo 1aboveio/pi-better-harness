@@ -603,8 +603,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               throw new Error("Unknown session inventory.");
             }
             const manager = session.sessionManager;
-            const detail = {sessionId,cwd:manager.getCwd(),branch:readGitBranch(manager.getCwd()),leaf:manager.getLeafId(),name:session.sessionName,questions:hosted.needsInput,
-              supervisorEvent: reviewControl.event(sessionId)};
+            const detail = {sessionId,cwd:manager.getCwd(),branch:readGitBranch(manager.getCwd()),leaf:manager.getLeafId(),name:session.sessionName,questions:hosted.needsInput};
             const companion = await companions.frame(sessionId);
             if (companion) return reply({sessionId,data:{...detail,...companion}});
             return reply({sessionId,data:{...detail,...hosted.consoleProjection()}});
