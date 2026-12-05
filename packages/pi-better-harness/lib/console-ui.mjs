@@ -1,5 +1,6 @@
 import { agentDirectory, icon, mountShell } from "/console-shell.mjs";
 import { sessionDetail } from "/local-session-ui.mjs";
+import { historyHref, mountSupervisor, observeSupervisorSession, reviewHref } from "/supervisor-ui.mjs";
 const el = id => document.getElementById(id);
 const token = location.hash.slice(1) || sessionStorage.getItem("prompt-token");
 if (token) sessionStorage.setItem("prompt-token",token);
@@ -8,6 +9,7 @@ const [,page,sessionId] = location.pathname.split("/");
 const pages = {
   server: ["Server overview", "Local runtime and sessions"],
   sessions: ["Sessions", "Sessions by workspace"],
+  supervisor: ["Supervisor", "Steering reviews"],
   catalog: ["Agent Catalog", "Roles and named agents"],
   mcp: ["MCP", "Servers configured on this host"],
   skills: ["Skills", "Skills installed on this host"],
@@ -59,6 +61,7 @@ function sessions() {
   foot.append(updated,total);
   panel.append(head,filters,table,foot); content.append(panel);
   const records = new Map(), peerIds = new Map(), visible = new Map(), groups = new Map();
+  let reviewsBySession = new Map(), moreReviews;
   let daemonIds = new Set();
   let back = JSON.parse(sessionStorage.getItem("console-back") || "null");
   const params = new URLSearchParams(location.search);
@@ -91,6 +94,13 @@ function sessions() {
     empty.hidden = visible.size > 0;
     if (!empty.hidden) message.textContent = size ? "No matching sessions." : "No sessions.";
   }
+  function showReview(id, anchor) {
+    const review = reviewsBySession.get(id);
+    anchor.hidden = !review && !moreReviews;
+    if (anchor.hidden) return;
+    anchor.textContent = review ? "Supervisor review" : "Supervisor history";
+    anchor.href = review ? reviewHref(review.id) : historyHref(id);
+  }
   function render(id) {
     const entry = records.get(id);
     const local = entry?.terminals.values().next().value, remote = entry?.daemon;
@@ -120,10 +130,17 @@ function sessions() {
       group.size++;
       a.id = "session-" + id; a.append(icon("square-terminal"),name);
       a.onclick = () => sessionStorage.setItem("console-back",JSON.stringify({path:location.pathname+location.search,id:a.id}));
-      tr.insertCell().append(a);
+      const cell = tr.insertCell();
+      cell.append(a);
+      let reviewLink;
+      if (page === "sessions") {
+        reviewLink = box("a", "session-review-link", "Supervisor review");
+        showReview(id, reviewLink);
+        cell.append(reviewLink);
+      }
       const folder = tr.insertCell(), pill = box("span","pill");
       tr.insertCell().append(pill);
-      view = { key:groupKey,tr,a,name,folder,pill,time:tr.insertCell() };
+      view = { key:groupKey,tr,a,name,folder,pill,time:tr.insertCell(),reviewLink };
       visible.set(id,view);
     }
     const route = local ? "local-" + local.id : id;
@@ -150,6 +167,15 @@ function sessions() {
   }
   filterRows();
   return {
+    updateReviews(reviews, nextCursor) {
+      reviewsBySession = new Map();
+      moreReviews = Boolean(nextCursor);
+      for (const review of reviews) {
+        const current = reviewsBySession.get(review.sessionId);
+        if (!current || (current.decision !== "pending" && review.decision === "pending")) reviewsBySession.set(review.sessionId, review);
+      }
+      for (const [id,view] of visible) if (view.reviewLink) showReview(id, view.reviewLink);
+    },
     updateDaemon(data) {
       const next = new Set();
       for (const row of data.sessions || []) {
@@ -172,7 +198,8 @@ function sessions() {
   };
 }
 function detail() {
-  const {screen,meta,status,describe} = sessionDetail(false);
+  const {screen,meta,status,describe,observe} = sessionDetail(false, observeSession);
+  observe(sessionId);
   let generation = 0, timer, previous;
   const read = async () => {
     const request = generation;
@@ -194,6 +221,7 @@ function detail() {
     } catch (error) {
       if (request !== generation) return;
       previous = undefined; screen.textContent = ""; meta.textContent = ""; report(error);
+      observe(sessionId);
     }
     timer = setTimeout(read,750);
   };
@@ -366,7 +394,27 @@ function runtimeCards(data) {
 }
 const sessionList = !sessionId && ["sessions","server"].includes(page) ? sessions() : undefined;
 const inspect = ["catalog","mcp","skills","tools"].includes(page);
-mountShell(sessionList);
+const requestReview = (op, fields) => api("supervisor_reviews", {op,...fields});
+function observeSession(info) { return observeSupervisorSession(info, requestReview, loadReviews); }
+const {setSupervisorPending} = mountShell(sessionList, observeSession);
+let reviewObservation = 0;
+async function loadReviews(cursor) {
+  const request = ++reviewObservation;
+  try {
+    const result = await requestReview("list", cursor ? {cursor} : {});
+    if (request === reviewObservation) {
+      setSupervisorPending(result.pendingCount);
+      if (page === "sessions") sessionList?.updateReviews(result.reviews, result.nextCursor);
+    }
+    return result;
+  } catch (error) {
+    if (request === reviewObservation) {
+      setSupervisorPending();
+      sessionList?.updateReviews([]);
+    }
+    throw error;
+  }
+}
 let observation = 0;
 async function overview(action = "console_status") {
   const request = ++observation;
@@ -374,7 +422,7 @@ async function overview(action = "console_status") {
   controls.replaceChildren(); if (!sessionList) content.replaceChildren(); el("notice").textContent = "";
   el("connection").replaceChildren();
   if (sessionId) return detail();
-  const refresh = button("Refresh",()=>overview().catch(report)); refresh.prepend(icon("refresh-cw"));
+  const refresh = button("Refresh",()=>{ if (token) loadReviews().catch(() => {}); return overview(); }); refresh.prepend(icon("refresh-cw"));
   el("actions").replaceChildren(refresh);
   if (inspect) return inventory();
   const data = await api(action);
@@ -384,4 +432,12 @@ async function overview(action = "console_status") {
   sessionList?.updateDaemon(data);
   if (data.status !== "Running" && !inspect) { el("notice").textContent = data.reason || data.status; return; }
 }
-overview().catch(report);
+if (page === "supervisor") {
+  mountSupervisor({request:requestReview,loadList:loadReviews,content,actions:el("actions"),status:el("notice")});
+} else {
+  if (token) {
+    loadReviews().catch(() => {});
+    addEventListener("pageshow", event => { if (event.persisted) loadReviews().catch(() => {}); });
+  }
+  overview().catch(report);
+}

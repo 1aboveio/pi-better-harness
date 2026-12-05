@@ -30,13 +30,14 @@ async function listen(dispatch, ui = false, agentDir) {
       "/prompts/templates":["prompt.html","text/html"],
       "/console.js":["console-ui.mjs","text/javascript"],
       "/console-shell.mjs":["console-shell.mjs","text/javascript"],
+      "/supervisor-ui.mjs":["supervisor-ui.mjs","text/javascript"],
       "/local-session-ui.mjs":["local-session-ui.mjs","text/javascript"],
       "/console-logo.png":["console-logo.png","image/png"], "/console-icons.svg":["console-icons.svg","image/svg+xml"],
       "/prompt-layout.mjs":["prompt-layout.mjs","text/javascript"],
       "/markdown.mjs":[import.meta.resolve("marked"),"text/javascript"],
       "/prompt-report.mjs": ["prompt-report.mjs", "text/javascript"], "/manager.css": ["prompt.css", "text/css"] };
     const pathname = req.url.split("?")[0];
-    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|catalog|skills|tools|mcp)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
+    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|supervisor|catalog|skills|tools|mcp)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
     if (ui && req.method === "GET" && page && Array.isArray(page)) {
       const [file, type] = page;
       try {
