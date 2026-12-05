@@ -81,6 +81,8 @@ test("Windows checks follow their packages, shared sources and generation script
     "scripts/sync-shared-sandbox-core.mjs",
     "scripts/sync-task-sandbox.mjs",
     "scripts/sync-shared-ssh-core.mjs",
+    "scripts/fixtures/windows-auto-subagents.mjs",
+    "scripts/verify-windows-runtime-user.ps1",
   ]) assert.equal(selectAreas([path]).windows, true, path);
 
   for (const path of [
@@ -90,7 +92,6 @@ test("Windows checks follow their packages, shared sources and generation script
     "scripts/fixtures/subagent-console.ps1",
     "scripts/fixtures/subagent-console.mjs",
     "scripts/verify-windows-managed-artifact.mjs",
-    "scripts/verify-windows-runtime-user.ps1",
     "scripts/verify-windows-runtime-service.mjs",
     "scripts/verify-windows-vm.ps1",
   ]) {

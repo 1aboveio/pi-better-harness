@@ -9,6 +9,10 @@ on:
         description: Run the installed-package corporate ACL fixture as an ordinary user
         type: boolean
         default: false
+      windows_corporate_baseline:
+        description: Observe the #1044 base packages with the current corporate fixture
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,20 +28,47 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        if: inputs.windows_corporate_baseline
+        with:
+          ref: 78945d0ea94fcc4112c0ff84daaa179aa2ac93f8
+          path: corporate-baseline
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - if: ${{ !inputs.windows_corporate_baseline }}
+        run: npm ci
       - run: node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts
-      - name: Pack release candidates and verify the installed public tools
+        if: ${{ !inputs.windows_corporate_baseline }}
+      - name: Observe the installed packages from the baseline revision
+        if: inputs.windows_corporate_baseline
         shell: powershell
         run: |
+          Push-Location corporate-baseline
+          try {
+            $sha = git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or $sha -ne '78945d0ea94fcc4112c0ff84daaa179aa2ac93f8') { throw "Unexpected baseline revision $sha" }
+            Write-Host "Package baseline: $sha, fixture revision: $env:GITHUB_SHA"
+            npm.cmd ci --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm.cmd pack --silent --pack-destination .. -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          New-Item -ItemType Directory -Path runtime-packs | Out-Null
+          Move-Item -Path *.tgz -Destination runtime-packs
+          & .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs -Product -CorporateProfile -CorporateBaseline
+      - name: Pack release candidates and verify the installed public tools
+        if: ${{ !inputs.windows_corporate_baseline }}
+        shell: powershell
+        run: |
+          Write-Host "Package candidate and fixture revision: $env:GITHUB_SHA"
           New-Item -ItemType Directory -Path runtime-packs | Out-Null
           npm.cmd pack --silent --pack-destination runtime-packs -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs -Product -CorporateProfile
       - name: Verify packaged staging, concurrent reuse and cross-user IPC
+        if: ${{ !inputs.windows_corporate_baseline }}
         shell: powershell
         run: .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs
   # Selects the lanes a change has to prove. Every job below still runs so the
