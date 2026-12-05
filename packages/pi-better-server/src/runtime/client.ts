@@ -6,12 +6,12 @@ import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 import { createRequire } from "node:module";
 import { connectRuntimeSocket as connect, windowsSystemRoot } from "./windows-native.ts";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { RuntimeCacheUnavailable, stageLocalRuntime } from "../startup/stage-local.ts";
 import { inspectDaemonOwner } from "../daemon-owner.ts";
-import { decodeServerArtifact } from "../startup/artifact.ts";
+import { decodeServerArtifact, readPackagedServerArchive } from "../startup/artifact.ts";
 import type { RuntimePlatform, ServerArtifact } from "../startup/managed-types.ts";
 import { runtimeRoot } from "./root.ts";
 import { socketPathFor } from "./socket.ts";
@@ -37,7 +37,7 @@ function supportedPlatform() {
     throw new RuntimeStartupUnavailable("runtime-platform", `runtime-unavailable: this release does not support managed Subagents and Background Tasks on ${platform}. `
       + `Use a supported host (${releasedManagedPlatforms.join(", ")}).${tracking}`);
   }
-  return platform;
+  return platform as RuntimePlatform;
 }
 
 export interface RuntimeOptions {
@@ -159,8 +159,8 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   let artifact: ServerArtifact;
   try {
     const manifest = JSON.parse(readFileSync(join(directory, `${platform}.json`), "utf8"));
-    const archive = createRequire(import.meta.url).resolve(`pi-better-server/runtime-artifacts/${platform}.gz`);
-    artifact = { ...manifest, bytes: readFileSync(archive) };
+    const serverDir = dirname(createRequire(import.meta.url).resolve("pi-better-server/package.json"));
+    artifact = { ...manifest, bytes: readPackagedServerArchive(serverDir, platform) };
     decodeServerArtifact(artifact);
     if (artifact.build.platform !== platform) throw new Error(`Artifact targets ${artifact.build.platform}, expected ${platform}`);
   } catch (error) {
