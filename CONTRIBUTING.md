@@ -6,6 +6,10 @@ Keep the root README focused on a first visit. It opens with the logo and a wide
 
 Change the homepage when a first-time reader would otherwise see an inaccurate demo or instruction, or when a maintainer asks for a homepage change. In the PR, explain what changes for that reader. Include a rendered preview for layout or media changes.
 
+## Maintaining workflow guides
+
+The maintainers of the referenced packages own their [workflow guides](docs/guides/). Update the relevant guide when a tool, setting, or default changes. Rerun the example and check the links before review. Update the [tool index](llms.txt) and [comparison links](docs/native-pi-comparison.md) when moving or adding a guide.
+
 ## Windows compatibility
 
 Include a regression test with each Windows bug fix. Prefer a portable package test. When the failure depends on how Windows starts processes or handles paths and files, run the test on the native `windows-verify` job in [.github/workflows/ci.yml](.github/workflows/ci.yml).
