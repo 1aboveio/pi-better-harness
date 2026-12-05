@@ -29,6 +29,7 @@ import { SharedCatalog } from "./runtime/catalog.ts";
 import { acquireMutationStore, mutationStoreMetrics } from "./runtime/mutation-store.ts";
 import { WorkQueryExecutor, type SubscriptionTrace } from "./runtime/query-executor.ts";
 import { createSubagentLaunch } from "./runtime/subagent-launch.ts";
+import { supervisorReviewControl } from "./runtime/supervisor-review-control.ts";
 
 export interface DaemonOptions extends Partial<LifecycleConfig> {
   /** Defaults to `~/.pi/agent/server` (or `$PI_SERVER_DIR`). */
@@ -49,6 +50,8 @@ export interface DaemonOptions extends Partial<LifecycleConfig> {
   cancellationFault?: (stage: import("./runtime/cancellation.ts").CancellationStage) => void;
   /** Private fixture hook; no protocol command, parameters or authority are passed. */
   rpcEvidence?: { bind(read: () => unknown): void; event(plane: string, slot: number, phase: string): void };
+  /** Internal producer port. Browser requests only carry review and event references. */
+  supervisorReviewSources?: Parameters<typeof supervisorReviewControl>[1];
 }
 
 export interface Daemon {
@@ -114,6 +117,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     })();
     let cancellations: RuntimeCancellation | undefined;
     const controlStore = acquireMutationStore(realpathSync(getAgentDir()));
+    const reviewControl = supervisorReviewControl(controlStore.store.supervisorReviews(), options.supervisorReviewSources ?? {
+      current: () => undefined, event: () => undefined,
+    });
     let resultSupervision: RuntimeResultSupervision | undefined;
     const resultPortKey = Symbol.for("pi-better-server:result-supervision-ports-v1");
     const resultPorts: Map<string, any> = (globalThis as any)[resultPortKey] ??= new Map();
@@ -263,6 +269,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       };
       const control = new ConnectionControl(send);
       let greeted = false;
+      let greetedForAgentDirectory = false;
       const catalogCommand = catalog.connection();
       let catalogSubscription: { close(): void } | undefined;
       let workQueries: ReturnType<WorkQueryExecutor["connect"]> | undefined;
@@ -321,11 +328,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               reconnectControllers.set(control, Array.isArray(command.capabilities) && command.capabilities.includes("runtime-reconnect-v1"));
               if (!greeted && command.runtimeRoot === undefined) startupUntil = Math.max(startupUntil, now() + startupGraceMs);
               greeted = true;
+              greetedForAgentDirectory = command.runtimeRoot === verdict.data.agentDir;
               return reply({ data: verdict.data });
             }
             send(failure(id, type, verdict.error));
             socket.end(); // an incompatible client gets the reason, then the door
             return;
+          }
+          if (type === "console_supervisor_reviews") {
+            if (!greetedForAgentDirectory) throw new Error("Supervisor review requires the current agent directory.");
+            if (runtimeInFlight >= 32 || socket.writableLength > 4 * 1024 * 1024) throw new Error("runtime-overloaded");
+            const releaseControl = controlStore.budget.enter("control");
+            if (!releaseControl) throw new Error("runtime-overloaded: control source capacity");
+            runtimeInFlight++;
+            try { return reply({ data: await reviewControl.handle(command) }); }
+            finally { releaseControl(); runtimeInFlight--; }
           }
           if (type === "runtime_get_status") {
             if (!greeted) throw new Error("runtime_get_status requires hello");
@@ -560,7 +577,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               throw new Error("Unknown session inventory.");
             }
             const manager = session.sessionManager;
-            const detail = {sessionId,cwd:manager.getCwd(),branch:readGitBranch(manager.getCwd()),leaf:manager.getLeafId(),name:session.sessionName,questions:hosted.needsInput};
+            const detail = {sessionId,cwd:manager.getCwd(),branch:readGitBranch(manager.getCwd()),leaf:manager.getLeafId(),name:session.sessionName,questions:hosted.needsInput,
+              supervisorEvent: reviewControl.event(sessionId)};
             const companion = await companions.frame(sessionId);
             if (companion) return reply({sessionId,data:{...detail,...companion}});
             return reply({sessionId,data:{...detail,...hosted.consoleProjection()}});
@@ -599,7 +617,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           inFlight--;
           requests.delete(request);
           // A passive console poll (including its handshake) cannot change session ownership.
-          if (type !== "console_frame" && type !== "console_inventory" && type !== "hello") {
+          if (type !== "console_frame" && type !== "console_inventory" && type !== "console_supervisor_reviews" && type !== "hello") {
             if (registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
             else zeroSince ??= now();
           }

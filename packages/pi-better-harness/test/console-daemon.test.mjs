@@ -77,6 +77,11 @@ test("console launcher observes a stopped daemon, explicitly starts its owner an
   assert.ok(Number.isFinite(Date.parse(overview.observedAt)));
   assert.equal(overview.upgrade,(await client.call({type:"runtime_upgrade_status"})).data);
   assert.deepEqual(overview.sessions,[]);
+  assert.deepEqual(await api("supervisor_reviews",{op:"list"}),{reviews:[],pendingCount:0});
+  await assert.rejects(api("supervisor_reviews",{op:"open",id:"not-recorded"}),/review unavailable/);
+  const unauthenticated = await fetch(url.origin+"/api",{method:"POST",headers:{origin:url.origin,"content-type":"application/json"},
+    body:JSON.stringify({action:"supervisor_reviews",op:"list"})});
+  assert.equal(unauthenticated.status,403);
   mkdirSync(join(env.agentDir,"skills","host-probe"),{recursive:true});
   writeFileSync(join(env.agentDir,"skills","host-probe","SKILL.md"),"---\nname: host-probe\ndescription: Host test skill\n---\nTest instructions.\n");
   if (browserEnabled) {

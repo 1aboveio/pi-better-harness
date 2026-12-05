@@ -221,7 +221,13 @@ function revisionsMatch(record: SupervisorReviewRevision, current: SupervisorRev
 
 /** Daemon-facing journal. Callers establish the operator and recipient authority. */
 export class SupervisorReviews {
-    constructor(private readonly ctx: StoreContext, private readonly alive: () => void) {}
+    private readonly ctx: StoreContext;
+    private readonly alive: () => void;
+
+    constructor(ctx: StoreContext, alive: () => void) {
+        this.ctx = ctx;
+        this.alive = alive;
+    }
 
     /** Replaying the same source binding returns the original history entry. */
     recordReview(input: SupervisorReviewDraft) {
@@ -269,6 +275,13 @@ export class SupervisorReviews {
     get(ref: SupervisorReviewRef): SupervisorReviewRecord | null {
         this.alive();
         const row = this.findRow(ref);
+        return row ? readRecord(row) : null;
+    }
+
+    /** Only for authenticated agent-directory administration. Mutations still require the stored owner. */
+    getById(id: string): SupervisorReviewRecord | null {
+        this.alive();
+        const row = getRow(this.ctx, `${DETAIL_QUERY} WHERE r.id = ?`, requireId("id", id));
         return row ? readRecord(row) : null;
     }
 

@@ -124,7 +124,7 @@ function reviewDetail(review, request, refresh, refreshButton, status) {
   const fields = [
     ["Workspace", review.workspace], ["Repository", review.repo],
     ["Intended recipient", recipient ? link(recipient, sessionHref(recipient)) : "Unavailable"],
-    ["Triggered", instant(review.triggeredAt)], ["Decision", state(review.decision, "Unavailable")],
+    ["Triggered", instant(review.triggeredAt)], ["Decision", state(review.decision, review.kind === "missed-trigger" ? "Missed trigger" : "Unavailable")],
     ["Delivery", state(review.delivery, "No delivery recorded")],
     ["Read", review.readAt == null ? "Unread" : instant(review.readAt)]
   ];
@@ -149,7 +149,8 @@ function reviewDetail(review, request, refresh, refreshButton, status) {
     confirmSlot.querySelector("fieldset")?.setAttribute("disabled", "");
     status.textContent = "Saving…";
     try {
-      await request(op, {id:review.id, expectedRevision:review.revision, ...fields});
+      const updated = await request(op, {id:review.id, expectedRevision:review.revision, ...fields});
+      if (op === "confirm" && updated?.decision === "stale") message = "The Outcome or evidence changed. The review is stale.";
     } catch (error) {
       status.textContent = error.message + " Refresh the review to check its current status.";
       return;
@@ -208,7 +209,7 @@ export function mountSupervisor({request, loadList, content, actions, status}) {
       if (session && session !== review.sessionId) continue;
       const row = element("li");
       const headline = element("div", undefined, "supervisor-row-head");
-      const decision = element("span", state(review.decision, "Unavailable"), "pill");
+      const decision = element("span", state(review.decision, review.kind === "missed-trigger" ? "Missed trigger" : "Unavailable"), "pill");
       decision.classList.toggle("attention", review.decision === "pending");
       headline.append(link(review.reason || "Open review", reviewHref(review.id)), decision);
       const meta = element("div", undefined, "supervisor-row-meta");

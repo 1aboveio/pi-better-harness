@@ -135,7 +135,7 @@ export async function startPromptWeb(dir, catalogContext, promptConnection) {
       enabled: readHarnessDefaults(dir).openaiModelInstructionTemplate === true, connection: promptConnection?.status() ?? null,
       sessions: connections(dir).map(({id, name}) => ({id, name})) };
     if (args.action === "host_prompt_state") return {...await managerAction(dir,{...args,action:"state"},null),agentDir:dir, connection:promptConnection?.status() ?? null};
-    if (["console_status","console_start","console_frame","console_inventory"].includes(args.action)) {
+    if (["console_status","console_start","console_frame","console_inventory","supervisor_reviews"].includes(args.action)) {
       const {consoleDaemon} = await import("./console-daemon.mjs");
       return consoleDaemon(dir,args);
     }

@@ -60,6 +60,10 @@ export async function consoleDaemon(dir,args) {
   const timer = setTimeout(() => client.close(),5000);
   const call = async (type,fields) => (await client.call({type,...fields})).data;
   try {
+    if (args.action === "supervisor_reviews") {
+      const {op, id:reviewId, cursor, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at} = args;
+      return await call("console_supervisor_reviews", {op,reviewId,cursor,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at});
+    }
     if (args.action === "console_frame") return await call("console_frame",{sessionId:args.sessionId});
     if (args.action === "console_inventory") return await call("console_inventory",{sessionId:args.sessionId,inventory:args.inventory});
     const {sessions} = await call("list_sessions");
