@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.68.4] - 2026-12-06
+
+### Changed
+
+- Install the smaller shared Server package with Subagents and Background Tasks.
+
+## [pi-better-server@0.11.13] - 2026-12-06
+
+### Changed
+
+- Share compressed runtime source across all five supported platforms, reducing the npm download by about 71%.
+
+## [pi-better-subagents@0.42.1] - 2026-12-06
+
+### Changed
+
+- Use the smaller pinned Server package and verify the runtime archive for the current platform.
+
+## [pi-better-background-tasks@0.21.22] - 2026-12-06
+
+### Changed
+
+- Use the smaller pinned Server package and verify the runtime archive for the current platform.
+
 ## [pi-better-harness@0.68.3] - 2026-12-05
 
 ### Changed
