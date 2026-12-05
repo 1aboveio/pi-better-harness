@@ -332,12 +332,15 @@ Older releases without an archive still use a verified upload for compatibility.
 A present but corrupted release is an error, not permission to replace it. A new
 build still needs the normal first-install downloads and verification.
 
-Staging can proceed while sessions run. Activation waits for all sessions to be
-idle, including SDK preflight and settlement, queued messages, compaction, shell
-commands, dialogs and observable background work. Native cache warming is also
-protected, including pending decision and provider requests. Activity observation
-does not hold the upgrade admission fence while waiting. Unsupported SDK guards
-or unobservable activity defer activation rather than establishing idleness.
+Staging can proceed while sessions run. Activation waits for hosted session work
+to finish, including SDK preflight and settlement, queued messages, compaction,
+shell commands, dialogs and extension-provided activity. Native cache warming is
+also protected, including pending decision and provider requests. A managed
+Background task can keep running through the handoff when the daemon verifies its
+independent runner and durable result-supervision authority. The successor restores
+that authority and observes the existing task. Activity observation leaves admission
+open while waiting. Unverified runner authority, unobservable session activity and
+unsupported SDK guards still defer activation.
 
 An eligible daemon records the stop commitment, closes execution admission and
 notifies attached native clients before releasing ownership. The successor adopts
