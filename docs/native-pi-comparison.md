@@ -16,6 +16,8 @@ Each side-by-side comparison shows native Pi on the left and Pi Better Harness o
 
 [▶ Watch Todo and tool call folding (18s)](../README.md#todo-and-tool-call-folding) · [MP4](images/package-gallery/compare/todo.mp4)
 
+[Walk through a Goal with acceptance criteria](guides/finish-coding-tasks-with-acceptance-criteria.md).
+
 ## Subagent
 
 > Ask a second Pi to review how the CSV exporter handles commas.
@@ -29,6 +31,8 @@ Both reviewers found that the helper quotes fields containing commas. The native
 [<img src="images/package-gallery/compare/subagent-preview.png" width="600" alt="The main session is idle while reviewer-1 works.">](../README.md#subagents)
 
 [▶ Watch the subagent comparison (21s)](../README.md#subagents) · [MP4](images/package-gallery/compare/subagent.mp4)
+
+[Try a read-only review in a subagent](guides/request-an-independent-code-review.md).
 
 ## Background task
 
@@ -45,6 +49,8 @@ The middle of the comparison plays at **2×** on both sides. The Harness counter
 [<img src="images/package-gallery/compare/background-task-preview.png" width="600" alt="The npm test process is running in the task navigator.">](../README.md#background-tasks)
 
 [▶ Watch the background task comparison (37s)](../README.md#background-tasks) · [MP4](images/package-gallery/compare/background-task.mp4)
+
+[Run a background test and inspect its result](guides/run-builds-and-tests-in-the-background.md).
 
 ## How we recorded it
 
