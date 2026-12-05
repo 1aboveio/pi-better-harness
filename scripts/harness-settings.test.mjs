@@ -118,7 +118,7 @@ test("the selected setting explains its effect at narrow and wide terminal width
 });
 
 test("keyboard order groups controls with their package pages and keeps third-party contributions reachable", async () => {
-  const controls = ["tool-animation", "extra-control", "background-review-interval",
+  const controls = ["extra-control", "background-review-interval",
     "goal-auto-start", "tool-output", "navigator-sticky", "outcome-todo-ledger", "tool-call-guard"]
     .map(id => ({ id, label: id, values: ["Off", "On"], get: () => "Off", change() {} }));
   const links = ["agents", "extra-page", "sandbox", "subagents"]
@@ -132,7 +132,7 @@ test("keyboard order groups controls with their package pages and keeps third-pa
     "Auto-start Goals", "Project work ledger",
     "Subagent settings", "Agent catalog", "Sandbox settings",
     "Foreground wait guard", "Background wait reviews", "Completion delivery",
-    "Pin work panels", "tool-output", "Tool progress animation",
+    "Pin work panels", "tool-output",
     "extra-control", "extra-page",
   ];
   const firstInTab = new Set(["Subagent settings", "Sandbox settings", "Foreground wait guard", "Pin work panels", "extra-control"]);

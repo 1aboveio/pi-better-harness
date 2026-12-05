@@ -269,6 +269,12 @@ export default function renderHostBenchmarkProbe(pi) {
   });
   pi.on("session_start", async (_event, ctx) => {
     await pi.setModel(ctx.modelRegistry.find("render-bench", "local"));
+    if (process.env.PI_RENDER_BENCH_ANIMATION !== "1") {
+      // Keep the compact renderer active while isolating the cost of shimmer.
+      const { installMinimalOutputHook, loadToolPrototype } = await import(moduleUrl("packages/pi-better-harness/extensions/minimal-output/hook.ts"));
+      const hook = installMinimalOutputHook(await loadToolPrototype(), () => ctx.ui.theme);
+      try { hook.setAnimationEnabled(false); } finally { hook.dispose(); }
+    }
     frame.sessionId = ctx.sessionManager.getSessionId();
     seed(ctx);
     ctx.ui.setWidget("render-bench-probe", (tui) => {

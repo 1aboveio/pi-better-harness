@@ -40,13 +40,7 @@ export const controlCopy = new Map<string, SettingCopy>([
     description: "Keeps the work panels above the editor as the conversation scrolls. Off lets them scroll with the conversation on supported Pi versions.",
   }],
   ["tool-output", {
-    description: "Normal shows the usual tool transcript. Compact groups completed calls and hides their details until you expand the group.",
-    values: { Minimal: "Compact" },
-  }],
-  ["tool-animation", {
-    label: "Tool progress animation",
-    description: "Shows an animated shimmer on active tool calls. Turn it off to remove that animation.",
-    values: { Shimmer: "On" },
+    description: "Compact groups completed calls and animates running calls in fullscreen Pi. Full uses the standard Pi tool transcript.",
   }],
 ]);
 

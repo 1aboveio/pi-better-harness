@@ -108,7 +108,7 @@ test("dark: a failed tool settles with its error count and the final assistant s
   const fixture = join(dir, "fixture.mjs");
   mkdirSync(agent);
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ theme: "dark", tuiMode: "fullscreen", packages: [], quietStartup: true,
-    piBetterHarness: { toolOutput: { version: 1, enabled: true }, toolAnimation: { version: 1, enabled: false } } }));
+    piBetterHarness: { toolStyle: { version: 1, enabled: true } } }));
   writeFileSync(fixture, `import { writeFileSync } from 'node:fs';
 import { Type } from ${JSON.stringify(import.meta.resolve("typebox"))};
 import { createAssistantMessageEventStream } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
