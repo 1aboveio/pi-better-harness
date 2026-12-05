@@ -31,6 +31,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Failed to install the MXC SDK.' }
             $credential = [pscredential]::new("$env:COMPUTERNAME\PiMxcUser", $password)
             $child = Start-Process "$root/node.exe" -WorkingDirectory $root.FullName -ArgumentList windows11-mxc-check.mjs -LoadUserProfile -Credential $credential -PassThru -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+            $null = $child.Handle
             if (!$child.WaitForExit(90000)) { $child.Kill(); throw 'Windows 11 capability check timed out.' }
             if ($child.ExitCode -ne 0) { throw "Capability check exited $($child.ExitCode)." }
           } finally {
