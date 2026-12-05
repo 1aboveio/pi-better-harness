@@ -93,7 +93,7 @@ test("subagents contributes the standalone settings opener with shared session a
     const agents = packageLinks[1];
     assert.equal(agents.id, "agents");
     assert.equal(agents.label, "Agents");
-    assert.equal(agents.command, "/agents");
+    assert.equal(agents.command, "/harness-settings agents");
     const later = [];
     events.on("harness-settings:register", (data) => later.push(data));
     events.emit("harness-settings:request");
@@ -124,7 +124,7 @@ test("subagents contributes the standalone settings opener with shared session a
                         uiEvents.push(`close:${call}`);
                         resolve(value);
                     };
-                    const page = factory({ requestRender() {} }, theme, {}, done);
+                    const page = factory({ requestRender() {}, terminal: {rows: 60} }, theme, {}, done);
                     pages.push(page.render(100).join("\n"));
                     const batch = keyBatches.length > 0 ? keyBatches.shift() : keys;
                     const selectedKeys = typeof batch === "function" ? batch(page) : batch;
@@ -204,22 +204,24 @@ test("subagents contributes the standalone settings opener with shared session a
     await agents.open(ctx);
     const hubCatalog = pages.at(-1);
     assert.match(hubCatalog, /Agents/);
-    await commands.get("agents").handler("", ctx);
-    assert.equal(pages.at(-1), hubCatalog, "the hub opens the same catalog as /agents");
+    await commands.get("harness-settings").handler("agents", ctx);
+    assert.equal(pages.at(-1), hubCatalog, "the hub opens the same catalog as /harness-settings agents");
     assert.equal(entries.length, beforeCatalog, "opening the catalog does not change saved session settings");
 
     const beforeAgents = entries.length;
     const openedBefore = pages.length;
     const eventsBefore = uiEvents.length;
-    keyBatches.push(atRow("Agents", "\r"));
+    keyBatches.push(atRow("Agent catalog", "\r"));
     await contribution.open(ctx);
-    assert.match(pages.at(-2), /Agents/);
-    assert.match(pages.at(-2), /Reset to defaults/);
+    assert.match(pages.at(-3), /Agent catalog/);
+    assert.match(pages.at(-3), /Reset to defaults/);
     assert.deepEqual(uiEvents.slice(eventsBefore), [
         `open:${openedBefore}`, `close:${openedBefore}`,
         `open:${openedBefore + 1}`, `close:${openedBefore + 1}`,
-    ], "the settings page closes before the catalog opens, and the catalog closes on its own");
-    assert.equal(pages.at(-1), hubCatalog, "the settings Agents action opens the same catalog as /agents");
+        `open:${openedBefore + 2}`, `close:${openedBefore + 2}`,
+    ], "closing the catalog returns to Subagent settings");
+    assert.equal(pages.at(-2), hubCatalog, "the settings link opens the same catalog as /harness-settings agents");
+    assert.match(pages.at(-1), /> Agent catalog\s+›/);
     assert.equal(entries.length, beforeAgents, "opening the catalog from settings changes no saved session settings");
 
     ctx.mode = "rpc";

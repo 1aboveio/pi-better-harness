@@ -63,7 +63,7 @@ const fixtures = realpathSync(mkdtempSync(join(realpathSync(process.env.PI_SANDB
 after(() => rmSync(fixtures, { recursive: true, force: true }));
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
-const toolContext = {} as ExtensionContext;
+const toolContext = {} as Parameters<ToolDefinition["execute"]>[4];
 
 /** The slice of pi's session context this extension reads at session start. */
 function sessionContext(cwd: string): ExtensionContext {
@@ -725,8 +725,8 @@ test("the registrations pi actually loads enforce the same policy on real files"
     const ctx = { ...sessionContext(root), sessionManager: session } as unknown as ExtensionContext;
     await sessionStart({ type: "session_start", reason: "startup" }, ctx);
     await extension.commands
-        .get("sandbox")
-        ?.handler("on", ctx as unknown as ExtensionCommandContext);
+        .get("harness-settings")!
+        .handler("sandbox on", ctx as unknown as ExtensionCommandContext);
 
     const write = extension.tools.get("write")?.definition as unknown as Tools["write"] | undefined;
     const edit = extension.tools.get("edit")?.definition as unknown as Tools["edit"] | undefined;

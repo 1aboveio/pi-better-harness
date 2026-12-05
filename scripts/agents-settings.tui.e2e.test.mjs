@@ -43,13 +43,13 @@ export default function(pi) {
         let screen = "";
         while (Date.now() < deadline) {
             screen = tmux("capture-pane", "-t", "agents", "-p");
-            if (pattern.test(screen)) return screen;
+            if (typeof pattern === "function" ? pattern(screen) : pattern.test(screen)) return screen;
             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
         }
         assert.fail(`Missing ${pattern}:\n${screen}`);
     };
     const open = () => {
-        literal("/agents inspect role.fixture"); wait(/\/agents inspect role.fixture/); key("Tab"); key("Enter");
+        literal("/harness-settings agents inspect role.fixture"); wait(/\/harness-settings agents inspect role.fixture/); key("Tab"); key("Enter");
         wait(/Agents \/ Fixture/);
         wait(/> Model/);
     };
@@ -63,14 +63,14 @@ export default function(pi) {
         tmux("new-session", "-d", "-s", "agents", "-x", "100", "-y", "40", command);
         wait(/pi-better-subagents/);
         literal("/harness-settings"); key("Tab"); key("Enter");
-        const hub = wait(/Agent catalog\s+Open/);
-        const rows = hub.split("\n").filter(line => /^(?:> |  )\S.*?\s{2,}\S/.test(line));
-        const selected = rows.findIndex(line => line.startsWith("> "));
-        const catalog = rows.findIndex(line => /^(?:> |  )Agent catalog\s+Open/.test(line));
-        assert.ok(selected >= 0 && catalog >= 0, "the hub shows its cursor and the catalog shortcut");
-        const direction = catalog < selected ? "Up" : "Down";
-        for (let i = 0; i < Math.abs(catalog - selected); i++) key(direction);
-        wait(/^> Agent catalog\s+Open/m);
+        let hub = wait(/^> Delegation mode/m);
+        // The catalog follows the inline Subagent controls in the scrollable Agents tab.
+        for (let i = 0; i < 24 && !/^> Agent catalog\s+›/m.test(hub); i++) {
+            const active = hub.split("\n").find(line => line.startsWith("> "));
+            key("Down");
+            hub = wait(screen => screen.split("\n").some(line => line.startsWith("> ") && line !== active));
+        }
+        assert.match(hub, /^> Agent catalog\s+›/m);
         key("Enter");
         const catalogScreen = wait(/Agents.*definitions/);
         assert.match(catalogScreen.split("\n")[0], /^Agents/);
@@ -124,7 +124,7 @@ export default function(pi) {
         const freshSettings = wait(/Effort\s+low\s+user config/);
         assert.doesNotMatch(freshSettings, /^\s*>?\s*(?:Model|Effort)\s{2,}[^\n]*\bsession\b/m, "fresh settings come from durable catalog defaults");
         close();
-        literal("/agents inspect role.developer"); key("Tab"); key("Enter");
+        literal("/harness-settings agents inspect role.developer"); key("Tab"); key("Enter");
         wait(/Agents \/ Developer/);
         const actionable = wait(/Reset to bundled/);
         if (mouse) {

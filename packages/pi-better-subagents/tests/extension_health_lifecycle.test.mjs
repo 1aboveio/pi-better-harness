@@ -1317,6 +1317,43 @@ describe("completion callback batching", () => {
 });
 
 describe("terminal exit evidence supersedes provisional health reconciliation", () => {
+    it("preserves a completed assignment when its process disappears before the exit observer runs", async () => {
+        const workspace = mkdtempSync(join(tmpdir(), "assignment-exit-"));
+        const { recordAssignmentReport } = await import("../assignment-report.ts");
+        const { registerAssignmentAttempt, readOutcome } = await import("../assignment-outcomes.ts");
+        const message = { role: "assistant", content: [{ type: "text", text: "done" }] };
+        const end = JSON.stringify({ type: "agent_end", messages: [message] });
+        writeFakePi(`#!/bin/sh\nwhile [ ! -e finish ]; do sleep 0.1; done\nprintf '%s\\n' '${end}'\n`);
+        try {
+            await withFakeClock(async () => {
+                const h = await makeHarness({ cwd: workspace });
+                try {
+                    const { id } = await spawnRun(h, { cwd: workspace });
+                    const assignment = { version: 1, assignmentId: id,
+                        owner: { kind: "worker-conversation", sessionId: id, workspace, branchId: null, goalId: null },
+                        recipient: { kind: "parent-session", sessionId: "test-session", workspace, branchId: null, goalId: null } };
+                    registerAssignmentAttempt(assignment, id);
+                    writeMeta({ ...readMeta(id), assignment });
+                    writeFileSync(join(workspace, "work.txt"), "verified");
+                    recordAssignmentReport(id, { status: "complete", reason: "work verified",
+                        evidence: [{ path: "work.txt", explanation: "verified output" }] }, () => readMeta(id));
+                    // The kernel can see the process exit before Node dispatches close.
+                    writeMeta({ ...readMeta(id), pid: DEAD_PID, pgid: DEAD_PID, pidStartTime: "gone-token" });
+                    mock.timers.tick(HEALTH_TICK_MS);
+                    writeFileSync(join(workspace, "finish"), "");
+                    await ownedExits.get(id).completion;
+                    assert.equal(readMeta(id).exitCode, 0);
+                    assert.equal(readOutcome(readMeta(id))?.outcome, "succeeded");
+                } finally {
+                    await h.shutdown();
+                }
+            });
+        } finally {
+            writeFakePi(SLEEP_SCRIPT);
+            rmSync(workspace, { recursive: true, force: true });
+        }
+    });
+
     it("a health tick's provisional lost is superseded by the child's real exit", async () => {
         await withFakeClock(async () => {
             const h = await makeHarness();
@@ -1571,11 +1608,14 @@ describe("registered tools fail closed on unverifiable ownership (#312)", () => 
             assert.doesNotMatch(legacyText, /LEGACY_EVIDENCE/);
             const ownText = toolText(await h.tools.get("subagent_result").execute("tc", { id: own }, undefined, undefined, sessionless));
             assert.match(ownText, /OWN_SESSIONLESS_EVIDENCE/);
-            const listed = toolText(await h.tools.get("subagent_list").execute("tc", { limit: 100, maxBytes: 4096 }, undefined, undefined, sessionless));
+            const listed = await waitFor(async () => {
+                const text = toolText(await h.tools.get("subagent_list").execute("tc", { limit: 100, maxBytes: 4096 }, undefined, undefined, sessionless));
+                return text.includes(legacy) && text;
+            });
             // List is folder-scoped: the legacy run is discoverable without a
             // session identity, but only as a row. Reading its evidence still
             // needs verified ownership (asserted above).
-            assert.match(listed, new RegExp(legacy));
+            assert.ok(listed, "the folder index publishes the legacy run");
             assert.doesNotMatch(listed, /LEGACY_EVIDENCE/);
             assert.doesNotMatch(listed, /OWN_SESSIONLESS_EVIDENCE/);
         } finally {
@@ -2156,7 +2196,7 @@ describe("#65 — orphaned/lost health callbacks via health ticker", () => {
                 assert.equal(msgs[0].options.deliverAs, "followUp");
                 assert.equal(msgs[0].options.triggerTurn, true);
                 assert.match(msgs[0].message.content, /ATTENTION/i);
-                assert.ok(readMeta(id).lostCallbackSentAt > 0, "marker written only after successful handoff");
+                assert.ok(await waitFor(() => readMeta(id)?.lostCallbackSentAt > 0), "the recipient commits the receipt after successful handoff");
 
                 // Further reload/ticks stay at exactly one.
                 await handlers.get("session_start")({}, ctx);

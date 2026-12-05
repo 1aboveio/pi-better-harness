@@ -1,7 +1,7 @@
 /**
  * A live local Pi session as the source end of a move: it answers the same
  * move_fence / export / read / retire / unfence commands a daemon does, so the
- * shared `moveSession` orchestration (and its failure handling) drives /detach
+ * shared `moveSession` orchestration (and its failure handling) drives /harness-settings detach
  * unchanged. Ownership lives in a small record next to Pi's own state instead of
  * a daemon's ownership.json.
  */

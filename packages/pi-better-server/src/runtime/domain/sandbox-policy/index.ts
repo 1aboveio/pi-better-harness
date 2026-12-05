@@ -1,3 +1,4 @@
+import { withHarnessCommands } from "./shared-harness-commands.ts";
 /**
  * pi-better-sandbox - an opt-in write sandbox for foreground tool execution.
  *
@@ -47,7 +48,7 @@ import { createSubagentExecutionAdmission } from "./subagent-admission.ts";
 import { ForegroundSandboxController, type ForegroundSandboxStatus } from "./state.ts";
 import { SandboxDiagnostics, diagnosticPackageVersion } from "./shared-sandbox-diagnostics.ts";
 
-export default function piBetterSandbox(pi: ExtensionAPI): void {
+function piBetterSandbox(pi: ExtensionAPI): void {
     const controller = new ForegroundSandboxController();
     let permissionSource: ReturnType<typeof loadPermissionSettings>["source"] | "this session branch" | "settings load failed" | "session not started" = "session not started";
     const mainProcessAccess = () => {
@@ -64,7 +65,7 @@ export default function piBetterSandbox(pi: ExtensionAPI): void {
     };
     const mainProcessOffHelp = () => permissionSource === "session not started"
         ? "Wait for Pi to finish starting the session."
-        : "Set Main > Process access to Read in /sandbox; edits here apply without a restart. Subagents settings do not control this tool.";
+        : "Set Main > Process access to Read in /harness-settings sandbox; edits here apply without a restart. Subagents settings do not control this tool.";
     let diagnosticsWarning: ((error: unknown) => void) | undefined;
     const diagnostics = new SandboxDiagnostics({ context: "foreground",
         version: diagnosticPackageVersion(new URL("./package.json", import.meta.url)),
@@ -114,7 +115,7 @@ export default function piBetterSandbox(pi: ExtensionAPI): void {
         if (!permissions) return;
         const launch = ["bash", "run_application", "powershell", "remote_bash", "subagent_spawn", "subagent_spawn_batch"].includes(name) || backgroundLaunch;
         if (!permissions.commands && ((launch && admission !== "local-launch") || name === "grep" || name === "find")) {
-            return block("Sandbox: Run commands & applications is Off. Change it in /sandbox to launch work.", "command-execution");
+            return block("Sandbox: Run commands & applications is Off. Change it in /harness-settings sandbox to launch work.", "command-execution");
         }
         if (!permissions.network && (["web_search", "web_fetch", "firecrawl_scrape", "firecrawl_extract", "remote_bash", "mcp", "mcpScript"].includes(name) || name.startsWith("mcp__") ||
             (launch && Boolean((event.input as { ssh?: unknown }).ssh)))) {
@@ -139,7 +140,7 @@ export default function piBetterSandbox(pi: ExtensionAPI): void {
     });
 
     // The one validation and persistence path for write-deny rules, shared by
-    // `/sandbox deny ...` and the `/sandbox rules` page.
+    // `/harness-settings sandbox deny ...` and the `/harness-settings sandbox rules` page.
     const denyRules = new DenyRuleManager({ controller, onStateChange: announce });
 
     const restorePermissions = (ctx: ExtensionContext): void => {
@@ -245,7 +246,7 @@ export default function piBetterSandbox(pi: ExtensionAPI): void {
             },
         });
     };
-    const contribution = { id: "sandbox", label: "Sandbox", command: "/sandbox", open: openSettings };
+    const contribution = { id: "sandbox", label: "Sandbox", command: "/harness-settings sandbox", open: openSettings };
     const registerSettings = () => pi.events.emit("harness-settings:register", contribution);
     const unsubscribeSettingsRequest = pi.events.on("harness-settings:request", registerSettings);
     registerSettings();
@@ -384,3 +385,5 @@ export {
     SANDBOX_COMMAND_NAME,
     sandboxArgumentCompletions,
 } from "./commands.ts";
+
+export default withHarnessCommands(piBetterSandbox);

@@ -21,7 +21,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
-export const AREA_NAMES = ["workspace", "sandbox", "windows", "server", "extensions"];
+export const AREA_NAMES = ["workspace", "sandbox", "windows", "server", "extensions", "resources"];
 
 /** A change here can invalidate any lane's assumptions. */
 const SHARED = [
@@ -53,6 +53,7 @@ const AREA_PATTERNS = {
     "packages/pi-better-server/test/support/subagent-offline-model.ts",
     "packages/pi-better-server/test/support/subagent-launch-sdk.mjs",
     "packages/pi-better-server/test/support/native-message-framing.mjs",
+    "packages/pi-better-server/test/runtime-subagent-park*.ts",
     "packages/pi-better-server/src/runtime/domain/subagents/**",
     "packages/pi-better-server/src/runtime/domain/sandbox-policy/**",
     "scripts/require-sandbox-backend.mjs",
@@ -64,7 +65,31 @@ const AREA_PATTERNS = {
     "docs/tests/sandbox-compatibility.smoke.manifest.json",
   ],
   windows: [
+    "packages/pi-better-harness/extensions/subagents/**",
+    "scripts/stage-harness-dependencies.mjs",
+    "scripts/sync-runtime-domain.mjs",
     "packages/pi-better-background-tasks/**",
+    "packages/operation-coordinator/**",
+    "packages/pi-better-subagents/**",
+    "packages/pi-better-sandbox/**",
+    "packages/pi-better-harness/extensions/sandbox/**",
+    "packages/sandbox-core/**",
+    "packages/task-sandbox/**",
+    "packages/pi-better-server/scripts/private-runtime/**",
+    "packages/pi-better-server/src/runtime/**",
+    "packages/pi-better-server/src/startup/**",
+    "packages/pi-better-server/src/cli.ts",
+    "packages/pi-better-server/test/windows-runtime-directory.test.ts",
+    "packages/pi-better-server/src/client.ts",
+    "packages/pi-better-server/src/daemon-owner.ts",
+    "packages/pi-better-server/src/paths.ts",
+    "packages/pi-better-server/src/server.ts",
+    "packages/pi-better-harness/extensions/background-tasks/**",
+    "scripts/sync-operation-coordinator.mjs",
+    "scripts/sync-runtime-client.mjs",
+    "scripts/sync-shared-sandbox-core.mjs",
+    "scripts/sync-task-sandbox.mjs",
+    "scripts/sync-shared-ssh-core.mjs",
     "packages/ssh-core/**",
     "packages/pi-better-ssh/**",
   ],
@@ -81,6 +106,11 @@ const AREA_PATTERNS = {
     "packages/pi-better-model-router/**",
   ],
   extensions: [
+    ".github/workflows/sync-codex-model-prompts.yml",
+    "packages/pi-better-harness/lib/codex-models/**",
+    "packages/pi-better-harness/lib/codex-model-prompt.mjs",
+    "packages/pi-better-harness/extensions/codex-model-prompt/**",
+    "scripts/sync-codex-model-prompts.mjs",
     "packages/pi-better-harness/extensions/recap/**",
     "packages/pi-better-harness/extensions/settings/**",
     "scripts/session-recap.tui.e2e.test.mjs",
@@ -88,6 +118,30 @@ const AREA_PATTERNS = {
     "packages/navigator/**",
     "packages/ssh-core/**",
     "packages/pi-better-ssh/**",
+  ],
+  resources: [
+    "packages/pi-better-server/src/**",
+    "packages/pi-better-server/scripts/**",
+    "packages/pi-better-server/test/support/**",
+    "packages/pi-better-server/test/runtime-standalone.test.ts",
+    "packages/pi-better-server/test/runtime-assignment-slow-socket.test.ts",
+    "packages/pi-better-background-tasks/**",
+    "packages/pi-better-subagents/**",
+    "packages/pi-better-goal/**",
+    "packages/pi-better-sandbox/**",
+    "packages/callback-batcher/**",
+    "packages/failure-observations/**",
+    "packages/harness-settings/**",
+    "packages/log-utils/**",
+    "packages/navigator/**",
+    "packages/operation-coordinator/**",
+    "packages/render-scheduler/**",
+    "packages/sandbox-core/**",
+    "packages/sandbox-diagnostics/**",
+    "packages/ssh-core/**",
+    "packages/stall-detector/**",
+    "packages/task-sandbox/**",
+    "scripts/sync-**",
   ],
 };
 
@@ -109,6 +163,9 @@ const EXPLICIT_CODE = new Set(
 );
 
 function isCode(file) {
+  // The catalog loads these Markdown files as agent definitions.
+  if (file.startsWith("packages/pi-better-subagents/roles/")) return true;
+  if (file.startsWith("packages/pi-better-harness/lib/codex-models/")) return true;
   return EXPLICIT_CODE.has(file) || !NOT_CODE.some((pattern) => pattern.test(file));
 }
 

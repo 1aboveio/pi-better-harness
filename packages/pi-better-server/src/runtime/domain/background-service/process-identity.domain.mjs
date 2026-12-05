@@ -1,4 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/process-identity.ts. Do not edit directly.
+import { windowsProcessStart } from "./shared-windows-native.mjs";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 /**
@@ -23,8 +24,10 @@ const TOKEN_MEMO_TTL_MS = 1_000;
 const TOKEN_MEMO_MAX_ENTRIES = 512;
 const tokenMemo = new Map();
 function readTokenUncached(pid, admission = false) {
-    if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32")
+    if (!Number.isInteger(pid) || pid <= 0)
         return undefined;
+    if (process.platform === "win32")
+        return windowsProcessStart(pid);
     try {
         const output = execFileSync(admission ? "/bin/ps" : "ps", ["-o", "lstart=", "-p", String(pid)], {
             env: admission ? { LC_ALL: "C", TZ: "UTC0", PATH: "/usr/bin:/bin" } : process.env,
@@ -76,7 +79,7 @@ function remember(pid, token, now) {
  * must use {@link readProcessStartTokenFresh} instead.
  */
 export function readProcessStartToken(pid) {
-    if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32")
+    if (!Number.isInteger(pid) || pid <= 0)
         return undefined;
     const now = Date.now();
     const entry = tokenMemo.get(pid);
@@ -93,7 +96,7 @@ export function readProcessStartToken(pid) {
  * a memoized identity.
  */
 export function readProcessStartTokenFresh(pid) {
-    if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32")
+    if (!Number.isInteger(pid) || pid <= 0)
         return undefined;
     const token = readTokenUncached(pid);
     remember(pid, token, Date.now());

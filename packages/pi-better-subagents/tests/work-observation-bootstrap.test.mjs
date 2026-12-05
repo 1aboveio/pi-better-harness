@@ -27,7 +27,7 @@ const { startWorkObservation, stopWorkObservation, workObservation } = await imp
 
 for (const mode of ["ready", "stopped"]) test(`initial recipient collection drains readiness received during a rebuilding page: ${mode}`, async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "recipient-bootstrap-")));
-    writeFileSync(join(root, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: root, serverDir: root }));
+    writeFileSync(join(root, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: root, serverDir: process.platform === "win32" ? root : "/fixture" }));
     const model = new WorkReadModel(root, "recipient-bootstrap", { baseDir: root, durableDir: join(root, "durable"), intervalMs: 60000 });
     const socket = new EventEmitter();
     socket.setEncoding = () => {};
@@ -67,7 +67,7 @@ for (const mode of ["ready", "stopped"]) test(`initial recipient collection drai
             if (mode === "stopped" && held && workObservation()?.status === "rebuilding") stopWorkObservation();
         });
         assert.deepEqual(errors, []);
-        assert.equal(held, true, "the original rebuilding response crosses real ready publication");
+        assert.equal(held, true, `the original rebuilding response crosses real ready publication: ${workObservation()?.reason ?? "no observation"}`);
         assert.ok(seen.some(value => value?.status === "rebuilding"), "rebuilding is observable, not verified empty");
         if (mode === "stopped") {
             assert.equal(workObservation(), undefined, "queued readiness cannot restore a stopped generation");

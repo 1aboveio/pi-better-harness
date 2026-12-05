@@ -121,6 +121,8 @@ Reply with the single word DONE.
         assert.match(rendered, /hold-stream/);
         assert.match(rendered, /\blow\b/);
         assert.match(rendered, new RegExp(row.id));
+        assert.match(navigator.rowLine, new RegExp(agentName));
+        assert.match(navigator.rowLine, /hold-stream/);
         const listText = (navigator.listLines ?? []).join("\n");
         assert.match(listText, new RegExp(agentName));
         assert.match(listText, /hold-stream/);

@@ -1,3 +1,4 @@
+import { windowsProcessStart } from "./shared-windows-native.mjs";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 
@@ -31,7 +32,8 @@ interface TokenMemoEntry {
 const tokenMemo = new Map<number, TokenMemoEntry>();
 
 function readTokenUncached(pid: number, admission = false): string | undefined {
-    if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32") return undefined;
+    if (!Number.isInteger(pid) || pid <= 0) return undefined;
+    if (process.platform === "win32") return windowsProcessStart(pid);
     try {
         const output = execFileSync(admission ? "/bin/ps" : "ps", ["-o", "lstart=", "-p", String(pid)], {
             env: admission ? { LC_ALL: "C", TZ: "UTC0", PATH: "/usr/bin:/bin" } : process.env,
@@ -80,7 +82,7 @@ function remember(pid: number, token: string | undefined, now: number): void {
  * must use {@link readProcessStartTokenFresh} instead.
  */
 export function readProcessStartToken(pid: number): string | undefined {
-    if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32") return undefined;
+    if (!Number.isInteger(pid) || pid <= 0) return undefined;
     const now = Date.now();
     const entry = tokenMemo.get(pid);
     if (entry && now - entry.readAt < TOKEN_MEMO_TTL_MS) return entry.token;
@@ -96,7 +98,7 @@ export function readProcessStartToken(pid: number): string | undefined {
  * a memoized identity.
  */
 export function readProcessStartTokenFresh(pid: number): string | undefined {
-    if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32") return undefined;
+    if (!Number.isInteger(pid) || pid <= 0) return undefined;
     const token = readTokenUncached(pid);
     remember(pid, token, Date.now());
     return token;

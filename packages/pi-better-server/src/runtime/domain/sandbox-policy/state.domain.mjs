@@ -35,7 +35,7 @@ export class ForegroundSandboxBlockedError extends Error {
  * `sandbox:false` is the subagent tool's opt-out and means nothing here; the
  * only lever on a session is the slash command.
  */
-export const FOREGROUND_SANDBOX_REMEDY = "Run unconfined on purpose with /sandbox off, or work in a session that has a backend.";
+export const FOREGROUND_SANDBOX_REMEDY = "Run unconfined on purpose with /harness-settings sandbox off, or work in a session that has a backend.";
 const NO_SESSION_REASON = "No session has started yet, so no canonical project root has been captured.";
 export class ForegroundSandboxController {
     #seams;
@@ -185,11 +185,11 @@ export class ForegroundSandboxController {
                 backend: support.supported ? support.backend : undefined,
                 executable: support.supported ? support.executable : undefined,
                 reason: profile === "background"
-                    ? "The Background tasks sandbox is off. Change it in /sandbox."
+                    ? "The Background tasks sandbox is off. Change it in /harness-settings sandbox."
                     : explicitlyDisabled
-                        ? "A human turned the foreground sandbox off for this session with /sandbox off."
+                        ? "A human turned the foreground sandbox off for this session with /harness-settings sandbox off."
                         : support.supported
-                            ? "The foreground sandbox is available but inactive by default. Use /sandbox on for this session or /sandbox default on to persist opt-in."
+                            ? "The foreground sandbox is available but inactive by default. Use /harness-settings sandbox on for this session or /harness-settings sandbox default on to persist opt-in."
                             : `The foreground sandbox is inactive by default, and no backend is available: ${support.reason}`,
             });
         }
@@ -225,7 +225,7 @@ export class ForegroundSandboxController {
                 backend: undefined,
                 executable: undefined,
                 reason: `${support.reason} ${profile === "main" ? FOREGROUND_SANDBOX_REMEDY
-                    : "Turn Background tasks off in /sandbox to run unconfined, or use a session that has a backend."}`,
+                    : "Turn Background tasks off in /harness-settings sandbox to run unconfined, or use a session that has a backend."}`,
             });
         }
         return Object.freeze({

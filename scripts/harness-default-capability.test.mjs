@@ -5,12 +5,17 @@
  */
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import test from "node:test";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 
+import { NODE_DISTRIBUTIONS } from "../packages/pi-better-server/scripts/private-runtime/format.ts";
+import { createServerArtifact, decodeServerArtifact } from "../packages/pi-better-server/src/startup/artifact.ts";
 import { componentPackages } from "../packages/pi-better-harness/lib/cli.mjs";
 import {
   selectPackedResult,
@@ -54,9 +59,13 @@ test("the installer and bundle declare the same managed components", () => {
 
   assert.deepEqual(
     [...componentPackages].sort(),
-    [...harnessManifest.bundledDependencies].sort(),
-    "the installer's components and bundled dependencies must be the same set",
+    [...harnessManifest.bundledDependencies, "pi-better-server"].sort(),
+    "the installer manages the bundled extensions and the shared server dependency",
   );
+  assert.ok(componentPackages.includes("pi-better-server"));
+  for (const consumer of ["pi-better-subagents", "pi-better-background-tasks"]) {
+    assert.equal(readJson(`packages/${consumer}/package.json`).dependencies["pi-better-server"], harnessManifest.dependencies["pi-better-server"]);
+  }
   assert.ok(!componentPackages.includes("pi-better-model-router"));
 });
 
@@ -76,7 +85,7 @@ test("Outcome & Todo belongs to Harness and Plan is retired", () => {
 
 // @covers harness.default-capability
 // @level integration
-test("every component is a bundled dependency pinned at its workspace version", () => {
+test("every managed component is pinned at its workspace version", () => {
 
   for (const packageName of componentPackages) {
     const workspaceVersion = readJson(`packages/${packageName}/package.json`).version;
@@ -85,6 +94,7 @@ test("every component is a bundled dependency pinned at its workspace version", 
       workspaceVersion,
       `${packageName} is pinned at ${harnessManifest.dependencies[packageName]} but the workspace is at ${workspaceVersion}`,
     );
+    if (!harnessManifest.bundledDependencies.includes(packageName)) continue;
     const component = readJson(`packages/${packageName}/package.json`);
     for (const [dependency, version] of Object.entries(component.dependencies ?? {})) {
       if (componentPackages.includes(dependency)) continue;
@@ -106,7 +116,7 @@ test("the sandbox package ships no launcher executable", () => {
 
 // @covers harness.default-capability
 // @level integration
-test("the bundled tarball carries the sandbox extension and its synchronized shared module", () => {
+test("the bundled tarball loads the default extensions and shares one verified server archive per platform", async t => {
   // The staging scope and the declared bundle must be the same packages, so a
   // retired component (Plan) cannot linger in either list.
   assert.deepEqual(
@@ -146,8 +156,9 @@ test("the bundled tarball carries the sandbox extension and its synchronized sha
 
     // Unpack the real tarball: these assertions describe what a user installs,
     // not what happens to sit in the working tree.
-    const unpackedDir = join(workDir, "unpacked");
-    mkdirSync(unpackedDir);
+    const modulesDir = join(workDir, "project", "node_modules");
+    const unpackedDir = join(modulesDir, "pi-better-harness");
+    mkdirSync(unpackedDir, { recursive: true });
     execFileSync(
       "tar",
       ["-xzf", join(workDir, pack.filename), "--strip-components=1", "-C", unpackedDir],
@@ -166,6 +177,67 @@ test("the bundled tarball carries the sandbox extension and its synchronized sha
       assert.ok(packed.includes(path), `bundled tarball is missing ${path}:\n${packed.join("\n")}`);
       assert.ok(existsSync(join(unpackedDir, path)), `${path} is listed but absent from the unpacked tarball`);
     };
+
+    // The server is an ordinary exact dependency. npm can use the same installed
+    // package when Pi also registers the standalone remote extensions.
+    assert.ok(!packed.some(path => path.startsWith("node_modules/pi-better-server/")));
+    assert.ok(!packed.some(path => path.includes("/runtime-client/artifacts/") && path.endsWith(".gz")));
+    const server = selectPackedResult(execFileSync("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", workDir, "-w", "pi-better-server"], { cwd: repoRoot, encoding: "utf8" }));
+    const serverDir = join(modulesDir, "pi-better-server");
+    mkdirSync(serverDir);
+    execFileSync("tar", ["-xzf", join(workDir, server.filename), "--strip-components=1", "-C", serverDir]);
+    assert.equal(server.version, packedManifest.dependencies["pi-better-server"]);
+    for (const platform of Object.keys(NODE_DISTRIBUTIONS)) {
+      const archive = join(serverDir, "runtime-artifacts", `${platform}.gz`);
+      const bytes = readFileSync(archive);
+      if (platform === "linux-x64") {
+        const remote = createServerArtifact({ platform, packageDir: serverDir });
+        assert.ok(remote.bytes.equals(bytes), "remote setup builds the same artifact from the published server sources");
+      }
+      for (const consumer of ["pi-better-subagents", "pi-better-background-tasks"]) {
+        const client = join(unpackedDir, "node_modules", consumer, "runtime-client");
+        const manifest = JSON.parse(readFileSync(join(client, "artifacts", `${platform}.json`), "utf8"));
+        const { build } = decodeServerArtifact({ ...manifest, bytes });
+        assert.equal(build.platform, platform);
+        assert.equal(build.serverVersion, packedManifest.dependencies["pi-better-server"]);
+        assert.equal(createRequire(join(client, "src/runtime/client.mjs")).resolve(`pi-better-server/runtime-artifacts/${platform}.gz`), realpathSync(archive));
+      }
+    }
+
+    // Pi installs packages without their host-provided SDK peers.
+    const serverManifest = readJson("packages/pi-better-server/package.json");
+    for (const dependency of Object.keys(serverManifest.dependencies)) {
+      symlinkSync(join(repoRoot, "node_modules", dependency), join(modulesDir, dependency), "junction");
+    }
+    const cliPath = join(repoRoot, "node_modules", ".bin") + delimiter + process.env.PATH;
+    const serverEntries = packedManifest.pi.extensions.filter(entry => entry.startsWith("extensions/server/"));
+    assert.equal(serverEntries.length, 2);
+    const agentDir = join(workDir, "agent");
+    mkdirSync(agentDir);
+    const previousFlag = process.env.PI_BETTER_SERVER_ENABLE_REMOTE;
+    t.after(() => {
+      if (previousFlag === undefined) delete process.env.PI_BETTER_SERVER_ENABLE_REMOTE;
+      else process.env.PI_BETTER_SERVER_ENABLE_REMOTE = previousFlag;
+    });
+    const standaloneEntries = serverManifest.pi.extensions.map(entry => join(serverDir, entry));
+    const bundledEntries = serverEntries.map(entry => join(unpackedDir, entry));
+    for (const flag of [undefined, "0", "1"]) {
+      if (flag === undefined) delete process.env.PI_BETTER_SERVER_ENABLE_REMOTE;
+      else process.env.PI_BETTER_SERVER_ENABLE_REMOTE = flag;
+      const enabled = flag === "1";
+      for (const paths of [bundledEntries, standaloneEntries, [...standaloneEntries, ...bundledEntries], [...bundledEntries, ...standaloneEntries]]) {
+        const loader = new DefaultResourceLoader({ cwd: workDir, agentDir, additionalExtensionPaths: paths });
+        await loader.reload();
+        const { errors, extensions } = loader.getExtensions();
+        assert.deepEqual(errors, []);
+        assert.deepEqual(extensions.flatMap(extension => [...extension.commands.keys()]).sort(), enabled ? ["better-harness-settings", "harness-settings"] : []);
+        assert.equal(extensions.filter(extension => extension.handlers.has("tool_call")).length, 1, "one ownership guard per session");
+      }
+
+      const result = spawnSync(process.execPath, [join(unpackedDir, packedManifest.bin["pi-remote"]), "--help"], { encoding: "utf8", env: { ...process.env, PATH: cliPath } });
+      assert.equal(result.status, enabled ? 0 : 2, result.stderr);
+      assert.match(enabled ? result.stdout : result.stderr, enabled ? /pi-remote attach/ : /PI_BETTER_SERVER_ENABLE_REMOTE=1/);
+    }
 
     for (const packageName of harnessManifest.bundledDependencies) {
       const component = readJson(`packages/${packageName}/package.json`);
@@ -230,6 +302,59 @@ test("the bundled tarball carries the sandbox extension and its synchronized sha
       !packed.some((path) => path.startsWith("node_modules/pi-better-sandbox/bin/")),
       "the bundled sandbox must ship no launcher executable",
     );
+
+    await t.test("managed runtime clients distinguish an unsupported host from a broken installation before startup", () => {
+      const agentDir = join(workDir, "runtime-agent");
+      const consumers = join(unpackedDir, "node_modules");
+      function startupError(consumer, os, arch = "x64") {
+        const cli = join(consumers, consumer, "runtime-client/src/runtime/status-cli.mjs");
+        const probe = `
+          Object.defineProperty(process, "platform", { value: process.argv[1] });
+          Object.defineProperty(process, "arch", { value: process.argv[3] });
+          await import(process.argv[2]);
+        `;
+        const result = spawnSync(process.execPath, ["--input-type=module", "-e", probe, os, pathToFileURL(cli).href, arch], {
+          encoding: "utf8", env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" },
+        });
+        assert.equal(result.status, 1, result.stderr);
+        assert.equal(existsSync(agentDir), false, "failure must precede runtime registration");
+        return result.stderr;
+      }
+      function checkUnsupportedWindows(consumer) {
+        const error = startupError(consumer, "win32", "arm64");
+        assert.match(error, /managed Subagents and Background Tasks on win32-arm64/);
+        assert.ok(error.includes("https://github.com/1aboveio/pi-better-harness/issues/917"));
+        assert.doesNotMatch(error, /reinstall/i);
+      }
+      // Windows ARM64 remains unsupported, irrespective of the installed x64 artifact.
+      checkUnsupportedWindows("pi-better-background-tasks");
+
+      const consumer = "pi-better-subagents";
+      const manifests = join(consumers, consumer, "runtime-client/artifacts");
+      const archives = join(serverDir, "runtime-artifacts");
+      rmSync(join(manifests, "win32-x64.json"));
+      rmSync(join(archives, "win32-x64.gz"));
+      assert.match(startupError(consumer, "win32"), /invalid managed runtime installation for win32-x64/i);
+      checkUnsupportedWindows(consumer);
+
+      const manifest = join(manifests, "linux-x64.json");
+      const archive = join(archives, "linux-x64.gz");
+      function checkBrokenInstallation(reason) {
+        const error = startupError(consumer, "linux");
+        assert.match(error, /invalid managed runtime installation for linux-x64/i);
+        assert.match(error, /reinstall.*pi-better-server/i);
+        assert.match(error, reason);
+      }
+      rmSync(archive);
+      checkBrokenInstallation(/linux-x64\.gz/);
+      writeFileSync(archive, "damaged archive");
+      checkBrokenInstallation(/compressed integrity mismatch/);
+      copyFileSync(join(archives, "linux-arm64.gz"), archive);
+      copyFileSync(join(manifests, "linux-arm64.json"), manifest);
+      checkBrokenInstallation(/targets linux-arm64, expected linux-x64/);
+      rmSync(manifest);
+      checkBrokenInstallation(/linux-x64\.json/);
+    });
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

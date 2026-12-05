@@ -770,7 +770,10 @@ export function formatList(options = {}, index = listTaskRecords()) {
                 unreadable += 1;
             continue;
         }
-        const ownership = classifyOwnership(record.meta, options);
+        const alias = index.page?.workspaceAlias;
+        const canonical = alias && options.origin?.cwd === alias.cwd && record.meta.callbackOrigin?.cwd === alias.target
+            && record.meta.durable;
+        const ownership = classifyOwnership(record.meta, canonical ? { ...options, origin: { ...options.origin, cwd: alias.target } } : options);
         if (ownership === "allow") {
             if (!wanted || wanted.has(record.meta.status) || wanted.has("running") && record.meta.durable
                 && record.meta.active)
@@ -782,7 +785,7 @@ export function formatList(options = {}, index = listTaskRecords()) {
     }
     const scope = scopeKey(options);
     const statusesKey = [...(options.statuses ?? [])].sort().join(",");
-    const resource = `list:${scope}:${statusesKey}`;
+    const resource = index.page?.resource ?? `list:${scope}:${statusesKey}`;
     const limit = Math.max(1, Math.min(Math.floor(options.limit ?? DEFAULT_LIST_ENTRIES), MAX_LIST_ENTRIES));
     const total = index.page?.total ?? allowed.length;
     const states = new Map(allowed.map((meta) => [meta.id, failureStateFor(meta.id)]));

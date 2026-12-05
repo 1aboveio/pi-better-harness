@@ -21,7 +21,7 @@ pi -e npm:pi-better-ssh
 Select `ssh_profile`, `remote_bash` or `ssh_mux` in the subagent role, defaults
 or spawn request. For example, use `tools: "read,bash,ssh_profile,remote_bash"`.
 The worker can load the active user-installed SSH provider or an explicit
-`toolExtensions` mapping. In `/sandbox`, enable Subagents Network access for
+`toolExtensions` mapping. In `/harness-settings sandbox`, enable Subagents Network access for
 these operations. A clean worker uses only builtins. The parent's active SSH profile is not inherited; provide a host
 or select a profile in the child.
 

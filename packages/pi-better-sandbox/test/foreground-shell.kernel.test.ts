@@ -119,7 +119,7 @@ const ctx = {
         setStatus: (_key: string, text: string | undefined) => statuses.push(text),
         confirm: async () => true,
     },
-} as unknown as ExtensionCommandContext;
+} as unknown as ExtensionCommandContext & Parameters<ToolDefinition["execute"]>[4];
 
 before(async () => {
     if (!backendAvailable) return;
@@ -138,7 +138,7 @@ before(async () => {
 
     piBetterSandbox(pi);
     await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
-    await commands.get("sandbox")?.handler("on", ctx);
+    await commands.get("harness-settings")?.handler("sandbox on", ctx);
 });
 
 type Outcome = { ok: true; text: string } | { ok: false; message: string };
@@ -194,7 +194,7 @@ async function pausedBash(command: string) {
 }
 
 async function setSandbox(state: "on" | "off"): Promise<void> {
-    await commands.get("sandbox")?.handler(state, ctx);
+    await commands.get("harness-settings")?.handler(`sandbox ${state}`, ctx);
 }
 
 test("a write inside the project root succeeds", { skip }, async () => {
@@ -516,7 +516,7 @@ test("a command already running keeps the policy it launched with when the sandb
     }
 });
 
-test("/sandbox off lifts confinement and /sandbox on restores it without a restart", { skip }, async () => {
+test("/harness-settings sandbox off lifts confinement and /harness-settings sandbox on restores it without a restart", { skip }, async () => {
     const target = join(outside, "after-toggle.txt");
     rmSync(target, { force: true });
 
@@ -576,7 +576,7 @@ test("a deny rule added at runtime is enforced by the kernel on the next command
     assert.equal(before.ok, true, before.ok ? "" : before.message);
     assert.equal(readFileSync(target, "utf8"), "first\n");
 
-    await commands.get("sandbox")?.handler("deny add runtime-denied", ctx);
+    await commands.get("harness-settings")?.handler("sandbox deny add runtime-denied", ctx);
 
     // The same registered bash tool, no re-registration: the kernel now refuses.
     const overwrite = await runBash(`printf 'second\\n' > ${JSON.stringify(target)}`);
@@ -597,12 +597,12 @@ test("a deny rule added at runtime is enforced by the kernel on the next command
     assert.equal(readFileSync(target, "utf8"), "first\n");
 
     // Removing the rule lets the next command write there again.
-    await commands.get("sandbox")?.handler("deny remove runtime-denied", ctx);
+    await commands.get("harness-settings")?.handler("sandbox deny remove runtime-denied", ctx);
     const restored = await runBash(`printf 'third\\n' > ${JSON.stringify(target)}`);
     assert.equal(restored.ok, true, restored.ok ? "" : restored.message);
     assert.equal(readFileSync(target, "utf8"), "third\n");
 
-    await commands.get("sandbox")?.handler("deny reset", ctx);
+    await commands.get("harness-settings")?.handler("sandbox deny reset", ctx);
 });
 
 test("a command already running keeps the deny rules it launched with", { skip }, async () => {
@@ -614,7 +614,7 @@ test("a command already running keeps the deny rules it launched with", { skip }
     // Launches while the path is writable, then the rule lands mid-flight.
     const running = await pausedBash(`printf 'late\\n' > ${JSON.stringify(target)}`);
     try {
-        await commands.get("sandbox")?.handler("deny add late-denied", ctx);
+        await commands.get("harness-settings")?.handler("sandbox deny add late-denied", ctx);
         running.release();
         const result = await running.pending;
         assert.equal(result.ok, true, result.ok ? "" : result.message);
@@ -625,7 +625,7 @@ test("a command already running keeps the deny rules it launched with", { skip }
         assert.equal(existsSync(join(denied, "later.txt")), false);
     } finally {
         await running.close();
-        await commands.get("sandbox")?.handler("deny reset", ctx);
+        await commands.get("harness-settings")?.handler("sandbox deny reset", ctx);
     }
 });
 

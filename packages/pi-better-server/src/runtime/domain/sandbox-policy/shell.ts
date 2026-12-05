@@ -93,7 +93,7 @@ export type SandboxedBashOperationsOptions = ForegroundShellSeams & {
 /**
  * Pluggable bash operations that confine every command they run.
  *
- * The launch decision is taken per command, so `/sandbox on` and `/sandbox off`
+ * The launch decision is taken per command, so `/harness-settings sandbox on` and `/harness-settings sandbox off`
  * affect operations started after the toggle while already-running commands
  * keep the policy they launched with.
  */

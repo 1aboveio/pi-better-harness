@@ -266,13 +266,13 @@ sys.stdout.write(out.decode("utf8", "replace"))
 
 /** The TUI runs on this machine with this machine's own Codex sign-in; nothing of it is sent anywhere. */
 function tuiEnv(): Record<string, string> {
-  return { PI_CODEX_BIN: CODEX_BIN };
+  return { PI_CODEX_BIN: CODEX_BIN, PI_BETTER_SERVER_ENABLE_REMOTE: "1" };
 }
 
 const NO_UPDATE_PROMPT = ["-c", "check_for_update_on_startup=false"];
 /** Run pi-remote without blocking this process: the daemons under test live in it. */
 async function runCli(args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  const child = spawn("node", ["--import", "tsx", join(pkgRoot, "src", "remote-cli.ts"), "--agent", "codex", ...args], { cwd: pkgRoot, env: process.env });
+  const child = spawn("node", ["--import", "tsx", join(pkgRoot, "src", "remote-cli.ts"), "--agent", "codex", ...args], { cwd: pkgRoot, env: { ...process.env, PI_BETTER_SERVER_ENABLE_REMOTE: "1" } });
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));

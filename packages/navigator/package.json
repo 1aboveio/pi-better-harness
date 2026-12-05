@@ -6,7 +6,7 @@
   "private": true,
   "scripts": {
     "typecheck": "tsc --noEmit --allowImportingTsExtensions --module NodeNext --moduleResolution NodeNext --target ES2022 --strict --skipLibCheck index.ts index.test.ts panels.ts panels.test.ts viewport.test.ts",
-    "test": "node --import tsx --test *.test.ts"
+    "test": "node --import tsx --import ../../scripts/isolate-registry.mjs --test *.test.ts"
   },
   "exports": {
     ".": "./index.ts"

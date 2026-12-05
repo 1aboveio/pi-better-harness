@@ -1,6 +1,6 @@
 {
   "name": "pi-better-harness",
-  "version": "0.58.0",
+  "version": "0.68.3",
   "description": "Pi extension bundle for a write sandbox, subagents, background tasks, SSH, Goals, and Todo lists.",
   "license": "MIT",
   "type": "module",
@@ -22,6 +22,8 @@
       "extensions/subagents/index.ts",
       "extensions/background-tasks/index.ts",
       "extensions/ssh/index.ts",
+      "extensions/server/detach.ts",
+      "extensions/server/remote.ts",
       "extensions/goal/index.ts",
       "extensions/task-context/index.ts",
       "extensions/project-context/index.ts",
@@ -29,9 +31,11 @@
       "extensions/tool-call-guard/index.ts",
       "extensions/recap/index.ts",
       "extensions/supervisor/index.ts",
-      "extensions/settings/index.ts"
+      "extensions/settings/index.ts",
+      "extensions/harness-instructions/index.ts"
     ],
-    "image": "https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/pi-better-harness.png"
+    "image": "https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/pi-better-harness.png",
+    "video": "https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/todo.mp4"
   },
   "repository": {
     "type": "git",
@@ -44,16 +48,24 @@
   "homepage": "https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-harness#readme",
   "bin": {
     "pi-better-harness": "bin/pi-better-harness.mjs",
-    "pi-agent-catalog": "bin/pi-agent-catalog.mjs"
+    "pi-agent-catalog": "bin/pi-agent-catalog.mjs",
+    "pi-remote": "bin/pi-remote.mjs"
   },
   "files": [
     "README.md",
     "CHANGELOG.md",
     "bin/*.mjs",
     "lib/*.mjs",
+    "lib/codex-models/**",
+    "lib/prompt.html",
+    "lib/console.html",
+    "lib/prompt.css",
+    "lib/console-logo.png",
+    "lib/console-icons.svg",
     "lib/instructions.d.mts",
+    "lib/prompt-tools.d.mts",
     "extensions/**/*.ts",
-    "extensions/harness-instructions/AGENTS.md"
+    "extensions/harness-instructions/**/*.md"
   ],
   "scripts": {
     "prepack": "node ../../scripts/generate-harness-changelog.mjs && node ../../scripts/sync-shared-log-utils.mjs && node ../../scripts/stage-harness-dependencies.mjs",
@@ -61,18 +73,24 @@
     "test": "node --import tsx --import ../../scripts/isolate-registry.mjs --test test/*.test.mjs test/*.test.ts test/task-context/*.test.ts"
   },
   "dependencies": {
-    "pi-better-background-tasks": "0.21.3",
-    "pi-better-goal": "0.18.0",
-    "pi-better-sandbox": "0.15.2",
+    "@xterm/xterm": "6.0.0",
+    "marked": "18.0.5",
+    "openai": "6.26.0",
+    "pi-better-background-tasks": "0.21.21",
+    "pi-better-goal": "0.18.7",
+    "pi-better-sandbox": "0.15.6",
+    "pi-better-server": "0.11.12",
     "pi-better-ssh": "0.1.7",
-    "pi-better-subagents": "0.39.3",
+    "pi-better-subagents": "0.42.0",
     "proper-lockfile": "^4.1.2",
     "shell-quote": "1.12.0",
     "smol-toml": "1.9.0",
     "tsx": "^4.22.3",
+    "ws": "^8.18.0",
     "yaml": "^2.9.1"
   },
   "peerDependencies": {
+    "@earendil-works/pi-ai": ">=0.82.1",
     "@sinclair/typebox": "*"
   },
   "bundledDependencies": [

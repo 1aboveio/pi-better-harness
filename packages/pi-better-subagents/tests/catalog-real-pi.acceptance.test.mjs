@@ -100,9 +100,9 @@ describe("catalog real SDK host admission", { concurrency: false }, () => {
             await session.bindExtensions({ mode: "print" });
             const ctx = session.extensionRunner.createContext();
             assert.equal(ctx.isProjectTrusted(), true);
-            const command = session.extensionRunner.getRegisteredCommands().find(command => command.name === "agents");
-            assert.ok(command, "actual extension registered /agents");
-            await command.handler("list", ctx);
+            const command = session.extensionRunner.getRegisteredCommands().find(command => command.name === "harness-settings");
+            assert.ok(command, "actual extension registered /harness-settings agents");
+            await command.handler("agents list", ctx);
             remote = await openSharedCatalog(cwd, agentDir);
             const first = await remote.get();
             assert.equal(first.roles.get("role.ephemeral").scope, "project");
@@ -112,11 +112,11 @@ describe("catalog real SDK host admission", { concurrency: false }, () => {
             assert.equal(new ProjectTrustStore(agentDir).get(cwd), null, "ephemeral trust was not persisted");
             const source = join(root, "import.toml");
             writeFileSync(source, 'name = "Imported"\ndescription = "Owned SDK import fixture."\ndeveloper_instructions = "Owned imported instructions."\n');
-            const imported = await command.handler(`import-codex "${source}" --role ephemeral --scope project`, {
+            const imported = await command.handler(`agents import-codex "${source}" --role ephemeral --scope project`, {
                 ...ctx, hasUI: true, mode: "print", ui: { ...ctx.ui, confirm: async () => true, notify() {} },
             });
             assert.equal(imported.wrote, true, imported.message);
-            const runUi = (id, inputs, expected, branchEffort) => command.handler(`inspect ${id}`, {
+            const runUi = (id, inputs, expected, branchEffort) => command.handler(`agents inspect ${id}`, {
                 ...ctx, hasUI: true, mode: "tui", ui: { ...ctx.ui, notify() {}, setWidget() {}, custom(factory) {
                     return new Promise(resolve => {
                         let component, saveScheduled = false;
@@ -147,7 +147,7 @@ describe("catalog real SDK host admission", { concurrency: false }, () => {
             assert.equal((await runUi("role.developer", ["p", "\r"], "Bundled instructions restored")).wrote, true);
             assert.equal((await remote.get()).roles.get("role.developer").scope, "bundled");
             settingsManager.setProjectTrusted(false);
-            await command.handler("list", ctx);
+            await command.handler("agents list", ctx);
             assert.equal((await remote.get()).roles.has("role.ephemeral"), false);
             closeCatalogHost();
         } finally {
@@ -268,11 +268,11 @@ describe("catalog real Pi acceptance", { concurrency: false }, () => {
             report.phases.thinkingLevels = levels.data ?? levels;
             writeReport(report);
 
-            const list = await rpc.command("/agents list");
-            const created = await rpc.command('/agents create --role role.developer --name "Acceptance Dev" --id agent.acceptance-dev --mode add --instructions "Reply with the single word DONE." --scope user');
-            const shown = await rpc.command("/agents show agent.acceptance-dev");
-            const imported = await rpc.command(`/agents import-codex ${join(fixtures, "codex-acceptance.toml")} --role role.developer`);
-            const shownImport = await rpc.command("/agents show agent.acceptance-import");
+            const list = await rpc.command("/harness-settings agents list");
+            const created = await rpc.command('/harness-settings agents create --role role.developer --name "Acceptance Dev" --id agent.acceptance-dev --mode add --instructions "Reply with the single word DONE." --scope user');
+            const shown = await rpc.command("/harness-settings agents show agent.acceptance-dev");
+            const imported = await rpc.command(`/harness-settings agents import-codex ${join(fixtures, "codex-acceptance.toml")} --role role.developer`);
+            const shownImport = await rpc.command("/harness-settings agents show agent.acceptance-import");
             report.dialogs = rpc.dialogs.map((dialog) => ({
                 method: dialog.method,
                 title: dialog.title ?? null,

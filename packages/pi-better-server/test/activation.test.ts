@@ -115,7 +115,7 @@ test("same target coalesces across canonical aliases while a different target co
   let scheduled!: () => void;
   const entered = new Promise<void>(resolve => { scheduled = resolve; });
   const realSchedule = f.ports.schedule;
-  f.ports.schedule = async request => { scheduled(); await gate; await realSchedule(request); };
+  f.ports.schedule = async (request, hello) => { scheduled(); await gate; await realSchedule(request, hello); };
   const first = activateStagedRuntime({ ...f.request, ports: f.ports });
   await entered;
   const same = await activateStagedRuntime({ ...f.request, operationId: "second-observer", serverDir: alias, ports: f.ports });
@@ -255,11 +255,11 @@ test("cancelling one coalesced observer does not cancel another reservation", as
   f.serve(f.previous);
   const controller = new AbortController();
   const realSchedule = f.ports.schedule;
-  f.ports.schedule = async request => {
+  f.ports.schedule = async (request, hello) => {
     await activateStagedRuntime({ ...f.request, operationId: "other-observer", ports: f.ports });
     controller.abort();
     assert.equal(hasActivationReservations(readActivationJournal(f.serverDir)!), true);
-    await realSchedule(request);
+    await realSchedule(request, hello);
   };
   assert.equal((await activateStagedRuntime({ ...f.request, signal: controller.signal, ports: f.ports })).status, "ready");
   assert.equal(f.launches, 1);
@@ -318,7 +318,7 @@ test("cancellation after stop commitment detaches without stopping host activati
   f.serve(f.previous);
   const controller = new AbortController();
   const realSchedule = f.ports.schedule;
-  f.ports.schedule = async request => { await realSchedule(request); controller.abort(); };
+  f.ports.schedule = async (request, hello) => { await realSchedule(request, hello); controller.abort(); };
   assert.equal((await activateStagedRuntime({ ...f.request, signal: controller.signal, ports: f.ports })).status, "ready");
   assert.equal(f.launches, 1);
 });

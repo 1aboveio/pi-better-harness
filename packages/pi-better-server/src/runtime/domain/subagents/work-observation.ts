@@ -1,12 +1,13 @@
-import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { mkdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { WorkClient, connectWorkClient } from "./shared-work-client.mjs";
+import { socketPathFor, WorkClient, connectWorkClient } from "./shared-work-client.mjs";
 export const TERMINAL_NAVIGATOR_RETENTION_MS = 30_000;
 
 let client: WorkClient | undefined;
 let snapshot: any;
 let context: { agentDir: string; origin: { cwd: string; sessionId?: string } } | undefined;
+let transport: Promise<WorkClient> | undefined;
 let connecting: Promise<void> | undefined;
 let collecting: Promise<void> | undefined;
 let collectingClient: WorkClient | undefined;
@@ -20,6 +21,7 @@ let generation = 0;
 let connectionAbort = new AbortController();
 const details = new Map<string, any>();
 const pendingDetails = new Set<string>();
+let selectedDetail: { id: string; row?: any; stop: () => void } | undefined;
 let refresh = () => {};
 const observationListeners = new Set<() => void>();
 export function onWorkObservation(notify: () => void) {
@@ -138,31 +140,49 @@ async function collect(candidate: WorkClient, current: number) {
     return collecting;
 }
 
-async function connectObservation(current: number) {
-    const saved = context!;
-    const signal = connectionAbort.signal;
-    mkdirSync(saved.agentDir, { recursive: true, mode: 0o700 });
-    saved.agentDir = realpathSync(saved.agentDir);
+async function openTransport(agentDir: string, signal: AbortSignal) {
+    await mkdir(agentDir, { recursive: true, mode: 0o700 });
+    const root = await realpath(agentDir);
+    const readRegistration = async () => JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal }));
+    const ensure = async (serverDir?: string, timeoutMs?: number, startupSignal = signal) => {
+        const path = "./runtime-client/src/runtime/client.mjs";
+        const { ensureRuntimeInBackground } = await import(path);
+        await ensureRuntimeInBackground({ agentDir: root, serverDir, timeoutMs, signal: startupSignal });
+    };
     let registration;
-    try { registration = JSON.parse(readFileSync(join(saved.agentDir, "server-registration-v1.json"), "utf8")); }
+    try { registration = await readRegistration(); }
     catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        const path = "./runtime-client/src/runtime/client.mjs";
-        const { ensureRuntime } = await import(path);
-        await ensureRuntime({ agentDir: saved.agentDir, signal });
-        registration = JSON.parse(readFileSync(join(saved.agentDir, "server-registration-v1.json"), "utf8"));
+        await ensure();
+        registration = await readRegistration();
     }
-    if (current !== generation) return;
-    if (registration.version !== 1 || registration.agentDir !== saved.agentDir) throw new Error("Invalid canonical runtime registration");
-    client?.close();
-    const candidate = await connectWorkClient(join(registration.serverDir, "pi-server.sock"), saved.agentDir, [], {
-        signal,
-        recover: async ({ timeoutMs, signal }) => {
-            const path = "./runtime-client/src/runtime/client.mjs";
-            const { ensureRuntime } = await import(path);
-            await ensureRuntime({ agentDir: saved.agentDir, serverDir: registration.serverDir, timeoutMs, signal });
-        },
+    if (registration.version !== 1 || registration.agentDir !== root) throw new Error("Invalid canonical runtime registration");
+    return connectWorkClient(socketPathFor(registration.serverDir), root, [], {
+        signal, recover: ({ timeoutMs, signal }) => ensure(registration.serverDir, timeoutMs, signal),
     });
+}
+
+function getTransport() {
+    if (transport) return transport;
+    const pending = openTransport(context!.agentDir, connectionAbort.signal);
+    transport = pending;
+    const forget = () => { if (transport === pending) transport = undefined; };
+    void pending.then(candidate => {
+        if (transport !== pending) { candidate.close(); return; }
+        candidate.onChange(() => { if (candidate.closed) forget(); });
+        if (candidate.closed) forget();
+    }, forget);
+    return pending;
+}
+
+// Fresh sessions warm only the socket. Task tools and Navigator activate the subscription.
+export function warmWorkRuntime() {
+    if (context) void getTransport().catch(() => {});
+}
+
+async function connectObservation(current: number) {
+    const saved = context!;
+    const candidate = await getTransport();
     if (current !== generation) { candidate.close(); return; }
     client = candidate;
     candidate.onChange(() => {
@@ -174,7 +194,13 @@ async function connectObservation(current: number) {
             reconnectLater(current);
         } else void collect(candidate, current).catch(error => { if (current === generation) degraded(error); });
     });
-    await candidate.subscribe({ ...saved.origin, limit: 200 });
+    try {
+        await candidate.subscribe({ ...saved.origin, limit: 200 });
+    } catch (error) {
+        if (client === candidate) client = undefined;
+        candidate.close();
+        throw error;
+    }
     if (candidate.snapshot?.status === "rebuilding") await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => { stop(); reject(new Error("Runtime scope is still rebuilding; retry the observation.")); }, 5000);
         const stop = candidate.onChange(value => {
@@ -237,31 +263,100 @@ export async function observedAssignment(id: string) {
 export async function observedList(scope: object) { return query(scope); }
 
 export function stopWorkObservation() {
+    selectedDetail?.stop();
     generation++; context = undefined;
     if (collectionRetry) clearTimeout(collectionRetry); collectionRetry = undefined;
     collectionFailures = 0;
     connectionAbort.abort(); connectionAbort = new AbortController();
     if (retry) clearTimeout(retry); retry = undefined;
+    const pending = transport;
+    transport = undefined;
+    void pending?.then(candidate => candidate.close(), () => {});
     client?.close(); client = undefined; snapshot = undefined;
     connecting = undefined; collecting = undefined; collectingClient = undefined; dirty = false;
     details.clear(); pendingDetails.clear(); backoff = 100;
 }
 
+function detailRow(value: any) {
+    const row = value.rows[0];
+    return value.status === "degraded" ? { ...row, observationError: value.reason } : row;
+}
+
+/** The runtime allows one subscription per socket. Only the open detail uses a second socket. */
+export function observeWorkDetail(id: string, changed: () => void) {
+    selectedDetail?.stop();
+    const controller = new AbortController();
+    let connection: WorkClient | undefined;
+    let retry: NodeJS.Timeout | undefined;
+    let delay = 100;
+    const view = { id, row: details.get(id)?.row, stop() {
+        if (selectedDetail !== view) return;
+        selectedDetail = undefined;
+        clearTimeout(retry);
+        controller.abort();
+        connection?.close();
+        details.delete(id);
+    } };
+    selectedDetail = view;
+    async function connect() {
+        try {
+            if (!context) throw new Error("Shared runtime observation is connecting.");
+            const candidate = await openTransport(context.agentDir, controller.signal);
+            if (selectedDetail !== view) { candidate.close(); return; }
+            connection = candidate;
+            candidate.onChange(value => {
+                if (selectedDetail !== view || connection !== candidate) return;
+                if (candidate.closed) { disconnected(value?.reason); return; }
+                view.row = detailRow(value);
+                delay = 100;
+                changed();
+            });
+            try {
+                await candidate.subscribe({ id, detail: true, limit: 1 });
+            } catch (error) {
+                if (connection !== candidate || selectedDetail !== view) return;
+                if (candidate.closed || /runtime-(?:unavailable|timeout|overloaded|unhealthy)/.test(String(error))) throw error;
+                connection = undefined;
+                candidate.close();
+                view.row = { ...view.row, observationError: String(error) };
+                changed();
+            }
+        } catch (error) { disconnected(error); }
+    }
+    function disconnected(error: unknown) {
+        if (selectedDetail !== view || retry) return;
+        const previous = connection;
+        connection = undefined;
+        previous?.close();
+        view.row = { observationError: String(error) };
+        retry = setTimeout(() => { retry = undefined; void connect(); }, delay).unref();
+        delay = Math.min(delay * 2, 2000);
+        changed();
+    }
+    void connect();
+    return view.stop;
+}
+
 export function requestWorkDetail(id: string) {
+    if (selectedDetail?.id === id) return selectedDetail.row;
     const cached = details.get(id);
-    if ((cached?.seq === snapshot?.seq && cached?.instanceId === snapshot?.instanceId) || pendingDetails.has(id) || !client) return cached?.row;
+    const seq = snapshot?.seq;
+    const instanceId = snapshot?.instanceId;
+    if ((cached && cached.seq === seq && cached.instanceId === instanceId) || pendingDetails.has(id) || !client) return cached?.row;
     pendingDetails.add(id);
     const current = generation;
     void query({ id, detail: true, limit: 1 }).then(value => {
         if (current !== generation) return;
-        details.set(id, { seq: value.seq, instanceId: value.instanceId, row: value.rows[0] });
+        details.set(id, { seq, instanceId, row: detailRow(value) });
         if (details.size > 16) details.delete(details.keys().next().value!);
-        refresh();
     }).catch(error => {
         if (current !== generation) return;
         failure = String(error);
-        details.set(id, { seq: snapshot?.seq, instanceId: snapshot?.instanceId, row: { ...cached?.row, observationError: failure } });
+        details.set(id, { seq, instanceId, row: { ...cached?.row, observationError: failure } });
+    }).finally(() => {
+        if (current !== generation) return;
+        pendingDetails.delete(id);
         refresh();
-    }).finally(() => { if (current === generation) pendingDetails.delete(id); });
+    });
     return cached?.row;
 }
