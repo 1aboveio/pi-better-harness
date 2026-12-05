@@ -44,16 +44,19 @@ if (support.availableMethods.includes("processcontainer")) {
             await exerciseMxc({getPlatformSupport, probe: request => probe(win32k(request)), spawn: request => spawn(win32k(request))});
             console.log("Win32k control: pipe, exit and filesystem checks passed");
         } catch (error) { console.log("Win32k activation control:", String(error)); }
-        const script = join(root, "tree.cjs");
+        const inlineCommand = source => `"${process.execPath}" -e "eval(Buffer.from('${Buffer.from(source).toString("base64")}','base64').toString())"`;
+        const inline = request => ({...win32k(request), command: inlineCommand(readFileSync(join(request.workingDirectory, "check.cjs"), "utf8"))});
+        try {
+            await exerciseMxc({getPlatformSupport, probe: request => probe(inline(request)), spawn: request => spawn(inline(request))});
+            console.log("Inline Win32k control: pipe, exit and filesystem checks passed");
+        } catch (error) { console.log("Inline Win32k control:", String(error)); }
         const marker = join(root, "pids");
-        writeFileSync(script, [
+        const tree = [
             "const { spawn } = require('node:child_process');",
-            "const fs = require('node:fs');",
-            "if (process.argv[2] === 'child') fs.writeFileSync('pids', JSON.stringify([process.ppid, process.pid]));",
-            "else spawn(process.execPath, [__filename, 'child'], {stdio: 'ignore'});",
+            "spawn(process.execPath, ['-e', \"require('node:fs').writeFileSync('pids', JSON.stringify([process.ppid, process.pid])); setTimeout(() => {}, 16000)\"], {stdio: 'ignore'});",
             "setTimeout(() => {}, 16000);",
-        ].join("\n"));
-        const child = await spawn(win32k({containment: {type: "processcontainer"}, command: `"${process.execPath}" "${script}"`,
+        ].join("\n");
+        const child = await spawn(win32k({containment: {type: "processcontainer"}, command: inlineCommand(tree),
             workingDirectory: root, filesystem: {readwritePaths: [root], readonlyPaths: [process.execPath], deniedPaths: [privatePath]},
             network: {egress: {default: "deny"}, ingress: {default: "deny", hostLoopback: "deny"}}, timeoutMs: 20000}));
         try {
