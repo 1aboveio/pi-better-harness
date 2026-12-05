@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.68.2] - 2026-12-05
+
+### Changed
+
+- The package README opens with a looping 1080p terminal demo encoded at 60 fps. Click it for the original 120 fps recording. The README ends with the MIT license.
+
 ## [pi-better-harness@0.68.1] - 2026-12-05
 
 ### Changed
