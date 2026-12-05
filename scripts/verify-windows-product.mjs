@@ -143,18 +143,11 @@ try {
       assert.equal(dependency.version, harness.dependencies[name]);
       console.log(name, dependency.version);
     }
-    if (corporate) {
-      verifyCorporateAuto(install, "node_modules/pi-better-harness/extensions/subagents/index.ts",
-        dirname(installed.resolve("pi-better-subagents/package.json")), "harness");
-      verifyCorporateAuto(installStandalone(packages), "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-subagents", "standalone");
-    }
-    if (baseline) {
-      console.log("Baseline observation complete");
-    } else if (sandboxBaseline) {
+    if (!baseline && sandboxBaseline) {
       const pi = JSON.parse(readFileSync(join(install, "node_modules/@earendil-works/pi-coding-agent/package.json")));
       console.log("Host Node", process.version, process.arch, "Pi", pi.version);
       verify(install);
-    } else {
+    } else if (!baseline) {
       if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
       verify(install);
       if (defaultCache) {
@@ -175,6 +168,13 @@ try {
       npmRun(upgrade, ["install", ...candidates]);
       verify(upgrade, "offline");
     }
+    // Finish Managed acceptance before the ACL fixture uses the same runner and test volume.
+    if (corporate) {
+      verifyCorporateAuto(install, "node_modules/pi-better-harness/extensions/subagents/index.ts",
+        dirname(installed.resolve("pi-better-subagents/package.json")), "harness");
+      verifyCorporateAuto(installStandalone(packages), "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-subagents", "standalone");
+    }
+    if (baseline) console.log("Baseline observation complete");
   }
 } catch (error) {
   console.error("Installed-package acceptance failed", error);
