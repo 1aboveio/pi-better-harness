@@ -1,0 +1,26 @@
+name: Installed Windows sandbox admission
+on:
+  workflow_dispatch:
+  push:
+    branches: [verify/windows-mxc-beta-344]
+permissions:
+  contents: read
+jobs:
+  admission:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.21.0
+      - run: npm ci
+      - name: Pack and exercise installed tools as a standard user
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Path runtime-packs | Out-Null
+          npm.cmd pack --silent --pack-destination runtime-packs -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs -Product -SandboxBaseline

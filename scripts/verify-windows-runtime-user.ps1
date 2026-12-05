@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory,ParameterSetName='Provision')][string] $Packs,
     [Parameter(ParameterSetName='Provision')][switch] $Product,
+    [Parameter(ParameterSetName='Provision')][switch] $SandboxBaseline,
     [Parameter(ParameterSetName='Provision')][switch] $CorporateProfile,
     [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(Mandatory,ParameterSetName='Peer')][string] $ObservePipeIn
@@ -52,6 +53,7 @@ try {
     Copy-Item $npm "$($modules.FullName)/npm" -Recurse
     if ($Product) {
         $productArgs = @('scripts/verify-windows-product.mjs','packs')
+        if ($SandboxBaseline) { $productArgs += '--sandbox-baseline' }
         if ($CorporateProfile) {
             $image = Join-Path $env:TEMP ("pi-runtime-" + [guid]::NewGuid() + ".vhdx")
             $diskScript = $image + '.txt'

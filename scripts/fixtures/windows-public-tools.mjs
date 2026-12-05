@@ -20,6 +20,24 @@ const checkFallback = process.argv.includes("--check-fallback");
 mkdirSync(agent, { recursive: true }); mkdirSync(workspace, { recursive: true });
 const { defaultSandboxPermissions } = await import(pathToFileURL(join(harness, "node_modules/pi-better-sandbox/permissions.ts")));
 const permissions = defaultSandboxPermissions();
+if (process.argv.includes("--sandbox-baseline") && !recovering) {
+  const { default: extension } = await import(pathToFileURL(join(harness, "extensions/sandbox/index.ts")));
+  const commands = new Map();
+  const events = { on: () => () => {}, emit() {} };
+  extension({ events, on() {}, registerTool() {}, registerCommand: (name, command) => commands.set(name, command) });
+  const replies = [];
+  const ctx = { ui: { notify: (text, kind) => replies.push({text, kind}) } };
+  async function check(action, expected) {
+    await commands.get("harness-settings").handler("sandbox mxc " + action, ctx);
+    const result = replies.at(-1);
+    assert.match(result.text, expected);
+    console.log("Installed Windows MXC Beta", action, result);
+  }
+  await check("status", /off/i);
+  await check("on", /ProcessContainer is unavailable|PSEC/i);
+  assert.equal(replies.at(-1).kind, "error");
+  await check("status", /off/i);
+}
 const sandboxBaselineRun = process.argv.includes("--sandbox-baseline");
 function savePermissions() {
   const settings = { piBetterHarness: { sandboxPermissions: { version: 1, permissions } } };

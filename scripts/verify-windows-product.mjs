@@ -94,7 +94,7 @@ function verifyDirect(directory, entry) {
   });
 }
 try {
-  npmRun(install, ["install", ...candidates, ...sdk]);
+  npmRun(install, ["install", ...candidates, ...sdk, "@microsoft/mxc-sdk@1.1.0"]);
   if (process.argv.includes("--direct-only")) {
     verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts");
     const standalone = join(root, "standalone");
