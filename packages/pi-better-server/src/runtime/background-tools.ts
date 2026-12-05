@@ -9,6 +9,7 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import { acquireMutationStore } from './mutation-store.ts';
 import { CatalogSources } from './catalog-sources.ts';
 import { CiRecovery, diagnoseCiRecovery, readCiStage, recoveryFreshMs, runViewArgs, type RecoveryDependencies } from './ci-recovery.ts';
+import { captureDeliveryWatch } from './delivery-drift-intake.ts';
 /** Fixed canonical adapter. It never owns a native parent transcript. */
 export async function createBackgroundTools(root: string, instance: string, draining: () => boolean = () => false, observe?: (scope: Record<string, unknown>) => Promise<any>, verificationMs = 30000,
     trace?: (slot: number, phase: 'queued' | 'executing' | 'recovery' | 'read-pending' | 'read-returned' | 'tool-pending' | 'tool-returned' | 'settled') => void,
@@ -158,6 +159,20 @@ export async function createBackgroundTools(root: string, instance: string, drai
                         enterControl: () => lease.budget.enter('control'),
                         notifyParent, assertAdmission,
                         currentOutcomeId: () => current && currentOutcome(current.record)?.id,
+                        captureDeliveryWatch: (operationId: string, owner: Parameters<typeof captureDeliveryWatch>[1]['owner']) => {
+                            const record = current?.record;
+                            if (draining() || record?.tool !== 'watch_delivery' || record.projectTrusted !== true
+                                || owner.kind !== record.owner.kind || owner.workspace !== record.owner.workspace
+                                || owner.sessionId !== record.owner.sessionId) return;
+                            const outcome = currentOutcome(record);
+                            if (!outcome) return;
+                            try {
+                                return captureDeliveryWatch(root, { operationId, owner, branchIds: record.branchIds, repo: record.params.repo,
+                                    pr: record.params.pr, outcome, outcomeTimestamp: record.supervisorOutcomeAt,
+                                    supervisorSessionFile: record.supervisorSessionFile,
+                                    backgroundPolicy: sandbox.currentForegroundSandboxPolicy(pi) ?? null });
+                            } catch (error) { traceHandoff('delivery-drift-capture-unavailable', { error: String(error).slice(0, 256) }); }
+                        },
                         authorizeParentCancellation: ({requester, operation, requestId}: any) => {
                             assertAdmission();
                             const record=current.record;

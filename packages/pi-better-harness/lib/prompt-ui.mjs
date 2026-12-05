@@ -2,7 +2,7 @@ import { caseOutcome, comparisonReport, replyComparison } from "./prompt-report.
 import { promptParts } from "/prompt-layout.mjs";
 import { Marked } from "/markdown.mjs";
 import { mountShell, agentDirectory } from "/console-shell.mjs";
-mountShell();
+const {setSupervisorPending} = mountShell();
 const el = id => document.getElementById(id);
 const token = location.hash.slice(1) || sessionStorage.getItem("prompt-token");
 if (token) sessionStorage.setItem("prompt-token", token);
@@ -28,6 +28,11 @@ async function api(action, args = {}) {
   if (!response.ok) throw Error(data.error);
   return data.result;
 }
+function refreshSupervisorPending() {
+  if (token) api("supervisor_reviews", {op:"list"}).then(({pendingCount}) => setSupervisorPending(pendingCount), () => setSupervisorPending());
+}
+refreshSupervisorPending();
+addEventListener("pageshow", event => { if (event.persisted) refreshSupervisorPending(); });
 function handle(fn) {
   return async () => {
     el("notice").textContent = "";

@@ -40,7 +40,9 @@ test("console launcher observes a stopped daemon, explicitly starts its owner an
     const body = await response.json(); assert.ok(response.ok,body.error); return body.result;
   };
   const browserEnabled = process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1";
-  const browser = async (...args)=>(await promisify(execFile)("agent-browser",["--session","daemon-"+process.pid,...args],{timeout:30000})).stdout.trim();
+  const browserConfig = join(env.root,"browser.json");
+  if (browserEnabled) writeFileSync(browserConfig,"{}");
+  const browser = async (...args)=>(await promisify(execFile)("agent-browser",["--config",browserConfig,"--session","daemon-"+process.pid,...args],{timeout:30000})).stdout.trim();
   if (browserEnabled) {
     await browser("open",url.href); t.after(()=>browser("close"));
     await browser("wait","--text","Stopped");
@@ -77,6 +79,17 @@ test("console launcher observes a stopped daemon, explicitly starts its owner an
   assert.ok(Number.isFinite(Date.parse(overview.observedAt)));
   assert.equal(overview.upgrade,(await client.call({type:"runtime_upgrade_status"})).data);
   assert.deepEqual(overview.sessions,[]);
+  assert.deepEqual(await api("supervisor_reviews",{op:"list"}),{reviews:[],pendingCount:0});
+  assert.deepEqual(await api("supervisor_reviews",{op:"pending"}),{pendingCount:0});
+  await assert.rejects(api("supervisor_reviews",{op:"open",id:"not-recorded"}),/review unavailable/);
+  const unauthenticated = await fetch(url.origin+"/api",{method:"POST",headers:{origin:url.origin,"content-type":"application/json"},
+    body:JSON.stringify({action:"supervisor_reviews",op:"list"})});
+  assert.equal(unauthenticated.status,403);
+  const genericClient = await DaemonClient.connect(socket,{hello:{runtimeRoot:overview.dir}});
+  try {
+    await assert.rejects(genericClient.call({type:"console_supervisor_reviews",payload:{op:"list"}}),/authenticated local Web Console/);
+    await assert.rejects(genericClient.call({type:"console_supervisor_reviews",payload:{op:"confirm",reviewId:"known-id"}}),/authenticated local Web Console/);
+  } finally { genericClient.close(); }
   mkdirSync(join(env.agentDir,"skills","host-probe"),{recursive:true});
   writeFileSync(join(env.agentDir,"skills","host-probe","SKILL.md"),"---\nname: host-probe\ndescription: Host test skill\n---\nTest instructions.\n");
   if (browserEnabled) {
