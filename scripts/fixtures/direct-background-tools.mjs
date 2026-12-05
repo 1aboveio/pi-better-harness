@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { Script } from "node:vm";
 
 const root = mkdtempSync(join(tmpdir(), "pi-direct-background-"));
 const agentDir = join(root, "agent");
@@ -150,7 +151,8 @@ try {
     process.env.LOCALAPPDATA = local;
     process.env.PI_SERVER_RUNTIME_ROOT = legacy;
     const marker = join(root, "auto-launches.txt");
-    const once = spec(`require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'ran\n'); console.log('auto-output')`);
+    const once = spec(`require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'ran\\n'); console.log('auto-output')`);
+    new Script(once.argv[2], { filename: "Auto fallback fixture child" });
     mode("managed");
     await assert.rejects(() => call("bg_task_spawn", once), /no usable Windows runtime root/);
     assert.ok(!existsSync(marker));
