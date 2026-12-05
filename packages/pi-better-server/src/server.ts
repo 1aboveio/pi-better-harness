@@ -193,7 +193,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       readonly busy: boolean;
       lifecycleReasons(): unknown[];
       enterSessionOperation(): () => void;
-      withIdleSessions<T>(purpose: "upgrade", run: (live: HostedSession[], lease: IdleSessionsLease) => Promise<T>): Promise<T>;
+      withIdleSessions<T>(purpose: "upgrade", run: (live: HostedSession[], lease: IdleSessionsLease) => Promise<T>,
+        backgroundHandoff?: () => ReadonlyMap<string, string>): Promise<T>;
     } }).maintenance;
     const safeUpgrade = !!(build && instanceId && sessionMaintenance
       && typeof sessionMaintenance.withIdleSessions === "function" && "publishRuntimeEvent" in HostedSession.prototype);
@@ -210,6 +211,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     setUpgradeFence(null);
     let upgradeCommitted = false;
     let upgradeBlockers: unknown[] = [];
+    async function observeUpgradeBlockers(request: UpgradeRequest, transferable: Map<string, string>) {
+      const verifyBackgroundRunners = request.runtime.build.backgroundResultRecovery === 1 && resultSupervision !== undefined;
+      const reasons = await work().upgradeObligations(verifyBackgroundRunners);
+      transferable.clear();
+      if (!verifyBackgroundRunners) return reasons;
+      // The reader locates unsettled work. The supervisor verifies its runner
+      // and the durable authority the successor restores after this owner exits.
+      for (const reason of reasons) {
+        if ((reason.kind === "unsettled-operation" && reason.observer === "local-supervisor")
+          && resultSupervision?.canHandoffRunner(reason.operationId, reason.id)) {
+          transferable.set(reason.operationId, reason.id);
+        }
+      }
+      return reasons.filter(reason => !(reason.id && transferable.get(reason.operationId) === reason.id
+        && (reason.kind === "runner" || (reason.kind === "unsettled-operation" && reason.observer === "local-supervisor"))));
+    }
     const companions = new CompanionManager({
       socketPath,
       ...options.companion,
@@ -672,6 +689,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                 if (live.some(hosted => hosted.activityChecking)) throw new Error("Wait for remote activity observation to finish before upgrading");
                 await Promise.all(live.map(hosted => hosted.refreshActivity()));
                 if (draining) return;
+                const transferable = new Map<string, string>();
+                const initialBlockers = request.runtime.build.backgroundResultRecovery === 1 && resultSupervision
+                  ? await observeUpgradeBlockers(request, transferable) : undefined;
+                upgradeBlockers = initialBlockers ?? [];
+                if (draining) return;
                 await sessionMaintenance.withIdleSessions("upgrade", async (live, lease) => {
                   // Older attached views have no replacement-transport contract. Let them detach first.
                   const legacyController = () => live.some(hosted => hosted.controllerIs(controller =>
@@ -679,7 +701,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                   if (legacyController()) throw new Error("Waiting for legacy controllers to detach");
                   // HostedSession idleness does not cover detached accepted work.
                   // Unknown observation fails closed for an irreversible activation.
-                  upgradeBlockers = await work().upgradeObligations();
+                  upgradeBlockers = initialBlockers ?? await observeUpgradeBlockers(request, transferable);
                   if (cleanupBlocksShutdown() || hasQueuedCleanup()) upgradeBlockers.push({ kind: "assignment-cleanup", id: resultSupervision?.hostId });
                   if (upgradeBlockers.length) throw new Error(`Waiting for runtime work: ${JSON.stringify(upgradeBlockers)}`);
                   if (launches?.cleaningRegistry) throw new Error("Waiting for subagent registry cleanup");
@@ -688,7 +710,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                   // for the final authoritative check, releasing them on every busy pass.
                   setUpgradeFence(instanceId!);
                   try {
-                    upgradeBlockers = await work().upgradeObligations();
+                    upgradeBlockers = await observeUpgradeBlockers(request, transferable);
                     if (upgradeBlockers.length || inFlight > 0 || launches?.busy || backgroundTools?.busy
                       || resultSupervision?.busy || cancellations?.busy || cleanupBlocksShutdown() || hasQueuedCleanup()) {
                       throw new Error("Waiting for work admitted during the upgrade check");
@@ -700,7 +722,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                       type: "runtime_upgrade", phase: "restarting", operationId: request.operationId, buildId: request.runtime.build.contentId,
                     });
                   }
-                });
+                }, () => transferable);
               } catch (error) {
                 if (!upgradeBlockers.length) upgradeBlockers = [{ kind: "upgrade-unavailable", reason: String(error) }];
                 log(`upgrade waiting: ${String(error)}`);
