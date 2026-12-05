@@ -66,6 +66,11 @@ export default function(pi){
     }
     throw new Error(`TUI condition timed out:\n${screen()}\nANSI: ${JSON.stringify(ansiScreen())}\n${existsSync(log) ? readFileSync(log, "utf8") : "no calls"}`);
   };
+  const selectedTab = () => {
+    const lines = ansiScreen().split("\n");
+    const heading = lines.findIndex(line => line.includes("Harness settings"));
+    return heading < 0 ? undefined : lines[heading + 1]?.match(/\x1b\[7m\s+([^\x1b]+?)\s+\x1b\[/)?.[1];
+  };
   const select = label => {
     const target = new RegExp("^> " + label + "(?:  |$)", "m");
     const visible = new RegExp("^[> ] " + label + "(?:  |$)", "m");
@@ -79,8 +84,13 @@ export default function(pi){
           pane = wait(next => !next.split("\n").includes(active));
         }
       }
+      wait(() => selectedTab() !== undefined);
+      const previous = selectedTab();
       key("Right");
-      wait(next => next !== pane);
+      wait(() => {
+        const current = selectedTab();
+        return current !== undefined && current !== previous;
+      });
     }
     assert.fail(`Could not select ${label}`);
   };
