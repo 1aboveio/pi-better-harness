@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { collectDoctorReport, formatDoctorReport } from "../src/runtime/doctor.ts";
-import { probePrivateStorage, probeProcess } from "../src/runtime/doctor-probe.ts";
+import { observeWindowsPolicy, probePrivateStorage, probeProcess } from "../src/runtime/doctor-probe.ts";
 import { ensureWindowsDirectory } from "../src/runtime/windows-directory.ts";
 import { windowsApi } from "../src/runtime/windows-native.ts";
 
@@ -28,6 +28,34 @@ test("probe bounds a real child, handles refusal and cancellation, and cleans it
     assert.deepEqual(readdirSync(root), ["keep"]);
     assert.equal(readFileSync(retained, "utf8"), "retained");
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Windows policy targets stay literal and a denied launch is not retried", async () => {
+  const existingRoot = process.env.SystemRoot;
+  process.env.SystemRoot ??= "C:\\Windows";
+  try {
+    const first = "C:\\Program Files\\node.exe";
+    const second = "C:\\O'Brien & $cache\\node.exe";
+    const third = "C:\\Pi\\pi.exe";
+    const commands: string[][] = [];
+    const observed = await observeWindowsPolicy([first, second, third], undefined, async (_file, command, options) => {
+      commands.push(command);
+      assert.deepEqual([options.env?.PI_DOCTOR_EXECUTABLE_1, options.env?.PI_DOCTOR_EXECUTABLE_2, options.env?.PI_DOCTOR_EXECUTABLE_3],
+        [first, second, third]);
+      return { stdout: "unavailable\r\nno-match\r\n" };
+    });
+    assert.deepEqual(observed, ["unavailable", "no-match"]);
+    const denied = await observeWindowsPolicy([third], undefined, async (_file, command) => {
+      commands.push(command);
+      throw Object.assign(new Error("Policy query denied"), { code: "EACCES" });
+    });
+    assert.deepEqual(denied, ["unavailable", "unavailable"]);
+    assert.equal(commands.length, 2);
+    assert.deepEqual(commands[0], commands[1]);
+  } finally {
+    if (existingRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = existingRoot;
+  }
 });
 
 test("Windows layout execute denial survives cleanup and prevents any later launch", { skip: !windows }, async t => {

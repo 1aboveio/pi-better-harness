@@ -60,44 +60,62 @@ export async function probePrivateStorage(parent: string, run: (cwd: string, env
 
 const execute = promisify(execFile);
 export type ExecutePolicyCommand = (file: string, args: string[], options: ExecFileOptionsWithStringEncoding) => Promise<{ stdout: string }>;
+// Use the Windows .NET event reader directly so no PowerShell module is required.
 const policyScript = String.raw`
 $ErrorActionPreference = 'Stop'
-$targets = ConvertFrom-Json $env:PI_DOCTOR_TARGETS
-$since = [DateTime]::UtcNow.AddMinutes(-5)
+$PSModuleAutoLoadingPreference = 'None'
+$targets = @($env:PI_DOCTOR_EXECUTABLE_1, $env:PI_DOCTOR_EXECUTABLE_2, $env:PI_DOCTOR_EXECUTABLE_3)
 $logs = @(
-  @{name='Microsoft-Windows-AppLocker/EXE and DLL'; ids=@(8003,8004)},
-  @{name='Microsoft-Windows-CodeIntegrity/Operational'; ids=@(3033,3076,3077)}
+  @{name='Microsoft-Windows-AppLocker/EXE and DLL'; ids='EventID=8003 or EventID=8004'},
+  @{name='Microsoft-Windows-CodeIntegrity/Operational'; ids='EventID=3033 or EventID=3076 or EventID=3077'}
 )
+
+function Read-DoctorPolicyEvents($log) {
+  $filter = '*[System[(' + $log.ids + ') and TimeCreated[timediff(@SystemTime) <= 300000]]]'
+  $query = [System.Diagnostics.Eventing.Reader.EventLogQuery]::new($log.name, [System.Diagnostics.Eventing.Reader.PathType]::LogName, $filter)
+  $query.ReverseDirection = $true
+  $reader = [System.Diagnostics.Eventing.Reader.EventLogReader]::new($query)
+  try {
+    for ($i = 0; $i -lt 32; $i++) {
+      $event = $reader.ReadEvent()
+      if ($null -eq $event) { break }
+      try { @{id=$event.Id; xml=$event.ToXml()} }
+      finally { $event.Dispose() }
+    }
+  } finally { $reader.Dispose() }
+}
+
 foreach ($log in $logs) {
   try {
-    $events = Get-WinEvent -FilterHashtable @{LogName=$log.name; Id=$log.ids; StartTime=$since} -MaxEvents 32
     $result = 'no-match'
-    foreach ($event in $events) {
-      $xml = [xml]$event.ToXml()
+    foreach ($event in (Read-DoctorPolicyEvents $log)) {
+      $xml = [xml]$event.xml
       foreach ($field in $xml.Event.EventData.Data) {
-        if ($targets -contains $field.'#text') {
-          if ($event.Id -in @(8004,3033,3077)) { $result = 'denial'; break }
+        if ($field.'#text' -and $targets -contains $field.'#text') {
+          if ($event.id -in @(8004,3033,3077)) { $result = 'denial'; break }
           $result = 'audit'
         }
       }
       if ($result -eq 'denial') { break }
     }
-    Write-Output $result
+    [Console]::WriteLine($result)
   } catch {
-    if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound,*') { Write-Output 'no-match' }
-    else { Write-Output 'unavailable' }
+    [Console]::WriteLine('unavailable')
   }
 }`;
 
 export async function observeWindowsPolicy(paths: string[], signal?: AbortSignal, run: ExecutePolicyCommand = execute) {
   try {
+    // A report observes at most the host executable and two probe executables.
+    if (paths.length > 3) return ["unavailable", "unavailable"];
+    const [first, second, third] = paths;
     const root = windowsSystemRoot();
     // Pass the multiline script as one argument without Windows command-line quoting.
     const encoded = Buffer.from(policyScript, "utf16le").toString("base64");
     const { stdout } = await run(join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
       ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
         cwd: join(root, "System32"), windowsHide: true, timeout: 2000, killSignal: "SIGKILL", maxBuffer: 4096, signal, encoding: "utf8",
-        env: { SystemRoot: root, PI_DOCTOR_TARGETS: JSON.stringify(paths) },
+        env: { SystemRoot: root, PI_DOCTOR_EXECUTABLE_1: first, PI_DOCTOR_EXECUTABLE_2: second, PI_DOCTOR_EXECUTABLE_3: third },
       });
     const fields = stdout.trim().split(/\s+/);
     return [0, 1].map(index => ["no-match", "audit", "denial"].includes(fields[index] ?? "") ? fields[index]! : "unavailable");
