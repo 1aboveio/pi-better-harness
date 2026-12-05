@@ -162,6 +162,8 @@ installer above removes the old registration in its selected scope instead.
 
 ## Ordinary Startup
 
+If Managed, Direct, or Auto execution is unavailable, run `/harness-doctor` inside Pi or `pi-better-doctor --json` from the same shell. See the [Runtime Doctor guide](docs/runtime-doctor.md) for interpretation and optional probes.
+
 You keep launching Pi the way you always have:
 
 ```sh

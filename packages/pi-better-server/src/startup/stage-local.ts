@@ -12,7 +12,17 @@ import type { StagedRuntime } from "./managed-types.ts";
 const execute = promisify(execFile);
 const windows = process.platform === "win32";
 
-function checkDirectory(path: string, create: boolean): boolean {
+export class RuntimeDirectoryError extends Error {
+  readonly reason: "invalid-root" | "unsafe-object" | "unsafe-ownership";
+  readonly path?: string;
+  constructor(reason: RuntimeDirectoryError["reason"], message: string, path?: string) {
+    super(message);
+    this.reason = reason;
+    this.path = path;
+  }
+}
+
+export function checkDirectory(path: string, create: boolean): boolean {
   const parent = dirname(path);
   if (parent !== path && !checkDirectory(parent, create)) return false;
   let stat = lstatSync(path, { throwIfNoEntry: false });
@@ -21,57 +31,87 @@ function checkDirectory(path: string, create: boolean): boolean {
     stat = lstatSync(path);
   }
   if (!stat) return false;
-  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`permission: unsafe directory ${path}`);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new RuntimeDirectoryError("unsafe-object", `permission: unsafe directory ${path}`, path);
   if (process.getuid && (stat.uid !== 0 && stat.uid !== process.getuid() || (stat.mode & 0o022) && !(stat.mode & 0o1000))) {
-    throw new Error(`permission: unsafe directory ownership or write access at ${path}`);
+    throw new RuntimeDirectoryError("unsafe-ownership", `permission: unsafe directory ownership or write access at ${path}`, path);
   }
   return true;
 }
 
 type LocalRoot = { installRoot: string; agentDir?: string } | { agentDir: string; installRoot?: string };
 
-function prepareRoot(path: string): string {
+export function checkLocalRuntimeRoot(path: string, create = false): string | undefined {
   const root = resolve(path);
   if (!isAbsolute(path) || root === parse(root).root || root.toLowerCase().split(sep).includes("node_modules") || /[\0\r\n]/.test(root))
-    throw new Error("permission: unsafe install root; supply an absolute, dedicated runtime directory");
-  if (windows) ensureWindowsCodeDirectory(path);
-  else checkDirectory(root, true);
-  if (realpathSync(root) !== root || (process.getuid && lstatSync(root).uid !== process.getuid())) throw new Error("permission: unsafe install root");
+    throw new RuntimeDirectoryError("invalid-root", "permission: unsafe install root; supply an absolute, dedicated runtime directory");
+  if (windows) ensureWindowsCodeDirectory(path, create);
+  else if (!checkDirectory(root, create)) return undefined;
+  if (realpathSync(root) !== root || (process.getuid && lstatSync(root).uid !== process.getuid()))
+    throw new RuntimeDirectoryError("unsafe-ownership", "permission: unsafe install root", root);
+  return root;
+}
+
+export function probeWindowsRuntimeLayout(root: string, locks: string, releases: string, onCleanupError?: () => void) {
+  // Exercise the directory operations used to lock and publish a build.
+  let probe = mkdtempSync(join(root, ".probe-"));
+  let failed = false;
+  try {
+    const file = join(probe, "check.exe");
+    writeFileSync(file, "Pi runtime directory probe\n", { flag: "wx" });
+    checkWindowsExecuteAccess(file);
+    for (const parent of [locks, releases]) {
+      const target = join(parent, basename(probe));
+      renameSync(probe, target);
+      probe = target;
+    }
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    try { rmSync(probe, { recursive: true, maxRetries: 3 }); }
+    catch (error) {
+      if (!failed) throw error;
+      onCleanupError?.();
+    }
+  }
+}
+
+function prepareRoot(path: string): string {
+  const root = checkLocalRuntimeRoot(path, true)!;
   if (windows) {
     const locks = join(root, "locks"), releases = join(root, "releases");
     ensureWindowsDirectory(locks);
     ensureWindowsDirectory(releases);
-    // Exercise the directory operations used to lock and publish a build.
-    let probe = mkdtempSync(join(root, ".probe-"));
-    try {
-      const file = join(probe, "check.exe");
-      writeFileSync(file, "Pi runtime directory probe\n", { flag: "wx" });
-      checkWindowsExecuteAccess(file);
-      for (const parent of [locks, releases]) {
-        const target = join(parent, basename(probe));
-        renameSync(probe, target);
-        probe = target;
-      }
-    } finally { rmSync(probe, { recursive: true, maxRetries: 3 }); }
+    probeWindowsRuntimeLayout(root, locks, releases);
   }
   return root;
 }
 
+export function localRuntimeRootCandidates(agentDir: string) {
+  const legacy = join(agentDir, "managed-runtime");
+  if (!windows) return [{ role: "agent-cache", path: legacy }];
+  const local = process.env.LOCALAPPDATA;
+  const localBase = local && isAbsolute(local) ? local : undefined;
+  const candidates = [
+    { role: "configured-cache", path: process.env.PI_SERVER_RUNTIME_ROOT },
+    { role: "existing-agent-cache", path: existsSync(legacy) ? legacy : undefined },
+    { role: "local-app-data-cache", path: localBase ? join(localBase, "PiBetter", "managed-runtime") : undefined },
+    { role: "agent-cache", path: legacy },
+    { role: "programs-cache", path: localBase ? join(localBase, "Programs", "PiBetter", "managed-runtime") : undefined },
+  ];
+  const seen = new Set<string>();
+  return candidates.flatMap(({ role, path }) => {
+    if (!path || seen.has(path)) return [];
+    seen.add(path);
+    return [{ role, path }];
+  });
+}
+
 export function prepareLocalRuntimeRoot(options: LocalRoot): string {
   if (options.installRoot !== undefined) return prepareRoot(options.installRoot);
-  const legacy = join(options.agentDir!, "managed-runtime");
-  if (!windows) return prepareRoot(legacy);
-  const local = process.env.LOCALAPPDATA;
-  const candidates = [
-    process.env.PI_SERVER_RUNTIME_ROOT,
-    existsSync(legacy) ? legacy : undefined,
-    local && isAbsolute(local) ? join(local, "PiBetter", "managed-runtime") : undefined,
-    legacy,
-    local && isAbsolute(local) ? join(local, "Programs", "PiBetter", "managed-runtime") : undefined,
-  ];
+  if (!windows) return prepareRoot(join(options.agentDir!, "managed-runtime"));
   const failures: string[] = [];
-  for (const path of new Set(candidates)) {
-    if (!path) continue;
+  for (const { path } of localRuntimeRootCandidates(options.agentDir!)) {
     try { return prepareRoot(path); }
     catch (error) { failures.push(`${path}: ${error instanceof Error ? error.message : String(error)}`); }
   }
