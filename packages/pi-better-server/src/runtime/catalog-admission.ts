@@ -36,9 +36,10 @@ export class CatalogAdmission {
     if (this.live.has(record.id) && this.live.get(record.id) !== socket) throw new Error("catalog-host-already-bound");
     this.live.set(record.id, socket);
   }
-  verify(authority: unknown) {
+  verify(authority: unknown, socket?: object) {
     const record = this.read(authority);
-    if (!this.live.has(record.id)) throw new Error("catalog-host-revoked");
+    const bound = this.live.get(record.id);
+    if (!bound || socket !== undefined && bound !== socket) throw new Error("catalog-host-revoked");
     return record;
   }
   close(socket: object) {

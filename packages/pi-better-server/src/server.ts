@@ -29,6 +29,11 @@ import { SharedCatalog } from "./runtime/catalog.ts";
 import { acquireMutationStore, mutationStoreMetrics } from "./runtime/mutation-store.ts";
 import { WorkQueryExecutor, type SubscriptionTrace } from "./runtime/query-executor.ts";
 import { createSubagentLaunch } from "./runtime/subagent-launch.ts";
+import { supervisorReviewControl } from "./runtime/supervisor-review-control.ts";
+import { acceptSupervisorConsoleGrant } from "./runtime/supervisor-console-admission.ts";
+import { createDeliveryReviewVerifier } from "./runtime/supervisor-delivery-verifier.ts";
+import { deliveryDriftEvent, deliveryDriftSessionFile } from "./runtime/delivery-drift-intake.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SupervisorRecipientRuntime } from "./runtime/supervisor-recipient.ts";
 
 export interface DaemonOptions extends Partial<LifecycleConfig> {
   /** Defaults to `~/.pi/agent/server` (or `$PI_SERVER_DIR`). */
@@ -49,6 +54,8 @@ export interface DaemonOptions extends Partial<LifecycleConfig> {
   cancellationFault?: (stage: import("./runtime/cancellation.ts").CancellationStage) => void;
   /** Private fixture hook; no protocol command, parameters or authority are passed. */
   rpcEvidence?: { bind(read: () => unknown): void; event(plane: string, slot: number, phase: string): void };
+  /** Internal producer port. Browser requests only carry review and event references. */
+  supervisorReviewSources?: Parameters<typeof supervisorReviewControl>[1];
 }
 
 export interface Daemon {
@@ -202,6 +209,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     if(controlStore.store.backgroundRequests().hasPending()) void initializeBackground().catch(error => log(`Background request recovery unavailable: ${String(error)}`));
     const reconnectControllers = new Map<ConnectionControl, boolean>();
     let upgradeFenced = false;
+    const currentReview = options.supervisorReviewSources?.current ?? createDeliveryReviewVerifier(resultRoot, {
+      sessionFile: review => deliveryDriftSessionFile(resultRoot, review),
+      liveSession: review => registry.get(review.owner.sessionId)?.session.sessionManager,
+      allowed: review => !upgradeFenced && !registry.ownership.blockedReason(review.owner.sessionId),
+    });
+    const recipients = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => controlStore.store.supervisorReviews(), currentReview);
+    const reviewControl = supervisorReviewControl(controlStore.store.supervisorReviews(), options.supervisorReviewSources ?? {
+      current: currentReview, event: sessionId => deliveryDriftEvent(resultRoot, sessionId),
+    }, record => recipients.notify(record));
     const setUpgradeFence = (epoch: string | null) => {
       const lease = acquireMutationStore(realpathSync(getAgentDir()));
       try { lease.store.setUpgradeFence(epoch); } finally { lease.release(); }
@@ -263,6 +279,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       };
       const control = new ConnectionControl(send);
       let greeted = false;
+      let greetedForAgentDirectory = false;
       const catalogCommand = catalog.connection();
       let catalogSubscription: { close(): void } | undefined;
       let workQueries: ReturnType<WorkQueryExecutor["connect"]> | undefined;
@@ -321,11 +338,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               reconnectControllers.set(control, Array.isArray(command.capabilities) && command.capabilities.includes("runtime-reconnect-v1"));
               if (!greeted && command.runtimeRoot === undefined) startupUntil = Math.max(startupUntil, now() + startupGraceMs);
               greeted = true;
+              greetedForAgentDirectory = command.runtimeRoot === verdict.data.agentDir;
               return reply({ data: verdict.data });
             }
             send(failure(id, type, verdict.error));
             socket.end(); // an incompatible client gets the reason, then the door
             return;
+          }
+          if (type === "console_supervisor_reviews") {
+            if (!greetedForAgentDirectory || !instanceId) throw new Error("Supervisor review requires the current agent directory.");
+            if (runtimeInFlight >= 32 || socket.writableLength > 4 * 1024 * 1024) throw new Error("runtime-overloaded");
+            const releaseControl = controlStore.budget.enter("control");
+            if (!releaseControl) throw new Error("runtime-overloaded: control source capacity");
+            runtimeInFlight++;
+            try {
+              const request = acceptSupervisorConsoleGrant(resultRoot, instanceId, command.authority, command.payload);
+              return reply({ data: await reviewControl.handle(request) });
+            }
+            finally { releaseControl(); runtimeInFlight--; }
           }
           if (type === "runtime_get_status") {
             if (!greeted) throw new Error("runtime_get_status requires hello");
@@ -409,6 +439,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             });
             catalogSubscription = subscription;
             return reply({ data: subscription.snapshot });
+          }
+          if (type === SUPERVISOR_RECIPIENT_COMMAND) {
+            if (!greeted) throw new Error("Supervisor recipient requires hello.");
+            if (runtimeInFlight >= 32 || socket.writableLength > 4 * 1024 * 1024) throw new Error("runtime-overloaded");
+            const releaseControl = controlStore.budget.enter("control");
+            if (!releaseControl) throw new Error("runtime-overloaded: control source capacity");
+            runtimeInFlight++;
+            try {
+              return reply({ data: await recipients.handle(socket, command, reviewId => {
+                if (socket.writableLength > 4 * 1024 * 1024) socket.destroy();
+                else send({ type: "event", event: { type: SUPERVISOR_RECIPIENT_EVENT, reviewId } } as unknown as ServerMessage);
+              }) });
+            } finally { runtimeInFlight--; releaseControl(); }
           }
           if (["runtime_register_catalog", "runtime_get_catalog", "runtime_get_catalog_scope", "runtime_edit_catalog", "runtime_supervisor_review"].includes(type)) {
             if (!greeted) throw new Error(`${type} requires hello`);
@@ -599,7 +642,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           inFlight--;
           requests.delete(request);
           // A passive console poll (including its handshake) cannot change session ownership.
-          if (type !== "console_frame" && type !== "console_inventory" && type !== "hello") {
+          if (type !== "console_frame" && type !== "console_inventory" && type !== "console_supervisor_reviews" && type !== "hello") {
             if (registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
             else zeroSince ??= now();
           }
@@ -625,6 +668,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       socket.on("error", () => undefined);
       socket.on("close", () => {
         catalogSubscription?.close();
+        recipients.close(socket);
         catalog.admission.close(socket);
         workQueries?.close();
         sockets.delete(socket);

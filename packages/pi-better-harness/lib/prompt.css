@@ -179,3 +179,34 @@ mark { background: #d3eecf; color: var(--ink) }
 }
 .prompt-toggle { display: flex; flex-direction: row; align-items: center; gap: .5rem; margin-block: 1rem; }
 .prompt-toggle input { width: auto; }
+.rail .supervisor-count { margin-left: auto; font-variant-numeric: tabular-nums }
+.sessions-panel .session-review-link { display: block; width: fit-content; margin-top: 4px; color: var(--green); font-size: 12px }
+.supervisor-rows { list-style: none; margin: 0; padding: 0 }
+.supervisor-rows > li { padding: 14px 20px; overflow-wrap: anywhere }
+.supervisor-rows > li + li { border-top: 1px solid var(--line) }
+.supervisor-row-head,.supervisor-row-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px }
+.supervisor-row-head { justify-content: space-between; font-weight: 650 }
+.supervisor-row-meta { margin-top: 4px; color: var(--muted); font-size: 12px }
+.supervisor-row-meta time { font-variant-numeric: tabular-nums }
+.supervisor-list .panel-foot { border-top: 1px solid var(--line) }
+.supervisor-detail { padding: 18px 20px; overflow-wrap: anywhere }
+.supervisor-detail .metadata { grid-template-columns: minmax(0,max-content) minmax(0,1fr) }
+.supervisor-record { border-top: 1px solid var(--line); padding: 10px 0 }
+.supervisor-record h3 { margin-bottom: 5px }
+.supervisor-record span { white-space: pre-wrap }
+.supervisor-record ul { margin: 6px 0; padding-left: 20px }
+.supervisor-record .metadata { margin: 6px 0 }
+.supervisor-decisions { flex-wrap: wrap; margin: 14px 0 16px }
+.supervisor-confirmation,.supervisor-ratings { min-width: 0; margin: 12px 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px }
+.supervisor-confirmation legend,.supervisor-ratings legend { font-weight: 650; overflow-wrap: anywhere }
+.supervisor-confirmation label,.supervisor-ratings label { display: grid; gap: 4px; color: var(--muted); font-size: 12px }
+.supervisor-confirmation textarea { margin-bottom: 10px; color: var(--ink) }
+.supervisor-confirmation .actions { flex-wrap: wrap }
+.supervisor-ratings { display: flex; flex-wrap: wrap; gap: 10px; align-items: end }
+.supervisor-session:not(:empty) { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; overflow-wrap: anywhere }
+.supervisor-session p { margin: 6px 0; color: var(--muted); font-size: 12px }
+.supervisor-session p:empty { display: none }
+@media(max-width: 760px) {
+  .supervisor-rows > li,.supervisor-detail { padding-inline: 12px }
+  .supervisor-detail .metadata { column-gap: 10px }
+}

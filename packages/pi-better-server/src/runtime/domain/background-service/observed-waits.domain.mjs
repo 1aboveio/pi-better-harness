@@ -1067,8 +1067,10 @@ export class ObservedWaitHost {
         // worker-owned operation to the parent's callback.
         this.writeLaunchContext(taskId, launchContext);
         this.launches.set(taskId, launchContext);
-        if (this.options.serverOwnedResults)
-            await this.handoffResults([store.getOperation(operationId)], true);
+        if (this.options.serverOwnedResults) {
+            const deliveryWatch = this.options.captureDeliveryWatch?.(operationId, owner);
+            await this.handoffResults([store.getOperation(operationId)], true, deliveryWatch);
+        }
         const started = await this.startSupervisor({
             token, taskId, kind: input.kind, params: input.params, prepared, operationId,
         });
@@ -1896,7 +1898,7 @@ export class ObservedWaitHost {
             }
         }
     }
-    async handoffResults(operations, newManaged = false) {
+    async handoffResults(operations, newManaged = false, deliveryWatch) {
         const client = await this.resultSupervisionClient();
         try {
             const manager = await client.request("runtime_result_supervision");
@@ -1928,7 +1930,8 @@ export class ObservedWaitHost {
                     throw new Error("permission-unavailable: expected current Background permission source is unavailable");
                 transfers.push({ operationId: operation.operationId,
                     expectedHostId: operation.supervision?.hostId ?? "unavailable", directory: this.directory, hostId: manager.hostId, epoch: manager.epoch,
-                    capability: { adapter: "background-results-v1", captured: { provenance: context.sandbox, policy: context.supervisionPolicy }, current: current ?? { state: "legacy-unconfined", policySource: "no-publisher" } } });
+                    capability: { adapter: "background-results-v1", captured: { provenance: context.sandbox, policy: context.supervisionPolicy,
+                            ...(deliveryWatch === undefined ? {} : { deliveryWatch }) }, current: current ?? { state: "legacy-unconfined", policySource: "no-publisher" } } });
             }
             // Validate the whole batch, then stop admission before the durable CAS.
             for (const transfer of transfers)
