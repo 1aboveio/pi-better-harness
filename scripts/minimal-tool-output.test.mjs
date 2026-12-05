@@ -1105,7 +1105,7 @@ test("the contributed hub control changes real tool rows, shares command state, 
   await handlers.get("session_start")({}, ctx);
   const outputControl = () => registry.controls().find(control => control.id === "tool-output");
   const opening = chooseHarnessSetting(ctx, [], undefined, undefined, [outputControl()]);
-  assert.match(stripVTControlCharacters(page.render(80).join("\n")), /Tool output.*Normal/);
+  assert.match(stripVTControlCharacters(page.render(80).join("\n")), /Tool output.*Full/);
   page.handleInput(" ");
   await new Promise(resolve => setImmediate(resolve));
   assert.match(stripVTControlCharacters(page.render(80).join("\n")), /Tool output.*Compact/);
@@ -1124,89 +1124,81 @@ test("the contributed hub control changes real tool rows, shares command state, 
   await opening;
   failSave = false;
   await commands.get("harness-settings").handler("tool-output normal", ctx);
-  assert.equal(outputControl().get(), "Normal");
+  assert.equal(outputControl().get(), "Full");
   assert.match(rendered(component), /RESULT_BODY_SENTINEL/);
   const settingsPath = join(settingsRoot, "settings.json");
   const savedDefaults = readFileSync(settingsPath, "utf8");
   writeFileSync(settingsPath, "{broken");
-  await assert.rejects(outputControl().change("Minimal", ctx), SyntaxError);
+  await assert.rejects(outputControl().change("Compact", ctx), SyntaxError);
   await handlers.get("session_tree")({}, ctx);
-  assert.equal(outputControl().get(), "Normal", "a failed global save rolls back the persisted branch choice");
+  assert.equal(outputControl().get(), "Full", "a failed global save rolls back the persisted branch choice");
   assert.equal(readFileSync(settingsPath, "utf8"), "{broken");
   writeFileSync(settingsPath, savedDefaults);
   sessionManager.branch(minimalLeaf);
   await handlers.get("session_tree")({}, ctx);
-  assert.equal(outputControl().get(), "Minimal");
+  assert.equal(outputControl().get(), "Compact");
   assert.doesNotMatch(rendered(component), /RESULT_BODY_SENTINEL/);
   await handlers.get("session_shutdown")();
   registry.refresh();
   assert.deepEqual(registry.controls(), []);
   await handlers.get("session_start")({}, ctx);
   registry.refresh();
-  assert.equal(registry.controls().length, 2);
+  assert.equal(registry.controls().length, 1);
   assert.deepEqual(statuses, [], "hub changes, commands, branch restoration, and reload must not publish a footer");
   registry.dispose();
 });
 
-test("tool animation preference applies immediately, persists through reload, and survives failed saves", async (t) => {
+test("tool style respects legacy animation opt-out and starts or stops live shimmer with the shortcut", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 0 });
+  const settingsPath = join(settingsRoot, "settings.json");
+  writeFileSync(settingsPath, JSON.stringify({ piBetterHarness: {
+    toolOutput: { version: 1, enabled: true }, toolAnimation: { version: 1, enabled: false },
+  } }));
   const handlers = new Map();
-  const pi = { events: events(), on: recordHooks(handlers), registerCommand() {}, appendEntry() {} };
+  const shortcuts = new Map();
+  const legacyEntry = { type: "custom", customType: "pi-better-harness-tool-output", data: { version: 1, enabled: true } };
+  let branch = [legacyEntry];
+  const pi = { events: events(), on: recordHooks(handlers), registerCommand() {}, appendEntry() {},
+    registerShortcut: (key, shortcut) => shortcuts.set(key, shortcut) };
   minimalOutputExtension(pi);
   const registry = createSettingsRegistry(pi);
-  const ctx = { mode: "tui", sessionManager: { getBranch: () => [] }, ui: {
+  const ctx = { mode: "tui", sessionManager: { getBranch: () => branch }, ui: {
     get theme() { return themeModule.theme; }, notify() {}, setStatus() {}, getToolsExpanded: () => false, setToolsExpanded() {},
   } };
   shutdowns.push(() => handlers.get("session_shutdown")());
   await handlers.get("session_start")({}, ctx);
   registry.refresh();
   const output = registry.controls().find(control => control.id === "tool-output");
-  const motion = registry.controls().find(control => control.id === "tool-animation");
-  assert.equal(motion.get(), "Shimmer");
-  await output.change("Minimal", ctx);
+  assert.equal(output.get(), "Full");
+  const toggle = () => shortcuts.get("alt+t").handler(ctx);
   let component;
   let redraws = 0;
   const ui = animationUI(() => [component], () => { redraws++; component?.render(80); });
-  const running = () => {
-    component = new ToolExecutionComponent("bash", `setting-${Date.now()}`, { command: "sleep 10" }, {}, undefined, ui, process.cwd());
-    return component.render(80)[0];
-  };
-  running();
-  redraws = 0;
-  t.mock.timers.tick(80);
-  assert.equal(redraws, 1);
-  await motion.change("Off", ctx);
-  assert.equal(motion.get(), "Off");
-  const staticLine = component.render(80)[0];
-  assert.ok(staticLine.includes(themeModule.theme.fg("accent", "\u2318 Shell")));
-  redraws = 0;
-  t.mock.timers.tick(800);
-  assert.equal(redraws, 0);
-  assert.equal(component.render(80)[0], staticLine);
-  const path = join(settingsRoot, "settings.json");
-  const saved = readFileSync(path, "utf8");
-  const preferences = JSON.parse(saved).piBetterHarness;
-  assert.equal(preferences.toolOutput.enabled, true);
-  assert.equal(preferences.toolAnimation.enabled, false);
-  writeFileSync(path, "{broken");
-  await assert.rejects(motion.change("Shimmer", ctx), SyntaxError);
-  assert.equal(motion.get(), "Off");
-  assert.equal(component.render(80)[0], staticLine);
-  writeFileSync(path, saved);
-  await handlers.get("session_shutdown")();
-  await handlers.get("session_start")({}, ctx);
-  registry.refresh();
-  const restoredMotion = registry.controls().find(control => control.id === "tool-animation");
-  assert.equal(restoredMotion.get(), "Off");
-  running();
-  redraws = 0;
-  t.mock.timers.tick(800);
-  assert.equal(redraws, 0);
-  await restoredMotion.change("Shimmer", ctx);
+  await handlers.get("agent_start")();
+  component = new ToolExecutionComponent("bash", "setting-live", { command: "sleep 10" }, {}, undefined, ui, process.cwd());
+  const piLine = component.render(80)[0];
+  await toggle();
+  assert.equal(output.get(), "Compact");
   component.render(80);
   redraws = 0;
   t.mock.timers.tick(80);
   assert.equal(redraws, 1);
+  await toggle();
+  assert.equal(output.get(), "Full");
+  assert.equal(component.render(80)[0], piLine);
+  redraws = 0;
+  t.mock.timers.tick(800);
+  assert.equal(redraws, 0);
+  await toggle();
+  assert.equal(JSON.parse(readFileSync(settingsPath, "utf8")).piBetterHarness.toolStyle.enabled, true);
+  branch = [];
+  await handlers.get("session_shutdown")();
+  await handlers.get("session_start")({}, ctx);
+  registry.refresh();
+  assert.equal(registry.controls().find(control => control.id === "tool-output").get(), "Compact");
+  branch = [legacyEntry];
+  await handlers.get("session_tree")({}, ctx);
+  assert.equal(output.get(), "Full");
   registry.dispose();
 });
 
@@ -1276,7 +1268,7 @@ test("the command toggles existing rows, persists session preference, and restor
   assert.doesNotMatch(rendered(existing), /RESULT_BODY_SENTINEL/);
   assert.equal(entries.at(-1).data.enabled, true);
   assert.equal(expanded, false);
-  assert.equal(JSON.parse(readFileSync(join(settingsRoot, "settings.json"), "utf8")).piBetterHarness.toolOutput.enabled, true);
+  assert.equal(JSON.parse(readFileSync(join(settingsRoot, "settings.json"), "utf8")).piBetterHarness.toolStyle.enabled, true);
   await handlers.get("session_shutdown")();
   assert.match(rendered(existing), /RESULT_BODY_SENTINEL/);
   entries.length = 0;

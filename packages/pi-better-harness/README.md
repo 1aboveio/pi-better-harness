@@ -183,14 +183,15 @@ need interactive confirmation. Full policy: [pi-better-sandbox](https://github.c
 
 ## Minimal Tool Output
 
-In the interactive TUI, **Tool output** defaults to **Compact**. Choose **Normal** in
-`/harness-settings` for ordinary tool output.
+In the interactive TUI, **Tool output** defaults to **Compact**. In fullscreen Pi,
+click **Compact / Full** beside **Flat / Tree** on the right of the Navigator.
+Press **Alt+T** or use **Tool output** in `/harness-settings` to switch from the keyboard.
 
 Minimal mode folds each tool call into a single-line header, including running
 calls. The tool-specific icon and tool name share a state color: accent while
 running, muted when completed, and error-colored when failed. In fullscreen Pi, a soft highlight travels through the entire visible running tool name and its
 inline command/path details; details stay dim between highlight passes. Scrollback terminals keep static state colors.
-Choose **Tool progress animation** set to **Off** in `/harness-settings` for static running headers.
+
 Running and failed calls retain text labels so state never depends on color or
 motion alone. Tool rows are indented two columns past
 the assistant text padding. Long
@@ -227,7 +228,7 @@ expanding them restores their original package renderers. Goal and Todo widgets
 and the background-work navigator are independent UI surfaces and remain visible.
 
 Changing tool output saves the choice in
-global `settings.json` under `piBetterHarness.toolOutput`, as well as the current
+global `settings.json` under `piBetterHarness.toolStyle`, as well as the current
 session. New sessions inherit it; resumed branches retain their own saved choice.
 This is a version-sensitive internal TUI adapter,
 tested with Pi 0.82.1, 0.99.1, and the bundled Pi 1.0.4 CLI; incompatible APIs
@@ -252,7 +253,7 @@ The navigation stays in place while the selection scrolls. Esc returns from a pa
 | Agents | Delegation, execution mode (auto by default, managed or direct), concurrency, run limits, skills, agent catalog and history |
 | Sandbox | Sandbox activation, permissions, protected paths and diagnostics |
 | Background | Current activity, wait reviews and completion delivery |
-| Display | Pinned panels, tool output and animation |
+| Display | Pinned panels and tool output |
 | Supervision | Supervisor mode, scenarios and recovery commitments |
 | OpenAI Optimization | Responses compaction |
 | Prompts | Recaps, prompt editor and prompt experiments |
@@ -279,10 +280,10 @@ immediately and save under `piBetterHarness.navigator` for future sessions.
 Package controls and detail views remain available in either mode. Standalone
 packages use the same shared navigator and saved preference.
 
-The hub includes **Tool output** and **Tool progress animation** when the bundled renderer
-extension is loaded. Changes apply immediately and save the default for future
-sessions. The animation preference is stored in `piBetterHarness.toolAnimation`;
-normal output and expanded tool details are never animated.
+The hub includes **Tool output** when the bundled renderer extension is loaded.
+**Compact** folds tool output and animates running headers in fullscreen Pi.
+**Full** uses the standard Pi tool display. Existing preferences for normal output
+or disabled animation start in **Full**.
 The hub also owns **Completion delivery**, shared by Subagents and Background
 Tasks. Choose **When idle** (the default) or **During run**. Changes
 apply immediately and autosave to the current session branch, including across

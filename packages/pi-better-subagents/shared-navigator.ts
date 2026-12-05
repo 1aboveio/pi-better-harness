@@ -177,6 +177,7 @@ type NavigatorState = {
   mainListRows?: InternalRow[];
   mainListWidgetInstalled?: boolean;
   mainListRequestRender?: () => void;
+  toolStyle?: { ui: ExtensionContext["ui"]; enabled(): boolean; select(compact: boolean): void };
   mainListSelectedId?: string;
   mainListFocused?: boolean;
   mainListCloseArm?: { id: string; armedAt: number };
@@ -280,6 +281,26 @@ export function applyNavigatorFooter(ui: { setStatus(key: string, value: string 
 
 export function applyCloseConfirmFooter(ui: { setStatus(key: string, value: string | undefined): void }, hint: string | null | undefined): string | null {
   return hint ?? null;
+}
+
+export function registerNavigatorToolStyle(ctx: ExtensionContext, style: { enabled(): boolean; select(compact: boolean): void }) {
+  const s = state();
+  const control = { ...style, ui: ctx.ui };
+  s.toolStyle = control;
+  if (s.uiCtx?.ui === ctx.ui) refreshMainListWidget();
+  return {
+    refresh() { if (activeToolStyle() === control) s.mainListRequestRender?.(); },
+    dispose() {
+      if (s.toolStyle !== control) return;
+      s.toolStyle = undefined;
+      if (s.uiCtx?.ui === ctx.ui) refreshMainListWidget();
+    },
+  };
+}
+
+function activeToolStyle() {
+  const { toolStyle, uiCtx } = state();
+  return toolStyle && toolStyle.ui === uiCtx?.ui ? toolStyle : undefined;
 }
 
 export function ensureBackgroundWorkNavigator(ctx: ExtensionContext, deps: HostDeps, owner?: symbol): void {
@@ -397,7 +418,8 @@ function refreshMainListWidget(): void {
     s.mainListDeadlineScheduler?.schedule(Math.min(MAIN_LIST_REFRESH_MS, nextExpiry === undefined ? Infinity : nextExpiry - now));
   }
   syncMainListSelection(rows);
-  const nextSignature = rows.length ? mainListSignature(rows, {
+  const showList = rows.length > 0 || activeToolStyle() !== undefined;
+  const nextSignature = showList ? mainListSignature(rows, {
     selectedId: s.mainListFocused ? s.mainListSelectedId : undefined,
     focused: s.mainListFocused === true,
     closeHint: closeHintFor(rows.find((row) => row.navigatorId === s.mainListCloseArm?.id)),
@@ -408,7 +430,7 @@ function refreshMainListWidget(): void {
     selectedId: s.mainListFocused ? s.mainListSelectedId : undefined,
     focused: s.mainListFocused === true,
   })] : undefined;
-  if (!rows.length) {
+  if (!showList) {
     if (!s.mainListWidgetInstalled) return;
     try { setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined); } catch { /* ignore */ }
     s.mainListWidgetInstalled = false;
@@ -469,6 +491,7 @@ function highlightPointerTarget(theme: unknown, line: string, width: number): st
 }
 
 const VIEW_TARGET = "navigator-layout";
+const STYLE_TARGET = "navigator-tool-style";
 
 function switchNavigatorView(): boolean {
   try {
@@ -483,7 +506,7 @@ function viewSwitch(width: number, theme?: unknown, hovered = false) {
   const tree = getNavigatorView() === "tree";
   const fg = themeFgFromTheme(theme);
   const label = width >= 18
-    ? fg(tree ? "dim" : "accent", tree ? "Flat" : "[Flat]") + fg("dim", " / ") + fg(tree ? "accent" : "dim", tree ? "[Tree]" : "Tree")
+    ? fg("dim", "≡ ") + fg(tree ? "dim" : "accent", tree ? "Flat" : "[Flat]") + fg("dim", " / ") + fg(tree ? "accent" : "dim", tree ? "[Tree]" : "Tree")
     : fg("accent", tree ? "Tree" : "Flat");
   const size = piVisibleWidth(label);
   const text = hovered ? highlightPointerTarget(theme, label, size) : label;
@@ -495,6 +518,14 @@ function renderViewSwitch(line: string, width: number, theme: unknown, hovered: 
   if (control.start < 0) return line;
   const left = control.start > 1 ? piTruncateToWidth(line, control.start - 1) : "";
   return left + " ".repeat(Math.max(0, control.start - piVisibleWidth(left))) + control.text;
+}
+
+function toolStyleSwitch(width: number, compact: boolean, theme: unknown, hovered: boolean) {
+  const fg = themeFgFromTheme(theme);
+  const label = fg("dim", "⚒ ") + fg(compact ? "accent" : "dim", compact ? "[Compact]" : "Compact")
+    + fg("dim", " / ") + fg(compact ? "dim" : "accent", compact ? "Full" : "[Full]");
+  const size = piVisibleWidth(label);
+  return { start: width - size, text: hovered ? highlightPointerTarget(theme, label, size) : label };
 }
 
 // Fullscreen Pi sends a move only to its destination component. Observe the
@@ -582,39 +613,54 @@ function createMainListWidget(tui: { requestRender?(): void }, theme: unknown, d
   // navigatorId per rendered line, so a pointer row resolves by structure, never by row text.
   let lineOwners: Array<string | undefined> = [];
   let lineWidth = MAIN_LIST_FALLBACK_WIDTH;
+  let layoutWidth = lineWidth;
+  let styleStart: number | undefined;
   const rowAt = (event: WidgetMouseEvent): string | undefined => {
     const width = Number.isFinite(event.width) && event.width > 0 ? Math.floor(event.width) : lineWidth;
     if (!Number.isFinite(event.x) || event.x < 0 || event.x >= width) return undefined;
     if (!Number.isInteger(event.y) || event.y < 0 || event.y >= lineOwners.length) return undefined;
     const id = lineOwners[event.y];
+    if (id === STYLE_TARGET || id === VIEW_TARGET && layoutWidth < lineWidth) {
+      if (styleStart !== undefined && event.x >= styleStart) return STYLE_TARGET;
+    }
     if (id === VIEW_TARGET) {
-      const start = viewSwitch(lineWidth).start;
-      return start >= 0 && event.x >= start && event.x < lineWidth ? id : undefined;
+      const start = viewSwitch(layoutWidth).start;
+      return start >= 0 && event.x >= start && event.x < layoutWidth ? id : undefined;
     }
     return id && state().mainListRows?.some((row) => row.navigatorId === id) ? id : undefined;
   };
-  const pointer = createPointerNavigation(tui, rowAt, target => target === VIEW_TARGET ? switchNavigatorView() : openNavigatorRow(target));
+  const pointer = createPointerNavigation(tui, rowAt, target => {
+    if (target === VIEW_TARGET) return switchNavigatorView();
+    if (target !== STYLE_TARGET) return openNavigatorRow(target);
+    const control = activeToolStyle();
+    if (!control) return false;
+    control.select(!control.enabled());
+    return true;
+  });
   return {
     render(width: number): string[] {
       const rows = state().mainListRows ?? [];
+      const control = activeToolStyle();
+      styleStart = undefined;
       syncMainListSelection(rows);
-      if (!rows.length) {
+      if (!rows.length && !control) {
         state().lastMainListLines = undefined;
         lineOwners = [];
         pointer.reset();
         return [];
       }
-      const layout = buildMainListLayout(rows, renderWidth(width), deps.truncate, themeFgFromTheme(theme), {
+      const layout = rows.length ? buildMainListLayout(rows, renderWidth(width), deps.truncate, themeFgFromTheme(theme), {
         selectedId: state().mainListFocused ? state().mainListSelectedId : undefined,
         focused: state().mainListFocused === true,
-      });
+      }) : { lines: [""], owners: [VIEW_TARGET] };
       const armedRow = rows.find((row) => row.navigatorId === state().mainListCloseArm?.id);
       const hint = closeHintFor(armedRow);
       if (hint) { layout.lines.push(deps.truncate(`   ${hint}`, renderWidth(width))); layout.owners.push(undefined); }
       lineWidth = renderWidth(width);
+      layoutWidth = lineWidth;
       // The leading gap line belongs to the widget too, so its slot stays ownerless.
-      let rawLines = ["", ...layout.lines];
-      lineOwners = [undefined, ...layout.owners];
+      let rawLines = rows.length ? ["", ...layout.lines] : layout.lines;
+      lineOwners = rows.length ? [undefined, ...layout.owners] : layout.owners;
       const budget = Math.max(0, Math.floor(panelLayout.availableRows()));
       if (rawLines.length > budget) {
         const selected = state().mainListFocused ? lineOwners.indexOf(state().mainListSelectedId) : -1;
@@ -630,9 +676,29 @@ function createMainListWidget(tui: { requestRender?(): void }, theme: unknown, d
           lineOwners.push(VIEW_TARGET);
         }
       }
-      const lines = rawLines.map((line, index) => lineOwners[index] === VIEW_TARGET
-        ? renderViewSwitch(line, lineWidth, theme, pointer.hovered === VIEW_TARGET)
-        : pointer.hovered && lineOwners[index] === pointer.hovered ? highlightPointerTarget(theme, line, lineWidth) : line);
+      const style = control && toolStyleSwitch(lineWidth, control.enabled(), theme, pointer.hovered === STYLE_TARGET);
+      const footer = lineOwners.indexOf(VIEW_TARGET);
+      if (style && style.start >= 0 && footer >= 0) {
+        if (style.start >= 21) {
+          styleStart = style.start;
+          layoutWidth = styleStart - 3;
+        } else if (rawLines.length < budget) {
+          rawLines.splice(footer + 1, 0, "");
+          lineOwners.splice(footer + 1, 0, STYLE_TARGET);
+        }
+      }
+      const lines = rawLines.map((line, index) => {
+        const id = lineOwners[index];
+        if (id === VIEW_TARGET) {
+          const layout = renderViewSwitch(line, layoutWidth, theme, pointer.hovered === VIEW_TARGET);
+          return style && layoutWidth < lineWidth ? `${layout}   ${style.text}` : layout;
+        }
+        if (id === STYLE_TARGET && style) {
+          styleStart = style.start;
+          return " ".repeat(style.start) + style.text;
+        }
+        return pointer.hovered && id === pointer.hovered ? highlightPointerTarget(theme, line, lineWidth) : line;
+      });
       state().lastMainListLines = lines;
       return lines;
     },

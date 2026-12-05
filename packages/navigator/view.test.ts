@@ -42,7 +42,7 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
     const move = {type:'move', button:'none', x:99, y, width:100};
     const reads = providerReads;
     assert.deepEqual(mounted.handleMouse(move), {handled:true, render:true});
-    assert.match(render(100)[y]!, /\x1b\[7m\[Flat\] \/ Tree\x1b\[27m$/);
+    assert.match(render(100)[y]!, /\x1b\[7m≡ \[Flat\] \/ Tree\x1b\[27m$/);
     assert.deepEqual(mounted.handleMouse(move), {handled:true, render:false});
     assert.deepEqual(mounted.handleMouse({...move, type:'leave', y:-1}), {handled:true, render:true});
     assert.doesNotMatch(render(100)[y]!, /\x1b\[7m/);
