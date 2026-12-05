@@ -390,9 +390,7 @@ function issues(losses) {
 }
 export class SandboxDiagnostics {
     options;
-    constructor(options) {
-        this.options = options;
-    }
+    constructor(options) { this.options = options; }
     relayKey;
     pending = new Map();
     report(error) { try {

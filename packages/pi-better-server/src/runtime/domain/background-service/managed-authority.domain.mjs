@@ -2,7 +2,7 @@
 import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { readAdmissionStartToken, readProcessStartTokenFresh } from "./process-identity.domain.mjs";
 const ordered = (value) => value === null || typeof value !== 'object' ? value : Array.isArray(value) ? value.map(ordered) : Object.fromEntries(Object.keys(value).sort().map(key => [key, ordered(value[key])]));
 export const backgroundDigest = (value) => createHash('sha256').update(JSON.stringify(ordered(value))).digest('hex');
@@ -23,6 +23,28 @@ export function backgroundParametersDigest(parameters) {
         return value;
     });
     return createHash('sha256').update(wire).digest('hex');
+}
+function isBoundedAbsolutePath(value) {
+    return typeof value === 'string' && Buffer.byteLength(value) <= 4096 && isAbsolute(value) && !/[\u0000-\u001f\u007f]/.test(value);
+}
+export function canonicalSupervisorSessionFile(value) {
+    if (!isBoundedAbsolutePath(value))
+        return;
+    try {
+        const candidate = lstatSync(value);
+        if (!candidate.isFile())
+            return;
+        const canonical = realpathSync(value);
+        if (!isBoundedAbsolutePath(canonical))
+            return;
+        const file = lstatSync(canonical);
+        // Pi can create group-readable transcripts. Confirmation relies on their integrity.
+        const writerIsOwner = process.platform === 'win32' ? isPrivateRuntimePath(canonical, file) :
+            file.uid === process.getuid?.() && !(file.mode & 0o022);
+        if (file.isFile() && candidate.dev === file.dev && candidate.ino === file.ino && writerIsOwner)
+            return canonical;
+    }
+    catch { /* Optional evidence is unavailable. */ }
 }
 export function readBackgroundAuthority(root, instance, authority, requireLive = true) {
     if (!authority || !/^[a-f0-9-]{36}$/.test(authority.id) || !/^[a-f0-9]{64}$/.test(authority.secret))
@@ -46,6 +68,14 @@ export function readBackgroundAuthority(root, instance, authority, requireLive =
         if (start !== record.start)
             throw new Error('background-authority-refused: host identity changed');
         process.kill(record.pid, 0);
+    }
+    if ('supervisorSessionFile' in record) {
+        const file = record.tool === 'watch_delivery' && record.projectTrusted === true && record.owner.kind === 'parent-session'
+            ? canonicalSupervisorSessionFile(record.supervisorSessionFile) : undefined;
+        if (file)
+            record.supervisorSessionFile = file;
+        else
+            delete record.supervisorSessionFile;
     }
     return record;
 }
