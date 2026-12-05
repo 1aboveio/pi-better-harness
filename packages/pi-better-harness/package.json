@@ -34,6 +34,7 @@
       "extensions/recap/index.ts",
       "extensions/supervisor/index.ts",
       "extensions/settings/index.ts",
+      "extensions/runtime-doctor/index.ts",
       "extensions/harness-instructions/index.ts"
     ],
     "image": "https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/pi-better-harness.png",
@@ -50,11 +51,13 @@
   "homepage": "https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-harness#readme",
   "bin": {
     "pi-better-harness": "bin/pi-better-harness.mjs",
+    "pi-better-doctor": "bin/pi-better-doctor.mjs",
     "pi-agent-catalog": "bin/pi-agent-catalog.mjs",
     "pi-remote": "bin/pi-remote.mjs"
   },
   "files": [
     "README.md",
+    "docs/runtime-doctor.md",
     "CHANGELOG.md",
     "bin/*.mjs",
     "lib/*.mjs",

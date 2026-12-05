@@ -63,8 +63,8 @@ export function readOwnBuild(): ServerBuild | undefined {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 }
 
-export function readStagedRuntime(manifestPath: string): StagedRuntime {
-  const runtime = validateStaged(JSON.parse(readFileSync(manifestPath, "utf8")));
+export function readStagedRuntime(manifestPath: string, readJson = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"))): StagedRuntime {
+  const runtime = validateStaged(readJson(manifestPath));
   if (runtime.manifestPath !== manifestPath || dirname(manifestPath) !== runtime.root) throw new Error("Staging: manifest location mismatch");
   return runtime;
 }

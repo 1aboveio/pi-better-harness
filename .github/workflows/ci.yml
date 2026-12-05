@@ -98,6 +98,11 @@ jobs:
         if: ${{ matrix.group == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-server
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-standalone.test.ts
+      - name: Runtime Doctor on POSIX
+        if: ${{ matrix.group == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          npm run build:doctor -w pi-better-server
+          node --import tsx --test packages/pi-better-server/test/runtime-doctor.test.ts
       - name: Prove real socket recipient backpressure recovery
         if: ${{ matrix.group == 'runtime' && !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-server
@@ -248,7 +253,10 @@ jobs:
 
       - name: Managed runtime NTFS directory and state ACLs
         if: env.AFFECTED == 'true'
-        run: node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts
+        run: |
+          npm run build:doctor -w pi-better-server
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts packages/pi-better-server/test/runtime-doctor.test.ts
 
       - name: Refresh shared launch and policy sources
         if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
