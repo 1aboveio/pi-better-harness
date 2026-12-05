@@ -194,11 +194,14 @@ test("packed standalone packages use one pinned socket runtime, including cached
   writeFileSync(join(alternativeSource, "package.json"), JSON.stringify({ name: "incompatible-build-fixture", version: "9.0.0", type: "module" }));
   const alternative = createServerArtifact({ platform: `${process.platform}-${process.arch}` as RuntimePlatform, packageDir: alternativeSource });
   const artifactBase = join(dirname(clients[0]!), "../../artifacts", alternative.build.platform);
-  const archivePath = createRequire(clients[0]!).resolve(`pi-better-server/runtime-artifacts/${alternative.build.platform}.gz`);
-  const originalManifest = readFileSync(`${artifactBase}.json`), originalArchive = readFileSync(archivePath);
+  const archiveDir = join(dirname(createRequire(clients[0]!).resolve("pi-better-server/package.json")), "runtime-artifacts");
+  const headerPath = join(archiveDir, `${alternative.build.platform}.build.gz`);
+  const archivePath = join(archiveDir, `${alternative.build.platform}.gz`);
+  const originalManifest = readFileSync(`${artifactBase}.json`), originalHeader = readFileSync(headerPath);
   const compatibleOwner = inspectDaemonOwner(serverDir);
   try {
     writeFileSync(`${artifactBase}.json`, JSON.stringify({ build: alternative.build, sha256: alternative.sha256 }));
+    rmSync(headerPath);
     writeFileSync(archivePath, alternative.bytes);
     const incompatible = await execute(process.execPath, [clients[0]!], workspace, { ...env, PI_SERVER_DIR: join(evidence, "incompatible-alternate") });
     writeFileSync(join(evidence, "incompatible-status.log"), incompatible.stdout + incompatible.stderr);
@@ -206,7 +209,8 @@ test("packed standalone packages use one pinned socket runtime, including cached
     assert.deepEqual(inspectDaemonOwner(serverDir), compatibleOwner);
     assert.equal(existsSync(join(evidence, "incompatible-alternate")), false);
   } finally {
-    writeFileSync(`${artifactBase}.json`, originalManifest); writeFileSync(archivePath, originalArchive);
+    writeFileSync(`${artifactBase}.json`, originalManifest); writeFileSync(headerPath, originalHeader);
+    rmSync(archivePath, { force: true });
   }
   await stop();
   // R1: durable transport registration survives both clean exit and a crashed cached connection.

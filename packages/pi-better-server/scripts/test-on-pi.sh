@@ -33,7 +33,7 @@ printf '{ "name": "pi-compat", "private": true }\n' > "$PREFIX/package.json"
     "overrides.@earendil-works/pi-telemetry=$PI_VERSION"
   npm install --save-exact --no-audit --no-fund \
     "@earendil-works/pi-coding-agent@$PI_VERSION" "@earendil-works/pi-ai@$PI_VERSION" \
-    tsx@^4.22.3 typescript@^6.0.0 @types/node@^25.0.0
+    tsx@^4.22.3 typescript@^6.0.0 @types/node@^25.0.0 proper-lockfile@^4.1.2
   node <<'NODE'
 const { packages } = require("./package-lock.json");
 const expected = packages["node_modules/@earendil-works/pi-coding-agent"].version;

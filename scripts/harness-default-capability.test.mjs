@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 
 import { NODE_DISTRIBUTIONS } from "../packages/pi-better-server/scripts/private-runtime/format.ts";
-import { createServerArtifact, decodeServerArtifact } from "../packages/pi-better-server/src/startup/artifact.ts";
+import { createServerArtifact, decodeServerArtifact, readPackagedServerArchive } from "../packages/pi-better-server/src/startup/artifact.ts";
 import { componentPackages } from "../packages/pi-better-harness/lib/cli.mjs";
 import {
   selectPackedResult,
@@ -188,8 +188,8 @@ test("the bundled tarball loads the default extensions and shares one verified s
     execFileSync("tar", ["-xzf", join(workDir, server.filename), "--strip-components=1", "-C", serverDir]);
     assert.equal(server.version, packedManifest.dependencies["pi-better-server"]);
     for (const platform of Object.keys(NODE_DISTRIBUTIONS)) {
-      const archive = join(serverDir, "runtime-artifacts", `${platform}.gz`);
-      const bytes = readFileSync(archive);
+      assert.ok(!existsSync(join(serverDir, "runtime-artifacts", `${platform}.gz`)), `duplicated source for ${platform}`);
+      const bytes = readPackagedServerArchive(serverDir, platform);
       if (platform === "linux-x64") {
         const remote = createServerArtifact({ platform, packageDir: serverDir });
         assert.ok(remote.bytes.equals(bytes), "remote setup builds the same artifact from the published server sources");
@@ -200,7 +200,7 @@ test("the bundled tarball loads the default extensions and shares one verified s
         const { build } = decodeServerArtifact({ ...manifest, bytes });
         assert.equal(build.platform, platform);
         assert.equal(build.serverVersion, packedManifest.dependencies["pi-better-server"]);
-        assert.equal(createRequire(join(client, "src/runtime/client.mjs")).resolve(`pi-better-server/runtime-artifacts/${platform}.gz`), realpathSync(archive));
+        assert.equal(createRequire(join(client, "src/runtime/client.mjs")).resolve("pi-better-server/package.json"), realpathSync(join(serverDir, "package.json")));
       }
     }
 
@@ -333,12 +333,12 @@ test("the bundled tarball loads the default extensions and shares one verified s
       const manifests = join(consumers, consumer, "runtime-client/artifacts");
       const archives = join(serverDir, "runtime-artifacts");
       rmSync(join(manifests, "win32-x64.json"));
-      rmSync(join(archives, "win32-x64.gz"));
+      rmSync(join(archives, "win32-x64.build.gz"));
       assert.match(startupError(consumer, "win32"), /invalid managed runtime installation for win32-x64/i);
       checkUnsupportedWindows(consumer);
 
       const manifest = join(manifests, "linux-x64.json");
-      const archive = join(archives, "linux-x64.gz");
+      const archive = join(archives, "linux-x64.build.gz");
       function checkBrokenInstallation(reason) {
         const error = startupError(consumer, "linux");
         assert.match(error, /invalid managed runtime installation for linux-x64/i);
@@ -349,7 +349,7 @@ test("the bundled tarball loads the default extensions and shares one verified s
       checkBrokenInstallation(/linux-x64\.gz/);
       writeFileSync(archive, "damaged archive");
       checkBrokenInstallation(/compressed integrity mismatch/);
-      copyFileSync(join(archives, "linux-arm64.gz"), archive);
+      copyFileSync(join(archives, "linux-arm64.build.gz"), archive);
       copyFileSync(join(manifests, "linux-arm64.json"), manifest);
       checkBrokenInstallation(/targets linux-arm64, expected linux-x64/);
       rmSync(manifest);
