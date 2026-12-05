@@ -99,6 +99,28 @@ test("Windows checks follow their packages, shared sources and generation script
   }
 });
 
+test("Runtime Doctor changes select the existing native and POSIX checks", () => {
+  for (const path of [
+    "packages/pi-better-harness/bin/pi-better-doctor.mjs",
+    "packages/pi-better-harness/lib/runtime-doctor.mjs",
+    "packages/pi-better-harness/test/runtime-doctor-cli.test.ts",
+    "packages/pi-better-server/src/runtime/doctor.ts",
+    "packages/pi-better-server/src/runtime/doctor-probe.ts",
+    "packages/pi-better-server/test/runtime-doctor.test.ts",
+    "packages/pi-better-subagents/execution-mode.ts",
+  ]) {
+    const areas = selectAreas([path]);
+    assert.equal(areas.windows, true, path);
+    assert.equal(areas.resources, true, path);
+  }
+  const extension = selectAreas(["packages/pi-better-harness/extensions/runtime-doctor/index.ts"]);
+  assert.equal(extension.windows, true);
+  assert.equal(extension.extensions, true);
+  assert.equal(selectAreas(["scripts/verify-windows-product.mjs"]).windows, true);
+  assert.equal(selectAreas(["scripts/fixtures/windows-doctor-policy.mjs"]).windows, true);
+  assert.equal(selectAreas(["scripts/fixtures/windows-doctor-policy.installed.mjs"]).windows, true);
+});
+
 test("resource measurements follow their runtime, fixtures and packaging inputs", () => {
   for (const path of [
     "packages/pi-better-server/src/runtime/work-client.mjs",

@@ -1,12 +1,25 @@
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, opendirSync, readdirSync } from "node:fs";
 import { join, win32 } from "node:path";
 import { userInfo } from "node:os";
 import { sidString, userSid, windowsApi, windowsSystemRoot } from "./windows-native.ts";
 
 const trustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 const remediation = "Use a private local NTFS directory. Set PI_SERVER_RUNTIME_ROOT before starting pi for the code cache, PI_SERVER_DIR for a new transport, or PI_CODING_AGENT_DIR for a new agent.";
-function unsafe(path: string, reason: string): never {
-  throw new Error(`permission: unsafe directory or file at ${path}: ${reason}. ${remediation}`);
+export class WindowsDirectoryError extends Error {
+  readonly path: string;
+  readonly reason: string;
+  readonly ace?: { mask: number; flags: number; scope: string };
+  readonly ntstatus?: number;
+  constructor(path: string, reason: string, ace?: WindowsDirectoryError["ace"], ntstatus?: number) {
+    super(`permission: unsafe directory or file at ${path}: ${reason}. ${remediation}`);
+    this.path = path;
+    this.reason = reason;
+    this.ace = ace;
+    this.ntstatus = ntstatus;
+  }
+}
+function unsafe(path: string, reason: string, ace?: WindowsDirectoryError["ace"], ntstatus?: number): never {
+  throw new WindowsDirectoryError(path, reason, ace, ntstatus);
 }
 
 function loadBindings() {
@@ -44,7 +57,8 @@ function checkObject(handle: bigint, path: string, ancestor: boolean, directory:
     const count = os.decode.uint16(acl + 4n), entry = Buffer.alloc(8);
     for (let i = 0; i < count; i++) {
       if (!os.getAce(acl, i, entry)) unsafe(path, "unreadable ACE");
-      const ace = entry.readBigUInt64LE(), type = os.decode.uint8(ace), inheritOnly = os.decode.uint8(ace + 1n) & 8;
+      const ace = entry.readBigUInt64LE(), type = os.decode.uint8(ace), aceFlags = os.decode.uint8(ace + 1n);
+      const inheritOnly = aceFlags & 8;
       if (type === 1) continue; // Ignoring deny ACEs can only narrow the accepted set.
       if (type !== 0) unsafe(path, `unsupported ACE type ${type}`);
       const sid = sidString(ace + 8n);
@@ -54,7 +68,8 @@ function checkObject(handle: bigint, path: string, ancestor: boolean, directory:
       // NTFS permits setting a directory reparse point only while it is empty.
       // The Node loader also searches code ancestors for dependencies and package metadata.
       const allowed = codeAncestor ? 0x1200a9 : ancestor ? 0x1201bf : 0;
-      if ((mask & ~allowed) !== 0) unsafe(path, `untrusted Allow access mask 0x${mask.toString(16)}`);
+      if ((mask & ~allowed) !== 0) unsafe(path, `untrusted Allow access mask 0x${mask.toString(16)}`,
+        { mask, flags: aceFlags, scope: codeAncestor ? "code-ancestor" : ancestor ? "ancestor" : "private-object" });
     }
   } finally { os.free(descriptor.readBigUInt64LE()); }
 }
@@ -97,7 +112,7 @@ function checkPath(path: string, directory: boolean, create: boolean, code = fal
       const access = code && !ancestor ? 0x20086 : 0x20080; // A cache must allow adding files and directories.
       const status = os.openChild(out, access, attributes, Buffer.alloc(16), null, 0, 7, create ? 3 : 1,
         0x00200000 | (ancestor || directory ? 1 : 0x40), null, 0);
-      if (status < 0) unsafe(current, `cannot open verified component (NTSTATUS 0x${(status >>> 0).toString(16)})`);
+      if (status < 0) unsafe(current, `cannot open verified component (NTSTATUS 0x${(status >>> 0).toString(16)})`, undefined, status >>> 0);
       const child = out.readBigUInt64LE();
       handles.push(child);
       checkObject(child, current, ancestor, ancestor || directory, ancestor && codeAncestor(current));
@@ -124,23 +139,40 @@ function checkPath(path: string, directory: boolean, create: boolean, code = fal
 
 export function ensureWindowsDirectory(path: string, create = true) { checkPath(path, true, create); }
 export function verifiedWindowsTemp(path: string): string { return checkPath(path, true, false, false, true); }
-export function ensureWindowsCodeDirectory(path: string) { checkPath(path, true, true, true); }
+export function ensureWindowsCodeDirectory(path: string, create = true) { checkPath(path, true, create, true); }
 export function checkWindowsFile(path: string) { checkPath(path, false, false); }
 
 /** Check the effective NTFS access on a newly created private staging file. */
 export function checkWindowsExecuteAccess(path: string) {
-  const os = api();
+  const os = windowsApi();
   const handle = os.openPipe(win32.toNamespacedPath(path), 0x20 /* FILE_EXECUTE */, 7, null, 3, 0x00200000, null);
-  if (!handle || BigInt.asIntN(64, handle) === -1n) unsafe(path, `cannot open for execution (Win32 ${os.lastError()})`);
+  if (!handle || BigInt.asIntN(64, handle) === -1n) throw new WindowsExecuteAccessError(path, os.lastError());
   os.close(handle);
+}
+
+export class WindowsExecuteAccessError extends WindowsDirectoryError {
+  readonly win32Code: number;
+  constructor(path: string, win32Code: number) {
+    super(path, `cannot open for execution (Win32 ${win32Code})`);
+    this.win32Code = win32Code;
+  }
 }
 
 /** Called on cold admission, inside a verified private directory, before reuse.
  * Check parents before enumeration. An existing child can carry an explicit ACL.
  */
-export function checkWindowsContents(root: string, names: readonly string[] = readdirSync(root)) {
+export function checkWindowsContents(root: string, names?: readonly string[], budget?: () => void) {
   const os = api();
-  for (const name of names) {
+  // Production checks the entire tree. A diagnostic can stop without claiming verification.
+  const directoryHandle = budget && !names ? opendirSync(root) : undefined;
+  try {
+  const children = function* () {
+    if (!directoryHandle) { yield* names ?? readdirSync(root); return; }
+    let entry;
+    while ((entry = directoryHandle.readSync())) yield entry.name;
+  };
+  for (const name of children()) {
+    budget?.();
     const path = join(root, name);
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) continue;
@@ -154,13 +186,12 @@ export function checkWindowsContents(root: string, names: readonly string[] = re
     try { checkObject(handle, path, false, directory); }
     finally { os.close(handle); }
     if (directory) {
-      let children: string[];
-      try { children = readdirSync(path); }
+      try { checkWindowsContents(path, undefined, budget); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
         throw error;
       }
-      checkWindowsContents(path, children);
     }
   }
+  } finally { directoryHandle?.closeSync(); }
 }

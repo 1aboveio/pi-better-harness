@@ -20,10 +20,8 @@ import { isDelegationMode } from "./delegation.domain.mjs";
 import { normalizeSkillExposure } from "./skills.domain.mjs";
 import { validatedTimingMinutes } from "./timing.domain.mjs";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.domain.mjs";
-export const EXECUTION_MODES = ["managed", "direct", "auto"];
-export function isExecutionMode(value) {
-    return EXECUTION_MODES.some(mode => mode === value);
-}
+import { effectiveExecutionMode, executionModeLegacyPath } from "./execution-mode.domain.mjs";
+export { EXECUTION_MODES, isExecutionMode } from "./execution-mode.domain.mjs";
 /** Concurrency cap when config.json sets none. */
 export const DEFAULT_MAX_CONCURRENT = 6;
 export function isConcurrencyCap(value) {
@@ -69,7 +67,7 @@ function parseConfig(parsed) {
 }
 function savedConfig() {
     const user = readHarnessSetting("subagents", configSeams(), configPathForTests ? undefined : {
-        path: join(piAgentDir(), "extensions", "pi-better-subagents-config.json"), parse: parseConfig,
+        path: executionModeLegacyPath(piAgentDir()), parse: parseConfig,
     });
     return user === undefined ? {} : parseConfig(user);
 }
@@ -89,7 +87,7 @@ function bundledConfig() {
 }
 function configIdentity() {
     const paths = [configPath(), bundledConfigPath(),
-        configPathForTests ? undefined : join(piAgentDir(), "extensions", "pi-better-subagents-config.json")];
+        configPathForTests ? undefined : executionModeLegacyPath(piAgentDir())];
     return JSON.stringify(paths.map(path => {
         if (!path)
             return null;
@@ -127,8 +125,7 @@ export function writeDelegationMode(mode, path = configPath()) {
     writeConfigSettings({ delegationMode: mode }, path);
 }
 export function executionMode() {
-    const mode = loadConfig().executionMode;
-    return isExecutionMode(mode) ? mode : "auto";
+    return effectiveExecutionMode(loadConfig().executionMode);
 }
 export function writeExecutionMode(mode) {
     writeConfigSettings({ executionMode: mode }, configPath());

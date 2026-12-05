@@ -21,12 +21,8 @@ import { isDelegationMode, type DelegationMode } from "./delegation.ts";
 import { normalizeSkillExposure } from "./skills.ts";
 import { validatedTimingMinutes, type TimingSettings } from "./timing.ts";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.ts";
-
-export const EXECUTION_MODES = ["managed", "direct", "auto"] as const;
-export type ExecutionMode = typeof EXECUTION_MODES[number];
-export function isExecutionMode(value: unknown): value is ExecutionMode {
-    return EXECUTION_MODES.some(mode => mode === value);
-}
+import { effectiveExecutionMode, executionModeLegacyPath, type ExecutionMode } from "./execution-mode.ts";
+export { EXECUTION_MODES, isExecutionMode, type ExecutionMode } from "./execution-mode.ts";
 
 export interface SubagentConfig extends TimingSettings {
     executionMode?: ExecutionMode;
@@ -147,7 +143,7 @@ function parseConfig(parsed: unknown): SubagentConfig {
 
 function savedConfig(): SubagentConfig {
     const user = readHarnessSetting("subagents", configSeams(), configPathForTests ? undefined : {
-        path: join(piAgentDir(), "extensions", "pi-better-subagents-config.json"), parse: parseConfig,
+        path: executionModeLegacyPath(piAgentDir()), parse: parseConfig,
     });
     return user === undefined ? {} : parseConfig(user);
 }
@@ -168,7 +164,7 @@ function bundledConfig(): SubagentConfig {
 
 function configIdentity(): string {
     const paths = [configPath(), bundledConfigPath(),
-        configPathForTests ? undefined : join(piAgentDir(), "extensions", "pi-better-subagents-config.json")];
+        configPathForTests ? undefined : executionModeLegacyPath(piAgentDir())];
     return JSON.stringify(paths.map(path => {
         if (!path) return null;
         try {
@@ -201,8 +197,7 @@ export function writeDelegationMode(mode: DelegationMode, path = configPath()): 
 }
 
 export function executionMode(): ExecutionMode {
-    const mode = loadConfig().executionMode;
-    return isExecutionMode(mode) ? mode : "auto";
+    return effectiveExecutionMode(loadConfig().executionMode);
 }
 
 export function writeExecutionMode(mode: ExecutionMode): void {

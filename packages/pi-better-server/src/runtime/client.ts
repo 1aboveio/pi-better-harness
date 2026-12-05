@@ -18,7 +18,7 @@ import { socketPathFor } from "./socket.ts";
 export { WorkClient } from "./work-client.mjs";
 
 // End-to-end release support. Building an artifact for a new target does not enable it here.
-const releasedManagedPlatforms: readonly string[] = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"] satisfies RuntimePlatform[];
+export const releasedManagedPlatforms: readonly string[] = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"] satisfies RuntimePlatform[];
 
 type UnavailablePhase = RuntimeCacheUnavailable["phase"] | "runtime-platform" | "runtime-installation";
 class RuntimeStartupUnavailable extends Error {
@@ -115,7 +115,7 @@ export async function ensureRuntimeInBackground({ agentDir, serverDir = process.
 }
 
 /** One bounded LF-JSON exchange; importing this module never loads the Pi SDK. */
-export async function runtimeStatus(socketPath: string, agentDir: string, artifact: ServerArtifact, timeoutMs = 2000): Promise<any> {
+export async function runtimeStatus(socketPath: string, agentDir: string, artifact: Pick<ServerArtifact, "build">, timeoutMs = 2000): Promise<any> {
   return new Promise((resolve, reject) => {
     const socket = connect(socketPath);
     const timer = setTimeout(() => { socket.destroy(); reject(new Error(`runtime-unhealthy: no response at ${socketPath}; inspect the live owner`)); }, timeoutMs);

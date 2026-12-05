@@ -65,6 +65,12 @@ const AREA_PATTERNS = {
     "docs/tests/sandbox-compatibility.smoke.manifest.json",
   ],
   windows: [
+    "packages/pi-better-harness/bin/pi-better-doctor.mjs",
+    "packages/pi-better-harness/lib/runtime-doctor.mjs",
+    "packages/pi-better-harness/extensions/runtime-doctor/**",
+    "packages/pi-better-harness/test/runtime-doctor-cli.test.ts",
+    "packages/pi-better-server/test/runtime-doctor.test.ts",
+    "scripts/fixtures/windows-doctor-policy.*",
     "scripts/fixtures/direct-background-tools.mjs",
     "scripts/fixtures/windows-auto-subagents.mjs",
     "scripts/smoke-direct-subagents.mjs",
@@ -112,6 +118,7 @@ const AREA_PATTERNS = {
     "packages/pi-better-model-router/**",
   ],
   extensions: [
+    "packages/pi-better-harness/extensions/runtime-doctor/**",
     ".github/workflows/sync-codex-model-prompts.yml",
     "packages/pi-better-harness/lib/codex-models/**",
     "packages/pi-better-harness/lib/codex-model-prompt.mjs",
@@ -126,6 +133,12 @@ const AREA_PATTERNS = {
     "packages/pi-better-ssh/**",
   ],
   resources: [
+    "packages/pi-better-harness/test/runtime-doctor-cli.test.ts",
+    "packages/pi-better-harness/bin/pi-better-doctor.mjs",
+    "packages/pi-better-harness/lib/runtime-doctor.mjs",
+    "packages/pi-better-server/src/runtime/doctor*.ts",
+    "packages/pi-better-server/test/runtime-doctor.test.ts",
+    "packages/pi-better-subagents/execution-mode.ts",
     "packages/pi-better-server/src/**",
     "packages/pi-better-server/scripts/**",
     "packages/pi-better-server/test/support/**",
