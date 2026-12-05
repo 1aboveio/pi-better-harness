@@ -68,7 +68,9 @@ const AREA_PATTERNS = {
     "packages/pi-better-harness/bin/pi-better-doctor.mjs",
     "packages/pi-better-harness/lib/runtime-doctor.mjs",
     "packages/pi-better-harness/extensions/runtime-doctor/**",
+    "packages/pi-better-harness/test/runtime-doctor-cli.test.ts",
     "packages/pi-better-server/test/runtime-doctor.test.ts",
+    "scripts/fixtures/windows-doctor-policy.*",
     "scripts/verify-windows-product.mjs",
     "packages/pi-better-harness/extensions/subagents/**",
     "scripts/stage-harness-dependencies.mjs",
@@ -126,6 +128,7 @@ const AREA_PATTERNS = {
     "packages/pi-better-ssh/**",
   ],
   resources: [
+    "packages/pi-better-harness/test/runtime-doctor-cli.test.ts",
     "packages/pi-better-harness/bin/pi-better-doctor.mjs",
     "packages/pi-better-harness/lib/runtime-doctor.mjs",
     "packages/pi-better-server/src/runtime/doctor*.ts",

@@ -8,13 +8,13 @@ import { decodeServerArtifact, decodeServerArchive, readStagedRuntime } from "..
 import { checkDirectory, checkLocalRuntimeRoot, localRuntimeRootCandidates, probeWindowsRuntimeLayout, RuntimeDirectoryError } from "../startup/stage-local.ts";
 import { digest, nodeDistribution, PINNED_NODE_VERSION } from "../../scripts/private-runtime/format.ts";
 import { releasedManagedPlatforms, runtimeStatus } from "./client.ts";
-import { checkWindowsContents, checkWindowsFile, ensureWindowsDirectory, verifiedWindowsTemp, WindowsDirectoryError } from "./windows-directory.ts";
+import { checkWindowsContents, checkWindowsFile, ensureWindowsDirectory, verifiedWindowsTemp, WindowsDirectoryError, WindowsExecuteAccessError } from "./windows-directory.ts";
 import { isPrivateRuntimePath, windowsApi } from "./windows-native.ts";
 import { readRuntimeRegistration, runtimeAgentStateNames, runtimeDurablePath, runtimeTemporaryNames } from "./root.ts";
 import { inspectDaemonOwner, ownerIdentityVerified } from "../daemon-owner.ts";
 import { socketPathFor } from "./socket.ts";
 import type { ServerBuild } from "../startup/managed-types.ts";
-import { observeWindowsPolicy, probePrivateStorage, probeProcess } from "./doctor-probe.ts";
+import { observeWindowsPolicy, probePrivateStorage, probeProcess, type ExecutePolicyCommand } from "./doctor-probe.ts";
 import { observeExecutionMode } from "./domain/subagents/execution-mode.ts";
 import { windowsPiLauncher } from "./domain/subagents/spawn.ts";
 
@@ -23,6 +23,7 @@ type Evidence = Record<string, string | number | boolean | null | readonly strin
 type Check = { id: string; stage: string; status: Status; severity: "info" | "warning" | "error";
   confidence: "observed" | "inferred" | "unavailable" | "not-probed"; reason: string; detail: string; evidence: Evidence; remedy?: string };
 type Options = { harnessManifest: string; agentDir?: string; piManifest?: string; piModule?: string; probe?: boolean; signal?: AbortSignal };
+type Operations = { executePolicyCommand?: ExecutePolicyCommand; runProbeProcess?: typeof probeProcess };
 const windows = process.platform === "win32";
 const mib = 1024 * 1024;
 const codeOf = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
@@ -117,7 +118,7 @@ function footprint(root: string) {
   catch { return { bytes, partial: true }; }
 }
 
-export async function collectDoctorReport(options: Options) {
+export async function collectDoctorReport(options: Options, operations: Operations = {}) {
   const checks: Check[] = [];
   function add(id: string, stage: string, status: Status, reason: string, detail: string, evidence: Evidence = {}, remedy?: string,
     confidence: Check["confidence"] = status === "unknown" ? "unavailable" : status === "not-tested" ? "not-probed" : "observed") {
@@ -312,31 +313,42 @@ export async function collectDoctorReport(options: Options) {
 
   async function probe(id: string, parent: string, file: string, args: string[]) {
     try {
-      const outcome = await probePrivateStorage(parent, (cwd, env) => probeProcess(file, args, cwd, env, options.signal));
+      const run = operations.runProbeProcess ?? probeProcess;
+      const outcome = await probePrivateStorage(parent, (cwd, env) => run(file, args, cwd, env, options.signal));
       add(id, "probe", outcome.reason === "exited-zero" ? "pass" : outcome.reason === "cancelled" ? "not-tested" : "fail",
         outcome.reason, "Ran a bounded launcher check in private disposable storage.");
       if (!outcome.cleanup) add(`${id}.cleanup`, "probe", "warn", "cleanup-incomplete", "The disposable probe directory could not be removed.");
       return outcome.reason;
     } catch { add(id, "probe", "fail", "storage-refused", "Could not safely create disposable probe storage."); }
   }
+  let executionStop: "prior-os-denial" | "prior-execute-access-refusal" | undefined;
   if (options.probe && !options.signal?.aborted) {
     const cache = externalCommand ? undefined : (cachedNode && verifiedCaches.find(candidate => candidate.root === cachedNode?.root)) ?? verifiedCaches.at(0);
     if (cache && windows) {
+      let cleanupFailed = false;
       try {
-        probeWindowsRuntimeLayout(cache.root, join(cache.root, "locks"), join(cache.root, "releases"));
+        probeWindowsRuntimeLayout(cache.root, join(cache.root, "locks"), join(cache.root, "releases"), () => { cleanupFailed = true; });
         add("probe.managed-layout", "probe", "pass", "layout-probe-passed", "The production NTFS write, execute-access and rename checks passed.");
       } catch (error) {
-        const result = directoryProblem(error, cache.root);
-        add("probe.managed-layout", "probe", "fail", result.reason, "The production NTFS layout probe refused this cache.", result.evidence, result.remedy);
+        if (error instanceof WindowsExecuteAccessError) {
+          const denied = [5, 577, 1260, 1314].includes(error.win32Code);
+          executionStop = denied ? "prior-os-denial" : "prior-execute-access-refusal";
+          add("probe.managed-layout", "probe", "fail", denied ? "os-execution-denied" : "execute-access-unverified",
+            "Windows refused to open the disposable probe file for execute access.", { win32Code: error.win32Code }, rootRemedy);
+        } else {
+          const result = directoryProblem(error, cache.root);
+          add("probe.managed-layout", "probe", "fail", result.reason, "The production NTFS layout probe refused this cache.", result.evidence, result.remedy);
+        }
         cachedNode = undefined;
       }
+      if (cleanupFailed) add("probe.managed-layout.cleanup", "probe", "warn", "cleanup-incomplete", "The disposable layout probe directory could not be removed.");
     }
-    let managedDenied = false;
     if (cachedNode && cache && !options.signal?.aborted) {
       observedExecutables.push(cachedNode.node);
-      managedDenied = await probe("probe.managed-node", cache.root, cachedNode.node, ["--version"]) === "os-execution-denied";
-    } else add("probe.managed-node", "probe", "not-tested", "verified-cache-required", "A verified cached executable and layout are required for the Managed process probe.");
-    if (managedDenied) add("probe.direct-launcher", "probe", "not-tested", "prior-os-denial", "Stopped process probes after the operating system refused execution.");
+      if (await probe("probe.managed-node", cache.root, cachedNode.node, ["--version"]) === "os-execution-denied") executionStop = "prior-os-denial";
+    } else add("probe.managed-node", "probe", "not-tested", executionStop ?? "verified-cache-required",
+      executionStop ? "Skipped after Windows refused execute access." : "A verified cached executable and layout are required for the Managed process probe.");
+    if (executionStop) add("probe.direct-launcher", "probe", "not-tested", executionStop, "Stopped process probes after the operating system refused execute access.");
     else if (temp && !options.signal?.aborted) {
       // Use the Direct worker bootstrap only for the known SDK's version command.
       // A PATH wrapper can run arbitrary code, so a different launcher is left untested.
@@ -366,12 +378,15 @@ export async function collectDoctorReport(options: Options) {
       } catch (error) { if (codeOf(error) !== "ENOENT") directParent = undefined; }
       if (sdkBin && directBootstrap && directParent) {
         if (windows && /\.exe$/i.test(sdkBin)) observedExecutables.push(sdkBin);
-        await probe("probe.direct-launcher", directParent, process.execPath, [directBootstrap, sdkBin, "--version"]);
+        if (await probe("probe.direct-launcher", directParent, process.execPath, [directBootstrap, sdkBin, "--version"]) === "os-execution-denied") executionStop = "prior-os-denial";
       } else add("probe.direct-launcher", "probe", "not-tested", "verified-launcher-and-storage-required", "Skipped because the canonical SDK launcher or existing Direct storage could not be verified.");
     } else add("probe.direct-launcher", "probe", "not-tested", "verified-temp-required", "Skipped because temporary storage is unverified or collection was cancelled.");
   } else add("probe", "probe", "not-tested", options.probe ? "cancelled" : "opt-in-required", "Active checks require an explicit --probe.");
-  if (windows) {
-    const policy = await observeWindowsPolicy(observedExecutables, options.signal);
+  if (windows && executionStop) {
+    add("policy.applocker", "execution-policy", "not-tested", executionStop, "Skipped launching the policy reader after an execution refusal.");
+    add("policy.code-integrity", "execution-policy", "not-tested", executionStop, "Skipped launching the policy reader after an execution refusal.");
+  } else if (windows) {
+    const policy = await observeWindowsPolicy(observedExecutables, options.signal, operations.executePolicyCommand);
     for (const [index, name] of ["applocker", "code-integrity"].entries()) {
       const result = policy[index];
       add(`policy.${name}`, "execution-policy", result === "denial" || result === "audit" ? "warn" : "unknown", `policy-${result}`,
@@ -379,7 +394,7 @@ export async function collectDoctorReport(options: Options) {
     }
   } else add("policy", "execution-policy", "unknown", "policy-evidence-unavailable", "Operating-system execution policy was not independently observed.");
   let ownerVerified = false;
-  if (transportSafe && registeredTransport) {
+  if (transportSafe && registeredTransport && !(executionStop && process.platform === "darwin")) {
     try {
       if (!windows) {
         const lock = join(transport, "daemon-owner");
@@ -393,6 +408,8 @@ export async function collectDoctorReport(options: Options) {
       add("managed.owner", "owner", ownerVerified ? "pass" : owner.status === "missing" || owner.status === "dead" ? "warn" : "unknown",
         ownerVerified ? "owner-verified" : `owner-${owner.status}`, "Inspected the registered transport owner without claiming it.");
     } catch { add("managed.owner", "owner", "unknown", "owner-unverified", "The transport owner could not be verified."); }
+  } else if (transportSafe && registeredTransport && executionStop) {
+    add("managed.owner", "owner", "not-tested", executionStop, "Skipped launching the owner reader after an execution refusal.");
   } else add("managed.owner", "owner", "not-tested", "verified-registration-required", "Skipped because the registered transport is absent or unverified.");
   if (ownerVerified && registration && pins.size && !options.signal?.aborted) {
     const distinct = new Map([...pins].map(([name, build]) => [name, build]));

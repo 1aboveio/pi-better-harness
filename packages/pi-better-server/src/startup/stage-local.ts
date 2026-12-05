@@ -51,9 +51,10 @@ export function checkLocalRuntimeRoot(path: string, create = false): string | un
   return root;
 }
 
-export function probeWindowsRuntimeLayout(root: string, locks: string, releases: string) {
+export function probeWindowsRuntimeLayout(root: string, locks: string, releases: string, onCleanupError?: () => void) {
   // Exercise the directory operations used to lock and publish a build.
   let probe = mkdtempSync(join(root, ".probe-"));
+  let failed = false;
   try {
     const file = join(probe, "check.exe");
     writeFileSync(file, "Pi runtime directory probe\n", { flag: "wx" });
@@ -63,7 +64,16 @@ export function probeWindowsRuntimeLayout(root: string, locks: string, releases:
       renameSync(probe, target);
       probe = target;
     }
-  } finally { rmSync(probe, { recursive: true, maxRetries: 3 }); }
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    try { rmSync(probe, { recursive: true, maxRetries: 3 }); }
+    catch (error) {
+      if (!failed) throw error;
+      onCleanupError?.();
+    }
+  }
 }
 
 function prepareRoot(path: string): string {

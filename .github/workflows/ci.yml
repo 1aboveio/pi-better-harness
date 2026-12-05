@@ -102,7 +102,7 @@ jobs:
         if: ${{ matrix.group == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
         run: |
           npm run build:doctor -w pi-better-server
-          node --import tsx --test packages/pi-better-server/test/runtime-doctor.test.ts
+          node --import tsx --test packages/pi-better-server/test/runtime-doctor.test.ts packages/pi-better-harness/test/runtime-doctor-cli.test.ts
       - name: Prove real socket recipient backpressure recovery
         if: ${{ matrix.group == 'runtime' && !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-server
@@ -256,7 +256,7 @@ jobs:
         run: |
           npm run build:doctor -w pi-better-server
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts packages/pi-better-server/test/runtime-doctor.test.ts
+          node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts packages/pi-better-server/test/runtime-doctor.test.ts packages/pi-better-harness/test/runtime-doctor-cli.test.ts
 
       - name: Refresh shared launch and policy sources
         if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
@@ -604,6 +604,9 @@ jobs:
             node_modules/pi-better-subagents/supervisor-client.mjs \
             extensions/recap/summary.ts \
             extensions/settings/index.ts \
+            extensions/runtime-doctor/index.ts \
+            bin/pi-better-doctor.mjs \
+            lib/runtime-doctor.mjs \
             extensions/harness-instructions/index.ts \
             extensions/harness-instructions/AGENTS.md \
             extensions/harness-instructions/modules/communication.md \

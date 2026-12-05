@@ -1,54 +1,15 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { collectDoctorReport, formatDoctorReport } from "../src/runtime/doctor.ts";
 import { probePrivateStorage, probeProcess } from "../src/runtime/doctor-probe.ts";
 import { ensureWindowsDirectory } from "../src/runtime/windows-directory.ts";
+import { windowsApi } from "../src/runtime/windows-native.ts";
 
-const project = fileURLToPath(new URL("../../../", import.meta.url));
-const cli = join(project, "packages/pi-better-harness/bin/pi-better-doctor.mjs");
 const windows = process.platform === "win32";
-
-test("passive Doctor reports saved mode without migrating it, starting workers or sharing private data", () => {
-  const parent = windows ? userInfo().homedir : realpathSync(tmpdir());
-  const root = mkdtempSync(join(parent, "doctor-private-account-"));
-  const secret = "doctor-secret-token-S-1-5-21-12345678-4321";
-  try {
-    const agent = join(root, "hidden-agent"), transport = join(root, "hidden-server");
-    const temp = join(root, "temp");
-    const extensions = join(agent, "extensions");
-    if (windows) { ensureWindowsDirectory(extensions); ensureWindowsDirectory(temp); }
-    else { mkdirSync(extensions, { recursive: true, mode: 0o700 }); mkdirSync(temp, { mode: 0o700 }); }
-    const legacy = join(extensions, "pi-better-subagents-config.json");
-    const config = JSON.stringify({ executionMode: "direct", unrelated: secret });
-    writeFileSync(legacy, config);
-    const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: transport, NODE_DISABLE_COMPILE_CACHE: "1",
-      PI_SERVER_RUNTIME_ROOT: join(root, secret), PI_SUBAGENT_DURABLE_DIR: join(agent, "durable"), OPENAI_API_KEY: secret,
-      TMPDIR: temp, TEMP: temp, TMP: temp };
-    const run = (args: string[]) => {
-      const child = spawnSync(process.execPath, [cli, ...args], { env, timeout: 30000, cwd: project, encoding: "utf8" });
-      assert.equal(child.status, 0, child.stderr);
-      assert.equal(child.stdout.includes(root), false);
-      assert.equal(child.stdout.includes(secret), false);
-      return child.stdout;
-    };
-    const json = run(["--json"]);
-    const report = JSON.parse(json);
-    assert.equal(report.schemaVersion, 1);
-    assert.equal(report.mode, "passive");
-    assert.equal(report.redacted, true);
-    assert.deepEqual(report.checks.find((c: { id: string }) => c.id === "direct.mode")?.evidence, { mode: "direct", source: "legacy-settings" });
-    assert.match(run([]), /mode=direct source=legacy-settings/);
-    assert.equal(readFileSync(legacy, "utf8"), config);
-    assert.deepEqual(readdirSync(agent), ["extensions"]);
-    assert.equal(existsSync(transport), false);
-    assert.equal(existsSync(join(root, secret)), false);
-    assert.deepEqual(readdirSync(temp), []);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
 
 test("probe bounds a real child, handles refusal and cancellation, and cleans its own storage", async () => {
   const root = mkdtempSync(join(windows ? userInfo().homedir : realpathSync(tmpdir()), "doctor-probe-test-"));
@@ -66,5 +27,77 @@ test("probe bounds a real child, handles refusal and cancellation, and cleans it
     assert.deepEqual(await pending, { reason: "cancelled", cleanup: true });
     assert.deepEqual(readdirSync(root), ["keep"]);
     assert.equal(readFileSync(retained, "utf8"), "retained");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Windows layout execute denial survives cleanup and prevents any later launch", { skip: !windows }, async t => {
+  const root = mkdtempSync(join(userInfo().homedir, "doctor-execute-denial-"));
+  const cache = join(root, "cache"), temp = join(root, "temp"), modules = join(root, "node_modules");
+  const harnessManifest = join(root, "package.json");
+  const subagents = join(modules, "pi-better-subagents"), sdk = join(modules, "sdk");
+  const piManifest = join(sdk, "package.json");
+  const previous = { ...process.env };
+  try {
+    for (const path of [join(cache, "locks"), join(cache, "releases"), temp, subagents, sdk]) ensureWindowsDirectory(path);
+    writeFileSync(harnessManifest, JSON.stringify({ name: "pi-better-harness" }));
+    writeFileSync(join(subagents, "package.json"), JSON.stringify({ name: "pi-better-subagents" }));
+    writeFileSync(piManifest, JSON.stringify({ name: "@earendil-works/pi-coding-agent", bin: { pi: "pi.mjs" } }));
+    writeFileSync(join(sdk, "pi.mjs"), "");
+    writeFileSync(join(subagents, "child-runtime.mjs"), "");
+    delete process.env.PI_SERVER_COMMAND;
+    process.env.PI_SERVER_RUNTIME_ROOT = cache;
+    process.env.TEMP = process.env.TMP = temp;
+
+    const options = { harnessManifest, piManifest, agentDir: join(root, "agent"), probe: true };
+    let launchCalls = 0, policyCalls = 0, executeAccessCalls = 0;
+    const operations = {
+      runProbeProcess: async () => { launchCalls++; return "exited-zero"; },
+      executePolicyCommand: async () => { policyCalls++; return { stdout: "no-match no-match" }; },
+    };
+    const control = await collectDoctorReport(options, operations);
+    assert.equal(control.checks.find(check => check.id === "probe.direct-launcher")?.status, "pass");
+    assert.equal(launchCalls, 1);
+    assert.equal(policyCalls, 1);
+
+    const os = windowsApi();
+    const originalOpen = os.openPipe;
+    const open = t.mock.method(os, "openPipe", (...args: Parameters<typeof os.openPipe>) => {
+      if (args[1] === 0x20 && String(args[0]).endsWith("\\check.exe")) {
+        executeAccessCalls++;
+        return -1n;
+      }
+      return originalOpen(...args);
+    });
+    const lastError = t.mock.method(os, "lastError", () => 5);
+    try {
+      const report = await collectDoctorReport(options, operations);
+      const layout = report.checks.find(check => check.id === "probe.managed-layout");
+      assert.equal(layout?.reason, "os-execution-denied");
+      assert.equal(layout.evidence.win32Code, 5);
+      for (const id of ["probe.managed-node", "probe.direct-launcher", "policy.applocker", "policy.code-integrity"]) {
+        const check = report.checks.find(check => check.id === id);
+        assert.equal(check?.status, "not-tested", id);
+        assert.equal(check.reason, "prior-os-denial", id);
+      }
+      assert.equal(report.checks.find(check => check.id === "direct.launcher")?.status, "pass");
+      assert.deepEqual({ executeAccessCalls, launchCalls, policyCalls }, { executeAccessCalls: 1, launchCalls: 1, policyCalls: 1 });
+      assert.deepEqual(readdirSync(cache).sort(), ["locks", "releases"]);
+      assert.deepEqual(readdirSync(temp), []);
+    } finally { open.mock.restore(); lastError.mock.restore(); }
+  } finally {
+    for (const key of ["PI_SERVER_COMMAND", "PI_SERVER_RUNTIME_ROOT", "TEMP", "TMP"]) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Windows Doctor omits unrelated event contents and marks denied log reads unknown", { skip: !windows }, async () => {
+  const { verifyDoctorPolicyEvidence } = await import("../../../scripts/fixtures/windows-doctor-policy.mjs");
+  const root = mkdtempSync(join(userInfo().homedir, "doctor-policy-test-"));
+  try {
+    const harnessManifest = fileURLToPath(new URL("../../pi-better-harness/package.json", import.meta.url));
+    await verifyDoctorPolicyEvidence({ collectDoctorReport, formatDoctorReport }, { harnessManifest, agentDir: join(root, "absent-agent") });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

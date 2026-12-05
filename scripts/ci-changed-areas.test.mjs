@@ -99,6 +99,7 @@ test("Runtime Doctor changes select the existing native and POSIX checks", () =>
   for (const path of [
     "packages/pi-better-harness/bin/pi-better-doctor.mjs",
     "packages/pi-better-harness/lib/runtime-doctor.mjs",
+    "packages/pi-better-harness/test/runtime-doctor-cli.test.ts",
     "packages/pi-better-server/src/runtime/doctor.ts",
     "packages/pi-better-server/src/runtime/doctor-probe.ts",
     "packages/pi-better-server/test/runtime-doctor.test.ts",
@@ -112,6 +113,7 @@ test("Runtime Doctor changes select the existing native and POSIX checks", () =>
   assert.equal(extension.windows, true);
   assert.equal(extension.extensions, true);
   assert.equal(selectAreas(["scripts/verify-windows-product.mjs"]).windows, true);
+  assert.equal(selectAreas(["scripts/fixtures/windows-doctor-policy.mjs"]).windows, true);
 });
 
 test("resource measurements follow their runtime, fixtures and packaging inputs", () => {

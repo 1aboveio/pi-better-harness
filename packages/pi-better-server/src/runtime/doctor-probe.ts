@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ExecFileOptionsWithStringEncoding } from "node:child_process";
 import { lstatSync, mkdtempSync, realpathSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -59,6 +59,7 @@ export async function probePrivateStorage(parent: string, run: (cwd: string, env
 }
 
 const execute = promisify(execFile);
+export type ExecutePolicyCommand = (file: string, args: string[], options: ExecFileOptionsWithStringEncoding) => Promise<{ stdout: string }>;
 const policyScript = String.raw`
 $ErrorActionPreference = 'Stop'
 $targets = ConvertFrom-Json $env:PI_DOCTOR_TARGETS
@@ -88,12 +89,12 @@ foreach ($log in $logs) {
   }
 }`;
 
-export async function observeWindowsPolicy(paths: string[], signal?: AbortSignal) {
+export async function observeWindowsPolicy(paths: string[], signal?: AbortSignal, run: ExecutePolicyCommand = execute) {
   try {
     const root = windowsSystemRoot();
-    const { stdout } = await execute(join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    const { stdout } = await run(join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
       ["-NoProfile", "-NonInteractive", "-Command", policyScript], {
-        cwd: join(root, "System32"), windowsHide: true, timeout: 2000, killSignal: "SIGKILL", maxBuffer: 4096, signal,
+        cwd: join(root, "System32"), windowsHide: true, timeout: 2000, killSignal: "SIGKILL", maxBuffer: 4096, signal, encoding: "utf8",
         env: { SystemRoot: root, PI_DOCTOR_TARGETS: JSON.stringify(paths) },
       });
     const fields = stdout.trim().split(/\s+/);

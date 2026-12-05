@@ -218,6 +218,7 @@ jobs:
               done
               check_pack_file /tmp/package-pack.json bin/pi-remote.mjs
               check_pack_file /tmp/package-pack.json bin/pi-sdk-loader.mjs
+              check_pack_file /tmp/package-pack.json dist/doctor.mjs
               check_pack_file /tmp/package-pack.json src/index.ts
               check_pack_file /tmp/package-pack.json src/cli.ts
               check_pack_file /tmp/package-pack.json src/remote-cli.ts
@@ -254,6 +255,9 @@ jobs:
                 node_modules/pi-better-subagents/supervisor-client.mjs \
                 extensions/recap/summary.ts \
                 extensions/settings/index.ts \
+                extensions/runtime-doctor/index.ts \
+                bin/pi-better-doctor.mjs \
+                lib/runtime-doctor.mjs \
                 extensions/harness-instructions/index.ts \
                 extensions/harness-instructions/AGENTS.md \
                 extensions/harness-instructions/modules/communication.md \
