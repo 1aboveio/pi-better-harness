@@ -16,6 +16,7 @@
 import { SCHEMA_VERSION } from "./types.ts";
 import { StoreError } from "./errors.ts";
 import { columnText, getRow, getRows, run, type StoreContext } from "./sqlite.ts";
+import { SUPERVISOR_REVIEW_DDL } from "./supervisor-review-schema.ts";
 
 // Enforce the handoff even for an older process still using its bundled store.
 // Unknown legacy scopes conservatively conflict with any managed root scope.
@@ -339,6 +340,7 @@ const DDL: readonly string[] = [
     )`,
     RESULT_ADMISSION_FENCE,
     ...PENDING_CLEANUP_DDL,
+    ...SUPERVISOR_REVIEW_DDL,
 ];
 
 const SCHEMA_VERSION_KEY = "schema_version";
@@ -413,12 +415,16 @@ export function ensureSchema(ctx: StoreContext): void {
                 ctx.db.exec(DDL.find((sql) => sql.startsWith("CREATE TABLE assignment_repairs"))!);
             }
             ensureAssignmentCleanupSchema(ctx);
+            for (const statement of SUPERVISOR_REVIEW_DDL) ctx.db.exec(statement);
             run(ctx, "UPDATE schema_meta SET value = ? WHERE key = ?", String(SCHEMA_VERSION), SCHEMA_VERSION_KEY);
         });
         return;
     }
     ensureAdditiveSchema(ctx);
     ensureAssignmentCleanupSchema(ctx);
+    if (!tables.includes("supervisor_reviews")) {
+        ctx.transaction(() => { for (const statement of SUPERVISOR_REVIEW_DDL) ctx.db.exec(statement); });
+    }
 }
 
 function ensureAssignmentCleanupSchema(ctx: StoreContext): void {
