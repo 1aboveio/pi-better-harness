@@ -15,14 +15,15 @@ import { inspectDaemonOwner, ownerIdentityVerified } from "../daemon-owner.ts";
 import { socketPathFor } from "./socket.ts";
 import type { RuntimePlatform, ServerBuild } from "../startup/managed-types.ts";
 import { observeWindowsPolicy, probePrivateStorage, probeProcess, type ExecutePolicyCommand } from "./doctor-probe.ts";
-import { observeExecutionMode } from "./domain/subagents/execution-mode.ts";
+import { readRuntimeModeSnapshot, type RuntimeFailure, type RuntimeModeStatus } from "./domain/subagents/shared-runtime-mode.ts";
 import { windowsPiLauncher } from "./domain/subagents/spawn.ts";
 
 type Status = "pass" | "fail" | "warn" | "unknown" | "not-tested";
 type Evidence = Record<string, string | number | boolean | null | readonly string[]>;
 type Check = { id: string; stage: string; status: Status; severity: "info" | "warning" | "error";
   confidence: "observed" | "inferred" | "unavailable" | "not-probed"; reason: string; detail: string; evidence: Evidence; remedy?: string };
-type Options = { harnessManifest: string; agentDir?: string; piManifest?: string; piModule?: string; probe?: boolean; signal?: AbortSignal };
+type Options = { harnessManifest: string; agentDir?: string; piManifest?: string; piModule?: string; probe?: boolean; signal?: AbortSignal;
+  runtimeModes?: readonly RuntimeModeStatus[] };
 type Operations = { executePolicyCommand?: ExecutePolicyCommand; runProbeProcess?: typeof probeProcess };
 const windows = process.platform === "win32";
 const mib = 1024 * 1024;
@@ -48,6 +49,16 @@ function readBytes(path: string, limit: number) {
   } finally { closeSync(fd); }
 }
 const readJson = (path: string) => JSON.parse(readBytes(path, mib).toString("utf8"));
+
+function launchEvidence(failure: RuntimeFailure): Evidence {
+  const evidence: Evidence = {};
+  if (["infrastructure-unavailable", "policy-refused", "unsafe-trust-boundary", "cancelled", "unsupported-capability", "outcome-unknown"].includes(failure.reason)) {
+    evidence.failureReason = failure.reason;
+  }
+  if (["runtime-cache-root", "runtime-cache-miss", "shared-runtime-state", "launch-receipt"].includes(failure.stage)) evidence.failureStage = failure.stage;
+  if (["not-submitted", "confirmed-not-admitted", "unknown", "partial", "admitted"].includes(failure.admission)) evidence.admission = failure.admission;
+  return evidence;
+}
 
 function packageManifest(request: NodeRequire, name: string, piModule?: string) {
   try { return request.resolve(`${name}/package.json`); }
@@ -288,18 +299,52 @@ export async function collectDoctorReport(options: Options, operations: Operatio
   }
   const subagentsDir = packagePaths.get("pi-better-subagents");
   const piManifest = packagePaths.get("@earendil-works/pi-coding-agent");
+  let modes: ReturnType<typeof readRuntimeModeSnapshot> | undefined;
+  try {
+    modes = readRuntimeModeSnapshot(agentDir, path => {
+      if (windows && lstatSync(path, { throwIfNoEntry: false })) checkWindowsFile(path);
+      return readJson(path);
+    });
+  } catch { /* An unreadable settings document cannot establish the saved modes. */ }
+  for (const [component, label, suffix] of [["subagents", "Subagents", ""], ["backgroundTasks", "Background Tasks", ".background-tasks"]] as const) {
+    const selection = modes?.[component];
+    if (selection) {
+      const { requestedMode, effectiveMode, source: modeSource } = selection;
+      // Keep the v1 Subagents mode and settings-origin fields for existing consumers.
+      const source = modeSource === "default" ? "product-default" : modeSource === "component" && component === "subagents" && modes?.subagentsLegacy
+        ? "legacy-settings" : "harness-settings";
+      add(`direct.mode${suffix}`, "direct", "pass", "mode-resolved", `Saved ${label} execution mode.`,
+        { mode: effectiveMode, source, requestedMode, effectiveMode, modeSource });
+    } else {
+      add(`direct.mode${suffix}`, "direct", "unknown", "settings-unverified", `Could not read the saved ${label} execution mode.`);
+    }
+    const observed = options.runtimeModes?.find(status => status.version === 1 && status.component === component);
+    for (const backend of ["managed", "direct"] as const) {
+      const info = observed?.backends?.[backend];
+      const availability = info?.availability;
+      const id = `execution.${backend}${suffix}`;
+      if (availability?.status === "unavailable") {
+        add(id, backend, "warn", "backend-unavailable", `${label} observed a backend failure.`, launchEvidence(availability.failure));
+      } else if (availability?.status === "available") {
+        add(id, backend, "pass", "backend-observed", `${label} observed a backend launch.`);
+      } else {
+        add(id, backend, "not-tested", "no-backend-observation", `${label} has no observation for this backend.`,
+          typeof info?.supported === "boolean" ? { supported: info.supported } : {});
+      }
+    }
+    if (observed?.backend === "direct" && observed.fallback) {
+      add(`auto.fallback${suffix}`, "direct", "pass", "fallback-observed", `${label} observed an Auto fallback to Direct.`,
+        { backend: "direct", ...launchEvidence(observed.fallback) });
+    } else {
+      add(`auto.fallback${suffix}`, "direct", "unknown", "no-launch-receipt",
+        `Auto requires an eligible Managed failure before submission and verified shared state. Doctor did not observe a ${label} fallback receipt.`);
+    }
+  }
   let directLauncher: string | undefined;
   let directBootstrap: string | undefined;
   if (subagentsDir) {
     const base = dirname(subagentsDir);
     directBootstrap = join(base, "child-runtime.mjs");
-    try {
-      const { mode, source } = observeExecutionMode(agentDir, base, (path: string) => {
-        if (windows && lstatSync(path, { throwIfNoEntry: false })) checkWindowsFile(path);
-        return readJson(path);
-      });
-      add("direct.mode", "direct", "pass", "mode-resolved", "Effective foreground Subagents execution mode.", { mode, source });
-    } catch { add("direct.mode", "direct", "unknown", "settings-unverified", "Could not read execution mode. Unreadable settings cannot establish the active choice."); }
     try {
       if (windows && piManifest) {
         directLauncher = windowsPiLauncher(() => dirname(piManifest));
@@ -310,11 +355,10 @@ export async function collectDoctorReport(options: Options, operations: Operatio
         });
       }
     } catch { /* A missing or malformed launcher is handled below. */ }
-  } else add("direct.mode", "direct", "unknown", "package-required", "The Subagents package is needed to resolve the execution mode.");
+  }
   add("direct.launcher", "direct", directLauncher ? "pass" : "unknown", directLauncher ? "launcher-resolved" : "launcher-unresolved",
     "Foreground worker launcher resolution.", { kind: windows ? "sdk-bin" : "path-pi" }, undefined, directLauncher && !windows ? "inferred" : undefined);
   add("direct.eligibility", "direct", "not-tested", "request-specific", "Direct requires a live foreground. Workflow assignments, continuation and nested delegation require Managed. Model, tool and permission preflight depends on the requested launch.");
-  add("auto.fallback", "direct", "unknown", "no-launch-receipt", "Auto requires an eligible Managed failure before submission and verified shared state. Doctor did not observe a public-tool launch receipt.");
 
   async function probe(id: string, parent: string, file: string, args: string[]) {
     try {

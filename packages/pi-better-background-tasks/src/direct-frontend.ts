@@ -1,4 +1,5 @@
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -10,9 +11,19 @@ import { isTerminalStatus, type BackgroundTaskMeta } from "./types.js";
 import { currentForegroundSandboxPolicy } from "./sandbox.js";
 import { getCallbackBatcher } from "./shared-callback-batcher.js";
 import { formatOwnedProcessCleanup } from "./output.js";
+import type { ResolvedRuntimeMode, RuntimeFailure } from "./shared-runtime-mode.ts";
+import { verifyManagedFallbackState } from "./shared-runtime-fallback-state.ts";
 
 export const DIRECT_LIMIT = "Direct Background Tasks use live-session callbacks. Durable waits, worker continuation and watch_delivery require Managed execution.";
 export const DIRECT_CAPABILITIES = { callbacks: true, durableWaits: false, assignmentContinuation: false };
+
+export class DirectPreflightFailure extends Error {
+  readonly failure: RuntimeFailure;
+  constructor(reason: "unsafe-trust-boundary" | "policy-refused", stage: string, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.failure = { reason, stage, message, admission: "not-submitted" };
+  }
+}
 
 function loadPersistedPolicyReader() {
   const server = createRequire(import.meta.url).resolve("pi-better-server/package.json");
@@ -29,7 +40,8 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
   let closing: Promise<void> | undefined;
   let policyReader: ReturnType<typeof loadPersistedPolicyReader> | undefined;
   const records = new Map<string, BackgroundTaskMeta>();
-  const reasons = new Map<string, string>();
+  const decisions = new Map<string, { runtimeMode: ResolvedRuntimeMode; fallback?: RuntimeFailure }>();
+  const authorize = new AsyncLocalStorage<(() => void) | undefined>();
   const offMeta = onMetaChanged(meta => {
     if (meta && directory && directRegistry.getStore() === directory) records.set(meta.id, meta);
   });
@@ -43,11 +55,14 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
     } });
   }, {
     assert() { if (closed) throw new Error("The Direct Background session is closing"); },
+    prepared() { authorize.getStore()?.(); },
   }, undefined, true);
 
   function privateDirectory(path: string): void {
     const stat = lstatSync(path);
-    if (!stat.isDirectory() || !isPrivateRuntimePath(path, stat)) throw new Error(`Unsafe Direct Background storage at ${path}`);
+    if (!stat.isDirectory() || !isPrivateRuntimePath(path, stat)) {
+      throw new DirectPreflightFailure("unsafe-trust-boundary", "direct-storage", `Unsafe Direct Background storage at ${path}`);
+    }
   }
   function open(context: ExtensionContext): string {
     if (closed) throw new Error("The Direct Background session is closed");
@@ -58,7 +73,9 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
     liveContext = context;
     if (!directory) {
       const configuredRoot = getAgentDir();
-      if (lstatSync(configuredRoot).isSymbolicLink()) throw new Error(`Unsafe Direct Background agent directory alias at ${configuredRoot}`);
+      if (lstatSync(configuredRoot).isSymbolicLink()) {
+        throw new DirectPreflightFailure("unsafe-trust-boundary", "direct-storage", `Unsafe Direct Background agent directory alias at ${configuredRoot}`);
+      }
       const root = realpathSync(configuredRoot);
       // Pi may create its config root with mode 0755. The root must reject
       // other writers, and the directory holding task data must be private.
@@ -66,7 +83,7 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
       if (!stat.isDirectory() || (process.platform === "win32"
         ? !isPrivateRuntimePath(root, stat)
         : stat.uid !== process.getuid?.() || Boolean(stat.mode & 0o022))) {
-        throw new Error(`Unsafe Direct Background agent directory at ${root}`);
+        throw new DirectPreflightFailure("unsafe-trust-boundary", "direct-storage", `Unsafe Direct Background agent directory at ${root}`);
       }
       const storage = join(root, "background-direct");
       try { mkdirSync(storage, { mode: 0o700 }); }
@@ -89,8 +106,15 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
 
   return {
     runtime,
-    async preflight(context: ExtensionContext, signal?: AbortSignal) {
+    async preflight(context: ExtensionContext, signal?: AbortSignal, fallback = false) {
       signal?.throwIfAborted();
+      if (fallback) {
+        try { await verifyManagedFallbackState(getAgentDir(), new URL("../runtime-client/src/runtime/", import.meta.url)); }
+        catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new DirectPreflightFailure("unsafe-trust-boundary", "shared-runtime-state", message, { cause: error });
+        }
+      }
       const { readPermissionSettings } = await (policyReader ??= loadPersistedPolicyReader());
       const mandatory = readPermissionSettings({ agentDir: getAgentDir }).background;
       const captured = currentForegroundSandboxPolicy(pi);
@@ -99,14 +123,17 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
         const expected = (key: string) => key === "shell" ? mandatory[key] !== false : mandatory[key] ?? null;
         const actual = (key: string) => key === "shell" ? permissions?.shell !== false : permissions?.[key as keyof typeof permissions] ?? null;
         if (captured?.state !== "enabled" || !permissions?.enabled || Object.keys(mandatory).some(key => expected(key) !== actual(key))) {
-          throw new Error("Direct Background cannot verify the configured sandbox permissions. Load pi-better-sandbox and refresh the Background tasks profile in /harness-settings sandbox.");
+          throw new DirectPreflightFailure("policy-refused", "direct-sandbox-policy",
+            "Direct Background cannot verify the configured sandbox permissions. Load pi-better-sandbox and refresh the Background tasks profile in /harness-settings sandbox.");
         }
       }
       signal?.throwIfAborted();
       open(context);
     },
     noteParentContext(context: ExtensionContext) { if (!closed) liveContext = context; },
-    run<T>(context: ExtensionContext, work: () => T): T { return directRegistry.run(open(context), work); },
+    run<T>(context: ExtensionContext, work: () => T, check?: () => void): T {
+      return directRegistry.run(open(context), () => authorize.run(check, work));
+    },
     read<T>(work: () => T): T | undefined { return directory && !closed ? directRegistry.run(directory, work) : undefined; },
     owns(id: string) { return !closed && records.has(id); },
     isLocal(id: string) {
@@ -114,8 +141,10 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
       return !closed && !!meta && !meta.ssh && !meta.remote;
     },
     records: () => records.values(),
-    fallbackReason: (id: string) => reasons.get(id),
-    noteFallback(ids: string[], reason: string) { for (const id of ids) reasons.set(id, reason); },
+    decision: (id: string) => decisions.get(id),
+    noteDecision(ids: string[], decision: { runtimeMode: ResolvedRuntimeMode; fallback?: RuntimeFailure }) {
+      for (const id of ids) decisions.set(id, decision);
+    },
     close(context: ExtensionContext) {
       return closing ??= (async () => {
         closed = true;
@@ -158,7 +187,7 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
             try { rmSync(storage, { recursive: true, force: true }); }
             catch (error) { console.error(`Direct Background could not remove ${storage}: ${String(error)}`); }
           }
-        } finally { clearTimeout(timer); records.clear(); reasons.clear(); }
+        } finally { clearTimeout(timer); records.clear(); decisions.clear(); }
       })();
     },
   };

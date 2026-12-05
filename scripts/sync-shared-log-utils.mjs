@@ -105,6 +105,19 @@ for (const target of harnessSettingsTargets) {
   writeFileAtomically(resolve(root, target), `// Generated from packages/harness-settings/index.ts. Do not edit directly.\n${readFileSync(harnessSettingsSource, "utf8")}`);
 }
 
+for (const directory of ["pi-better-subagents", "pi-better-background-tasks/src", "pi-better-harness/extensions"]) {
+  const names = ["runtime-mode", "runtime-mode-settings"];
+  if (directory !== "pi-better-harness/extensions") names.push("runtime-fallback-state");
+  for (const name of names) {
+    const source = `packages/harness-settings/${name}.ts`;
+    const code = readFileSync(resolve(root, source), "utf8")
+      .replace('"./index.ts"', '"./shared-harness-settings.ts"')
+      .replace('"./runtime-mode.ts"', '"./shared-runtime-mode.ts"')
+      .replace('"../pi-better-server/src/runtime/windows-native.ts"', '"./shared-windows-native.mjs"');
+    writeFileAtomically(resolve(root, "packages", directory, `shared-${name}.ts`), `// Generated from ${source}. Do not edit directly.\n${code}`);
+  }
+}
+
 for (const target of sandboxDiagnosticsTargets) {
   const content = readFileSync(sandboxDiagnosticsSource, "utf8")
     .replaceAll('"../harness-settings/index.ts"', '"./shared-harness-settings.ts"')

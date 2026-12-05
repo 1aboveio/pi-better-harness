@@ -11,12 +11,11 @@ import { deliverBackgroundTasksPrompt } from "./prompt.js";
 import { closeBackgroundObservation } from "./work-observation.js";
 import { readBackgroundReviewInterval, saveBackgroundReviewInterval } from "./review-settings.js";
 import { createDirectBackgroundFrontend } from "./direct-frontend.js";
-import { backgroundRoutingPolicy } from "./execution-mode.js";
 
 export default function backgroundTasksExtension(pi: ExtensionAPI): void {
   if (typeof pi.registerCommand === "function") harnessMenu(pi);
   const direct = createDirectBackgroundFrontend(pi);
-  const {host: observedWaits, proxy, ui, directSelected} = createManagedBackgroundFrontend(pi, { policy: backgroundRoutingPolicy, direct });
+  const {host: observedWaits, proxy, ui, directSelected} = createManagedBackgroundFrontend(pi, { direct });
   const navigator = createBackgroundTasksNavigator(undefined, ui, direct);
   initializeNavigatorPanels(pi);
   const intervalLabel = (minutes: number) => `${minutes} minute${minutes === 1 ? "" : "s"}`;

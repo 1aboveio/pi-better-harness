@@ -69,6 +69,14 @@ test("Windows checks follow their packages, shared sources and generation script
     "packages/pi-better-server/src/startup/stage-local.ts",
     "packages/pi-better-server/src/startup/managed-types.ts",
     "packages/pi-better-server/test/windows-runtime-directory.test.ts",
+    "packages/harness-settings/runtime-mode.ts",
+    "packages/harness-settings/runtime-mode-settings.ts",
+    "packages/harness-settings/runtime-fallback-state.ts",
+    "packages/pi-better-harness/extensions/settings/runtime-modes.ts",
+    "scripts/fixtures/direct-background-tools.mjs",
+    "scripts/smoke-direct-subagents.mjs",
+    "scripts/verify-windows-product.mjs",
+    "scripts/verify-windows-runtime-user.ps1",
     "scripts/sync-runtime-domain.mjs",
     "packages/pi-better-server/src/runtime/client.ts",
     "packages/pi-better-server/src/runtime/status-cli.ts",
@@ -107,7 +115,7 @@ test("Runtime Doctor changes select the existing native and POSIX checks", () =>
     "packages/pi-better-server/src/runtime/doctor.ts",
     "packages/pi-better-server/src/runtime/doctor-probe.ts",
     "packages/pi-better-server/test/runtime-doctor.test.ts",
-    "packages/pi-better-subagents/execution-mode.ts",
+    "packages/harness-settings/runtime-mode.ts",
   ]) {
     const areas = selectAreas([path]);
     assert.equal(areas.windows, true, path);

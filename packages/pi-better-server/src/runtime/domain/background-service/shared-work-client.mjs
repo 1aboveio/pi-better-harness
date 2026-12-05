@@ -103,7 +103,7 @@ export class WorkClient {
             .then(async (hello) => { if (typeof socketPath === "string" && hello.capabilities?.includes("runtime-client-retention-v1"))
             await this.request("runtime_register_client", { clientId: `work-${process.pid}` }); return hello; });
     }
-    request(type, params = {}) {
+    request(type, params = {}, { trackLaunchOutcome = false } = {}) {
         if (this.closed)
             return Promise.reject(new Error("runtime-unavailable: disconnected; resync required"));
         if (this.pending.size >= 32)
@@ -114,14 +114,14 @@ export class WorkClient {
         const id = trace?.id ?? `work-${++this.sequence}`;
         return new Promise((resolve, reject) => {
             // The host rechecks the caller's grant between workers and replies after batch admission.
-            const launch = type === "runtime_launch_subagent";
-            const rejectPending = launch ? error => reject(unknownLaunchReceipt(error)) : reject;
+            const subagentLaunch = type === "runtime_launch_subagent";
+            const rejectPending = subagentLaunch || trackLaunchOutcome ? error => reject(unknownLaunchReceipt(error)) : reject;
             const timer = setTimeout(() => {
                 this.pending.delete(id);
                 if (trace)
                     trace.timedOutAt = Date.now();
                 rejectPending(new Error(`runtime-unhealthy: ${type} timed out${trace ? ` (${trace.id})` : ""}`));
-            }, launch ? 120_000 : 5000);
+            }, subagentLaunch ? 120_000 : 5000);
             this.pending.set(id, { resolve: value => {
                     if (trace)
                         trace.receivedAt = Date.now();

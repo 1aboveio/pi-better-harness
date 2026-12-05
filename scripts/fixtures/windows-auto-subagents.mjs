@@ -136,10 +136,15 @@ try {
         if (!baseline) {
             if (jobs.length > 1) assert.deepEqual(receipt.structuredContent, receipt.details);
             assert.equal(receipt.details.requestedExecutionMode, mode);
+            assert.deepEqual(receipt.details.runtimeMode, mode === "auto"
+                ? { requestedMode: "inherit", effectiveMode: "auto", source: "default" }
+                : { requestedMode: "direct", effectiveMode: "direct", source: "component" });
             assert.deepEqual(receipt.details.executionCapabilities, { durableContinuation: false, durableAssignments: false, workerWaits: false, nestedDelegation: false });
             if (mode === "auto") {
-                assert.equal(receipt.details.fallback.phase, phase);
-                assert.equal((receipt.details.fallback.reason.match(new RegExp(cacheRefusal.source, "gi")) ?? []).length, 3);
+                assert.equal(receipt.details.fallback.stage, phase);
+                assert.equal(receipt.details.fallback.reason, "infrastructure-unavailable");
+                assert.equal(receipt.details.fallback.admission, "not-submitted");
+                assert.equal((receipt.details.fallback.message.match(new RegExp(cacheRefusal.source, "gi")) ?? []).length, 3);
             } else assert.equal(receipt.details.fallback, undefined);
         }
         assert.equal(launched.length, jobs.length);

@@ -4,6 +4,7 @@ import registerNativeCompaction, { nativeCompactionSetting } from "../native-com
 import { availableActions, harnessMenu } from "./commands.ts";
 import { chooseHarnessSetting } from "./page.ts";
 import { createSettingsRegistry } from "./registry.ts";
+import { runtimeModeControls } from "./runtime-modes.ts";
 import { changeCallbackSetting, getCallbackSettings, saveCallbackDefault } from "pi-better-background-tasks/src/shared-callback-batcher.ts";
 
 export default function harnessSettingsExtension(pi: ExtensionAPI): void {
@@ -42,7 +43,7 @@ export default function harnessSettingsExtension(pi: ExtensionAPI): void {
           get: readSettings,
           change: mode => changeCallbackSetting(pi, ctx, mode),
           save: () => saveCallbackDefault(readSettings().mode),
-        }, [...controls, nativeCompactionSetting, supervisorMode], [
+        }, [...controls, nativeCompactionSetting, supervisorMode, ...runtimeModeControls()], [
           ...available,
           { id: "supervisor:scenarios", label: "Supervisor scenarios", kind: "page",
             description: "Choose which scenarios run when Supervisor mode is on." },

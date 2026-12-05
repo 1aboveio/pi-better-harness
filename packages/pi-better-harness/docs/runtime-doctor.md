@@ -10,6 +10,8 @@ pi-better-doctor --probe --json
 
 The default report observes the current machine. It checks packaged build pins and archives, the production cache candidates, existing registration, Windows directory security and, where verified, the existing service's local status handshake. It does not start the runtime, stage code, migrate settings, or upload the report. Windows policy evidence comes from at most 32 recent events per channel over five minutes and matches observed executable paths. A difference in event path representation, an inaccessible log, or no matching event leaves policy unknown.
 
+Doctor reads the saved requested and effective execution modes for Subagents and Background Tasks. `modeSource` follows the settings UI and identifies a `component` override, the `global` choice, or the product `default`. The CLI has no live launch receipts. Inside Pi, Doctor can also report backend observations and confirmed Auto fallback from the current session. An untested backend or a missing fallback receipt stays unconfirmed, even when the filesystem and launcher checks pass.
+
 `--probe` and `/harness-doctor --probe` opt into disposable storage checks and restricted process launches. The Managed process check runs a verified cached Node with `--version`. The Direct check uses the worker bootstrap with `--version` only when Doctor can identify and verify the SDK launcher. An OS execution refusal stops later launches, including the Windows policy-log reader. Each process check has a three-second deadline. Ctrl+C at the CLI or Esc in Pi cancels collection. Actual launch preflight depends on the requested tools, model, and permissions. Even two successful launcher probes do not establish that a public launch will succeed.
 
 Treat `missing` as a path component or artifact that was absent. Treatments differ by stage. A fresh cache can be absent before the first Managed launch. An absent package pin or archive calls for checking the matching installed package set. `untrusted-allow` indicates that production refused a grant. `ancestor-up-1` identifies the candidate's immediate parent. Share the category, scope, and mask with IT when asking for an approved private cache. Keep registration and durable state separate from the executable cache.
@@ -24,7 +26,7 @@ Illustrative excerpt:
 Runtime Doctor v1 (passive, redacted)
 Primary blockers: cache.configured-cache
 [fail] cache.configured-cache (untrusted-allow) Production refused an untrusted Allow ACE. object=ancestor-up-1 principal=untrusted-or-unresolved rightsMask=0x1201bf scope=code-ancestor aceFlags=0x10 inherited=true inheritsToFiles=false inheritsToDirectories=false inheritOnly=false
-[pass] direct.mode (mode-resolved) Effective foreground Subagents execution mode. mode=auto source=product-default
+[pass] direct.mode (mode-resolved) Saved Subagents execution mode. mode=auto source=product-default requestedMode=inherit effectiveMode=auto modeSource=default
 [unknown] auto.fallback (no-launch-receipt) Auto can fall back only when Managed fails before submission. Doctor did not observe a public-tool launch receipt.
 ```
 

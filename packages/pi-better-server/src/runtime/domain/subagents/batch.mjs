@@ -20,6 +20,38 @@ export const batchLaunchOutputSchema = {
         status: { type: "string", enum: ["launched", "partial", "not-launched", "clarification-needed"] },
         batchId: { type: "string" },
         batchName: { type: "string" },
+        executionMode: { enum: ["managed", "direct"] },
+        requestedExecutionMode: { enum: ["auto", "managed", "direct"] },
+        executionCapabilities: {
+            type: "object",
+            properties: {
+                durableContinuation: { const: false }, durableAssignments: { const: false },
+                workerWaits: { const: false }, nestedDelegation: { const: false },
+            },
+            required: ["durableContinuation", "durableAssignments", "workerWaits", "nestedDelegation"],
+            additionalProperties: false,
+        },
+        runtimeMode: {
+            type: "object",
+            properties: {
+                requestedMode: { enum: ["inherit", "auto", "managed", "direct"] },
+                effectiveMode: { enum: ["auto", "managed", "direct"] },
+                source: { enum: ["component", "global", "default"] },
+            },
+            required: ["requestedMode", "effectiveMode", "source"],
+            additionalProperties: false,
+        },
+        fallback: {
+            type: "object",
+            properties: {
+                reason: { const: "infrastructure-unavailable" },
+                stage: { type: "string" },
+                message: { type: "string" },
+                admission: { enum: ["not-submitted", "confirmed-not-admitted"] },
+            },
+            required: ["reason", "stage", "message", "admission"],
+            additionalProperties: false,
+        },
         launched: {
             type: "array",
             items: {

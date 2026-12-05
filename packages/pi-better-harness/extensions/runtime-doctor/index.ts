@@ -2,6 +2,7 @@ import { copyToClipboard, getAgentDir, getPackageDir, type ExtensionAPI } from "
 import { Loader, Text } from "@earendil-works/pi-tui";
 import { join } from "node:path";
 import { runDoctor } from "../../lib/runtime-doctor.mjs";
+import { RUNTIME_MODE_STATUS_REQUEST, type RuntimeModeStatus, type RuntimeModeStatusRequest } from "../shared-runtime-mode.ts";
 
 export default function (pi: ExtensionAPI) {
   pi.registerCommand("harness-doctor", {
@@ -12,7 +13,10 @@ export default function (pi: ExtensionAPI) {
       if (flag && flag !== "--probe") { ctx.ui.notify("Usage: /harness-doctor [--probe]", "warning"); return; }
       const collect = async (signal?: AbortSignal) => {
         try {
-          const { text } = await runDoctor({ agentDir: getAgentDir(), piManifest: join(getPackageDir(), "package.json"), probe: flag === "--probe", signal });
+          const runtimeModes: RuntimeModeStatus[] = [];
+          pi.events.emit(RUNTIME_MODE_STATUS_REQUEST, { reply: status => { runtimeModes.push(status); } } satisfies RuntimeModeStatusRequest);
+          const { text } = await runDoctor({ agentDir: getAgentDir(), piManifest: join(getPackageDir(), "package.json"),
+            probe: flag === "--probe", signal, runtimeModes });
           return text as string;
         } catch { return "Runtime Doctor could not load. Reinstall matching Harness and Server packages."; }
       };

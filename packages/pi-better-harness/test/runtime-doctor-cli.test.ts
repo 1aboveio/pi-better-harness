@@ -39,12 +39,31 @@ test("passive Doctor reports saved mode without migrating it, starting workers o
     assert.equal(report.schemaVersion, 1);
     assert.equal(report.mode, "passive");
     assert.equal(report.redacted, true);
-    assert.deepEqual(report.checks.find((c: { id: string }) => c.id === "direct.mode")?.evidence, { mode: "direct", source: "legacy-settings" });
+    const checks = new Map<string, { evidence: unknown; reason: string; status: string }>(report.checks.map((c: { id: string }) => [c.id, c]));
+    assert.deepEqual(checks.get("direct.mode")?.evidence, {
+      mode: "direct", source: "legacy-settings", requestedMode: "direct", effectiveMode: "direct", modeSource: "component",
+    });
+    assert.equal(checks.get("auto.fallback")?.reason, "no-launch-receipt");
+    assert.equal(checks.get("execution.direct")?.status, "not-tested");
     assert.match(run([]), /mode=direct source=legacy-settings/);
     assert.equal(readFileSync(legacy, "utf8"), config);
     assert.deepEqual(readdirSync(agent), ["extensions"]);
     assert.equal(existsSync(transport), false);
     assert.equal(existsSync(join(root, secret)), false);
     assert.deepEqual(readdirSync(temp), []);
+    const settingsPath = join(agent, "settings.json");
+    const settings = JSON.stringify({ piBetterHarness: {
+      runtime: { executionMode: "direct" }, subagents: { executionMode: "auto" }, backgroundTasks: { executionMode: "inherit" },
+    } });
+    writeFileSync(settingsPath, settings);
+    const modern = JSON.parse(run(["--json"]));
+    assert.deepEqual(modern.checks.find((c: { id: string }) => c.id === "direct.mode")?.evidence, {
+      mode: "auto", source: "harness-settings", requestedMode: "auto", effectiveMode: "auto", modeSource: "component",
+    });
+    assert.deepEqual(modern.checks.find((c: { id: string }) => c.id === "direct.mode.background-tasks")?.evidence, {
+      mode: "direct", source: "harness-settings", requestedMode: "inherit", effectiveMode: "direct", modeSource: "global",
+    });
+    assert.equal(readFileSync(settingsPath, "utf8"), settings);
+    assert.deepEqual(readdirSync(agent).sort(), ["extensions", "settings.json"]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

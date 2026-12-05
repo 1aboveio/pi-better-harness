@@ -8,8 +8,38 @@ import { collectDoctorReport, formatDoctorReport } from "../src/runtime/doctor.t
 import { observeWindowsPolicy, probePrivateStorage, probeProcess } from "../src/runtime/doctor-probe.ts";
 import { ensureWindowsDirectory } from "../src/runtime/windows-directory.ts";
 import { windowsApi } from "../src/runtime/windows-native.ts";
+import type { RuntimeModeStatus } from "../src/runtime/domain/subagents/shared-runtime-mode.ts";
 
 const windows = process.platform === "win32";
+
+test("Doctor distinguishes observed fallback, refused Direct preflight and untested backends", async () => {
+  const root = mkdtempSync(join(windows ? userInfo().homedir : realpathSync(tmpdir()), "doctor-modes-test-"));
+  const privateMessage = "private raw error from a runtime launch";
+  const fallback = { reason: "infrastructure-unavailable", stage: "runtime-cache-root", admission: "not-submitted", message: privateMessage } as const;
+  const runtimeModes: RuntimeModeStatus[] = [
+    { version: 1, component: "subagents", requestedMode: "auto", effectiveMode: "auto", source: "component", backend: "direct", fallback,
+      backends: { managed: { supported: true, availability: { status: "unavailable", failure: fallback } },
+        direct: { supported: true, availability: { status: "available" } } } },
+    { version: 1, component: "backgroundTasks", requestedMode: "inherit", effectiveMode: "auto", source: "default",
+      backends: { managed: { supported: true, availability: { status: "untested" } },
+        direct: { supported: true, availability: { status: "unavailable", failure: { ...fallback, reason: "unsafe-trust-boundary", stage: "shared-runtime-state" } } } } },
+  ];
+  try {
+    const harnessManifest = fileURLToPath(new URL("../../pi-better-harness/package.json", import.meta.url));
+    const report = await collectDoctorReport({ harnessManifest, agentDir: join(root, "absent-agent"), runtimeModes });
+    const check = (id: string) => report.checks.find(check => check.id === id);
+    assert.equal(check("auto.fallback")?.reason, "fallback-observed");
+    assert.deepEqual(check("auto.fallback")?.evidence, {
+      backend: "direct", failureReason: "infrastructure-unavailable", failureStage: "runtime-cache-root", admission: "not-submitted",
+    });
+    assert.equal(check("execution.managed.background-tasks")?.status, "not-tested");
+    assert.equal(check("execution.direct.background-tasks")?.evidence.failureReason, "unsafe-trust-boundary");
+    assert.equal(check("auto.fallback.background-tasks")?.reason, "no-launch-receipt");
+    assert.ok(!JSON.stringify(report).includes(privateMessage));
+    assert.ok(!formatDoctorReport(report).includes(privateMessage));
+    assert.deepEqual(readdirSync(root), []);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test("probe bounds a real child, handles refusal and cancellation, and cleans its own storage", async () => {
   const root = mkdtempSync(join(windows ? userInfo().homedir : realpathSync(tmpdir()), "doctor-probe-test-"));

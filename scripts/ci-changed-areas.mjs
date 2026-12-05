@@ -65,6 +65,8 @@ const AREA_PATTERNS = {
     "docs/tests/sandbox-compatibility.smoke.manifest.json",
   ],
   windows: [
+    "packages/harness-settings/runtime-*.ts",
+    "packages/pi-better-harness/extensions/settings/runtime-modes.ts",
     "packages/pi-better-harness/bin/pi-better-doctor.mjs",
     "packages/pi-better-harness/lib/runtime-doctor.mjs",
     "packages/pi-better-harness/extensions/runtime-doctor/**",
@@ -138,7 +140,7 @@ const AREA_PATTERNS = {
     "packages/pi-better-harness/lib/runtime-doctor.mjs",
     "packages/pi-better-server/src/runtime/doctor*.ts",
     "packages/pi-better-server/test/runtime-doctor.test.ts",
-    "packages/pi-better-subagents/execution-mode.ts",
+    "packages/harness-settings/runtime-*.ts",
     "packages/pi-better-server/src/**",
     "packages/pi-better-server/scripts/**",
     "packages/pi-better-server/test/support/**",

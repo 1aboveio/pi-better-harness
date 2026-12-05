@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
 import { catalogSnapshotFromWire, defaultUserRoot } from "./catalog-store.domain.mjs";
 import { catalogHostAuthority } from "./catalog-host-admission.domain.mjs";
+import { managedStartupFailure } from "./shared-runtime-mode.domain.mjs";
 /** Raised only during runtime startup or connection, before application requests. */
 export class ManagedRuntimeUnavailable extends Error {
     phase;
@@ -14,10 +15,9 @@ export class ManagedRuntimeUnavailable extends Error {
 }
 function classifyRuntimeStartupError(error) {
     if (error instanceof Error) {
-        const startup = error;
-        if (startup.code === "MANAGED_STARTUP_UNAVAILABLE" && startup.phase) {
-            throw new ManagedRuntimeUnavailable(startup.phase, error);
-        }
+        const failure = managedStartupFailure(error);
+        if (failure)
+            throw new ManagedRuntimeUnavailable(failure.stage, error);
         // An ENOENT or permission error from startup is not a socket error.
         throw new Error(error.message, { cause: error });
     }

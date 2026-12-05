@@ -11,13 +11,14 @@ export function effectiveSubagentSettings(settings, runningCount, pendingCount) 
         sources: { toolWaitMinutes: "default", stuckMinutes: "default" },
     };
     const revision = createHash("sha256").update(JSON.stringify([
-        settings.executionMode ?? "auto", settings.delegationMode, settings.maxConcurrent, settings.sources.delegationMode, settings.sources.maxConcurrent,
+        settings.executionMode ?? "auto", settings.runtimeMode, settings.delegationMode, settings.maxConcurrent, settings.sources.delegationMode, settings.sources.maxConcurrent,
         timing.toolWaitMinutes, timing.stuckMinutes, timing.sources.toolWaitMinutes, timing.sources.stuckMinutes,
     ])).digest("hex").slice(0, 12);
     const occupiedSlots = runningCount + pendingCount;
     return {
         revision,
         executionMode: settings.executionMode ?? "auto",
+        ...(settings.runtimeMode && { runtimeMode: settings.runtimeMode }),
         delegationMode: settings.delegationMode,
         maxConcurrent: settings.maxConcurrent,
         sources: settings.sources,
@@ -46,7 +47,7 @@ export function formatSubagentSettings(settings) {
         `Subagent settings: revision ${settings.revision}`,
         settings.executionMode === "direct" ? "Execution: direct (live parent only). Continuation, parking and durable assignment outcomes require managed execution."
             : settings.executionMode === "managed" ? "Execution: managed (requires the managed runtime)."
-                : "Execution: auto (managed first, direct if the runtime is unavailable before submission). Direct workers require a live parent.",
+                : "Execution: auto (managed first). Direct fallback requires a pre-submission infrastructure failure and independent Direct authorization. Direct workers require a live parent.",
         `Delegation: ${settings.delegationMode} (${settings.sources.delegationMode})`,
         `Concurrency limit: ${settings.maxConcurrent} (${settings.sources.maxConcurrent})`,
         `Timing alerts: tool wait ${alertMinutes(settings.toolWaitMinutes)} (${settings.timingSources.toolWaitMinutes}); ` +
@@ -92,11 +93,12 @@ export function subagentSettingsTool(Type, read) {
     return {
         name: "subagent_settings",
         label: "Subagent Settings",
-        description: "Inspect effective subagent delegation mode, concurrency limit, tool-wait and no-progress alert times, setting sources, revision, and running/reserved/available slots. Read-only; does not change settings or launch work. The limit is a ceiling, not a target.",
+        description: "Inspect effective subagent execution and delegation modes, concurrency limit, alert times, setting sources, revision, and running/reserved/available slots. The limit is a ceiling, not a target.",
         parameters: Type.Object({}),
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         outputSchema: Type.Object({
             executionMode: Type.String(),
+            runtimeMode: Type.Optional(Type.Object({ requestedMode: Type.String(), effectiveMode: Type.String(), source: Type.String() })),
             revision: Type.String(), delegationMode: Type.String(), maxConcurrent: Type.Number({ minimum: 1, multipleOf: 1 }),
             sources: Type.Object({ delegationMode: Type.String(), maxConcurrent: Type.String() }),
             toolWaitMinutes: Type.Number({ minimum: 0 }), stuckMinutes: Type.Number({ minimum: 0 }),
