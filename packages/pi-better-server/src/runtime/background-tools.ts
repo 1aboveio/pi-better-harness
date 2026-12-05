@@ -161,12 +161,15 @@ export async function createBackgroundTools(root: string, instance: string, drai
                         currentOutcomeId: () => current && currentOutcome(current.record)?.id,
                         captureDeliveryWatch: (operationId: string, owner: Parameters<typeof captureDeliveryWatch>[1]['owner']) => {
                             const record = current?.record;
-                            if (draining() || record?.tool !== 'watch_delivery' || record.projectTrusted !== true) return;
+                            if (draining() || record?.tool !== 'watch_delivery' || record.projectTrusted !== true
+                                || owner.kind !== record.owner.kind || owner.workspace !== record.owner.workspace
+                                || owner.sessionId !== record.owner.sessionId) return;
                             const outcome = currentOutcome(record);
                             if (!outcome) return;
                             try {
                                 return captureDeliveryWatch(root, { operationId, owner, branchIds: record.branchIds, repo: record.params.repo,
-                                    pr: record.params.pr, outcome, outcomeTimestamp: record.supervisorOutcomeAt });
+                                    pr: record.params.pr, outcome, outcomeTimestamp: record.supervisorOutcomeAt,
+                                    supervisorSessionFile: record.supervisorSessionFile });
                             } catch (error) { traceHandoff('delivery-drift-capture-unavailable', { error: String(error).slice(0, 256) }); }
                         },
                         authorizeParentCancellation: ({requester, operation, requestId}: any) => {

@@ -1,17 +1,22 @@
 import { createHash } from "node:crypto";
 import { constants, closeSync, fstatSync, mkdirSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
+import type { SupervisorReviewDraft, SupervisorReviewSource } from "../../../operation-coordinator/src/supervisor-reviews.ts";
 import type { OperationRecord, OwnerIdentity } from "../../../operation-coordinator/src/types.ts";
 import type { SupervisorInspection } from "../../../pi-better-background-tasks/src/supervisor/types.ts";
 import { classifyDeliveryDrift, type DeliveryDriftBinding, type DeliveryQueueObservation } from "./delivery-drift.ts";
 import { deliveryWatchMaxAgeMs, deliveryWatchMaxStdout, deliveryWatchTarget, exactHead, parseDeliveryWatchTerminal, type DeliveryWatchTarget } from "./delivery-watch-terminal.ts";
 import { reviewRevision } from "./supervisor-admission.ts";
+import { isPrivateRuntimePath } from "./windows-native.ts";
+// @ts-expect-error Generated canonical native grant validation.
+import { canonicalSupervisorSessionFile } from "./domain/background-service/managed-authority.domain.mjs";
 // @ts-expect-error Generated canonical private atomic writer.
 import { writeTextAtomic } from "./domain/background/supervisor/store.mjs";
 
 export const deliveryDriftScenario = "delivery-drift";
 const historyLimit = 8;
 const maxHistoryBytes = 96 * 1024;
+const maxEventBytes = 16 * 1024;
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,199}$/;
 type FailedDequeue = Extract<DeliveryQueueObservation, { state: "checks-failed" }>;
 type ReviewOwner = OwnerIdentity & { assignmentId?: string | null };
@@ -25,12 +30,7 @@ interface ReviewSource {
   evidence: { capturedAt: number };
 }
 interface ReviewWriter {
-  recordReview(draft: ReviewSource & {
-    evidence: { revision: string; summary: string; links: readonly string[] };
-    reason: string;
-    originalText: string;
-    verification: string;
-  }): unknown;
+  recordReview(draft: SupervisorReviewDraft): unknown;
 }
 interface Capture {
   version: 1;
@@ -40,6 +40,11 @@ interface Capture {
   outcome: DeliveryDriftBinding["outcome"];
   outcomeAt: number;
   settings: string;
+  supervisorSessionFile?: string;
+}
+interface DeliveryDriftEvent {
+  display: { sessionId: string; branchAnchor: string; eventId: string; at: string };
+  source: SupervisorReviewSource;
 }
 interface History {
   launch: Capture;
@@ -58,11 +63,12 @@ function scopePath(root: string, owner: OwnerIdentity, target: DeliveryWatchTarg
   return join(root, "supervisor-delivery-drift-v1", `${digest([owner.workspace, owner.sessionId, target.repository, target.pullRequest])}.json`);
 }
 
-function readExactFile(path: string, max: number, expectedBytes?: number): string | undefined {
+function readExactFile(path: string, max: number, expectedBytes?: number, privateFile = false): string | undefined {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = fstatSync(fd);
-    if (!info.isFile() || info.size > max || expectedBytes !== undefined && info.size !== expectedBytes) return;
+    if (!info.isFile() || info.size > max || expectedBytes !== undefined && info.size !== expectedBytes
+        || privateFile && !isPrivateRuntimePath(path, info)) return;
     const result = Buffer.alloc(info.size);
     let offset = 0;
     while (offset < result.length) {
@@ -76,7 +82,7 @@ function readExactFile(path: string, max: number, expectedBytes?: number): strin
 
 function readHistory(path: string): History | undefined {
   try {
-    const input = readExactFile(path, maxHistoryBytes);
+    const input = readExactFile(path, maxHistoryBytes, undefined, true);
     if (!input) return;
     const state = JSON.parse(input) as History;
     if (state.launch?.version === 1 && Array.isArray(state.queue) && state.queue.length <= historyLimit) return state;
@@ -87,10 +93,45 @@ function subjectOf(target: DeliveryWatchTarget): string {
   return `${target.repository}#${target.pullRequest}`;
 }
 
+/** Resolve only the native file bound to the review's exact owner and subject. */
+export function deliveryDriftSessionFile(root: string, review: Pick<ReviewSource, "owner" | "scenario" | "subject">): string | undefined {
+  if (review.scenario !== deliveryDriftScenario || review.owner.kind !== "parent-session") return;
+  const [repo, pr] = review.subject.split("#", 2);
+  const target = deliveryWatchTarget(repo, Number(pr));
+  if (!target || subjectOf(target) !== review.subject) return;
+  try {
+    const capture = readHistory(scopePath(root, review.owner, target))?.launch;
+    if (!capture || subjectOf(capture.target) !== review.subject) return;
+    const { owner, supervisorSessionFile } = capture;
+    if (owner.kind !== review.owner.kind || owner.workspace !== review.owner.workspace || owner.sessionId !== review.owner.sessionId
+        || owner.branchId !== review.owner.branchId || (owner.goalId ?? null) !== (review.owner.goalId ?? null)
+        || (owner.assignmentId ?? null) !== (review.owner.assignmentId ?? null) || !supervisorSessionFile) return;
+    if (canonicalSupervisorSessionFile(supervisorSessionFile) === supervisorSessionFile) return supervisorSessionFile;
+  } catch { /* Unreadable evidence cannot supply a path. */ }
+}
+
+function sessionEventPath(root: string, sessionId: string): string {
+  return join(root, "supervisor-delivery-drift-v1", `session-${digest(sessionId)}.json`);
+}
+
+/** Read one observation for this exact session, independent of review history. */
+export function deliveryDriftEvent(root: string, sessionId: string): DeliveryDriftEvent | undefined {
+  if (!idPattern.test(sessionId)) return;
+  try {
+    const input = readExactFile(sessionEventPath(root, sessionId), maxEventBytes, undefined, true);
+    if (!input) return;
+    const event = JSON.parse(input) as DeliveryDriftEvent;
+    if (event.display?.sessionId === sessionId && event.source?.owner?.sessionId === sessionId
+        && event.source.owner.kind === "parent-session" && event.source.scenario === deliveryDriftScenario
+        && event.display.branchAnchor === event.source.owner.branchId && event.display.eventId === event.source.evidence?.revision
+        && event.display.at === new Date(event.source.evidence.capturedAt).toISOString()) return event;
+  } catch { /* Missing or unreadable evidence is unavailable. */ }
+}
+
 /** Invoked only for the fixed watch_delivery tool inside the authenticated Background adapter. */
 export function captureDeliveryWatch(root: string, input: {
   operationId: string; owner: OwnerIdentity; branchIds: readonly string[]; repo: unknown; pr: unknown;
-  outcome: { id: string; doneWhen: readonly string[] }; outcomeTimestamp: unknown;
+  outcome: { id: string; doneWhen: readonly string[] }; outcomeTimestamp: unknown; supervisorSessionFile?: string;
 }, now = Date.now()): Capture | undefined {
   const settings = reviewRevision(root, deliveryDriftScenario);
   const target = deliveryWatchTarget(input.repo, input.pr);
@@ -107,7 +148,8 @@ export function captureDeliveryWatch(root: string, input: {
     && input.branchIds.includes(previous.launch.owner.branchId);
   const launch: Capture = {
     version: 1, operationId: input.operationId, target, outcome: { revision: input.outcome.id, acceptanceCriterion: criterion },
-    outcomeAt, settings, owner: { kind: input.owner.kind, workspace: input.owner.workspace, sessionId: input.owner.sessionId,
+    outcomeAt, settings, supervisorSessionFile: input.supervisorSessionFile,
+    owner: { kind: input.owner.kind, workspace: input.owner.workspace, sessionId: input.owner.sessionId,
       branchId: sameBinding ? previous.launch.owner.branchId : anchor, goalId: null, assignmentId: null },
   };
   mkdirSync(join(root, "supervisor-delivery-drift-v1"), { recursive: true, mode: 0o700 });
@@ -139,12 +181,40 @@ export function consumeDeliveryWatchTerminal(root: string, reviews: ReviewWriter
       boundAt: capture.outcomeAt, startedAt: result.startedAt, endedAt: result.endedAt,
     });
   }
-  if (event) recordObservedDequeue(reviews, history, event);
+  if (event) recordObservedDequeue(root, reviews, history, event);
   else history.queue = [];
   writeTextAtomic(path, JSON.stringify(history));
 }
 
-function recordObservedDequeue(reviews: ReviewWriter, history: History, event: FailedDequeue) {
+function dequeueSummary(attempt: FailedDequeue): string {
+  return [
+    `Admission ${attempt.instanceId}, queued ${new Date(attempt.queuedAtMs).toISOString()}, dequeued ${new Date(attempt.dequeuedAtMs).toISOString()}, observed ${new Date(attempt.observedAtMs).toISOString()}`,
+    `${attempt.url}\nTested ${attempt.finalAttempt.candidateSha} at ${attempt.finalAttempt.candidateUrl}`,
+    `Reported failed jobs: ${attempt.finalAttempt.reportedFailedJobs.map(job => `${job.name} (${job.url})`).join(", ")}`,
+  ].join("\n");
+}
+
+function projectDequeue(root: string, capture: Capture, event: FailedDequeue): void {
+  const { owner, outcome, target } = capture;
+  const { sessionId, branchId } = owner;
+  const subject = subjectOf(target);
+  // The provider admission identifies the exit. Re-observation time is not part of its identity.
+  const eventId = `delivery-dequeue-v1:${digest([owner, subject, outcome.revision, event.candidate.headSha, event.instanceId, event.queuedAtMs])}`;
+  const previous = deliveryDriftEvent(root, sessionId);
+  if (previous && (eventId === previous.display.eventId || event.observedAtMs <= previous.source.evidence.capturedAt)) return;
+  const observation: DeliveryDriftEvent = {
+    display: { sessionId, branchAnchor: branchId, eventId, at: new Date(event.observedAtMs).toISOString() },
+    source: { owner, scenario: deliveryDriftScenario, subject, outcomeRevision: outcome.revision,
+      evidence: { revision: eventId, capturedAt: event.observedAtMs, summary: dequeueSummary(event),
+        links: [event.url, event.finalAttempt.candidateUrl, ...event.finalAttempt.reportedFailedJobs.map(job => job.url)] },
+      reason: "The provider reported a dequeue because the final batch checks failed.",
+    },
+  };
+  const encoded = JSON.stringify(observation);
+  if (Buffer.byteLength(encoded) <= maxEventBytes) writeTextAtomic(sessionEventPath(root, sessionId), encoded);
+}
+
+function recordObservedDequeue(root: string, reviews: ReviewWriter, history: History, event: FailedDequeue) {
   const { owner, outcome, outcomeAt, settings, target } = history.launch;
   const latest = history.queue.at(-1);
   if (latest && event.observedAtMs <= latest.observedAtMs) return;
@@ -152,6 +222,7 @@ function recordObservedDequeue(reviews: ReviewWriter, history: History, event: F
   const duplicate = history.queue.some(attempt => attempt.instanceId === event.instanceId || attempt.queuedAtMs === event.queuedAtMs);
   if (duplicate) return;
   history.queue = [...history.queue, event].slice(-historyLimit);
+  projectDequeue(root, history.launch, event);
   const binding: DeliveryDriftBinding = { owner: { workspace: owner.workspace, sessionId: owner.sessionId, branch: owner.branchId },
     boundAtMs: outcomeAt, outcome, candidate: event.candidate };
   const review = classifyDeliveryDrift({ binding, asOfMs: event.observedAtMs, ciFreshForMs: deliveryWatchMaxAgeMs,
@@ -160,11 +231,7 @@ function recordObservedDequeue(reviews: ReviewWriter, history: History, event: F
   const evidenceRevision = `delivery-drift-v1:${event.candidate.headSha}:${digest([settings, review.notificationKey])}`;
   const links = [...new Set(review.snapshot.dequeues.flatMap(attempt => [attempt.url, attempt.finalAttempt.candidateUrl,
     ...attempt.finalAttempt.reportedFailedJobs.slice(0, 6).map(job => job.url)]))];
-  const summary = review.snapshot.dequeues.map(attempt => [
-    `Admission ${attempt.instanceId}, queued ${new Date(attempt.queuedAtMs).toISOString()}, dequeued ${new Date(attempt.dequeuedAtMs).toISOString()}, observed ${new Date(attempt.observedAtMs).toISOString()}`,
-    `${attempt.url}\nTested ${attempt.finalAttempt.candidateSha} at ${attempt.finalAttempt.candidateUrl}`,
-    `Reported failed jobs: ${attempt.finalAttempt.reportedFailedJobs.map(job => `${job.name} (${job.url})`).join(", ")}`,
-  ].join("\n")).join("\n\n");
+  const summary = review.snapshot.dequeues.map(dequeueSummary).join("\n\n");
   reviews.recordReview({ owner, scenario: deliveryDriftScenario, subject: subjectOf(target), outcomeRevision: outcome.revision,
     evidence: { revision: evidenceRevision, capturedAt: review.snapshot.asOfMs, summary, links },
     reason: review.timingRationale, originalText: review.draftSteering, verification: review.verification });
