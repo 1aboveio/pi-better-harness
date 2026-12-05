@@ -22,7 +22,7 @@ if (registry) {
 } else {
   const packs = resolve(process.argv[2]);
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-  assert.equal(candidates.length, process.argv.includes("--direct-only") ? 3 : 4);
+  assert.equal(candidates.length, 4);
   if (sandboxBaseline || corporate) {
     for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
   }
@@ -85,14 +85,22 @@ function verify(directory, mode = "fresh") {
     cwd: directory, env: launchEnv, stdio: "inherit", windowsHide: true, timeout: 840000,
   });
 }
-function verifyDirect(directory, entry) {
+function verifyDirect(directory, entry, backgroundEntry) {
   for (const path of ["scripts/smoke-direct-subagents.mjs", "packages/pi-better-server/package.json", "packages/pi-better-server/test/support/subagent-offline-model.ts"]) {
     const dest = join(directory, path);
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(fileURLToPath(new URL("../" + path, import.meta.url)), dest);
   }
-  execFileSync(process.execPath, ["--import", "tsx", "scripts/smoke-direct-subagents.mjs", entry], {
+  execFileSync(process.execPath, ["--import", "tsx", "scripts/smoke-direct-subagents.mjs", entry, backgroundEntry], {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 180000,
+  });
+}
+function verifyDirectBackground(directory, entries, autoCache) {
+  const fixture = "direct-background-tools.mjs";
+  copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), join(directory, fixture));
+  execFileSync(process.execPath, [fixture, ...entries], {
+    cwd: directory, env: { ...env, ...(autoCache && { PI_TEST_BACKGROUND_AUTO_CACHE: autoCache }) },
+    stdio: "inherit", windowsHide: true, timeout: 240000,
   });
 }
 function verifyCorporateAuto(directory, entry, subagents, label) {
@@ -121,16 +129,19 @@ function verifyCorporateAuto(directory, entry, subagents, label) {
 function installStandalone(parent) {
   const standalone = join(parent, "standalone");
   mkdirSync(standalone);
-  const standalonePacks = candidates.filter(path => /pi-better-(?:server|subagents)-[^/\\]+\.tgz$/.test(path));
-  assert.equal(standalonePacks.length, 2);
+  const standalonePacks = candidates.filter(path => /pi-better-(?:server|subagents|background-tasks)-[^/\\]+\.tgz$/.test(path));
+  assert.equal(standalonePacks.length, 3);
   npmRun(standalone, ["install", ...standalonePacks, ...sdk]);
   return standalone;
 }
 try {
   npmRun(install, ["install", ...candidates, ...sdk]);
   if (process.argv.includes("--direct-only")) {
-    verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts");
-    verifyDirect(installStandalone(root), "node_modules/pi-better-subagents/index.ts");
+    verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts", "node_modules/pi-better-harness/extensions/background-tasks/index.ts");
+    verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`));
+    const standalone = installStandalone(root);
+    verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts");
+    verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts"]);
   } else {
     if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
     const manifest = join(install, "node_modules/pi-better-harness/package.json");
@@ -152,6 +163,7 @@ try {
       verify(install);
       if (defaultCache) {
         assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache");
+        verifyDirectBackground(install, ["node_modules/pi-better-harness/extensions/background-tasks/index.ts"], defaultCache);
         verify(install, "fallback");
         assert.equal(existsSync(join(approvedCache, "releases")), false);
         verify(install, "switch-cache");
@@ -172,7 +184,11 @@ try {
     if (corporate) {
       verifyCorporateAuto(install, "node_modules/pi-better-harness/extensions/subagents/index.ts",
         dirname(installed.resolve("pi-better-subagents/package.json")), "harness");
-      verifyCorporateAuto(installStandalone(packages), "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-subagents", "standalone");
+      const standalone = installStandalone(packages);
+      verifyCorporateAuto(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-subagents", "standalone");
+      if (!baseline && !sandboxBaseline && defaultCache) {
+        verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts"], defaultCache);
+      }
     }
     if (baseline) console.log("Baseline observation complete");
   }

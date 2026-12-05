@@ -8,12 +8,50 @@ import { readMeta, taskDir, writeMeta } from "./registry.js";
 import { createBackgroundTaskRuntime, resumeRunningTask, resumeScheduledWork, spawnTask, startWatchTask, stopTask, suspendScheduledWork } from "./runtime.js";
 import { actionableFailures, readFailureState } from "./shared-failure-observations.js";
 import { formatLaunch } from "./tools.js";
+import { formatStatus } from "./output.js";
 import type { CommandResult } from "./types.js";
 import { failedResult, FakeRemoteRunner, successfulResult } from "./test-support/fake-remote-runner.js";
 
 const fakePi = {
   sendUserMessage: async () => undefined,
 } as unknown as ExtensionAPI;
+
+describe.skipIf(process.platform === "win32")("Direct POSIX cleanup evidence", () => {
+  it.each(["stop", "timeout"] as const)("reports group scope after %s and never signals after close", async action => {
+    const runtime = createBackgroundTaskRuntime(undefined, undefined, undefined, undefined, true);
+    const unrelated = process.pid;
+    const realKill = process.kill.bind(process);
+    const meta = runtime.spawnTask(fakePi, {
+      shell: false, argv: [process.execPath, "-e", "console.log('diagnostic'); setInterval(() => {}, 1000)"],
+      callback: false, timeout_seconds: action === "timeout" ? 1 : 10,
+    }, process.cwd());
+    const probe = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      // Simulate an inconclusive group probe while the ordinary owned leader
+      // still receives its real stop signal.
+      if (action === "timeout" && pid === -meta.pid! && signal === 0) return true;
+      return realKill(pid, signal);
+    });
+    try {
+      await vi.waitFor(() => expect(readFileSync(meta.logPath, "utf8")).toContain("diagnostic"));
+      const terminal = action === "stop" ? await runtime.stopTask(fakePi, meta.id)
+        : await waitForMeta(meta.id, m => m?.status === "timed_out");
+      expect(terminal?.status).toBe(action === "stop" ? "cancelled" : "timed_out");
+      expect(terminal?.ownedProcessCleanup).toBe(action === "stop" ? "posix-group-gone" : "posix-group-unverified");
+      const receipt = formatStatus(terminal!);
+      expect(receipt).toContain("Whole-tree cleanup is unproven");
+      expect(receipt).toContain(action === "stop" ? "group termination confirmed" : "group termination is unconfirmed");
+      expect(readFileSync(meta.logPath, "utf8")).toContain("diagnostic");
+      expect(probe.mock.calls.filter(([, signal]) => signal === "SIGKILL")).toEqual([[-meta.pid!, "SIGKILL"]]);
+      expect(probe).not.toHaveBeenCalledWith(unrelated, expect.anything());
+      expect(probe).toHaveBeenCalledWith(-meta.pid!, 0);
+    } finally {
+      probe.mockRestore();
+      await runtime.stopTask(fakePi, meta.id);
+      runtime.suspendScheduledWork();
+      rmSync(taskDir(meta.id), { recursive: true, force: true });
+    }
+  });
+});
 
 describe("runtime", () => {
   it.each(["success_when", "failure_when"] as const)("rejects malformed %s paths before starting", (field) => {

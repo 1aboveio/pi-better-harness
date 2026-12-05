@@ -37,10 +37,10 @@ export function backgroundTaskProgressAt(meta) {
         return recorded;
     }
 }
-export function observeBackgroundTaskStall(meta, now = Date.now()) {
+export function observeBackgroundTaskStall(meta, now = Date.now(), refreshProgress = true) {
     return observeStall({
         now,
-        lastProgressAt: backgroundTaskProgressAt(meta),
+        lastProgressAt: refreshProgress ? backgroundTaskProgressAt(meta) : meta.lastProgressAt,
         startedAt: meta.startedAt,
         exempt: meta.status !== "running",
         thresholds: backgroundTaskStallThresholds(),

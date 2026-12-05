@@ -10,6 +10,48 @@ import { createLocalWorkClient } from '../src/runtime/local-client.ts';
 
 const load = (name: string) => import(new URL(`../src/runtime/domain/background-service/${name}.domain.mjs`, import.meta.url).href);
 
+test('mixed public list continues across Direct and indexed Managed rows', { timeout: 10000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'background-mixed-list-'));
+  const previousAgent = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
+  const lease = acquireMutationStore(root);
+  const executor = new WorkQueryExecutor(root, 'mixed-list', { budgetBuffer: lease.budget.buffer,
+    modelOptions: { baseDir: join(root, 'raw'), durableDir: join(root, 'archive'), supervisorDirectory: join(root, 'supervisor'), intervalMs: 60000 } });
+  const [{ createManagedBackgroundFrontend }, { registerTools }, { closeBackgroundObservation }, registry] = await Promise.all([
+    load('managed-frontend'), load('tools'), load('work-observation'), load('registry'),
+  ]);
+  const events = new EventEmitter(), tools = new Map<string, any>();
+  const pi = { events, on() {}, registerTool(tool: any) { tools.set(tool.name, tool); } };
+  events.on('pi-better-runtime:connect', request => request.accept(createLocalWorkClient(executor, root)));
+  const sessionId = 'mixed-list-owner';
+  const ctx = { cwd: root, hasUI: false, sessionManager: { getSessionId: () => sessionId, getBranch: () => [] }, isIdle: () => true };
+  const record = (id: string, startedAt: number, status = 'failed') => ({ id, kind: 'process', status, startedAt,
+    endedAt: startedAt + 1, cwd: root, logPath: registry.logPathFor(id), callback: false, callbackOrigin: { cwd: root, sessionId } });
+  const rows = [record('bg_mixed_recent', 4), record('bg_mixed_older', 2)];
+  const direct = { records: () => [record('bg_direct_mixed', 3), record('bg_direct_mixed_succeeded', 5, 'succeeded')],
+    read: (read: () => unknown) => read() };
+  const { proxy, host } = createManagedBackgroundFrontend(pi, { direct, policy: { mode: () => 'managed' } });
+  registerTools(proxy, undefined, () => {}, { resumeLocal: false });
+  host.start(ctx, false);
+  try {
+    for (const meta of rows) registry.writeMeta(meta);
+    let cursor: string | undefined;
+    for (const [name, id] of [['bg_task_list', rows[0]!.id], ['bg_task', 'bg_direct_mixed'], ['bg_status', rows[1]!.id]]) {
+      const result = await tools.get(name!).execute(name, { action: 'list', status: ['failed'], limit: 1, cursor }, undefined, undefined, ctx);
+      const body = result.content[0].text;
+      assert.deepEqual(body.match(/^bg_\S+/gm), [id]);
+      assert.match(body, /3 background tasks/);
+      cursor = body.match(/\bnextCursor=(\S+)/)?.[1];
+      assert.equal(Boolean(cursor), name !== 'bg_status');
+    }
+  } finally {
+    host.close(); closeBackgroundObservation(pi); await executor.close(); lease.release();
+    for (const meta of rows) registry.removeMeta(meta);
+    if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousAgent;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 for (const legacyCount of [0, 160]) test(`public durable status and list complete with ${legacyCount} retained legacy rows without a native runtime`, { timeout: 10000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'background-public-read-'));
   const { waitForPublicStatus } = await import(new URL('../../pi-better-background-tasks/src/test-support/public-status.ts', import.meta.url).href);

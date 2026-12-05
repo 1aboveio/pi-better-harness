@@ -82,10 +82,10 @@ node src/supervisor/emit-runner.mjs
 ```
 
 to regenerate `generated/*.mjs` after changing the runner or its runtime
-dependencies. The closure covers `runner`, `store`, `types`, `identity`,
-`conditions`, `process` and `process-identity`, imports only `node:` builtins,
-and is checked in so the package works without a build step.
-`supervisor.codegen.test.ts` regenerates it and fails on drift.
+dependencies. The emitted files include local imports and the Windows job
+launcher referenced by `process`. The runner can load them from a plain Node
+installation. `supervisor.test.ts` regenerates the checked-in files and fails on
+drift. Background Tasks prepack and Server runtime generation also run the emitter.
 
 **Packaging (parent-owned):** the package `files` list carries
 `src/supervisor/**/*.mjs` so the closure ships; `npm pack --dry-run` includes

@@ -65,10 +65,12 @@ const AREA_PATTERNS = {
     "docs/tests/sandbox-compatibility.smoke.manifest.json",
   ],
   windows: [
+    "scripts/fixtures/direct-background-tools.mjs",
     "scripts/fixtures/windows-auto-subagents.mjs",
     "scripts/smoke-direct-subagents.mjs",
     "scripts/verify-windows-product.mjs",
     "scripts/verify-windows-runtime-user.ps1",
+    "packages/pi-better-server/test/support/subagent-offline-model.ts",
     "packages/pi-better-harness/extensions/subagents/**",
     "scripts/stage-harness-dependencies.mjs",
     "scripts/sync-runtime-domain.mjs",

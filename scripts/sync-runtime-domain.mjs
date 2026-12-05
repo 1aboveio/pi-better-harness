@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync, writeFileSync, readdirSync, cpSync, existsSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import ts from "typescript";
@@ -22,6 +23,8 @@ const target = join(root, "packages/pi-better-server/src/runtime/domain");
 mkdirSync(target, { recursive: true });
 // The launch adapter is fixed build content, never a client-selected import.
 const subagents = join(target, "subagents");
+const backgroundSource = join(root, "packages/pi-better-background-tasks/src");
+const backgroundService = join(target, "background-service");
 mkdirSync(subagents, { recursive: true });
 function copyLaunchDomain(source, destination) {
   mkdirSync(destination, { recursive: true });
@@ -29,6 +32,7 @@ function copyLaunchDomain(source, destination) {
     const from = join(source, entry.name), to = join(destination, entry.name);
     if ((destination.includes("background-service") || destination.includes("sandbox-policy")) && /\.test\./.test(entry.name)) continue;
     if (entry.isDirectory()) {
+      if (to === join(backgroundService, "supervisor", "generated")) continue;
       if (["roles", "shared-operation-coordinator", "src", "supervisor", "shared-ssh-core", "generated"].includes(entry.name)) copyLaunchDomain(from, to);
       continue;
     }
@@ -62,7 +66,9 @@ const scopeSource = readFileSync(join(subagents,"workspace-scope.ts"),"utf8");
 writeFileSync(join(subagents,"workspace-scope.domain.d.mts"), ts.transpileDeclaration(scopeSource, {
   compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext},
 }).outputText);
-copyLaunchDomain(join(root, "packages/pi-better-background-tasks/src"), join(target, "background-service"));
+copyLaunchDomain(backgroundSource, backgroundService);
+// Build the Server's copy without rewriting the checked-in Background closure.
+execFileSync(process.execPath, [join(backgroundSource, "supervisor/emit-runner.mjs"), join(backgroundService, "supervisor/generated")]);
 copyLaunchDomain(join(root, "packages/pi-better-sandbox"), join(target, "sandbox-policy"));
 const catalog = join(target, "catalog");
 mkdirSync(catalog, { recursive: true });
@@ -79,6 +85,7 @@ for (const name of ["catalog-store", "catalog-schema", "catalog-preferences", "c
 const background = join(target, "background");
 mkdirSync(join(background, "supervisor"), { recursive: true });
 writeFileSync(join(background, "shared-windows-native.mjs"), windowsModule);
+cpSync(join(backgroundSource, "direct-windows-job.mjs"), join(background, "direct-windows-job.mjs"));
 mkdirSync(join(background, "shared-operation-coordinator/src"), { recursive: true });
 for (const name of ["shared-operation-coordinator/src/task-lifetime.ts", "conditions.ts", "registry.ts", "types.ts", "process.ts", "process-identity.ts", "supervisor/store.ts", "supervisor/types.ts", "supervisor/supervisor.ts", "supervisor/identity.ts", "supervisor/invocation.ts"]) {
   const source = readFileSync(join(root, "packages/pi-better-background-tasks/src", name), "utf8");
