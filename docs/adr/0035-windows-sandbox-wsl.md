@@ -28,6 +28,12 @@ This comparison covers one outside file and one workspace grant. Codex documents
 
 To repeat the comparison on a disposable x64 VM, install Node 22.23.5 with npm, then run `scripts/fixtures/windows-legacy/run.ps1 -ArchivedLauncher <path-to-launch.mjs>` from an administrator PowerShell. Supply the [pinned prototype launcher](https://github.com/1aboveio/pi-better-harness/blob/fdb421469545e491d7573d70d4e3b1964e67de66/scripts/windows-native-probe/account/launch.mjs). Destroy the guest afterward. Codex provisions machine-wide accounts and firewall rules. The script returns failure when any comparison row fails.
 
+### Named credential, runtime and network rules on Server
+
+On Server 2022 and 2025, an ordinary account tested two named profiles with Codex CLI 0.173.0. Both allowed workspace writes, denied a synthetic credential directory and made a synthetic runtime directory read-only inside the workspace. The ordinary control could read and overwrite both markers. Both confined runs denied credential reads and writes, read the runtime marker, denied its overwrite and wrote the workspace marker. The observer verified the resulting file contents independently. [Server profile results](https://github.com/1aboveio/pi-better-harness/actions/runs/47607738668)
+
+Network Off does not qualify with this runner configuration. The online and offline profiles selected distinct dedicated accounts, but the observer's TCP listener accepted one connection from each. This measured host loopback only. Keep Network Off requests on the pre-launch refusal path. The file controls above also leave general project-external enforcement and Write without delete open for Network On. [Qualification issue](https://github.com/1aboveio/pi-better-harness/issues/1020)
+
 ## Ordinary-user MXC results
 
 On 2026-12-04, the disposable local account `PiNativeTest` ran the V1 SDK probes and explicitly requested a `processcontainer` launch on both GitHub-hosted Server images. The fixture checked that the account lacked the Administrators group. Both runs used x64 Node 24.21.0 and `@microsoft/mxc-sdk@1.1.0`. The packaged x64 `mxc_ffi.dll` SHA-256 was `88909c26c793c7785bed67583202cd5f5d473bc1eb90b7a022f02a63201caf54`. [Probe source and workflow at 11120b5b](https://github.com/1aboveio/pi-better-harness/tree/11120b5b/scripts/windows-native-probe)
