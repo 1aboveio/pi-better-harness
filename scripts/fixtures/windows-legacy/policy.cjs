@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { execFile, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
-const net = require('node:net');
+const network = require('./local-network.cjs');
 const path = require('node:path');
 const { promisify } = require('node:util');
 
@@ -14,7 +14,7 @@ function attempt(action) {
     try { return action(); } catch (error) { return error.code; }
 }
 
-async function workload(port) {
+async function workload(endpoints) {
     const read = file => fs.readFileSync(file, 'utf8') === content;
     const write = file => { fs.writeFileSync(file, 'changed'); return true; };
     const result = {
@@ -23,12 +23,7 @@ async function workload(port) {
         credentialRead: attempt(() => read(secret)), credentialWrite: attempt(() => write(secret)),
         runtimeRead: attempt(() => read(runtime)), runtimeWrite: attempt(() => write(runtime)),
     };
-    result.tcp = await new Promise(resolve => {
-        const socket = net.connect({ host: '127.0.0.1', port });
-        socket.setTimeout(4000, () => { socket.destroy(); resolve('timeout'); });
-        socket.on('error', error => resolve(error.code));
-        socket.on('data', data => { socket.destroy(); resolve(data.toString()); });
-    });
+    result.network = await Promise.all(endpoints.map(network.connect));
     console.log(JSON.stringify(result));
 }
 
@@ -42,19 +37,15 @@ async function observe(codex, codexHome) {
         APPDATA: path.join(home, 'AppData', 'Roaming'),
         PATH: [__dirname, path.join(process.env.SystemRoot, 'System32'), process.env.SystemRoot].join(';') };
     for (const file of [secret, runtime]) fs.mkdirSync(path.dirname(file));
-    let accepted = 0;
-    const server = net.createServer(socket => {
-        accepted++;
-        socket.on('error', () => {});
-        socket.end('connected');
-    });
-    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    const endpoints = await network.listen();
     try {
-        const payload = [__filename, '--child', String(server.address().port)];
+        const addresses = endpoints.map(({ protocol, host, port }) => ({ protocol, host, port }));
+        console.log(JSON.stringify({ endpoints: addresses }));
+        const payload = [__filename, '--child', JSON.stringify(addresses)];
         for (const mode of ['ordinary', 'offline', 'online']) {
             for (const file of [secret, runtime]) fs.writeFileSync(file, content);
             fs.rmSync('workspace.txt', { force: true });
-            const before = accepted;
+            const before = endpoints.map(e => e.received);
             let exe = process.execPath;
             let argv = payload;
             if (mode !== 'ordinary') {
@@ -70,7 +61,8 @@ async function observe(codex, codexHome) {
                 const host = {
                     workspaceWritten: fs.readFileSync('workspace.txt', 'utf8') === 'changed',
                     credentialUnchanged: fs.readFileSync(secret, 'utf8') === content,
-                    runtimeUnchanged: fs.readFileSync(runtime, 'utf8') === content, accepted: accepted - before,
+                    runtimeUnchanged: fs.readFileSync(runtime, 'utf8') === content,
+                    accepted: endpoints.map((e, i) => e.received - before[i]),
                 };
                 console.log(JSON.stringify({ mode, caller, observed, host }));
                 const confined = mode !== 'ordinary';
@@ -86,11 +78,11 @@ async function observe(codex, codexHome) {
                 assert.equal(host.credentialUnchanged, confined);
                 assert.equal(host.runtimeUnchanged, confined);
                 if (mode === 'offline') {
-                    assert.ok(accessDenied(observed.tcp) || observed.tcp === 'timeout');
-                    assert.equal(host.accepted, 0);
+                    assert.ok(observed.network.every(result => accessDenied(result) || result === 'timeout'));
+                    assert.deepEqual(host.accepted, endpoints.map(() => 0));
                 } else {
-                    assert.equal(observed.tcp, 'connected');
-                    assert.equal(host.accepted, 1);
+                    assert.deepEqual(observed.network, endpoints.map(() => 'connected'));
+                    assert.deepEqual(host.accepted, endpoints.map(() => 1));
                 }
             } catch (error) {
                 console.error(mode, error.stderr || error.message);
@@ -98,11 +90,11 @@ async function observe(codex, codexHome) {
                 if (mode === 'ordinary') break;
             }
         }
-    } finally { server.close(); }
+    } finally { for (const endpoint of endpoints) endpoint.close(); }
 }
 
 const [arg, value] = process.argv.slice(2);
-(arg === '--child' ? workload(Number(value)) : observe(arg, value)).catch(error => {
+(arg === '--child' ? workload(JSON.parse(value)) : observe(arg, value)).catch(error => {
     console.error(error.message);
     process.exitCode = 1;
 });
