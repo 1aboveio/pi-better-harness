@@ -1,4 +1,5 @@
 import { register } from "tsx/esm/api";
+import { join } from "node:path";
 
 register();
 const { createCatalogHostAdapter } = await import("pi-better-subagents/catalog-host-admission.ts");
@@ -6,7 +7,9 @@ const { openSharedCatalog } = await import("pi-better-subagents/shared-catalog.t
 const { inspectCatalog } = await import("pi-better-subagents/catalog-resolver.ts");
 
 const { catalogModelChoices } = await import("pi-better-subagents/catalog-editor.ts");
-const { EFFORT_LEVELS } = await import("pi-better-subagents/catalog-schema.ts");
+const { EFFORT_LEVELS, serializeDefinition } = await import("pi-better-subagents/catalog-schema.ts");
+const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
+const supervisorId = "role.supervisor";
 
 async function withPersonalCatalog(dir, run) {
   const host = createCatalogHostAdapter();
@@ -36,6 +39,45 @@ function modelChoices(ctx) {
   }).values;
 }
 
+async function supervisorModels(dir) {
+  const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: join(dir, "models.json"),
+    allowModelNetwork: false });
+  const available = runtime.getAvailableSnapshot().map(model => model.provider + "/" + model.id);
+  return catalogModelChoices({ scoped: [], available }).values;
+}
+
+export async function supervisorCatalog(dir) {
+  return withPersonalCatalog(dir, async catalog => {
+    const snapshot = await catalog.get();
+    const row = { ...inspectCatalog(snapshot, supervisorId), preferenceSources:snapshot.preferenceSources?.[supervisorId] };
+    const models = await supervisorModels(dir);
+    return { row, editor: { revision: snapshot.revision, efforts: EFFORT_LEVELS, models },
+      modelAvailable: row.launchable && models.includes(row.fields?.model?.value) };
+  });
+}
+
+export async function saveSupervisorDefaults(dir, {op, revision, preferences, instructions}) {
+  if (op === "instructions") {
+    if (typeof instructions !== "string" || !instructions.trim() || Buffer.byteLength(instructions) > 64 * 1024)
+      throw Error("Enter Supervisor instructions between 1 and 65,536 bytes.");
+    return withPersonalCatalog(dir, async catalog => {
+      const snapshot = await catalog.get();
+      if (snapshot.revision !== revision) throw Error("Catalog changed. Refresh before editing Supervisor instructions.");
+      const entry = snapshot.roles.get(supervisorId);
+      if (!entry?.schemaLaunchable || entry.definition?.kind !== "role") throw Error("Supervisor role unavailable.");
+      const serialized = serializeDefinition({...entry.definition, body:instructions});
+      if (!serialized.ok) throw Error(serialized.diagnostics.map(d => d.message).join(" "));
+      return applyEdit(catalog, {action:"definition", catalogId:supervisorId, expectedRevision:revision,
+        scope:"user", replace:entry.scope === "user", markdown:serialized.markdown});
+    });
+  }
+  if (op === "preferences") {
+    const models = Object.hasOwn(preferences ?? {}, "model") && preferences.model !== null ? await supervisorModels(dir) : [];
+    validatePreferences(preferences, models);
+  } else if (op !== "reset-runtime" && op !== "reset-definition") throw Error("Unknown Supervisor catalog action.");
+  return editPersonalCatalog(dir, {action:op, catalogId:supervisorId, expectedRevision:revision, preferences});
+}
+
 export async function personalCatalogEditor(dir, ctx) {
   try {
     return await withPersonalCatalog(dir, async catalog => {
@@ -50,16 +92,26 @@ export async function personalCatalogEditor(dir, ctx) {
   }
 }
 
-export function savePersonalDefaults(dir, ctx, {id, revision, preferences}) {
+function validatePreferences(preferences, models) {
   if (!preferences || typeof preferences !== "object" || Array.isArray(preferences) || !Object.keys(preferences).length)
     throw Error("Choose a model or reasoning effort to save.");
   for (const [key, value] of Object.entries(preferences)) {
-    const choices = key === "model" ? modelChoices(ctx) : key === "effort" ? EFFORT_LEVELS : undefined;
+    const choices = key === "model" ? models : key === "effort" ? EFFORT_LEVELS : undefined;
     if (!choices || (value !== null && !choices.includes(value))) throw Error("Invalid personal catalog preference.");
   }
-  return withPersonalCatalog(dir, async catalog => {
-    const result = await catalog.edit({action:"preferences", catalogId:id, expectedRevision:revision, preferences});
-    if (!result.ok) throw Error(result.diagnostics.map(d => d.message).join(" "));
-    return result.path;
-  });
+}
+
+function editPersonalCatalog(dir, edit) {
+  return withPersonalCatalog(dir, catalog => applyEdit(catalog, edit));
+}
+
+async function applyEdit(catalog, edit) {
+  const result = await catalog.edit(edit);
+  if (!result.ok) throw Error(result.diagnostics.map(d => d.message).join(" "));
+  return result.path;
+}
+
+export function savePersonalDefaults(dir, ctx, {id, revision, preferences}) {
+  validatePreferences(preferences, modelChoices(ctx));
+  return editPersonalCatalog(dir, {action:"preferences", catalogId:id, expectedRevision:revision, preferences});
 }

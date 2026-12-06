@@ -48,7 +48,7 @@ export async function consoleDaemon(dir,args) {
     try { root = realpathSync(dir); } catch (error) { if (error.code !== "ENOENT") throw error; root = resolve(dir); }
     client = await DaemonClient.connect(socketPathFor(serverDir),{signal:AbortSignal.timeout(2500),hello:{runtimeRoot:root}});
   } catch (error) {
-    if (args.action !== "console_status") throw error;
+    if (!["console_status", "supervisor_runtime_status"].includes(args.action)) throw error;
     if (["ENOENT","ECONNREFUSED"].includes(error.code)) {
       const {inspectDaemonOwner} = await serverModule(dir,"daemon-owner.ts");
       const owner = inspectDaemonOwner(serverDir);
@@ -61,6 +61,7 @@ export async function consoleDaemon(dir,args) {
   const timer = setTimeout(() => client.close(),timeout);
   const call = async (type,fields) => (await client.call({type,...fields})).data;
   try {
+    if (args.action === "supervisor_runtime_status") return {status:"Running", hello:client.server};
     if (args.action === "supervisor_reviews") {
       const {op, id:reviewId, cursor, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at} = args;
       const payload = {op,reviewId,cursor,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at};

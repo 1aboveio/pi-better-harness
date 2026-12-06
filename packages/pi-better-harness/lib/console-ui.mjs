@@ -5,11 +5,14 @@ const el = id => document.getElementById(id);
 const token = location.hash.slice(1) || sessionStorage.getItem("prompt-token");
 if (token) sessionStorage.setItem("prompt-token",token);
 history.replaceState(null,"",location.pathname + location.search);
-const [,page,sessionId] = location.pathname.split("/");
+const [,section,detailId] = location.pathname.split("/");
+const page = section === "supervisor" && detailId === "settings" ? "supervisor-settings" : section;
+const sessionId = section === "sessions" ? detailId : undefined;
 const pages = {
   server: ["Server overview", "Local runtime and sessions"],
   sessions: ["Sessions", "Sessions by workspace"],
   supervisor: ["Supervisor", "Steering reviews"],
+  "supervisor-settings": ["Supervisor Settings", "Agent directory preferences"],
   catalog: ["Agent Catalog", "Roles and named agents"],
   mcp: ["MCP", "Servers configured on this host"],
   skills: ["Skills", "Skills installed on this host"],
@@ -229,7 +232,7 @@ function detail() {
   addEventListener("pageshow",e=>{ if(e.persisted) read(); });
   read();
 }
-function catalogDefaults(row, editor, refresh) {
+function catalogDefaults(row, editor, refresh, supervisor = false) {
   const form = box("fieldset", "catalog-defaults");
   form.append(node("legend", "Personal defaults"));
   const fields = new Map();
@@ -242,21 +245,141 @@ function catalogDefaults(row, editor, refresh) {
   }
   const status = node("p");
   status.setAttribute("role","status");
-  const save = button("Save personal defaults", async () => {
-    const preferences = {};
-    for (const [key, input] of fields) if (input.value) preferences[key] = input.value === "inherit" ? null : input.value;
+  const submit = async (op, preferences) => {
     form.disabled = true;
     try {
-      await api("save_personal_defaults", {id:row.id, revision:editor.revision, preferences});
+      await api(supervisor ? "supervisor_catalog" : "save_personal_defaults", {id:row.id, op, revision:editor.revision, preferences});
       await refresh();
     } catch (error) { status.textContent = error.message; }
     finally { form.disabled = false; }
+  };
+  const save = button("Save personal defaults", async () => {
+    const preferences = {};
+    for (const [key, input] of fields) if (input.value) preferences[key] = input.value === "inherit" ? null : input.value;
+    await submit("preferences", preferences);
   });
   save.disabled = true;
   save.className = "primary";
   form.onchange = () => { save.disabled = ![...fields.values()].some(input => input.value); };
-  form.append(save, status);
+  form.append(save);
+  if (supervisor) {
+    form.append(button("Restore bundled model and effort", () => submit("reset-runtime")));
+  }
+  form.append(status);
   return form;
+}
+
+async function supervisorSettings() {
+  const version = observation;
+  el("notice").textContent = "Loading Supervisor settings…";
+  const data = await api("supervisor_settings", {op:"read"});
+  if (version !== observation) return;
+  el("notice").textContent = "";
+  agentDirectory(data.dir);
+
+  const settings = box("section", "supervisor-settings-section");
+  const status = node("p");
+  status.setAttribute("role", "status");
+  const controls = box("fieldset", "supervisor-scenario-controls");
+  controls.append(node("legend", "Scenarios"));
+  const switchInput = node("input");
+  switchInput.type = "checkbox";
+  switchInput.setAttribute("role", "switch");
+  const master = box("label", "supervisor-setting-row");
+  const mode = box("span", "supervisor-setting-state");
+  master.append(switchInput, node("span", "Supervisor mode"), mode);
+  const inputs = new Map();
+  for (const {id, label, availability} of data.scenarios) {
+    const input = node("input");
+    input.type = "checkbox";
+    input.id = "supervisor-" + id;
+    const name = field(label, input);
+    name.prepend(input);
+    const state = box("span", "supervisor-setting-state", availability);
+    state.id = input.id + "-availability";
+    input.setAttribute("aria-describedby", state.id);
+    const row = box("div", "supervisor-setting-row");
+    row.append(name, state);
+    controls.append(row);
+    inputs.set(id, input);
+    input.onchange = () => save(input, {op:"scenario", id, selected:input.checked});
+  }
+  switchInput.onchange = () => save(switchInput, {op:"enabled", enabled:switchInput.checked});
+  let current = data.settings;
+  const display = () => {
+    switchInput.checked = current.enabled;
+    mode.textContent = current.enabled ? "On" : "Off";
+    for (const [id, input] of inputs) input.checked = current.scenarios.includes(id);
+  };
+  const save = async (input, change) => {
+    switchInput.disabled = controls.disabled = true;
+    status.textContent = "Saving…";
+    try {
+      current = await api("supervisor_settings", change);
+      status.textContent = "Supervisor settings saved.";
+    } catch (error) { status.textContent = error.message; }
+    finally {
+      display();
+      switchInput.disabled = controls.disabled = false;
+      if (input.isConnected && document.activeElement === document.body) input.focus();
+    }
+  };
+  display();
+  settings.append(master, controls, status);
+
+  const capability = box("section", "supervisor-settings-section");
+  const facts = box("dl", "metadata");
+  for (const [name, detail] of Object.entries(data.capabilities)) facts.append(node("dt", name), node("dd", detail));
+  capability.append(node("h2", "Availability"), facts);
+
+  const diagnostic = box("section", "supervisor-settings-section");
+  diagnostic.append(node("h2", "Diagnostic preferences"));
+  const {row, editor} = data.catalog ?? {};
+  if (row?.fields) {
+    const values = box("dl", "metadata");
+    for (const [key, label] of [["model", "Effective model"], ["effort", "Effective reasoning effort"]]) {
+      const source = row.preferenceSources?.[key];
+      const origin = source ? (source.bundled ? "bundled" : source.scope) + " · " + source.path
+        : row.fields[key].value === null ? "No catalog value" : row.winningSource?.scope;
+      const value = node("dd", row.fields[key].value ?? "Inherited · unset in catalog");
+      value.id = "supervisor-effective-" + key;
+      if (origin) value.append(box("small", "supervisor-origin", origin));
+      values.append(node("dt", label), value);
+    }
+    const refresh = async () => {
+      await overview();
+      el("notice").textContent = "Supervisor diagnostic preferences saved.";
+    };
+    diagnostic.append(values, catalogDefaults(row, editor, refresh, true), supervisorInstructions(row, editor, refresh));
+  } else diagnostic.append(node("p", data.catalogError ?? row?.validation?.[0]?.message ?? "Supervisor role unavailable."));
+  content.append(settings, capability, diagnostic);
+}
+
+function supervisorInstructions(row, editor, refresh) {
+  const details = box("details", "supervisor-record");
+  const text = node("textarea");
+  text.rows = 10;
+  text.value = row.instructions ?? "";
+  const form = box("fieldset", "catalog-defaults");
+  const status = node("p");
+  status.setAttribute("role", "status");
+  const submit = async op => {
+    form.disabled = true;
+    try {
+      await api("supervisor_catalog", {op, revision:editor.revision, ...(op === "instructions" && {instructions:text.value})});
+      await refresh();
+    } catch (error) { status.textContent = error.message; }
+    finally { form.disabled = false; }
+  };
+  const save = button("Save personal instructions", () => submit("instructions"));
+  save.disabled = true;
+  text.oninput = () => { save.disabled = !text.value.trim() || text.value === row.instructions; };
+  form.append(field("Diagnostic instructions", text), save);
+  if (row.winningSource?.scope === "user" && row.shadowed.some(source => source.scope === "bundled"))
+    form.append(button("Restore bundled instructions", () => submit("reset-definition")));
+  form.append(status);
+  details.append(node("summary", "Effective instructions"), node("p", row.winningSource?.path), form);
+  return details;
 }
 async function inventory() {
   const version = observation;
@@ -454,6 +577,7 @@ async function overview(action = "console_status") {
   const refresh = button("Refresh",()=>{ if (token) loadReviews().catch(() => {}); return overview(); }); refresh.prepend(icon("refresh-cw"));
   el("actions").replaceChildren(refresh);
   if (inspect) return inventory();
+  if (page === "supervisor-settings") return supervisorSettings();
   const data = await api(action);
   if (request !== observation) return;
   agentDirectory(data.dir);
@@ -464,7 +588,7 @@ async function overview(action = "console_status") {
 if (page === "supervisor") {
   mountSupervisor({request:requestReview,loadList:loadReviews,content,actions:el("actions"),status:el("notice")});
 } else {
-  if (token) {
+  if (token && page !== "supervisor-settings") {
     loadReviews().catch(() => {});
     addEventListener("pageshow", event => { if (event.persisted) loadReviews().catch(() => {}); });
   }

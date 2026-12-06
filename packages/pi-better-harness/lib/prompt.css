@@ -206,7 +206,20 @@ mark { background: #d3eecf; color: var(--ink) }
 .supervisor-session:not(:empty) { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; overflow-wrap: anywhere }
 .supervisor-session p { margin: 6px 0; color: var(--muted); font-size: 12px }
 .supervisor-session p:empty { display: none }
+.supervisor-settings-section { max-width: 62rem; padding-block: 12px 20px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere }
+.supervisor-settings-section .metadata { grid-template-columns: minmax(0,max-content) minmax(0,1fr) }
+.supervisor-scenario-controls { min-width: 0; margin: 16px 0 0; padding: 0; border: 0 }
+.supervisor-scenario-controls legend { margin-bottom: 6px; padding: 0; font-weight: 650 }
+.supervisor-setting-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 8px 0 }
+.supervisor-setting-row label { display: inline-flex; align-items: baseline; gap: 10px }
+.supervisor-setting-row input { width: auto; margin: 0 }
+.supervisor-setting-state,.supervisor-origin { color: var(--muted); font-size: 12px }
+.supervisor-origin { display: block }
+.supervisor-settings-section p:empty { display: none }
+.supervisor-settings-section .catalog-defaults { grid-template-columns: minmax(0,1fr) }
+.supervisor-settings-section .catalog-defaults label { grid-template-columns: minmax(0,1fr) }
 @media(max-width: 760px) {
   .supervisor-rows > li,.supervisor-detail { padding-inline: 12px }
   .supervisor-detail .metadata { column-gap: 10px }
+  .supervisor-settings-section .metadata { grid-template-columns: minmax(0, 40%) minmax(0,1fr); column-gap: 10px }
 }

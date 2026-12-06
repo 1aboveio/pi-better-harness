@@ -1,5 +1,4 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { openSupervisorScenarios, readSupervisorSettings, setSupervisorEnabled } from "./supervisor.ts";
 import registerNativeCompaction, { nativeCompactionSetting } from "../native-compaction/index.ts";
 import { availableActions, harnessMenu } from "./commands.ts";
 import { chooseHarnessSetting } from "./page.ts";
@@ -10,15 +9,6 @@ import { changeCallbackSetting, getCallbackSettings, saveCallbackDefault } from 
 export default function harnessSettingsExtension(pi: ExtensionAPI): void {
   registerNativeCompaction(pi);
   const registry = createSettingsRegistry(pi);
-  const supervisorMode = {
-    id: "supervisor-mode", label: "Supervisor mode (Beta)", values: ["Off", "On"],
-    description: "Run the selected scenarios for sessions sharing this agent directory. Turning the mode off keeps your selections.",
-    get() {
-      try { return readSupervisorSettings().enabled ? "On" : "Off"; }
-      catch { return "Unavailable"; }
-    },
-    change(value: string) { setSupervisorEnabled(value === "On"); },
-  };
   pi.on("session_start", () => registry.refresh());
   pi.on("session_shutdown", () => registry.dispose());
 
@@ -43,11 +33,7 @@ export default function harnessSettingsExtension(pi: ExtensionAPI): void {
           get: readSettings,
           change: mode => changeCallbackSetting(pi, ctx, mode),
           save: () => saveCallbackDefault(readSettings().mode),
-        }, [...controls, nativeCompactionSetting, supervisorMode, ...runtimeModeControls()], [
-          ...available,
-          { id: "supervisor:scenarios", label: "Supervisor scenarios", kind: "page",
-            description: "Choose which scenarios run when Supervisor mode is on." },
-        ]);
+        }, [...controls, nativeCompactionSetting, ...runtimeModeControls()], available);
       } catch (error) {
         ctx.ui.notify(`Settings unavailable: ${error instanceof Error ? error.message : String(error)}`, "error");
         return;
@@ -57,11 +43,6 @@ export default function harnessSettingsExtension(pi: ExtensionAPI): void {
       if (action) {
         try { if (await action.run(ctx) && action.exitsMenu) return; }
         catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
-        continue;
-      }
-      if (selected === "supervisor:scenarios") {
-        try { await openSupervisorScenarios(ctx); }
-        catch (error) { ctx.ui.notify(`Supervisor mode: ${error instanceof Error ? error.message : String(error)}`, "error"); }
         continue;
       }
       const link = links.find(item => `link:${item.id}` === selected);
