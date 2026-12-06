@@ -150,6 +150,14 @@ This qualifies the single-input graph with a fixture-protected first script and 
 
 The current Managed graph needs separate integration work before a bootstrap can cover it. The startup worker, query worker, and managed failure worker explicitly choose empty `execArgv` arrays. They would need explicit bootstrap entry points. Managed worker startup resolves the SDK by package name, and the Koffi fallback calls `require.resolve()` before the native load. Include those entry points when qualifying a candidate. [Startup worker](../../packages/pi-better-server/src/runtime/client.ts#L88) · [Query worker](../../packages/pi-better-server/src/runtime/query-executor.ts#L152) · [Failure worker](../../packages/pi-better-server/src/runtime/domain/subagents/managed-launch-host.domain.mjs#L572) · [SDK worker](../../packages/pi-better-server/src/runtime/domain/subagents/managed-worker.mjs#L11) · [Native binding](../../packages/pi-better-server/src/runtime/windows-native.ts#L17)
 
+## Real Managed entry and separate code and state
+
+The [native Windows run](https://github.com/1aboveio/pi-better-harness/actions/runs/47682238374/job/146185733581) passed at `69f330fd0715b9156e95d829be0361533dd6ce2f`. A guarded import selected the verified SDK and Koffi files in each of the three layouts, rejected the inert outside import, and reported the expected native process identity and loaded images. This guard observes module loads after it starts. It does not close earlier resolution or metadata lookups.
+
+Under the unmodified production code-cache check, the C1 tree in the strict NTFS layout passed admission. The actual Server CLI reached readiness, proved both process owners, and recorded a clean idle stop. The `0x4` and `0x1201bf` C1 code paths were refused for their exact ancestor ACEs before the CLI was launched.
+
+The same installed Harness completed Managed Background Tasks, Managed Subagents, and fresh-process offline result recovery with private state below each of the two target ACLs. Both tests used the approved code cache on the separate strict-compatible volume and asserted Managed execution rather than Auto fallback. Both ACEs and the tested child ACLs remained unchanged. This supports existing split placement on computers with an approved code root and leaves computers without such a root unqualified.
+
 ## Reproduction
 
 From the checkout root on macOS arm64, run the footprint probe in Bash. It stages only released artifacts and the checked-in dependency lock into a fresh temporary directory. `curl`, `jq`, `rg`, `shasum`, `unzip` and BSD `tar` are required. To retry a single target after an interruption, use a fresh measurement directory and restrict the `for target` loop to that target. For Windows qualification, use the pinned Windows executable and native npm behavior.
