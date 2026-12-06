@@ -1,0 +1,97 @@
+// Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/supervisor-events.ts. Do not edit directly.
+// Generated from packages/operation-coordinator/src/supervisor-events.ts. Do not edit directly.
+import { columnJson, getRow, getRows, run } from "./sqlite.domain.mjs";
+import { SupervisorReviews } from "./supervisor-reviews.domain.mjs";
+function event(row) {
+    return {
+        ...columnJson(row, "observation_json"),
+        sequence: row.seq,
+        workspace: row.workspace,
+        sessionId: row.session_id,
+        diagnosis: row.diagnosis,
+        requested: row.requested === 1,
+        reviewId: row.review_id,
+        missedId: row.missed_id,
+    };
+}
+export class SupervisorEvents {
+    ctx;
+    alive;
+    constructor(ctx, alive) {
+        this.ctx = ctx;
+        this.alive = alive;
+    }
+    record(scope, observation) {
+        this.alive();
+        run(this.ctx, `INSERT INTO supervisor_events(id, workspace, session_id, trigger_type, result, observation_json)
+            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`, observation.id, scope.workspace, scope.sessionId, observation.trigger, observation.gate.result, JSON.stringify(observation));
+        return this.get(scope, observation.id);
+    }
+    get(scope, id) {
+        this.alive();
+        const row = getRow(this.ctx, `SELECT * FROM supervisor_events WHERE id = ?`, id);
+        if (row && (scope.workspace === undefined || scope.workspace === row.workspace) &&
+            (scope.sessionId === undefined || scope.sessionId === row.session_id))
+            return event(row);
+    }
+    page(filters, cursors) {
+        this.alive();
+        const columns = { workspace: "workspace", sessionId: "session_id", trigger: "trigger_type", result: "result" };
+        const scoped = Object.keys(columns).filter(key => filters[key] !== undefined);
+        const where = scoped.map(key => `source.${columns[key]} = ?`);
+        const params = scoped.map(key => filters[key]);
+        const limit = 32;
+        if (cursors.after !== undefined) {
+            where.push("source.seq > ?");
+            const rows = getRows(this.ctx, `SELECT e.*, source.seq AS change_seq FROM supervisor_event_changes source
+                CROSS JOIN supervisor_events e ON e.seq = source.event_seq WHERE ${where.join(" AND ")}
+                ORDER BY source.seq LIMIT ?`, ...params, cursors.after, limit + 1);
+            const page = rows.slice(0, limit);
+            return { events: [...new Map(page.map(row => [row.id, event(row)])).values()],
+                cursor: page.at(-1)?.change_seq ?? cursors.after, hasMore: rows.length > limit };
+        }
+        // Read the watermark before the snapshot. An intervening commit can only cause an idempotent upsert on catch-up.
+        const cursor = getRow(this.ctx, "SELECT COALESCE(MAX(seq), 0) AS seq FROM supervisor_event_changes").seq;
+        const rows = getRows(this.ctx, `SELECT source.* FROM supervisor_events source
+            ${[...where, ...(cursors.before === undefined ? [] : ["source.seq < ?"])].map((clause, index) => (index ? "AND " : "WHERE ") + clause).join(" ")}
+            ORDER BY source.seq DESC LIMIT ?`, ...params, ...(cursors.before === undefined ? [] : [cursors.before]), limit + 1);
+        const page = rows.slice(0, limit).map(event);
+        return { events: page, cursor, nextCursor: rows.length > limit ? page.at(-1)?.sequence : undefined };
+    }
+    request(row) {
+        this.alive();
+        run(this.ctx, `UPDATE supervisor_events SET requested = 1 WHERE seq = ? AND requested = 0 AND review_id IS NULL`, row.sequence);
+    }
+    requested(scope, after = 0) {
+        this.alive();
+        return getRows(this.ctx, `SELECT * FROM supervisor_events WHERE workspace = ? AND session_id = ? AND requested = 1 AND seq > ?
+            ORDER BY seq LIMIT 16`, scope.workspace, scope.sessionId, after).map(event);
+    }
+    diagnose(row, diagnosis, draft) {
+        this.alive();
+        return this.ctx.transaction(() => {
+            const current = this.get(row, row.id);
+            if (current.reviewId || current.diagnosis !== null && !current.requested)
+                return current;
+            const review = draft && new SupervisorReviews(this.ctx, this.alive).recordReview({ ...this.source(row), ...draft }).record;
+            run(this.ctx, `UPDATE supervisor_events SET diagnosis = ?, requested = 0, review_id = ? WHERE seq = ?`, diagnosis, review ? review.id : null, row.sequence);
+            return this.get(row, row.id);
+        });
+    }
+    reportMissed(row) {
+        this.alive();
+        return this.ctx.transaction(() => {
+            const current = this.get(row, row.id);
+            if (current.missedId)
+                return current;
+            const { record } = new SupervisorReviews(this.ctx, this.alive).recordMissedTrigger({ ...this.source(row), reason: "Reported missed stall trigger" });
+            run(this.ctx, `UPDATE supervisor_events SET missed_id = ? WHERE seq = ?`, record.id, row.sequence);
+            return this.get(row, row.id);
+        });
+    }
+    source(row) {
+        const owner = { kind: "parent-session", workspace: row.workspace, sessionId: row.sessionId, branchId: row.branch };
+        return { owner, scenario: "stall-diagnosis", subject: row.id, outcomeRevision: row.outcome,
+            evidence: { revision: row.evidenceRevision, capturedAt: row.at, summary: row.evidence, links: [] }, reason: "Repeated-read stall" };
+    }
+}

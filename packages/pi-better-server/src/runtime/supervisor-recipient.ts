@@ -11,7 +11,11 @@ export const SUPERVISOR_RECIPIENT_PAGE_SIZE = 16;
 export const SUPERVISOR_RECIPIENT_EVENT = "runtime_supervisor_recipient_ready";
 
 type RecipientScope = { workspace: string; sessionId: string };
-type Attachment = { authority: unknown; scope: RecipientScope; wake: (id: string) => void; writerId: string };
+export type SupervisorWake = { type: typeof SUPERVISOR_RECIPIENT_EVENT; reviewId: string } |
+  { type: "runtime_supervisor_event_ready" } |
+  { type: "runtime_supervisor_event_verify"; eventId: string; nonce: string };
+type Attachment = { authority: unknown; scope: RecipientScope; wake: (event: SupervisorWake) => void; writerId: string; events: boolean;
+  checks: Map<string, (fresh: boolean | undefined) => void> };
 type Journal = Pick<SupervisorReviews, "recipientDeliveries" | "claimDelivery" | "releaseUnsentDeliveryClaim" | "recordDeliveryReceipt" | "invalidate">;
 
 function recipientKey({ workspace, sessionId }: RecipientScope) {
@@ -63,24 +67,56 @@ export class SupervisorRecipientRuntime {
   /** Invoke after confirmation commits. The wake contains an ID only. */
   notify(review: SupervisorReviewRecord) {
     if (review.delivery?.status !== "pending" || review.owner.kind !== "parent-session" || review.owner.assignmentId != null) return;
-    this.recipients.get(recipientKey(review.owner))?.wake(review.id);
+    this.recipients.get(recipientKey(review.owner))?.wake({ type: SUPERVISOR_RECIPIENT_EVENT, reviewId: review.id });
+  }
+
+  eventScope(socket: object) {
+    const attachment = this.sockets.get(socket);
+    if (!attachment?.events || this.recipients.get(recipientKey(attachment.scope)) !== attachment) throw new Error("Supervisor observation requires the current Pi owner.");
+    this.admission.verify(attachment.authority, socket);
+    return attachment.scope;
+  }
+
+  observing(scope: RecipientScope) { return this.recipients.get(recipientKey(scope))?.events === true; }
+
+  notifyEvent(scope: RecipientScope) {
+    const attachment = this.recipients.get(recipientKey(scope));
+    if (attachment?.events) attachment.wake({ type: "runtime_supervisor_event_ready" });
+  }
+
+  verifyEvent(scope: RecipientScope, eventId: string) {
+    const key = recipientKey(scope);
+    const attachment = this.recipients.get(key);
+    if (!attachment?.events || attachment.checks.size >= 16) return;
+    const nonce = randomUUID();
+    return new Promise<boolean | undefined>(resolve => {
+      const finish = (fresh: boolean | undefined) => {
+        clearTimeout(timer);
+        attachment.checks.delete(nonce);
+        resolve(this.recipients.get(key) === attachment ? fresh : undefined);
+      };
+      const timer = setTimeout(() => finish(undefined), 2000);
+      attachment.checks.set(nonce, finish);
+      attachment.wake({ type: "runtime_supervisor_event_verify", eventId, nonce });
+    });
   }
 
   close(socket: object) {
     const attachment = this.sockets.get(socket);
     if (!attachment) return;
     this.sockets.delete(socket);
+    for (const finish of attachment.checks.values()) finish(undefined);
     const key = recipientKey(attachment.scope);
     if (this.recipients.get(key) === attachment) this.recipients.delete(key);
   }
 
-  async handle(socket: object, command: Record<string, unknown>, wake: (id: string) => void) {
+  async handle(socket: object, command: Record<string, unknown>, wake: (event: SupervisorWake) => void) {
     const { action, authority, reviewId, after, deliveryId, claimId, entryId, deliveredAt } = command;
     if (action === "attach") {
       const grant = this.admission.verify(authority, socket);
       if (command.writerFence !== true) throw new Error("Supervisor recipient requires writer fencing");
       const scope = { workspace: grant.cwd, sessionId: grant.sessionId };
-      const attachment = { authority, scope, wake, writerId: randomUUID() };
+      const attachment: Attachment = { authority, scope, wake, writerId: randomUUID(), events: command.events === true, checks: new Map() };
       withWriterFence(this.agentDir, scope, db => {
         db.exec("CREATE TABLE IF NOT EXISTS writer (id TEXT NOT NULL); DELETE FROM writer");
         db.prepare("INSERT INTO writer (id) VALUES (?)").run(attachment.writerId);
@@ -91,6 +127,12 @@ export class SupervisorRecipientRuntime {
       this.recipients.set(recipientKey(scope), attachment);
       return { status: "attached", writerId: attachment.writerId };
     }
+    if (action === "verify-event") {
+      this.eventScope(socket);
+      if (typeof command.nonce !== "string" || typeof command.fresh !== "boolean") throw new Error("Invalid Supervisor verification response.");
+      this.sockets.get(socket)?.checks.get(command.nonce)?.(command.fresh);
+      return { status: "verified" };
+    }
     const attachment = this.sockets.get(socket);
     if (!attachment) throw new Error("Supervisor recipient requires an authenticated Pi attachment");
     this.admission.verify(attachment.authority, socket);
@@ -99,7 +141,7 @@ export class SupervisorRecipientRuntime {
       if (after !== undefined && (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0)) throw new Error("Invalid recipient cursor");
       if (reviewId !== undefined && typeof reviewId !== "string") throw new Error("Invalid Supervisor review ID");
       return { reviews: reviews.recipientDeliveries(attachment.scope, { after, id: reviewId }).map(review => ({
-        scenario: review.scenario, delivery: review.delivery!,
+        scenario: review.scenario, delivery: review.delivery!, ...(review.scenario === "stall-diagnosis" && { eventId: review.subject }),
       })) };
     }
     if (action !== "claim" && action !== "release-unsent" && action !== "receipt" && action !== "check") throw new Error("Unknown Supervisor recipient action");
@@ -121,7 +163,7 @@ export class SupervisorRecipientRuntime {
       return { status: "recorded" };
     }
     const revision = reviewRevision(this.agentDir, review.scenario);
-    if (!revision || delivery.status !== "pending" || delivery.attempts) return { status: "unavailable" };
+    if ((!revision && review.scenario !== "stall-diagnosis") || delivery.status !== "pending" || delivery.attempts) return { status: "unavailable" };
     let current: SupervisorReviewRevision | undefined;
     try { current = await this.current(review); } catch { return { status: "unavailable" }; }
     if (!current || this.recipients.get(key) !== attachment || reviewRevision(this.agentDir, review.scenario) !== revision)

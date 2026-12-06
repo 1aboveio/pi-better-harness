@@ -32,6 +32,12 @@ sqlite.DatabaseSync = class extends OriginalDatabase {
     const statement = super.prepare(sql);
     const run = statement.run.bind(statement);
     statement.run = (...args: any[]) => {
+      const lostReceipt = process.env.PI_TEST_SUPERVISOR_LOST_RECEIPT;
+      if (lostReceipt && sql.includes("UPDATE supervisor_review_deliveries SET status = 'delivered'") && !existsSync(lostReceipt)) {
+        writeFileSync(lostReceipt, String(args[0]), { flag: "wx" });
+        process.kill(process.pid, "SIGKILL");
+        throw new Error("Fixture dropped the recipient receipt before SQLite recorded it");
+      }
       const result = run(...args);
       if (process.env.CONTINUATION_CRASH_POINT === "claim" && /INSERT INTO resume_claims/.test(sql)) this.crashAfterCommit = true;
       if (process.env.CONTINUATION_CRASH_POINT === "spawn" && /UPDATE subagent_launch_intents SET attempts/.test(sql)

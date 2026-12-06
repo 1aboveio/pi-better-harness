@@ -5,6 +5,7 @@ import { test, type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
 import { SCHEMA_VERSION, type SupervisorReviewDraft, type SupervisorReviewAction } from "../index.ts";
 import { PENDING_SUPERVISOR_OWNER_FROM } from "../src/supervisor-reviews.ts";
+import type { SupervisorObservation } from "../src/supervisor-events.ts";
 import { cleanupHarnesses, createHarness, expectStoreError, registerOperation, workerOwner, otherWorkerOwner } from "./support.ts";
 
 const owner = { ...workerOwner, assignmentId: "assignment-1046" };
@@ -39,6 +40,71 @@ function setup(t: TestContext) {
     t.after(() => { h.closeStore(); cleanupHarnesses(); });
     return { h, reviews, reopen };
 }
+
+test("owner filters page observations and recover event, diagnosis, confirmation and receipt changes from SQLite", t => {
+    const { h } = setup(t);
+    let store = h.reopen();
+    let events = store.supervisorEvents();
+    const scope = { workspace: owner.workspace, sessionId: "event-owner" };
+    const row = (id: string, result: SupervisorObservation["gate"]["result"] = "review"): SupervisorObservation => ({
+        id, trigger: "repeated-read", at: 800, branch: "branch-1", outcome: "outcome-1", outcomeRevision: "outcome-1/user-1",
+        settingsRevision: "settings-1", evidenceRevision: `evidence-${id}`, evidence: "Identical read arguments and output.",
+        timing: "Three matching reads crossed the interval.", gate: { source: "Rule", result, reason: "Fixed observation" },
+    });
+    for (let i = 0; i < 34; i++) events.record(scope, row(`saved-${i}`));
+    events.record(scope, row("suppressed", "suppressed"));
+    const filter = { ...scope, trigger: "repeated-read", result: "review" };
+    const first = events.page(filter, {});
+    assert.deepEqual(first.events.map(event => event.id), Array.from({ length: 32 }, (_, i) => `saved-${33 - i}`));
+    assert.deepEqual(events.page(filter, { before: first.nextCursor }).events.map(event => event.id), ["saved-1", "saved-0"]);
+    const queryDb = new DatabaseSync(h.path, { readOnly: true });
+    t.after(() => queryDb.close());
+    const replayPlan = queryDb.prepare(`EXPLAIN QUERY PLAN SELECT e.id FROM supervisor_event_changes source
+        CROSS JOIN supervisor_events e ON e.seq = source.event_seq
+        WHERE source.workspace = ? AND source.session_id = ? AND source.trigger_type = ? AND source.result = ? AND source.seq > ?
+        ORDER BY source.seq LIMIT ?`);
+    const requestPlan = queryDb.prepare(`EXPLAIN QUERY PLAN SELECT * FROM supervisor_events
+        WHERE workspace = ? AND session_id = ? AND requested = 1 AND seq > ? ORDER BY seq LIMIT 16`);
+    for (const count of [1, 16]) {
+        for (let i = 0; i < count; i++) {
+            const foreign = events.record({ ...scope, sessionId: `unrelated-${i}` }, row(`unrelated-${count}-${i}`))!;
+            events.request(foreign);
+        }
+        const before = events.page(filter, {}).cursor;
+        const observed = events.record(scope, row(`observation-${count}`))!;
+        assert.equal(events.page(filter, { after: before }).events[0]?.id, observed.id);
+        assert.equal(events.page(filter, { after: before }).events.length, 1);
+        const plan = replayPlan.all(scope.workspace, scope.sessionId, filter.trigger, filter.result, before, 33).map(row => String(row.detail));
+        assert.match(plan.join("\n"), /SEARCH source .*workspace=\? AND session_id=\? AND trigger_type=\? AND result=\? AND seq>\?/);
+        assert.match(plan.join("\n"), /SEARCH e USING INTEGER PRIMARY KEY/);
+        for (const after of [0, observed.sequence]) {
+            assert.match(String(requestPlan.get(scope.workspace, scope.sessionId, after)?.detail),
+                /SEARCH supervisor_events USING INDEX supervisor_events_requested \(workspace=\? AND session_id=\? AND seq>\?\)/);
+        }
+    }
+    const missed = events.reportMissed(events.get(scope, "saved-0")!);
+    assert.equal(events.reportMissed(missed).missedId, missed.missedId);
+    assert.equal(events.get({ ...scope, sessionId: "unrelated-0" }, "saved-0"), undefined);
+    const event = events.get(scope, "observation-16")!;
+    events.diagnose(event, "No advice");
+    events.request(event);
+    assert.deepEqual(events.requested(scope).map(row => row.id), [event.id]);
+    const draft = events.diagnose(event, "Draft ready", { originalText: "Compare the new state.", verification: "A new stage is visible." });
+    const reviews = store.supervisorReviews();
+    const review = reviews.getById(draft.reviewId!)!;
+    const confirmed = reviews.decide(review, { action: "confirm", expectedReviewRevision: 1, expectedEvidenceRevision: event.evidenceRevision, current: review });
+    assert.equal(confirmed.delivery?.receipt, null);
+    assert.ok(reviews.claimDelivery(confirmed.delivery!, review).started);
+    reviews.recordDeliveryReceipt(confirmed.delivery!, { deliveryId: confirmed.delivery!.deliveryId, recipient: review.owner,
+        approvedText: review.originalText!, entryId: "recipient-entry", deliveredAt: Date.now() });
+    store = h.reopen();
+    events = store.supervisorEvents();
+    const catchUp = events.page(filter, { after: first.cursor });
+    assert.equal(catchUp.hasMore, false);
+    assert.deepEqual(catchUp.events.map(row => row.id), ["observation-1", "observation-16", "saved-0"]);
+    assert.equal(store.supervisorReviews().getById(draft.reviewId!)?.delivery?.receipt?.entryId, "recipient-entry");
+    assert.deepEqual(events.page(filter, { after: catchUp.cursor }).events, []);
+});
 
 test("persists read, independent feedback, dismissal and missed triggers in history", (t) => {
     const { reviews, reopen } = setup(t);

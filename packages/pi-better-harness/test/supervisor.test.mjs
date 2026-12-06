@@ -129,7 +129,7 @@ for (const change of ["Supervisor mode toggles off and on", "the active Outcome 
   });
 }
 
-test("stalled identical successful reads get one review while changing evidence and external observation remain quiet", async t => {
+test("changing reads and external status checks stay quiet, and an unjournaled stall cannot steer", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 100_000 });
   const prev = process.env.PI_BETTER_STALL_MS;
   process.env.PI_BETTER_STALL_MS = "10000";
@@ -155,15 +155,8 @@ test("stalled identical successful reads get one review while changing evidence 
   await flush();
   read("same");
   await flush();
-  assert.equal(f.requests.length, 1);
-  assert.equal(f.messages.length, 1);
-  f.fire("session_start", {});
-  read("same");
-  t.mock.timers.tick(10_000);
-  read("same"); read("same");
-  await flush();
-  assert.equal(f.requests.length, 1);
-  assert.equal(f.messages.length, 1);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.messages.length, 0);
 });
 
 test("a follow-up query reuses the commitment; verification requires distinct owner evidence", async t => {

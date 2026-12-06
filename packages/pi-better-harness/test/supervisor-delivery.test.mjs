@@ -19,7 +19,7 @@ import { startPromptWeb } from "../lib/prompt-web.mjs";
 import { CatalogAdmission } from "../../pi-better-server/src/runtime/catalog-admission.ts";
 import { prepareCatalogHostGrant } from "../../pi-better-subagents/catalog-host-admission.ts";
 import { socketPathFor } from "../../pi-better-server/src/runtime/socket.ts";
-import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SupervisorRecipientRuntime } from "../../pi-better-server/src/runtime/supervisor-recipient.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime } from "../../pi-better-server/src/runtime/supervisor-recipient.ts";
 
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const outcome = (manager, status = "active") => manager.appendCustomEntry(OUTCOME_ENTRY, {
@@ -104,9 +104,9 @@ for (const [mode, boundary] of [["tui", "busy"], ["rpc", "settled"]]) {
             replaceRuntime();
             return;
           }
-          const data = await connectionRuntime.handle(socket, command, reviewId => {
+          const data = await connectionRuntime.handle(socket, command, event => {
             woken.push(sessionId);
-            send({ type: "event", event: { type: SUPERVISOR_RECIPIENT_EVENT, reviewId } });
+            send({ type: "event", event });
           });
           if (command.action === "claim" && data.status === "claimed") {
             heldClaim.durable.resolve(data);
@@ -274,13 +274,21 @@ test("the real daemon queues Console confirmations and delivers after restart to
   const siblingFile = sibling.manager.getSessionFile();
   const recipient = { kind: "parent-session", ...owner.delivery.owner };
   let superseded = false;
+  let handoff;
   const options = { serverDir, supervisorReviewSources: {
-    current: review => ({ outcomeRevision: owner.delivery.outcomeId, evidenceRevision: superseded ? "superseded" : review.evidenceRevision }),
+    async current(review) {
+      if (handoff?.id === review.id && review.decision === "confirmed") {
+        handoff.started.resolve();
+        await handoff.release.promise;
+      }
+      return { outcomeRevision: owner.delivery.outcomeId, evidenceRevision: superseded ? "superseded" : review.evidenceRevision };
+    },
     event: () => undefined,
   } };
+  t.after(() => handoff?.release.resolve());
   daemon = await startDaemon(options);
   writeFileSync(join(root, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: root, serverDir }));
-  writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["delivery-drift"] } } }));
+  writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["delivery-drift", "stall-diagnosis"] } } }));
   web = await startPromptWeb(root);
   const origin = new URL(web.url).origin;
   const api = async (op, fields) => {
@@ -315,7 +323,15 @@ test("the real daemon queues Console confirmations and delivers after restart to
   assert.deepEqual(messages(owner.manager), []);
   await daemon.stop();
   daemon = await startDaemon(options);
-  const attachedOwner = await fixture(t, { reopen: SessionManager.open(ownerFile), register: registerSupervisorRecipient, mode: "tui" });
+  function registerOwner(pi) {
+    const recipient = registerSupervisorRecipient(pi, undefined, {
+      verify: () => false,
+      async requested(_ctx, events) {
+        for (const event of events) await recipient.eventRequest("event-diagnose", { eventId:event.id, diagnosis:"No advice" });
+      },
+    });
+  }
+  const attachedOwner = await fixture(t, { reopen: SessionManager.open(ownerFile), register: registerOwner, mode: "tui" });
   const attachedSibling = await fixture(t, { reopen: SessionManager.open(siblingFile), register: registerSupervisorRecipient, mode: "rpc" });
   await waitFor("both confirmed reviews have receipts", () => [original, edited].every(review => journal.get(review)?.deliveryStatus === "delivered"));
   assert.deepEqual(messages(SessionManager.open(ownerFile)).map(entry => entry.content), [original.originalText, approved]);
@@ -323,6 +339,23 @@ test("the real daemon queues Console confirmations and delivers after restart to
   assert.equal((await api("open", { id: dismissed.id })).advice, "reject");
   assert.equal((await api("open", { id: edited.id })).receipt.entryId, messages(attachedOwner.manager)[1].id);
   assert.equal(attachedOwner.calls + attachedSibling.calls, 0);
+
+  const queued = db.supervisorEvents().record(recipient, {
+    id:"wake-during-handoff", trigger:"healthy-wait", at:Date.now(), branch:recipient.branchId,
+    outcome:owner.delivery.outcomeId, outcomeRevision:"prior-outcome", settingsRevision:"initial",
+    evidenceRevision:"prior-wait", evidence:"Waiting for a build", timing:"Registered wait",
+    gate:{source:"Rule", result:"skip", reason:"Registered wait"},
+  });
+  const duringHandoff = record(5);
+  handoff = {id:duringHandoff.id, started:Promise.withResolvers(), release:Promise.withResolvers()};
+  assert.equal((await api("confirm", reviewRequest(duringHandoff))).delivery, "pending");
+  const scope = {workspace:recipient.workspace, sessionId:recipient.sessionId, eventId:queued.id};
+  try {
+    await handoff.started.promise;
+    assert.equal((await api("event-review", scope)).requested, true);
+  } finally { handoff.release.resolve(); }
+  await waitFor("a review queued during delivery to reach a diagnosis", async () => (await api("event-detail", scope)).diagnosis === "No advice", 5000);
+  assert.equal((await api("event-detail", scope)).requested, false);
 });
 
 async function fixture(t, { seed = true, reopen, workspace, register, mode = "print" } = {}) {
