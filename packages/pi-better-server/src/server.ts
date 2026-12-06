@@ -275,6 +275,29 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     let hostedUsed = registry.activeCount > 0;
     let zeroSince: number | undefined = registry.activeCount === 0 ? now() : undefined;
     let startupUntil = 0;
+    let launchRefreshActive = false;
+    let launchRefreshPending = false;
+    const refreshLaunchSnapshot = () => {
+      if (draining) return;
+      launchRefreshPending = true;
+      if (launchRefreshActive) return;
+      launchRefreshActive = true;
+      void (async () => {
+        try {
+          while (launchRefreshPending && !draining) {
+            // A receipt during this read may describe a later mutation.
+            launchRefreshPending = false;
+            try {
+              await work().livenessReasons();
+            } catch (error) {
+              log(`Launch snapshot refresh unavailable: ${String(error)}`);
+            }
+          }
+        } finally {
+          launchRefreshActive = false;
+        }
+      })();
+    };
     const server: Server = createServer((socket) => {
       const connection = ++connectionCounter;
       sockets.add(socket);
@@ -436,7 +459,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               const data = await launches.handle(command, accepted('managed-launch'));
               // The durable launch receipt must not fail because derived reads
               // are rebuilding or overloaded. Refresh independently.
-              void work().livenessReasons().catch(error => log(`Launch snapshot refresh unavailable: ${String(error)}`));
+              refreshLaunchSnapshot();
               return reply({ data });
             } finally { runtimeInFlight--; }
           }
