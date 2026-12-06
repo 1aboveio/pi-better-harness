@@ -66,6 +66,7 @@ import {
 } from "./types.js";
 
 const POLL_INTERVAL_MS = 2_000;
+const IDLE_RECHECK_DELAY_MS = 1_000;
 const DEFAULT_IDLE_CONTINUATION_DELAY_MS = 60_000;
 const DEFAULT_MAX_NO_PROGRESS_RETRIES = 10;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -318,6 +319,15 @@ function formatSnapshot(snapshot: ActivitySnapshot): string {
   ].join("\n");
 }
 
+interface IdleContinuation {
+  goalId: string;
+  drainSnapshot: ActivitySnapshot | undefined;
+  workflowWait: boolean;
+  due: boolean;
+  auditing: boolean;
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
+
 function installGoal(pi: ExtensionAPI): void {
   initializeNavigatorPanels(pi);
   const providers = new Map<string, BackgroundActivityProvider>();
@@ -342,7 +352,6 @@ function installGoal(pi: ExtensionAPI): void {
   let turnGeneration = 0;
   let escapeAbortSuppression: { session: number; turn: number; execution: number } | undefined;
   let sessionGeneration = 0;
-  let wakeGeneration = 0;
   let snapshotSequence = 0;
   let lastAppliedSnapshotSequence = 0;
   let foregroundRunning = false;
@@ -376,8 +385,8 @@ function installGoal(pi: ExtensionAPI): void {
   let backgroundDrainTracker: BackgroundDrainTracker | null = null;
   let lastAttentionSignature = "";
   let continuationQueuedFor: string | null = null;
-  let idleContinuationTimer: ReturnType<typeof setTimeout> | undefined;
-  let idleContinuationSignature = "";
+  let idleContinuation: IdleContinuation | undefined;
+  let settlingExecution: number | undefined;
   let refreshGoalWidget: ((force?: boolean) => void) | undefined;
   let terminalInputUnsubscribe: (() => void) | undefined;
   let terminalInputIsEditor: (() => boolean) | undefined;
@@ -609,21 +618,25 @@ function installGoal(pi: ExtensionAPI): void {
   };
 
   function clearIdleContinuation(): void {
-    wakeGeneration += 1;
-    if (idleContinuationTimer) {
-      clearTimeout(idleContinuationTimer);
-      idleContinuationTimer = undefined;
-    }
-    idleContinuationSignature = "";
+    if (idleContinuation?.timer !== undefined) clearTimeout(idleContinuation.timer);
+    idleContinuation = undefined;
+  }
+
+  function armIdleContinuation(wake: IdleContinuation, delay: number): void {
+    if (wake.timer !== undefined) return;
+    wake.timer = setTimeout(() => {
+      wake.timer = undefined;
+      if (idleContinuation !== wake) return;
+      wake.due = true;
+      void tryIdleContinuation();
+    }, delay);
+    wake.timer.unref?.();
   }
 
   const scheduleIdleContinuation = (
     goal: GoalSnapshot,
     ctx: ExtensionContext,
-    kind: "continuation" | "background-drained",
-    snapshot?: ActivitySnapshot,
-    /** Fixed delay for a workflow scheduler's wait; replaces any pending timer and ignores no-progress backoff. */
-    waitDelayMs?: number,
+    { drainSnapshot, waitDelayMs }: { drainSnapshot?: ActivitySnapshot; waitDelayMs?: number } = {},
   ): void => {
     if (WAKE_DISABLED || !preferences.autoContinue || !isPokeable(goal) || continuationQueuedFor === goal.goalId) {
       return;
@@ -631,49 +644,73 @@ function installGoal(pi: ExtensionAPI): void {
     if (currentContinuationState(ctx, goal.goalId)?.blocked) {
       return;
     }
-    const signature = `${goal.goalId}:${waitDelayMs === undefined ? kind : "wait"}`;
-    if (waitDelayMs === undefined && idleContinuationTimer && (idleContinuationSignature === signature ||
-        (kind === "continuation" && idleContinuationSignature === `${goal.goalId}:background-drained`))) {
+    // A drain resets regular backoff but must respect a workflow scheduler's wait.
+    if (waitDelayMs === undefined && idleContinuation?.goalId === goal.goalId && (idleContinuation.workflowWait || !drainSnapshot)) {
       return;
     }
     clearIdleContinuation();
-    idleContinuationSignature = signature;
-    idleContinuationTimer = setTimeout(() => {
-      idleContinuationTimer = undefined;
-      idleContinuationSignature = "";
-      void sendIdleContinuationAfterAudit(goal.goalId, ctx, kind, snapshot);
-    }, waitDelayMs ?? idleContinuationDelay(kind === "continuation" ? currentContinuationState(ctx, goal.goalId)?.noProgressRetries ?? 0 : 0));
-    idleContinuationTimer.unref?.();
-  };
-
-  const sendIdleContinuationAfterAudit = async (
-    goalId: string,
-    ctx: ExtensionContext,
-    kind: "continuation" | "background-drained",
-    priorSnapshot?: ActivitySnapshot,
-  ): Promise<void> => {
-    const execution = executionGeneration;
-    const wake = wakeGeneration;
-    const auditIsCurrent = (): boolean => {
-      if (WAKE_DISABLED || !preferences.autoContinue || execution !== executionGeneration || wake !== wakeGeneration) return false;
-      const current = currentGoalSnapshot(ctx);
-      return isPokeable(current) && current.goalId === goalId &&
-        !currentContinuationState(ctx, goalId)?.blocked &&
-        continuationQueuedFor !== goalId && !isForegroundBusy(ctx);
+    const wake: IdleContinuation = {
+      goalId: goal.goalId, drainSnapshot, workflowWait: waitDelayMs !== undefined,
+      due: false, auditing: false, timer: undefined,
     };
-    const goal = currentGoalSnapshot(ctx);
-    if (!auditIsCurrent() || !isPokeable(goal)) return;
-    if (!boundCommandReady(goal, ctx)) return;
-    const snapshot = await publishSnapshot(ctx);
-    if (!snapshot || !auditIsCurrent() || snapshot.foregroundRunning || snapshot.backgroundRunning || hasUnverifiedActivity(snapshot)) return;
-
-    continuationQueuedFor = goal.goalId;
-    const content = kind === "background-drained"
-      ? "Background activity for the active goal is no longer running. Inspect any subagent callbacks or final results, then continue the completion audit before marking the goal complete.\n\n" +
-        continuationPrompt(goal, getWorkflow(ctx))
-      : continuationPrompt(goal, getWorkflow(ctx));
-    sendGoalContinuation(goal, content, kind, kind === "background-drained" ? priorSnapshot ?? snapshot : undefined);
+    idleContinuation = wake;
+    const retries = drainSnapshot ? 0 : currentContinuationState(ctx, goal.goalId)?.noProgressRetries ?? 0;
+    armIdleContinuation(wake, waitDelayMs ?? idleContinuationDelay(retries));
   };
+
+  async function tryIdleContinuation(wakeObservation?: ActivitySnapshot): Promise<void> {
+    const wake = idleContinuation;
+    const ctx = currentCtx;
+    const execution = executionGeneration;
+    if (!wake?.due || wake.auditing || !ctx || foregroundRunning || settlingExecution === execution ||
+        continuationQueuedFor === wake.goalId) return;
+    const eligibleGoal = (): GoalSnapshot | null => {
+      if (idleContinuation !== wake || execution !== executionGeneration) return null;
+      const goal = getGoal(ctx);
+      if (isPokeable(goal) && goal.goalId === wake.goalId && !currentContinuationState(ctx, wake.goalId)?.blocked) return goal;
+      clearIdleContinuation();
+      return null;
+    };
+    const canWake = (snapshot: ActivitySnapshot | null): boolean => {
+      // Activity notifications and provider deadlines will retry once this evidence changes.
+      if (snapshot && (snapshot.foregroundRunning || snapshot.backgroundRunning || hasUnverifiedActivity(snapshot))) return false;
+      if (ctx.isIdle()) return true;
+      // Pi can be busy without an agent lifecycle event. Recheck only for this due wake.
+      armIdleContinuation(wake, IDLE_RECHECK_DELAY_MS);
+      return false;
+    };
+    const snapshot = latestSnapshot;
+    if (!canWake(snapshot)) return;
+    let goal = eligibleGoal();
+    if (!goal) return;
+
+    // A publication can satisfy the audit directly. A timer must verify current activity.
+    if (snapshot !== wakeObservation) {
+      wake.auditing = true;
+      try {
+        await publishSnapshot(ctx);
+      } finally {
+        wake.auditing = false;
+      }
+      goal = eligibleGoal();
+      if (!goal || !canWake(latestSnapshot)) return;
+    }
+    if (!latestSnapshot || dirtyProviders.size || lastAppliedSnapshotSequence !== snapshotSequence || !boundCommandReady(goal, ctx)) return;
+    const { drainSnapshot } = wake;
+    const prompt = continuationPrompt(goal, getWorkflow(ctx));
+    const content = drainSnapshot
+      ? "Background activity for the active goal is no longer running. Inspect any subagent callbacks or final results, then continue the completion audit before marking the goal complete.\n\n" + prompt
+      : prompt;
+    continuationQueuedFor = goal.goalId;
+    try {
+      sendGoalContinuation(goal, content, drainSnapshot ? "background-drained" : "continuation", drainSnapshot);
+      if (idleContinuation === wake) clearIdleContinuation();
+    } catch (error) {
+      if (idleContinuation !== wake) return;
+      continuationQueuedFor = null;
+      notifyGoal(ctx, `Goal continuation could not be sent: ${error instanceof Error ? error.message : String(error)}`, "error");
+    }
+  }
 
   const startOrReplaceGoal = (
     objective: string,
@@ -705,7 +742,7 @@ function installGoal(pi: ExtensionAPI): void {
     if (command) {
       if (owner) recordWorkflow(owner);
       if (dispatch) pi.sendUserMessage(commandInvocation(command), { deliverAs: "followUp", expandPromptTemplates: true });
-      if (dispatch && command.source === "extension") scheduleIdleContinuation(goal, ctx, "continuation");
+      if (dispatch && command.source === "extension") scheduleIdleContinuation(goal, ctx);
     } else {
       queueGoalContinuation(goal, ctx);
     }
@@ -767,14 +804,9 @@ function installGoal(pi: ExtensionAPI): void {
     backgroundDrainTracker = wakePlan.nextTracker;
     if (isPokeable(goal) && wakePlan.wakeSignature && !currentContinuationState(ctx, goal.goalId)?.blocked) {
       // Persist external progress now: a foreground/callback turn may cancel its delayed wake.
-      clearIdleContinuation();
       resetContinuationState(goal);
       lastAgentEvidence = null;
-      scheduleIdleContinuation(goal, ctx, "background-drained", snapshot);
-    }
-
-    if (snapshot.foregroundRunning || snapshot.backgroundRunning || hasUnverifiedActivity(snapshot)) {
-      clearIdleContinuation();
+      if (!snapshot.foregroundRunning) scheduleIdleContinuation(goal, ctx, { drainSnapshot: snapshot });
     }
 
     updateSessionIdle(goal);
@@ -786,6 +818,7 @@ function installGoal(pi: ExtensionAPI): void {
       pi.events.emit(EVENT_TERMINAL_ATTENTION, snapshot);
       if (execution !== executionGeneration) return null;
     }
+    if (idleContinuation?.due) void tryIdleContinuation(snapshot);
     return snapshot;
   };
 
@@ -1170,7 +1203,7 @@ function installGoal(pi: ExtensionAPI): void {
       const snapshot = await publishSnapshot(ctx);
       const goal = getGoal(ctx);
       if (snapshot && isPokeable(goal) && !isForegroundBusy(ctx) && !snapshot.backgroundRunning && !hasUnverifiedActivity(snapshot)) {
-        scheduleIdleContinuation(goal, ctx, "continuation", snapshot);
+        scheduleIdleContinuation(goal, ctx);
       }
     }
   };
@@ -1578,7 +1611,7 @@ function installGoal(pi: ExtensionAPI): void {
       const resumeIfIdle = (activity: ActivitySnapshot | null) => {
         if (activity && restoredGoal.command && boundCommandReady(restoredGoal, ctx) && !foregroundRunning &&
             !activity.backgroundRunning && !hasUnverifiedActivity(activity)) {
-          scheduleIdleContinuation(restoredGoal, ctx, "continuation");
+          scheduleIdleContinuation(restoredGoal, ctx);
         }
       };
       if (hasUnverifiedActivity(snapshot)) {
@@ -1809,12 +1842,24 @@ function installGoal(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", async (_event, ctx) => {
-    executionGeneration += 1;
+    const execution = ++executionGeneration;
+    settlingExecution = execution;
     escapeAbortSuppression = undefined;
     currentCtx = ctx;
     foregroundRunning = false;
     const verify = verifyIdleOnSettle;
     verifyIdleOnSettle = false;
+    try {
+      await scheduleAfterSettlement(ctx, verify);
+    } finally {
+      if (settlingExecution === execution) settlingExecution = undefined;
+      if (execution === executionGeneration && idleContinuation?.due && latestSnapshot) {
+        void tryIdleContinuation(latestSnapshot);
+      }
+    }
+  });
+
+  async function scheduleAfterSettlement(ctx: ExtensionContext, verify: boolean): Promise<void> {
     const snapshot = await publishSnapshot(ctx, true, verify ? "connect" : undefined);
     if (!snapshot) return;
     const goal = getGoal(ctx);
@@ -1831,14 +1876,15 @@ function installGoal(pi: ExtensionAPI): void {
       if (waitUntil !== undefined) {
         resetContinuationState(goal);
         lastAgentEvidence = null;
-        scheduleIdleContinuation(goal, ctx, "continuation", snapshot,
-          Math.min(MAX_TIMER_DELAY_MS, Math.max(MIN_WAIT_DELAY_MS, waitUntil - Date.now())));
+        scheduleIdleContinuation(goal, ctx, {
+          waitDelayMs: Math.min(MAX_TIMER_DELAY_MS, Math.max(MIN_WAIT_DELAY_MS, waitUntil - Date.now())),
+        });
         return;
       }
     }
     const evidence = lastAgentEvidence;
     if (!evidence) {
-      scheduleIdleContinuation(goal, ctx, "continuation", snapshot);
+      scheduleIdleContinuation(goal, ctx);
       return;
     }
     const previous = currentContinuationState(ctx, goal.goalId) ?? createContinuationState(goal.goalId);
@@ -1859,6 +1905,7 @@ function installGoal(pi: ExtensionAPI): void {
       updatedAt: Math.floor(now / 1000),
     });
     if (blocked) {
+      clearIdleContinuation();
       syncPollingState();
       refreshGoalWidget?.();
       if (ctx.hasUI) {
@@ -1869,8 +1916,8 @@ function installGoal(pi: ExtensionAPI): void {
       }
       return;
     }
-    scheduleIdleContinuation(goal, ctx, "continuation", snapshot);
-  });
+    scheduleIdleContinuation(goal, ctx);
+  }
 
   // A compaction summary keeps run state but drops the coordinator skill's rules. Re-inject them
   // (or the skill's own rehydrate script output) so the model sees them before its next step.

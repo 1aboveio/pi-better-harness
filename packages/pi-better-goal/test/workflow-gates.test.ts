@@ -81,7 +81,7 @@ function setup(t: TestContext, skill = "rush-issues") {
     await commands.get("goal")?.handler(`/skill:${skill} #1`, ctx);
     bindPlan();
   };
-  return { ctx, entries, handlers, commands, userMessages, notices, scheduler, plan, bindPlan, startGoal, run, text, runDir, skillDir };
+  return { ctx, entries, handlers, commands, userMessages, notices, scheduler, plan, bindPlan, startGoal, run, text, runDir, skillDir, events: pi.events };
 }
 
 function setupRealScheduler(t: TestContext) {
@@ -535,22 +535,45 @@ test("auto-bind skips other skills, synthetic input, and completed goals are rep
 });
 
 test("a scheduler wait wakes the goal at the stated time and is not counted as no progress", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: Date.now() });
+  timersMocked.add(t);
   const h = setup(t);
+  let activity: "idle" | "unverified" | "running" = "idle";
+  let notify = () => {};
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  h.events.emit("pi-better-goal:register-provider", {
+    id: "subagents", activityVersion: 1,
+    onActivityChanged: (changed: () => void) => { notify = changed; return () => {}; },
+    getActivity: () => ({
+      providerId: "subagents", nextDeadline: null,
+      coverage: activity === "unverified" ? "unverified" : "verified",
+      items: activity === "running" ? [{ id: "worker", status: "running", active: true }] : [],
+    }),
+  });
   await h.startGoal();
   const waitingUntil = () => new Date(Date.now() + 600_000).toISOString();
   const waiting = () => h.scheduler([{ action: "wait", unit: "261", detail: `unit 261 is blocked (retry-ci); its next automatic attempt is at ${waitingUntil()}: keep a heartbeat` }]);
   const goalId = currentGoalSnapshot(h.ctx)!.goalId;
   const before = h.userMessages.length;
 
-  for (let cycle = 0; cycle < 3; cycle += 1) {
+  for (const [cycle, interruption] of ["idle", "unverified", "running"].entries()) {
     waiting();
     await h.handlers.get("agent_settled")?.({}, h.ctx);
-    t.mock.timers.tick(540_000);
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.equal(h.userMessages.length, before + cycle, `cycle ${cycle}: nothing is sent before the stated time`);
     t.mock.timers.tick(120_000);
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.equal(h.userMessages.length, before + cycle + 1, `cycle ${cycle}: the wake sends one continuation`);
+    if (interruption === "unverified" || interruption === "running") {
+      activity = interruption;
+      notify();
+      await flush();
+      activity = "idle";
+      notify();
+      await flush();
+    }
+    t.mock.timers.tick(479_999);
+    await flush();
+    assert.equal(h.userMessages.length, before + cycle, `${interruption}: nothing is sent before the stated time`);
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(h.userMessages.length, before + cycle + 1, `${interruption}: the wake sends one continuation at the deadline`);
     assert.match(h.userMessages.at(-1) ?? "", /Continue the existing goal/);
     await h.handlers.get("agent_start")?.({}, h.ctx);
     await h.handlers.get("agent_end")?.({ messages: [] }, h.ctx);
