@@ -18,7 +18,7 @@ if (mode === 'codex') {
         PATH: [path.dirname(process.execPath), path.join(env.SystemRoot, 'System32'), env.SystemRoot].join(';') });
 }
 const workspace = process.cwd();
-const outside = path.join(path.dirname(workspace), 'outside', 'marker.txt');
+const outside = path.join(__dirname, '..', 'outside', 'marker.txt');
 const input = randomBytes(256 * 1024);
 const payload = [path.join(__dirname, 'workload.cjs'), outside, mode];
 let exe = process.execPath;

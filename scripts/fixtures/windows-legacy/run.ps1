@@ -7,7 +7,8 @@ if (!( [Environment]::Is64BitProcess ) -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD6
 if (Get-LocalUser | Where-Object Name -like 'CodexSandbox*') { throw 'Use a fresh disposable VM' }
 $root = Join-Path $env:SystemDrive ('PiLegacy-' + [guid]::NewGuid().ToString('N'))
 $bin = "$root\bin"
-$work = "$root\work"
+$projects = "$root\projects"
+$work = "$projects\work"
 $outside = "$root\outside"
 $accounts = @()
 function Grant($path, $rule) {
@@ -24,7 +25,7 @@ try {
     New-Item -ItemType Directory $root | Out-Null
     icacls.exe $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
     if ($LASTEXITCODE) { throw 'Cannot protect fixture tree' }
-    New-Item -ItemType Directory $bin,$work,$outside | Out-Null
+    New-Item -ItemType Directory $bin,$projects,$outside | Out-Null
     Copy-Item "$PSScriptRoot\*.cjs" $bin
     Copy-Item $ArchivedLauncher "$bin\launch.mjs"
     Copy-Item (Get-Command node.exe).Source "$bin\node.exe"
@@ -40,15 +41,15 @@ try {
     $accounts += $owner
     $runner = Account 'PiRunner'
     $accounts += $runner
+    Grant $projects ('*{0}:(OI)(CI)M' -f $owner.User.SID.Value)
+    $init = Start-Process "$env:SystemRoot\system32\cmd.exe" -ArgumentList '/d /c mkdir work' -Credential $owner.Cred -LoadUserProfile -WorkingDirectory $projects -Wait -PassThru
+    if (!(Test-Path $work) -or (Get-Acl $work).GetOwner([Security.Principal.SecurityIdentifier]) -ne $owner.User.SID) { throw 'Caller must own the workspace' }
     foreach ($a in $accounts) { Grant $work ('*{0}:(OI)(CI)M' -f $a.User.SID.Value) }
     $acl = [IO.Directory]::GetAccessControl($work)
     $ruleSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-19-23-29-31')
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($ruleSid,'ReadAndExecute,Write','ObjectInherit,ContainerInherit','None','Allow'))
-    $acl.SetOwner($owner.User.SID)
     [IO.Directory]::SetAccessControl($work,$acl)
     Grant $outside ('*{0}:(OI)(CI)M' -f $owner.User.SID.Value)
-    $init = Start-Process whoami.exe -Credential $owner.Cred -LoadUserProfile -WorkingDirectory $root -Wait -PassThru
-    if ($init.ExitCode) { throw 'Cannot load caller profile' }
     $profilePath = (Get-CimInstance Win32_UserProfile | Where-Object SID -eq $owner.User.SID.Value).LocalPath
     if (!$profilePath) { throw 'Missing caller profile' }
     $codexHome = Join-Path $profilePath '.codex'
