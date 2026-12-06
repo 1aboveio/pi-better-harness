@@ -1388,6 +1388,102 @@ test("changed evidence resets accumulated backoff to the base delay", async (t) 
   await h.handlers.get("session_shutdown")?.({}, h.ctx);
 });
 
+for (const recovery of ["before", "after"] as const) {
+  test(`idle continuation survives unverified coverage that recovers ${recovery} its deadline`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 100_000 });
+    const h = createContinuationHarness();
+    let coverage: "verified" | "unverified" = "verified";
+    let notify = () => {};
+    let reads = 0;
+    h.events.emit("pi-better-goal:register-provider", {
+      id: "subagents", activityVersion: 1,
+      onActivityChanged: (changed: () => void) => { notify = changed; return () => {}; },
+      getActivity: () => {
+        reads += 1;
+        return { providerId: "subagents", coverage, nextDeadline: null, items: [] };
+      },
+    });
+    await h.handlers.get("session_start")?.({}, h.ctx);
+    t.after(async () => { await h.handlers.get("session_shutdown")?.({}, h.ctx); });
+    await h.commands.get("goal")?.handler("finish work", h.ctx);
+    await settleNetworkFailure(h);
+    const before = h.messages.length;
+
+    t.mock.timers.tick(20_000);
+    coverage = "unverified";
+    notify();
+    await flushPromises();
+    const unverifiedReads = reads;
+    t.mock.timers.tick(recovery === "before" ? 20_000 : 60_000);
+    await flushPromises();
+    assert.equal(h.messages.length, before);
+    assert.equal(reads, unverifiedReads, "waiting on coverage must not reread the provider");
+
+    coverage = "verified";
+    notify();
+    await flushPromises();
+    if (recovery === "before") {
+      t.mock.timers.tick(19_999);
+      await flushPromises();
+      assert.equal(h.messages.length, before, "recovery must still respect the original deadline");
+      t.mock.timers.tick(1);
+      await flushPromises();
+    }
+    assert.equal(h.messages.length, before + 1, "verified empty coverage releases the original wake");
+    notify();
+    await flushPromises();
+    t.mock.timers.tick(120_000);
+    await flushPromises();
+    assert.equal(h.messages.length, before + 1, "the wake is consumed once");
+  });
+}
+
+for (const transition of ["idle", "pause", "session switch"] as const) {
+  test(`idle continuation deferred by a busy host handles ${transition}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 100_000 });
+    const h = createContinuationHarness();
+    let reads = 0;
+    h.events.emit("pi-better-goal:register-provider", {
+      id: "subagents", activityVersion: 1, onActivityChanged: () => () => {},
+      getActivity: () => { reads += 1; return { providerId: "subagents", nextDeadline: null, items: [] }; },
+    });
+    let current = h.ctx;
+    await h.handlers.get("session_start")?.({}, current);
+    t.after(async () => { await h.handlers.get("session_shutdown")?.({}, current); });
+    await h.commands.get("goal")?.handler("finish work", h.ctx);
+    await settleNetworkFailure(h);
+    const before = h.messages.length;
+    const settledReads = reads;
+
+    // Pi can report busy before any new agent lifecycle event arrives.
+    h.setBusy(true);
+    t.mock.timers.tick(60_000);
+    await flushPromises();
+    t.mock.timers.tick(3_000);
+    await flushPromises();
+    assert.equal(h.messages.length, before, "busy Pi must not receive a Goal wake");
+    assert.equal(reads, settledReads, "busy Pi must not cause a provider read");
+
+    if (transition === "pause") await h.commands.get("goal")?.handler("pause", h.ctx);
+    h.setBusy(false);
+    if (transition === "session switch") {
+      await h.handlers.get("session_shutdown")?.({ reason: "resume" }, h.ctx);
+      current = {
+        ...h.ctx,
+        sessionManager: { getSessionId: () => "replacement", getBranch: () => [...h.entries] },
+      } as ExtensionContext;
+      await h.handlers.get("session_start")?.({ reason: "resume" }, current);
+    }
+    t.mock.timers.tick(10_000);
+    await flushPromises();
+    const expected = transition === "idle" ? before + 1 : before;
+    assert.equal(h.messages.length, expected, "only a still-current Goal can use the deferred wake");
+    t.mock.timers.tick(120_000);
+    await flushPromises();
+    assert.equal(h.messages.length, expected);
+  });
+}
+
 test("enlarged backoff is cancelled by background work or an interrupt", async (t) => {
   for (const cause of ["background", "interrupt"] as const) {
     await t.test(cause, async (subtest) => {
