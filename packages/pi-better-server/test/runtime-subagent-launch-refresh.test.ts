@@ -1,15 +1,39 @@
 import assert from "node:assert/strict";
-import { fork } from "node:child_process";
+import { execFile, fork } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { processMatchesStart } from "../src/daemon-owner.ts";
 import { WorkQueryExecutor } from "../src/runtime/query-executor.ts";
 import { startDaemon } from "../src/server.ts";
 import { makeEnv, waitFor } from "./helpers.ts";
+import { privateRuntimeNode } from "./private-runtime-node.ts";
 
-test("overlapping managed launch receipts share one trailing liveness refresh", { timeout: 30_000 }, async t => {
+const privateNode = privateRuntimeNode().node;
+const needsPrivateNode = privateNode !== realpathSync(process.execPath);
+
+test("overlapping managed launch receipts share one trailing liveness refresh", { timeout: needsPrivateNode ? 40_000 : 30_000 }, async t => {
+  // The liveness probe and the real daemon must execute in the same process.
+  if (needsPrivateNode) {
+    const { NODE_TEST_CONTEXT: _context, ...env } = process.env;
+    try {
+      const { stdout } = await promisify(execFile)(privateNode, [
+        "--import", "tsx", "--import", "../../scripts/isolate-registry.mjs",
+        "--test", "--test-reporter=tap", fileURLToPath(import.meta.url),
+      ], { cwd: fileURLToPath(new URL("..", import.meta.url)), env, signal: t.signal });
+      t.diagnostic(stdout.trim());
+    } catch (error) {
+      const child = error as Error & { stdout?: string; stderr?: string };
+      if (child.stdout) t.diagnostic(child.stdout.trim());
+      if (child.stderr) t.diagnostic(child.stderr.trim());
+      throw error;
+    }
+    return;
+  }
+
   const env = makeEnv();
   const release = join(env.cwd, "release");
   Object.assign(process.env, env.vars, { TMPDIR: env.root, LAUNCH_WORKSPACE: env.cwd,
@@ -50,14 +74,13 @@ test("overlapping managed launch receipts share one trailing liveness refresh", 
   const launched = new Set<string>();
   t.after(async () => {
     writeFileSync(release, "release");
-    for (const id of launched) {
+    await Promise.all([...launched].map(async id => {
       const { pid, pidStartTime } = JSON.parse(readFileSync(join(env.root, "pi-better-subagents/runs", id, "meta.json"), "utf8"));
-      try { await waitFor(`fixture worker ${id} to exit`, () => !processMatchesStart(pid, pidStartTime), 3000); }
-      catch (error) {
-        if (processMatchesStart(pid, pidStartTime)) process.kill(pid, "SIGKILL");
-        throw error;
-      }
-    }
+      if (!processMatchesStart(pid, pidStartTime)) return;
+      try { process.kill(-pid, "SIGKILL"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+      await waitFor(`fixture worker ${id} to exit`, () => !processMatchesStart(pid, pidStartTime), 3000);
+    }));
   });
   assert.equal((await Promise.race([once(parent, "message"), exited.then(() => { throw new Error(stderr); })]))[0].ready, true);
   const launch = async (key: string) => {
