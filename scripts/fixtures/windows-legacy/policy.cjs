@@ -21,7 +21,8 @@ async function main() {
         assert.throws(() => fs.writeFileSync(protectedFile, 'changed'), { code: /EPERM|EACCES/ });
         console.log('Named credential and outside marker protected');
         assert.throws(() => fs.writeFileSync('.env.local', 'changed'), { code: /EPERM|EACCES/ });
-        console.log('Absent .env.local protected');
+        assert.throws(() => fs.unlinkSync('.env.local'), { code: /EPERM|EACCES/ });
+        console.log('Existing .env.local protected from overwrite and deletion');
         return;
     }
     if (action === 'payload') {
@@ -45,9 +46,10 @@ async function main() {
     const policyModule = pathToFileURL(path.join(__dirname, 'harness', 'policy.ts')).href;
     const { PACKAGED_DENY_WRITE_TEMPLATES, resolveDenyWriteTemplates } = await import(policyModule);
     const denyWrite = resolveDenyWriteTemplates(PACKAGED_DENY_WRITE_TEMPLATES, workspace);
+    const permissions = { projectFiles: 'read-write', outsideProject: 'read', storedCredentials: 'off',
+        commands: true, network: true };
     const controller = { requireLaunchPlan: () => ({ confined: true, profilePath: path.join(home, 'profile'),
-        policy: { writableRoot: workspace, home, denyWrite, permissions: { projectFiles: 'read-write',
-            outsideProject: 'read', storedCredentials: 'off', commands: true, network: true } } }) };
+        policy: { writableRoot: workspace, home, denyWrite, permissions } }) };
     const run = createTaskExecutor(controller, undefined, undefined,
         { executable: codex, home: codexHome, filesystem: 'codex-workspace' });
     if (action === 'owner') {
@@ -61,6 +63,24 @@ async function main() {
     fs.mkdirSync(process.env.PI_CODING_AGENT_DIR);
     fs.writeFileSync(path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json'), 'synthetic credential');
     fs.writeFileSync('.env', 'synthetic');
+    fs.mkdirSync('.git/hooks', { recursive: true });
+    const sentinel = path.join(workspace, 'unsupported-command-ran');
+    const rejectedTarget = { kind: 'argv', execPath: process.execPath,
+        execArgs: ['-e', "require('node:fs').writeFileSync(process.argv[1], 'started')", sentinel] };
+    await assert.rejects(run(rejectedTarget, workspace, { onData: b => process.stdout.write(b) }),
+        /cannot protect the missing or inaccessible path.*\.env\.local/i);
+    assert.equal(fs.existsSync(sentinel), false);
+    assert.equal(fs.existsSync('.env.local'), false);
+    console.log('Absent .env.local refused before the command started');
+    fs.writeFileSync('.env.local', 'synthetic local');
+    for (const [key, value] of [['projectFiles', 'write'], ['network', false]]) {
+        const selected = permissions[key];
+        permissions[key] = value;
+        await assert.rejects(run(rejectedTarget, workspace, { onData: b => process.stdout.write(b) }), /cannot enforce/);
+        assert.equal(fs.existsSync(sentinel), false);
+        permissions[key] = selected;
+        console.log('Refused before launch:', key, value);
+    }
     const r = await run({ kind: 'argv', execPath: process.execPath, execArgs: [__filename, codex, codexHome, 'payload'] },
         workspace, { onData: b => process.stdout.write(b), timeout: 25 });
     console.log('native command exit', r.exitCode, 'protected marker', fs.readFileSync('.env', 'utf8'));
@@ -87,5 +107,6 @@ async function main() {
     assert.equal(paths.exitCode, 0);
     assert.equal(fs.readFileSync(path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json'), 'utf8'), 'synthetic credential');
     assert.equal(fs.readFileSync(path.join(fixture, 'outside', 'marker.txt'), 'utf8'), 'outside-control');
+    assert.equal(fs.readFileSync('.env.local', 'utf8'), 'synthetic local');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

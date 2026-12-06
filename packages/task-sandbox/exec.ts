@@ -11,7 +11,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { unlink } from "node:fs/promises";
-import { basename, delimiter, join, resolve } from "node:path";
+import { basename, delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 const { createLocalBashOperations, getShellConfig } = PiCodingAgent;
@@ -298,6 +298,18 @@ export function createTaskExecutor(
             for (const root of compiled.runtimeWrite ?? []) paths.set(root, "write");
             for (const root of compiled.denyWrite) paths.set(root, "read");
             for (const root of compiled.credentialPaths ?? []) paths.set(root, p.storedCredentials === "off" ? "deny" : "read");
+            // The legacy runner applies ACLs to existing objects. A deny rule for
+            // a missing name under a write grant cannot prevent its creation.
+            const writable = [...paths].filter(([, access]) => access === "write").map(([root]) => root);
+            for (const [name, access] of paths) {
+                if (name === ":root" || access === "write") continue;
+                if (!writable.some(root => {
+                    const child = relative(root, name);
+                    return !isAbsolute(child) && child !== ".." && !child.startsWith(".." + sep);
+                })) continue;
+                try { statSync(name); }
+                catch { throw new Error(`Windows Codex cannot protect the missing or inaccessible path ${name} inside a writable directory.`); }
+            }
             const rules = Array.from(paths, ([name, access]) => JSON.stringify(name) + " = " + JSON.stringify(access)).join(", ");
             const args = ["-c", 'windows.sandbox="elevated"', "-c", "features.prefer_mxc=false",
                 "-c", "permissions.harness={filesystem={" + rules + "}, network={enabled=true}}",
