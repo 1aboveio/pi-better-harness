@@ -108,6 +108,22 @@ gh workflow run ci.yml --repo 1aboveio/pi-better-harness --ref "$RESEARCH_REF" \
 
 A native Windows Server run can qualify fixture behavior on that build. Corporate Windows 11 application control, endpoint controls and proxies remain separately unverified. Reopen the ACL admission question only after both target cases and adverse controls pass for the full trusted lifecycle on Windows x64 under the ordinary account. Preserve the runtime identity and owner fencing throughout upgrade and rollback. Coordinate follow-up with the Runtime Doctor and candidate-selection owners from #1049 and #1045. [Issue acceptance criteria](https://github.com/1aboveio/pi-better-harness/issues/1066)
 
+## C1 experiment on both reported ACLs
+
+**No-Go for admitting these cache paths with the tested C1 design.** The artifact verifies and preassembles the Server tree, while the pinned Node resolver can still read data from its ancestors. Keep the production ACL policy. The result applies to this layout and bootstrap, and leaves a different, demonstrably closed loader design open for future evaluation.
+
+The [native Windows run](https://github.com/1aboveio/pi-better-harness/actions/runs/47656067837/job/146102635748) passed on Windows Server 2025 x64, build `10.0.26100`, at `8c0f23736dc9ca5c02797dc2cd65b8d828868215`. Two builds from the same verified runtime produced manifest SHA-256 `2ab71bd26ac533367af8f57e15614273f941933ec82a984103bf584394ac02d6`. An ordinary user verified and staged that closure in all three locations, with the same separately pinned Node `24.14.1` executable on the approved volume.
+
+| Cache ancestry | C1 stage and import probe | Unchanged Managed control |
+| --- | --- | --- |
+| Strict-compatible NTFS | Staged and imported. Node resolved and read the ancestor JSON marker. | Installed tools started Managed, ran deterministic tasks and recovered results offline. |
+| Fixed NTFS volume root with a live peer's non-inheriting `0x4` | Staged and imported. Node resolved and read the volume-root JSON marker. | Doctor reported the exact `0x4`, and Managed refused the configured path and exhausted the blocked alternatives. |
+| Profile ancestor with inheritable `0x1201bf` and a protected child | Staged and imported. Node resolved and read the profile-ancestor JSON marker. | Managed refused the cache and Auto selected Direct. |
+
+In every case, CommonJS and ESM resolved and read the outside JSON marker, and `findPackageJSON()` returned its outside metadata path. The in-tree and missing-package controls also behaved as expected. A separate guarded import phase observed 1,775 in-tree loads, imported Server and SDK `1.7.0`, and used the in-tree Koffi `3.4.0` for a process identity query. Snapshots matched the pinned Node, candidate Koffi, and the three expected System32 images. The TUI native image and DLL lookup history were not observed. Both exact ancestor ACEs and the protected child ACLs were unchanged. Local artifact checks also refused a changed manifest, changed files, extra entries and links.
+
+The fixture created the benign marker. It did not demonstrate a peer supplying a dependency to a real Managed launch. The experiment imported a verified C1 tree and exercised the existing Managed lifecycle separately with the incumbent artifact. C1 Managed launch, Guardian restart, workers, activation and rollback remain unqualified. A successor design must close ancestor lookup before a lifecycle pass can support any change in cache admission.
+
 ## Reproduction
 
 From the checkout root on macOS arm64, run the footprint probe in Bash. It stages only released artifacts and the checked-in dependency lock into a fresh temporary directory. `curl`, `jq`, `rg`, `shasum`, `unzip` and BSD `tar` are required. To retry a single target after an interruption, use a fresh measurement directory and restrict the `for target` loop to that target. For Windows qualification, use the pinned Windows executable and native npm behavior.
