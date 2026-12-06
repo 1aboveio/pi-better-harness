@@ -342,25 +342,27 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     const at = Date.now();
     const mode = setting.gate.mode;
     const generation = observationGeneration;
+    const rule: SupervisorObservation["gate"] = scope && candidate.ruleReview ? { source: "Rule", result: "review", reason: candidate.ruleReview } :
+      { source: "Rule", result: "skip", reason: candidate.ruleSkip };
+    // A known Rule skip only writes an observation. It neither uses nor waits for the analysis slot.
+    const needsAnalysis = !!scope && candidate.trigger !== "healthy-wait" && (mode !== "Rule" || rule.result === "review");
     const busy = classifying || !!pending;
-    const controller = new AbortController();
-    const classify = !!scope && candidate.trigger !== "healthy-wait" && !busy;
-    if (classify) { classifying = true; activeGate = controller; gateTool = candidate.tool; }
+    const controller = needsAnalysis && !busy ? new AbortController() : undefined;
+    if (controller) { classifying = true; activeGate = controller; gateTool = candidate.tool; }
     const fresh = () => generation === observationGeneration && ctx.sessionManager.getSessionId() === sessionId &&
       scenarioRevision(stall) === setting.revision && scopeEvidence(ctx.sessionManager.getBranch())?.revision === scope?.revision;
     try {
       if (await attachRecipient.eventRequest("event-lookup", { eventId: id })) return;
-      const rule: SupervisorObservation["gate"] = scope && candidate.ruleReview ? { source: "Rule", result: "review", reason: candidate.ruleReview } :
-        { source: "Rule", result: "skip", reason: candidate.ruleSkip };
       const cooldownKey = `${scope?.revision}/${candidate.cooldownKey ?? candidate.trigger}`;
       const prior = cooldowns.get(cooldownKey);
       let gate: SupervisorObservation["gate"] = { ...rule, mode };
       if (!fresh()) {
         gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed before classification." };
       } else if (scope && candidate.trigger !== "healthy-wait") {
-        if (busy || prior !== undefined && at - prior < setting.gate.cooldownSeconds * 1000) {
-          gate = { source: "Policy", mode, result: "suppressed", reason: busy ? "Another Supervisor analysis is running." : "This trigger is within the review cooldown." };
-        } else {
+        const activeAnalysis = needsAnalysis && busy;
+        if (activeAnalysis || prior !== undefined && at - prior < setting.gate.cooldownSeconds * 1000) {
+          gate = { source: "Policy", mode, result: "suppressed", reason: activeAnalysis ? "Another Supervisor analysis is running." : "This trigger is within the review cooldown." };
+        } else if (mode !== "Rule" && controller) {
           gate = await classifier.gate(ctx.modelRegistry, mode, setting.gate.classifier, candidate, rule, controller.signal, async signal => {
             const client = await connect(pi, ctx, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
             try {
@@ -394,7 +396,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     } catch { /* A disconnected owner cannot create a steering review. */ }
     finally {
       observations.delete(id);
-      if (activeGate === controller) { activeGate = undefined; classifying = false; gateTool = undefined; }
+      if (controller && activeGate === controller) { activeGate = undefined; classifying = false; gateTool = undefined; }
     }
   }
 
@@ -510,6 +512,17 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       supersede();
       clearStall(ctx);
     }
+    const minimum = goalStallThresholds().stallMs ?? DEFAULT_STALL_THRESHOLDS.stallMs;
+    if (!value) repeats.reset();
+    const since = value && !stallObserved ? repeats.record(value.fingerprint, at, minimum) : undefined;
+    // When one result triggers both observations, admit the stall candidate first.
+    if (value && since !== undefined) {
+      stallObserved = true;
+      void observe(ctx, { trigger: "repeated-read", identity: [repeatAnchor, value.fingerprint], fingerprint: value.fingerprint,
+        cooldownKey: `repeated-read:${value.fingerprint}`, evidence: `Repeated successful ${value.tool} calls on ${value.target} with identical arguments and output. Evidence ${value.fingerprint}.`,
+        timing: `At least three matching reads across ${at - since} ms (threshold ${minimum} ms).`,
+        ruleReview: "Identical successful reads crossed the stall interval.", ruleSkip: "No active Outcome is available." }, setting);
+    }
     const condition = event.isError ? "tool-error" : "tool-success";
     if (conditions.includes(condition) && event.toolCallId) {
       const tool = event.toolName.slice(0, 128);
@@ -517,15 +530,6 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
         evidence: `${tool} ${event.isError ? "reported an error" : "completed successfully"}.`, timing: "Observed when the owning Pi received the tool result.",
         ruleSkip: event.isError ? "A tool error alone does not establish a stall." : "The tool completed successfully." }, setting);
     }
-    const minimum = goalStallThresholds().stallMs ?? DEFAULT_STALL_THRESHOLDS.stallMs;
-    if (!value) repeats.reset();
-    const since = value && !stallObserved ? repeats.record(value.fingerprint, at, minimum) : undefined;
-    if (!value || since === undefined) return;
-    stallObserved = true;
-    void observe(ctx, { trigger: "repeated-read", identity: [repeatAnchor, value.fingerprint], fingerprint: value.fingerprint,
-      cooldownKey: `repeated-read:${value.fingerprint}`, evidence: `Repeated successful ${value.tool} calls on ${value.target} with identical arguments and output. Evidence ${value.fingerprint}.`,
-      timing: `At least three matching reads across ${at - since} ms (threshold ${minimum} ms).`,
-      ruleReview: "Identical successful reads crossed the stall interval.", ruleSkip: "No active Outcome is available." }, setting);
   });
 }
 

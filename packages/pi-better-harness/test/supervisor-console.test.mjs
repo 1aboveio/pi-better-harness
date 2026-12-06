@@ -714,22 +714,47 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.equal(override.model, "fixture-diagnosis/fixture-model");
   assert.equal(override.effort, "low");
 
-  const read = path => owner.result("read", {path}, {content:[{type:"text", text:"Same bounded fixture"}]});
+  let readCount = 0;
+  const read = path => owner.result("read", {path}, {toolCallId:`read-${++readCount}`, content:[{type:"text", text:"Same bounded fixture"}]});
   const matchReads = async path => {
     await read(path);
     await delay(5); // Cross the production detector's positive minimum interval.
     await read(path);
     await read(path);
   };
+  await changeTriggers({...ruleSettings, conditions:["tool-success", "repeated-read"]});
+  const overlapCursor = (await api("events", scope)).cursor;
+  const beforeOverlap = {diagnoses:diagnosisCalls, classifiers:classifierCalls, ownerReads:ownerReads.callCount(), peerReads:peerReads.map(mock => mock.callCount())};
   answerAdvice = false;
   await matchReads("logs");
-  await waitFor("the owner records no advice", async () => (await api("events", scope)).events[0]?.diagnosis === "No advice", 5000).catch(async error => {
-    t.diagnostic(JSON.stringify(await api("events", scope)));
-    throw error;
+  let overlap;
+  await waitFor("both triggers are journaled and the stall reaches diagnosis", async () => {
+    overlap = (await api("events", {...scope, after:overlapCursor})).events;
+    return overlap.filter(row => row.trigger === "tool-outcome").length === 3 &&
+      overlap.some(row => row.trigger === "repeated-read" && (row.gate.result !== "review" || row.diagnosis !== null));
   });
-  await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
-  await browser("wait", ".supervisor-rows > li:first-child .supervisor-event-heading");
-  await browser("click", ".supervisor-rows > li:first-child .supervisor-event-heading");
+  const successfulReads = overlap.filter(row => row.trigger === "tool-outcome");
+  for (const row of successfulReads) {
+    assert.equal(row.evidence, "read completed successfully.");
+    assert.equal(row.gate.source, "Rule");
+    assert.equal(row.gate.result, "skip");
+    assert.equal(row.reviewId, null);
+  }
+  const stalls = overlap.filter(row => row.trigger === "repeated-read");
+  assert.equal(stalls.length, 1);
+  const [diagnosed] = stalls;
+  assert.equal(diagnosed.gate.result, "review", JSON.stringify(diagnosed.gate));
+  assert.equal(diagnosed.diagnosis, "No advice");
+  assert.equal(diagnosisCalls - beforeOverlap.diagnoses, 1);
+  assert.equal(classifierCalls - beforeOverlap.classifiers, 0);
+  assert.deepEqual(peerReads.map((mock, i) => mock.callCount() - beforeOverlap.peerReads[i]), Array(peerReads.length).fill(0));
+  t.diagnostic(`Overlapping triggers: ${ownerReads.callCount() - beforeOverlap.ownerReads} owner branch reads, 0 peer branch reads, 3 tool outcomes, 1 stall diagnosis`);
+  await changeTriggers(ruleSettings);
+  await eventsLink();
+  const overlapHeading = row => `li[data-sequence="${row.sequence}"] .supervisor-event-heading`;
+  await browser("wait", overlapHeading(successfulReads[0]));
+  assert.match(await browser("get", "text", overlapHeading(successfulReads[0])), /Tool outcome.*Rule Skip/s);
+  await browser("click", overlapHeading(diagnosed));
   await browser("wait", "--text", "No advice");
   const filter = label => `.supervisor-filters ${label}`;
   await browser("fill", filter("label:nth-child(1) input"), root);
