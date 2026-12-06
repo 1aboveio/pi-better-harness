@@ -152,7 +152,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   }
 
   function historicalScope(ctx: ExtensionContext, row: SupervisorEvent) {
-    if (ctx.sessionManager.getSessionId() !== row.sessionId || scenarioRevision(stall) !== row.settingsRevision) return false;
+    if (ctx.sessionManager.getSessionId() !== row.sessionId) return false;
     const branch = ctx.sessionManager.getBranch();
     return branch.some(entry => entry.id === row.branch) && scopeEvidence(branch)?.revision === row.outcomeRevision;
   }

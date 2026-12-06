@@ -7,6 +7,7 @@ import { processMatchesStart } from "../daemon-owner.ts";
 /** Private fixed-host registrations, not client-supplied trust decisions. */
 export class CatalogAdmission {
   private live = new Map<string, object>();
+  private grantsBySocket = new Map<object, Set<string>>();
   private revoked = new Set<string>();
   private root: string;
   private instanceId: string;
@@ -35,6 +36,9 @@ export class CatalogAdmission {
     if (this.revoked.has(record.id)) throw new Error("catalog-host-revoked");
     if (this.live.has(record.id) && this.live.get(record.id) !== socket) throw new Error("catalog-host-already-bound");
     this.live.set(record.id, socket);
+    let grants = this.grantsBySocket.get(socket);
+    if (!grants) this.grantsBySocket.set(socket, grants = new Set());
+    grants.add(record.id);
   }
   verify(authority: unknown, socket?: object) {
     const record = this.read(authority);
@@ -43,7 +47,10 @@ export class CatalogAdmission {
     return record;
   }
   close(socket: object) {
-    for (const [id, owner] of this.live) if (owner === socket) {
+    const grants = this.grantsBySocket.get(socket);
+    if (!grants) return;
+    this.grantsBySocket.delete(socket);
+    for (const id of grants) {
       this.live.delete(id);
       try { rmSync(join(this.root, `${id}.json`), { force: true }); }
       catch { this.revoked.add(id); }

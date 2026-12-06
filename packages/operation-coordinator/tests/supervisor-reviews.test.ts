@@ -57,12 +57,21 @@ test("owner filters page observations and recover event, diagnosis, confirmation
     const first = events.page(filter, {});
     assert.deepEqual(first.events.map(event => event.id), Array.from({ length: 32 }, (_, i) => `saved-${33 - i}`));
     assert.deepEqual(events.page(filter, { before: first.nextCursor }).events.map(event => event.id), ["saved-1", "saved-0"]);
+    const queryDb = new DatabaseSync(h.path, { readOnly: true });
+    t.after(() => queryDb.close());
+    const replayPlan = queryDb.prepare(`EXPLAIN QUERY PLAN SELECT e.id FROM supervisor_event_changes source
+        CROSS JOIN supervisor_events e ON e.seq = source.event_seq
+        WHERE source.workspace = ? AND source.session_id = ? AND source.trigger_type = ? AND source.result = ? AND source.seq > ?
+        ORDER BY source.seq LIMIT ?`);
     for (const count of [1, 16]) {
         for (let i = 0; i < count; i++) events.record({ ...scope, sessionId: `unrelated-${i}` }, row(`unrelated-${count}-${i}`));
         const before = events.page(filter, {}).cursor;
         const observed = events.record(scope, row(`observation-${count}`))!;
         assert.equal(events.page(filter, { after: before }).events[0]?.id, observed.id);
         assert.equal(events.page(filter, { after: before }).events.length, 1);
+        const plan = replayPlan.all(scope.workspace, scope.sessionId, filter.trigger, filter.result, before, 33).map(row => String(row.detail));
+        assert.match(plan.join("\n"), /SEARCH source .*workspace=\? AND session_id=\? AND trigger_type=\? AND result=\? AND seq>\?/);
+        assert.match(plan.join("\n"), /SEARCH e USING INTEGER PRIMARY KEY/);
     }
     const missed = events.reportMissed(events.get(scope, "saved-0")!);
     assert.equal(events.reportMissed(missed).missedId, missed.missedId);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, fork } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -274,6 +274,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const { default: background } = await import("../../pi-better-background-tasks/src/index.ts");
   const { observedProfile } = await import("../../pi-better-background-tasks/src/shared-runtime-profile.ts");
   const { OUTCOME_ENTRY } = await import("../extensions/task-context/outcome-state.ts");
+  const { waitFor } = await import("../../pi-better-server/test/helpers.ts");
   const root = realpathSync(mkdtempSync(join(tmpdir(), "sv-")));
   const ownerDir = join(root, "owner"), otherDir = join(root, "other");
   for (const agentDir of [ownerDir, otherDir]) mkdirSync(agentDir);
@@ -290,9 +291,11 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   }}}));
   const oldDir = process.env.PI_CODING_AGENT_DIR;
   const oldStall = process.env.PI_BETTER_STALL_MS;
+  const oldWake = process.env.PI_BETTER_GOAL_DISABLE_WAKE;
   process.env.PI_CODING_AGENT_DIR = ownerDir;
   process.env.PI_BETTER_STALL_MS = "1";
   const releaseWait = join(root, "release-wait");
+  const droppedReceipt = join(root, "dropped-receipt");
   const sessions = [], clients = [];
   let daemon;
   async function stopRuntime() {
@@ -316,12 +319,14 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
       else process.env.PI_CODING_AGENT_DIR = oldDir;
       if (oldStall === undefined) delete process.env.PI_BETTER_STALL_MS;
       else process.env.PI_BETTER_STALL_MS = oldStall;
+      if (oldWake === undefined) delete process.env.PI_BETTER_GOAL_DISABLE_WAKE;
+      else process.env.PI_BETTER_GOAL_DISABLE_WAKE = oldWake;
       rmSync(serverDir, {recursive:true, force:true});
       rmSync(root, {recursive:true, force:true});
     }
   });
   async function startRuntime() {
-    const env = {...process.env, PI_CODING_AGENT_DIR:ownerDir, PI_SERVER_DIR:serverDir};
+    const env = {...process.env, PI_CODING_AGENT_DIR:ownerDir, PI_SERVER_DIR:serverDir, PI_TEST_SUPERVISOR_LOST_RECEIPT:droppedReceipt};
     delete env.PI_SERVER_ACTIVATION_ID;
     delete env.PI_SERVER_RUNTIME_MANIFEST;
     delete env.PI_SERVER_GUARDIAN_REBIND;
@@ -371,6 +376,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
       result(toolName, input, result) {
         return session.extensionRunner.emitToolResult({type:"tool_result", toolName, toolCallId:`${toolName}-test`, input, isError:false, ...result});
       },
+      boundary() { return session.extensionRunner.emit({type:"agent_settled", messages:[]}); },
       async review() {
         const tool = session.extensionRunner.getToolDefinition("supervisor_review");
         return (await tool.execute("inspect", {scenario:"scope-review"}, undefined, undefined, ctx)).content[0].text;
@@ -393,7 +399,9 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const sessionFile = manager.getSessionFile();
   assert.ok(sessionFile);
   const owner = await headless(ownerDir, manager, true);
-  const peer = await headless(ownerDir);
+  const peerManager = SessionManager.create(root, ownerDir);
+  peerManager.appendCustomEntry("fixture-branch", {});
+  const peer = await headless(ownerDir, peerManager);
   const ownerClient = await owner.connect(), peerClient = await peer.connect();
   const web = await consoleServer(t, ownerDir), other = await consoleServer(t, otherDir);
   const api = async (op, fields = {}) => {
@@ -495,36 +503,69 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     await read(path);
     await read(path);
   };
-  await matchReads("build-state");
+  answerAdvice = false;
+  await matchReads("logs");
+  await waitFor("the owner records no advice", async () => (await api("events", scope)).events[0]?.diagnosis === "No advice", 5000).catch(async error => {
+    t.diagnostic(JSON.stringify(await api("events", scope)));
+    throw error;
+  });
+  await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
+  await browser("wait", ".supervisor-rows > li:first-child .supervisor-event-heading");
+  await browser("click", ".supervisor-rows > li:first-child .supervisor-event-heading");
+  await browser("wait", "--text", "No advice");
+  const filter = label => `.supervisor-filters ${label}`;
+  await browser("fill", filter("label:nth-child(1) input"), root);
+  await browser("fill", filter("label:nth-child(2) input"), scope.sessionId);
+  await browser("select", filter("label:nth-child(3) select"), "healthy-wait");
+  await browser("select", filter("label:nth-child(4) select"), "skip");
+  await browser("find", "role", "button", "click", "--name", "Apply filters", "--exact");
+  await browser("wait", "--text", "Rule Skip");
+  assert.equal(await browser("get", "count", ".supervisor-event-heading"), "1");
+  await browser("click", ".supervisor-event-heading");
+  await browser("find", "role", "button", "click", "--name", "Request review", "--exact");
+  await waitFor("historical scoped review completed", async () => (await api("events", {...scope, trigger:"healthy-wait", result:"skip"})).events[0]?.diagnosis === "No advice");
+  await browser("wait", "--text", "No advice");
+  const captures = process.env.PI_SUPERVISOR_SCREENSHOTS;
+  if (captures) await browser("screenshot", join(captures, "1084-supervisor-events.png"), "--full");
+  await browser("set", "viewport", "390", "844");
+  assert.equal(await browser("eval", "document.documentElement.scrollWidth === innerWidth"), "true");
+  if (captures) await browser("screenshot", join(captures, "1084-supervisor-events-mobile.png"), "--full");
+  await browser("set", "viewport", "1280", "900");
+
+  answerAdvice = true;
+  const draftFor = async path => {
+    await matchReads(path);
+    let row;
+    await waitFor(`draft ready for ${path}`, async () => {
+      row = (await api("events", scope)).events[0];
+      return row?.evidence.includes(path) && !!row.reviewId;
+    });
+    return api("open", {id:row.reviewId});
+  };
+  const request = row => ({id:row.id, expectedRevision:row.revision, evidenceRevision:row.evidenceRevision});
+  const dismissed = await draftFor("dismiss-check");
+  await api("rate", {id:dismissed.id, advice:"reject"});
+  assert.equal((await api("dismiss", request(dismissed))).decision, "dismissed");
+  const stale = await draftFor("confirmation-check");
+  await read("different-confirmation-evidence");
+  assert.equal((await api("confirm", request(stale))).decision, "stale");
+  const superseded = await draftFor("handoff-check");
+  process.env.PI_BETTER_GOAL_DISABLE_WAKE = "1";
+  assert.equal((await api("confirm", request(superseded))).delivery, "pending");
+  await read("different-handoff-evidence");
+  delete process.env.PI_BETTER_GOAL_DISABLE_WAKE;
+  await owner.boundary();
+  await waitFor("queued stall delivery is retired after the evidence changes", async () => (await api("open", {id:superseded.id})).delivery === "stale");
+  assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
+  assert.deepEqual(steering(peerManager), []);
+  const callsBeforeDraft = diagnosisCalls;
+  const draft = await draftFor("build-state");
   await read("build-state");
   await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
   await browser("wait", "--text", "Rule Review");
   await browser("click", ".supervisor-rows > li:first-child .supervisor-event-heading");
   await browser("wait", "--text", "Draft ready");
-  assert.equal(diagnosisCalls, 1);
-  await browser("click", '.rail a[href="/supervisor/pending"]');
-  await browser("wait", "--text", "Send steering · Repeated-read stall");
-  await browser("find", "role", "link", "click", "--name", "Send steering · Repeated-read stall", "--exact");
-  await browser("wait", "--text", "Inspect the build state.");
-  assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
-  await browser("find", "role", "button", "click", "--name", "Edit & send", "--exact");
-  const approved = "Check the current build stage.\nKeep the original scope.";
-  await browser("fill", ".supervisor-confirmation textarea", approved);
-  await browser("find", "role", "button", "click", "--name", "Send to session", "--exact");
-  await browser("wait", "--text", "Confirmation recorded.");
-  const draftId = (await api("events", {...scope, trigger:"repeated-read", result:"review"})).events[0].reviewId;
-  for (let i = 0; i < 30 && !(await api("open", {id:draftId})).receipt; i++) await delay(100);
-  await browser("find", "role", "button", "click", "--name", "Refresh", "--exact");
-  await browser("wait", "--text", "Recipient receipt");
-  assert.deepEqual(steering(SessionManager.open(sessionFile)).map(entry => entry.content), [approved]);
-
-  answerAdvice = false;
-  await matchReads("logs");
-  await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
-  await browser("wait", ".supervisor-rows > li:first-child .supervisor-event-heading");
-  await browser("click", ".supervisor-rows > li:first-child .supervisor-event-heading");
-  await browser("wait", "--text", "No advice");
-  assert.deepEqual(steering(SessionManager.open(sessionFile)).map(entry => entry.content), [approved]);
+  assert.equal(diagnosisCalls, callsBeforeDraft + 1);
   await browser("find", "role", "link", "click", "--name", "Supervisor Settings", "--exact");
   await browser("wait", "--text", "Available in the personal model registry");
   await browser("select", 'select[name="effort"]', "inherit");
@@ -551,6 +592,33 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.match(await foreign.review(), /scenario is disabled/);
   process.env.PI_CODING_AGENT_DIR = ownerDir;
 
+  await open(web, "/supervisor/pending");
+  await browser("wait", "--text", "Send steering · Repeated-read stall");
+  await browser("find", "role", "link", "click", "--name", "Send steering · Repeated-read stall", "--exact");
+  await browser("wait", "--text", "Inspect the build state.");
+  assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
+  await browser("find", "role", "button", "click", "--name", "Edit & send", "--exact");
+  const approved = "Check the current build stage.\nKeep the original scope.";
+  await browser("fill", ".supervisor-confirmation textarea", approved);
+  const beforeRestart = (await api("events", scope)).cursor;
+  const lost = once(daemon, "exit");
+  await browser("find", "role", "button", "click", "--name", "Send to session", "--exact");
+  assert.deepEqual(await lost, [null, "SIGKILL"]);
+  assert.ok(existsSync(droppedReceipt));
+  const [appended] = steering(SessionManager.open(sessionFile));
+  assert.equal(appended?.content, approved);
+  assert.equal(readFileSync(droppedReceipt, "utf8"), appended.id);
+  await startRuntime();
+  await waitFor("the exact receipt after daemon restart", async () => (await api("open", {id:draft.id})).receipt?.entryId === appended.id);
+  await browser("find", "role", "button", "click", "--name", "Refresh", "--exact");
+  await browser("wait", "--text", "Recipient receipt");
+  const catchUp = await api("events", {...scope, after:beforeRestart});
+  assert.deepEqual(catchUp.events.map(event => event.reviewId), [draft.id]);
+  assert.equal(catchUp.events[0].delivery.receipt.entryId, appended.id);
+  assert.deepEqual((await api("events", {...scope, after:catchUp.cursor})).events, []);
+  assert.deepEqual(steering(SessionManager.open(sessionFile)).map(entry => entry.content), [approved]);
+  assert.deepEqual(steering(peerManager), []);
+
   await stopRuntime();
   await startRuntime();
   const restarted = await headless(ownerDir, SessionManager.open(sessionFile));
@@ -559,7 +627,6 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await open(restartedWeb, "/supervisor/settings");
   await enabled(true);
   for (const scenario of scenarioInputs) assert.equal(await checked("#supervisor-" + scenario), "true");
-  const captures = process.env.PI_SUPERVISOR_SCREENSHOTS;
   if (captures) await browser("screenshot", join(captures, "1083-supervisor-settings.png"), "--full");
   await browser("set", "viewport", "390", "844");
   if (captures) await browser("screenshot", join(captures, "1083-supervisor-settings-mobile.png"), "--full");

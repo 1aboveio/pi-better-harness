@@ -66,7 +66,9 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       const draft = command.originalText === undefined ? undefined : {
         originalText: text(command.originalText, "draft", 8192), verification: text(command.verification, "verification", 2048),
       };
-      if (setting() !== row.settingsRevision || !allowed(row.sessionId)) return journal.diagnose(row, "Evidence or settings changed");
+      const revision = setting();
+      if (!allowed(row.sessionId) || !revision || revision !== row.settingsRevision && (draft || !row.requested))
+        return journal.diagnose(row, "Evidence or settings changed");
       return journal.diagnose(row, diagnosis, draft);
     },
     console(command: Record<string, unknown>) {
