@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { cursorKind } from "./shared-log-utils.domain.mjs";
-import { managedUnavailable, observedProfile, verifyRuntimeOwner } from "./shared-runtime-profile.domain.mjs";
+import { observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
 const hostedClients = new WeakSet();
 const connectionAborts = new WeakMap();
 const clients = new WeakMap();
@@ -110,9 +110,11 @@ function observationClient(pi, scope) {
                 }
             }
             const root = await realpath(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"));
-            const startup = observedProfile(root)?.snapshot();
+            const profile = observedProfile(root);
+            const startup = profile && await waitForProfile(profile, controller.signal);
             if (startup && (startup.managed.status !== "available" || startup.backends.backgroundTasks !== "managed")) {
-                throw startup.managed.status === "available" ? new Error("Background Tasks use Direct in this process.") : managedUnavailable(startup.managed);
+                throw startup.backends.backgroundTasks === "direct" ? new Error("Background Tasks use Direct in this process.")
+                    : profile.componentUnavailable("backgroundTasks");
             }
             const registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal }));
             if (registration.version !== 1 || registration.agentDir !== root)

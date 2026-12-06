@@ -2,7 +2,7 @@ import { createAgentSession, initTheme, DefaultResourceLoader, SessionManager, S
 import subagents from '../../../pi-better-subagents/index.ts';
 import background from '../../../pi-better-background-tasks/src/index.ts';
 import { getObservedWaitHost } from '../../../pi-better-background-tasks/src/observed-waits.ts';
-import { observedProfile } from '../../../harness-settings/runtime-profile.ts';
+import { observedProfile } from '../../../pi-better-background-tasks/src/shared-runtime-profile.ts';
 let backgroundApi: any;
 const capturedBackground = (pi: any) => { backgroundApi = pi; return background(pi); };
 const cwd = process.env.LAUNCH_WORKSPACE!, agentDir = process.env.PI_CODING_AGENT_DIR!;

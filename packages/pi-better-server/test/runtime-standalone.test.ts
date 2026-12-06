@@ -77,7 +77,9 @@ test("packed standalone packages use one pinned socket runtime, including cached
   assert.equal(packedServer.code, 0, packedServer.stderr);
   const serverArchive = join(evidence, JSON.parse(packedServer.stdout.slice(packedServer.stdout.indexOf("[")))[0].filename);
   for (const name of ["pi-better-subagents", "pi-better-background-tasks"]) {
-    const packed = await execute("npm", ["pack", "--json", "--pack-destination", evidence], join(packWorkspace, "packages", name), env);
+    const packed = await execute("npm", ["pack", "--json", "--pack-destination", evidence], join(packWorkspace, "packages", name), {
+      ...env, PI_RUNTIME_SERVER_PACKAGE_DIR: join(packWorkspace, "packages/pi-better-server"),
+    });
     writeFileSync(join(evidence, `${name}-pack.log`), packed.stderr);
     assert.equal(packed.code, 0, packed.stderr);
     const record = JSON.parse(packed.stdout.slice(packed.stdout.indexOf("[")))[0]; sizes[name] = record.size;
@@ -92,6 +94,22 @@ test("packed standalone packages use one pinned socket runtime, including cached
   }
   writeFileSync(join(evidence, "package-sizes.json"), JSON.stringify(sizes, null, 2));
   const started = performance.now();
+  // The startup worker uses an empty execArgv. Replay a prefetched download
+  // in the fixture process, using the packaged installer and its digest checks.
+  if (env.PI_TEST_NODE_ARCHIVE) {
+    const platform = `${process.platform}-${process.arch}`;
+    const cli = pathToFileURL(clients[0]!);
+    const stage = await execute(process.execPath, ["--input-type=module", "-e", `
+      import {readFileSync} from 'node:fs';
+      import {stageLocalRuntime} from ${JSON.stringify(new URL("../startup/stage-local.mjs", cli).href)};
+      import {readPackagedServerArchive} from ${JSON.stringify(new URL("../startup/artifact.mjs", cli).href)};
+      const manifest=JSON.parse(readFileSync(new URL(${JSON.stringify(new URL(`../../artifacts/${platform}.json`, cli).href)}),'utf8'));
+      const bytes=readPackagedServerArchive(${JSON.stringify(dirname(createRequire(cli).resolve("pi-better-server/package.json")))},${JSON.stringify(platform)});
+      await stageLocalRuntime({artifact:{...manifest,bytes},agentDir:process.env.PI_CODING_AGENT_DIR,onProgress:console.log});
+    `], workspace, env, t.signal);
+    writeFileSync(join(evidence, "stage-prefetched-runtime.log"), stage.stdout + stage.stderr);
+    assert.equal(stage.code, 0, stage.stderr);
+  }
   // Exercise the packed foreground profile before a CLI or fixture registers the root.
   const backgroundSource = join(evidence, "pi-better-background-tasks/node_modules/pi-better-background-tasks/src");
   const entryScript = `
@@ -220,13 +238,16 @@ test("packed standalone packages use one pinned socket runtime, including cached
     rmSync(archivePath, { force: true });
   }
   await stop();
-  // R1: durable transport registration survives both clean exit and a crashed cached connection.
+  // Durable registration survives clean exit and a crashed cached connection.
+  // A fresh foreground can recover either case; the old foreground stays fenced.
   const recoveryScript = entryScript + `
     import {readFileSync,appendFileSync,existsSync} from 'node:fs';
     import {connect} from 'node:net';
     import {execFileSync} from 'node:child_process';
     const {WorkClient}=await import(${JSON.stringify(pathToFileURL(join(backgroundSource, "shared-work-client.mjs")).href)});
     const {inspectDaemonOwner}=await import(${JSON.stringify(new URL("../daemon-owner.mjs", pathToFileURL(clients[1]!)).href)});
+    const {foregroundProfile}=await jiti.import(pathToFileURL(${JSON.stringify(join(backgroundSource, "shared-runtime-profile.ts"))}).href);
+    const statusCli=${JSON.stringify(clients[1]!)}, phase=process.argv[1];
     const transport=process.env.PI_SERVER_DIR;
     const registration=readFileSync(process.env.PI_CODING_AGENT_DIR+'/server-registration-v1.json','utf8');
     let observedPid;
@@ -247,16 +268,44 @@ test("packed standalone packages use one pinned socket runtime, including cached
       while(inspectDaemonOwner(transport).status==='live'&&Date.now()<deadline)await new Promise(r=>setTimeout(r,25));
       assert.notEqual(inspectDaemonOwner(transport).status,'live');return previous.pid;};
     const listed=async(name='bg_task_list')=>{const result=await tools.get(name).execute('recovery',{action:'list'},undefined,undefined,ctx);assert.match(result.content[0].text,/No background tasks found/);};
+    await recover();
+    async function recover() {
     let paused;
     try {
       registerTools(pi);registerBackgroundTasksGoalProvider(pi);
-      trace('before-first-list');await listed();trace('first-list-ready');await probe();const first=owner().pid;
+      const profile=foregroundProfile(process.env.PI_CODING_AGENT_DIR,'backgroundTasks',{
+        client:pathToFileURL(statusCli.replace('status-cli.mjs','client.mjs')),
+        verifyState:async()=>{throw Error('unexpected Direct fallback')},
+      });
+      trace(phase+':before-start');
+      const startup=await profile.start();
+      if(phase==='busy') {
+        assert.equal(startup.managed.status,'unavailable');
+        assert.match(startup.managed.failure.message,/runtime-unhealthy: no response/);
+        assert.equal(owner().token,process.argv[2]);
+        return;
+      }
+      assert.equal(startup.managed.status,'available',JSON.stringify(startup));
+      assert.equal(startup.managed.owner.instanceId,owner().token);
+      if(process.argv[2]) assert.notEqual(owner().token,process.argv[2]);
+      await listed(phase==='offline'?'bg_status':'bg_task_list');
       await readyActivity(); // retain this exact production client's connection
-      await stop();trace('clean-stop');assert.equal(readFileSync(process.env.PI_CODING_AGENT_DIR+'/server-registration-v1.json','utf8'),registration);
-      assert.deepEqual((await readyActivity()).items,[]);
-      // Activity can be cached. Exercise a transport read before inspecting the new owner.
-      assert.deepEqual((await backgroundObservation(pi,ctx)).rows,[]);
-      trace('clean-recovery-ready');assert.notEqual(owner().pid,first);await listed();
+      if(phase==='clean') {
+        const first=owner();
+        await stop();trace('clean-stop');
+        await assert.rejects(backgroundObservation(pi,ctx),/reconnect deadline/);
+        assert.notEqual(inspectDaemonOwner(transport).status,'live','observation must not restart Server');
+        const replacement=JSON.parse(execFileSync(process.execPath,[statusCli,'--start'],{encoding:'utf8'}));
+        assert.notEqual(replacement.instanceId,first.token);
+        await assert.rejects(backgroundObservation(pi,ctx),/Managed runtime owner changed/);
+        console.log(JSON.stringify({previousOwner:first.token,owner:replacement.instanceId}));
+        return;
+      }
+      if(phase==='offline') {
+        assert.deepEqual((await readyActivity({...ctx,sessionManager:{getSessionId:()=> 'foreign'}})).items,[]);
+        console.log(JSON.stringify({owner:owner().token}));
+        return;
+      }
       const crashedOwner=owner(),crashed=crashedOwner.pid;paused=crashed;process.kill(crashed,'SIGSTOP');
       // Observe the stop before sending: SIGSTOP delivery alone is not an acknowledgment.
       const stoppedBy=Date.now()+5000;
@@ -280,24 +329,39 @@ test("packed standalone packages use one pinned socket runtime, including cached
       };
       try {
         // Goal's warmed getActivity is a cache read, not a transport request.
-        const interrupted=backgroundObservation(pi,ctx);
-        assert.deepEqual((await interrupted).rows,[]);assert.equal(interruptedStarted,true);
-        trace('crash-recovery-ready');assert.notEqual(owner().pid,crashed);assert.notEqual(owner().token,crashedOwner.token);await listed();
+        await assert.rejects(backgroundObservation(pi,ctx),/reconnect deadline|Managed runtime owner changed/);
+        assert.equal(interruptedStarted,true);
+        // The guardian may already have created a replacement independently.
+        // The original process must never consume its snapshot.
+        const postCrash=inspectDaemonOwner(transport);
+        if(postCrash.status==='live') assert.notEqual(postCrash.owner.token,crashedOwner.token);
+        console.log(JSON.stringify({previousOwner:crashedOwner.token}));
       } finally {WorkClient.prototype.request=originalRequest;}
-      await stop();closeBackgroundObservation(pi);await listed('bg_status');
-      assert.equal(readFileSync(process.env.PI_CODING_AGENT_DIR+'/server-registration-v1.json','utf8'),registration);
-      assert.deepEqual((await readyActivity({...ctx,sessionManager:{getSessionId:()=> 'foreign'}})).items,[]);
-      paused=owner().pid;process.kill(paused,'SIGSTOP');closeBackgroundObservation(pi);
-      await assert.rejects(listed(),/runtime-unhealthy:.*timed out/);assert.equal(owner().pid,paused);
-      assert.equal(readFileSync(process.env.PI_CODING_AGENT_DIR+'/server-registration-v1.json','utf8'),registration);
-      console.log(JSON.stringify({healthyRecovery:true,cachedDisconnectRecovered:true,interruptedQueryRecovered:true,liveOwnerRefused:true}));
     } catch(error) {trace('failure:'+String(error));await probe();throw error}
-    finally {if(paused)process.kill(paused,'SIGCONT');closeBackgroundObservation(pi)}
+    finally {
+      if(paused)process.kill(paused,'SIGCONT');closeBackgroundObservation(pi);
+      assert.equal(readFileSync(process.env.PI_CODING_AGENT_DIR+'/server-registration-v1.json','utf8'),registration);
+    }
+    }
   `;
-  const recovery = await execute(process.execPath, ["--input-type=module", "-e", recoveryScript], workspace, env, t.signal);
-  writeFileSync(join(evidence, "background-recovery.log"), recovery.stdout + recovery.stderr);
-  assert.equal(recovery.code, 0, recovery.stderr);
-  assert.equal(JSON.parse(recovery.stdout).healthyRecovery, true);
+  const recoveryPhase = async (phase: string, previousOwner?: string) => {
+    const recovery = await execute(process.execPath, ["--input-type=module", "-e", recoveryScript, phase, ...(previousOwner ? [previousOwner] : [])],
+      workspace, { ...env, PI_OFFLINE: "1" }, t.signal);
+    writeFileSync(join(evidence, `background-recovery-${phase}.log`), recovery.stdout + recovery.stderr);
+    assert.equal(recovery.code, 0, recovery.stderr);
+    return recovery.stdout ? JSON.parse(recovery.stdout) : undefined;
+  };
+  const clean = await recoveryPhase("clean");
+  const crashed = await recoveryPhase("crash", clean.previousOwner);
+  assert.equal(crashed.previousOwner, clean.owner);
+  const recovered = await recoveryPhase("offline", crashed.previousOwner);
+  const recoveryOwner = inspectDaemonOwner(serverDir);
+  assert.equal(recoveryOwner.status, "live");
+  if (recoveryOwner.status !== "live") throw new Error("missing recovered owner");
+  assert.equal(recoveryOwner.owner.token, recovered.owner);
+  process.kill(recoveryOwner.owner.pid, "SIGSTOP");
+  try { await recoveryPhase("busy", recovered.owner); }
+  finally { process.kill(recoveryOwner.owner.pid, "SIGCONT"); }
   await stop();
   const releaseOwner = claimDaemonOwner(serverDir);
   try {

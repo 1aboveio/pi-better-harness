@@ -262,7 +262,10 @@ async function connectObservation(current) {
     }
 }
 export function configureWorkObservation(agentDir, origin, changed, owner) {
-    stopWorkObservation();
+    // The session already cleared its previous observation at startup. The
+    // first bind must keep queries that are waiting for this startup alive.
+    if (context)
+        stopWorkObservation();
     context = { agentDir, origin, owner };
     refresh = () => {
         changed();
@@ -301,7 +304,7 @@ async function ensureObservation() {
         connecting = undefined; });
     return connecting;
 }
-async function query(scope) {
+async function query(scope, exact = false) {
     const current = generation;
     const root = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
     const profile = observedProfile(root);
@@ -322,21 +325,31 @@ async function query(scope) {
         }
     }
     for (let attempt = 0;; attempt++) {
+        let candidate;
         try {
-            await ensureObservation();
+            if (exact)
+                candidate = await getTransport();
+            else {
+                await ensureObservation();
+                candidate = client;
+            }
             if (current !== generation)
                 throw new Error("runtime-unavailable: observation closed");
-            return await client.get(scope);
+            return await candidate.get(scope);
         }
         catch (error) {
-            if (ownerChanged(error) || current !== generation || (client && !client.closed) || attempt === 1)
+            if (ownerChanged(error) || current !== generation || (candidate && !candidate.closed) || attempt === 1)
                 throw error;
         }
     }
 }
 export async function observedAssignment(id) {
-    const observation = await query({ id, limit: 1 });
+    const observation = await query({ id, limit: 1 }, true);
     const row = observation.rows[0];
+    // Result reads already checked run access and can inspect the persisted
+    // outcome while this verified owner's projection is rebuilding.
+    if (!row && observation.status === "rebuilding")
+        return { assignment: undefined, snapshot: observation };
     if (!row)
         throw new Error(observation.status === "ready" ? `No shared observation for ${id}` : observation.reason);
     return { assignment: row.assignment, snapshot: observation };

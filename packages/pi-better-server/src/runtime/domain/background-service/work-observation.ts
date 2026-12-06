@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { cursorKind } from "./shared-log-utils.js";
-import { managedUnavailable, observedProfile, verifyRuntimeOwner } from "./shared-runtime-profile.ts";
+import { observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.ts";
 
 const hostedClients = new WeakSet<object>();
 const connectionAborts = new WeakMap<object, AbortController>();
@@ -94,9 +94,11 @@ function observationClient(pi: ExtensionAPI, scope: { background: boolean; cwd: 
         catch (error) { hosted.close(); throw error; }
       }
       const root = await realpath(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"));
-      const startup = observedProfile(root)?.snapshot();
+      const profile = observedProfile(root);
+      const startup = profile && await waitForProfile(profile, controller.signal);
       if (startup && (startup.managed.status !== "available" || startup.backends.backgroundTasks !== "managed")) {
-        throw startup.managed.status === "available" ? new Error("Background Tasks use Direct in this process.") : managedUnavailable(startup.managed);
+        throw startup.backends.backgroundTasks === "direct" ? new Error("Background Tasks use Direct in this process.")
+          : profile!.componentUnavailable("backgroundTasks");
       }
       const registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal }));
       if (registration.version !== 1 || registration.agentDir !== root) throw new Error("Invalid canonical runtime registration");

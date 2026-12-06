@@ -23,6 +23,7 @@ import { metaPathFor, readMeta, taskDir, writeMeta } from "./registry.js";
 import { defaultSupervisorDirectory } from "./supervisor/index.js";
 import { currentProcessStartToken } from "./process-identity.js";
 import { FOREGROUND_SANDBOX_POLICY_CHANNEL, FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL } from "./sandbox.js";
+import { observedProfile } from "./shared-runtime-profile.ts";
 
 type JsonSchema = {
   anyOf?: JsonSchema[];
@@ -132,6 +133,9 @@ describe("manager-domain SDK integration and native server acceptance", () => {
 
   it("offers Supervisor consultation on the native frontend and explains disabled recovery", async () => {
     const harness = await createHarness({ native: true, sessionId: "supervisor-consult-disabled" });
+    await harness.fireSessionStart();
+    const startup = await observedProfile(process.env.PI_CODING_AGENT_DIR!)?.start();
+    expect(startup?.backends.backgroundTasks).toBe("managed");
     expect(await harness.execute("supervisor_consult", { id: "bgs_0123456789abcdef0123" }))
       .toContain("/harness-settings → Supervisor scenarios → CI observation recovery");
   });

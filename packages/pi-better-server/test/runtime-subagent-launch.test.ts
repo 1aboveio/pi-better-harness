@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fork, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, constants, openSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
+import { closeSync, constants, openSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -58,6 +58,8 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
   let errors = ""; daemon.stderr!.on("data", data => { errors += data; });
   let parent: ReturnType<typeof fork> | undefined;
   let sibling: ReturnType<typeof fork> | undefined;
+  const siblingSessionDir = join(root, "sibling-sessions");
+  mkdirSync(siblingSessionDir);
   const attempts: string[] = [];
   let bootstrapProof: Record<string, unknown> | undefined;
   let preRestartTarget: unknown;
@@ -72,9 +74,11 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     return metaFor(id);
   };
   const waitFile = async (path: string) => {
-    if (existsSync(path)) return;
-    const watcher = watch(cwd);
-    try { while (!existsSync(path)) await once(watcher, "change"); } finally { watcher.close(); }
+    const deadline = Date.now() + 10000;
+    while (!existsSync(path)) {
+      assert.ok(Date.now() < deadline, `Worker did not publish ${path}`);
+      await delay(25);
+    }
   };
   try {
     await Promise.race([once(daemon, "message"), once(daemon, "exit").then(() => { throw new Error(errors); })]);
@@ -110,9 +114,10 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
       assert.equal(admission.prepare("SELECT state FROM subagent_launch_intents WHERE request_key='over-owner-capacity'").get()?.state,
         "returned", "a refused launch without an attempt cannot leave a permanent upgrade obligation");
     } finally { admission.close(); }
-    sibling = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], { execPath: process.execPath, execArgv: ["--import", "tsx"], env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+    sibling = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], { execPath: process.execPath, execArgv: ["--import", "tsx"],
+      env: { ...env, LAUNCH_SESSION_DIR: siblingSessionDir }, stdio: ["ignore", "pipe", "pipe", "ipc"] });
     sibling.stderr!.on("data", data => { errors += data; });
-    await Promise.race([once(sibling, "message"), once(sibling, "exit").then(() => { throw new Error(errors); })]);
+    const [siblingReady] = await Promise.race([once(sibling, "message"), once(sibling, "exit").then(() => { throw new Error(errors); })]);
     const independent = await launch({ ...params, role: undefined }, "independent-owner", sibling);
     attempts.push(independent.details.runId);
     assert.notEqual(independent.details.runId, first.details.runId, "server PID does not combine owner capacity");
@@ -155,6 +160,14 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     daemon = fork(new URL("./support/work-daemon.ts", import.meta.url), [], { execPath, execArgv: ["--import", "tsx"], env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
     daemon.stderr!.on("data", data => { errors += data; });
     await Promise.race([once(daemon, "message"), once(daemon, "exit").then(() => { throw new Error(errors); })]);
+    await assert.rejects(launch({ ...params, role: undefined }, "independent-owner", sibling), /Managed runtime owner changed/);
+    const siblingExited = once(sibling, "exit"); sibling.send({ stop: true }); await siblingExited;
+    assert.ok(siblingReady.sessionFile);
+    sibling = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], { execPath: process.execPath, execArgv: ["--import", "tsx"],
+      env: { ...env, LAUNCH_SESSION_FILE: siblingReady.sessionFile }, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+    sibling.stderr!.on("data", data => { errors += data; });
+    const [restored] = await Promise.race([once(sibling, "message"), once(sibling, "exit").then(() => { throw new Error(errors); })]);
+    assert.equal(restored.sessionId, siblingReady.sessionId);
     const recovered = await launch({ ...params, role: undefined }, "independent-owner", sibling);
     if (journalOnly) {
       assert.equal(recovered.details.status, "recovered");

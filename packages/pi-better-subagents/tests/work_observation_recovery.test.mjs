@@ -254,3 +254,51 @@ test('closing observation cancels a pending list without restarting a stopped ge
         assert.equal(workObservation(), undefined);
     } finally { stopWorkObservation(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test('a result read survives the initial observation bind and preserves rebuilding provenance', async () => {
+    const { configureWorkObservation, observedAssignment } = await import('../work-observation.ts');
+    const { foregroundProfile } = await import('../shared-runtime-profile.ts');
+    const root = realpathSync(mkdtempSync('/tmp/pi-obs-bind-'));
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = root;
+    const owner = { agentDir: root, serverDir: root, instanceId: 'verified' };
+    const sockets = new Set();
+    const server = createServer(socket => {
+        sockets.add(socket);
+        socket.on('close', () => sockets.delete(socket));
+        let buffer = '';
+        socket.on('data', chunk => {
+            buffer += chunk;
+            while (buffer.includes('\n')) {
+                const boundary = buffer.indexOf('\n');
+                const request = JSON.parse(buffer.slice(0, boundary));
+                buffer = buffer.slice(boundary + 1);
+                const data = request.type === 'hello' ? { ...owner, capabilities: [] } : {
+                    instanceId: owner.instanceId, seq: 1, scopeRevision: '1', status: 'rebuilding', rows: [], totalMatching: 0,
+                };
+                socket.write(JSON.stringify({ id: request.id, success: true, data }) + '\n');
+            }
+        });
+    });
+    writeFileSync(join(root, 'server-registration-v1.json'), JSON.stringify({ version: 1, agentDir: root, serverDir: root }));
+    server.listen(join(root, 'pi-server.sock'));
+    await once(server, 'listening');
+    try {
+        const client = new URL('data:text/javascript,' + encodeURIComponent(`export async function ensureRuntimeInBackground() {
+            return ${JSON.stringify(owner)};
+        }`));
+        const startup = foregroundProfile(root, 'subagents', { client, verifyState: async () => {} }).start();
+        void startup.then(() => configureWorkObservation(root, { cwd: root, sessionId: 'parent' }, () => {}, owner));
+        const result = await observedAssignment('sa_pending_1');
+        assert.equal(result.assignment, undefined);
+        assert.equal(result.snapshot.status, 'rebuilding');
+        assert.equal(result.snapshot.instanceId, owner.instanceId);
+    } finally {
+        stopWorkObservation();
+        if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = previous;
+        for (const socket of sockets) socket.destroy();
+        await new Promise(resolve => server.close(resolve));
+        rmSync(root, { recursive: true, force: true });
+    }
+});

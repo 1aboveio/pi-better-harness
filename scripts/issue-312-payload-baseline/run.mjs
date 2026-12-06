@@ -178,7 +178,9 @@ export async function collectBaseline({ phase = "before" } = {}) {
     const credentialFindings = [];
 
     async function measureResult(spec, tool, params) {
-        const result = await tool.execute("issue-312-baseline", params, undefined, undefined, ctx);
+        const execute = () => tool.execute("issue-312-baseline", params, undefined, undefined, ctx);
+        // This payload capture owns a seeded local registry and has no Server.
+        const result = tool === bgRegistered.bg_task_list ? await bgRegistry.directRegistry.run(bgRegistry.baseDir(), execute) : await execute();
         spec.tui = compactTui(tool, result);
         pushCase(cases, credentialFindings, spec, textOf(result));
         return result;
