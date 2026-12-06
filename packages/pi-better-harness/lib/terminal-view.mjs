@@ -1,13 +1,19 @@
 import { Terminal } from "/xterm.mjs";
+import { getSessionTerminalTheme, onSessionThemeChange } from "./session-theme.mjs";
 
 export function terminalView(container,send) {
+  let defaults = getSessionTerminalTheme(), capturedTheme, themeSignature;
   const term = new Terminal({cols:80, rows:24, fontSize:13, fontFamily:"Menlo, Consolas, monospace",
-    scrollback:0, allowProposedApi:false, theme:{background:"#101719",foreground:"#e4e7e7"}});
+    scrollback:0, allowProposedApi:false, theme:defaults ?? {background:"#101719",foreground:"#e4e7e7"}});
   container.replaceChildren();
   container.classList.add("pi-viewport");
   const mount = document.createElement("div");
   container.append(mount); term.open(mount);
   term.onData(data => send(data));
+  const stopTheme = onSessionThemeChange(() => {
+    defaults = getSessionTerminalTheme();
+    term.options.theme = {...capturedTheme, ...defaults};
+  });
   function scrollViewport(event) {
     if (event.ctrlKey) { event.stopPropagation(); return; }
     const dx = event.deltaX || (event.shiftKey ? event.deltaY : 0);
@@ -23,13 +29,18 @@ export function terminalView(container,send) {
   }
   // Let the browser pan the visible grid before xterm forwards wheel events to Pi.
   container.addEventListener("wheel", scrollViewport, {capture:true, passive:false});
-  let previous, mouse, theme;
+  let previous, mouse;
   let activeOverlay = null, beforeOverlay;
   return {
     draw(screen) {
       let out = "";
-      if (screen.theme && JSON.stringify(screen.theme) !== theme) {
-        term.options.theme = screen.theme; theme = JSON.stringify(screen.theme);
+      if (screen.theme) {
+        const signature = JSON.stringify(screen.theme);
+        if (signature !== themeSignature) {
+          themeSignature = signature;
+          capturedTheme = screen.theme;
+          term.options.theme = {...capturedTheme, ...defaults};
+        }
       }
       if (!previous || term.cols !== screen.cols || term.rows !== screen.rows) {
         term.resize(screen.cols,screen.rows); previous = [];
@@ -61,6 +72,6 @@ export function terminalView(container,send) {
       term.write(out);
     },
     focus:() => term.focus(),
-    close() { container.removeEventListener("wheel",scrollViewport,true); term.dispose(); }
+    close() { stopTheme(); container.removeEventListener("wheel",scrollViewport,true); term.dispose(); }
   };
 }

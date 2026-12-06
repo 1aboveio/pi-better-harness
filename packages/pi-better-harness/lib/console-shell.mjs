@@ -1,4 +1,5 @@
 import { mountLocalSessions } from "/local-session-ui.mjs";
+import { initializeTheme } from "/session-theme.mjs";
 
 const sections = [
   ["server", "Server", "server"], ["sessions", "Sessions", "panels-top-left"],
@@ -6,7 +7,8 @@ const sections = [
   ["supervisor/events", "Supervisor Events", "list"],
   ["supervisor/settings", "Supervisor Settings", "sliders-horizontal"],
   ["prompts/edit", "Prompts", "sliders-horizontal"], ["catalog", "Agent Catalog", "layout-grid"],
-  ["mcp", "MCP", "network"], ["skills", "Skills", "list"], ["tools", "Tools", "square-terminal"]
+  ["mcp", "MCP", "network"], ["skills", "Skills", "list"], ["tools", "Tools", "square-terminal"],
+  ["settings", "Settings", "sliders-horizontal"]
 ];
 
 export function icon(name) {
@@ -21,6 +23,7 @@ export function icon(name) {
 }
 
 export function mountShell(sessionList, observeSession) {
+  initializeTheme();
   const root = document.querySelector(".rail nav");
   const section = location.pathname.split("/")[1] || "prompts";
   const pending = document.createElement("span");
