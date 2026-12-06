@@ -260,10 +260,12 @@ test("packed standalone packages use one pinned socket runtime, including cached
       trace('stop-observed');
       const originalRequest=WorkClient.prototype.request;let interruptedStarted=false;
       WorkClient.prototype.request=function(type,params) {
+        const pendingBefore=!interruptedStarted&&type==='runtime_get_snapshot' ? new Set(this.pending.keys()) : undefined;
         const pending=originalRequest.call(this,type,params);
-        if(!interruptedStarted&&type==='runtime_get_snapshot') {
-          const requestId='work-'+this.sequence;
-          assert.equal(this.pending.has(requestId),true,'the interrupted RPC must be registered before the kill');
+        if(pendingBefore) {
+          const registered=[...this.pending.keys()].filter(id=>!pendingBefore.has(id));
+          assert.equal(registered.length,1,'the interrupted RPC must be registered before the kill');
+          const [requestId]=registered;
           assert.equal(this.snapshot.instanceId,crashedOwner.token,'the interrupted read uses the original cached client');
           assert.equal(params.scope.sessionId,ctx.sessionManager.getSessionId());
           interruptedStarted=true;trace('read-inflight:'+requestId);trace('before-kill');
