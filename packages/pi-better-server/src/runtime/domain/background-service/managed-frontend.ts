@@ -12,7 +12,7 @@ import { ciObservationRevision, requestCiRecoveryWake, supervisorConsultTool, su
 import { DIRECT_CAPABILITIES, DIRECT_LIMIT, DirectPreflightFailure, type DirectBackgroundFrontend } from './direct-frontend.js';
 import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST, type RuntimeAvailability,
     type RuntimeFailure, type RuntimeModeStatusRequest } from './shared-runtime-mode.ts';
-import { managedUnavailable, waitForProfile, type foregroundProfile } from './shared-runtime-profile.ts';
+import { waitForProfile, type foregroundProfile } from './shared-runtime-profile.ts';
 import { isDirectTaskId } from './registry.js';
 import { mixedBackgroundList } from './tools.js';
 /** Native transcript delivery and cached UI projections; no coordinator or supervisor. */
@@ -21,14 +21,15 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
     const profile = routing?.profile;
     const selection = () => profile?.modes.backgroundTasks
         ?? { requestedMode: 'managed', effectiveMode: 'managed', source: 'default' } as const;
-    const directSelected = () => selection().effectiveMode === 'direct' || profile?.snapshot().backends.backgroundTasks === 'direct';
+    const directSelected = () => !profile?.restartRequired('backgroundTasks')
+        && (selection().effectiveMode === 'direct' || profile?.snapshot().backends.backgroundTasks === 'direct');
     const managedSelected = () => !profile || profile.snapshot().backends.backgroundTasks === 'managed';
     const resetAvailability = () => { directAvailability = { status: 'untested' }; };
     const stopStatus = profile && pi.events?.on?.(RUNTIME_MODE_STATUS_REQUEST, (payload: unknown) => {
         const request = payload as RuntimeModeStatusRequest | undefined;
         if (typeof request?.reply !== 'function') return;
         const status = profile.status('backgroundTasks');
-        status.backends.direct.availability = directAvailability;
+        if (directAvailability.status !== 'untested') status.backends.direct.availability = directAvailability;
         request.reply(status);
     });
     const definitions = new Map<string, any>();
@@ -276,6 +277,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
                     const register = () => target.registerTool({ ...definition, execute: async (id: string, params: any, signal?: AbortSignal, update?: unknown, context?: ExtensionContext) => {
                         if (!context)
                             throw new Error('Native Background context unavailable');
+                        if (profile?.restartRequired('backgroundTasks')) throw profile.componentUnavailable('backgroundTasks');
                         adoptContext(context);
                         const capturedGeneration = generation, capturedScope = adoptedScope;
                         const runtimeMode = selection();
@@ -325,6 +327,8 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
                                 content: [...result.content, { type: 'text', text: `Backend: Direct · live foreground session ${owner.sessionId}${reason ? `\nAuto fallback: ${reason}` : ''}\n${DIRECT_LIMIT}` }] };
                         };
                         const launch = async () => {
+                            if (profile && listOrClear && !directSelected()) await waitForProfile(profile, signal);
+                            if (!currentScope()) throw new Error('Background request cancelled because its session changed');
                             if (routing && (isDirectTaskId(params?.id) || listOrClear && directSelected())) return executeDirect();
                             if (spawning && profile) {
                                 const startup = await waitForProfile(profile, signal);
@@ -336,7 +340,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
                                         throw new Error(`Remote Background launch requires Managed execution. ${fallback.message}`);
                                     return executeDirect(fallback);
                                 }
-                                if (!selected) throw managedUnavailable(startup.managed);
+                                if (!selected) throw profile.componentUnavailable('backgroundTasks');
                             }
                             let result;
                             if (routing && list && managedSelected()) {

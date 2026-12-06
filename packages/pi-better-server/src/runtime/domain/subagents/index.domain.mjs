@@ -9,7 +9,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { directStorage } from "./session-store.domain.mjs";
 import { subagentRuntimeMode, writeExecutionMode } from "./config.domain.mjs";
 import { RUNTIME_MODE_STATUS_REQUEST, canFallbackToDirect, isExecutionOverride } from "./shared-runtime-mode.domain.mjs";
-import { foregroundProfile, isHostedRuntime, managedUnavailable, waitForProfile } from "./shared-runtime-profile.domain.mjs";
+import { foregroundProfile, isHostedRuntime, waitForProfile } from "./shared-runtime-profile.domain.mjs";
 import { FOREGROUND_EXECUTION_POLICY_TEXT } from "./shared-execution-policy.domain.mjs";
 import { verifyManagedFallbackState } from "./managed-launch-client.domain.mjs";
 /**
@@ -2421,7 +2421,8 @@ function discoveredSkillsFromContext(ctx) {
 }
 function installSubagents(pi, managed) {
     managementPort = managed;
-    const profile = managed || isHostedRuntime(pi.events) ? undefined : foregroundProfile(PiCodingAgent.getAgentDir(), "subagents", {
+    const hosted = !managed && isHostedRuntime(pi.events);
+    const profile = managed || hosted ? undefined : foregroundProfile(PiCodingAgent.getAgentDir(), "subagents", {
         client: new URL("./runtime-client/src/runtime/client.mjs", import.meta.url), verifyState: verifyManagedFallbackState,
     });
     const runtimeMode = () => profile?.modes.subagents ?? subagentRuntimeMode();
@@ -2432,11 +2433,13 @@ function installSubagents(pi, managed) {
         if (!profile || typeof request?.reply !== "function")
             return;
         const status = profile.status("subagents");
-        status.backends.direct.availability = directAvailability;
+        if (directAvailability.status !== "untested")
+            status.backends.direct.availability = directAvailability;
         request.reply(status);
     });
     directNavigatorOwner = managed ? undefined : foreground;
-    const directSelected = () => profile && (profile.snapshot().backends.subagents === "direct" || runtimeMode().effectiveMode === "direct");
+    const directSelected = () => profile && !profile.restartRequired("subagents")
+        && (profile.snapshot().backends.subagents === "direct" || runtimeMode().effectiveMode === "direct");
     // A standalone Subagents install has no Harness extension, so the parent
     // session applies the same linked-worktree project boundary as its children.
     pi.on("before_agent_start", (event) => {
@@ -2626,7 +2629,7 @@ function installSubagents(pi, managed) {
         const selection = runtimeMode();
         return effectiveSubagentSettings({
             executionMode: managed ? "managed" : selection.effectiveMode,
-            runtimeMode,
+            runtimeMode: selection,
             delegationMode: activeDelegationMode(), maxConcurrent: activeConcurrencyCap(),
             sources: { delegationMode: delegationOverride ? "session" : "config",
                 maxConcurrent: capOverride !== undefined ? "session" : "config" },
@@ -2834,7 +2837,7 @@ function installSubagents(pi, managed) {
                     throw new Error("Subagent launch cancelled because its session changed.");
                 const backend = startup ? startup.backends.subagents : "managed";
                 if (startup && !backend)
-                    throw managedUnavailable(startup.managed);
+                    throw profile.componentUnavailable("subagents");
                 const request = params;
                 const jobs = [request, request.shared, ...(request.jobs ?? [])];
                 const directUnsupported = request.workflow ? "Durable workflow assignments require Managed execution."
@@ -4867,13 +4870,13 @@ function installSubagents(pi, managed) {
     };
     function bindManagedObservation(ctx) {
         const startup = profile?.snapshot();
-        if (startup?.backends.subagents !== "managed" || startup.managed.status !== "available"
+        if ((!hosted && (startup?.backends.subagents !== "managed" || startup.managed.status !== "available"))
             || hasWorkObservationContext() || !activeCallbackOrigin)
             return;
         configureWorkObservation(PiCodingAgent.getAgentDir(), activeCallbackOrigin, () => {
             refreshBackgroundWorkNavigator(ctx);
             observeRecipientNotifications(pi);
-        }, startup.managed.owner);
+        }, startup?.managed.status === "available" ? startup.managed.owner : undefined);
         outcomeTicker ??= setInterval(() => recoverAssignmentOutcomes(pi), 1000);
         outcomeTicker.unref();
     }
@@ -4913,15 +4916,12 @@ function installSubagents(pi, managed) {
             clearInterval(outcomeTicker);
         outcomeTicker = undefined;
         const sessionOwner = foreground;
-        void startupPending?.then(startup => {
+        const restoreObservationForSession = () => {
             if (sessionTornDown || foreground !== sessionOwner)
                 return;
-            const notice = ctx.hasUI && profile?.startupNotice();
-            if (notice)
-                ctx.ui.notify(notice, "warning");
-            if (startup.backends.subagents !== "managed" || !activeCallbackOrigin)
-                return;
             bindManagedObservation(ctx);
+            if (!hasWorkObservationContext() || !activeCallbackOrigin)
+                return;
             if (shouldRestoreWorkObservation(event, ctx.sessionManager)) {
                 restoreObservation = setImmediate(() => { void activateWorkObservation(); });
             }
@@ -4937,7 +4937,17 @@ function installSubagents(pi, managed) {
                     void activateWorkObservation();
                 });
             }
-        });
+        };
+        if (hosted)
+            restoreObservationForSession();
+        void startupPending?.then(() => {
+            restoreObservationForSession();
+            if (!sessionTornDown && foreground === sessionOwner && ctx.hasUI && typeof ctx.ui.notify === "function") {
+                const notice = profile?.startupNotice("subagents");
+                if (notice)
+                    ctx.ui.notify(notice, "warning");
+            }
+        }).catch(() => { });
         if (!managed) {
             recoverCompletionCallbacks(pi);
             observeRecipientNotifications(pi);

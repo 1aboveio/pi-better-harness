@@ -7,6 +7,7 @@ import { retainGuardedStartup } from "./guarded-startup.ts";
 
 const directory = process.env.PI_SERVER_DIR!;
 const socket = join(directory, "pi-server.sock");
+process.execArgv.push("--import", new URL("./source-cli-profile.mjs", import.meta.url).href);
 const running = runGuardian(directory);
 let releaseStartup: (() => void) | undefined;
 process.on("message", message => {

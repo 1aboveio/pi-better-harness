@@ -18,7 +18,7 @@ export function runtimeModeControls(): SettingsControl[] {
       if (target === "runtime") return `Default for the next Pi process. Component overrides take precedence.${profile && profile.modes.global !== modes.global ? " Restart required." : ""}`;
       const mode = modes[target];
       const current = profile?.status(target);
-      const restart = current && (current.requestedMode !== mode.requestedMode || current.effectiveMode !== mode.effectiveMode || current.source !== mode.source);
+      const restart = current && (current.restartRequired || current.requestedMode !== mode.requestedMode || current.effectiveMode !== mode.effectiveMode || current.source !== mode.source);
       return `Saved: ${label(mode.effectiveMode)} (${source[mode.source]}).${current ? ` Process: ${current.backend ?? profile!.snapshot().managed.status}.` : ""}${restart ? " Restart required." : " Applies on startup."}`;
     },
     get: () => label(target === "runtime" ? modes.global : modes[target].requestedMode),

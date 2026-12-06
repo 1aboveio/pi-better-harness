@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
+import { promisify } from "node:util";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import background from "../packages/pi-better-background-tasks/src/index.ts";
@@ -124,13 +126,46 @@ for (const resumed of [false, true]) {
       assert.equal(activity.details.coverage, "verified");
       assert.ok(subscriptions.some(scope => scope.background));
     }
-    owner.instanceId = "another-owner";
     for (const socket of sockets) socket.destroy();
     const ctx = session.extensionRunner.createContext();
+    const taskId = "bgs_00000000000000000001";
+    const log = session.getToolDefinition("bg_task_log");
+    const afterDisconnect = requests.filter(type => type === "runtime_background_tool").length;
+    await log.execute("same-owner-log", { id: taskId }, undefined, undefined, ctx);
+    assert.ok(requests.filter(type => type === "runtime_background_tool").length > afterDisconnect);
+    owner.instanceId = "another-owner";
+    for (const socket of sockets) socket.destroy();
     const spawn = session.getToolDefinition("bg_task_spawn");
     const before = requests.filter(type => type === "runtime_background_tool").length;
     await assert.rejects(spawn.execute("no-replacement", { command: "must not launch" }, undefined, undefined, ctx), /Managed runtime owner changed/);
+    for (const name of ["bg_task_log", "bg_task_stop"]) {
+      const tool = session.getToolDefinition(name);
+      await assert.rejects(tool.execute(name, { id: taskId }, undefined, undefined, ctx), /Managed runtime owner changed/);
+    }
     assert.equal(requests.filter(type => type === "runtime_background_tool").length, before);
     assert.equal(requests.filter(type => type === "runtime_get_status").length, 1);
+    if (resumed) {
+      // The replacement serves the same canonical root, but only a new process
+      // may verify it and issue a query to it.
+      const code = `
+        import { foregroundProfile } from ${JSON.stringify(new URL("../packages/harness-settings/runtime-profile.ts", import.meta.url).href)};
+        const client = new URL(${JSON.stringify(new URL("../packages/pi-better-subagents/runtime-client/src/runtime/client.mjs", import.meta.url).href)});
+        const profile = foregroundProfile(process.env.PI_CODING_AGENT_DIR, 'subagents', { client, verifyState: async () => {} });
+        const startup = await profile.start();
+        if (startup.managed.status !== 'available') throw profile.componentUnavailable('subagents');
+        const { WorkClient } = await import(client.href);
+        const work = new WorkClient(${JSON.stringify(join(root, "pi-server.sock"))}, startup.managed.owner.agentDir);
+        try {
+          const hello = await work.ready;
+          if (hello.instanceId !== startup.managed.owner.instanceId) throw Error('owner changed during recovery');
+          await work.get({ cwd: startup.managed.owner.agentDir, limit: 1 });
+          console.log(hello.instanceId);
+        } finally { work.close(); }
+      `;
+      const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { timeout: 10_000 });
+      assert.equal(stdout.trim(), "another-owner");
+      assert.equal(requests.filter(type => type === "runtime_get_status").length, 2);
+      assert.equal(requests.filter(type => type === "runtime_background_tool").length, before);
+    }
   });
 }

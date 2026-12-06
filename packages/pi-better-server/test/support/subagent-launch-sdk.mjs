@@ -1,4 +1,5 @@
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, initTheme } from "@earendil-works/pi-coding-agent";
+import { existsSync, writeFileSync } from "node:fs";
 import backgroundExtension from "../../../pi-better-background-tasks/src/index.ts";
 import extension, { isHealthTickerActive } from "../../../pi-better-subagents/index.ts";
 import { workObservation } from "../../../pi-better-subagents/work-observation.ts";
@@ -18,8 +19,13 @@ const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManage
         pi.events.on("pi-better-sandbox:policy-request", () => { if (policy) pi.events.emit("pi-better-sandbox:policy", policy); });
     }] });
 await resourceLoader.reload();
-const sessionManager = fixture?.sessionFile ? SessionManager.open(fixture.sessionFile)
-    : fixture ? SessionManager.create(cwd, fixture.sessionDir, { id: fixture.sessionId }) : SessionManager.inMemory(cwd);
+const sessionFile = fixture?.sessionFile ?? process.env.LAUNCH_SESSION_FILE;
+const sessionManager = sessionFile ? SessionManager.open(sessionFile)
+    : fixture ? SessionManager.create(cwd, fixture.sessionDir, { id: fixture.sessionId })
+    : process.env.LAUNCH_SESSION_DIR ? SessionManager.create(cwd, process.env.LAUNCH_SESSION_DIR) : SessionManager.inMemory(cwd);
+if (process.env.LAUNCH_SESSION_DIR && !sessionFile && !existsSync(sessionManager.getSessionFile())) {
+    writeFileSync(sessionManager.getSessionFile(), JSON.stringify(sessionManager.getHeader()) + "\n", { flag: "wx" });
+}
 if (fixture?.ui && !fixture.sessionFile) sessionManager.appendCustomEntry("health-ui-recipient", {});
 const { session } = await createAgentSession({ cwd, agentDir, settingsManager, resourceLoader,
     sessionManager, ...(process.env.LAUNCH_BACKGROUND === "1" || fixture?.loadUserExtensions ? {} : { noTools: "all" }) });

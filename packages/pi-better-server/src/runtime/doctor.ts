@@ -328,7 +328,7 @@ export async function collectDoctorReport(options: Options, operations: Operatio
     }
     const observed = options.runtimeModes?.find(status => status.version === 1 && status.component === component);
     if (observed) {
-      const restartRequired = selection ? selection.requestedMode !== observed.requestedMode || selection.effectiveMode !== observed.effectiveMode || selection.source !== observed.source : null;
+      const restartRequired = observed.restartRequired || (selection ? selection.requestedMode !== observed.requestedMode || selection.effectiveMode !== observed.effectiveMode || selection.source !== observed.source : null);
       add(`execution.process${suffix}`, "direct", "pass", "process-mode", `${label} process mode.`, {
         requestedMode: observed.requestedMode, effectiveMode: observed.effectiveMode, source: observed.source,
         backend: observed.backend ?? null, restartRequired,

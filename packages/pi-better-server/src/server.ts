@@ -54,6 +54,8 @@ export interface DaemonOptions extends Partial<LifecycleConfig> {
   cancellationFault?: (stage: import("./runtime/cancellation.ts").CancellationStage) => void;
   /** Private fixture hook; no protocol command, parameters or authority are passed. */
   rpcEvidence?: { bind(read: () => unknown): void; event(plane: string, slot: number, phase: string): void };
+  /** Advertise the test protocol identity for a source fixture without a staged installation. */
+  fixtureRuntimeBuild?: import("./startup/managed-types.ts").ServerBuild;
   /** Internal producer port. Browser requests only carry review and event references. */
   supervisorReviewSources?: Parameters<typeof supervisorReviewControl>[1];
 }
@@ -105,6 +107,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     }
 
     const build = readOwnBuild();
+    const advertisedBuild = build ?? options.fixtureRuntimeBuild;
+    const nodeVersion = build ? process.versions.node : options.fixtureRuntimeBuild?.nodeVersion ?? process.versions.node;
     const owner = inspectDaemonOwner(serverDir);
     const instanceId = owner.status === "live" ? owner.owner.token : undefined;
     admitDaemonStartup({ canonicalServerDir: serverDir, agentDir: getAgentDir(), build, intent: startupIntentFromEnv(process.env) });
@@ -333,7 +337,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             return;
           }
           if (type === "hello") {
-            const verdict = checkHello(command, { build, instanceId, safeUpgrade, runtimeLifecycle: true, agentDir: realpathSync(getAgentDir()) });
+            const verdict = checkHello(command, { build: advertisedBuild, nodeVersion, instanceId, safeUpgrade, runtimeLifecycle: true, agentDir: realpathSync(getAgentDir()) });
             if (verdict.ok) {
               reconnectControllers.set(control, Array.isArray(command.capabilities) && command.capabilities.includes("runtime-reconnect-v1"));
               if (!greeted && command.runtimeRoot === undefined) startupUntil = Math.max(startupUntil, now() + startupGraceMs);
@@ -362,7 +366,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             // Status observes the last inventory; only idle shutdown requests a fresh liveness check.
             const observation = workModel?.observation();
             const cleanup = cleanupReason();
-            return reply({ data: { agentDir: realpathSync(getAgentDir()), serverDir, instanceId, build, nodeVersion: process.versions.node,
+            return reply({ data: { agentDir: realpathSync(getAgentDir()), serverDir, instanceId, build: advertisedBuild, nodeVersion,
               capabilities: ["runtime-status-v1"], hostedSessions: registry.activeCount, lifecycle: config,
               subagentManagement: launches?.status() ?? null,
               backgroundManagement: backgroundTools?.metrics() ?? null,

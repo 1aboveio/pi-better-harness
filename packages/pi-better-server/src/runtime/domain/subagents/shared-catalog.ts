@@ -4,7 +4,7 @@ import { socketPathFor, WorkClient, connectWorkClient } from "./shared-work-clie
 import { catalogSnapshotFromWire, defaultUserRoot, type CatalogSnapshot } from "./catalog-store.ts";
 import type { AgentSessionOverrides } from "./agent-session-settings.ts";
 import { catalogHostAuthority } from "./catalog-host-admission.ts";
-import { managedUnavailable, observedProfile, verifyRuntimeOwner } from "./shared-runtime-profile.ts";
+import { managedUnavailable, observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.ts";
 
 /** Raised only during runtime startup or connection, before application requests. */
 export class ManagedRuntimeUnavailable extends Error {
@@ -29,7 +29,9 @@ export function classifyRuntimeConnectionError(error: unknown, phase: "catalog-c
 export async function openSharedCatalog(cwd: string, userRoot = defaultUserRoot(), sessionId = "catalog", projectAccess?: boolean, signal?: AbortSignal, hostAuthority = catalogHostAuthority, observeOnly = false) {
     signal?.throwIfAborted();
     const agentDir = realpathSync(userRoot);
-    const managed = observeOnly ? undefined : observedProfile(agentDir)?.snapshot().managed;
+    const profile = observeOnly ? undefined : observedProfile(agentDir);
+    if (profile?.restartRequired("subagents")) throw profile.componentUnavailable("subagents");
+    const managed = profile && (await waitForProfile(profile, signal)).managed;
     if (managed && managed.status !== "available") throw managedUnavailable(managed);
     let registration;
     try { registration = JSON.parse(readFileSync(join(agentDir, "server-registration-v1.json"), "utf8")); }

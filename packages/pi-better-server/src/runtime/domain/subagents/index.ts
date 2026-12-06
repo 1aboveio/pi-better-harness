@@ -9,7 +9,7 @@ import { directStorage } from "./session-store.ts";
 import { subagentRuntimeMode, writeExecutionMode } from "./config.ts";
 import { RUNTIME_MODE_STATUS_REQUEST, canFallbackToDirect, isExecutionOverride, type RuntimeAvailability,
     type RuntimeBackend, type RuntimeFailure, type RuntimeModeStatusRequest } from "./shared-runtime-mode.ts";
-import { foregroundProfile, isHostedRuntime, managedUnavailable, waitForProfile } from "./shared-runtime-profile.ts";
+import { foregroundProfile, isHostedRuntime, waitForProfile } from "./shared-runtime-profile.ts";
 import { FOREGROUND_EXECUTION_POLICY_TEXT } from "./shared-execution-policy.ts";
 import { verifyManagedFallbackState } from "./managed-launch-client.ts";
 /**
@@ -2462,7 +2462,8 @@ function discoveredSkillsFromContext(ctx: { getSystemPromptOptions?: () => { ski
 
 function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-port.ts").ManagedLaunchPort) {
     managementPort = managed;
-    const profile = managed || isHostedRuntime(pi.events) ? undefined : foregroundProfile(PiCodingAgent.getAgentDir(), "subagents", {
+    const hosted = !managed && isHostedRuntime(pi.events);
+    const profile = managed || hosted ? undefined : foregroundProfile(PiCodingAgent.getAgentDir(), "subagents", {
         client: new URL("./runtime-client/src/runtime/client.mjs", import.meta.url), verifyState: verifyManagedFallbackState,
     });
     const runtimeMode = () => profile?.modes.subagents ?? subagentRuntimeMode();
@@ -2472,11 +2473,12 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         const request = payload as RuntimeModeStatusRequest | undefined;
         if (!profile || typeof request?.reply !== "function") return;
         const status = profile.status("subagents");
-        status.backends.direct.availability = directAvailability;
+        if (directAvailability.status !== "untested") status.backends.direct.availability = directAvailability;
         request.reply(status);
     });
     directNavigatorOwner = managed ? undefined : foreground;
-    const directSelected = () => profile && (profile.snapshot().backends.subagents === "direct" || runtimeMode().effectiveMode === "direct");
+    const directSelected = () => profile && !profile.restartRequired("subagents")
+        && (profile.snapshot().backends.subagents === "direct" || runtimeMode().effectiveMode === "direct");
     // A standalone Subagents install has no Harness extension, so the parent
     // session applies the same linked-worktree project boundary as its children.
     pi.on("before_agent_start", (event) => {
@@ -2667,7 +2669,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         const selection = runtimeMode();
         return effectiveSubagentSettings({
             executionMode: managed ? "managed" : selection.effectiveMode,
-            runtimeMode,
+            runtimeMode: selection,
             delegationMode: activeDelegationMode(), maxConcurrent: activeConcurrencyCap(),
             sources: { delegationMode: delegationOverride ? "session" : "config",
                 maxConcurrent: capOverride !== undefined ? "session" : "config" },
@@ -2850,7 +2852,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             const startup = profile && await waitForProfile(profile, signal);
             if (owner !== foreground || sessionTornDown) throw new Error("Subagent launch cancelled because its session changed.");
             const backend = startup ? startup.backends.subagents : "managed";
-            if (startup && !backend) throw managedUnavailable(startup.managed);
+            if (startup && !backend) throw profile!.componentUnavailable("subagents");
             const request = params as SpawnParams & { workflow?: unknown; shared?: SpawnParams; jobs?: SpawnParams[] };
             const jobs = [request, request.shared, ...(request.jobs ?? [])];
             const directUnsupported = request.workflow ? "Durable workflow assignments require Managed execution."
@@ -4935,12 +4937,12 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     };
     function bindManagedObservation(ctx: ExtensionContext) {
         const startup = profile?.snapshot();
-        if (startup?.backends.subagents !== "managed" || startup.managed.status !== "available"
+        if ((!hosted && (startup?.backends.subagents !== "managed" || startup.managed.status !== "available"))
             || hasWorkObservationContext() || !activeCallbackOrigin) return;
         configureWorkObservation(PiCodingAgent.getAgentDir(), activeCallbackOrigin, () => {
             refreshBackgroundWorkNavigator(ctx);
             observeRecipientNotifications(pi);
-        }, startup.managed.owner);
+        }, startup?.managed.status === "available" ? startup.managed.owner : undefined);
         outcomeTicker ??= setInterval(() => recoverAssignmentOutcomes(pi), 1000);
         outcomeTicker.unref();
     }
@@ -4972,12 +4974,10 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         if (outcomeTicker) clearInterval(outcomeTicker);
         outcomeTicker = undefined;
         const sessionOwner = foreground;
-        void startupPending?.then(startup => {
+        const restoreObservationForSession = () => {
             if (sessionTornDown || foreground !== sessionOwner) return;
-            const notice = ctx.hasUI && profile?.startupNotice();
-            if (notice) ctx.ui.notify(notice, "warning");
-            if (startup.backends.subagents !== "managed" || !activeCallbackOrigin) return;
             bindManagedObservation(ctx);
+            if (!hasWorkObservationContext() || !activeCallbackOrigin) return;
             if (shouldRestoreWorkObservation(event, ctx.sessionManager)) {
                 restoreObservation = setImmediate(() => { void activateWorkObservation(); });
             } else {
@@ -4991,7 +4991,15 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     void activateWorkObservation();
                 });
             }
-        });
+        };
+        if (hosted) restoreObservationForSession();
+        void startupPending?.then(() => {
+            restoreObservationForSession();
+            if (!sessionTornDown && foreground === sessionOwner && ctx.hasUI && typeof ctx.ui.notify === "function") {
+                const notice = profile?.startupNotice("subagents");
+                if (notice) ctx.ui.notify(notice, "warning");
+            }
+        }).catch(() => { /* A loader can invalidate the SDK context while startup is pending. */ });
         if (!managed) {
             recoverCompletionCallbacks(pi);
             observeRecipientNotifications(pi);

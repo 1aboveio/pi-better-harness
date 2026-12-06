@@ -2,7 +2,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { socketPathFor, WorkClient, connectWorkClient } from "./shared-work-client.mjs";
-import { verifyRuntimeOwner, type RuntimeOwner } from "./shared-runtime-profile.ts";
+import { observedProfile, verifyRuntimeOwner, type RuntimeOwner } from "./shared-runtime-profile.ts";
 export const TERMINAL_NAVIGATOR_RETENTION_MS = 30_000;
 
 let client: WorkClient | undefined;
@@ -42,12 +42,18 @@ function degraded(error: unknown) {
     refresh();
 }
 
+const ownerChanged = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "RUNTIME_OWNER_CHANGED";
+
 function reconnectLater(current: number) {
     if (retry || !context || current !== generation || reconnects >= 3) return;
     reconnects++;
     retry = setTimeout(() => {
         retry = undefined;
-        void ensureObservation().catch(error => { if (current === generation) { degraded(error); reconnectLater(current); } });
+        void ensureObservation().catch(error => {
+            if (current !== generation) return;
+            degraded(error);
+            if (!ownerChanged(error)) reconnectLater(current);
+        });
     }, backoff);
     retry.unref?.();
     backoff = Math.min(2000, backoff * 2);
@@ -215,7 +221,7 @@ export async function activateWorkObservation() {
     if (!context) return;
     const current = generation;
     try { await ensureObservation(); }
-    catch (error) { if (current === generation) { degraded(error); reconnectLater(current); } }
+    catch (error) { if (current === generation) { degraded(error); if (!ownerChanged(error)) reconnectLater(current); } }
 }
 
 export async function startWorkObservation(agentDir: string, origin: { cwd: string; sessionId?: string }, changed: () => void) {
@@ -233,22 +239,26 @@ async function ensureObservation() {
 }
 
 async function query(scope: object) {
+    const current = generation;
+    const root = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+    const profile = observedProfile(root);
+    if (profile?.restartRequired("subagents")) throw profile.componentUnavailable("subagents");
+    const startup = profile && await profile.start();
+    if (current !== generation) throw new Error("runtime-unavailable: observation closed");
     if (!context) {
         // An explicit status/history request may inspect an existing daemon.
         // It does not activate a session subscription or acquire retention.
-        const root = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-        const candidate = await openTransport(root);
+        const candidate = await openTransport(root, connectionAbort.signal, startup?.managed.status === "available" ? startup.managed.owner : undefined);
         try { return await candidate.get(scope); }
         finally { candidate.close(); }
     }
-    const current = generation;
     for (let attempt = 0; ; attempt++) {
         try {
             await ensureObservation();
             if (current !== generation) throw new Error("runtime-unavailable: observation closed");
             return await client!.get(scope);
         }
-        catch (error) { if (current !== generation || (client && !client.closed) || attempt === 1) throw error; }
+        catch (error) { if (ownerChanged(error) || current !== generation || (client && !client.closed) || attempt === 1) throw error; }
     }
 }
 
@@ -331,7 +341,7 @@ export function observeWorkDetail(id: string, changed: () => void) {
         connection = undefined;
         previous?.close();
         view.row = { observationError: String(error) };
-        if (reconnects++ < 3) {
+        if (!ownerChanged(error) && reconnects++ < 3) {
             retry = setTimeout(() => { retry = undefined; void connect(); }, delay).unref();
             delay = Math.min(delay * 2, 2000);
         }

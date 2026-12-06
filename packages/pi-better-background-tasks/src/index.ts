@@ -79,12 +79,15 @@ export default function backgroundTasksExtension(pi: ExtensionAPI): void {
     if (!profile) return;
     void profile.start().then(startup => {
       if (startupSession !== session) return;
-      const notice = ctx.hasUI && profile.startupNotice();
-      if (notice) ctx.ui.notify(notice, "warning");
-      if (startup.backends.backgroundTasks !== "managed") return;
-      observedWaits.activateManagedTools();
-      if (restore) void observedWaits.reconcileNow().catch(() => undefined);
-    });
+      if (startup.backends.backgroundTasks === "managed") {
+        observedWaits.activateManagedTools();
+        if (restore) void observedWaits.reconcileNow().catch(() => undefined);
+      }
+      if (ctx.hasUI && typeof ctx.ui.notify === "function") {
+        const notice = profile.startupNotice("backgroundTasks");
+        if (notice) ctx.ui.notify(notice, "warning");
+      }
+    }).catch(() => { /* A loader can invalidate the SDK context while startup is pending. */ });
   });
   // A fork or branch navigation does not restart the session, but it changes
   // which continuation may receive a queued callback. Update the host snapshot

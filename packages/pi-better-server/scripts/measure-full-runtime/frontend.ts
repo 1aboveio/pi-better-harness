@@ -2,6 +2,7 @@ import { createAgentSession, initTheme, DefaultResourceLoader, SessionManager, S
 import subagents from '../../../pi-better-subagents/index.ts';
 import background from '../../../pi-better-background-tasks/src/index.ts';
 import { getObservedWaitHost } from '../../../pi-better-background-tasks/src/observed-waits.ts';
+import { observedProfile } from '../../../harness-settings/runtime-profile.ts';
 let backgroundApi: any;
 const capturedBackground = (pi: any) => { backgroundApi = pi; return background(pi); };
 const cwd = process.env.LAUNCH_WORKSPACE!, agentDir = process.env.PI_CODING_AGENT_DIR!;
@@ -13,6 +14,9 @@ const testNavigator = process.env.BACKGROUND_TEST_NAVIGATOR === "1";
 if (testNavigator) initTheme("dark", false);
 await session.bindExtensions({ mode: testNavigator ? 'tui' : 'print',
   ...(testNavigator ? { uiContext: { ...session.extensionRunner.createContext().ui, setEditorComponent() {}, setWidget() {}, setStatus() {} } } : {}), onError: error => { throw new Error(String(error)); } });
+const profile = observedProfile(agentDir);
+const startup = await profile?.start();
+if (startup?.managed.status !== 'available') throw profile?.componentUnavailable('backgroundTasks') ?? new Error('Fixture runtime was not verified');
 process.send?.({ ready: true, pid: process.pid, sessionId: session.sessionId });
 process.on('message', async (request: any) => {
   try {

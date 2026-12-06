@@ -1,7 +1,7 @@
 import test from 'node:test';
 import { Socket } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { startDaemon } from '../src/server.ts';
+import { startSourceRuntime } from './support/source-runtime.ts';
 import { DaemonClient } from '../src/client.ts';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -35,7 +35,7 @@ test('paused real Unix subscriber repairs exact assignment after backpressure an
   });
   const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true, extensionFactories: [extension, provider] });
   const transport = mkdtempSync('/tmp/p751-slow-');
-  let session: any, daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
+  let session: any, daemon: Awaited<ReturnType<typeof startSourceRuntime>> | undefined;
   const clients: DaemonClient[] = [];
   let backpressure = 0;
   const originalWrite = Socket.prototype.write;
@@ -48,7 +48,7 @@ test('paused real Unix subscriber repairs exact assignment after backpressure an
   const connect = async () => { const client = await DaemonClient.connect(daemon!.socketPath); clients.push(client); return client; };
   try {
     await resourceLoader.reload();
-    daemon = await startDaemon({ serverDir: transport, daemonIdleMs: 0, sessionIdleMs: 0,
+    daemon = await startSourceRuntime({ serverDir: transport, daemonIdleMs: 0, sessionIdleMs: 0,
       eventLog: { ringSize: 2, maxEvents: 4, flushMs: 0 },
       sessionOptions: { agentDir, settingsManager, resourceLoader, noTools: 'all' } });
     const slow = await connect();

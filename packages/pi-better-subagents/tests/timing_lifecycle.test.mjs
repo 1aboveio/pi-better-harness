@@ -728,7 +728,7 @@ describe("harness timing: stuck wake", () => {
                 assert.equal(stuck.filter((w) => w.message.content.includes(busy.id)).length, 0, "a progressing child never wakes the parent");
                 assert.equal(readMeta(idle.id).status, "running", "stuck never stops a run");
                 const list = await waitFor(async () => {
-                    const text = (await h.tools.get("subagent_list").execute("x", {}, undefined, undefined, h.ctx)).content[0].text;
+                    const text = (await h.tools.get("subagent_list").execute("x", { status: ["running"], max_bytes: 4096 }, undefined, undefined, h.ctx)).content[0].text;
                     return new RegExp(`${idle.id}.*· stuck`).test(text) ? text : undefined;
                 });
                 assert.match(list, new RegExp(`${idle.id}.*· stuck`));

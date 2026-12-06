@@ -29,12 +29,12 @@ test(`replacement ${phase} preserves the exact launch and writer fence`, { timeo
     const deadline = Date.now() + 20000;
     while (!check()) { assert.ok(Date.now() < deadline, `${reason}: ${errors}`); await delay(25); }
   };
-  const start = async (url: URL) => {
+  const start = async (url: URL, extraEnv: Record<string, string> = {}) => {
     const child = fork(url, [], { execPath: url.pathname.endsWith("work-daemon.ts") ? process.env.PI_TEST_PRIVATE_RUNTIME_NODE ?? process.execPath : process.execPath,
-      execArgv: ["--import", "tsx"], env, stdio: ["ignore", "ignore", "pipe", "ipc"] });
+      execArgv: ["--import", "tsx"], env: { ...env, ...extraEnv }, stdio: ["ignore", "ignore", "pipe", "ipc"] });
     child.stderr!.on("data", bytes => { errors += bytes; });
-    await Promise.race([once(child, "message"), once(child, "exit").then(() => { throw new Error(errors); })]);
-    return child;
+    const [ready] = await Promise.race([once(child, "message"), once(child, "exit").then(() => { throw new Error(errors); })]);
+    return Object.assign(child, { ready });
   };
   const stop = async (child: ReturnType<typeof fork>, message: unknown) => {
     if (child.exitCode === null) {
@@ -47,7 +47,9 @@ test(`replacement ${phase} preserves the exact launch and writer fence`, { timeo
   let parent: ReturnType<typeof fork> | undefined;
   try {
     writeFileSync(join(agent, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: agent, serverDir: transport }));
-    parent = await start(new URL("./support/subagent-launch-sdk.mjs", import.meta.url));
+    const foreground = new URL("./support/subagent-launch-sdk.mjs", import.meta.url);
+    const originalParent = await start(foreground, { LAUNCH_SESSION_DIR: join(root, "sessions") });
+    parent = originalParent;
     const launch = async () => {
       const reply = once(parent!, "message");
       parent!.send({ key: "before-bootstrap", params: { prompt: "Real bootstrap restart witness", model: "openai/gpt-4.1", tools: "read", callback: false, skills: [] } });
@@ -82,6 +84,11 @@ test(`replacement ${phase} preserves the exact launch and writer fence`, { timeo
         await until(() => readFileSync(log, "utf8").includes('"type":"agent_settled"'), "Restored bridge writer did not complete");
         assert.equal(JSON.parse(readFileSync(entered, "utf8")).pid, original.pid, "exact original writer continues");
       }
+      await assert.rejects(launch(), /Managed runtime owner changed/);
+      await stop(parent, { stop: true });
+      const replayingParent = await start(foreground, { LAUNCH_SESSION_FILE: originalParent.ready.sessionFile });
+      parent = replayingParent;
+      assert.equal(replayingParent.ready.sessionId, originalParent.ready.sessionId);
       const replay = await launch(); assert.equal(replay.details.runId, id);
       const retained = attempt(); assert.equal(retained.token, original.token); assert.equal(retained.bootstrapped, original.bootstrapped);
 

@@ -53,6 +53,9 @@ async function harness(extensions, options = {}) {
   const entries = [];
   const forced = [];
   const events = new EventEmitter();
+  // These cases assert Managed guidance. The SDK startup tests cover the
+  // foreground probe and the Direct fixture covers the reduced guidance.
+  events.on("pi-better-runtime:hosted", request => request.accept());
   events.on("harness-settings:register", (candidate) => {
     if (candidate && Array.isArray(candidate.values) && typeof candidate.change === "function") {
       controls.set(candidate.id, candidate);

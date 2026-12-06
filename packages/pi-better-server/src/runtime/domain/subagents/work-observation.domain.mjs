@@ -3,7 +3,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
-import { verifyRuntimeOwner } from "./shared-runtime-profile.domain.mjs";
+import { observedProfile, verifyRuntimeOwner } from "./shared-runtime-profile.domain.mjs";
 export const TERMINAL_NAVIGATOR_RETENTION_MS = 30_000;
 let client;
 let snapshot;
@@ -39,16 +39,20 @@ function degraded(error) {
     snapshot = { ...snapshot, status: "degraded", reason: failure, rows: snapshot?.rows ?? [] };
     refresh();
 }
+const ownerChanged = (error) => error?.code === "RUNTIME_OWNER_CHANGED";
 function reconnectLater(current) {
     if (retry || !context || current !== generation || reconnects >= 3)
         return;
     reconnects++;
     retry = setTimeout(() => {
         retry = undefined;
-        void ensureObservation().catch(error => { if (current === generation) {
+        void ensureObservation().catch(error => {
+            if (current !== generation)
+                return;
             degraded(error);
-            reconnectLater(current);
-        } });
+            if (!ownerChanged(error))
+                reconnectLater(current);
+        });
     }, backoff);
     retry.unref?.();
     backoff = Math.min(2000, backoff * 2);
@@ -276,7 +280,8 @@ export async function activateWorkObservation() {
     catch (error) {
         if (current === generation) {
             degraded(error);
-            reconnectLater(current);
+            if (!ownerChanged(error))
+                reconnectLater(current);
         }
     }
 }
@@ -297,11 +302,18 @@ async function ensureObservation() {
     return connecting;
 }
 async function query(scope) {
+    const current = generation;
+    const root = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+    const profile = observedProfile(root);
+    if (profile?.restartRequired("subagents"))
+        throw profile.componentUnavailable("subagents");
+    const startup = profile && await profile.start();
+    if (current !== generation)
+        throw new Error("runtime-unavailable: observation closed");
     if (!context) {
         // An explicit status/history request may inspect an existing daemon.
         // It does not activate a session subscription or acquire retention.
-        const root = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-        const candidate = await openTransport(root);
+        const candidate = await openTransport(root, connectionAbort.signal, startup?.managed.status === "available" ? startup.managed.owner : undefined);
         try {
             return await candidate.get(scope);
         }
@@ -309,7 +321,6 @@ async function query(scope) {
             candidate.close();
         }
     }
-    const current = generation;
     for (let attempt = 0;; attempt++) {
         try {
             await ensureObservation();
@@ -318,7 +329,7 @@ async function query(scope) {
             return await client.get(scope);
         }
         catch (error) {
-            if (current !== generation || (client && !client.closed) || attempt === 1)
+            if (ownerChanged(error) || current !== generation || (client && !client.closed) || attempt === 1)
                 throw error;
         }
     }
@@ -430,7 +441,7 @@ export function observeWorkDetail(id, changed) {
         connection = undefined;
         previous?.close();
         view.row = { observationError: String(error) };
-        if (reconnects++ < 3) {
+        if (!ownerChanged(error) && reconnects++ < 3) {
             retry = setTimeout(() => { retry = undefined; void connect(); }, delay).unref();
             delay = Math.min(delay * 2, 2000);
         }

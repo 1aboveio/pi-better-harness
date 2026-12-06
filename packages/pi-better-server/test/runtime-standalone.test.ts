@@ -92,7 +92,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
   }
   writeFileSync(join(evidence, "package-sizes.json"), JSON.stringify(sizes, null, 2));
   const started = performance.now();
-  // Exercise the real extension entrypoints before a CLI or fixture registers the root.
+  // Exercise the packed foreground profile before a CLI or fixture registers the root.
   const backgroundSource = join(evidence, "pi-better-background-tasks/node_modules/pi-better-background-tasks/src");
   const entryScript = `
     import assert from 'node:assert/strict';
@@ -110,11 +110,18 @@ test("packed standalone packages use one pinned socket runtime, including cached
   `;
   const coldScript = entryScript + `
     const observation=await jiti.import(pathToFileURL(${JSON.stringify(join(dirname(clients[0]!), "../../../work-observation.ts"))}).href);
+    const {foregroundProfile}=await jiti.import(pathToFileURL(${JSON.stringify(join(backgroundSource, "shared-runtime-profile.ts"))}).href);
     let startupWorkers=0;
     process.on('worker',()=>startupWorkers++);
     try {
       registerTools(pi); registerBackgroundTasksGoalProvider(pi);
-      observation.configureWorkObservation(process.env.PI_CODING_AGENT_DIR,{cwd:ctx.cwd,sessionId:'parent'},()=>{});
+      const root=process.env.PI_CODING_AGENT_DIR;
+      const f=(client)=>({client:new URL(client),verifyState:async()=>{throw Error('unexpected Direct fallback')}});
+      const profile=foregroundProfile(root,'subagents',f(${JSON.stringify(pathToFileURL(clients[0]!.replace("status-cli.mjs", "client.mjs")).href)}));
+      assert.equal(foregroundProfile(root,'backgroundTasks',f(${JSON.stringify(pathToFileURL(clients[1]!.replace("status-cli.mjs", "client.mjs")).href)})),profile);
+      const started=await profile.start();
+      assert.equal(started.managed.status,'available',JSON.stringify(started));
+      observation.configureWorkObservation(root,{cwd:ctx.cwd,sessionId:'parent'},()=>{},started.managed.owner);
       observation.warmWorkRuntime();
       const listed=await tools.get('bg_task_list').execute('cold',{},undefined,undefined,ctx);
       await observation.activateWorkObservation();

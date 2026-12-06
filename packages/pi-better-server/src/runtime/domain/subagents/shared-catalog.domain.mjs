@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
 import { catalogSnapshotFromWire, defaultUserRoot } from "./catalog-store.domain.mjs";
 import { catalogHostAuthority } from "./catalog-host-admission.domain.mjs";
-import { managedUnavailable, observedProfile, verifyRuntimeOwner } from "./shared-runtime-profile.domain.mjs";
+import { managedUnavailable, observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
 /** Raised only during runtime startup or connection, before application requests. */
 export class ManagedRuntimeUnavailable extends Error {
     phase;
@@ -26,7 +26,10 @@ export function classifyRuntimeConnectionError(error, phase) {
 export async function openSharedCatalog(cwd, userRoot = defaultUserRoot(), sessionId = "catalog", projectAccess, signal, hostAuthority = catalogHostAuthority, observeOnly = false) {
     signal?.throwIfAborted();
     const agentDir = realpathSync(userRoot);
-    const managed = observeOnly ? undefined : observedProfile(agentDir)?.snapshot().managed;
+    const profile = observeOnly ? undefined : observedProfile(agentDir);
+    if (profile?.restartRequired("subagents"))
+        throw profile.componentUnavailable("subagents");
+    const managed = profile && (await waitForProfile(profile, signal)).managed;
     if (managed && managed.status !== "available")
         throw managedUnavailable(managed);
     let registration;

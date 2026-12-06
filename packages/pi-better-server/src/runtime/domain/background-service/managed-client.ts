@@ -10,7 +10,7 @@ import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } fro
 import { backgroundListNeedsHistory, backgroundObservation } from './work-observation.js';
 import { supervisorConsultTool, supervisorOutcome } from './ci-observation.js';
 import type { RuntimeFailure } from './shared-runtime-mode.ts';
-import { isHostedRuntime, managedUnavailable, observedProfile, verifyRuntimeOwner } from './shared-runtime-profile.ts';
+import { isHostedRuntime, observedProfile, verifyRuntimeOwner, waitForProfile } from './shared-runtime-profile.ts';
 /** Native host proof carries scope and captured policy. Watch evidence can reference the native session file. */
 export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, parameters?: unknown, signal?: AbortSignal, existingTask = false): Promise<any> {
     if (signal?.aborted)
@@ -19,10 +19,12 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     const spawning = ['bg_task_spawn', 'bg_task_spawn_batch', 'bg_task_watch'].includes(tool)
         || tool === 'bg_task' && (input.action === 'spawn' || input.action === 'watch');
     const list = tool === 'bg_task_list' || (['bg_task', 'bg_status'].includes(tool) && input.action === 'list');
-    const root = realpathSync(getAgentDir());
-    const startup = isHostedRuntime(pi.events) ? undefined : observedProfile(root)?.snapshot();
+    const agentDir = getAgentDir();
+    const profile = isHostedRuntime(pi.events) ? undefined : observedProfile(agentDir);
+    if (profile?.restartRequired('backgroundTasks')) throw profile.componentUnavailable('backgroundTasks');
+    const startup = profile && await waitForProfile(profile, signal);
     if (startup && !existingTask && (startup.managed.status !== 'available' || startup.backends.backgroundTasks !== 'managed')) {
-        throw startup.managed.status === 'available' ? new Error('Background Tasks use Direct in this process.') : managedUnavailable(startup.managed);
+        throw startup.backends.backgroundTasks === 'direct' ? new Error('Background Tasks use Direct in this process.') : profile!.componentUnavailable('backgroundTasks');
     }
     if (!existingTask && list && backgroundListNeedsHistory(input)) {
         // The root history index is shared. Wait on its read plane before acquiring
@@ -34,6 +36,7 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
         await backgroundObservation(pi, ctx);
     }
     signal?.throwIfAborted();
+    const root = realpathSync(agentDir);
     const registration = JSON.parse(readFileSync(join(root, 'server-registration-v1.json'), 'utf8'));
     if (registration.version !== 1 || registration.agentDir !== root)
         throw new Error('Invalid runtime registration');
@@ -52,7 +55,7 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     signal?.addEventListener('abort', abort, { once: true });
     try {
         const hello = await client.ready;
-        verifyRuntimeOwner(!existingTask && startup?.managed.status === 'available' ? startup.managed.owner : undefined, registration.serverDir, hello.instanceId);
+        verifyRuntimeOwner(startup?.managed.status === 'available' ? startup.managed.owner : undefined, registration.serverDir, hello.instanceId);
         const policy = currentForegroundSandboxPolicy(pi);
         const branch = ctx.sessionManager.getBranch();
         const branchIds = branch.map(entry => entry.id).filter((value): value is string => typeof value === 'string');

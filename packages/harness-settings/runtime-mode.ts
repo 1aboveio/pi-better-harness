@@ -85,6 +85,7 @@ export interface RuntimeModeStatus extends ResolvedRuntimeMode {
   component: RuntimeComponent;
   backends: Record<RuntimeBackend, { supported: boolean; availability: RuntimeAvailability }>;
   backend?: RuntimeBackend;
+  restartRequired?: boolean;
   fallback?: RuntimeFailure;
 }
 

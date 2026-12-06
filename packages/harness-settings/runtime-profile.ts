@@ -8,7 +8,8 @@ type Modes = ReturnType<typeof readRuntimeModeSnapshot>;
 export type RuntimeOwner = Readonly<{ agentDir: string; serverDir: string; instanceId: string }>;
 type Managed = { status: "pending" | "not-requested" } | { status: "available"; owner: RuntimeOwner }
     | { status: "unavailable"; failure: RuntimeFailure };
-type Decision = Readonly<{ managed: Managed; backends: Readonly<Partial<Record<RuntimeComponent, RuntimeBackend>>> }>;
+type Decision = Readonly<{ managed: Managed; backends: Readonly<Partial<Record<RuntimeComponent, RuntimeBackend>>>;
+    refusals?: Readonly<Partial<Record<RuntimeComponent, RuntimeFailure>>> }>;
 type Participant = { client: URL; verifyState(): Promise<void> };
 
 const key = Symbol.for("pi-better-harness.foreground-profile.v1");
@@ -30,6 +31,8 @@ class StartupProfile {
     readonly modes: Modes;
     private readonly settingsFailure?: RuntimeFailure;
     private readonly participants = new Map<RuntimeComponent, Participant>();
+    private readonly late = new Set<RuntimeComponent>();
+    private readonly lateNotified = new Set<RuntimeComponent>();
     private pending?: Promise<Decision>;
     private current: Decision = { managed: { status: "pending" }, backends: {} };
     private notified = false;
@@ -48,13 +51,17 @@ class StartupProfile {
     }
 
     join(component: RuntimeComponent, participant: Participant) {
-        if (!this.pending) this.participants.set(component, participant);
+        if (this.participants.has(component)) return;
+        if (this.pending) this.late.add(component);
+        else this.participants.set(component, participant);
     }
 
     start(): Promise<Decision> {
-        return this.pending ??= this.initialize().then(({ managed, backends }) => {
+        return this.pending ??= this.initialize().then(({ managed, backends, refusals }) => {
             if (managed.status === "unavailable") Object.freeze(managed.failure);
-            return this.current = Object.freeze({ managed: Object.freeze(managed), backends: Object.freeze(backends) });
+            for (const refusal of Object.values(refusals ?? {})) Object.freeze(refusal);
+            return this.current = Object.freeze({ managed: Object.freeze(managed), backends: Object.freeze(backends),
+                ...(refusals && { refusals: Object.freeze(refusals) }) });
         });
     }
 
@@ -80,19 +87,33 @@ class StartupProfile {
             return { managed: { status: "available", owner: Object.freeze(owner) }, backends };
         } catch (error) {
             const unavailable = managedStartupFailure(error);
-            let refusal = unavailable ?? failure("runtime-startup", signal.aborted
+            const refusal = unavailable ?? failure("runtime-startup", signal.aborted
                 ? "Managed startup exceeded 60 seconds. Inspect the existing owner with Runtime Doctor before restarting Pi." : error);
-            if (unavailable && !signal.aborted && demand.some(component => this.modes[component].effectiveMode === "auto")) {
-                try {
-                    await first.verifyState();
-                    for (const component of demand) if (this.modes[component].effectiveMode === "auto") backends[component] = "direct";
-                } catch (error) { refusal = failure("shared-runtime-state", error, "unsafe-trust-boundary"); }
+            const refusals: Partial<Record<RuntimeComponent, RuntimeFailure>> = {};
+            if (unavailable && !signal.aborted) {
+                await Promise.all(demand.filter(component => this.modes[component].effectiveMode === "auto").map(async component => {
+                    try {
+                        await this.participants.get(component)!.verifyState();
+                        signal.throwIfAborted();
+                        backends[component] = "direct";
+                    } catch (error) {
+                        refusals[component] = signal.aborted ? failure("runtime-startup", error, "cancelled")
+                            : failure("shared-runtime-state", error, "unsafe-trust-boundary");
+                    }
+                }));
             }
-            return { managed: { status: "unavailable", failure: refusal }, backends };
+            return { managed: { status: "unavailable", failure: refusal }, backends, refusals };
         }
     }
 
     snapshot() { return this.current; }
+    restartRequired(component: RuntimeComponent) { return this.late.has(component); }
+
+    componentUnavailable(component: RuntimeComponent): Error {
+        if (this.restartRequired(component)) return new Error("This task component loaded after runtime initialization. Start a new Pi process to enable it.");
+        const refusal = this.current.refusals?.[component];
+        return refusal ? new Error(refusal.message) : managedUnavailable(this.current.managed);
+    }
 
     capabilityStatus(): RuntimeProfileStatus {
         const { managed, backends } = this.current;
@@ -108,7 +129,11 @@ class StartupProfile {
             unavailable: capabilities.filter(([, enabled]) => !enabled).map(([name]) => name) };
     }
 
-    startupNotice(): string | undefined {
+    startupNotice(component: RuntimeComponent): string | undefined {
+        if (this.restartRequired(component) && !this.lateNotified.has(component)) {
+            this.lateNotified.add(component);
+            return this.componentUnavailable(component).message;
+        }
         if (this.notified || this.current.managed.status !== "unavailable") return;
         this.notified = true;
         const local = components.filter(component => this.current.backends[component] === "direct")
@@ -121,10 +146,12 @@ class StartupProfile {
         const { managed, backends } = this.current;
         const backend = backends[component];
         const startupFailure = managed.status === "unavailable" ? managed.failure : undefined;
+        const refusal = this.current.refusals?.[component];
         return { version: 1, component, ...this.modes[component], backend,
+            ...(this.restartRequired(component) && { restartRequired: true }),
             backends: { managed: { supported: true, availability: managed.status === "available" ? { status: "available" }
                 : startupFailure ? { status: "unavailable", failure: startupFailure } : { status: "untested" } },
-            direct: { supported: true, availability: { status: "untested" } } },
+            direct: { supported: true, availability: refusal ? { status: "unavailable", failure: refusal } : { status: "untested" } } },
             ...(backend === "direct" && this.modes[component].effectiveMode === "auto" && startupFailure && { fallback: startupFailure }) };
     }
 }
@@ -167,5 +194,6 @@ export async function waitForProfile(profile: StartupProfile, signal?: AbortSign
 
 export function verifyRuntimeOwner(expected: RuntimeOwner | undefined, serverDir: string, instanceId: unknown) {
     if (expected && (expected.serverDir !== serverDir || expected.instanceId !== instanceId))
-        throw new Error("Managed runtime owner changed. Existing work needs explicit inspection. Start a new Pi process before launching Managed work.");
+        throw Object.assign(new Error("Managed runtime owner changed. Start a new Pi process before accessing work through the new owner."),
+            { code: "RUNTIME_OWNER_CHANGED" });
 }
