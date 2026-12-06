@@ -27,7 +27,7 @@ import { RuntimeCancellation } from "./runtime/cancellation.ts";
 import { RuntimeResultSupervision } from "./runtime/result-supervision.ts";
 import { SharedCatalog } from "./runtime/catalog.ts";
 import { acquireMutationStore, mutationStoreMetrics } from "./runtime/mutation-store.ts";
-import { WorkQueryExecutor, type SubscriptionTrace } from "./runtime/query-executor.ts";
+import { WorkQueryExecutor, type ReadRequestTrace } from "./runtime/query-executor.ts";
 import { createSubagentLaunch } from "./runtime/subagent-launch.ts";
 import { supervisorReviewControl } from "./runtime/supervisor-review-control.ts";
 import { acceptSupervisorConsoleGrant } from "./runtime/supervisor-console-admission.ts";
@@ -258,7 +258,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     let inFlight = 0;
     let requestCounter = 0, connectionCounter = 0;
     const requests = new Map<number, { kind: string; id: number; connection: number; operation?: { kind: string; id: string }; lastProgressAt: number; nextDeadline: null; executionDeadline: null; recovery: string }>();
-    const subscriptionTraces: SubscriptionTrace[] = [];
+    const subscriptionTraces: ReadRequestTrace[] = [];
+    const snapshotTraces: ReadRequestTrace[] = [];
+    const traceEvidence = (history: ReadRequestTrace[]) => history.map(({ workerStart, ...trace }) => ({
+      ...trace, workerStartedAt: workerStart?.at,
+    }));
     options.rpcEvidence?.bind(() => ({ lanes: controlStore.budget.metrics().lanes,
       read: workModel?.metrics().executor, observation: workModel?.observation().status }));
     let draining = false;
@@ -271,11 +275,34 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     let hostedUsed = registry.activeCount > 0;
     let zeroSince: number | undefined = registry.activeCount === 0 ? now() : undefined;
     let startupUntil = 0;
+    let launchRefreshActive = false;
+    let launchRefreshPending = false;
+    const refreshLaunchSnapshot = () => {
+      if (draining) return;
+      launchRefreshPending = true;
+      if (launchRefreshActive) return;
+      launchRefreshActive = true;
+      void (async () => {
+        try {
+          while (launchRefreshPending && !draining) {
+            // A receipt during this read may describe a later mutation.
+            launchRefreshPending = false;
+            try {
+              await work().livenessReasons();
+            } catch (error) {
+              log(`Launch snapshot refresh unavailable: ${String(error)}`);
+            }
+          }
+        } finally {
+          launchRefreshActive = false;
+        }
+      })();
+    };
     const server: Server = createServer((socket) => {
       const connection = ++connectionCounter;
       sockets.add(socket);
-      const send = (message: ServerMessage): void => {
-        if (!socket.destroyed) socket.write(encodeLine(message));
+      const send = (message: ServerMessage, written?: (error?: Error | null) => void): void => {
+        if (!socket.destroyed) socket.write(encodeLine(message), written);
       };
       const control = new ConnectionControl(send);
       let greeted = false;
@@ -297,16 +324,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
         }
         const id = typeof command.id === "string" ? command.id : undefined;
         const type = typeof command.type === "string" ? command.type : "";
-        const trace: SubscriptionTrace | undefined = greeted && type === "runtime_subscribe" && id && /^sub-[a-f0-9-]{36}$/.test(id)
-          ? { id, serverReceivedAt: Date.now() } : undefined;
-        if (trace) {
-          subscriptionTraces.push(trace);
-          if (subscriptionTraces.length > 32) subscriptionTraces.shift();
+        let trace: ReadRequestTrace | undefined;
+        if (greeted && id) {
+          const history = type === "runtime_get_snapshot" && /^snap-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id)
+            ? snapshotTraces : type === "runtime_subscribe" && /^sub-[a-f0-9-]{36}$/.test(id) ? subscriptionTraces : undefined;
+          if (history) {
+            trace = { id, serverReceivedAt: Date.now() };
+            history.push(trace);
+            if (history.length > 32) history.shift();
+          }
         }
+        const markReplySent = trace && ((error?: Error | null) => { if (!error) trace.replySentAt = Date.now(); });
+        const markSnapshotErrorSent = type === "runtime_get_snapshot" ? markReplySent : undefined;
         const reply = (message: Record<string, unknown>): void => send({ ...(id !== undefined ? { id } : {}), type: "response", command: type, success: true, ...message } as ServerMessage);
         let releaseSessionOperation: (() => void) | undefined;
         if (draining) {
-          send(failure(id, type || "unknown", "Daemon is shutting down; reconnect to start it again"));
+          send(failure(id, type || "unknown", "Daemon is shutting down; reconnect to start it again"), markSnapshotErrorSent);
           return;
         }
         if (upgradeFenced && type === "runtime_launch_subagent") {
@@ -426,7 +459,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               const data = await launches.handle(command, accepted('managed-launch'));
               // The durable launch receipt must not fail because derived reads
               // are rebuilding or overloaded. Refresh independently.
-              void work().livenessReasons().catch(error => log(`Launch snapshot refresh unavailable: ${String(error)}`));
+              refreshLaunchSnapshot();
               return reply({ data });
             } finally { runtimeInFlight--; }
           }
@@ -491,15 +524,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               workQueries ??= work().connect(socket);
               const data = await workQueries.handle(command, trace);
               if (type === "runtime_get_metrics") {
-                return reply({ data: { ...JSON.parse(data.json), subscriptionTraces, mutationSqlite: mutationStoreMetrics(getAgentDir()),
+                return reply({ data: { ...JSON.parse(data.json), subscriptionTraces: traceEvidence(subscriptionTraces),
+                  snapshotTraces: traceEvidence(snapshotTraces), mutationSqlite: mutationStoreMetrics(getAgentDir()),
                   workBudget: controlStore.budget.metrics(), resultSupervision: resultSupervision?.metrics,
                   subagentLifecycle: launches?.status().lifecycle } });
               }
               if (socket.writableLength > 4 * 1024 * 1024) { socket.destroy(); return; }
               // Snapshot JSON is encoded in the worker; only the small envelope runs here.
               const envelope = JSON.stringify({ id, type: "response", command: type, success: true });
-              if (!socket.destroyed) socket.write(envelope.slice(0, -1) + ',"data":' + data.json + "}\n",
-                trace ? error => { if (!error) trace.replySentAt = Date.now(); } : undefined);
+              if (!socket.destroyed) socket.write(envelope.slice(0, -1) + ',"data":' + data.json + "}\n", markReplySent);
               return;
             } finally {
               runtimeInFlight--;
@@ -632,7 +665,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           send({ ...response, sessionId } as ServerMessage);
         } catch (error) {
           evidenceFailed = true;
-          send(failure(id, type || "unknown", error instanceof Error ? error.message : String(error)));
+          send(failure(id, type || "unknown", error instanceof Error ? error.message : String(error)), markSnapshotErrorSent);
         } finally {
           if (evidencePlane) {
             options.rpcEvidence?.event(evidencePlane, request, evidenceFailed ? 'request-failed' : 'request-returned');

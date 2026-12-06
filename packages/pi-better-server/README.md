@@ -365,6 +365,18 @@ receipt, worker start, and successful socket write times in epoch milliseconds.
 A missing stage can indicate the request had not reached it when sampled.
 Older clients do not supply trace IDs.
 
+For a `runtime_get_snapshot` timeout, match the `snap-...` ID in the client
+timeout message, the rejected error's `snapshotTrace`, or
+`WorkClient.lastSnapshotTrace` to `snapshotTraces` in `runtime_get_metrics`.
+`lastSnapshotTrace` tracks the most recently sent snapshot request. Each trace
+contains an ID and timestamps in epoch milliseconds. The daemon keeps the last
+32 snapshot traces separately from subscriptions. It records receipt, worker
+start, and successful socket writes of both result and error replies. If a
+different read occupied the worker when the snapshot entered the executor, the
+trace includes its command name as `blockingReadType`. Callers sharing one
+snapshot read have distinct IDs and share the worker start time, which can
+precede receipt for a caller that joined after the read started.
+
 Older daemons without `safe-upgrade-v1`, unknown owners, incompatible protocols
 and SDK downgrades are deferred. A missing socket or elapsed timeout is not
 permission to replace a live owner. An unverified legacy state directory may need

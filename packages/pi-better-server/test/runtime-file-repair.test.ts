@@ -743,6 +743,17 @@ test("real daemon publishes task appearance, atomic terminal replacement, deleti
       assert.ok(local.sentAt <= remote.serverReceivedAt && remote.serverReceivedAt <= remote.workerStartedAt);
       assert.ok(remote.replySentAt >= remote.workerStartedAt && local.receivedAt! >= remote.workerStartedAt);
     }
+    const snapshotIds = [];
+    for (let i = 0; i < 33; i++) {
+      await clients[0]!.get({ cwd: f.root, sessionId: "parent", limit: 100 });
+      snapshotIds.push(clients[0]!.lastSnapshotTrace!.id);
+    }
+    const history = await clients[0]!.request("runtime_get_metrics");
+    assert.deepEqual(history.subscriptionTraces, subscriptionTraces);
+    assert.deepEqual(history.snapshotTraces.map((trace: any) => trace.id), snapshotIds.slice(-32));
+    for (const trace of history.snapshotTraces) {
+      assert.deepEqual(Object.keys(trace).sort(), ["id", "replySentAt", "serverReceivedAt", "workerStartedAt"]);
+    }
     f.put("sa_new"); await wait(() => clients.every(client => client.snapshot?.rows.some((row: any) => row.meta.id === "sa_new")));
     const meta = f.put("sa_new", { status: "completed", endedAt: Date.now() });
     writeFileSync(join(f.runs, "sa_new", "replacement"), JSON.stringify({ ...meta, name: "replaced" }));
