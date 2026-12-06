@@ -11,7 +11,7 @@
  */
 export const BACKGROUND_TASKS_SECTION = "background_tasks";
 
-import { EXECUTION_POLICY_TEXT, publishExecutionPolicy, supportsPromptSections } from "./shared-execution-policy.js";
+import { EXECUTION_POLICY_TEXT, FOREGROUND_EXECUTION_POLICY_TEXT, publishExecutionPolicy, supportsPromptSections } from "./shared-execution-policy.js";
 
 /** `sections` is optional because the repo typechecks against older pi typings. */
 export interface PromptSectionTarget {
@@ -60,18 +60,19 @@ export interface BeforeAgentStartEvent {
 const DIRECT_GUIDANCE = BACKGROUND_TASKS_PROMPT
   .replace(". For a PR you just enqueued, `watch_delivery`.", ".")
   .replace("`bg_task_spawn`, then `wait_for_operations`. Do not sleep and re-read the log.",
-    "`bg_task_spawn`, then keep Pi open for its completion callback. Inspect `bg_task_status` and the actual log evidence when notified. Direct tasks cannot register durable waits or park workers. `watch_delivery` requires Managed execution.");
+    "`bg_task_spawn`, then keep Pi open for its completion callback. Inspect `bg_task_status` and the actual log evidence when notified.");
 
 export function deliverBackgroundTasksPrompt(event: BeforeAgentStartEvent, direct = false): { systemPrompt: string } | undefined {
   const guidance = direct ? DIRECT_GUIDANCE : BACKGROUND_TASKS_PROMPT;
+  const executionPolicy = direct ? FOREGROUND_EXECUTION_POLICY_TEXT : EXECUTION_POLICY_TEXT;
   if (!supportsPromptSections(event.systemPromptOptions)) {
     // Several packages carry the same policy, so appending blindly would print it
     // once per publisher. The text path stays idempotent exactly as it used to be.
-    const policy = event.systemPrompt.includes(EXECUTION_POLICY_TEXT) ? "" : `${EXECUTION_POLICY_TEXT}\n\n`;
+    const policy = event.systemPrompt.includes(executionPolicy) ? "" : `${executionPolicy}\n\n`;
     return { systemPrompt: `${event.systemPrompt}\n\n${policy}${event.systemPrompt.includes(guidance) ? "" : guidance}` };
   }
   const options = event.systemPromptOptions as { sections?: Record<string, string> };
-  publishExecutionPolicy(options);
+  publishExecutionPolicy(options, executionPolicy);
   publishBackgroundTasksGuidance(options, guidance);
   return undefined;
 }

@@ -1,11 +1,11 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/work-observation.ts. Do not edit directly.
 import { socketPathFor } from "./shared-work-client.mjs";
-import { mkdir, readFile, realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { cursorKind } from "./shared-log-utils.domain.mjs";
-import { classifyBackgroundStartupFailure } from "./execution-mode.domain.mjs";
+import { observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
 const hostedClients = new WeakSet();
 const connectionAborts = new WeakMap();
 const clients = new WeakMap();
@@ -109,25 +109,14 @@ function observationClient(pi, scope) {
                     throw error;
                 }
             }
-            const requestedRoot = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-            await mkdir(requestedRoot, { recursive: true, mode: 0o700 });
-            const root = await realpath(requestedRoot);
-            const ensure = async (timeoutMs, signal) => {
-                const installer = new URL("../runtime-client/src/runtime/client.mjs", import.meta.url).href;
-                const { ensureRuntimeInBackground } = await import(installer);
-                await ensureRuntimeInBackground({ agentDir: root, serverDir: process.env.PI_SERVER_DIR, timeoutMs, signal })
-                    .catch((error) => classifyBackgroundStartupFailure(error, signal));
-            };
-            let registration;
-            try {
-                registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal }));
+            const root = await realpath(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"));
+            const profile = observedProfile(root);
+            const startup = profile && await waitForProfile(profile, controller.signal);
+            if (startup && (startup.managed.status !== "available" || startup.backends.backgroundTasks !== "managed")) {
+                throw startup.backends.backgroundTasks === "direct" ? new Error("Background Tasks use Direct in this process.")
+                    : profile.componentUnavailable("backgroundTasks");
             }
-            catch (error) {
-                if (error.code !== "ENOENT")
-                    throw error;
-                await ensure(undefined, controller.signal);
-                registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal }));
-            }
+            const registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal }));
             if (registration.version !== 1 || registration.agentDir !== root)
                 throw new Error("Invalid canonical runtime registration");
             const module = new URL("./shared-work-client.mjs", import.meta.url).href;
@@ -135,7 +124,7 @@ function observationClient(pi, scope) {
             const connect = async () => {
                 checkOpen();
                 const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-background-state-v1"], {
-                    signal: controller.signal, recover: ({ timeoutMs, signal }) => ensure(timeoutMs, signal),
+                    signal: controller.signal, timeoutMs: 2500,
                 });
                 let subscribed = false;
                 client.onChange(() => {
@@ -147,6 +136,7 @@ function observationClient(pi, scope) {
                         notify();
                 });
                 try {
+                    verifyRuntimeOwner(startup?.managed.status === "available" ? startup.managed.owner : undefined, registration.serverDir, (await client.ready).instanceId);
                     checkOpen();
                     await client.subscribe(scope);
                     checkOpen();

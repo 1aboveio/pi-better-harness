@@ -5,12 +5,12 @@ import { PROTOCOL_VERSION, WORKSPACE_BUNDLE_V2, type HelloCommand, type HelloDat
 import { SERVER_EXTENSION_VERSIONS } from "./version.ts";
 export { SERVER_VERSION, SERVER_EXTENSION_VERSIONS } from "./version.ts";
 
-export interface HelloIdentity { build?: ServerBuild; instanceId?: string; safeUpgrade?: boolean; agentDir?: string; runtimeLifecycle?: boolean }
+export interface HelloIdentity { build?: ServerBuild; instanceId?: string; safeUpgrade?: boolean; agentDir?: string; runtimeLifecycle?: boolean; nodeVersion?: string }
 
 export function serverHello(identity: HelloIdentity = {}): HelloData {
   const build = identity.build ?? readOwnBuild();
   return { protocolVersion: PROTOCOL_VERSION, piVersion: PI_VERSION, extensionVersions: { ...SERVER_EXTENSION_VERSIONS },
-    ...(identity.agentDir ? { agentDir: identity.agentDir, nodeVersion: process.versions.node } : {}),
+    ...(identity.agentDir ? { agentDir: identity.agentDir, nodeVersion: identity.nodeVersion ?? process.versions.node } : {}),
     ...(build ? { build } : {}), ...(identity.instanceId ? { instanceId: identity.instanceId } : {}),
     capabilities: [...(identity.runtimeLifecycle ? ["runtime-client-retention-v1"] : []),...(identity.agentDir ? ["runtime-status-v1", "runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1", "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1", "runtime-catalog-v1", "runtime-subagent-launch-v1"] : []), "native-client-v1", "package-sync-v1", "global-package-sync-v1", "session-browser-v1", "folder-browser-v1", "session-transfer-v1", "compressed-bundle-v1", "remote-reload-v1",
       WORKSPACE_BUNDLE_V2, ...(identity.safeUpgrade && build && identity.instanceId ? ["safe-upgrade-v1", "idle-upgrade-admission-v1"] : [])] };

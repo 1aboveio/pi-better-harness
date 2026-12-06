@@ -13,9 +13,8 @@
  *    durable record, then finishes and delivers exactly one completion to the
  *    reloaded session (the old instance's late exit observer is not a second
  *    authority);
- * 2. a run whose exit observer is gone (its record says supervision was
- *    interrupted) is finalized from the child's own coherent log by the
- *    reloaded session instead of being reported `lost`.
+ * 2. a run whose exit observer is gone is finalized from the child's own
+ *    coherent log. A new Pi process delivers the result after owner replacement.
  *
  * The fixed managed runtime uses an explicitly configured offline provider for
  * actual SDK workers. Native foreground reload never becomes their supervisor.
@@ -25,15 +24,18 @@
  * // @level integration
  */
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test, { after } from "node:test";
+import { promisify } from "node:util";
 import { inspectDaemonOwner } from "../packages/pi-better-server/src/daemon-owner.ts";
 import { prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 
 const repoRoot = resolve(import.meta.dirname, "..");
+const recoveredRecipient = process.env.PI_625_RECOVERY_RECIPIENT && JSON.parse(process.env.PI_625_RECOVERY_RECIPIENT);
 // Stay outside the preload's exit-swept directory so failed cleanup can retain fixtures.
-const fixtures = realpathSync(mkdtempSync("/tmp/p625-"));
+const fixtures = recoveredRecipient?.fixtures ?? realpathSync(mkdtempSync("/tmp/p625-"));
 const dir = (name) => { const path = join(fixtures, name); mkdirSync(path, { recursive: true }); return path; };
 const tmp = dir("tmp");
 const agentDir = dir("agent");
@@ -55,6 +57,7 @@ writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ piBetterHarness:
 } } }));
 
 after(async () => {
+  if (recoveredRecipient) return;
   await stopOwnedRuntime(serverDir, runtimeOwner);
   removeOwnedFixture(fixtures);
 });
@@ -87,7 +90,7 @@ function childAlive(pid) {
 }
 
 /** A real Pi session over the subagents extension; `reload()` is what `/reload` runs. */
-async function openSession(project) {
+async function openSession(project, manager = SessionManager.inMemory(project)) {
   let releaseParent;
   let heldParent = false;
   const settingsManager = SettingsManager.inMemory({
@@ -129,7 +132,7 @@ async function openSession(project) {
   const { session } = await createAgentSession({
     cwd: project, agentDir, resourceLoader, modelRuntime, settingsManager,
     model: modelRuntime.getModel("reload-subagent", "offline"),
-    sessionManager: SessionManager.inMemory(project), noTools: "builtin",
+    sessionManager: manager, noTools: "builtin",
   });
   const sent = [];
   const errors = [];
@@ -164,7 +167,7 @@ async function openSession(project) {
   };
 }
 
-for (const verified of [true, false]) {
+if (!recoveredRecipient) for (const verified of [true, false]) {
 test(verified ? "a real /reload keeps a live subagent child running and delivers its completion once"
   : "a real /reload delivers unfinished exit-zero work once without a success decision", async () => {
   rmSync(release, { force: true });
@@ -245,14 +248,17 @@ test(verified ? "a real /reload keeps a live subagent child running and delivers
 });
 }
 
-test("a real /reload finalizes server-interrupted work from the child's own log, not as lost", async () => {
+async function recoverInterruptedWork() {
   process.env.PI_BETTER_CALLBACK_BATCH_MS = "50";
   rmSync(release, { force: true });
   const project = dir("adopted-project");
-  const host = await openSession(project);
+  const host = await openSession(project, SessionManager.create(project, dir("sessions")));
   let id;
   try {
     await host.start();
+    await host.session.prompt("Prepare the recovery recipient.");
+    await host.session.waitForIdle();
+    host.session.sessionManager.appendCustomEntry("recovery-recipient", {});
     const spawned = await host.call("subagent_spawn", { prompt: "reload survives", model: "reload-subagent/offline",
       tools: "read,write", clean: false, sandbox: false, cwd: project });
     id = spawned.match(/id=(\S+)/)?.[1]; assert.ok(id);
@@ -274,9 +280,12 @@ test("a real /reload finalizes server-interrupted work from the child's own log,
     assert.equal(done.lifecycleClassification, "complete");
     assert.equal(done.exitCode, null, "no exit code is invented after the observer is gone");
     assert.equal(done.pid, live.pid, "recovery retains the original worker identity");
-    await waitFor("the recovered completion", () => host.completions(id).length > 0);
-    assert.equal(host.completions(id).length, 1);
-    assert.match(await host.call("subagent_result", { id }), /reload-survives answer/);
+    assert.equal(host.completions(id).length, 0, "reload cannot attach to a replacement owner");
+    const recipient = { fixtures, project, id, sessionFile: host.session.sessionManager.getSessionFile() };
+    assert.ok(existsSync(recipient.sessionFile), "the original recipient transcript must exist before starting a new process");
+    await promisify(execFile)(process.execPath, ["--import", "tsx", "--test", import.meta.filename], {
+      env: { ...process.env, PI_625_RECOVERY_RECIPIENT: JSON.stringify(recipient) }, timeout: 45_000,
+    }).catch(error => { throw new Error(error.stdout + error.stderr, { cause: error }); });
     assert.ok(existsSync(registry.logPathFor(id)));
     assert.deepEqual(host.errors, []);
   } finally {
@@ -284,9 +293,9 @@ test("a real /reload finalizes server-interrupted work from the child's own log,
     await host.session._extensionRunner.emit({ type: "session_shutdown" });
     host.session.dispose();
   }
-});
+}
 
-test("ordinary child reports incomplete then completes a real saved-conversation follow-up without Background", async () => {
+if (!recoveredRecipient) test("ordinary child reports incomplete then completes a real saved-conversation follow-up without Background", async () => {
   process.env.PI_BETTER_CALLBACK_BATCH_MS = "50";
   writeFileSync(release, "");
   const project = dir("report-followup");
@@ -338,6 +347,22 @@ test("ordinary child reports incomplete then completes a real saved-conversation
   } finally {
     host.releaseParent();
     if (busy) await busy;
+    await host.session._extensionRunner.emit({ type: "session_shutdown" });
+    host.session.dispose();
+  }
+});
+
+if (!recoveredRecipient) test("a new foreground process receives server-interrupted work recovered from the child's log", recoverInterruptedWork);
+else test("the new foreground receives exactly the retained completion", async () => {
+  const { project, id, sessionFile } = recoveredRecipient;
+  const host = await openSession(project, SessionManager.open(sessionFile));
+  try {
+    await host.start();
+    await waitFor("the recovered completion", () => host.completions(id).length > 0);
+    assert.equal(host.completions(id).length, 1);
+    assert.match(await host.call("subagent_result", { id }), /reload-survives answer/);
+    assert.deepEqual(host.errors, []);
+  } finally {
     await host.session._extensionRunner.emit({ type: "session_shutdown" });
     host.session.dispose();
   }

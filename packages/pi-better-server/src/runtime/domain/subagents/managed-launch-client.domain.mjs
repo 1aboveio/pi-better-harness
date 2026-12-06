@@ -16,12 +16,13 @@ import { canonicalJson } from "./operation-bridge-types.domain.mjs";
 import { activeChildProviders } from "./config.domain.mjs";
 import { captureLaunchContext } from "./launch-context.domain.mjs";
 import { verifyManagedFallbackState as verifyFallbackState } from "./shared-runtime-fallback-state.domain.mjs";
+import { verifyRuntimeOwner } from "./shared-runtime-profile.domain.mjs";
 /** The code cache may be unavailable while task state and its authority are still private. */
 export function verifyManagedFallbackState() {
     return verifyFallbackState(getAgentDir(), new URL("./runtime-client/src/runtime/", import.meta.url));
 }
 /** The fixed Pi host issues execution grants. Catalog registration grants no execution. */
-export async function submitManagedLaunch(pi, ctx, key, tool, params, signal) {
+export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, expected) {
     signal?.throwIfAborted();
     ctx = captureLaunchContext(ctx);
     mkdirSync(getAgentDir(), { recursive: true });
@@ -37,7 +38,7 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal) {
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || !isPrivateRuntimePath(directory, stat))
         throw new Error("Unsafe launch admission directory");
-    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-subagent-launch-v1"], { signal })
+    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-subagent-launch-v1"], { signal, timeoutMs: 2500 })
         .catch(error => classifyRuntimeConnectionError(error, "launch-connection"));
     const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(directory, `${id}.json`);
     let unsubscribe;
@@ -57,6 +58,7 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal) {
     try {
         signal?.throwIfAborted();
         const hello = await client.ready;
+        verifyRuntimeOwner(expected, registration.serverDir, hello.instanceId);
         const catalogAuthority = await waitForCatalogSetup(catalogHostAuthority(root, ctx.cwd, socketPathFor(registration.serverDir)), signal);
         signal?.throwIfAborted();
         const owner = ownerBindingFromContext(ctx);

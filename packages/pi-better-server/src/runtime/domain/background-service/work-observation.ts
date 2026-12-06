@@ -1,12 +1,12 @@
 import { socketPathFor } from "./shared-work-client.mjs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { mkdir, readFile, realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { cursorKind } from "./shared-log-utils.js";
-import { classifyBackgroundStartupFailure } from "./execution-mode.js";
+import { observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.ts";
 
 const hostedClients = new WeakSet<object>();
 const connectionAborts = new WeakMap<object, AbortController>();
@@ -93,29 +93,21 @@ function observationClient(pi: ExtensionAPI, scope: { background: boolean; cwd: 
         try { await hosted.subscribe(scope); activityScopes.set(hosted, JSON.stringify({ ...scope, processId: process.pid })); checkOpen(); subscribedClients.set(pi, hosted); return hosted; }
         catch (error) { hosted.close(); throw error; }
       }
-      const requestedRoot = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-      await mkdir(requestedRoot, { recursive: true, mode: 0o700 });
-      const root = await realpath(requestedRoot);
-      const ensure = async (timeoutMs?: number, signal?: AbortSignal) => {
-        const installer = new URL("../runtime-client/src/runtime/client.mjs", import.meta.url).href;
-        const { ensureRuntimeInBackground } = await import(installer);
-        await ensureRuntimeInBackground({ agentDir: root, serverDir: process.env.PI_SERVER_DIR, timeoutMs, signal })
-          .catch((error: unknown) => classifyBackgroundStartupFailure(error, signal));
-      };
-      let registration;
-      try { registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal })); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        await ensure(undefined, controller.signal);
-        registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal }));
+      const root = await realpath(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"));
+      const profile = observedProfile(root);
+      const startup = profile && await waitForProfile(profile, controller.signal);
+      if (startup && (startup.managed.status !== "available" || startup.backends.backgroundTasks !== "managed")) {
+        throw startup.backends.backgroundTasks === "direct" ? new Error("Background Tasks use Direct in this process.")
+          : profile!.componentUnavailable("backgroundTasks");
       }
+      const registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal }));
       if (registration.version !== 1 || registration.agentDir !== root) throw new Error("Invalid canonical runtime registration");
       const module = new URL("./shared-work-client.mjs", import.meta.url).href;
       const { connectWorkClient } = await import(module);
       const connect = async () => {
         checkOpen();
         const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-background-state-v1"], {
-          signal: controller.signal, recover: ({ timeoutMs, signal }: { timeoutMs: number; signal: AbortSignal }) => ensure(timeoutMs, signal),
+          signal: controller.signal, timeoutMs: 2500,
         });
         let subscribed = false;
         client.onChange(() => {
@@ -123,7 +115,10 @@ function observationClient(pi: ExtensionAPI, scope: { background: boolean; cwd: 
           if (client.closed) clients.delete(pi);
           for (const notify of listeners.get(pi) ?? []) notify();
         });
-        try { checkOpen(); await client.subscribe(scope); checkOpen(); }
+        try {
+          verifyRuntimeOwner(startup?.managed.status === "available" ? startup.managed.owner : undefined, registration.serverDir, (await client.ready).instanceId);
+          checkOpen(); await client.subscribe(scope); checkOpen();
+        }
         catch (error) { client.close(); throw error; }
         subscribedClients.set(pi, client);
         subscribed = true;

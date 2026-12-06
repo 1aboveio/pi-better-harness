@@ -150,12 +150,12 @@ function verifyDoctor(directory) {
     renameSync(held, archive);
   }
 }
-function verifyDirectBackground(directory, entries, autoCache, combined = false) {
+function verifyDirectBackground(directory, entries, combined = false) {
   const fixture = "direct-background-tools.mjs";
   copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), join(directory, fixture));
   const args = combined ? ["--import", "tsx", fixture, "--combined", ...entries] : [fixture, ...entries];
   execFileSync(process.execPath, args, {
-    cwd: directory, env: { ...env, ...(autoCache && { PI_TEST_BACKGROUND_AUTO_CACHE: autoCache }) },
+    cwd: directory, env,
     stdio: "inherit", windowsHide: true, timeout: 240000,
   });
 }
@@ -190,15 +190,26 @@ function installStandalone(parent) {
   npmRun(standalone, ["install", ...standalonePacks, ...sdk]);
   return standalone;
 }
+function verifyStartupProfile(directory, entries, modes) {
+  copyFileSync(fileURLToPath(new URL("./fixtures/startup-runtime-profile.mjs", import.meta.url)), join(directory, "startup-runtime-profile.mjs"));
+  copyFileSync(fileURLToPath(new URL("../packages/pi-better-server/test/support/subagent-offline-model.ts", import.meta.url)), join(directory, "subagent-offline-model.mts"));
+  for (const mode of modes) {
+    execFileSync(process.execPath, ["--import", "tsx", "startup-runtime-profile.mjs", mode, ...entries], {
+      cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 120000,
+    });
+  }
+}
 try {
   npmRun(install, ["install", ...candidates, ...sdk]);
   if (!registry && !baseline) verifyDoctor(install);
   if (process.argv.includes("--direct-only")) {
     verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts", "node_modules/pi-better-harness/extensions/background-tasks/index.ts");
-    verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), undefined, true);
+    verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), true);
     const standalone = installStandalone(root);
     verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts");
-    verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts", "node_modules/pi-better-subagents/index.ts"], undefined, true);
+    verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts", "node_modules/pi-better-subagents/index.ts"], true);
+    verifyStartupProfile(install, ["subagents", "background-tasks", "supervisor"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), ["direct", "auto", "mixed"]);
+    verifyStartupProfile(standalone, ["node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts"], ["auto"]);
   } else {
     if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
     const manifest = join(install, "node_modules/pi-better-harness/package.json");
@@ -220,7 +231,7 @@ try {
       verify(install);
       if (defaultCache) {
         assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache");
-        verifyDirectBackground(install, ["node_modules/pi-better-harness/extensions/background-tasks/index.ts"], defaultCache);
+        verifyDirectBackground(install, ["node_modules/pi-better-harness/extensions/background-tasks/index.ts"]);
         verify(install, "fallback");
         assert.equal(existsSync(join(approvedCache, "releases")), false);
         verify(install, "switch-cache");
@@ -244,7 +255,7 @@ try {
       const standalone = installStandalone(packages);
       verifyCorporateAuto(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-subagents", "standalone");
       if (!baseline && !sandboxBaseline && defaultCache) {
-        verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts"], defaultCache);
+        verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts"]);
       }
     }
     if (baseline) console.log("Baseline observation complete");

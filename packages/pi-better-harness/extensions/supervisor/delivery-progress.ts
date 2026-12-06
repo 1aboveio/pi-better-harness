@@ -15,7 +15,7 @@ function progressContext(ctx: ExtensionContext) {
 }
 
 /** The interactive operator is the verifier. Agent tool calls have no attestation action. */
-export function registerDeliveryProgress(pi: Pick<ExtensionAPI, "registerCommand">) {
+export function registerDeliveryProgress(pi: Pick<ExtensionAPI, "registerCommand">, unavailable?: () => string) {
   pi.registerCommand("supervisor-verify-delivery", {
     description: "Record independently verified progress for a tracked PR and the active Outcome.",
     async handler(args, ctx) {
@@ -26,6 +26,7 @@ export function registerDeliveryProgress(pi: Pick<ExtensionAPI, "registerCommand
       if (!target || !exactHead(head) || !evidenceUrl || extra) {
         return ctx.ui.notify("Use /harness-settings supervisor-verify-delivery owner/repo#PR full-head-SHA https://verification-permalink", "warning");
       }
+      if (unavailable) return ctx.ui.notify(unavailable(), "warning");
       try {
         const root = realpathSync(getAgentDir());
         const context = progressContext(ctx);

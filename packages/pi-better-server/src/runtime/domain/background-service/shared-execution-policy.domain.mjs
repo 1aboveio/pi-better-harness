@@ -23,6 +23,9 @@ export const EXECUTION_POLICY_TEXT = [
     "If a worker hands back a command, launch it through bg_task_spawn or bg_task_watch with the supplied cwd, and inspect its terminal result before claiming verification.",
     "A unit waiting or failing does not block other ready independent units unless the evidence shows a shared blocker. Preserve each unit's guards and rollback boundary. Before completing verification, the plan, or the goal, inspect and integrate every relevant terminal result or failure; launch is not completion.",
 ].join("\n");
+export const FOREGROUND_EXECUTION_POLICY_TEXT = EXECUTION_POLICY_TEXT
+    .replace(", and watch_delivery for supported merge delivery", "")
+    .replace("Workers retain their assigned validation: continue independent work, then park with wait_for_operations when the operation supports durable waits. ", "Workers retain their assigned validation. ");
 /**
  * True when this pi runtime renders custom prompt sections.
  *
@@ -42,9 +45,9 @@ export function supportsPromptSections(options) {
  * identical text, so load order cannot duplicate or drop it, and a repeated turn
  * rewrites the same value so pi's section diff reports no change.
  */
-export function publishExecutionPolicy(options) {
+export function publishExecutionPolicy(options, policy = EXECUTION_POLICY_TEXT) {
     const target = options;
     const sections = (target.sections ??= {});
-    sections[EXECUTION_POLICY_SECTION] = EXECUTION_POLICY_TEXT;
+    sections[EXECUTION_POLICY_SECTION] = policy;
     return options;
 }

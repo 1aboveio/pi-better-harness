@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { fork } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -21,7 +21,7 @@ test(`SDK frontend exits; server imports independent evidence with ${crash} serv
   const runnerRoot = join(root, "frontend-volatile");
   mkdirSync(runnerRoot);
   let directory = join(runnerRoot, process.env.VITEST_POOL_ID ? `pi-better-background-tasks-vitest-${process.env.VITEST_POOL_ID}` : "pi-better-background-tasks", "supervisor");
-  const transport = mkdtempSync("/tmp/p760-");
+  const transport = realpathSync(mkdtempSync("/tmp/p760-"));
   const children: ReturnType<typeof fork>[] = [];
   const clients: WorkClient[] = [];
   const stops = new Map<ReturnType<typeof fork>, unknown>();

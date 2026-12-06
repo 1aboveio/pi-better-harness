@@ -56,7 +56,7 @@ sqlite.DatabaseSync = class extends OriginalDatabase {
     if (this.counted) { metrics.active--; this.counted = false; }
   }
 };
-const { startDaemon } = await import("../../src/server.ts");
+const { startSourceRuntime } = await import("./source-runtime.ts");
 const { createRpcEvidence } = await import('./rpc-evidence.ts');
 const evidence = createRpcEvidence();
 const { CatalogSources } = await import("../../src/runtime/catalog-sources.ts");
@@ -67,7 +67,7 @@ CatalogSources.prototype.load = function (...args) {
   return loadCatalog.apply(this, args);
 };
 
-const daemon = await startDaemon({ serverDir: process.env.PI_SERVER_DIR, sessionIdleMs: 0, daemonIdleMs: 0, rpcEvidence: evidence });
+const daemon = await startSourceRuntime({ serverDir: process.env.PI_SERVER_DIR, sessionIdleMs: 0, daemonIdleMs: 0, rpcEvidence: evidence });
 process.send?.({ ready: daemon.socketPath });
 process.on("message", async command => {
   if (command && typeof command === 'object' && 'rpcEvidence' in command) {

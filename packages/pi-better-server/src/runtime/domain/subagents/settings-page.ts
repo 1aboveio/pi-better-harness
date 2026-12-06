@@ -263,7 +263,7 @@ export function createSubagentSettingsPage(
             if (selected.kind === "execution") {
                 const index = EXECUTION_OVERRIDES.indexOf(settings.runtimeMode?.requestedMode ?? "inherit");
                 handlers.changeExecutionMode?.(EXECUTION_OVERRIDES[(index + 1) % EXECUTION_OVERRIDES.length]!);
-                reportChange("Execution mode saved for new launches.");
+                reportChange("Execution mode saved. Start a new Pi process to apply it.");
             } else if (selected.kind === "workspace") {
                 handlers.changeWorkspace(settings.gitWorkspace === "worktree" ? "clone" : "worktree");
                 reportChange("Session workspace updated.");

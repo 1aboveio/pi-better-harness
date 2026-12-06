@@ -319,7 +319,7 @@ jobs:
         with:
           node-version: 24
 
-      - name: Installed runtime modes for both components under an ordinary Windows account
+      - name: Installed startup profiles and synthetic cache ACL refusal under an ordinary Windows account
         if: env.AFFECTED == 'true'
         run: |
           New-Item -ItemType Directory packs | Out-Null

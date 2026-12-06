@@ -82,7 +82,7 @@ export default function acceptanceParentModel(pi) {
     // Record the REAL parent inventory view: the marker tool's source path is
     // what makes the child extension mapping verifiable at the extension
     // boundary rather than from a test-owned module import.
-    pi.on("session_start", () => {
+    pi.on("before_agent_start", () => {
         const file = process.env.ACCEPTANCE_PARENT_TRACE;
         if (!file) return;
         try {

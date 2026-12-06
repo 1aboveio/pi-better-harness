@@ -112,6 +112,10 @@ export class SessionActivity {
         request.accept(client);
       } catch (error) { request.reject?.(error); }
     });
+    this.events.on("pi-better-runtime:hosted", (payload: unknown) => {
+      const request = payload as { accept?: () => void } | undefined;
+      if (typeof request?.accept === "function") request.accept();
+    });
     this.events.on("pi-better-goal:register-provider", (value) => {
       const provider = value as ActivityProvider | undefined;
       if (!provider || typeof provider.id !== "string" || typeof provider.getActivity !== "function" || this.disposed) return;

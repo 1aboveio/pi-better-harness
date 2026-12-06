@@ -374,8 +374,7 @@ test("one real daemon shares unchanged scope observations across 1, 5 and 10 soc
   }
 });
 
-// Two graceful daemon shutdowns and reconnects share this end-to-end budget.
-test("registered Navigator preserves older active rows and the same consumers recover across daemon replacement", { timeout: 60000 }, async t => {
+test("registered Navigator preserves older active rows and fences a replacement daemon", { timeout: 60000 }, async t => {
   let child: ReturnType<typeof fork> | undefined, launching: ReturnType<typeof fork> | undefined, observation: any;
   let replacement = "initial";
   const phase = runtimeWorkFailureState(t, "navigator-replacement", () => {
@@ -390,8 +389,7 @@ test("registered Navigator preserves older active rows and the same consumers re
   const agent = join(root, "agent"), runs = join(root, "pi-better-subagents/runs");
   mkdirSync(agent); mkdirSync(runs, { recursive: true });
   const saved = new Map(["PI_CODING_AGENT_DIR", "TMPDIR", "PI_CATALOG_ACCEPTANCE_PROBE", "PI_SERVER_COMMAND"].map(key => [key, process.env[key]]));
-  // The fixture owns both daemon launches. During the gap, consumers must
-  // reconnect to the replacement without staging a competing managed runtime.
+  // The fixture owns both daemon launches and the foreground must retain its fence.
   process.env.PI_SERVER_COMMAND = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
   process.env.PI_CODING_AGENT_DIR = agent; process.env.TMPDIR = root; process.env.PI_CATALOG_ACCEPTANCE_PROBE = "1";
   const launch = async () => {
@@ -449,7 +447,43 @@ test("registered Navigator preserves older active rows and the same consumers re
     await until("initial:202-active-pages", () => observation.workObservation()?.activity.active === 202);
     assert.equal(provider.visibleCount(), 202, "active pages are complete beyond the transport page size");
     assert.ok(hooks.listRows().some((row: any) => row.id === "sa_review_0"));
-    for (const mode of ["tool-retry", "subscription-only"]) {
+    {
+      const mode = "active-pages";
+      const listed = await observation.observedList({ cwd: root, active: true });
+      assert.equal(listed.totalMatching, 202);
+      const assignment = await observation.observedAssignment("sa_review_0");
+      assert.equal(assignment.assignment.state, "running");
+      const restored = hooks.listRows().find((row: any) => row.id === "sa_review_0");
+      assert.equal(restored.tool, "bash");
+      assert.match(restored.tokens, /120/);
+      const result = await tools.get("subagent_result").execute("review", { id: "sa_review_0", all: true }, undefined, undefined, ctx);
+      assert.equal(result.details.assignment.state, "running");
+      assert.equal(result.details.snapshot.instanceId, observation.workObservation().instanceId);
+      let page = await tools.get("subagent_list").execute("scoped-list", { all: true, limit: 100 }, undefined, undefined, ctx);
+      let row = page.details.snapshot.rows.find((row: any) => row.meta.id === "sa_review_0");
+      while (!row && page.details.snapshot.nextCursor) {
+        phase(`${mode}:list-tool-next-page`);
+        page = await tools.get("subagent_list").execute("scoped-page", { all: true, limit: 100, cursor: page.details.snapshot.nextCursor }, undefined, undefined, ctx);
+        row = page.details.snapshot.rows.find((row: any) => row.meta.id === "sa_review_0");
+      }
+      assert.ok(row, "the list contains the older active task across pages");
+      assert.ok(row.display.spend.includes("0.01"));
+      assert.equal(row.health.facts.activeTools.length, 1);
+    }
+    writeFileSync(join(runs, "sa_review_0", "meta.json"), JSON.stringify({ id: "sa_review_0", cwd: root, sessionId: "worker-0",
+      callbackOrigin: { cwd: root, sessionId: "parent" }, spawnPid: process.pid, pid: process.pid,
+      status: "completed", startedAt: 0, endedAt: Date.now() }));
+    await until("final:older-active-completion", () => observation.workObservation()?.status === "ready"
+      && hooks.listRows().find((row: any) => row.id === "sa_review_0")?.status === "completed");
+    assert.equal(provider.visibleCount(), 201, "recent completion remains visible without counting it as active");
+    const beforeClose = observation.workObservation().seq;
+    assert.equal(provider.close("sa_review_0").action, "dismissed");
+    assert.equal(observation.workObservation().seq, beforeClose, "the server snapshot has not advanced synchronously");
+    assert.ok(!hooks.listRows().some((row: any) => row.id === "sa_review_0"), "confirmed dismissal must hide a stale cached row before the next server observation");
+    await until("final:dismissal-observed", () => Boolean(observation.workObservation()?.rows.find((row: any) => row.meta.id === "sa_review_0")?.meta.dismissedAt));
+    assert.ok(!hooks.listRows().some((row: any) => row.id === "sa_review_0"), "the acknowledged dismissal must not reappear");
+    {
+      const mode = "replacement";
       replacement = mode;
       const previous = observation.workObservation().instanceId;
       await stop();
@@ -462,49 +496,12 @@ test("registered Navigator preserves older active rows and the same consumers re
       assert.equal(syncDetail.title, "Subagent status sync");
       assert.match(syncDetail.evidence.text, /disconnect|unavailable|ENOENT/);
       assert.equal(provider.close("runtime-observation").action, "not-closable");
-      assert.ok(observation.workObservation().rows.some((row: any) => row.meta.id === "sa_review_0"));
+      assert.ok(observation.workObservation().rows.some((row: any) => row.meta.id === "sa_active_page_0"));
       child = await launch();
-      if (mode === "tool-retry") {
-        phase(`${mode}:active-list`);
-        const listed = await observation.observedList({ cwd: root, active: true });
-        assert.equal(listed.totalMatching, 202);
-        phase(`${mode}:older-active-assignment`);
-        const assignment = await observation.observedAssignment("sa_review_0");
-        assert.equal(assignment.assignment.state, "running");
-      }
-      await until(`${mode}:same-consumer-new-instance`, () => observation.workObservation()?.status === "ready" && observation.workObservation()?.instanceId !== previous);
-      assert.equal(provider.visibleCount(), 202);
-      assert.ok(hooks.listRows().some((row: any) => row.id === "sa_review_0"));
-      const restored = hooks.listRows().find((row: any) => row.id === "sa_review_0");
-      assert.equal(restored.tool, "bash");
-      assert.match(restored.tokens, /120/);
-      phase(`${mode}:result-tool`);
-      const result = await tools.get("subagent_result").execute("review", { id: "sa_review_0", all: true }, undefined, undefined, ctx);
-      assert.equal(result.details.assignment.state, "running");
-      assert.equal(result.details.snapshot.instanceId, observation.workObservation().instanceId);
-      phase(`${mode}:list-tool`);
-      let listed = await tools.get("subagent_list").execute("recovered-list", { all: true, limit: 100 }, undefined, undefined, ctx);
-      let row = listed.details.snapshot.rows.find((row: any) => row.meta.id === "sa_review_0");
-      while (!row && listed.details.snapshot.nextCursor) {
-        phase(`${mode}:list-tool-next-page`);
-        listed = await tools.get("subagent_list").execute("recovered-page", { all: true, limit: 100, cursor: listed.details.snapshot.nextCursor }, undefined, undefined, ctx);
-        row = listed.details.snapshot.rows.find((row: any) => row.meta.id === "sa_review_0");
-      }
-      assert.ok(row, "the recovered list contains the older active task across pages");
-      assert.ok(row.display.spend.includes("0.01"));
-      assert.equal(row.health.facts.activeTools.length, 1);
+      await assert.rejects(observation.observedList({ cwd: root, active: true }), /Managed runtime owner changed/);
+      await until(`${mode}:subscription-fenced`, () => /Managed runtime owner changed/.test(observation.workObservationFailure()));
+      assert.equal(observation.workObservation().instanceId, previous);
     }
-    writeFileSync(join(runs, "sa_review_0", "meta.json"), JSON.stringify({ id: "sa_review_0", cwd: root, sessionId: "worker-0",
-      callbackOrigin: { cwd: root, sessionId: "parent" }, spawnPid: process.pid, pid: process.pid,
-      status: "completed", startedAt: 0, endedAt: Date.now() }));
-    await until("final:older-active-completion", () => hooks.listRows().find((row: any) => row.id === "sa_review_0")?.status === "completed");
-    assert.equal(provider.visibleCount(), 201, "recent completion remains visible without counting it as active");
-    const beforeClose = observation.workObservation().seq;
-    assert.equal(provider.close("sa_review_0").action, "dismissed");
-    assert.equal(observation.workObservation().seq, beforeClose, "the server snapshot has not advanced synchronously");
-    assert.ok(!hooks.listRows().some((row: any) => row.id === "sa_review_0"), "confirmed dismissal must hide a stale cached row before the next server observation");
-    await until("final:dismissal-observed", () => Boolean(observation.workObservation()?.rows.find((row: any) => row.meta.id === "sa_review_0")?.meta.dismissedAt));
-    assert.ok(!hooks.listRows().some((row: any) => row.id === "sa_review_0"), "the acknowledged dismissal must not reappear");
     assert.equal(existsSync(join(agent, "managed-runtime")), false, "the fixture owns runtime replacement");
   } finally {
     phase("cleanup:session-shutdown");

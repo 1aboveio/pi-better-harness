@@ -8,12 +8,12 @@ Use `pi-better-subagents` when you want Pi to launch independent agent work with
 
 ## Runtime Status
 
-Run `pi-subagents-runtime-status` to ensure the manifest-pinned local server and
+Run `pi-subagents-runtime-status` to inspect the manifest-pinned local server and
 print its canonical agent root, build, Node version, instance and capabilities as JSON.
-This command checks managed runtime health. It can start the server, but it
-does not launch a subagent or check whether Direct execution is available.
+Add `--start` to explicitly start the server. Use `/harness-doctor` to inspect
+the foreground startup profile and Direct preflight diagnostics.
 The package pins its `pi-better-server` dependency and verifies the shared runtime archive against its own manifest.
-When Pi starts a foreground session, Subagents connects to the server in the background.
+At startup, Subagents shares one Managed attempt with Background Tasks when either loaded component requests it. Start a new Pi process to apply execution mode changes.
 On a cold start, a worker verifies the archive and installs the private Node 24 runtime and locked server dependencies.
 Pi can accept input during startup. A task requested before the server is ready waits for that same startup.
 A fresh session subscribes to task updates when a tool, assignment or Navigator needs them.

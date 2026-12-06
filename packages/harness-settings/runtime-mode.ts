@@ -85,12 +85,20 @@ export interface RuntimeModeStatus extends ResolvedRuntimeMode {
   component: RuntimeComponent;
   backends: Record<RuntimeBackend, { supported: boolean; availability: RuntimeAvailability }>;
   backend?: RuntimeBackend;
+  restartRequired?: boolean;
   fallback?: RuntimeFailure;
 }
 
 export const RUNTIME_MODE_STATUS_REQUEST = "harness-runtime-mode:request-v1";
 export interface RuntimeModeStatusRequest {
   reply(status: RuntimeModeStatus): void;
+}
+
+export interface RuntimeProfileStatus {
+  managed: "pending" | "not-requested" | "available" | "unavailable";
+  failure?: RuntimeFailure;
+  enabled: readonly string[];
+  unavailable: readonly string[];
 }
 
 export function canFallbackToDirect(input: {

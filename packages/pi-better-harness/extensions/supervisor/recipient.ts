@@ -11,12 +11,13 @@ import { readGoalPreferences } from "pi-better-goal/src/preferences.ts";
 import { restoreOutcome } from "../task-context/outcome-state.ts";
 import { scenarioRevision } from "../settings/supervisor.ts";
 import { reconcileSupervisorDelivery } from "./delivery.ts";
+import { verifyRuntimeOwner, type RuntimeOwner } from "../shared-runtime-profile.ts";
 
 type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery };
 type Attachment = { client: DaemonClient; agentDir: string; writerId: string };
 const scenario = "delivery-drift";
 
-export function registerSupervisorRecipient(pi: ExtensionAPI) {
+export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: RuntimeOwner) {
   let ctx: ExtensionContext | undefined;
   let connection: Attachment | undefined;
   let opening: AbortController | undefined;
@@ -96,6 +97,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
         signal.throwIfAborted();
         const instanceId = attached.server?.instanceId;
         if (!instanceId) throw new Error("Missing daemon instance for recipient attachment");
+        verifyRuntimeOwner(expected, serverDir, instanceId);
         grant = prepareCatalogHostGrant(agentDir, instanceId, active);
         await attached.call({ type: "runtime_bind_catalog_host", authority: grant.authority });
         attached.onEvent(({ event }) => {
@@ -214,11 +216,13 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
     if (deferred) full = true;
     schedule();
   }
-  pi.on("session_start", (_event, active) => {
+  const start = (active: ExtensionContext) => {
     ctx = active;
+    stopSettingsWatch?.();
     stopSettingsWatch = observeNames(getAgentDir(), ["settings.json", "server-registration-v1.json"], runtimeChanged);
     boundary();
-  });
+  };
+  pi.on("session_start", (_event, active) => start(active));
   pi.on("agent_settled", boundary);
   pi.on("session_tree", boundary);
   pi.on("session_compact", boundary);
@@ -236,6 +240,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI) {
     full = deferred = false;
     wakes.clear();
   });
+  return start;
 }
 
 const directoryWatches = new Map<string, { handle: FSWatcher; byName: Map<string, Set<() => void>> }>();

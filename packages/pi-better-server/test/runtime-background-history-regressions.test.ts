@@ -67,6 +67,7 @@ test("cached parent and headless child factories list the parent's newly registe
   const serviceTools = new Map<string, any>();
   const { registerTools } = await load("tools");
   const events = new EventEmitter();
+  events.on("pi-better-runtime:hosted", request => request.accept());
   events.on("pi-better-runtime:connect", request => {
     const client = createLocalWorkClient(executor, root); clients.push(client);
     const get = client.get.bind(client); client.get = (scope: any) => { scopes.push(scope); return get(scope); };

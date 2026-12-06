@@ -113,13 +113,13 @@ test("Runtime settings save all three selectors and show the effective component
     await change();
     assert.match(render(), /Default execution mode\s+Direct/);
     page.handleInput("\x1b[B");
-    assert.match(render(), /Effective mode: Auto \(component override\)/);
+    assert.match(render(), /Saved: Auto \(component override\).*Applies on startup/);
     await change();
-    assert.match(render(), /Effective mode: Managed \(component override\)/);
+    assert.match(render(), /Saved: Managed \(component override\).*Applies on startup/);
     page.handleInput("\x1b[B");
-    assert.match(render(), /Effective mode: Direct \(global setting\)/);
+    assert.match(render(), /Saved: Direct \(global setting\).*Applies on startup/);
     await change();
-    assert.match(render(), /Effective mode: Auto \(component override\)/);
+    assert.match(render(), /Saved: Auto \(component override\).*Applies on startup/);
     page.handleInput("\x1b");
     await opening;
     assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).piBetterHarness, {

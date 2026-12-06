@@ -10,27 +10,42 @@ import { readAdmissionStartToken, readProcessStartTokenFresh } from "./process-i
 import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } from "./sandbox.domain.mjs";
 import { backgroundListNeedsHistory, backgroundObservation } from "./work-observation.domain.mjs";
 import { supervisorConsultTool, supervisorOutcome } from "./ci-observation.domain.mjs";
+import { isHostedRuntime, observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
+import { verifyExistingManagedOwner } from "./shared-runtime-fallback-state.domain.mjs";
 /** Native host proof carries scope and captured policy. Watch evidence can reference the native session file. */
-export async function requestBackgroundTool(pi, ctx, key, tool, params, parameters, signal) {
+export async function requestBackgroundTool(pi, ctx, key, tool, params, parameters, signal, existingTask = false) {
     if (signal?.aborted)
         throw new Error('Background request cancelled before admission');
     const input = params && typeof params === 'object' ? params : {};
     const spawning = ['bg_task_spawn', 'bg_task_spawn_batch', 'bg_task_watch'].includes(tool)
         || tool === 'bg_task' && (input.action === 'spawn' || input.action === 'watch');
     const list = tool === 'bg_task_list' || (['bg_task', 'bg_status'].includes(tool) && input.action === 'list');
-    if (list && backgroundListNeedsHistory(input)) {
+    const agentDir = getAgentDir();
+    const profile = isHostedRuntime(pi.events) ? undefined : observedProfile(agentDir);
+    if (profile?.restartRequired('backgroundTasks'))
+        throw profile.componentUnavailable('backgroundTasks');
+    const startup = profile && await waitForProfile(profile, signal);
+    if (startup && !existingTask && (startup.managed.status !== 'available' || startup.backends.backgroundTasks !== 'managed')) {
+        throw startup.backends.backgroundTasks === 'direct' ? new Error('Background Tasks use Direct in this process.') : profile.componentUnavailable('backgroundTasks');
+    }
+    if (!existingTask && list && backgroundListNeedsHistory(input)) {
         // The root history index is shared. Wait on its read plane before acquiring
         // a grant or entering the serialized tool queue, even for an all-session list.
         const snapshot = await backgroundObservation(pi, ctx, true, false, { limit: 1 }, { timeoutMs: 60000, signal });
         if (snapshot.status !== 'ready')
             throw new Error(snapshot.reason ?? `Background history is ${snapshot.status}`);
     }
-    else {
+    else if (!existingTask) {
         await backgroundObservation(pi, ctx);
     }
     signal?.throwIfAborted();
-    const root = realpathSync(getAgentDir()), registration = JSON.parse(readFileSync(join(root, 'server-registration-v1.json'), 'utf8'));
-    if (registration.version !== 1 || registration.agentDir !== root)
+    const frozenOwner = startup?.managed.status === 'available' ? startup.managed.owner : undefined;
+    const existingOwner = existingTask && !frozenOwner
+        ? await verifyExistingManagedOwner(agentDir, new URL('../runtime-client/src/runtime/', import.meta.url)) : undefined;
+    signal?.throwIfAborted();
+    const root = existingOwner?.agentDir ?? realpathSync(agentDir);
+    const registration = existingOwner ?? JSON.parse(readFileSync(join(root, 'server-registration-v1.json'), 'utf8'));
+    if (!existingOwner && (registration.version !== 1 || registration.agentDir !== root))
         throw new Error('Invalid runtime registration');
     const module = new URL('./shared-work-client.mjs', import.meta.url).href;
     const { connectWorkClient } = await import(module);
@@ -39,7 +54,7 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || !isPrivateRuntimePath(directory, stat))
         throw new Error('Unsafe Background admission directory');
-    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ['runtime-background-execution-v1'], { signal });
+    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ['runtime-background-execution-v1'], { signal, timeoutMs: 2500 });
     const id = randomUUID(), secret = randomBytes(32).toString('hex'), path = join(directory, `${id}.json`);
     let off;
     let requestError;
@@ -47,6 +62,7 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
     signal?.addEventListener('abort', abort, { once: true });
     try {
         const hello = await client.ready;
+        verifyRuntimeOwner(frozenOwner ?? existingOwner, registration.serverDir, hello.instanceId);
         const policy = currentForegroundSandboxPolicy(pi);
         const branch = ctx.sessionManager.getBranch();
         const branchIds = branch.map(entry => entry.id).filter((value) => typeof value === 'string');

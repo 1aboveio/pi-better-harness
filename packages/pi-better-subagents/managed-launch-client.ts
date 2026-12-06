@@ -16,6 +16,7 @@ import { activeChildProviders } from "./config.ts";
 import { captureLaunchContext } from "./launch-context.ts";
 import type { RuntimeFailure } from "./shared-runtime-mode.ts";
 import { verifyManagedFallbackState as verifyFallbackState } from "./shared-runtime-fallback-state.ts";
+import { verifyRuntimeOwner, type RuntimeOwner } from "./shared-runtime-profile.ts";
 
 /** The code cache may be unavailable while task state and its authority are still private. */
 export function verifyManagedFallbackState() {
@@ -23,7 +24,7 @@ export function verifyManagedFallbackState() {
 }
 
 /** The fixed Pi host issues execution grants. Catalog registration grants no execution. */
-export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, signal?: AbortSignal) {
+export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, signal?: AbortSignal, expected?: RuntimeOwner) {
     signal?.throwIfAborted();
     ctx = captureLaunchContext(ctx);
     mkdirSync(getAgentDir(), { recursive: true });
@@ -37,7 +38,7 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || !isPrivateRuntimePath(directory, stat)) throw new Error("Unsafe launch admission directory");
-    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-subagent-launch-v1"], { signal })
+    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-subagent-launch-v1"], { signal, timeoutMs: 2500 })
         .catch(error => classifyRuntimeConnectionError(error, "launch-connection"));
     const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(directory, `${id}.json`);
     let unsubscribe: unknown;
@@ -52,6 +53,7 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
     try {
         signal?.throwIfAborted();
         const hello = await client.ready;
+        verifyRuntimeOwner(expected, registration.serverDir, hello.instanceId);
         const catalogAuthority = await waitForCatalogSetup(catalogHostAuthority(root, ctx.cwd, socketPathFor(registration.serverDir)), signal);
         signal?.throwIfAborted();
         const owner = ownerBindingFromContext(ctx);

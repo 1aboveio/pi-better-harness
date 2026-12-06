@@ -1,6 +1,6 @@
 import { harnessMenu } from "./shared-harness-commands.ts";
 import { shouldRestoreWorkObservation } from "./shared-work-client.mjs";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { initializeNavigatorPanels } from "./shared-navigator-panels.ts";
 import { registerBackgroundTasksGoalProvider } from "./goal-provider.js";
 import { createBackgroundTasksNavigator } from "./navigator-provider.js";
@@ -11,11 +11,18 @@ import { deliverBackgroundTasksPrompt } from "./prompt.js";
 import { closeBackgroundObservation } from "./work-observation.js";
 import { readBackgroundReviewInterval, saveBackgroundReviewInterval } from "./review-settings.js";
 import { createDirectBackgroundFrontend } from "./direct-frontend.js";
+import { foregroundProfile, isHostedRuntime } from "./shared-runtime-profile.ts";
+import { verifyManagedFallbackState } from "./shared-runtime-fallback-state.ts";
 
 export default function backgroundTasksExtension(pi: ExtensionAPI): void {
   if (typeof pi.registerCommand === "function") harnessMenu(pi);
+  const root = getAgentDir();
+  const client = new URL("../runtime-client/src/runtime/client.mjs", import.meta.url);
+  const profile = isHostedRuntime(pi.events) ? undefined : foregroundProfile(root, "backgroundTasks", {
+    client, verifyState: () => verifyManagedFallbackState(root, new URL("./", client)),
+  });
   const direct = createDirectBackgroundFrontend(pi);
-  const {host: observedWaits, proxy, ui, directSelected} = createManagedBackgroundFrontend(pi, { direct });
+  const {host: observedWaits, proxy, ui, directSelected, managedSelected} = createManagedBackgroundFrontend(pi, { direct, profile });
   const navigator = createBackgroundTasksNavigator(undefined, ui, direct);
   initializeNavigatorPanels(pi);
   const intervalLabel = (minutes: number) => `${minutes} minute${minutes === 1 ? "" : "s"}`;
@@ -26,7 +33,7 @@ export default function backgroundTasksExtension(pi: ExtensionAPI): void {
     get: () => intervalLabel(readBackgroundReviewInterval()),
     change(value: string) {
       saveBackgroundReviewInterval(Number.parseInt(value, 10));
-      if (!directSelected()) void observedWaits.reconcileNow().catch(() => undefined);
+      if (managedSelected()) void observedWaits.reconcileNow().catch(() => undefined);
     },
   };
   const registerReviewSetting = () => pi.events.emit("harness-settings:register", reviewSetting);
@@ -35,7 +42,9 @@ export default function backgroundTasksExtension(pi: ExtensionAPI): void {
   // Sections on a host that renders them; text only where it renders none.
   // Returning a prompt on modern pi would set forceSystemPrompt, and the request
   // would then carry a snapshot, so sections published after it never arrive.
-  pi.on("before_agent_start", (event) => deliverBackgroundTasksPrompt(event, directSelected()));
+  pi.on("before_agent_start", (event) => {
+    if (managedSelected() || directSelected()) return deliverBackgroundTasksPrompt(event, directSelected());
+  });
   const directGoalActivity = () => directSelected() ? [...direct.records()] : undefined;
   registerBackgroundTasksGoalProvider(pi, directGoalActivity);
   navigator.ensureBackgroundTasksNavigatorProvider(pi);
@@ -49,7 +58,9 @@ export default function backgroundTasksExtension(pi: ExtensionAPI): void {
     registerBackgroundTasksGoalProvider(pi, directGoalActivity);
     navigator.ensureBackgroundTasksNavigator(ctx);
   });
+  let startupSession: object | undefined;
   pi.on("session_shutdown", async (_event, ctx) => {
+    startupSession = undefined;
     stopReviewSettings?.();
     stopReviewSettings = undefined;
     closeBackgroundObservation(pi);
@@ -62,7 +73,21 @@ export default function backgroundTasksExtension(pi: ExtensionAPI): void {
   // Registered after registerTools so the callback batcher has its session
   // context before a reconciled delivery can enqueue a parent notification.
   pi.on("session_start", (event, ctx) => {
-    observedWaits.start(ctx, !directSelected() && shouldRestoreWorkObservation(event, ctx.sessionManager));
+    const session = startupSession = {};
+    const restore = shouldRestoreWorkObservation(event, ctx.sessionManager);
+    observedWaits.start(ctx, !profile && restore);
+    if (!profile) return;
+    void profile.start().then(startup => {
+      if (startupSession !== session) return;
+      if (startup.backends.backgroundTasks === "managed") {
+        observedWaits.activateManagedTools();
+        if (restore) void observedWaits.reconcileNow().catch(() => undefined);
+      }
+      if (ctx.hasUI && typeof ctx.ui.notify === "function") {
+        const notice = profile.startupNotice("backgroundTasks");
+        if (notice) ctx.ui.notify(notice, "warning");
+      }
+    }).catch(() => { /* A loader can invalidate the SDK context while startup is pending. */ });
   });
   // A fork or branch navigation does not restart the session, but it changes
   // which continuation may receive a queued callback. Update the host snapshot

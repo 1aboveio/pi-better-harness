@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { processMatchesStart } from "../src/daemon-owner.ts";
 import { WorkQueryExecutor } from "../src/runtime/query-executor.ts";
-import { startDaemon } from "../src/server.ts";
+import { startSourceRuntime } from "./support/source-runtime.ts";
 import { makeEnv, waitFor } from "./helpers.ts";
 import { privateRuntimeNode } from "./private-runtime-node.ts";
 
@@ -56,7 +56,7 @@ test("overlapping managed launch receipts share one trailing liveness refresh", 
     return trailingReasons = await readLiveness.call(this);
   });
 
-  const daemon = await startDaemon({ serverDir: env.serverDir, sessionIdleMs: 0, daemonIdleMs: 0 });
+  const daemon = await startSourceRuntime({ serverDir: env.serverDir, sessionIdleMs: 0, daemonIdleMs: 0 });
   t.after(async () => { finishFirstRefresh(); await daemon.stop(); });
   writeFileSync(join(env.agentDir, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: env.agentDir, serverDir: env.serverDir }));
   const parent = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], {

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
 import { catalogSnapshotFromWire, defaultUserRoot } from "./catalog-store.domain.mjs";
 import { catalogHostAuthority } from "./catalog-host-admission.domain.mjs";
-import { managedStartupFailure } from "./shared-runtime-mode.domain.mjs";
+import { managedUnavailable, observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
 /** Raised only during runtime startup or connection, before application requests. */
 export class ManagedRuntimeUnavailable extends Error {
     phase;
@@ -12,16 +12,6 @@ export class ManagedRuntimeUnavailable extends Error {
         super(cause.message, { cause });
         this.phase = phase;
     }
-}
-function classifyRuntimeStartupError(error) {
-    if (error instanceof Error) {
-        const failure = managedStartupFailure(error);
-        if (failure)
-            throw new ManagedRuntimeUnavailable(failure.stage, error);
-        // An ENOENT or permission error from startup is not a socket error.
-        throw new Error(error.message, { cause: error });
-    }
-    throw error;
 }
 export function classifyRuntimeConnectionError(error, phase) {
     if (error instanceof Error && (["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT"].includes(error.code ?? "")
@@ -36,6 +26,12 @@ export function classifyRuntimeConnectionError(error, phase) {
 export async function openSharedCatalog(cwd, userRoot = defaultUserRoot(), sessionId = "catalog", projectAccess, signal, hostAuthority = catalogHostAuthority, observeOnly = false) {
     signal?.throwIfAborted();
     const agentDir = realpathSync(userRoot);
+    const profile = observeOnly ? undefined : observedProfile(agentDir);
+    if (profile?.restartRequired("subagents"))
+        throw profile.componentUnavailable("subagents");
+    const managed = profile && (await waitForProfile(profile, signal)).managed;
+    if (managed && managed.status !== "available")
+        throw managedUnavailable(managed);
     let registration;
     try {
         registration = JSON.parse(readFileSync(join(agentDir, "server-registration-v1.json"), "utf8"));
@@ -43,22 +39,19 @@ export async function openSharedCatalog(cwd, userRoot = defaultUserRoot(), sessi
     catch (error) {
         if (error.code !== "ENOENT")
             throw error;
-        if (observeOnly)
-            throw new Error("Catalog unavailable. Start the server to inspect this host.");
-        await waitForCatalogSetup(ensureCatalogRuntime(agentDir, undefined, undefined, signal), signal);
-        registration = JSON.parse(readFileSync(join(agentDir, "server-registration-v1.json"), "utf8"));
+        throw new Error("Shared catalog unavailable. Use Runtime Doctor to inspect this host.");
     }
     if (registration.version !== 1 || registration.agentDir !== agentDir)
         throw new Error("Invalid canonical runtime registration");
-    const client = observeOnly
-        ? await connectWorkClient(socketPathFor(registration.serverDir), agentDir, ["runtime-catalog-v1"], { timeoutMs: 2500, signal })
-        : await connectCatalogClient(agentDir, registration.serverDir, undefined, signal).catch(error => classifyRuntimeConnectionError(error, "catalog-connection"));
+    const client = await connectCatalogClient(agentDir, registration.serverDir, undefined, signal)
+        .catch(error => classifyRuntimeConnectionError(error, "catalog-connection"));
     const register = async (setupSignal) => {
         const authority = await hostAuthority(agentDir, cwd, socketPathFor(registration.serverDir));
         setupSignal?.throwIfAborted();
         await client.request("runtime_register_catalog", { cwd, sessionId: authority?.sessionId ?? sessionId, authority, projectAccess: projectAccess === false ? "deny" : undefined });
     };
     try {
+        verifyRuntimeOwner(managed?.owner, registration.serverDir, (await client.ready).instanceId);
         await waitForCatalogSetup(register(signal), signal);
     }
     catch (error) {
@@ -103,10 +96,10 @@ export async function openSharedCatalog(cwd, userRoot = defaultUserRoot(), sessi
     };
 }
 /** Retry connection establishment only; never replay a Catalog edit or authorization failure. */
-export async function connectCatalogClient(agentDir, serverDir, ensure = ensureCatalogRuntime, signal) {
+export async function connectCatalogClient(agentDir, serverDir, recover, signal) {
     return connectWorkClient(socketPathFor(serverDir), agentDir, ["runtime-catalog-v1"], {
-        signal,
-        recover: ({ timeoutMs, signal }) => ensure(agentDir, serverDir, timeoutMs, signal),
+        signal, timeoutMs: 2500,
+        ...(recover && { recover: ({ timeoutMs, signal }) => recover(agentDir, serverDir, timeoutMs, signal) }),
     });
 }
 /** Cancel an individual wait without revoking a Catalog authority shared with other callers. */
@@ -121,13 +114,5 @@ export function waitForCatalogSetup(pending, signal) {
             signal.removeEventListener("abort", abort);
             abort();
         }
-    });
-}
-async function ensureCatalogRuntime(agentDir, serverDir, timeoutMs, signal) {
-    const path = "./runtime-client/src/runtime/client.mjs";
-    const { ensureRuntimeInBackground } = await import(path);
-    await ensureRuntimeInBackground({ agentDir, serverDir, timeoutMs, signal }).catch(error => {
-        signal?.throwIfAborted();
-        classifyRuntimeStartupError(error);
     });
 }
