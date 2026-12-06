@@ -1,18 +1,20 @@
 import { agentDirectory, icon, mountShell, observeSupervisorPending } from "/console-shell.mjs";
 import { sessionDetail } from "/local-session-ui.mjs";
-import { historyHref, mountSupervisor, observeSupervisorSession, reviewHref } from "/supervisor-ui.mjs";
+import { historyHref, mountSupervisor, mountSupervisorEvents, observeSupervisorSession, reviewHref } from "/supervisor-ui.mjs";
 import { themePreference } from "/session-theme.mjs";
 const el = id => document.getElementById(id);
 const token = location.hash.slice(1) || sessionStorage.getItem("prompt-token");
 if (token) sessionStorage.setItem("prompt-token",token);
 history.replaceState(null,"",location.pathname + location.search);
 const [,section,detailId] = location.pathname.split("/");
-const page = section === "supervisor" && detailId === "settings" ? "supervisor-settings" : section;
+const page = section === "supervisor" && detailId ? "supervisor-" + detailId : section;
 const sessionId = section === "sessions" ? detailId : undefined;
 const pages = {
   server: ["Server overview", "Local runtime and sessions"],
   sessions: ["Sessions", "Sessions by workspace"],
   supervisor: ["Supervisor", "Steering reviews"],
+  "supervisor-events": ["Supervisor Events", "Observations and decisions"],
+  "supervisor-pending": ["Supervisor Pending", "Steering reviews"],
   "supervisor-settings": ["Supervisor Settings", "Agent directory preferences"],
   catalog: ["Agent Catalog", "Roles and named agents"],
   mcp: ["MCP", "Servers configured on this host"],
@@ -555,7 +557,7 @@ let reviewObservation = 0;
 async function loadReviews(cursor) {
   const request = ++reviewObservation;
   try {
-    const result = await requestReview("list", cursor ? {cursor} : {});
+    const result = await requestReview(page === "supervisor-pending" ? "pending-list" : "list", cursor ? {cursor} : {});
     if (request === reviewObservation) {
       setSupervisorPending(result.pendingCount);
       if (page === "sessions") sessionList?.updateReviews(result.reviews, result.nextCursor);
@@ -598,7 +600,9 @@ if (page === "settings") {
   content.append(appearance);
   import("/session-chat.mjs").then(({ mountThemeMenu }) => mountThemeMenu(mount, themePreference))
     .catch(() => { status.textContent = "Could not load theme settings. Reload the page to try again."; });
-} else if (page === "supervisor") {
+} else if (page === "supervisor-events") {
+  mountSupervisorEvents({request:requestReview,content,actions:el("actions"),status:el("notice")});
+} else if (page === "supervisor" || page === "supervisor-pending") {
   mountSupervisor({request:requestReview,loadList:loadReviews,content,actions:el("actions"),status:el("notice")});
 } else {
   if (token && page !== "supervisor-settings") {

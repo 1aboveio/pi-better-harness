@@ -28,6 +28,7 @@ import {
     requirePath,
 } from "./validate.ts";
 import { ensureSchema } from "./schema.ts";
+import { SupervisorEvents } from "./supervisor-events.ts";
 import { ensureAssignmentChanges } from "./assignment-changes.ts";
 import { createContext, openDatabase, run, type StoreContext } from "./sqlite.ts";
 import {
@@ -137,6 +138,7 @@ export interface Store {
     resultSupervisionChanges(after?: Parameters<typeof resultSupervisionChanges>[1]): ReturnType<typeof resultSupervisionChanges>;
     subagentLaunchJournal(): SubagentLaunchJournal;
     supervisorReviews(): SupervisorReviews;
+    supervisorEvents(): SupervisorEvents;
     resultScopeManaged(scope: string): boolean;
     handoffResultScope(input: Parameters<typeof handoffResultScope>[1]): ReturnType<typeof handoffResultScope>;
     resultSupervision(operationId: string): ReturnType<typeof resultSupervision>;
@@ -371,6 +373,7 @@ export function openStore(options: StoreOptions): Store {
         expireWaits() { alive(); return expireWaits(ctx); },
         subagentLaunchJournal() { alive(); return new SubagentLaunchJournal(ctx, alive); },
         supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive); },
+        supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },
         resultScopeManaged(scope) { alive(); return resultScopeManaged(ctx, scope); },
         handoffResultScope(input) { alive(); return handoffResultScope(ctx, input); },
         resultSupervision(id) { alive(); return resultSupervision(ctx, id); },

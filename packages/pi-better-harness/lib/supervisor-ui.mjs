@@ -38,6 +38,7 @@ function state(value, fallback) {
 
 export const reviewHref = id => "/supervisor?" + new URLSearchParams({review:id});
 export const historyHref = id => "/supervisor?" + new URLSearchParams({sessionId:id});
+const eventsHref = ({sessionId, workspace, eventId}) => "/supervisor/events?" + new URLSearchParams({sessionId, workspace, eventId});
 const sessionHref = id => "/sessions/" + encodeURIComponent(id);
 
 function ratings(review, save) {
@@ -132,6 +133,7 @@ function reviewDetail(review, request, refresh, refreshButton, status) {
     const detail = element("dd"); detail.append(value || "Unavailable"); facts.append(element("dt", label), detail);
   }
   panel.append(element("h2", review.reason || "Supervisor review"), facts);
+  if (review.eventId) panel.append(link("View source event", eventsHref(review)));
   appendRecord(panel, "Original draft", review.draft);
   appendRecord(panel, "Approved text", review.approvedText);
   appendRecord(panel, "Expected verification", review.expected);
@@ -197,7 +199,7 @@ export function mountSupervisor({request, loadList, content, actions, status}) {
   let reviews = new Map(), nextCursor;
   const refresh = button("Refresh", () => load());
   refresh.prepend(icon("refresh-cw")); actions.replaceChildren(refresh);
-  const back = link(id ? "Back to Supervisor" : "View all reviews", "/supervisor");
+  const back = link(id ? "Back to Pending" : "View all reviews", id ? "/supervisor/pending" : "/supervisor");
   back.className = "detail-back";
   if (id || session) content.before(back);
 
@@ -211,7 +213,7 @@ export function mountSupervisor({request, loadList, content, actions, status}) {
       const headline = element("div", undefined, "supervisor-row-head");
       const decision = element("span", state(review.decision, review.kind === "missed-trigger" ? "Missed trigger" : "Unavailable"), "pill");
       decision.classList.toggle("attention", review.decision === "pending");
-      headline.append(link(review.reason || "Open review", reviewHref(review.id)), decision);
+      headline.append(link(review.decision === "pending" ? `Send steering · ${review.reason || "Open review"}` : review.reason || "Open review", reviewHref(review.id)), decision);
       const meta = element("div", undefined, "supervisor-row-meta");
       if (review.workspace) meta.append(element("span", review.workspace));
       if (review.repo && review.repo !== review.workspace) meta.append(element("span", review.repo));
@@ -321,4 +323,143 @@ export function observeSupervisorSession(info, request, loadList) {
     });
     action.append(target, start, status);
   };
+}
+
+export function mountSupervisorEvents({request, content, actions, status}) {
+  const params = new URLSearchParams(location.search);
+  const filters = element("form", undefined, "supervisor-filters");
+  const fields = new Map();
+  for (const [key, label, choices] of [["workspace", "Workspace"], ["sessionId", "Session"],
+    ["trigger", "Trigger", [["", "All triggers"], ["healthy-wait", "Healthy wait"], ["repeated-read", "Repeated read"]]],
+    ["result", "Rule result", [["", "All results"], ["skip", "Skip"], ["review", "Review"], ["suppressed", "Suppressed"], ["failure", "Failure"]]]]) {
+    const field = element("label", label), input = element(choices ? "select" : "input");
+    if (choices) input.append(...choices.map(([value, text]) => new Option(text, value)));
+    input.value = params.get(key) || "";
+    fields.set(key, input);
+    field.append(input); filters.append(field);
+  }
+  const apply = element("button", "Apply filters", "primary");
+  filters.append(apply);
+  const coverage = element("p", "Checking observation coverage…", "supervisor-coverage");
+  coverage.setAttribute("role", "status");
+  const panel = element("section", undefined, "panel supervisor-list");
+  const empty = element("p", "No saved events match these filters.", "empty");
+  empty.hidden = true;
+  const list = element("ul", undefined, "supervisor-rows");
+  list.setAttribute("aria-label", "Supervisor events");
+  const footer = element("div", undefined, "panel-foot");
+  const more = button("Load older events", () => load("older"));
+  footer.append(more); footer.hidden = true;
+  panel.append(empty, list, footer);
+  content.replaceChildren(filters, coverage, panel);
+  const refresh = button("Refresh", () => load("live"));
+  refresh.prepend(icon("refresh-cw")); actions.replaceChildren(refresh);
+
+  let scope = values(), after, before, busy = false, timer, generation = 0;
+  const rows = new Map();
+  function values() {
+    return Object.fromEntries([...fields].flatMap(([key, input]) => input.value.trim() ? [[key, input.value.trim()]] : []));
+  }
+  function put(row) {
+    const cached = rows.get(row.id);
+    const snapshot = JSON.stringify(row);
+    if (cached?.snapshot === snapshot) return;
+    const item = cached?.item ?? element("li");
+    const details = element("details", undefined, "supervisor-event");
+    details.open = cached?.item.firstChild.open ?? params.get("eventId") === row.id;
+    const label = row.trigger === "healthy-wait" ? "Healthy wait" : state(row.trigger, "Observation");
+    const heading = element("summary", label, "supervisor-event-heading");
+    heading.append(element("span", `${row.gate.source} ${state(row.gate.result)}`, "pill"), instant(row.at));
+    details.append(heading, element("p", row.gate.reason));
+    appendRecord(details, "Scope", { Workspace: row.workspace, Session: row.sessionId, Branch: row.branch, "Outcome revision": row.outcomeRevision });
+    appendRecord(details, "Evidence", row.evidence);
+    appendRecord(details, "Timing", row.timing);
+    appendRecord(details, "Diagnosis", row.requested ? "Review requested" : row.diagnosis ?? (row.gate.result === "review" ? "Awaiting diagnosis" : "No diagnosis requested"));
+    appendRecord(details, "Human disposition", state(row.disposition, "No decision recorded"));
+    if (row.delivery) appendRecord(details, "Delivery", { Status: row.delivery.status === "pending" ? "Confirmed · awaiting recipient receipt" : state(row.delivery.status), ID: row.delivery.id,
+      ...(row.delivery.receipt && { "Recipient receipt": row.delivery.receipt }) });
+    appendRecord(details, "Record IDs", { Event: row.id, Decision: row.decisionId, ...(row.reviewId && { Review: row.reviewId }) }, true);
+    const controls = element("div", undefined, "actions");
+    const selection = {workspace:row.workspace, sessionId:row.sessionId, eventId:row.id};
+    const invoke = (op, message) => async event => {
+      const version = generation;
+      const control = event.currentTarget;
+      control.disabled = true;
+      try {
+        const updated = await request(op, selection);
+        if (version !== generation) return;
+        put(updated);
+        status.textContent = message;
+      } catch (error) {
+        if (version !== generation) return;
+        status.textContent = error.message;
+        control.disabled = false;
+      }
+    };
+    if (row.reviewId) controls.append(link("Open steering review", reviewHref(row.reviewId)));
+    else if (!row.requested) controls.append(button("Request review", invoke("event-review", "Scoped review requested.")));
+    if (row.missedId) controls.append(link("View missed-trigger report", reviewHref(row.missedId)));
+    else controls.append(button("Report missed trigger", invoke("event-missed", "Missed trigger recorded.")));
+    details.append(controls);
+    item.replaceChildren(details);
+    if (!cached) {
+      item.dataset.sequence = row.sequence;
+      const next = [...list.children].find(child => Number(child.dataset.sequence) < row.sequence);
+      list.insertBefore(item, next ?? null);
+    }
+    rows.set(row.id, {item, snapshot});
+  }
+
+  function schedule(delay = 3000) {
+    clearTimeout(timer);
+    if (!document.hidden) timer = setTimeout(() => load("live"), delay);
+  }
+  async function load(mode) {
+    if (busy) return;
+    busy = true;
+    refresh.disabled = more.disabled = true;
+    const version = generation;
+    let retryDelay;
+    try {
+      const initial = mode !== "older" && after === undefined;
+      const [page, selected] = await Promise.all([
+        request("events", {...scope, ...(mode === "older" ? {cursor:before} : after !== undefined ? {after} : {})}),
+        initial && params.has("eventId") ? request("event-detail", {...scope, eventId:params.get("eventId")}).catch(error => {
+          if (version === generation) status.textContent = error.message;
+        }) : undefined,
+      ]);
+      if (version !== generation) return;
+      if (mode !== "older") after = page.cursor;
+      if (mode === "older" || page.nextCursor !== undefined) before = page.nextCursor;
+      for (const row of page.events) put(row);
+      if (selected && !rows.has(selected.id)) put(selected);
+      coverage.textContent = page.coverage;
+      empty.hidden = rows.size > 0;
+      footer.hidden = before === undefined;
+      if (page.hasMore) retryDelay = 100;
+    } catch {
+      if (version === generation) coverage.textContent = "Events disconnected. Reconnecting from the last saved cursor.";
+    } finally {
+      busy = false;
+      refresh.disabled = more.disabled = false;
+      if (version !== generation) void load("live");
+      else schedule(retryDelay);
+    }
+  }
+  filters.onsubmit = event => {
+    event.preventDefault();
+    generation++;
+    scope = values();
+    params.delete("eventId");
+    history.replaceState(null, "", location.pathname + "?" + new URLSearchParams(scope));
+    before = after = undefined;
+    rows.clear(); list.replaceChildren(); footer.hidden = empty.hidden = true;
+    coverage.textContent = "Checking observation coverage…";
+    status.textContent = "";
+    void load("live");
+  };
+  addEventListener("pagehide", () => clearTimeout(timer));
+  addEventListener("pageshow", event => { if (event.persisted) void load("live"); });
+  document.addEventListener("visibilitychange", () => document.hidden ? clearTimeout(timer) : void load("live"));
+  void load("live");
 }

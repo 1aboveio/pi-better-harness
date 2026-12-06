@@ -198,6 +198,14 @@ mark { background: #d3eecf; color: var(--ink) }
 .supervisor-rows { list-style: none; margin: 0; padding: 0 }
 .supervisor-rows > li { padding: 14px 20px; overflow-wrap: anywhere }
 .supervisor-rows > li + li { border-top: 1px solid var(--line) }
+.supervisor-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-block-end: 12px }
+.supervisor-filters label { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: 12px }
+.supervisor-filters input { width: min(100%, 16rem) }
+.supervisor-coverage { color: var(--muted); font-size: 13px; margin-block-end: 12px }
+.supervisor-event-heading { font-weight: 650; cursor: pointer }
+.supervisor-event-heading .pill,.supervisor-event-heading time { margin-inline-start: 10px }
+.supervisor-event-heading time { color: var(--muted); font-size: 12px; font-weight: normal }
+.supervisor-event .actions { flex-wrap: wrap }
 .supervisor-row-head,.supervisor-row-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px }
 .supervisor-row-head { justify-content: space-between; font-weight: 650 }
 .supervisor-row-meta { margin-top: 4px; color: var(--muted); font-size: 12px }

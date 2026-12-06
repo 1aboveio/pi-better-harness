@@ -62,3 +62,47 @@ export const SUPERVISOR_REVIEW_DDL = [
     ) WITHOUT ROWID`,
     SUPERVISOR_DELIVERY_CLAIMS_DDL,
 ];
+export const SUPERVISOR_EVENT_DDL = [
+    `CREATE TABLE IF NOT EXISTS supervisor_events (
+        seq INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
+        workspace TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        trigger_type TEXT NOT NULL,
+        result TEXT NOT NULL,
+        observation_json TEXT NOT NULL,
+        diagnosis TEXT,
+        requested INTEGER NOT NULL DEFAULT 0,
+        review_id TEXT REFERENCES supervisor_reviews(id),
+        missed_id TEXT REFERENCES supervisor_reviews(id)
+    )`,
+    ...["workspace", "session_id", "workspace, session_id"].flatMap(scope => ["", "trigger_type, ", "result, ", "trigger_type, result, "].map((filters, i) => `CREATE INDEX IF NOT EXISTS supervisor_events_${scope.replace(/, /g, "_")}_${i}
+             ON supervisor_events(${scope}, ${filters}seq)`)),
+    `CREATE INDEX IF NOT EXISTS supervisor_events_requested
+     ON supervisor_events(workspace, session_id, seq) WHERE requested = 1`,
+    `CREATE TABLE IF NOT EXISTS supervisor_event_changes (
+        seq INTEGER PRIMARY KEY,
+        event_seq INTEGER NOT NULL REFERENCES supervisor_events(seq),
+        workspace TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        trigger_type TEXT NOT NULL,
+        result TEXT NOT NULL
+    )`,
+    ...["workspace", "session_id", "workspace, session_id"].flatMap(scope => ["", "trigger_type, ", "result, ", "trigger_type, result, "].map((filters, i) => `CREATE INDEX IF NOT EXISTS supervisor_event_changes_${scope.replace(/, /g, "_")}_${i}
+             ON supervisor_event_changes(${scope}, ${filters}seq)`)),
+    ...["INSERT", "UPDATE"].map(action => `CREATE TRIGGER IF NOT EXISTS supervisor_events_${action.toLowerCase()}_change
+        AFTER ${action} ON supervisor_events BEGIN
+        INSERT INTO supervisor_event_changes(event_seq, workspace, session_id, trigger_type, result)
+        VALUES(NEW.seq, NEW.workspace, NEW.session_id, NEW.trigger_type, NEW.result);
+        END`),
+    `CREATE TRIGGER IF NOT EXISTS supervisor_events_review_change AFTER UPDATE ON supervisor_reviews
+        WHEN NEW.scenario = 'stall-diagnosis' BEGIN
+        INSERT INTO supervisor_event_changes(event_seq, workspace, session_id, trigger_type, result)
+        SELECT seq, workspace, session_id, trigger_type, result FROM supervisor_events WHERE id = NEW.subject;
+        END`,
+    `CREATE TRIGGER IF NOT EXISTS supervisor_events_delivery_change AFTER UPDATE ON supervisor_review_deliveries BEGIN
+        INSERT INTO supervisor_event_changes(event_seq, workspace, session_id, trigger_type, result)
+        SELECT e.seq, e.workspace, e.session_id, e.trigger_type, e.result FROM supervisor_reviews r
+        JOIN supervisor_events e ON e.id = r.subject WHERE r.seq = NEW.review_seq AND r.scenario = 'stall-diagnosis';
+        END`,
+];

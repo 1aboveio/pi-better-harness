@@ -33,7 +33,8 @@ import { supervisorReviewControl } from "./runtime/supervisor-review-control.ts"
 import { acceptSupervisorConsoleGrant } from "./runtime/supervisor-console-admission.ts";
 import { createDeliveryReviewVerifier } from "./runtime/supervisor-delivery-verifier.ts";
 import { deliveryDriftEvent, deliveryDriftSessionFile } from "./runtime/delivery-drift-intake.ts";
-import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SupervisorRecipientRuntime } from "./runtime/supervisor-recipient.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview } from "./runtime/supervisor-recipient.ts";
+import { supervisorEventRuntime } from "./runtime/supervisor-events.ts";
 
 export interface DaemonOptions extends Partial<LifecycleConfig> {
   /** Defaults to `~/.pi/agent/server` (or `$PI_SERVER_DIR`). */
@@ -213,14 +214,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     if(controlStore.store.backgroundRequests().hasPending()) void initializeBackground().catch(error => log(`Background request recovery unavailable: ${String(error)}`));
     const reconnectControllers = new Map<ConnectionControl, boolean>();
     let upgradeFenced = false;
-    const currentReview = options.supervisorReviewSources?.current ?? createDeliveryReviewVerifier(resultRoot, {
+    const deliveryReview = options.supervisorReviewSources?.current ?? createDeliveryReviewVerifier(resultRoot, {
       sessionFile: review => deliveryDriftSessionFile(resultRoot, review),
       liveSession: review => registry.get(review.owner.sessionId)?.session.sessionManager,
       allowed: review => !upgradeFenced && !registry.ownership.blockedReason(review.owner.sessionId),
     });
-    const recipients = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => controlStore.store.supervisorReviews(), currentReview);
-    const reviewControl = supervisorReviewControl(controlStore.store.supervisorReviews(), options.supervisorReviewSources ?? {
-      current: currentReview, event: sessionId => deliveryDriftEvent(resultRoot, sessionId),
+    const currentReview: CurrentSupervisorReview = review =>
+      review.scenario === "stall-diagnosis" ? events.current(review) : deliveryReview(review);
+    const reviews = controlStore.store.supervisorReviews();
+    const recipients = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => reviews, currentReview);
+    const events = supervisorEventRuntime(resultRoot, controlStore.store.supervisorEvents(), recipients,
+      id => reviews.getById(id), id => !upgradeFenced && !registry.ownership.blockedReason(id));
+    const reviewControl = supervisorReviewControl(reviews, {
+      current: currentReview, event: options.supervisorReviewSources?.event ?? (sessionId => deliveryDriftEvent(resultRoot, sessionId)),
     }, record => recipients.notify(record));
     const setUpgradeFence = (epoch: string | null) => {
       const lease = acquireMutationStore(realpathSync(getAgentDir()));
@@ -390,6 +396,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             runtimeInFlight++;
             try {
               const request = acceptSupervisorConsoleGrant(resultRoot, instanceId, command.authority, command.payload);
+              if (["events", "event-detail", "event-review", "event-missed"].includes(String(request.op))) return reply({ data: events.console(request) });
               return reply({ data: await reviewControl.handle(request) });
             }
             finally { releaseControl(); runtimeInFlight--; }
@@ -484,9 +491,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             if (!releaseControl) throw new Error("runtime-overloaded: control source capacity");
             runtimeInFlight++;
             try {
-              return reply({ data: await recipients.handle(socket, command, reviewId => {
+              if (typeof command.action === "string" && command.action.startsWith("event-")) return reply({ data: events.owner(socket, command) });
+              return reply({ data: await recipients.handle(socket, command, event => {
                 if (socket.writableLength > 4 * 1024 * 1024) socket.destroy();
-                else send({ type: "event", event: { type: SUPERVISOR_RECIPIENT_EVENT, reviewId } } as unknown as ServerMessage);
+                else send({ type: "event", event } as unknown as ServerMessage);
               }) });
             } finally { runtimeInFlight--; releaseControl(); }
           }

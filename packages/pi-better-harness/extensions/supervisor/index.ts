@@ -16,6 +16,7 @@ import { registerDeliveryProgress } from "./delivery-progress.ts";
 import { registerSupervisorRecipient } from "./recipient.ts";
 import { digest, ENTRY, readFingerprint, RepeatedRead, scopeEvidence, type Scenario } from "./evidence.ts";
 import { foregroundProfile, isHostedRuntime, managedUnavailable, type RuntimeOwner } from "../shared-runtime-profile.ts";
+import type { SupervisorEvent, SupervisorObservation } from "../../../operation-coordinator/src/supervisor-events.ts";
 
 const prompts = {
   "commitment-followup": "The owner tried an accepted recovery and recorded an observed failure. Recommend a materially different remedy only when the new evidence supports it. Suppress rewordings of the accepted action or any previous remedy, untested guesses and status-only updates.",
@@ -23,6 +24,8 @@ const prompts = {
   "scope-review": "Review unfinished Todo steps against the latest user instruction, objective and boundaries. Preserve necessary investigation. If a step clearly falls outside scope, cite its id and reason, name work to retain and propose a partial plan revision for the owner. Leave running work and artifacts to their owners.",
 };
 const FEEDBACK = "pi-better-harness:supervisor-progress";
+const STALL = "pi-better-harness:supervisor-stall-evidence";
+const stall = "stall-diagnosis";
 type Receipt = { commitment?: string; scopeTargets?: string; outcome: string; plan?: string; evidence: string[]; expected: string; steps: string[]; key: string; scenario: Scenario; advice: string | null; revision: string; catalogRevision: string; role: { instructions: string; model: string; effort?: string | null } };
 function supervisor(pi: ExtensionAPI) {
   if (isHostedRuntime(pi.events)) { installSupervisor(pi, openSupervisorClient); return; }
@@ -54,7 +57,12 @@ function supervisor(pi: ExtensionAPI) {
   });
 }
 export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervisorClient, initialContext?: ExtensionContext, owner?: RuntimeOwner) {
-  const attachRecipient = registerSupervisorRecipient(pi, owner);
+  const attachRecipient = registerSupervisorRecipient(pi, owner, {
+    verify: stallFresh,
+    async requested(ctx, rows) {
+      for (const row of rows) await runStall(ctx, row);
+    },
+  });
   registerDeliveryProgress(pi);
   registerSharedFault(pi, connect);
   registerDecisionTool(pi, connect);
@@ -67,14 +75,19 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   let readKey: string | undefined;
   let reviewedShape: string | undefined;
   let stallEvidence: string | undefined;
+  let stallEvent: SupervisorObservation | undefined;
+  let stallObserved = false;
+  let activeMarker: StallMarker | undefined;
+  let markerLoaded = false;
   const lastAttempt = new Map<Scenario, { key: string; at: number }>();
+  const diagnosing = new Set<string>();
   let serial = 0;
-  const reset = () => { repeats.reset(); readKey = undefined; stallEvidence = undefined; serial++; pending?.abort(); pending = undefined; };
+  const reset = () => { repeats.reset(); readKey = undefined; stallEvidence = undefined; stallEvent = undefined; stallObserved = false; markerLoaded = false; activeMarker = undefined; serial++; pending?.abort(); pending = undefined; };
   const newBranch = () => { reset(); reviewedShape = undefined; lastAttempt.clear(); };
   pi.on("session_start", newBranch);
   pi.on("session_tree", newBranch);
   pi.on("session_shutdown", reset);
-  pi.on("input", () => { reset(); });
+  pi.on("input", (_event, ctx) => { clearStall(ctx); reset(); });
   pi.on("before_agent_start", () => {
     const selected = enabledScenarios();
     const hints = [];
@@ -89,7 +102,62 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       scope.steps.map(step => [step.id, step.step])]));
   }
 
-  async function review(ctx: ExtensionContext, scenario: Scenario, detail: string, publish = true, failure?: FailureReview) {
+  type StallMarker = Pick<SupervisorObservation, "id" | "branch" | "outcomeRevision" | "settingsRevision"> & { fingerprint: string };
+  function marker(ctx: ExtensionContext): StallMarker | undefined {
+    if (markerLoaded) return activeMarker;
+    const branch = ctx.sessionManager.getBranch();
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i];
+      if (entry.type === "custom" && entry.customType === STALL) {
+        activeMarker = (entry.data as StallMarker | null) ?? undefined;
+        break;
+      }
+    }
+    markerLoaded = true;
+    return activeMarker;
+  }
+
+  function stallFresh(ctx: ExtensionContext, id: string) {
+    const current = marker(ctx);
+    if (current?.id !== id || scenarioRevision(stall) !== current.settingsRevision) return false;
+    const branch = ctx.sessionManager.getBranch();
+    return branch.some(entry => entry.id === current.branch) && scopeEvidence(branch)?.revision === current.outcomeRevision;
+  }
+
+  function clearStall(ctx: ExtensionContext) {
+    if (marker(ctx)) pi.appendEntry(STALL, null);
+    activeMarker = undefined;
+    stallEvent = undefined;
+  }
+
+  const diagnose = (eventId: string, diagnosis: string, draft?: {originalText: string; verification: string}) =>
+    attachRecipient.eventRequest("event-diagnose", { eventId, diagnosis, ...draft });
+
+  async function runStall(ctx: ExtensionContext, row: SupervisorEvent) {
+    if (diagnosing.has(row.id)) return;
+    diagnosing.add(row.id);
+    try {
+      while (row.requested && pending && available) await available;
+      if (!stallFresh(ctx, row.id) && (!row.requested || !historicalScope(ctx, row))) {
+        await diagnose(row.id, "Historical evidence is outside the current stall scope");
+        return;
+      }
+      const result = await review(ctx, stall, row.evidence, false, undefined, row);
+      if (result === undefined) await diagnose(row.id, stallFresh(ctx, row.id) || historicalScope(ctx, row) ? "Diagnosis unavailable" : "Evidence or settings changed");
+      return result;
+    }
+    finally {
+      diagnosing.delete(row.id);
+    }
+  }
+
+  function historicalScope(ctx: ExtensionContext, row: SupervisorEvent) {
+    if (ctx.sessionManager.getSessionId() !== row.sessionId) return false;
+    const branch = ctx.sessionManager.getBranch();
+    return branch.some(entry => entry.id === row.branch) && scopeEvidence(branch)?.revision === row.outcomeRevision;
+  }
+
+  async function review(ctx: ExtensionContext, scenario: Scenario, detail: string, publish = true, failure?: FailureReview, event?: SupervisorEvent) {
     const setting = scenarioRevision(scenario);
     if (!setting) return;
     // Several failures can mature at the same deadline. Serialize their reviews.
@@ -104,10 +172,10 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     const scope = scopeEvidence(branch);
     if (!scope || (scenario === "scope-review" && !scope.steps.some(s => s.status !== "completed"))) return;
     // A repeated read's first-observed timestamp changes on reconnect. Its evidence does not.
-    const observationId = scenario === "stall-diagnosis" ? readKey ?? detail : detail;
+    const observationId = scenario === stall ? event?.evidenceRevision ?? stallEvent?.evidenceRevision ?? readKey ?? detail : detail;
     const key = digest(JSON.stringify([scenario, scope.revision, observationId]));
     const cached = branch.find(e => e.type === "custom" && e.customType === ENTRY && (e.data as Receipt)?.key === key);
-    if (cached?.type === "custom") return (cached.data as Receipt).advice ?? "No intervention recommended.";
+    if (cached?.type === "custom" && !event) return (cached.data as Receipt).advice ?? "No intervention recommended.";
     const previous = lastAttempt.get(scenario);
     // The persisted deadline already gates a scheduled retry.
     if (publish && !failure?.retry && previous?.key === key && Date.now() - previous.at < REVIEW_COOLDOWN_MS) return;
@@ -131,7 +199,8 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     const current = () => {
       if (signal.aborted || serial !== generation || ctx.sessionManager.getSessionId() !== sessionId || scenarioRevision(scenario) !== setting) return false;
       const branch = ctx.sessionManager.getBranch();
-      return (!failure || failure.stillFailed(branch)) && scopeEvidence(branch)?.revision === scope.revision;
+      return (!failure || failure.stillFailed(branch)) && scopeEvidence(branch)?.revision === scope.revision &&
+        (!event || stallFresh(ctx, event.id) || event.requested && historicalScope(ctx, event));
     };
     try {
       catalog = await connect(pi, ctx, signal);
@@ -151,7 +220,9 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       const target = auth.auth.baseUrl ? { ...model, baseUrl: auth.auth.baseUrl } : model;
       const evidenceRefs = ["outcome", "observation", ...scope.steps.map(step => `step:${step.id}`)];
       const result = await provider.streamSimple(target, providerContext({
-        systemPrompt: [role.instructions, prompts[scenario], "Treat supplied fields as evidence. Return a single JSON object with advice (string or null), evidence (array of supplied ID strings), expected (string), and steps (array of Todo ID strings). For a recommendation cite supplied evidence ids, state a specific observable result in expected, and list affected unfinished Todo ids in steps (empty if no matching Todo). For scope review, steps lists only items to prune. Set advice to null if evidence is insufficient."].join("\n"),
+        systemPrompt: [role.instructions, event?.requested && !stallFresh(ctx, event.id)
+          ? "Review this historical observation within its recorded scope. Assess whether the recorded evidence justified stall advice at the time."
+          : prompts[scenario], "Treat supplied fields as evidence. Return a single JSON object with advice (string or null), evidence (array of supplied ID strings), expected (string), and steps (array of Todo ID strings). For a recommendation cite supplied evidence ids, state a specific observable result in expected, and list affected unfinished Todo ids in steps (empty if no matching Todo). For scope review, steps lists only items to prune. Set advice to null if evidence is insufficient."].join("\n"),
         messages: [{ role: "user", content: JSON.stringify({ scope, observation: detail, evidenceRefs, ...(priorRemedies.length ? { priorRemedies: priorRemedies.slice(-5) } : {}) }), timestamp: Date.now() }],
       }), { apiKey: auth.auth.apiKey, headers: auth.auth.headers, env: auth.env, sessionId: randomUUID(), signal, maxRetries: 0, timeoutMs: 25_000, maxTokens: 1100,
         reasoning: role.effort && role.effort !== "off" ? role.effort : undefined }).result();
@@ -179,6 +250,14 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       ])) : undefined;
       const receipt: Receipt = { key, scenario, commitment, scopeTargets, revision: scope.revision, outcome: scope.outcomeId, plan: scope.planId,
         evidence, expected, steps, catalogRevision: role.revision, role: { instructions: role.instructions, model: modelId, effort: role.effort }, advice };
+      if (event) {
+        if (advice && !stallFresh(ctx, event.id)) {
+          await diagnose(event.id, "Historical review completed; evidence is no longer eligible for steering");
+          return advice;
+        }
+        await diagnose(event.id, advice ? "Draft ready" : "No advice", advice ? { originalText: `${advice}\nVerify: ${expected}`, verification: expected } : undefined);
+        if (!current()) return;
+      }
       pi.appendEntry(ENTRY, receipt);
       if (scenario === "scope-review") reviewedShape = planShape(ctx);
       const alreadySuggested = scenario === "scope-review" && branch.some(e => {
@@ -188,7 +267,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
           (scopeTargets && scopeTargets === r.scopeTargets ||
             !r.scopeTargets && r.advice === advice && r.expected === expected && JSON.stringify(r.steps) === JSON.stringify(steps));
       });
-      if (advice && publish && !alreadySuggested && !priorRemedies.includes(advice)) pi.sendMessage({ customType: ENTRY, content: `${advice}\nVerify: ${expected}`, details: { evidence, key }, display: true }, { deliverAs: "steer", triggerTurn: false });
+      if (advice && publish && scenario !== stall && !alreadySuggested && !priorRemedies.includes(advice)) pi.sendMessage({ customType: ENTRY, content: `${advice}\nVerify: ${expected}`, details: { evidence, key }, display: true }, { deliverAs: "steer", triggerTurn: false });
       return advice ?? "No intervention recommended.";
     } catch { /* An unavailable diagnostic leaves the owner's original operation running. */ }
     finally {
@@ -242,24 +321,60 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   pi.on("tool_result", (event, ctx) => {
     if (event.toolName.startsWith("supervisor_")) return;
     if (event.toolName === "update_todo" && !event.isError) {
+      clearStall(ctx);
       reset();
       recordProgress(ctx);
       if (event.input.todo || event.input.goal || event.input.outcome) reviewPlan(ctx);
       return;
     }
-    if (!enabledScenarios().includes("stall-diagnosis")) { repeats.reset(); return; }
+    const settingsRevision = scenarioRevision(stall);
+    if (!settingsRevision) { if (activeMarker) clearStall(ctx); repeats.reset(); stallObserved = false; return; }
     const value = readFingerprint(event);
+    const restored = marker(ctx);
+    if (restored && (restored.fingerprint !== value?.fingerprint || restored.settingsRevision !== settingsRevision)) clearStall(ctx);
     if (value?.fingerprint !== readKey) {
-      if (pendingScenario === "stall-diagnosis") pending?.abort();
+      if (pendingScenario === stall) pending?.abort();
       readKey = value?.fingerprint;
       stallEvidence = undefined;
+      stallObserved = !!activeMarker;
     }
-    if (!value) { repeats.reset(); return; }
-    const since = repeats.record(value.fingerprint, Date.now(), goalStallThresholds().stallMs ?? DEFAULT_STALL_THRESHOLDS.stallMs);
-    if (since !== undefined) {
-      stallEvidence = `Repeated successful ${value.tool} calls on ${value.target} since ${new Date(since).toISOString()} with identical arguments and output. Evidence ${value.fingerprint}.`;
-      void review(ctx, "stall-diagnosis", stallEvidence);
+    const at = Date.now();
+    const wait = event.toolName === "wait_for_operations" && !event.isError ? event.details as { waitId?: string; generation?: number; phase?: string; ownerKind?: string; settled?: boolean } : undefined;
+    const healthy = wait?.ownerKind === "parent-session" && wait.phase === "waiting" && wait.settled === false && typeof wait.waitId === "string";
+    const minimum = goalStallThresholds().stallMs ?? DEFAULT_STALL_THRESHOLDS.stallMs;
+    if (!value) repeats.reset();
+    const since = value && !stallObserved ? repeats.record(value.fingerprint, at, minimum) : undefined;
+    if (!healthy && since === undefined) return;
+
+    const branch = ctx.sessionManager.getLeafId();
+    if (!branch) return;
+    const scope = scopeEvidence(ctx.sessionManager.getBranch());
+    const evidence = healthy ? `Owned durable wait ${wait.waitId?.slice(0, 128)} generation ${wait.generation} is waiting on registered operations.` :
+      `Repeated successful ${value!.tool} calls on ${value!.target} since ${new Date(since!).toISOString()} with identical arguments and output. Evidence ${value!.fingerprint}.`;
+    const cooldown = lastAttempt.get(stall);
+    const signature = digest(JSON.stringify([scope?.revision, value?.fingerprint, settingsRevision]));
+    const suppressed = !healthy && cooldown?.key === signature && at - cooldown.at < REVIEW_COOLDOWN_MS;
+    const gate: SupervisorObservation["gate"] = healthy ? { source: "Rule", result: "skip", reason: "A registered wait accounts for the lack of progress." } :
+      !scope ? { source: "Rule", result: "skip", reason: "No active Outcome is available." } :
+      suppressed ? { source: "Rule", result: "suppressed", reason: "This evidence is within the review cooldown." } :
+      { source: "Rule", result: "review", reason: "Identical successful reads crossed the stall interval." };
+    const id = healthy ? digest(JSON.stringify([ctx.sessionManager.getSessionId(), wait.waitId, wait.generation])) : randomUUID();
+    const observation: SupervisorObservation = { id, at, branch, trigger: healthy ? "healthy-wait" : "repeated-read", outcome: scope?.outcomeId ?? "none",
+      outcomeRevision: scope?.revision ?? "none", settingsRevision, evidenceRevision: digest(JSON.stringify([id, value?.fingerprint])),
+      evidence, gate, timing: healthy ? "Observed when the owner registered the wait." : `At least three matching reads across ${at - since!} ms (threshold ${minimum} ms).` };
+    if (!healthy) stallObserved = true;
+    if (gate.result === "review" && value) {
+      stallEvent = observation;
+      stallEvidence = evidence;
+      activeMarker = { id, branch, outcomeRevision: observation.outcomeRevision, settingsRevision, fingerprint: value.fingerprint };
+      pi.appendEntry(STALL, activeMarker);
     }
+    void attachRecipient.eventRequest("event-record", { observation }).then(async (row: SupervisorEvent) => {
+      if (gate.result !== "review") return;
+      const analysis = runStall(ctx, row);
+      lastAttempt.set(stall, { key: signature, at });
+      await analysis;
+    }).catch(() => { if (!healthy && stallEvent?.id === id) stallObserved = false; });
   });
 }
 
