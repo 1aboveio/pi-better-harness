@@ -1545,15 +1545,14 @@ export function maybeBuildSandboxCommand(args, request, seams = {}) {
 }
 /**
  * Return the selected backend's executable and ordered argv wrapper around the
- * target. The fallback preserves the pre-existing direct-call result for callers
- * that bypass the request-policy helper above.
+ * target. Windows requires a Windows backend, including for legacy policies.
  */
 export function buildSandboxCommand(args, seams = {}) {
     if (args.policy.permissions?.commands === false) {
         throw new Error("Sandbox commands permission is off; enable commands before launching a sandboxed process (including bootstrap).");
     }
     const backend = selectedSandboxBackend(seams);
-    if (!backend && args.policy.permissions) {
+    if (!backend && (args.policy.permissions || currentPlatform(seams) === "win32")) {
         throw new Error(`Cannot enforce sandbox permissions: ${sandboxUnavailableMessage(seams)}`);
     }
     return (backend ?? macOSSandboxBackend).buildCommand(args, seams);
