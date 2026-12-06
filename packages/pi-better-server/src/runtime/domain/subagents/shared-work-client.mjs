@@ -282,7 +282,11 @@ export async function connectWorkClient(socketPath, agentDir, capabilities = [],
             const client = new WorkClient(socketPath, agentDir, capabilities);
             const abort = () => client.close();
             options.signal?.addEventListener("abort", abort, { once: true });
-            const timer = setTimeout(() => client.close(), remaining());
+            let deadlineExpired = false;
+            const timer = setTimeout(() => {
+                deadlineExpired = true;
+                client.close();
+            }, remaining());
             try {
                 await client.ready;
                 options.signal?.throwIfAborted();
@@ -294,6 +298,8 @@ export async function connectWorkClient(socketPath, agentDir, capabilities = [],
                 lastError = error;
                 if (recoveryError)
                     throw recoveryError;
+                if (deadlineExpired)
+                    break;
                 if (!["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(error?.code)
                     && !/runtime-unavailable: (?:disconnected|server closed)/.test(String(error)))
                     throw error;

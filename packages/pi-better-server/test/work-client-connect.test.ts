@@ -72,6 +72,14 @@ test('unavailable connection has a bounded deadline and supports cancellation',a
  controller.abort();await assert.rejects(pending,{name:'AbortError'});
 });
 
+test('a connected peer that stalls the handshake reports the reconnect deadline', async t => {
+ const messages: string[] = [];
+ const f = await fixture(t, (_socket, message) => { messages.push(message.type); });
+ await f.listen();
+ await assert.rejects(transport.connectWorkClient(f.path, f.root, [], { timeoutMs: 250 }), /runtime-unavailable: reconnect deadline exceeded/);
+ assert.deepEqual(messages, ['hello']);
+});
+
 test('a shared recovery deadline refuses a live owner without reporting caller cancellation', async t => {
  const { root, path } = await fixture(t, reply);
  const release = claimDaemonOwner(root);

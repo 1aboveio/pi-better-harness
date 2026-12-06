@@ -473,7 +473,8 @@ test("registered Navigator preserves older active rows and fences a replacement 
     writeFileSync(join(runs, "sa_review_0", "meta.json"), JSON.stringify({ id: "sa_review_0", cwd: root, sessionId: "worker-0",
       callbackOrigin: { cwd: root, sessionId: "parent" }, spawnPid: process.pid, pid: process.pid,
       status: "completed", startedAt: 0, endedAt: Date.now() }));
-    await until("final:older-active-completion", () => hooks.listRows().find((row: any) => row.id === "sa_review_0")?.status === "completed");
+    await until("final:older-active-completion", () => observation.workObservation()?.status === "ready"
+      && hooks.listRows().find((row: any) => row.id === "sa_review_0")?.status === "completed");
     assert.equal(provider.visibleCount(), 201, "recent completion remains visible without counting it as active");
     const beforeClose = observation.workObservation().seq;
     assert.equal(provider.close("sa_review_0").action, "dismissed");
