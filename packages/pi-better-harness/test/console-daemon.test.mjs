@@ -155,7 +155,7 @@ test("console launcher observes a stopped daemon, explicitly starts its owner an
         last.getBoundingClientRect().bottom <= viewport.bottom + 1;
     })()`;
     await browser("wait","--fn",nativeFooter);
-    assert.equal(await browser("eval","document.querySelectorAll('.detail-terminal header button').length"),"1");
+    assert.equal(await browser("is", "visible", ".detail-terminal header > button"), "true");
     await browser("set","viewport","390","844");
     await browser("wait","--fn",nativeFooter);
     await browser("eval",`document.querySelector('.xterm-screen').dispatchEvent(new WheelEvent('wheel',
@@ -246,6 +246,12 @@ test("console launcher observes a stopped daemon, explicitly starts its owner an
 test("unhealthy listeners remain observable after a rejected or timed-out handshake",async t=>{
   const env = makeEnv();
   const serverDir = join(env.agentDir,"server");
+  const previous = process.env.PI_SERVER_DIR;
+  process.env.PI_SERVER_DIR = serverDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_SERVER_DIR;
+    else process.env.PI_SERVER_DIR = previous;
+  });
   mkdirSync(serverDir);
   let silent = false;
   const peer = createServer(socket=>{

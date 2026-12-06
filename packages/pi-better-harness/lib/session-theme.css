@@ -1,0 +1,173 @@
+:root[data-session-theme="light"] {
+  color-scheme: light;
+  --chat-background: #f5f7f2;
+  --chat-foreground: #1b2922;
+  --chat-muted: #52635a;
+  --chat-border: #bdcbbf;
+  --chat-surface: #fff;
+  --chat-accent: #245b44;
+  --chat-accent-foreground: #fff;
+  --chat-error: #993e32;
+  --session-hover: #e7efe5;
+}
+
+:root[data-session-theme="dark"] {
+  color-scheme: dark;
+  --chat-background: #111e22;
+  --chat-foreground: #e4efee;
+  --chat-muted: #abc0bc;
+  --chat-border: #476060;
+  --chat-surface: #1b3031;
+  --chat-accent: #c7e9d6;
+  --chat-accent-foreground: #173d2a;
+  --chat-error: #ffb7a8;
+  --session-hover: #253d3f;
+  --theme-warning-background: #392d1d;
+  --theme-warning-foreground: #f1d293;
+  --rail: #162822;
+  --bg: var(--chat-background);
+  --ink: var(--chat-foreground);
+  --muted: var(--chat-muted);
+  --line: var(--chat-border);
+  --green: var(--chat-accent);
+  --mint: var(--session-hover);
+}
+
+[data-session-theme] :is(.crumb, .panel) {
+  background: var(--chat-surface);
+}
+
+[data-session-theme] .crumb span {
+  color: var(--chat-muted);
+}
+
+[data-session-theme="dark"] #notice:not(:empty) {
+  background: var(--theme-warning-background);
+  color: var(--theme-warning-foreground);
+}
+
+/* Match the base control selectors so specialized controls keep their own styles. */
+:where([data-session-theme="dark"] main) button,
+:where([data-session-theme="dark"] main) .action,
+:where([data-session-theme="dark"] main) select,
+:where([data-session-theme="dark"] main) input:not([type="checkbox"]),
+:where([data-session-theme="dark"] main) textarea {
+  background: var(--chat-surface);
+  border-color: var(--chat-border);
+}
+
+:where([data-session-theme="dark"] main) button:hover,
+:where([data-session-theme="dark"] main) .action:hover {
+  background: var(--session-hover);
+}
+
+:where([data-session-theme="dark"] main) button.primary {
+  background: var(--chat-accent);
+  color: var(--chat-accent-foreground);
+}
+
+[data-session-theme="dark"] .pair > section,
+[data-session-theme="dark"] #replay > section,
+[data-session-theme="dark"] #template-text,
+[data-session-theme="dark"] .group {
+  background: var(--chat-surface);
+}
+
+[data-session-theme="dark"] :is(th, .count, .pill, .markdown-body :not(pre) > code),
+[data-session-theme="dark"] #draft > section.selected {
+  background: var(--session-hover);
+}
+
+[data-session-theme="dark"] :is(.count, .pill) {
+  color: var(--chat-foreground);
+}
+
+[data-session-theme="dark"] td {
+  border-color: var(--chat-border);
+}
+
+[data-session-theme="dark"] :is(.filters [aria-pressed="true"], .check-filter:has(:checked)) {
+  background: var(--session-hover);
+  border-color: var(--chat-border);
+  color: var(--chat-accent);
+}
+
+[data-session-theme="dark"] .attention {
+  background: var(--theme-warning-background);
+  color: var(--theme-warning-foreground);
+}
+
+[data-session-theme="dark"] :is(.inspector pre, .disclosure pre, .markdown-body pre),
+[data-session-theme="dark"] #replay pre,
+[data-session-theme="dark"] #editor textarea {
+  background: var(--chat-background);
+}
+
+[data-session-theme="dark"] mark {
+  background: var(--chat-accent);
+  color: var(--chat-accent-foreground);
+}
+
+[data-session-theme] .detail-terminal {
+  background: var(--chat-background);
+  color: var(--chat-foreground);
+}
+
+[data-session-theme] :is(.detail-terminal header, .detail-footer) {
+  background: var(--chat-surface);
+  color: var(--chat-muted);
+}
+
+:root[data-session-theme] :is(.detail-terminal .detail-screen:not([hidden]), .detail-grid.expanded:has(.pi-viewport)) {
+  background: var(--session-terminal-background);
+  color: var(--session-terminal-foreground);
+}
+
+[data-session-theme] .detail-screen mark {
+  background: var(--session-terminal-foreground);
+  color: var(--session-terminal-background);
+}
+
+[data-session-theme] :is(.detail-terminal button, .detail-info button) {
+  background: var(--chat-surface);
+  border-color: var(--chat-border);
+  color: var(--chat-foreground);
+}
+
+[data-session-theme] :is(.detail-terminal button, .detail-info button):hover {
+  background: var(--session-hover);
+}
+
+.settings-appearance { max-width: 640px }
+.settings-theme-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 68px; margin-top: 10px; border-block: 1px solid var(--chat-border); font-weight: 600 }
+.settings-theme-row .settings-theme-trigger { width: 40px; min-height: 40px; padding: 0; color: var(--chat-foreground); background: var(--chat-surface); border-color: var(--chat-border) }
+.settings-theme-row .settings-theme-trigger:hover, .settings-theme-row .settings-theme-trigger[data-popup-open] { background: var(--session-hover) }
+.settings-theme-trigger svg, .settings-theme-option svg { width: 16px; height: 16px; flex: none; stroke-width: 1.7 }
+.settings-theme-positioner { z-index: 10 }
+.settings-theme-menu { min-width: 148px; max-height: var(--available-height, 100dvh); overflow: auto; padding: 4px; border: 1px solid var(--chat-border); border-radius: 8px; background: var(--chat-surface); color: var(--chat-foreground); box-shadow: 0 4px 12px #0002 }
+.settings-theme-option { display: flex; align-items: center; gap: 9px; min-height: 36px; padding: 5px 9px; border-radius: 5px; outline: none; cursor: default }
+.settings-theme-option[data-highlighted] { background: var(--session-hover) }
+.settings-theme-option [data-slot=dropdown-menu-radio-item-indicator] { margin-inline-start: auto; display: grid; place-items: center }
+
+[data-session-theme] .detail-terminal .detail-composer button {
+  background: var(--chat-accent);
+  color: var(--chat-accent-foreground);
+}
+
+[data-session-theme] .detail-terminal .detail-composer button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--chat-accent), var(--chat-accent-foreground) 12%);
+}
+
+[data-session-theme] .detail-composer {
+  border-color: var(--chat-border);
+}
+
+[data-session-theme] .detail-composer textarea {
+  background: var(--chat-surface);
+  border-color: var(--chat-border);
+  color: var(--chat-foreground);
+}
+
+[data-session-theme] .detail-composer textarea::placeholder {
+  color: var(--chat-muted);
+}

@@ -26,7 +26,9 @@ export function sessionDetail(interactive, observeSession) {
   }
   resize(false); expand.onclick = () => resize(!grid.classList.contains("expanded"));
   document.addEventListener("keydown", event => { if (event.key === "Escape" && !event.target.closest?.(".xterm") && grid.classList.contains("expanded")) { resize(false); expand.focus(); } });
-  bar.append(icon,caption,expand);
+  const heading = element("div"); heading.className = "detail-terminal-label";
+  heading.append(icon,caption);
+  bar.append(heading,expand);
   const screen = element(interactive ? "div" : "pre");
   screen.className = "detail-screen"; screen.tabIndex = 0;
   const foot = element("div"), status = element("span");
@@ -46,7 +48,80 @@ export function sessionDetail(interactive, observeSession) {
     meta.replaceChildren(...fields.filter(([,v])=>v).flatMap(([label,v])=>[element("dt",label),element("dd",v)]));
     observe?.(id, row.supervisorEvent);
   }
-  return { screen, panel, foot, status, describe, meta, observe };
+  return { screen, panel, foot, status, describe, meta, observe, back, grid, info, expand, resize };
+}
+
+function conversationView(view, subscribe) {
+  const switcher = element("div"), terminal = element("button", "Terminal"), conversation = element("button", "Conversation");
+  switcher.className = "detail-view-switch";
+  switcher.setAttribute("role", "group"); switcher.setAttribute("aria-label", "Session view");
+  switcher.append(terminal, conversation);
+  switcher.hidden = true;
+  const page = document.querySelector("main.console"), head = page.querySelector(".page-head");
+  const header = element("div"); header.className = "session-page-header";
+  view.back.before(header); header.append(view.back, head);
+  view.back.title = view.back.textContent;
+  const arrow = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  arrow.setAttribute("class", "icon"); arrow.setAttribute("aria-hidden", "true");
+  const arrowUse = document.createElementNS(arrow.namespaceURI, "use");
+  arrowUse.setAttribute("href", "/console-icons.svg#arrow-right"); arrow.append(arrowUse);
+  view.back.replaceChildren(arrow, element("span", view.back.textContent));
+
+  const details = element("button", "Details"); details.className = "chat-details-toggle";
+  view.info.id = "session-details";
+  details.setAttribute("aria-controls", view.info.id);
+  details.setAttribute("aria-expanded", "false");
+  details.onclick = () => details.setAttribute("aria-expanded", String(view.grid.classList.toggle("chat-details-open")));
+  const toolbar = element("div"); toolbar.className = "session-view-toolbar";
+  toolbar.append(switcher, details);
+  document.getElementById("actions").append(toolbar);
+
+  const chat = element("section"), transcript = element("div");
+  chat.className = "session-chat";
+  chat.setAttribute("aria-label", "Conversation");
+  transcript.className = "session-chat-body";
+  chat.append(transcript);
+  view.panel.before(chat);
+  const form = view.foot.previousElementSibling;
+
+  let selected, instance, loading, frame, closed;
+  function loadChat() {
+    if (loading) return;
+    const css = element("link"); css.rel = "stylesheet"; css.href = "/session-chat.css";
+    document.head.append(css);
+    transcript.textContent = "Loading conversation…";
+    loading = import("/session-chat.mjs").then(({ mountSessionChat }) => {
+      if (closed) return;
+      transcript.replaceChildren();
+      instance = mountSessionChat(transcript);
+      instance.draw(frame);
+    }).catch(() => { transcript.textContent = "Could not load the conversation. Reload the page to try again."; });
+  }
+  function select(mode) {
+    if (selected === mode) return;
+    selected = mode;
+    const chatting = mode === "conversation";
+    page.classList.toggle("conversation-page", chatting);
+    terminal.setAttribute("aria-pressed", String(!chatting));
+    conversation.setAttribute("aria-pressed", String(chatting));
+    if (chatting) {
+      view.resize(false);
+      loadChat();
+    }
+    view.panel.hidden = chatting; chat.hidden = !chatting;
+    const host = chatting ? chat : view.panel;
+    if (form.parentElement !== host) host.append(form, view.foot);
+    subscribe(mode);
+  }
+  terminal.onclick = () => select("terminal"); conversation.onclick = () => select("conversation");
+  select("terminal");
+
+  return {
+    draw(value) { frame = value; instance?.draw(frame); },
+    close() { closed = true; instance?.close(); },
+    setAvailable(value) { switcher.hidden = !value; if (!value) select("terminal"); },
+    get selected() { return selected; }
+  };
 }
 
 function messageComposer(view, send) {
@@ -105,26 +180,33 @@ export function mountLocalSessions(list, observeSession) {
     socket.send(JSON.stringify({type:"send",text}));
     return true;
   });
+  const chat = view && conversationView(view, mode => {
+    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "view", view: mode }));
+  });
   const status = view?.status || element("p");
   if (detail) {
     const css = document.createElement("link");
     css.rel = "stylesheet"; css.href = "/xterm.css"; document.head.append(css);
     status.textContent = "Connecting…";
   }
-  function draw(msg) {
+  function updateDetail(row) {
     composer.setConnected(true);
+    if (!lastRow || lastRow.updatedAt !== row.updatedAt || lastRow.name !== row.name || lastRow.sessionId !== row.sessionId) view.describe(row);
+    else view.observe?.(observedSessionId(row), row.supervisorEvent);
+    lastRow = row;
+    chat.setAvailable(row.conversation === true);
+    status.textContent = row.running ? "Running" : "Connected";
+  }
+  function draw(msg) {
+    updateDetail(msg.row);
     lastFrame = msg.screen;
-    if (!lastRow || lastRow.updatedAt !== msg.row.updatedAt || lastRow.name !== msg.row.name || lastRow.sessionId !== msg.row.sessionId) view.describe(msg.row);
-    else view.observe?.(observedSessionId(msg.row), msg.row.supervisorEvent);
-    lastRow = msg.row;
-    status.textContent = msg.row.running ? "Running" : "Connected";
     if (terminal) return terminal.draw(lastFrame);
     loading ??= import("/terminal-view.mjs").then(({terminalView}) => {
       terminal = terminalView(view.screen,data => {
         if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({type:"input",data}));
       });
       terminal.draw(lastFrame);
-      if (document.activeElement === document.body) terminal.focus();
+      if (chat.selected === "terminal" && document.activeElement === document.body) terminal.focus();
     }).catch(() => { status.textContent = "Terminal renderer unavailable. Reload the page."; });
   }
   function receive(msg) {
@@ -135,11 +217,12 @@ export function mountLocalSessions(list, observeSession) {
       list.updateLocal(msg.row);
     } else if (list && msg.type === "remove") {
       list.removeLocal(msg.id);
-    } else if (detail && msg.type === "tui") {
+    } else if (detail && msg.type === "tui" && chat.selected === "terminal") {
       draw(msg);
-    } else if (detail && msg.type === "frame") {
-      composer.setConnected(true);
-      view.describe(msg.row); status.textContent = "Run /reload in this Pi terminal to share its screen.";
+    } else if (detail && msg.type === "conversation" && chat.selected === "conversation") {
+      updateDetail(msg.row); chat.draw(msg);
+    } else if (detail && msg.type === "frame" && chat.selected === "terminal") {
+      updateDetail(msg.row); status.textContent = "Run /reload in this Pi terminal to share its screen.";
     } else if (detail && msg.type === "result") {
       composer.finish(msg.error);
     } else if (detail && msg.type === "remove") {
@@ -152,7 +235,7 @@ export function mountLocalSessions(list, observeSession) {
     if (!active || socket) return;
     const ws = new WebSocket("ws://" + location.host + "/local-viewer");
     socket = ws;
-    ws.onopen = () => ws.send(JSON.stringify({ token, focus }));
+    ws.onopen = () => ws.send(JSON.stringify({ token, focus, view: chat?.selected }));
     ws.onmessage = event => receive(JSON.parse(event.data));
     ws.onclose = event => {
       if (socket !== ws) return;
@@ -166,7 +249,7 @@ export function mountLocalSessions(list, observeSession) {
   }
   window.addEventListener("pagehide", event => {
     active = false; clearTimeout(retry); socket?.close();
-    if (!event.persisted) terminal?.close();
+    if (!event.persisted) { terminal?.close(); chat?.close(); }
   });
   window.addEventListener("pageshow", () => { active = true; connect(); });
   connect();

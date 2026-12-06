@@ -15,12 +15,17 @@ export function attachLocalConsole(server, agentDir, browserToken) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const viewers = new Map(), peers = new Map(), terminalSockets = new Set(), routes = new Map();
   let credentials;
-  function audience(scope, frame) {
-    for (const [viewer, focus] of viewers) if (focus === scope) send(viewer, frame);
+  function audience(scope, frame, view) {
+    for (const [viewer, subscription] of viewers) {
+      if (subscription.focus === scope && (!view || subscription.view === view)) send(viewer, frame);
+    }
   }
-  function observe(id) {
+  function observe(id, refresh) {
     const peer = peers.get(id);
-    if (peer) send(peer.socket, { type: "observe", active: [...viewers.values()].includes(id) });
+    if (!peer) return;
+    const views = new Set();
+    for (const { focus, view } of viewers.values()) if (focus === id) views.add(view);
+    send(peer.socket, { type: "observe", active: views.has("terminal"), conversation: views.has("conversation"), refresh });
   }
   function synchronize() {
     if (viewers.size && !credentials) {
@@ -38,7 +43,8 @@ export function attachLocalConsole(server, agentDir, browserToken) {
   function listenViewer(socket, first) {
     if (first.token !== browserToken) return socket.close(1008);
     const focus = typeof first.focus === "string" ? first.focus : "";
-    viewers.set(socket, focus);
+    const subscription = { focus, view: first.view === "conversation" ? "conversation" : "terminal" };
+    viewers.set(socket, subscription);
     socket.on("close", () => {
       viewers.delete(socket);
       for (const [id, route] of routes) if (route.viewer === socket) routes.delete(id);
@@ -47,11 +53,18 @@ export function attachLocalConsole(server, agentDir, browserToken) {
     });
     synchronize();
     if (focus === "list") for (const { row } of peers.values()) send(socket, { type: "row", row });
-    observe(focus);
+    observe(focus, subscription.view);
     return msg => {
+      if (msg.type === "view" && (msg.view === "terminal" || msg.view === "conversation")) {
+        if (msg.view !== subscription.view) {
+          subscription.view = msg.view;
+          observe(focus, subscription.view);
+        }
+        return;
+      }
       if (msg.type === "input" && typeof msg.data === "string" && msg.data.length <= 65536) {
         const peer = peers.get(focus);
-        if (peer && credentials) send(peer.socket,{type:"input",data:msg.data});
+        if (peer && credentials && subscription.view === "terminal") send(peer.socket,{type:"input",data:msg.data});
         return;
       }
       if (msg.type === "send" && typeof msg.text === "string" && msg.text.trim() && msg.text.length <= 32000) {
@@ -92,8 +105,8 @@ export function attachLocalConsole(server, agentDir, browserToken) {
         peers.set(id, { socket, row: msg.row });
         audience("list", msg);
         if (initial) observe(id);
-      } else if ((msg.type === "frame" || msg.type === "tui") && id) {
-        audience(id, msg);
+      } else if ((msg.type === "frame" || msg.type === "tui" || msg.type === "conversation") && id) {
+        audience(id, msg, msg.type === "conversation" ? "conversation" : "terminal");
       } else if (msg.type === "result" && routes.get(msg.id)?.peer === socket) {
         send(routes.get(msg.id).viewer, { type: "result", error: msg.error });
         routes.delete(msg.id);
