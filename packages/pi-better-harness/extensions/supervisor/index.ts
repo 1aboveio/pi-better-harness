@@ -3,18 +3,19 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { providerContext } from "../provider-context.ts";
 import { Type } from "typebox";
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { openSupervisorClient } from "pi-better-subagents/supervisor-client.mjs";
 import { goalStallThresholds } from "pi-better-goal/src/stall.ts";
 import { DEFAULT_STALL_THRESHOLDS } from "pi-better-goal/src/shared-stall-detector.ts";
 import { enabledScenarios, scenarioRevision } from "../settings/supervisor.ts";
-import { registerCommitments, REVIEW_COOLDOWN_MS, type FailureReview } from "./commitments.ts";
+import { commitmentHistory, registerCommitments, REVIEW_COOLDOWN_MS, type FailureReview } from "./commitments.ts";
 import { registerDecisionTool } from "./decisions.ts";
 import { registerSharedFault } from "./shared-fault.ts";
 import { registerDeliveryProgress } from "./delivery-progress.ts";
 import { registerSupervisorRecipient } from "./recipient.ts";
 import { digest, ENTRY, readFingerprint, RepeatedRead, scopeEvidence, type Scenario } from "./evidence.ts";
+import { foregroundProfile, isHostedRuntime, managedUnavailable, type RuntimeOwner } from "../shared-runtime-profile.ts";
 
 const prompts = {
   "commitment-followup": "The owner tried an accepted recovery and recorded an observed failure. Recommend a materially different remedy only when the new evidence supports it. Suppress rewordings of the accepted action or any previous remedy, untested guesses and status-only updates.",
@@ -24,14 +25,44 @@ const prompts = {
 const FEEDBACK = "pi-better-harness:supervisor-progress";
 type Receipt = { commitment?: string; scopeTargets?: string; outcome: string; plan?: string; evidence: string[]; expected: string; steps: string[]; key: string; scenario: Scenario; advice: string | null; revision: string; catalogRevision: string; role: { instructions: string; model: string; effort?: string | null } };
 function supervisor(pi: ExtensionAPI) {
-  installSupervisor(pi, openSupervisorClient);
+  if (isHostedRuntime(pi.events)) { installSupervisor(pi, openSupervisorClient); return; }
+  const profile = foregroundProfile(getAgentDir());
+  const unavailable = () => managedUnavailable(profile.snapshot().managed).message;
+  type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
+  const commands = new Map<string, Command>();
+  const api: ExtensionAPI = Object.create(pi);
+  api.registerCommand = (name, command) => {
+    if (!commands.has(name)) pi.registerCommand(name, { ...command, handler: (args, ctx) => commands.get(name)!.handler(args, ctx) });
+    commands.set(name, command);
+  };
+  api.registerCommand("supervisor-followup", {
+    description: "Inspect recorded recovery commitments",
+    handler: async (args, ctx) => ctx.ui.notify(args.trim() ? unavailable() : commitmentHistory(ctx), args.trim() ? "warning" : "info"),
+  });
+  api.registerCommand("supervisor-verify-delivery", {
+    description: "Record independently verified delivery progress with Managed execution",
+    handler: async (_args, ctx) => ctx.ui.notify(unavailable(), "warning"),
+  });
+  let active: ExtensionContext | undefined;
+  let installed = false;
+  pi.on("session_shutdown", () => { active = undefined; });
+  pi.on("session_start", (_event, ctx) => {
+    active = ctx;
+    if (installed) return;
+    void profile.start().then(({ managed }) => {
+      if (installed || active !== ctx || managed.status !== "available") return;
+      installed = true;
+      installSupervisor(api, openSupervisorClient, ctx, managed.owner);
+    });
+  });
 }
-export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervisorClient) {
-  registerSupervisorRecipient(pi);
+export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervisorClient, initialContext?: ExtensionContext, owner?: RuntimeOwner) {
+  const attachRecipient = registerSupervisorRecipient(pi, owner);
   registerDeliveryProgress(pi);
   registerSharedFault(pi, connect);
   registerDecisionTool(pi, connect);
-  registerCommitments(pi, (ctx, evidence, failure) => { void review(ctx, "commitment-followup", evidence, true, failure); });
+  const restoreCommitments = registerCommitments(pi, (ctx, evidence, failure) => { void review(ctx, "commitment-followup", evidence, true, failure); });
+  if (initialContext) { attachRecipient(initialContext); restoreCommitments(initialContext); }
   const repeats = new RepeatedRead();
   let pending: AbortController | undefined;
   let available: Promise<void> | undefined;

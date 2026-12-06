@@ -172,7 +172,7 @@ try {
         assert.ok(!existsSync(owner), "expected a second cold start");
       }
       const cli = join(dirname(installed.resolve(name + "/package.json")), "runtime-client/src/runtime/status-cli.mjs");
-      const status = await execute(process.execPath, [cli], { cwd: workspace, env, windowsHide: true, timeout: 420000 })
+      const status = await execute(process.execPath, [cli, "--start"], { cwd: workspace, env, windowsHide: true, timeout: 420000 })
         .catch(error => { console.error(name, error.stderr); throw error; });
       const identity = JSON.parse(status.stdout);
       assert.equal(identity.agentDir, agent);

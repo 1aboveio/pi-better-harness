@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -28,6 +28,18 @@ function installed(t) {
     return { root, pkg, run };
 }
 
+test("standalone runtime status on a fresh agent does not create runtime state", t => {
+    const root = mkdtempSync(join(tmpdir(), "passive-runtime-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const cli = fileURLToPath(new URL("../runtime-client/src/runtime/status-cli.mjs", import.meta.url));
+    const result = spawnSync(process.execPath, [cli], {
+        encoding: "utf8", timeout: 5000, env: { ...process.env, PI_CODING_AGENT_DIR: root, PI_OFFLINE: "1" },
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /server-registration-v1\.json/);
+    assert.deepEqual(readdirSync(root), []);
+});
+
 test("standalone client reports the missing runtime artifact or unsupported host with the appropriate recovery action", t => {
     const root = mkdtempSync(join(tmpdir(), "missing runtime "));
     t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -36,7 +48,7 @@ test("standalone client reports the missing runtime artifact or unsupported host
     cpSync(fileURLToPath(new URL("../runtime-client/", import.meta.url)), client, {
         recursive: true, filter: path => basename(path) !== "artifacts",
     });
-    const result = spawnSync(process.execPath, [join(client, "src/runtime/status-cli.mjs")], {
+    const result = spawnSync(process.execPath, [join(client, "src/runtime/status-cli.mjs"), "--start"], {
         encoding: "utf8", env: { ...process.env, PI_CODING_AGENT_DIR: root, PI_OFFLINE: "1" },
     });
     const platform = `${process.platform}-${process.arch}`;

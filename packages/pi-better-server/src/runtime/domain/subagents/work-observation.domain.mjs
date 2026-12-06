@@ -1,8 +1,9 @@
 // Generated fixed launch domain from packages/pi-better-subagents/work-observation.ts. Do not edit directly.
-import { mkdir, readFile, realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
+import { verifyRuntimeOwner } from "./shared-runtime-profile.domain.mjs";
 export const TERMINAL_NAVIGATOR_RETENTION_MS = 30_000;
 let client;
 let snapshot;
@@ -16,6 +17,7 @@ let collectionFailures = 0;
 let dirty = false;
 let retry;
 let backoff = 100;
+let reconnects = 0;
 let failure = "Shared runtime observation is connecting.";
 let generation = 0;
 let connectionAbort = new AbortController();
@@ -38,8 +40,9 @@ function degraded(error) {
     refresh();
 }
 function reconnectLater(current) {
-    if (retry || !context || current !== generation)
+    if (retry || !context || current !== generation || reconnects >= 3)
         return;
+    reconnects++;
     retry = setTimeout(() => {
         retry = undefined;
         void ensureObservation().catch(error => { if (current === generation) {
@@ -162,35 +165,25 @@ async function collect(candidate, current) {
         collecting = undefined; });
     return collecting;
 }
-async function openTransport(agentDir, signal) {
-    await mkdir(agentDir, { recursive: true, mode: 0o700 });
+async function openTransport(agentDir, signal, owner) {
     const root = await realpath(agentDir);
-    const readRegistration = async () => JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal }));
-    const ensure = async (serverDir, timeoutMs, startupSignal = signal) => {
-        const path = "./runtime-client/src/runtime/client.mjs";
-        const { ensureRuntimeInBackground } = await import(path);
-        await ensureRuntimeInBackground({ agentDir: root, serverDir, timeoutMs, signal: startupSignal });
-    };
-    let registration;
-    try {
-        registration = await readRegistration();
-    }
-    catch (error) {
-        if (error.code !== "ENOENT")
-            throw error;
-        await ensure();
-        registration = await readRegistration();
-    }
+    const registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal }));
     if (registration.version !== 1 || registration.agentDir !== root)
         throw new Error("Invalid canonical runtime registration");
-    return connectWorkClient(socketPathFor(registration.serverDir), root, [], {
-        signal, recover: ({ timeoutMs, signal }) => ensure(registration.serverDir, timeoutMs, signal),
-    });
+    const candidate = await connectWorkClient(socketPathFor(registration.serverDir), root, [], { signal, timeoutMs: 2500 });
+    try {
+        verifyRuntimeOwner(owner, registration.serverDir, (await candidate.ready).instanceId);
+    }
+    catch (error) {
+        candidate.close();
+        throw error;
+    }
+    return candidate;
 }
 function getTransport() {
     if (transport)
         return transport;
-    const pending = openTransport(context.agentDir, connectionAbort.signal);
+    const pending = openTransport(context.agentDir, connectionAbort.signal, context.owner);
     transport = pending;
     const forget = () => { if (transport === pending)
         transport = undefined; };
@@ -258,14 +251,15 @@ async function connectObservation(current) {
         throw new Error("runtime-unavailable: disconnected; resync required");
     if (current === generation) {
         backoff = 100;
+        reconnects = 0;
         if (retry)
             clearTimeout(retry);
         retry = undefined;
     }
 }
-export function configureWorkObservation(agentDir, origin, changed) {
+export function configureWorkObservation(agentDir, origin, changed, owner) {
     stopWorkObservation();
-    context = { agentDir, origin };
+    context = { agentDir, origin, owner };
     refresh = () => {
         changed();
         for (const notify of observationListeners)
@@ -295,13 +289,26 @@ async function ensureObservation() {
         return connecting;
     if (client && !client.closed)
         return;
-    context ??= { agentDir: process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"), origin: { cwd: process.cwd() } };
+    if (!context)
+        throw new Error("Managed observation is unavailable in this session.");
     const current = generation;
     connecting = connectObservation(current).finally(() => { if (current === generation)
         connecting = undefined; });
     return connecting;
 }
 async function query(scope) {
+    if (!context) {
+        // An explicit status/history request may inspect an existing daemon.
+        // It does not activate a session subscription or acquire retention.
+        const root = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+        const candidate = await openTransport(root);
+        try {
+            return await candidate.get(scope);
+        }
+        finally {
+            candidate.close();
+        }
+    }
     const current = generation;
     for (let attempt = 0;; attempt++) {
         try {
@@ -350,6 +357,7 @@ export function stopWorkObservation() {
     details.clear();
     pendingDetails.clear();
     backoff = 100;
+    reconnects = 0;
 }
 function detailRow(value) {
     const row = value.rows[0];
@@ -358,10 +366,13 @@ function detailRow(value) {
 /** The runtime allows one subscription per socket. Only the open detail uses a second socket. */
 export function observeWorkDetail(id, changed) {
     selectedDetail?.stop();
+    if (!context)
+        return () => { };
     const controller = new AbortController();
     let connection;
     let retry;
     let delay = 100;
+    let reconnects = 0;
     const view = { id, row: details.get(id)?.row, stop() {
             if (selectedDetail !== view)
                 return;
@@ -376,7 +387,7 @@ export function observeWorkDetail(id, changed) {
         try {
             if (!context)
                 throw new Error("Shared runtime observation is connecting.");
-            const candidate = await openTransport(context.agentDir, controller.signal);
+            const candidate = await openTransport(context.agentDir, controller.signal, context.owner);
             if (selectedDetail !== view) {
                 candidate.close();
                 return;
@@ -391,6 +402,7 @@ export function observeWorkDetail(id, changed) {
                 }
                 view.row = detailRow(value);
                 delay = 100;
+                reconnects = 0;
                 changed();
             });
             try {
@@ -418,8 +430,10 @@ export function observeWorkDetail(id, changed) {
         connection = undefined;
         previous?.close();
         view.row = { observationError: String(error) };
-        retry = setTimeout(() => { retry = undefined; void connect(); }, delay).unref();
-        delay = Math.min(delay * 2, 2000);
+        if (reconnects++ < 3) {
+            retry = setTimeout(() => { retry = undefined; void connect(); }, delay).unref();
+            delay = Math.min(delay * 2, 2000);
+        }
         changed();
     }
     void connect();

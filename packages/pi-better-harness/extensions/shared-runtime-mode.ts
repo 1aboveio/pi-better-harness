@@ -94,6 +94,13 @@ export interface RuntimeModeStatusRequest {
   reply(status: RuntimeModeStatus): void;
 }
 
+export interface RuntimeProfileStatus {
+  managed: "pending" | "not-requested" | "available" | "unavailable";
+  failure?: RuntimeFailure;
+  enabled: readonly string[];
+  unavailable: readonly string[];
+}
+
 export function canFallbackToDirect(input: {
   mode: ExecutionMode;
   managedFailure: RuntimeFailure;

@@ -32,6 +32,10 @@ export const EXECUTION_POLICY_TEXT: string = [
   "A unit waiting or failing does not block other ready independent units unless the evidence shows a shared blocker. Preserve each unit's guards and rollback boundary. Before completing verification, the plan, or the goal, inspect and integrate every relevant terminal result or failure; launch is not completion.",
 ].join("\n");
 
+export const FOREGROUND_EXECUTION_POLICY_TEXT = EXECUTION_POLICY_TEXT
+  .replace(", and watch_delivery for supported merge delivery", "")
+  .replace("Workers retain their assigned validation: continue independent work, then park with wait_for_operations when the operation supports durable waits. ", "Workers retain their assigned validation. ");
+
 /**
  * True when this pi runtime renders custom prompt sections.
  *
@@ -52,9 +56,9 @@ export function supportsPromptSections(options: unknown): boolean {
  * identical text, so load order cannot duplicate or drop it, and a repeated turn
  * rewrites the same value so pi's section diff reports no change.
  */
-export function publishExecutionPolicy<T extends object>(options: T): T {
+export function publishExecutionPolicy<T extends object>(options: T, policy = EXECUTION_POLICY_TEXT): T {
   const target = options as PromptSectionTarget;
   const sections = (target.sections ??= {});
-  sections[EXECUTION_POLICY_SECTION] = EXECUTION_POLICY_TEXT;
+  sections[EXECUTION_POLICY_SECTION] = policy;
   return options;
 }

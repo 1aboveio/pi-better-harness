@@ -129,7 +129,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
   const cold = await execute(process.execPath, ["--input-type=module", "-e", coldScript], workspace, env, t.signal);
   writeFileSync(join(evidence, "cold-background-entry.log"), cold.stdout + cold.stderr);
   assert.equal(cold.code, 0, cold.stderr);
-  const first = await execute(process.execPath, [clients[0]!], workspace, env);
+  const first = await execute(process.execPath, [clients[0]!, "--start"], workspace, env);
   writeFileSync(join(evidence, "first-status.log"), first.stdout + first.stderr);
   assert.equal(first.code, 0, first.stderr);
   const status = JSON.parse(first.stdout);
@@ -165,7 +165,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
   assert.equal(observations.updated.rows[0].meta.name, "external packed writer");
   assert.notEqual(observations.updated.scopeRevision, observations.initial.scopeRevision);
   const alias = join(evidence, "alias"); symlinkSync(agentDir, alias);
-  const second = await execute(process.execPath, [clients[1]!], workspace, { ...env, PI_CODING_AGENT_DIR: alias, PI_SERVER_DIR: join(evidence, "other-transport") });
+  const second = await execute(process.execPath, [clients[1]!, "--start"], workspace, { ...env, PI_CODING_AGENT_DIR: alias, PI_SERVER_DIR: join(evidence, "other-transport") });
   assert.equal(second.code, 0, second.stderr);
   assert.equal(JSON.parse(second.stdout).instanceId, status.instanceId);
   assert.equal(JSON.parse(second.stdout).serverDir, status.serverDir);
@@ -173,7 +173,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
   writeFileSync(join(duplicate, "package.json"), JSON.stringify({ private: true, type: "module" }));
   const copy = await execute("npm", ["install", "--prefix", duplicate, "--offline", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", serverArchive, archives[0]!], duplicate, env);
   assert.equal(copy.code, 0, copy.stderr);
-  const copyStatus = await execute(process.execPath, [join(duplicate, "node_modules/pi-better-subagents/runtime-client/src/runtime/status-cli.mjs")], workspace, env);
+  const copyStatus = await execute(process.execPath, [join(duplicate, "node_modules/pi-better-subagents/runtime-client/src/runtime/status-cli.mjs"), "--start"], workspace, env);
   assert.equal(copyStatus.code, 0, copyStatus.stderr);
   assert.equal(JSON.parse(copyStatus.stdout).instanceId, status.instanceId);
   // Legacy clients may still query sessions without hello; runtime commands may not.
@@ -203,7 +203,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
     writeFileSync(`${artifactBase}.json`, JSON.stringify({ build: alternative.build, sha256: alternative.sha256 }));
     rmSync(headerPath);
     writeFileSync(archivePath, alternative.bytes);
-    const incompatible = await execute(process.execPath, [clients[0]!], workspace, { ...env, PI_SERVER_DIR: join(evidence, "incompatible-alternate") });
+    const incompatible = await execute(process.execPath, [clients[0]!, "--start"], workspace, { ...env, PI_SERVER_DIR: join(evidence, "incompatible-alternate") });
     writeFileSync(join(evidence, "incompatible-status.log"), incompatible.stdout + incompatible.stderr);
     assert.notEqual(incompatible.code, 0); assert.match(incompatible.stderr, /capability-mismatch/);
     assert.deepEqual(inspectDaemonOwner(serverDir), compatibleOwner);
@@ -302,7 +302,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
     writeFileSync(join(evidence, "background-live-owner-refusal.log"), backgroundRefusal.stdout + backgroundRefusal.stderr);
     assert.equal(backgroundRefusal.code, 0, backgroundRefusal.stderr);
     assert.deepEqual(inspectDaemonOwner(serverDir), ownerBefore);
-    const live = await execute(process.execPath, [clients[1]!], workspace, { ...env, PI_SERVER_DIR: join(evidence, "third-transport") });
+    const live = await execute(process.execPath, [clients[1]!, "--start"], workspace, { ...env, PI_SERVER_DIR: join(evidence, "third-transport") });
     assert.notEqual(live.code, 0); assert.match(live.stderr, /existing live owner/);
   } finally { releaseOwner(); }
   // Execute the packed API with fetch forbidden. Cached staging must not need it.
@@ -315,7 +315,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
   assert.notEqual(JSON.parse(offline.stdout).instanceId, status.instanceId);
   assert.equal(JSON.parse(offline.stdout).build.contentId, status.build.contentId);
   await stop();
-  const backgroundOffline = await execute(process.execPath, [clients[1]!], workspace, { ...env, PI_OFFLINE: "1" });
+  const backgroundOffline = await execute(process.execPath, [clients[1]!, "--start"], workspace, { ...env, PI_OFFLINE: "1" });
   writeFileSync(join(evidence, "background-offline-status.log"), backgroundOffline.stdout + backgroundOffline.stderr);
   assert.equal(backgroundOffline.code, 0, backgroundOffline.stderr);
   const backgroundStatus = JSON.parse(backgroundOffline.stdout);
@@ -328,7 +328,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
   if (liveOwner.status !== "live") throw new Error("missing live owner");
   process.kill(liveOwner.owner.pid, "SIGSTOP");
   try {
-    const unhealthy = await execute(process.execPath, [clients[1]!], workspace, { ...env, PI_SERVER_DIR: join(evidence, "unresponsive-alternate") });
+    const unhealthy = await execute(process.execPath, [clients[1]!, "--start"], workspace, { ...env, PI_SERVER_DIR: join(evidence, "unresponsive-alternate") });
     assert.notEqual(unhealthy.code, 0); assert.match(unhealthy.stderr, /runtime-unhealthy: no response/);
     assert.deepEqual(inspectDaemonOwner(serverDir), liveOwner);
     assert.equal(existsSync(join(evidence, "unresponsive-alternate")), false);
@@ -354,15 +354,15 @@ test("packed standalone packages use one pinned socket runtime, including cached
     "the installed artifact initializes its SDK and bundled domains without repository imports");
   chmodSync(node, 0o700); writeFileSync(node, "corrupt private executable");
   try {
-    const corruptNode = await execute(process.execPath, [clients[1]!], workspace, env);
+    const corruptNode = await execute(process.execPath, [clients[1]!, "--start"], workspace, env);
     assert.notEqual(corruptNode.code, 0); assert.match(corruptNode.stderr, /Node executable integrity mismatch/);
   } finally { writeFileSync(node, savedNode); chmodSync(node, 0o500); }
   const archive = join(release, "artifact.gz"); chmodSync(archive, 0o600); writeFileSync(archive, "corrupt");
-  const corrupt = await execute(process.execPath, [clients[0]!], workspace, env);
+  const corrupt = await execute(process.execPath, [clients[0]!, "--start"], workspace, env);
   assert.notEqual(corrupt.code, 0); assert.match(corrupt.stderr, /integrity|corrupt|artifact/i);
   assert.notEqual(inspectDaemonOwner(serverDir).status, "live");
   const uncachedTransport = realpathSync(mkdtempSync("/tmp/p752-")); socketFixtures.push(uncachedTransport);
-  const missing = await execute(process.execPath, [clients[1]!], workspace, { ...env, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: join(evidence, "uncached-agent"), PI_SERVER_DIR: uncachedTransport });
+  const missing = await execute(process.execPath, [clients[1]!, "--start"], workspace, { ...env, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: join(evidence, "uncached-agent"), PI_SERVER_DIR: uncachedTransport });
   assert.notEqual(missing.code, 0); assert.match(missing.stderr, /Offline cache miss.*connect once/);
   writeFileSync(join(evidence, "measurements.json"), JSON.stringify({ sizes, coldStartMs, nodeDownload: env.PI_TEST_NODE_ARCHIVE ? "pre-fetched official archive" : "network", status }, null, 2));
 });

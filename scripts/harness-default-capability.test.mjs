@@ -311,7 +311,9 @@ test("the bundled tarball loads the default extensions and shares one verified s
         const probe = `
           Object.defineProperty(process, "platform", { value: process.argv[1] });
           Object.defineProperty(process, "arch", { value: process.argv[3] });
-          await import(process.argv[2]);
+          const target = process.argv[2];
+          process.argv.splice(2, Infinity, "--start");
+          await import(target);
         `;
         const result = spawnSync(process.execPath, ["--input-type=module", "-e", probe, os, pathToFileURL(cli).href, arch], {
           encoding: "utf8", env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" },

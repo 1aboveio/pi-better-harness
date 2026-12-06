@@ -106,7 +106,7 @@ for (const target of harnessSettingsTargets) {
 }
 
 for (const directory of ["pi-better-subagents", "pi-better-background-tasks/src", "pi-better-harness/extensions"]) {
-  const names = ["runtime-mode", "runtime-mode-settings"];
+  const names = ["runtime-mode", "runtime-mode-settings", "runtime-profile"];
   if (directory !== "pi-better-harness/extensions") names.push("runtime-fallback-state");
   for (const name of names) {
     const source = `packages/harness-settings/${name}.ts`;

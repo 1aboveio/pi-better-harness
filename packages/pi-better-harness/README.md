@@ -275,10 +275,11 @@ saved choice, the default is **Auto**. Standalone packages read the same values
 from `piBetterHarness.runtime.executionMode`, `piBetterHarness.subagents.executionMode`
 and `piBetterHarness.backgroundTasks.executionMode` in the agent settings file.
 
-Execution modes govern new task routing. Existing work keeps its original
-owner and permissions. Sandbox activation and SSH session type have their own
-settings. Managed-only features still require the shared runtime. The operator
-controls execution mode through settings and slash commands.
+Pi chooses the execution backend at process startup. Start a new Pi process to
+apply changes from settings and slash commands. Existing work keeps its original
+owner and permissions. Supervisor and other Managed-only features require a
+verified Server. Use `/harness-doctor` to check the current startup profile.
+Sandbox activation and SSH session type have their own settings.
 
 Click **Flat / Tree** at the right of the Navigator or press **v** while it has focus to switch layouts.
 **Flat** (the default) keeps the Subagents

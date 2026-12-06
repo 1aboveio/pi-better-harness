@@ -1,0 +1,21 @@
+# Issue #1068 verification
+
+Local host was macOS ARM64 with Node 24.21.0. The package fixture used Pi 1.7.0, also selected by the Windows package check.
+
+| Check | Local result | Command or evidence |
+| --- | --- | --- |
+| Workspace typechecks | Subagents, Background Tasks, Server and Harness passed. | `npm run typecheck -w pi-better-subagents -w pi-better-background-tasks -w pi-better-server -w pi-better-harness` |
+| Packaged startup profiles | Harness package passed Direct, Auto offline cache refusal and mixed Direct/Managed refusal. The cases created 0, 1 and 1 startup workers respectively. Each recorded zero foreground Server greetings, one loopback model request for the Direct Subagent, and no managed admission or daemon owner. The Auto case rejected unsafe shared state in both task adapters. | `/tmp/pi-1068-packed-sdk.log`, [installed fixture](../scripts/fixtures/startup-runtime-profile.mjs) |
+| Pending and verified Managed profile | Fresh and restored SDK sessions both passed. Ordinary input completed while the handshake was pending. Waits and Supervisor became available after verification. No launch reached a replacement instance on the same address. | `/tmp/pi-1068-deferred.log`, [SDK test](../scripts/deferred-work-startup.test.mjs) |
+| Task ownership and diagnostics | Background frontend passed 23 tests. Supervisor/settings/selector passed 34 tests. Server Doctor, startup probe, budget and notification checks passed 32 tests and skipped 2 Windows-only cases. Installed Subagents bootstrap passed 4 tests, including a status command that left the new agent directory empty. Direct lifecycle fixture passed session replacement, stop, timeout and reload checks. | `/tmp/pi-1068-final-bg.log`, `/tmp/pi-1068-supervisor.log`, `/tmp/pi-1068-server.log`, `/tmp/pi-1068-status.log`, `/tmp/pi-1068-direct.log` |
+| Packaging and CI | Server, Subagents, Background Tasks and Harness packed successfully. `actionlint .github/workflows/ci.yml` and `git diff --check` passed. | `/tmp/pi-1068-pack.log`, [Windows job](../.github/workflows/ci.yml) |
+
+The first typecheck reported implicit `any` callback parameters, an unsupported constructor parameter property, an undeclared socket field and old test inputs. The corrected typecheck passed. An initial source fixture used the packaged wrapper paths, which require bundled `node_modules`. It passed with workspace entry points. The first package command reported `ENOENT` on its output directory and passed after the directory was created. Installation initially selected Pi 0.82.0 and npm reported a peer conflict with Subagents' `>=0.82.1` minimum. Pi 1.7.0 installed successfully. The fixture's old prompt-runner signature then produced a `customPrompt` error on Pi 1.7.0. The fixture passed after adapting to both signatures. A focused SDK run overlapped package generation and timed out waiting for the second startup handshake. The same command passed after generation completed. No later cleanup error masked these failures.
+
+## Work per task change
+
+The [publication test](../packages/pi-better-server/test/background-notification-reads.test.ts) adds one task or terminal result after subscriptions are active. At both 1 and 16 unrelated sessions it measures one inbox read, one owner notification, zero unrelated notifications, one exact operation query, one dependency query, eight changed-runner path checks and no Subagent scope lookups. The task event triggers zero startup attempts. Independent periodic legacy maintenance checked 4 registry revisions with one unrelated legacy session and 34 with sixteen. Without legacy tasks it checked 2 in both runs. The [Supervisor test](../packages/pi-better-harness/test/supervisor.test.mjs) also measured one timer, one admission, one model request and zero unrelated branch reads at both counts.
+
+## Outstanding checks
+
+The native Windows job must run the installed package matrix as an ordinary account. That verifies the synthetic NTFS cache refusal and the Windows process and IPC observations. The pre-existing full corporate-profile acceptance and an actual corporate host remain separate from the synthetic CI fixture. Linux CI and recovery from a repaired Windows cache in a new process remain unobserved locally.

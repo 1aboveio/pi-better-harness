@@ -143,6 +143,7 @@ export class WorkClient {
         });
     }
     onChange(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+    unref() { this.socket.unref?.(); }
     onCatalog(listener) { this.catalogListeners.add(listener); return () => this.catalogListeners.delete(listener); }
     notify() { for (const listener of this.listeners)
         listener(this.snapshot); }

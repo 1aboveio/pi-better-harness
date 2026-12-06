@@ -10,25 +10,31 @@ import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } fro
 import { backgroundListNeedsHistory, backgroundObservation } from './work-observation.js';
 import { supervisorConsultTool, supervisorOutcome } from './ci-observation.js';
 import type { RuntimeFailure } from './shared-runtime-mode.ts';
+import { isHostedRuntime, managedUnavailable, observedProfile, verifyRuntimeOwner } from './shared-runtime-profile.ts';
 /** Native host proof carries scope and captured policy. Watch evidence can reference the native session file. */
-export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, parameters?: unknown, signal?: AbortSignal): Promise<any> {
+export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, parameters?: unknown, signal?: AbortSignal, existingTask = false): Promise<any> {
     if (signal?.aborted)
         throw new Error('Background request cancelled before admission');
     const input = params && typeof params === 'object' ? params as Record<string, unknown> : {};
     const spawning = ['bg_task_spawn', 'bg_task_spawn_batch', 'bg_task_watch'].includes(tool)
         || tool === 'bg_task' && (input.action === 'spawn' || input.action === 'watch');
     const list = tool === 'bg_task_list' || (['bg_task', 'bg_status'].includes(tool) && input.action === 'list');
-    if (list && backgroundListNeedsHistory(input)) {
+    const root = realpathSync(getAgentDir());
+    const startup = isHostedRuntime(pi.events) ? undefined : observedProfile(root)?.snapshot();
+    if (startup && !existingTask && (startup.managed.status !== 'available' || startup.backends.backgroundTasks !== 'managed')) {
+        throw startup.managed.status === 'available' ? new Error('Background Tasks use Direct in this process.') : managedUnavailable(startup.managed);
+    }
+    if (!existingTask && list && backgroundListNeedsHistory(input)) {
         // The root history index is shared. Wait on its read plane before acquiring
         // a grant or entering the serialized tool queue, even for an all-session list.
         const snapshot = await backgroundObservation(pi, ctx, true, false, { limit: 1 }, { timeoutMs: 60000, signal });
         if (snapshot.status !== 'ready')
             throw new Error(snapshot.reason ?? `Background history is ${snapshot.status}`);
-    } else {
+    } else if (!existingTask) {
         await backgroundObservation(pi, ctx);
     }
     signal?.throwIfAborted();
-    const root = realpathSync(getAgentDir()), registration = JSON.parse(readFileSync(join(root, 'server-registration-v1.json'), 'utf8'));
+    const registration = JSON.parse(readFileSync(join(root, 'server-registration-v1.json'), 'utf8'));
     if (registration.version !== 1 || registration.agentDir !== root)
         throw new Error('Invalid runtime registration');
     const module = new URL('./shared-work-client.mjs', import.meta.url).href;
@@ -38,7 +44,7 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || !isPrivateRuntimePath(directory, stat))
         throw new Error('Unsafe Background admission directory');
-    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ['runtime-background-execution-v1'], { signal });
+    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ['runtime-background-execution-v1'], { signal, timeoutMs: 2500 });
     const id = randomUUID(), secret = randomBytes(32).toString('hex'), path = join(directory, `${id}.json`);
     let off: unknown;
     let requestError: unknown;
@@ -46,6 +52,7 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     signal?.addEventListener('abort', abort, { once: true });
     try {
         const hello = await client.ready;
+        verifyRuntimeOwner(!existingTask && startup?.managed.status === 'available' ? startup.managed.owner : undefined, registration.serverDir, hello.instanceId);
         const policy = currentForegroundSandboxPolicy(pi);
         const branch = ctx.sessionManager.getBranch();
         const branchIds = branch.map(entry => entry.id).filter((value): value is string => typeof value === 'string');

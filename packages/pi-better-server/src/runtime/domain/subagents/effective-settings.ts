@@ -180,17 +180,17 @@ export interface BeforeAgentStartEvent {
  * deliver nothing on a host this package still declares support for. There the
  * guidance is appended as text, which is what those hosts did before sections.
  */
-export function deliverSubagentPrompt(event: BeforeAgentStartEvent, settings: EffectiveSubagentSettings): { systemPrompt: string } | undefined {
+export function deliverSubagentPrompt(event: BeforeAgentStartEvent, settings: EffectiveSubagentSettings, executionPolicy = EXECUTION_POLICY_TEXT): { systemPrompt: string } | undefined {
     if (!supportsPromptSections(event.systemPromptOptions)) {
         // Both packages carry this policy, so appending blindly would print it
         // once per publisher; keep the text path idempotent as it used to be.
-        const policy = event.systemPrompt.includes(EXECUTION_POLICY_TEXT) ? "" : `${EXECUTION_POLICY_TEXT}\n\n`;
+        const policy = event.systemPrompt.includes(executionPolicy) ? "" : `${executionPolicy}\n\n`;
         const block = `${SUBAGENT_DELEGATION_NOTE}\n\n${formatSubagentSettings(settings)}`;
         const guidance = event.systemPrompt.includes(block) ? "" : block;
         return { systemPrompt: `${event.systemPrompt}\n\n${policy}${guidance}` };
     }
     const options = event.systemPromptOptions as PromptSectionTarget;
-    publishExecutionPolicy(options);
+    publishExecutionPolicy(options, executionPolicy);
     publishSubagentSettings(options, settings);
     return undefined;
 }

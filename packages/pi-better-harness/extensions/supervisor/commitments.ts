@@ -40,6 +40,10 @@ function describe(c: Commitment) {
   return [`${c.id} · ${c.status}: ${c.action}`, `Verify: ${c.verification}`, c.observed, c.evidence && `Tool result: ${c.evidence}`,
     `Next: ${nextStep[c.status]}`, c.reminder && `Reminder: ${new Date(c.reminder).toISOString()}`].filter(Boolean).join("\n");
 }
+export function commitmentHistory(ctx: ExtensionContext) {
+  return [...records(ctx.sessionManager.getBranch()).values()].map(describe).join("\n\n") || "No recorded recovery commitments.";
+}
+
 export function registerCommitments(pi: ExtensionAPI, onFailure: (
   ctx: ExtensionContext, observation: string, failure: FailureReview
 ) => void) {
@@ -87,7 +91,8 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
     timer.unref();
   }
   pi.on("session_shutdown", () => { generation++; clear(); });
-  pi.on("session_start", (_e, ctx) => { generation++; schedule(ctx); });
+  const restore = (ctx: ExtensionContext) => { generation++; schedule(ctx); };
+  pi.on("session_start", (_e, ctx) => restore(ctx));
   pi.on("session_tree", (_e, ctx) => { generation++; schedule(ctx); });
   pi.on("agent_start", (_e, ctx) => schedule(ctx));
   pi.registerCommand("supervisor-followup", {
@@ -95,7 +100,7 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
     handler: async (args, ctx) => {
       if (!enabled()) return ctx.ui.notify("Commitment follow-up is disabled.", "info");
       const items = records(ctx.sessionManager.getBranch());
-      if (!args.trim()) return ctx.ui.notify([...items.values()].map(describe).join("\n\n") || "No recorded recovery commitments.", "info");
+      if (!args.trim()) return ctx.ui.notify(commitmentHistory(ctx), "info");
       const match = /^remind\s+(\S+)\s+(\d+)$/.exec(args.trim());
       const c = match && items.get(match[1]!);
       const minutes = match && Number(match[2]);
@@ -161,4 +166,5 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
       return reply(describe(next));
     },
   });
+  return restore;
 }

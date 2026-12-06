@@ -14,17 +14,17 @@ In the bundled Harness, open `/harness-settings` and choose **Runtime → Backgr
 
 - **Managed** supervises work through Pi Better Server. It supports recovery across foreground restarts, durable waits, `watch_delivery`, and assignment continuation.
 - **Direct** runs ordinary spawns, batches, and watches asynchronously in the live foreground. Keep Pi open for callbacks and inspect the terminal status or log. Reload, session replacement, and graceful quit attempt to clean up owned work and release foreground evidence. Unverified cleanup is reported with its available evidence path. A forced exit can lose evidence or leave work running.
-- **Auto** prefers Managed for each new launch. Local tasks can use Direct after a recognized infrastructure failure with evidence of non-admission and successful Direct launch checks. A policy refusal, cancellation, an uncertain receipt, or partial admission rules out fallback. Use the original task ID to inspect or stop work after a mode change. The receipt identifies the backend, the original owner and the applicable capabilities.
+- **Auto** prefers Managed at process startup. Local tasks can use Direct after a classified infrastructure failure and successful shared-state and Direct launch checks. A policy refusal, cancellation, an uncertain receipt, or partial admission rules out fallback. Start a new Pi process to apply mode changes. Use the original task ID for inspection or cancellation. The receipt identifies the backend, owner and capabilities.
 
 Sandbox permissions apply in both backends. A structured SSH task can keep its own remote tmux session. The SSH option `remote.session=direct` selects a weaker-stop remote adapter independently of the Background Tasks execution mode.
 
 ## Runtime Status
 
-Run `pi-background-runtime-status` to ensure the manifest-pinned local server and
+Run `pi-background-runtime-status` to inspect the manifest-pinned local server and
 print its canonical agent root, build, Node version, instance and capabilities as JSON.
 This command does not create a hosted Pi session or require Harness.
 The package pins its `pi-better-server` dependency and verifies the shared runtime archive against its own manifest.
-The first use installs a verified private Node 24 and locked server dependencies.
+Add `--start` to explicitly start it. A cold start installs a verified private Node 24 and locked server dependencies.
 Set `PI_OFFLINE=1` to require the cached runtime without downloads.
 `PI_CODING_AGENT_DIR` selects the agent root; `PI_SERVER_DIR` selects the initial
 transport directory. Later calls for the same canonical root reuse the registered

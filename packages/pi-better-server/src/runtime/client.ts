@@ -15,6 +15,7 @@ import { decodeServerArtifact, readPackagedServerArchive } from "../startup/arti
 import type { RuntimePlatform, ServerArtifact } from "../startup/managed-types.ts";
 import { runtimeRoot } from "./root.ts";
 import { socketPathFor } from "./socket.ts";
+import { connectWorkClient } from "./work-client.mjs";
 export { WorkClient } from "./work-client.mjs";
 
 // End-to-end release support. Building an artifact for a new target does not enable it here.
@@ -60,13 +61,14 @@ function reportWindowsRuntimeRoot(root: string, preferred?: string) {
     : `Pi: Using runtime cache ${root}\n`);
 }
 
-type Startup = { worker: Worker; waiters: number; unavailable?: { phase: UnavailablePhase; error: Error } };
+type RuntimeOwner = { agentDir: string; serverDir: string; instanceId: string };
+type Startup = { worker: Worker; waiters: number; owner?: RuntimeOwner; unavailable?: { phase: UnavailablePhase; error: Error } };
 const startupKey = Symbol.for("pi-better-runtime.foreground-starts.v1");
 const starts = (globalThis as typeof globalThis & { [startupKey]?: Map<string, Startup> })[startupKey] ??= new Map<string, Startup>();
 
 /** Both standalone packages can join the same cold start without staging an archive on Pi's event loop. */
-export async function ensureRuntimeInBackground({ agentDir, serverDir = process.env.PI_SERVER_DIR, timeoutMs, signal }:
-  Pick<RuntimeOptions, "agentDir" | "serverDir" | "timeoutMs" | "signal">): Promise<void> {
+export async function ensureRuntimeInBackground({ agentDir, serverDir = process.env.PI_SERVER_DIR, timeoutMs, signal, retain }:
+  Pick<RuntimeOptions, "agentDir" | "serverDir" | "timeoutMs" | "signal"> & { retain?: boolean }): Promise<RuntimeOwner> {
   signal?.throwIfAborted();
   const platform = supportedPlatform();
   if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000))
@@ -84,6 +86,7 @@ export async function ensureRuntimeInBackground({ agentDir, serverDir = process.
   let start = starts.get(key);
   if (!start) {
     const worker = new Worker(new URL("./startup-worker.mjs", import.meta.url), {
+      name: "pi-managed-startup",
       // Windows workers have case-sensitive environment copies. Git Bash can
       // supply SYSTEMROOT while the native DLL and tar loaders use SystemRoot.
       ...(windowsEnv ? { env: { ...process.env, ...windowsEnv } } : {}),
@@ -93,7 +96,10 @@ export async function ensureRuntimeInBackground({ agentDir, serverDir = process.
     // All waiters can abort before the worker reports a staging error.
     worker.on("error", () => {});
     const pending: Startup = { worker, waiters: 0 };
-    worker.once("message", unavailable => { pending.unavailable = unavailable; });
+    worker.once("message", message => {
+      if (message.owner) pending.owner = message.owner;
+      else pending.unavailable = message;
+    });
     start = pending;
     starts.set(key, start);
   }
@@ -103,6 +109,19 @@ export async function ensureRuntimeInBackground({ agentDir, serverDir = process.
     if (start.unavailable) throw new RuntimeStartupUnavailable(start.unavailable.phase, start.unavailable.error.message,
       { cause: start.unavailable.error });
     if (code !== 0) throw new Error(`runtime-unavailable: startup worker exited with code ${code}`);
+    const owner = start.owner;
+    if (!owner) throw new Error("runtime-unavailable: startup returned no verified owner");
+    if (retain) {
+      const client = await connectWorkClient(socketPathFor(owner.serverDir), owner.agentDir, [], { timeoutMs: 2500, signal: deadline });
+      if ((await client.ready).instanceId !== owner.instanceId) {
+        client.close();
+        throw new Error("runtime-unavailable: owner changed during startup");
+      }
+      // Preserve the verified owner across idle sessions and /reload without
+      // keeping Pi alive. This connection carries no task subscription.
+      client.unref();
+    }
+    return owner;
   } finally {
     if (--start.waiters === 0) {
       starts.delete(key);

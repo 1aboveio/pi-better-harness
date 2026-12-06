@@ -15,7 +15,7 @@ import { inspectDaemonOwner, ownerIdentityVerified } from "../daemon-owner.ts";
 import { socketPathFor } from "./socket.ts";
 import type { RuntimePlatform, ServerBuild } from "../startup/managed-types.ts";
 import { observeWindowsPolicy, probePrivateStorage, probeProcess, type ExecutePolicyCommand } from "./doctor-probe.ts";
-import { readRuntimeModeSnapshot, type RuntimeFailure, type RuntimeModeStatus } from "./domain/subagents/shared-runtime-mode.ts";
+import { readRuntimeModeSnapshot, type RuntimeFailure, type RuntimeModeStatus, type RuntimeProfileStatus } from "./domain/subagents/shared-runtime-mode.ts";
 import { windowsPiLauncher } from "./domain/subagents/spawn.ts";
 
 type Status = "pass" | "fail" | "warn" | "unknown" | "not-tested";
@@ -23,7 +23,7 @@ type Evidence = Record<string, string | number | boolean | null | readonly strin
 type Check = { id: string; stage: string; status: Status; severity: "info" | "warning" | "error";
   confidence: "observed" | "inferred" | "unavailable" | "not-probed"; reason: string; detail: string; evidence: Evidence; remedy?: string };
 type Options = { harnessManifest: string; agentDir?: string; piManifest?: string; piModule?: string; probe?: boolean; signal?: AbortSignal;
-  runtimeModes?: readonly RuntimeModeStatus[] };
+  runtimeModes?: readonly RuntimeModeStatus[]; runtimeProfile?: RuntimeProfileStatus };
 type Operations = { executePolicyCommand?: ExecutePolicyCommand; runProbeProcess?: typeof probeProcess };
 const windows = process.platform === "win32";
 const mib = 1024 * 1024;
@@ -55,7 +55,7 @@ function launchEvidence(failure: RuntimeFailure): Evidence {
   if (["infrastructure-unavailable", "policy-refused", "unsafe-trust-boundary", "cancelled", "unsupported-capability", "outcome-unknown"].includes(failure.reason)) {
     evidence.failureReason = failure.reason;
   }
-  if (["runtime-cache-root", "runtime-cache-miss", "shared-runtime-state", "launch-receipt"].includes(failure.stage)) evidence.failureStage = failure.stage;
+  if (["runtime-cache-root", "runtime-cache-miss", "runtime-platform", "runtime-installation", "runtime-startup", "runtime-settings", "shared-runtime-state", "launch-receipt"].includes(failure.stage)) evidence.failureStage = failure.stage;
   if (["not-submitted", "confirmed-not-admitted", "unknown", "partial", "admitted"].includes(failure.admission)) evidence.admission = failure.admission;
   return evidence;
 }
@@ -306,6 +306,14 @@ export async function collectDoctorReport(options: Options, operations: Operatio
       return readJson(path);
     });
   } catch { /* An unreadable settings document cannot establish the saved modes. */ }
+  const processProfile = options.runtimeProfile;
+  if (processProfile) {
+    add("execution.profile", "managed", processProfile.managed === "unavailable" ? "warn" : processProfile.managed === "pending" ? "unknown" : "pass",
+      processProfile.managed, "Startup capabilities for this Pi process. New execution settings take effect in a new process.", {
+        enabled: processProfile.enabled, unavailable: processProfile.unavailable,
+        ...(processProfile.failure && launchEvidence(processProfile.failure)),
+      });
+  }
   for (const [component, label, suffix] of [["subagents", "Subagents", ""], ["backgroundTasks", "Background Tasks", ".background-tasks"]] as const) {
     const selection = modes?.[component];
     if (selection) {
@@ -319,6 +327,13 @@ export async function collectDoctorReport(options: Options, operations: Operatio
       add(`direct.mode${suffix}`, "direct", "unknown", "settings-unverified", `Could not read the saved ${label} execution mode.`);
     }
     const observed = options.runtimeModes?.find(status => status.version === 1 && status.component === component);
+    if (observed) {
+      const restartRequired = selection ? selection.requestedMode !== observed.requestedMode || selection.effectiveMode !== observed.effectiveMode || selection.source !== observed.source : null;
+      add(`execution.process${suffix}`, "direct", "pass", "process-mode", `${label} process mode.`, {
+        requestedMode: observed.requestedMode, effectiveMode: observed.effectiveMode, source: observed.source,
+        backend: observed.backend ?? null, restartRequired,
+      });
+    }
     for (const backend of ["managed", "direct"] as const) {
       const info = observed?.backends?.[backend];
       const availability = info?.availability;
@@ -326,14 +341,14 @@ export async function collectDoctorReport(options: Options, operations: Operatio
       if (availability?.status === "unavailable") {
         add(id, backend, "warn", "backend-unavailable", `${label} observed a backend failure.`, launchEvidence(availability.failure));
       } else if (availability?.status === "available") {
-        add(id, backend, "pass", "backend-observed", `${label} observed a backend launch.`);
+        add(id, backend, "pass", "backend-observed", `${label} verified backend availability.`);
       } else {
         add(id, backend, "not-tested", "no-backend-observation", `${label} has no observation for this backend.`,
           typeof info?.supported === "boolean" ? { supported: info.supported } : {});
       }
     }
     if (observed?.backend === "direct" && observed.fallback) {
-      add(`auto.fallback${suffix}`, "direct", "pass", "fallback-observed", `${label} observed an Auto fallback to Direct.`,
+      add(`auto.fallback${suffix}`, "direct", "pass", "fallback-observed", `${label} selected Direct after a classified startup failure.`,
         { backend: "direct", ...launchEvidence(observed.fallback) });
     } else {
       add(`auto.fallback${suffix}`, "direct", "unknown", "no-launch-receipt",

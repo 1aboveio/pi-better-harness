@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -10,6 +10,7 @@ import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@ear
 import background from "../packages/pi-better-background-tasks/src/index.ts";
 import goal from "../packages/pi-better-goal/src/index.ts";
 import subagents from "../packages/pi-better-subagents/index.ts";
+import supervisor from "../packages/pi-better-harness/extensions/supervisor/index.ts";
 
 for (const resumed of [false, true]) {
   test(`ordinary Pi input with a stalled runtime handshake in a ${resumed ? "restored" : "fresh"} session`, { timeout: 15000 }, async t => {
@@ -20,6 +21,8 @@ for (const resumed of [false, true]) {
     const requests = [];
     const subscriptions = [];
     const handshake = Promise.withResolvers();
+    const { build } = JSON.parse(readFileSync(new URL(`../packages/pi-better-subagents/runtime-client/artifacts/${process.platform}-${process.arch}.json`, import.meta.url)));
+    const owner = { agentDir: root, serverDir: root, instanceId: "fixture" };
     const snapshot = { status: "ready", instanceId: "fixture", scopeRevision: "1", seq: 1, rows: [], totalMatching: 0 };
     const server = createServer(socket => {
       sockets.add(socket);
@@ -30,7 +33,8 @@ for (const resumed of [false, true]) {
         requests.push(request.type);
         if (request.type === "hello") await handshake.promise;
         if (request.type === "runtime_subscribe") subscriptions.push(request.scope);
-        const data = request.type === "hello" ? { instanceId: "fixture", capabilities: request.requiredCapabilities } :
+        const data = request.type === "hello" ? { ...owner, build, nodeVersion: build.nodeVersion, protocolVersion: 1, capabilities: request.requiredCapabilities } :
+          request.type === "runtime_get_status" ? owner :
           request.type === "runtime_background_tool" ? { tasks: [], legacyRows: [], deliveries: [] } : snapshot;
         if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, success: true, data }) + "\n");
       });
@@ -51,6 +55,9 @@ for (const resumed of [false, true]) {
     server.listen(join(root, "pi-server.sock"));
     await once(server, "listening");
     writeFileSync(join(root, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: root, serverDir: root }));
+    writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: {
+      supervisorMode: { enabled: true, scenarios: ["commitment-followup"] },
+    } }));
     const sessions = join(root, "sessions");
     mkdirSync(sessions);
     let manager = SessionManager.create(root, sessions);
@@ -80,7 +87,7 @@ for (const resumed of [false, true]) {
     const resourceLoader = new DefaultResourceLoader({
       cwd: root, agentDir: root, settingsManager, noExtensions: true, noSkills: true,
       noContextFiles: true, noPromptTemplates: true, noThemes: true,
-      extensionFactories: [subagents, background, goal, pi => pi.registerProvider("startup-test", provider)],
+      extensionFactories: [subagents, background, goal, supervisor, pi => pi.registerProvider("startup-test", provider)],
     });
     await resourceLoader.reload();
     assert.deepEqual(resourceLoader.getExtensions().errors, []);
@@ -94,27 +101,36 @@ for (const resumed of [false, true]) {
       assert.ok(session.getActiveToolNames().includes(name));
       assert.ok(session.getToolDefinition(name).parameters.properties.limit);
     }
+    assert.ok(!session.getActiveToolNames().includes("wait_for_operations"), "Managed waits must remain hidden during startup");
+    assert.ok(!session.getActiveToolNames().includes("supervisor_followup"));
+    handshake.resolve();
+    await t.waitFor(() => assert.ok(session.getActiveToolNames().includes("wait_for_operations")));
+    await t.waitFor(() => assert.ok(session.getActiveToolNames().includes("supervisor_followup")));
+    assert.equal(requests.filter(type => type === "runtime_get_status").length, 1);
     if (resumed) {
-      await t.waitFor(() => assert.ok(requests.includes("hello")));
-      handshake.resolve();
       await t.waitFor(() => assert.ok(subscriptions.some(scope => scope.background) && subscriptions.some(scope => !scope.background)));
       assert.ok(subscriptions.every(scope => scope.sessionId === manager.getSessionId()));
     } else {
-      await t.waitFor(() => assert.deepEqual(requests, ["hello"]));
-      assert.deepEqual(subscriptions, [], "an idle session warms the transport without subscribing");
+      // Goal may request scoped activity during the completed ordinary turn.
+      assert.ok(subscriptions.every(scope => scope.sessionId === manager.getSessionId()));
       const ctx = session.extensionRunner.createContext();
       const list = session.getToolDefinition("subagent_list");
       const results = Promise.all(["a", "b"].map(key => list.execute(key, { limit: 1 }, undefined, undefined, ctx)));
-      await t.waitFor(() => assert.ok(requests.includes("hello")));
-      handshake.resolve();
       for (const result of await results) assert.ok(!result.isError);
-      assert.deepEqual(requests.filter(type => type === "hello"), ["hello"]);
-      assert.equal(subscriptions.length, 1);
-      assert.equal(subscriptions[0].sessionId, manager.getSessionId());
+      assert.equal(requests.filter(type => type === "runtime_get_status").length, 1);
+      assert.ok(subscriptions.some(scope => !scope.background && scope.sessionId === manager.getSessionId()));
       const inspect = session.getToolDefinition("get_background_activity");
       const activity = await inspect.execute("inspect-work", {}, undefined, undefined, ctx);
       assert.equal(activity.details.coverage, "verified");
       assert.ok(subscriptions.some(scope => scope.background));
     }
+    owner.instanceId = "another-owner";
+    for (const socket of sockets) socket.destroy();
+    const ctx = session.extensionRunner.createContext();
+    const spawn = session.getToolDefinition("bg_task_spawn");
+    const before = requests.filter(type => type === "runtime_background_tool").length;
+    await assert.rejects(spawn.execute("no-replacement", { command: "must not launch" }, undefined, undefined, ctx), /Managed runtime owner changed/);
+    assert.equal(requests.filter(type => type === "runtime_background_tool").length, before);
+    assert.equal(requests.filter(type => type === "runtime_get_status").length, 1);
   });
 }

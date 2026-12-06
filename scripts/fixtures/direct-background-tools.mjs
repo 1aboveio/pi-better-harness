@@ -1,13 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
-import { Script } from "node:vm";
 
 // macOS's default temp path leaves little room for agent/server/pi-server.sock.
 const root = mkdtempSync(join(tmpdir(), "bg-"));
@@ -18,7 +14,6 @@ process.env.PI_BETTER_CALLBACK_BATCH_MS = "50";
 process.env.PI_OFFLINE = "1";
 delete process.env.PI_SERVER_DIR;
 const settings = join(agentDir, "settings.json");
-const autoCache = process.env.PI_TEST_BACKGROUND_AUTO_CACHE;
 const combined = process.argv.includes("--combined");
 const extensions = process.argv.slice(2).filter(arg => arg !== "--combined").map(path => resolve(path));
 assert.ok(extensions.length && extensions.every(existsSync), "Pass the installed Background Tasks and optional Subagents entrypoints");
@@ -34,18 +29,13 @@ const mode = (executionMode, subagentOverride = subagents) => {
 mode("inherit");
 if (combined) {
   process.env.PATH = [resolve("node_modules/.bin"), process.env.PATH].join(delimiter);
-  if (process.platform === "win32" && !autoCache) process.env.PI_SERVER_RUNTIME_ROOT = join(root, "offline-cache");
   const { continuationModels, startContinuationModel } = await import("./packages/pi-better-server/test/support/subagent-offline-model.ts");
   model = await startContinuationModel(root, prompt => modelRequests.set(prompt, (modelRequests.get(prompt) ?? 0) + 1));
   writeFileSync(join(agentDir, "models.json"), JSON.stringify(continuationModels(model.baseUrl)));
 }
 
 const { createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices, SessionManager } = await import("@earendil-works/pi-coding-agent");
-const runtimeIdleMs = 2000;
-// The recovered runtime has no hosted sessions, so daemonIdleMs does not govern its exit.
-if (autoCache) process.env.PI_SERVER_RUNTIME_IDLE_MS = String(runtimeIdleMs);
 let runtime;
-let managedOwners;
 let testFailed = false;
 const text = result => result.content.map(part => part.text).join("\n");
 async function eventually(check, describe = () => "Timed out waiting for Direct task evidence") {
@@ -57,69 +47,6 @@ async function eventually(check, describe = () => "Timed out waiting for Direct 
 }
 const spec = code => ({ shell: false, argv: [process.execPath, "-e", code] });
 const probe = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code === "ESRCH") return false; throw error; } };
-
-async function inspectManagedRuntime() {
-  const background = dirname(createRequire(extensions[0]).resolve("pi-better-background-tasks/package.json"));
-  const clientRoot = join(background, "runtime-client");
-  const { inspectDaemonOwner, ownerIdentityVerified, ownerIsAlive, sameOwner } =
-    await import(pathToFileURL(join(clientRoot, "src/daemon-owner.mjs")));
-  const canonicalAgent = realpathSync(agentDir);
-  const serverDir = join(canonicalAgent, "server");
-  const inspect = () => [inspectDaemonOwner(serverDir), inspectDaemonOwner(serverDir, "guardian-owner")];
-  const exited = owner => {
-    if (!owner || !ownerIsAlive(owner)) return true;
-    // macOS may retain an exited, unreaped child that still answers signal 0.
-    if (process.platform !== "darwin") return false;
-    try {
-      return /^Z/.test(execFileSync("/bin/ps", ["-o", "state=", "-p", String(owner.pid)], { encoding: "utf8", timeout: 1000 }).trim());
-    } catch { return !ownerIsAlive(owner); }
-  };
-  return {
-    async attest() {
-      const { runtimeStatus } = await import(pathToFileURL(join(clientRoot, "src/runtime/client.mjs")));
-      const { socketPathFor } = await import(pathToFileURL(join(clientRoot, "src/runtime/socket.mjs")));
-      const registration = JSON.parse(readFileSync(join(canonicalAgent, "server-registration-v1.json"), "utf8"));
-      assert.equal(registration.agentDir, canonicalAgent);
-      assert.equal(registration.serverDir, serverDir);
-      const artifact = JSON.parse(readFileSync(join(clientRoot, `artifacts/${process.platform}-${process.arch}.json`), "utf8"));
-      const status = await runtimeStatus(socketPathFor(serverDir), canonicalAgent, artifact);
-      const owners = inspect().map(record => {
-        assert.equal(record.status, "live");
-        assert.ok(ownerIdentityVerified(record.owner));
-        return record.owner;
-      });
-      assert.equal(status.instanceId, owners[0].token);
-      assert.equal(status.hostedSessions, 0);
-      assert.equal(status.lifecycle.runtimeIdleMs, runtimeIdleMs);
-      console.log(`Recovered the fixture runtime (daemon ${owners[0].pid}, guardian ${owners[1].pid}, ${status.hostedSessions} hosted sessions, runtime idle ${runtimeIdleMs} ms)`);
-      return owners;
-    },
-    async waitForExit(owners) {
-      let records = inspect();
-      const observed = owners ?? records.map(record => record.owner);
-      const started = performance.now();
-      await eventually(() => {
-        records = inspect();
-        for (const [index, record] of records.entries()) {
-          if (record.status === "live" && observed[index]) {
-            assert.ok(sameOwner(record.owner, observed[index]), "Fixture runtime owner changed during cleanup");
-          }
-        }
-        return records.every(record => record.status === "missing") && observed.every(exited);
-      }, () => `Fixture runtime did not release both owners: ${JSON.stringify(records)} (observed ${JSON.stringify(observed)})`);
-      if (owners) {
-        const checkpoint = JSON.parse(readFileSync(join(serverDir, "clean-stop.json"), "utf8"));
-        assert.equal(checkpoint.token, owners[0].token);
-        assert.equal(checkpoint.pid, owners[0].pid);
-        assert.equal(checkpoint.reason, "clean-stop");
-        assert.equal(checkpoint.idleEvidence.lifecycle.runtimeIdleMs, runtimeIdleMs);
-        console.log(`Fixture Managed daemon and guardian exited after clean idle shutdown (${Math.round(performance.now() - started)} ms after foreground disposal)`);
-      }
-    },
-  };
-}
-
-let managedRuntime;
 
 try {
   runtime = await createAgentSessionRuntime(async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
@@ -187,8 +114,7 @@ try {
   assertDirect(watch);
   assert.match(text(await call("bg_task_log", { id: watch.details.id })), /direct-watch-output/);
   assert.match(text(await call("bg_task_list", {})), new RegExp(watch.details.id));
-  await assert.rejects(() => call("wait_for_operations", { task_ids: [watch.details.id], continuation_note: "wait" }), /live-session callbacks/);
-  await assert.rejects(() => call("watch_delivery", {}), /require Managed/);
+  assert.ok(!runtime.session.getActiveToolNames().some(name => name === "wait_for_operations" || name === "watch_delivery"));
 
   const longRunning = async (name, timeout_seconds, callback = false) => {
     const pidFile = join(root, `${name}.pid`);
@@ -261,85 +187,6 @@ try {
   assert.ok(!existsSync(join(agentDir, "background-tool-admission")), "Direct used Managed admission");
   assert.ok(!existsSync(join(agentDir, "subagent-launch-admission")), "Direct Subagents used Managed admission");
   if (combined) console.log("Global Direct ran both installed components with real processes and no Managed startup");
-  if (combined && !autoCache) {
-    const marker = join(root, "portable-auto-launches.txt");
-    const once = spec(`require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'ran\\n')`);
-    new Script(once.argv[2], { filename: "Offline fallback fixture child" });
-    mode("managed", "auto");
-    assertMode((await call("subagent_settings", {})).details.runtimeMode, "auto", "auto", "component");
-    await assert.rejects(() => call("bg_task_spawn", once), /Offline cache miss/);
-    assert.ok(!existsSync(marker));
-    mode("auto");
-    const fellBack = await call("bg_task_spawn", { ...once, callback: false });
-    assertDirect(fellBack);
-    assertMode(fellBack.details.runtimeMode, "auto", "auto", "component");
-    assert.match(fellBack.details.fallback?.message, /Offline cache miss/);
-    assert.equal(fellBack.details.fallback.stage, "runtime-cache-miss");
-    assert.equal(fellBack.details.fallback.admission, "not-submitted");
-    await eventually(async () => text(await call("bg_task_status", { id: fellBack.details.id })).includes("succeeded"));
-    assert.equal(readFileSync(marker, "utf8"), "ran\n");
-    const worker = await runSubagent("Auto fallback offline worker");
-    assertMode(worker.runtimeMode, "auto", "auto", "component");
-    assert.equal(worker.fallback?.stage, "runtime-cache-miss");
-    assert.equal(worker.fallback?.admission, "not-submitted");
-    mode("inherit", "inherit");
-    const retained = await call("bg_task_status", { id: fellBack.details.id });
-    assertMode(retained.details.runtimeMode, "auto", "auto", "component");
-    assert.deepEqual(retained.details.fallback, fellBack.details.fallback);
-    console.log("Both explicit Auto overrides won over global Direct and real cold-cache fallback executed once per request");
-  }
-  if (autoCache) {
-    assert.equal(process.platform, "win32");
-    managedRuntime = await inspectManagedRuntime();
-    // Add an unrelated Users ACE to dedicated fixture cache roots. The
-    // runtime's native ACL validator must refuse all of these locations.
-    const local = join(root, "restricted-local"), legacy = join(agentDir, "managed-runtime");
-    for (const path of [legacy, join(local, "PiBetter", "managed-runtime"), join(local, "Programs", "PiBetter", "managed-runtime")]) {
-      mkdirSync(path, { recursive: true });
-      execFileSync("icacls.exe", [path, "/grant", "*S-1-5-32-545:(OI)(CI)RX"], { windowsHide: true });
-    }
-    const originalLocal = process.env.LOCALAPPDATA;
-    process.env.LOCALAPPDATA = local;
-    process.env.PI_SERVER_RUNTIME_ROOT = legacy;
-    const marker = join(root, "auto-launches.txt");
-    const once = spec(`require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'ran\\n'); console.log('auto-output')`);
-    new Script(once.argv[2], { filename: "Auto fallback fixture child" });
-    mode("managed");
-    await assert.rejects(() => call("bg_task_spawn", once), /no usable Windows runtime root/);
-    assert.ok(!existsSync(marker));
-    mode("auto");
-    const cancelled = AbortSignal.abort();
-    await assert.rejects(() => call("bg_task_spawn", once, cancelled), /cancel|abort/i);
-    const fallback = await call("bg_task_spawn", { ...once, callback: false });
-    assertDirect(fallback);
-    assert.match(fallback.details.fallbackReason, /no usable Windows runtime root/);
-    assert.equal(fallback.details.fallback.stage, "runtime-cache-root");
-    assert.equal(fallback.details.fallback.admission, "not-submitted");
-    await eventually(async () => text(await call("bg_task_status", { id: fallback.details.id })).includes("succeeded"));
-    assert.equal(readFileSync(marker, "utf8"), "ran\n");
-    const watched = await call("bg_task_watch", { ...once, callback: false, success_when: { type: "exit_code", equals: 0 } });
-    assertDirect(watched);
-    assert.deepEqual(watched.details.fallback, fallback.details.fallback);
-    await eventually(async () => text(await call("bg_task_status", { id: watched.details.id })).includes("succeeded"));
-    assert.equal(readFileSync(marker, "utf8"), "ran\nran\n");
-    process.env.LOCALAPPDATA = originalLocal;
-    process.env.PI_SERVER_RUNTIME_ROOT = autoCache;
-    const recovered = await call("bg_task_spawn", { ...once, callback: false });
-    assert.equal(recovered.details.executionMode, "managed", text(recovered));
-    managedOwners = await managedRuntime.attest();
-    await eventually(async () => text(await call("bg_task_log", { id: recovered.details.id })).includes("auto-output"));
-    assert.equal(readFileSync(marker, "utf8"), "ran\nran\nran\n");
-    assertDirect(await call("bg_task_status", { id: fallback.details.id }));
-    const managed = await call("bg_task_spawn", { ...spec('console.log("managed-retention"); setInterval(() => {}, 1000);'), callback: false });
-    assert.equal(managed.details.executionMode, "managed");
-    mode("inherit");
-    await eventually(async () => text(await call("bg_task_log", { id: managed.details.id })).includes("managed-retention"));
-    const stoppedManaged = await call("bg_task_stop", { id: managed.details.id });
-    assert.equal(stoppedManaged.details.executionMode, "managed");
-    await eventually(async () => /cancelled/.test(text(await call("bg_task_status", { id: managed.details.id }))));
-    console.log("Synthetic Windows runtime ACL refusal and exactly-once Auto spawn/watch passed; later launch used Managed");
-    mode("direct");
-  }
   const shutdown = await longRunning("shutdown", 20);
   await runtime.session.reload();
   await eventually(() => shutdown.pids.every(pid => !probe(pid)));
@@ -351,7 +198,6 @@ try {
   try {
     try { await runtime?.dispose(); }
     finally { await model?.close(); }
-    await managedRuntime?.waitForExit(managedOwners);
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   } catch (error) {
     console.error(`Direct Background fixture cleanup failed at ${root}`, error);

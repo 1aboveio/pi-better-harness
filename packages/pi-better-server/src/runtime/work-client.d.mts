@@ -12,6 +12,7 @@ export class WorkClient {
   get(scope: WorkScope): Promise<WorkSnapshot>;
   onChange(listener: (snapshot: WorkSnapshot) => void): () => void;
   onCatalog(listener: (snapshot: any) => void): () => void;
+  unref(): void;
   close(): void;
 }
 
