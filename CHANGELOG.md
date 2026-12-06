@@ -4,6 +4,42 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.69.1] - 2026-12-06
+
+### Changed
+
+- Harness now chooses each task component's runtime mode once per Pi process. Restart Pi after changing modes.
+
+### Fixed
+
+- Clearing a Background callback leaves unrelated history pages idle. Opening a project through a symlink now shows failure changes only for tasks visible in that history.
+- An active Goal resumes its pending continuation when the host becomes available again.
+
+## [pi-better-server@0.12.1] - 2026-12-06
+
+### Fixed
+
+- Keep Background callback updates scoped to their parent. Count legacy and durable history revisions according to the workspace used by the query.
+- Bound refresh work during Managed launches and report where a snapshot request reached its deadline.
+
+## [pi-better-subagents@0.43.1] - 2026-12-06
+
+### Changed
+
+- Use the runtime mode selected at startup for Subagent launches and the updated Server for Managed work.
+
+## [pi-better-background-tasks@0.22.1] - 2026-12-06
+
+### Changed
+
+- Background Tasks use the runtime mode selected at startup and the updated Server for Managed task history.
+
+## [pi-better-goal@0.18.9] - 2026-12-06
+
+### Fixed
+
+- Retain a pending Goal continuation while background activity is unverified or the host is busy. Deliver it once when the owning session becomes eligible, subject to its deadline.
+
 ## [pi-better-harness@0.69.0] - 2026-12-06
 
 ### Added
