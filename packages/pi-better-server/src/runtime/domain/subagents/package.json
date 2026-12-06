@@ -1,6 +1,6 @@
 {
   "name": "pi-better-subagents",
-  "version": "0.43.1",
+  "version": "0.43.2",
   "description": "Pi extension for detached, sandboxed subagent runs that keep the foreground session free.",
   "license": "MIT",
   "type": "module",
@@ -81,7 +81,7 @@
     "@earendil-works/pi-tui": "*"
   },
   "dependencies": {
-    "pi-better-server": "0.12.1",
+    "pi-better-server": "0.13.0",
     "proper-lockfile": "^4.1.2",
     "shell-quote": "1.12.0",
     "smol-toml": "1.9.0",
