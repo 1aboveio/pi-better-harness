@@ -370,6 +370,41 @@ test("an off-page failure hint cannot publish ready before its queued projection
   }
 });
 
+test("alias history revisions only count legacy files in the requested workspace", async t => {
+  const root = mkdtempSync("/tmp/bg-alias-history-");
+  const canonical = realpathSync(root), alias = join(root, "alias");
+  symlinkSync(canonical, alias, "dir");
+  const model = new WorkReadModel(root, "alias-history", { baseDir: join(root, "raw"), durableDir: join(root, "archive"), intervalMs: 60000 });
+  const ids = ["bg_alias_hidden", "bg_alias_visible"];
+  const scope = { background: true, backgroundHistory: true, sessionId: "parent" };
+  const read = (cwd: string) => model.snapshot({ ...scope, cwd });
+  try {
+    for (const [i, cwd] of [canonical, alias].entries()) {
+      const id = ids[i]!;
+      writeMeta({ id, status: "succeeded", kind: "process", startedAt: 1, endedAt: 2, cwd,
+        callbackOrigin: { cwd, sessionId: "parent" }, logPath: join(taskDir(id), "output.log") });
+    }
+    await model.reconcile();
+    await t.waitFor(() => assert.equal(read(alias).status, "ready"));
+    const before = read(alias), canonicalBefore = read(canonical);
+    assert.deepEqual(before.rows.map(row => row.meta.id), [ids[1]]);
+    const watcher = (model as any).background.history.watchers.get(join(taskDir(ids[0]!), "../.."));
+    const failure = (id: string) => {
+      appendFileSync(join(taskDir(id), "failures.jsonl"), '{"kind":"failure","summary":"test"}\n');
+      watcher.emit("change", "change", `tasks/${id}/failures.jsonl`);
+    };
+    failure(ids[0]!);
+    await t.waitFor(() => assert.notEqual(read(canonical).backgroundIndex.page.failureRevision, canonicalBefore.backgroundIndex.page.failureRevision));
+    assert.deepEqual(read(alias).backgroundIndex.page, before.backgroundIndex.page);
+    failure(ids[1]!);
+    await t.waitFor(() => assert.notEqual(read(alias).backgroundIndex.page.failureRevision, before.backgroundIndex.page.failureRevision));
+  } finally {
+    await model.close();
+    for (const id of ids) rmSync(taskDir(id), { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Background status filters accept runner states independently of Subagent states", () => {
   assert.deepEqual(workScope({ background: true, statuses: ["starting", "lost"] }).statuses, ["starting", "lost"]);
   assert.throws(() => workScope({ statuses: ["starting"] }), /status filter/);

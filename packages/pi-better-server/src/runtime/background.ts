@@ -104,6 +104,8 @@ export class BackgroundObservation {
   contentRevision(scope: WorkScope, fromRefresh: boolean): string {
     if (!this.ready || !scope.cwd) return JSON.stringify([this.status, this.reason]);
     const entry = this.legacyScope(scope, !fromRefresh);
+    if (scope.backgroundHistory) return JSON.stringify([entry.version, this.history?.revision,
+      this.historyStatus, this.historyReason, this.status, this.reason]);
     const legacy = fromRefresh || entry.workspaceIssue ? undefined : this.sourceRevision(scope);
     return JSON.stringify([entry.version, this.status, this.reason, legacy]);
   }
@@ -273,7 +275,6 @@ export class BackgroundObservation {
           const [session, workspace, operationId] = JSON.parse(scope);
           this.dirtyOperations.add(operationId);
           this.scopeVersions.set(JSON.stringify([workspace, session]), Number(seq));
-          this.history?.invalidateOperation(operationId);
           this.metrics.journalEntities++;
         }
         if (batch.has("*")) { this.repairComplete = false; this.repairAfter = ""; this.terminalProjections.clear(); this.recentRevision = undefined; for (const [key, entry] of this.legacy) { saveScope(key, entry); entry.recentRevision = undefined; entry.pendingRevision = undefined; } this.history?.invalidate(); }
@@ -424,7 +425,7 @@ export class BackgroundObservation {
       this.rows = rows; this.rowSignatures = signatures; this.status = "ready"; this.reason = undefined;
       // History's source fence must see this newly verified observation, not
       // reject recovery because the previous pass found a partial legacy write.
-      for (const id of this.repairIds) this.history?.repairOperation(this.changedOperations.get(id), id);
+      for (const [id, op] of this.changedOperations) this.history?.repairOperation(op, id);
       this.history?.reconcile();
       if (batch) this.inbox.acknowledge(batch, true);
       this.dirtyOperations.clear();

@@ -203,6 +203,18 @@ describe("owned subagent registry indexes", () => {
     }
   });
 
+  it("services queued callbacks when every reclaimed park is filtered out", async () => {
+    const history = Array.from({ length: 64 }, (_, i) => ({ id: `sa_settled_${i}`, park: { phase: "settled" } }));
+    let seen = 0, serviced = false;
+    const rows = await Array.fromAsync(scanParkRecords(history, () => {
+      if (++seen === 1) setImmediate(() => { serviced = true; });
+      if (seen === 33) assert.ok(serviced);
+      return false;
+    }));
+    assert.equal(seen, history.length);
+    assert.deepEqual(rows, []);
+  });
+
   it("removes terminal transitions from the active parent index", () => {
     const active = meta("sa_active_transition", 1003, "session-c");
     writeMeta(active);

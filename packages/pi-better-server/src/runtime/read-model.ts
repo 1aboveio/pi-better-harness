@@ -102,7 +102,6 @@ export class WorkReadModel {
   private rootWatchIdentities = new Map<string, string>();
   private listeners = new Set<() => void>();
   private subagentListeners = new Set<() => void>();
-  private backgroundRevision = 0;
   private timer?: ReturnType<typeof setInterval>;
   private pending?: Promise<void>;
   private dirty = false;
@@ -460,7 +459,6 @@ export class WorkReadModel {
   contentRevision(scope: WorkScope = {}, fromRefresh = false) {
     if (scope.background) {
       if (!this.observationInitialized) return hash([this.state, this.reason]);
-      if (scope.backgroundHistory) return String(this.backgroundRevision);
       return this.background.contentRevision(scope, fromRefresh);
     }
     const entry = this.scopeEntry(scope);
@@ -486,8 +484,7 @@ export class WorkReadModel {
   }
   private publish(backgroundOnly = false) {
     this.revision++;
-    if (backgroundOnly) this.backgroundRevision++;
-    else for (const entry of this.scopes.values()) {
+    if (!backgroundOnly) for (const entry of this.scopes.values()) {
       const status = hash(this.scopeStatus(entry.scope));
       if (entry.status !== status || this.changedRows.some(({ before, after }) =>
         this.matchesScope(entry.scope, before) || this.matchesScope(entry.scope, after)
