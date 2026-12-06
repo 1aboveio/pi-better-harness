@@ -25,6 +25,30 @@ function Test-ForeignPipe([string] $exchange) {
     New-Item -ItemType File -Path "$exchange/denied" | Out-Null
 }
 
+function Initialize-FixtureVolume([string] $image) {
+    $disk = Get-DiskImage -ImagePath $image | Get-Disk
+    if (!$disk -or $disk.IsBoot -or $disk.IsSystem -or $disk.PartitionStyle -ne 'RAW') { throw 'Expected an empty test disk.' }
+    $partition = $disk | Initialize-Disk -PartitionStyle GPT -PassThru | New-Partition -UseMaximumSize -AssignDriveLetter
+    if (!$partition -or $partition.DiskNumber -ne $disk.Number) { throw 'Missing partition on the disposable test disk.' }
+    $volume = $partition | Format-Volume -FileSystem NTFS -Confirm:$false
+    if (!$volume.DriveLetter) { throw 'Missing isolated test volume drive letter.' }
+    return "$($volume.DriveLetter):\"
+}
+
+function Read-FixtureAllowAce([string] $path, [Security.Principal.SecurityIdentifier] $sid, [int] $mask,
+    [Security.AccessControl.AceFlags] $flags, [string] $label) {
+    $sddl = (Get-Acl -LiteralPath $path).Sddl
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    $entries = @($descriptor.DiscretionaryAcl | Where-Object SecurityIdentifier -eq $sid)
+    if ($entries.Count -ne 1 -or $entries[0].AceType -ne 'AccessAllowed' -or
+        $entries[0].AccessMask -ne $mask -or $entries[0].AceFlags -ne $flags) {
+        $observed = ($entries | ForEach-Object { '{0} mask=0x{1:x} flags=0x{2:x}' -f $_.AceType,$_.AccessMask,([int]$_.AceFlags) }) -join ', '
+        throw ('{0}: expected one Allow ACE mask=0x{1:x} flags=0x{2:x}, found {3} [{4}].' -f $label,$mask,([int]$flags),$entries.Count,$observed)
+    }
+    Write-Host ('{0}: Allow mask=0x{1:x} flags=0x{2:x}' -f $label,$entries[0].AccessMask,([int]$entries[0].AceFlags))
+    return $sddl
+}
+
 if ($PSCmdlet.ParameterSetName -eq 'Peer') {
     $deadline = (Get-Date).AddMinutes(12)
     while (!(Test-Path "$ObservePipeIn/pipe.txt")) {
@@ -40,6 +64,10 @@ if ($PSCmdlet.ParameterSetName -eq 'Peer') {
 $name = if ($Product) { 'Pi Product Test' } else { 'Pi Runtime Test' }
 $password = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'z9A!') -AsPlainText -Force
 $user = New-LocalUser -Name $name -Password $password
+$images = @()
+$diskScript = $null
+$peer = $null
+$failure = $null
 try {
     $root = Join-Path $env:PUBLIC ("pi-runtime-fixtures-" + [guid]::NewGuid())
     $scripts = New-Item -ItemType Directory -Path "$root/scripts" -Force
@@ -57,17 +85,20 @@ try {
     if ($Product) {
         $productArgs = @('scripts/verify-windows-product.mjs','packs')
         if ($CorporateProfile) {
+            $compareVolumeRoot = !$CorporateBaseline -and !$DirectOnly
             $image = Join-Path $env:TEMP ("pi-runtime-" + [guid]::NewGuid() + ".vhdx")
+            $images += $image
+            $commands = @("create vdisk file=`"$image`" maximum=6144 type=expandable",'attach vdisk')
+            if ($compareVolumeRoot) {
+                $rejectImage = Join-Path $env:TEMP ("pi-runtime-" + [guid]::NewGuid() + ".vhdx")
+                $images += $rejectImage
+                $commands += "create vdisk file=`"$rejectImage`" maximum=256 type=expandable",'attach vdisk'
+            }
             $diskScript = $image + '.txt'
-            @("create vdisk file=`"$image`" maximum=6144 type=expandable","attach vdisk") | Set-Content -Encoding ASCII $diskScript
+            $commands | Set-Content -Encoding ASCII $diskScript
             diskpart.exe /s $diskScript
-            if ($LASTEXITCODE -ne 0) { throw 'Could not create disposable test disk.' }
-            $disk = Get-DiskImage -ImagePath $image | Get-Disk
-            if (!$disk -or $disk.IsBoot -or $disk.IsSystem -or $disk.PartitionStyle -ne 'RAW') { throw 'Expected an empty test disk.' }
-            $partition = $disk | Initialize-Disk -PartitionStyle GPT -PassThru | New-Partition -UseMaximumSize -AssignDriveLetter
-            $volume = $partition | Format-Volume -FileSystem NTFS -Confirm:$false
-            if (!$volume.DriveLetter -or $partition.DiskNumber -ne $disk.Number) { throw 'Missing isolated test volume.' }
-            $volumeRoot = "$($volume.DriveLetter):\"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not create disposable test disks.' }
+            $volumeRoot = Initialize-FixtureVolume $image
             $volumeAcl = [Security.AccessControl.DirectorySecurity]::new()
             $volumeAcl.SetAccessRuleProtection($true,$false)
             foreach ($principal in @('S-1-5-32-544','S-1-5-18',$user.SID.Value)) {
@@ -77,6 +108,26 @@ try {
             $volumeAcl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
             Set-Acl -LiteralPath $volumeRoot -AclObject $volumeAcl
             [IO.File]::WriteAllText("$root/corporate-cache.txt",(Join-Path $volumeRoot 'runtime'))
+            if ($compareVolumeRoot) {
+                $rejectRoot = Initialize-FixtureVolume $rejectImage
+                $drive = [IO.DriveInfo]::new($rejectRoot)
+                if ($rejectRoot -eq $volumeRoot -or $drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') {
+                    throw 'Expected a separate fixed NTFS volume for the untrusted volume-root ACE.'
+                }
+                $peerPassword = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'z9A!') -AsPlainText -Force
+                $peer = New-LocalUser -Name 'Pi ACL Peer Test' -Password $peerPassword
+                # FileSystemAccessRule adds SYNCHRONIZE to Allow rules. Insert the exact mask in the raw DACL.
+                $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new((Get-Acl -LiteralPath $volumeRoot).Sddl)
+                $ace = [Security.AccessControl.CommonAce]::new('None','AccessAllowed',0x4,$peer.SID,$false,$null)
+                $descriptor.DiscretionaryAcl.InsertAce($descriptor.DiscretionaryAcl.Count,$ace)
+                $rejectAcl = [Security.AccessControl.DirectorySecurity]::new()
+                $rejectAcl.SetSecurityDescriptorSddlForm($descriptor.GetSddlForm('Owner,Access'),'Owner,Access')
+                Set-Acl -LiteralPath $rejectRoot -AclObject $rejectAcl
+                $rejectCache = New-Item -ItemType Directory -Path (Join-Path $rejectRoot 'runtime')
+                [IO.File]::WriteAllText("$root/corporate-volume-cache.txt",$rejectCache.FullName)
+                $rejectBefore = Read-FixtureAllowAce $rejectRoot $peer.SID 0x4 'None' 'Fixed NTFS root, live peer before'
+                $productArgs += '--compare-volume-root'
+            }
             # Initialize only the disposable account's profile, then lock a synthetic ancestor.
             $init = Start-Process "$env:WINDIR\System32\whoami.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru
             if ($init.ExitCode -ne 0) { throw 'Could not initialize test profile.' }
@@ -100,8 +151,7 @@ try {
             $acl.PurgeAccessRules($unknown)
             $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($unknown,'ReadAndExecute,Write','ContainerInherit,ObjectInherit','None','Allow'))
             Set-Acl -LiteralPath $autoPolicy.FullName -AclObject $acl
-            $autoBefore = (Get-Acl $autoPolicy.FullName).Sddl
-            Write-Host "Synthetic Auto ancestor ACL before: $autoBefore"
+            $autoBefore = Read-FixtureAllowAce $autoPolicy.FullName $unknown 0x1201bf 'ObjectInherit,ContainerInherit' 'Synthetic Auto ancestor before'
             $productArgs += '--corporate-profile','--batch-session'
             if ($CorporateBaseline) { $productArgs += '--baseline' }
         }
@@ -121,11 +171,16 @@ try {
         $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
             -ArgumentList $productArgs -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
         if ($CorporateProfile) {
-            $autoAfter = (Get-Acl $autoPolicy.FullName).Sddl
-            Write-Host "Synthetic Auto ancestor ACL after: $autoAfter"
-            if ($autoAfter -ne $autoBefore -or (Get-Acl $policy.FullName).Sddl -ne $before) {
-                if ($child.ExitCode -ne 0) { Write-Host "Installed Windows public tools first failed with exit $($child.ExitCode)." }
-                throw 'Corporate fixture ACL changed.'
+            try {
+                if ($peer) {
+                    $rejectAfter = Read-FixtureAllowAce $rejectRoot $peer.SID 0x4 'None' 'Fixed NTFS root, live peer after'
+                    if ($rejectAfter -ne $rejectBefore) { throw 'Fixed NTFS fixture root ACL changed.' }
+                }
+                $autoAfter = Read-FixtureAllowAce $autoPolicy.FullName $unknown 0x1201bf 'ObjectInherit,ContainerInherit' 'Synthetic Auto ancestor after'
+                if ($autoAfter -ne $autoBefore -or (Get-Acl $policy.FullName).Sddl -ne $before) { throw 'Corporate profile fixture ACL changed.' }
+            } catch {
+                if ($child.ExitCode -eq 0) { throw }
+                Write-Host "Post-run ACL verification also failed: $($_.Exception.Message)"
             }
         }
         if ($child.ExitCode -ne 0) { throw "Installed Windows public tools exited $($child.ExitCode)." }
@@ -147,6 +202,7 @@ try {
     if (!$child.WaitForExit(90000)) { throw 'Windows service verification timed out.' }
     if ($child.ExitCode -ne 0) { throw "Ordinary-user Windows runtime test exited $($child.ExitCode)." }
 } catch {
+    $failure = $_
     Write-Host ("Windows acceptance failed: " + $_.Exception.Message)
     throw
 } finally {
@@ -159,11 +215,22 @@ try {
     }
     if (Test-Path "$root/out.log") { Get-Content "$root/out.log" }
     if (Test-Path "$root/err.log") { Get-Content "$root/err.log" }
-    Remove-LocalUser -SID $user.SID
-    if ($image -and (Test-Path -LiteralPath $image)) {
-        if ((Get-DiskImage -ImagePath $image).Attached) { Dismount-DiskImage -ImagePath $image }
-        Remove-Item -LiteralPath $image
+    $cleanupErrors = @()
+    foreach ($account in @($user,$peer)) {
+        if ($account) { Remove-LocalUser -SID $account.SID -ErrorAction Continue -ErrorVariable +cleanupErrors }
     }
-    if ($diskScript -and (Test-Path -LiteralPath $diskScript)) { Remove-Item -LiteralPath $diskScript }
+    foreach ($image in $images) {
+        try {
+            if (Test-Path -LiteralPath $image) {
+                if ((Get-DiskImage -ImagePath $image).Attached) { Dismount-DiskImage -ImagePath $image }
+                Remove-Item -LiteralPath $image
+            }
+        } catch { $cleanupErrors += $_ }
+    }
+    try {
+        if ($diskScript -and (Test-Path -LiteralPath $diskScript)) { Remove-Item -LiteralPath $diskScript }
+    } catch { $cleanupErrors += $_ }
     if ($root -and (Test-Path $root)) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Continue }
+    foreach ($errorRecord in $cleanupErrors) { Write-Host "Windows fixture cleanup failed: $($errorRecord.Exception.Message)" }
+    if ($cleanupErrors.Count -and !$failure) { throw 'Could not clean up the Windows fixture. See cleanup errors above.' }
 }

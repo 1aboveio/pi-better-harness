@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -101,8 +101,8 @@ function verifyDoctor(directory) {
   const doctorEnv = { ...env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: transport, NODE_DISABLE_COMPILE_CACHE: "1",
     PATH: dirname(process.execPath) + ";" + env.PATH,
     ...(approvedCache ? { LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: join(ancestor, "doctor-rejected-cache") } : {}) };
-  const run = flags => execFileSync(process.env.ComSpec, ["/d", "/c", `node_modules\\.bin\\pi-better-doctor.cmd ${flags}`], {
-    cwd: directory, env: doctorEnv, encoding: "utf8", windowsHide: true, timeout: 30000,
+  const run = (flags, launchEnv = doctorEnv) => execFileSync(process.env.ComSpec, ["/d", "/c", `node_modules\\.bin\\pi-better-doctor.cmd ${flags}`], {
+    cwd: directory, env: launchEnv, encoding: "utf8", windowsHide: true, timeout: 30000,
   });
   const processSnapshot = () => execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
     "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -like ('*' + $env:DOCTOR_ROOT + '*') } | Select-Object -ExpandProperty ProcessId | Sort-Object"],
@@ -135,6 +135,35 @@ function verifyDoctor(directory) {
     assert.ok(report.checks.some(c => c.id === "cache.configured-cache" && c.reason === "untrusted-allow" && c.evidence.rightsMask), json);
     const active = JSON.parse(run("--json --probe"));
     assert.ok(active.checks.some(c => c.id === "probe.managed-node" && c.status === "not-tested"), JSON.stringify(active));
+  }
+  if (process.argv.includes("--compare-volume-root")) {
+    const rejectedCache = readFileSync("corporate-volume-cache.txt", "utf8");
+    const volumeEnv = { ...doctorEnv, PI_SERVER_RUNTIME_ROOT: rejectedCache, PI_OFFLINE: "1" };
+    delete volumeEnv.PI_SERVER_COMMAND;
+    assert.deepEqual(readdirSync(rejectedCache), [], "Expected an existing empty cache below the fixture volume root");
+    const volumeJson = run("--json", volumeEnv);
+    const volumeReport = JSON.parse(volumeJson);
+    const configured = volumeReport.checks.find(c => c.id === "cache.configured-cache");
+    assert.equal(configured?.status, "fail", volumeJson);
+    assert.equal(configured.reason, "untrusted-allow", volumeJson);
+    assert.deepEqual(configured.evidence, {
+      object: "ancestor-up-1", principal: "untrusted-or-unresolved", rightsMask: "0x4", scope: "code-ancestor",
+      aceFlags: "0x0", inherited: false, inheritsToFiles: false, inheritsToDirectories: false, inheritOnly: false,
+    });
+    assert.ok(volumeReport.primaryBlockers.includes(configured.id), volumeJson);
+    console.log("Fixed NTFS volume-root Doctor refusal", JSON.stringify(configured));
+
+    // Both fallback bases are still under the existing corporate profile ACL.
+    const statusCli = join(directory, "node_modules/pi-better-subagents/runtime-client/src/runtime/status-cli.mjs");
+    const status = spawnSync(process.execPath, [statusCli, "--start"], {
+      cwd: directory, env: volumeEnv, encoding: "utf8", windowsHide: true, timeout: 30000,
+    });
+    if (status.error) throw status.error;
+    assert.equal(status.status, 1, status.stderr || status.stdout);
+    assert.match(status.stderr, /no usable Windows runtime root/i);
+    assert.ok(status.stderr.includes(`${rejectedCache}: permission: unsafe directory or file at ${dirname(rejectedCache)}: untrusted Allow access mask 0x4.`), status.stderr);
+    assert.deepEqual(readdirSync(rejectedCache), [], "Managed must leave the refused cache empty");
+    console.log("Fixed NTFS volume-root Managed startup refused mask 0x4 and exhausted the blocked fallback roots");
   }
   console.log("Installed Runtime Doctor passive report (synthetic fixture):\n" + text);
   const archive = join(directory, "node_modules", "pi-better-server", "runtime-artifacts", "source.gz");
