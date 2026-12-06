@@ -4,6 +4,38 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.70.0] - 2026-12-07
+
+### Added
+
+- Read conversations and change appearance in Harness Web. (#1089)
+- Manage Supervisor settings and review recorded stall events in the Web Console. (#1087, #1088)
+
+### Fixed
+
+- Allow managed server upgrades to proceed when a completed assignment retains a published worker claim, including after the worker consumed its wait. (#1092)
+
+## [pi-better-server@0.13.0] - 2026-12-07
+
+- Record Supervisor stall events for review in the Web Console. (#1088)
+- Preserve terminal worker claims across upgrades while handing off running background tasks. (#1092)
+
+## [pi-better-subagents@0.43.2] - 2026-12-07
+
+- Pin the managed server with Supervisor event support and the terminal-claim upgrade fix. (#1088, #1092)
+
+## [pi-better-background-tasks@0.22.2] - 2026-12-07
+
+- Pin the managed server that can take over a running task when another assignment has finished with a retained worker claim. (#1092)
+
+## [pi-better-goal@0.18.10] - 2026-12-07
+
+- Sync the shared assignment reader with the managed server's terminal-claim handling. (#1092)
+
+## [pi-better-sandbox@0.15.8] - 2026-12-07
+
+- Sync the settings page with the move of Supervisor settings to the Web Console. (#1087)
+
 ## [pi-better-harness@0.69.1] - 2026-12-06
 
 ### Changed

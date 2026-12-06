@@ -13,18 +13,36 @@ export const supervisorScenarios = new Map([
   ["delivery-drift", "Review repeated merge-queue failures"],
 ]);
 
-function decode(raw: unknown): { enabled: boolean; scenarios: string[]; revision?: string } {
-  if (raw === undefined) return { enabled: false, scenarios: [] };
+export type ClassifierMode = "Auto" | "Decision" | "Rule";
+export const triggerConditions = ["repeated-read", "commit-change", "tool-error", "tool-success", "no-progress"] as const;
+type TriggerCondition = typeof triggerConditions[number];
+const defaultConditions: TriggerCondition[] = ["repeated-read", "commit-change", "tool-error", "no-progress"];
+export const defaultGate = { mode: "Auto" as ClassifierMode, classifier: "", cooldownSeconds: 45, conditions: defaultConditions };
+
+function gateSettings(raw: unknown) {
+  if (typeof raw !== "object" || raw === null) throw Error("Invalid Supervisor trigger settings.");
+  const { mode, classifier, cooldownSeconds, conditions } = raw as typeof defaultGate;
+  if (mode !== "Auto" && mode !== "Decision" && mode !== "Rule") throw Error("Choose Auto, Decision or Rule.");
+  if (typeof classifier !== "string" || classifier.length > 200 || classifier !== "" && !/^[\w.-]+\/[\w.\-/:@]+$/.test(classifier))
+    throw Error("Enter a classifier as provider/model.");
+  if (!Number.isInteger(cooldownSeconds) || cooldownSeconds < 0 || cooldownSeconds > 3600) throw Error("Enter a cooldown from 0 to 3600 seconds.");
+  if (!Array.isArray(conditions) || !conditions.every(condition => triggerConditions.includes(condition))) throw Error("Invalid Supervisor trigger condition.");
+  return { mode, classifier, cooldownSeconds, conditions: [...new Set(conditions)] };
+}
+
+function decode(raw: unknown) {
+  if (raw === undefined) return { enabled: false, scenarios: [] as string[], revision: undefined, gate: defaultGate };
   if (typeof raw !== "object" || raw === null || !("enabled" in raw) ||
       typeof raw.enabled !== "boolean" || !("scenarios" in raw) || !Array.isArray(raw.scenarios) ||
       !raw.scenarios.every((id: unknown) => typeof id === "string")) {
     throw new Error("Invalid Supervisor mode settings.");
   }
-  return { enabled: raw.enabled, scenarios: raw.scenarios, revision: "revision" in raw && typeof raw.revision === "string" ? raw.revision : undefined };
+  return { enabled: raw.enabled, scenarios: raw.scenarios as string[], revision: "revision" in raw && typeof raw.revision === "string" ? raw.revision : undefined,
+    gate: "gate" in raw ? gateSettings(raw.gate) : defaultGate };
 }
 
 // Atomic settings writes replace the inode. Avoid locking and parsing on every observed tool.
-let cache: { stamp: string; scenarios: string[]; revision: string } | undefined;
+let cache: { stamp: string; scenarios: string[]; revision: string; gate: typeof defaultGate } | undefined;
 export function enabledScenarios(): string[] {
   try {
     const path = harnessSettingsPath();
@@ -33,13 +51,25 @@ export function enabledScenarios(): string[] {
     const stamp = [path, file.dev, file.ino, file.ctimeMs, file.size].join("/");
     if (cache?.stamp === stamp) return cache.scenarios;
     const setting = readSupervisorSettings();
-    cache = { stamp, revision: setting.revision ?? "initial", scenarios: setting.enabled ? setting.scenarios : [] };
+    cache = { stamp, revision: setting.revision ?? "initial", scenarios: setting.enabled ? setting.scenarios : [], gate: setting.gate };
     return cache.scenarios;
   } catch { return []; }
 }
 
 export function scenarioRevision(scenario: string) {
   if (enabledScenarios().includes(scenario)) return cache?.revision;
+}
+
+export function observationSettings() {
+  return enabledScenarios().includes("stall-diagnosis") ? cache : undefined;
+}
+
+export function setSupervisorGate(raw: unknown, seams?: HarnessSettingsSeams) {
+  const gate = gateSettings(raw);
+  return updateHarnessSetting(key, raw => {
+    const current = decode(raw);
+    return JSON.stringify(current.gate) === JSON.stringify(gate) ? current : { ...current, gate, revision: randomUUID() };
+  }, seams);
 }
 
 export function readSupervisorSettings(seams?: HarnessSettingsSeams) {

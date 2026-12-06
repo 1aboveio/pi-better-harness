@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, fork } from "node:child_process";
+import { execFile, execFileSync, fork } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -386,7 +386,8 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     });
     await Promise.race([once(daemon, "message"), once(daemon, "exit").then(([code, signal]) => { throw Error(`Supervisor daemon exited before ready (${code ?? signal})`); })]);
   }
-  let diagnosisCalls = 0, answerAdvice = true;
+  let diagnosisCalls = 0, classifierCalls = 0, answerAdvice = true, decision = "skip", deferred;
+  const classifierModel = { provider:"fixture-classifier", id:"gate" };
   async function headless(agentDir, sessionManager = SessionManager.inMemory(root), withBackground = false) {
     const settingsManager = SettingsManager.inMemory({});
     let extension;
@@ -417,6 +418,16 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     sessions.push(session);
     const ctx = session.extensionRunner.createContext();
     assert.equal(ctx.hasUI, false);
+    // The locked test SDK predates classifiers. Supply the optional registry API at the provider boundary.
+    ctx.modelRegistry.findOfType = (type, provider, id) => type === "classifier" && provider === classifierModel.provider && id === classifierModel.id ? classifierModel : undefined;
+    ctx.modelRegistry.classify = async (model, {state}) => {
+      assert.equal(model, classifierModel);
+      assert.equal(state.trigger, "tool-outcome");
+      classifierCalls++;
+      if (deferred) { deferred.started.resolve(); await deferred.answer.promise; }
+      if (decision === "timeout") return {stopReason:"error", errorMessage:"Request timed out"};
+      return {...model, model:model.id, stopReason:"stop", answers:{gate:{type:"choice", choice:decision}}};
+    };
     return {
       async tool(name, input) {
         const tool = session.extensionRunner.getToolDefinition(name);
@@ -428,6 +439,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
       result(toolName, input, result) {
         return session.extensionRunner.emitToolResult({type:"tool_result", toolName, toolCallId:`${toolName}-test`, input, isError:false, ...result});
       },
+      lifecycle(type) { return session.extensionRunner.emit({type, messages:[]}); },
       boundary() { return session.extensionRunner.emit({type:"agent_settled", messages:[]}); },
       async review() {
         const tool = session.extensionRunner.getToolDefinition("supervisor_review");
@@ -444,8 +456,9 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await startRuntime();
   const manager = SessionManager.create(root, ownerDir);
   const seed = { input:0, output:0, cacheRead:0, cacheWrite:0 };
-  manager.appendMessage({role:"assistant", api:"openai-completions", provider:"fixture-diagnosis", model:"fixture-model", stopReason:"stop", timestamp:Date.now(),
-    content:[{type:"text", text:"Prepared fixture."}], usage:{...seed, totalTokens:0, cost:{...seed,total:0}}});
+  const persist = manager => manager.appendMessage({role:"assistant", api:"openai-completions", provider:"fixture-diagnosis", model:"fixture-model",
+    stopReason:"stop", timestamp:Date.now(), content:[{type:"text", text:"Prepared fixture."}], usage:{...seed, totalTokens:0, cost:{...seed,total:0}}});
+  persist(manager);
   const criterion = "Observe the build for the tracked candidate";
   const outcome = manager.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Check the build", doneWhen:[criterion], status:"active"}});
   manager.appendCustomEntry("fixture-branch", {});
@@ -453,6 +466,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.ok(sessionFile);
   const owner = await headless(ownerDir, manager, true);
   const peerManager = SessionManager.create(root, ownerDir);
+  persist(peerManager);
   peerManager.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Check the same build", status:"active"}});
   peerManager.appendCustomEntry("fixture-branch", {});
   const peer = await headless(ownerDir, peerManager);
@@ -472,13 +486,38 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const mode = '[role="switch"]';
   const enabled = async value => browser("wait", "--fn", `document.querySelector('[role="switch"]')?.checked === ${value} && !document.querySelector('[role="switch"]').disabled`);
   const saved = id => browser("wait", "--fn", `document.getElementById(${JSON.stringify(id)}).checked && !document.querySelector('fieldset.supervisor-scenario-controls').disabled`);
+  const gateForm = ".supervisor-trigger-form";
+  const navigate = async (path, ready) => {
+    const link = `a[href="${path}"]`;
+    await browser("wait", link);
+    await browser("click", link);
+    await browser("wait", ready);
+  };
+  const settingsLink = () => navigate("/supervisor/settings", gateForm);
+  const eventsLink = () => navigate("/supervisor/events", ".supervisor-filters");
+  const gatePill = async label => {
+    const predicate = `[...document.querySelectorAll('.supervisor-event-heading .pill')].some(node => node.textContent === ${JSON.stringify(label)})`;
+    await browser("wait", "--fn", predicate, "--timeout", "8000").catch(async error => {
+      t.diagnostic(await browser("snapshot"));
+      t.diagnostic(await browser("errors"));
+      throw error;
+    });
+  };
+  const saveGate = async (mode, model) => {
+    await browser("wait", `${gateForm} select`);
+    await browser("select", `${gateForm} select`, mode);
+    if (model !== undefined) await browser("fill", `${gateForm} input[maxlength]`, model);
+    await browser("find", "role", "button", "click", "--name", "Save trigger settings", "--exact");
+    await browser("wait", "--text", "Trigger settings saved.");
+  };
 
   await open(web, "/server");
   await browser("find", "role", "link", "click", "--name", "Supervisor Settings", "--exact");
   await enabled(false);
   assert.match(await peer.review(), /scenario is disabled/);
   await browser("wait", "--text", "Connected");
-  await browser("wait", "--text", "Rule checks only");
+  await browser("wait", "--text", "No classifier model configured");
+  assert.equal(await browser("get", "value", `${gateForm} select`), "Auto");
   const scenarioInputs = ["ci-observation", "stall-diagnosis", "scope-review", "shared-fault", "shared-decisions", "commitment-followup", "delivery-drift"];
   for (const scenario of scenarioInputs) {
     const id = "supervisor-" + scenario;
@@ -565,7 +604,136 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await browser("find", "role", "button", "click", "--name", "Report missed trigger", "--exact");
   await browser("wait", "--text", "Missed trigger recorded.");
   writeFileSync(releaseWait, "release");
-  await browser("find", "role", "link", "click", "--name", "Supervisor Settings", "--exact");
+  await settingsLink();
+  await saveGate("Auto", "fixture-classifier/gate");
+  const errorResult = tool => owner.result(tool, {}, {isError:true, content:[{type:"text", text:"Unshared raw fixture output"}]});
+  const gateRow = async (source, result, toolName) => {
+    let row;
+    await waitFor(`${source} ${result} is journaled`, async () => {
+      row = (await api("events", {...scope, trigger:"tool-outcome"})).events[0];
+      return row?.gate.source === source && row.gate.result === result && row.evidence.startsWith(`${toolName} `);
+    });
+    return row;
+  };
+  await errorResult("fixture_skip");
+  const skipped = await gateRow("fixture-classifier/gate", "skip", "fixture_skip");
+  assert.equal(skipped.reviewId, null);
+  assert.equal(skipped.diagnosis, null);
+  assert.equal(classifierCalls, 1);
+  assert.equal(diagnosisCalls, 0);
+  assert.equal((await api("pending-list")).pendingCount, 0);
+  await eventsLink();
+  await gatePill("fixture-classifier/gate Skip");
+  await browser("click", ".supervisor-rows > li:first-child .supervisor-event-heading");
+  await browser("wait", "--text", "No diagnosis requested");
+  if (process.env.PI_SUPERVISOR_SCREENSHOTS) await browser("screenshot", join(process.env.PI_SUPERVISOR_SCREENSHOTS, "1086-classifier-skip.png"), "--full");
+  decision = "timeout";
+  await errorResult("fixture_timeout");
+  assert.equal((await gateRow("Rule", "skip", "fixture_timeout")).gate.failure, "Classifier timed out");
+  await browser("wait", "--text", "Rule Skip");
+  await browser("wait", "--fn", `document.querySelector('.supervisor-rows > li:first-child .supervisor-event-heading')?.textContent.includes('Rule Skip')`);
+  await browser("click", ".supervisor-rows > li:first-child .supervisor-event-heading");
+  await browser("wait", "--text", "Classifier timed out");
+  await browser("wait", "--text", "Open until");
+  assert.equal(classifierCalls, 2);
+  await errorResult("fixture_open_circuit");
+  const opened = await gateRow("Rule", "skip", "fixture_open_circuit");
+  assert.equal(opened.gate.failure, "Classifier circuit open");
+  assert.equal(classifierCalls, 2);
+  await settingsLink();
+  await saveGate("Decision", "fixture-classifier/unknown");
+  await errorResult("fixture_decision");
+  assert.equal((await gateRow("fixture-classifier/unknown", "failure", "fixture_decision")).reviewId, null);
+  await eventsLink();
+  await gatePill("fixture-classifier/unknown Failure");
+  await settingsLink();
+  await saveGate("Rule");
+  await errorResult("fixture_rule");
+  const rule = await gateRow("Rule", "skip", "fixture_rule");
+  assert.equal(rule.gate.mode, "Rule");
+  assert.equal(classifierCalls, 2);
+  await eventsLink();
+  await gatePill("Rule Skip");
+  await settingsLink();
+  await enabled(true);
+
+  const changeTriggers = async gate => {
+    const origin = new URL(web.url).origin;
+    const response = await fetch(new URL("/api", origin), {method:"POST", headers:{origin, authorization:`Bearer ${web.token}`, "content-type":"application/json"},
+      body:JSON.stringify({action:"supervisor_settings", op:"gate", gate})});
+    assert.equal(response.ok, true, JSON.stringify(await response.json()));
+  };
+  const ruleSettings = {mode:"Rule", classifier:"", cooldownSeconds:45, conditions:["repeated-read", "commit-change", "tool-error", "no-progress"]};
+  const git = (...args) => execFileSync("git", args, {cwd:root, encoding:"utf8"}).trim();
+  git("init", "--template=", "-q");
+  const commit = message => {
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--no-verify", "--allow-empty", "-qm", message);
+    return git("rev-parse", "HEAD");
+  };
+  const previous = commit("Initial fixture");
+  await changeTriggers({...ruleSettings, conditions:["commit-change"]});
+  await owner.lifecycle("agent_start");
+  const next = commit("Owner progress");
+  await owner.lifecycle("agent_settled");
+  await waitFor("Git progress is journaled", async () => (await api("events", {...scope, trigger:"commit-change"})).events[0]?.evidence === `Workspace HEAD changed from ${previous} to ${next}.`);
+  await errorResult("excluded_error");
+  assert.equal((await api("events", {...scope, trigger:"tool-outcome"})).events.some(row => row.evidence.includes("excluded_error")), false);
+
+  await changeTriggers({...ruleSettings, conditions:["no-progress"]});
+  await owner.lifecycle("agent_start");
+  await waitFor("the owner deadline is journaled", async () => (await api("events", {...scope, trigger:"no-progress"})).events[0]?.diagnosis === "Diagnosis unavailable");
+  await owner.lifecycle("agent_settled");
+  manager.appendCustomEntry("fixture-deadline-next-turn", {});
+  await owner.lifecycle("agent_start");
+  await waitFor("the next deadline is suppressed by the review cooldown", async () => (await api("events", {...scope, trigger:"no-progress"})).events[0]?.gate.reason.includes("review cooldown"));
+  await owner.lifecycle("agent_settled");
+
+  // A second observation is suppressed during classification. Progress then supersedes the delayed answer.
+  // The earlier timeout deliberately opened the original model's circuit; use a different configured entry.
+  classifierModel.id = "gate-after-timeout";
+  await changeTriggers({...ruleSettings, mode:"Decision", classifier:"fixture-classifier/gate-after-timeout", conditions:["tool-error"]});
+  decision = "review";
+  deferred = {started:Promise.withResolvers(), answer:Promise.withResolvers()};
+  await errorResult("fixture_stale");
+  await deferred.started.promise;
+  await errorResult("fixture_busy");
+  await waitFor("concurrent observation is suppressed", async () => (await api("events", {...scope, trigger:"tool-outcome", result:"suppressed"})).events.some(row => row.evidence.includes("fixture_busy") && /analysis is running/.test(row.gate.reason)));
+  await owner.result("edit", {}, {content:[{type:"text", text:"Edited"}]});
+  deferred.answer.resolve();
+  deferred = undefined;
+  await waitFor("changed evidence suppresses the delayed answer", async () => (await api("events", {...scope, trigger:"tool-outcome", result:"suppressed"})).events.some(row => row.evidence.includes("fixture_stale") && /Evidence or settings changed/.test(row.gate.reason)));
+  assert.equal((await api("pending-list")).pendingCount, 0);
+
+  await changeTriggers({...ruleSettings, conditions:["tool-error", "tool-success"]});
+  const peerManagers = [peerManager];
+  const ownerReads = t.mock.method(manager, "getBranch").mock;
+  const peerReads = [];
+  for (const count of [1, 16]) {
+    while (peerManagers.length < count) {
+      const neighbor = SessionManager.create(root, ownerDir);
+      persist(neighbor);
+      neighbor.appendCustomEntry("fixture-branch", {});
+      await headless(ownerDir, neighbor);
+      peerManagers.push(neighbor);
+    }
+    while (peerReads.length < count) {
+      const neighbor = peerManagers[peerReads.length];
+      await waitFor("unrelated owner attached", async () => (await api("events", {workspace:root, sessionId:neighbor.getSessionId()})).coverage === "Owning Pi connected.");
+      peerReads.push(t.mock.method(neighbor, "getBranch").mock);
+    }
+    const cursor = (await api("events", {...scope, trigger:"tool-outcome"})).cursor;
+    const priorOwnerReads = ownerReads.callCount(), priorClassifierCalls = classifierCalls;
+    const priorPeerReads = peerReads.map(mock => mock.callCount());
+    await owner.result(`fixture_scope_${count}`, {}, {content:[{type:"text", text:"No raw content in Events"}]});
+    await waitFor("one scoped change", async () => (await api("events", {...scope, trigger:"tool-outcome", after:cursor})).events.length === 1);
+    const changed = (await api("events", {...scope, trigger:"tool-outcome", after:cursor})).events;
+    assert.deepEqual(changed.map(row => row.evidence), [`fixture_scope_${count} completed successfully.`]);
+    assert.equal(ownerReads.callCount() - priorOwnerReads, 3);
+    assert.deepEqual(peerReads.map((mock, i) => mock.callCount() - priorPeerReads[i]), Array(count).fill(0));
+    assert.equal(classifierCalls - priorClassifierCalls, 0);
+    t.diagnostic(`${count} unrelated attached owners: 3 owner branch reads, 0 unrelated branch reads, 1 scoped cursor row, 0 classifier requests`);
+  }
+  await changeTriggers(ruleSettings);
   await enabled(true);
 
   const admission = await ownerClient.review("scope-review", "begin");
@@ -595,22 +763,47 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.equal(override.model, "fixture-diagnosis/fixture-model");
   assert.equal(override.effort, "low");
 
-  const read = path => owner.result("read", {path}, {content:[{type:"text", text:"Same bounded fixture"}]});
+  let readCount = 0;
+  const read = path => owner.result("read", {path}, {toolCallId:`read-${++readCount}`, content:[{type:"text", text:"Same bounded fixture"}]});
   const matchReads = async path => {
     await read(path);
     await delay(5); // Cross the production detector's positive minimum interval.
     await read(path);
     await read(path);
   };
+  await changeTriggers({...ruleSettings, conditions:["tool-success", "repeated-read"]});
+  const overlapCursor = (await api("events", scope)).cursor;
+  const beforeOverlap = {diagnoses:diagnosisCalls, classifiers:classifierCalls, ownerReads:ownerReads.callCount(), peerReads:peerReads.map(mock => mock.callCount())};
   answerAdvice = false;
   await matchReads("logs");
-  await waitFor("the owner records no advice", async () => (await api("events", scope)).events[0]?.diagnosis === "No advice", 5000).catch(async error => {
-    t.diagnostic(JSON.stringify(await api("events", scope)));
-    throw error;
+  let overlap;
+  await waitFor("both triggers are journaled and the stall reaches diagnosis", async () => {
+    overlap = (await api("events", {...scope, after:overlapCursor})).events;
+    return overlap.filter(row => row.trigger === "tool-outcome").length === 3 &&
+      overlap.some(row => row.trigger === "repeated-read" && (row.gate.result !== "review" || row.diagnosis !== null));
   });
-  await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
-  await browser("wait", ".supervisor-rows > li:first-child .supervisor-event-heading");
-  await browser("click", ".supervisor-rows > li:first-child .supervisor-event-heading");
+  const successfulReads = overlap.filter(row => row.trigger === "tool-outcome");
+  for (const row of successfulReads) {
+    assert.equal(row.evidence, "read completed successfully.");
+    assert.equal(row.gate.source, "Rule");
+    assert.equal(row.gate.result, "skip");
+    assert.equal(row.reviewId, null);
+  }
+  const stalls = overlap.filter(row => row.trigger === "repeated-read");
+  assert.equal(stalls.length, 1);
+  const [diagnosed] = stalls;
+  assert.equal(diagnosed.gate.result, "review", JSON.stringify(diagnosed.gate));
+  assert.equal(diagnosed.diagnosis, "No advice");
+  assert.equal(diagnosisCalls - beforeOverlap.diagnoses, 1);
+  assert.equal(classifierCalls - beforeOverlap.classifiers, 0);
+  assert.deepEqual(peerReads.map((mock, i) => mock.callCount() - beforeOverlap.peerReads[i]), Array(peerReads.length).fill(0));
+  t.diagnostic(`Overlapping triggers: ${ownerReads.callCount() - beforeOverlap.ownerReads} owner branch reads, 0 peer branch reads, 3 tool outcomes, 1 stall diagnosis`);
+  await changeTriggers(ruleSettings);
+  await eventsLink();
+  const overlapHeading = row => `li[data-sequence="${row.sequence}"] .supervisor-event-heading`;
+  await browser("wait", overlapHeading(successfulReads[0]));
+  assert.match(await browser("get", "text", overlapHeading(successfulReads[0])), /Tool outcome.*Rule Skip/s);
+  await browser("click", overlapHeading(diagnosed));
   await browser("wait", "--text", "No advice");
   const filter = label => `.supervisor-filters ${label}`;
   await browser("fill", filter("label:nth-child(1) input"), root);

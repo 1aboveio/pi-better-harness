@@ -6,6 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 
 afterEach(cleanupHarnesses);
 
+const { createAssignmentReader } = await import(new URL('../assignment-observation.mjs', import.meta.url).href);
+
 function fixture() {
     const h = createHarness();
     registerOperation(h.store);
@@ -38,6 +40,33 @@ test("terminal failure atomically disarms dispatch, transfers pins, and preserve
     assert.equal(events.length, 1);
     assert.equal(events[0].type, "assignment-outcome");
     assert.equal(events[0].eventId, outcome.eventId);
+});
+
+test("terminal assignment retains the writer fence without blocking a runtime handoff", () => {
+    const { h, input, claim } = fixture();
+    const reader = createAssignmentReader(h.path);
+    try {
+        assert.partialDeepStrictEqual(reader.upgradeObligations(), [{ kind: 'resume-claim', id: claim.claimId, state: 'published' }]);
+        h.store.recordAssignmentOutcome(input);
+        assert.deepEqual(reader.upgradeObligations(), []);
+        assert.equal(h.store.listResumeClaims()[0].state, 'published');
+    } finally { reader.close(); }
+});
+
+test("a consumed wait retains its claim across handoff after assignment completion", () => {
+    const { h, input, wait, claim } = fixture();
+    const reader = createAssignmentReader(h.path);
+    try {
+        const ref = { waitId: wait.waitId, generation: wait.generation, owner: workerOwner };
+        h.store.recordEvidenceRead({ ...ref, operationId: 'op-build-1', terminalRevision: 1 });
+        h.store.acknowledgeResult({ ...ref, disposition: 'continue', note: 'Interpreted failure',
+            terminalRevisions: [{ operationId: 'op-build-1', revision: 1 }] });
+        assert.equal(h.store.getWait(wait)?.phase, 'consumed');
+        assert.deepEqual(reader.upgradeObligations(), [{ kind: 'resume-claim', id: claim.claimId, state: 'published' }]);
+        h.store.recordAssignmentOutcome(input);
+        assert.deepEqual(reader.upgradeObligations(), []);
+        assert.equal(h.store.listResumeClaims()[0].state, 'published');
+    } finally { reader.close(); }
 });
 
 test("decision replay survives reload and cannot rewrite terminal truth", () => {

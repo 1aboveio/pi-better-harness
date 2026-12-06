@@ -3,14 +3,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readSupervisorSettings, setSupervisorEnabled, setSupervisorScenario } from "../extensions/settings/supervisor.ts";
+import { readSupervisorSettings, setSupervisorEnabled, setSupervisorGate, setSupervisorScenario } from "../extensions/settings/supervisor.ts";
 import { readHarnessSettings, updateHarnessSetting } from "../extensions/shared-harness-settings.ts";
 
 test("Supervisor settings preserve other selections and agent-directory settings", t => {
   const dir = mkdtempSync(join(tmpdir(), "pi-supervisor-"));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const seams = { agentDir: () => dir };
-  assert.deepEqual(readSupervisorSettings(seams), {enabled:false, scenarios:[]});
+  const initial = readSupervisorSettings(seams);
+  assert.equal(initial.enabled, false);
+  assert.deepEqual(initial.scenarios, []);
+  assert.equal(initial.gate.mode, "Auto");
   assert.deepEqual(readHarnessSettings(seams), {});
   updateHarnessSetting("supervisorMode", () => ({enabled:false, scenarios:["unrecognized-saved-scenario"]}), seams);
   updateHarnessSetting("unrelated", () => "retained", seams);
@@ -21,5 +24,13 @@ test("Supervisor settings preserve other selections and agent-directory settings
   const enabled = setSupervisorEnabled(true, seams);
   assert.notEqual(enabled.revision, selected.revision);
   assert.deepEqual(readSupervisorSettings(seams), enabled);
+  const gate = {mode:"Decision", classifier:"openrouter/openai/decision", cooldownSeconds:0, conditions:["tool-error"]};
+  const updated = setSupervisorGate(gate, seams);
+  assert.notEqual(updated.revision, enabled.revision);
+  assert.deepEqual(updated.scenarios, enabled.scenarios);
+  assert.deepEqual(readSupervisorSettings(seams).gate, gate);
+  assert.equal(setSupervisorGate(gate, seams).revision, updated.revision);
+  assert.throws(() => setSupervisorGate({...gate, cooldownSeconds:-1}, seams), /cooldown/);
+  assert.deepEqual(readSupervisorSettings(seams), updated);
   assert.equal(readHarnessSettings(seams).unrelated, "retained");
 });

@@ -309,6 +309,37 @@ async function supervisorSettings() {
     input.onchange = () => save(input, {op:"scenario", id, selected:input.checked});
   }
   switchInput.onchange = () => save(switchInput, {op:"enabled", enabled:switchInput.checked});
+  const triggerForm = box("form", "supervisor-trigger-form");
+  const gateFields = box("fieldset", "catalog-defaults");
+  gateFields.append(node("legend", "Event triggers"));
+  const gateMode = node("select");
+  for (const value of ["Auto", "Decision", "Rule"]) gateMode.append(new Option(value, value));
+  const classifier = node("input");
+  classifier.placeholder = "provider/model";
+  classifier.maxLength = 200;
+  const cooldown = node("input");
+  Object.assign(cooldown, {type:"number", min:"0", max:"3600", step:"1", required:true});
+  gateFields.append(field("Classifier mode", gateMode), field("Pi classifier model", classifier), field("Review cooldown (seconds)", cooldown));
+  const conditions = new Map();
+  for (const [id, label] of [["repeated-read", "Repeated reads"], ["commit-change", "Commit changes"],
+    ["tool-error", "Tool errors"], ["tool-success", "Successful tools"], ["no-progress", "No-progress deadlines"]]) {
+    const input = node("input");
+    input.type = "checkbox";
+    const name = field(label, input);
+    name.className = "supervisor-trigger-choice";
+    name.prepend(input);
+    conditions.set(id, input);
+    gateFields.append(name);
+  }
+  const saveTriggers = node("button", "Save trigger settings");
+  gateFields.append(saveTriggers);
+  triggerForm.append(gateFields);
+  triggerForm.onsubmit = event => {
+    event.preventDefault();
+    void save(saveTriggers, {op:"gate", gate:{mode:gateMode.value, classifier:classifier.value.trim(), cooldownSeconds:cooldown.valueAsNumber,
+      conditions:[...conditions].filter(([, input]) => input.checked).map(([id]) => id)}});
+  };
+  gateMode.onchange = () => { classifier.disabled = gateMode.value === "Rule"; };
   let current = data.settings;
   const display = () => {
     switchInput.checked = current.enabled;
@@ -316,24 +347,37 @@ async function supervisorSettings() {
     for (const [id, input] of inputs) input.checked = current.scenarios.includes(id);
   };
   const save = async (input, change) => {
-    switchInput.disabled = controls.disabled = true;
+    switchInput.disabled = controls.disabled = gateFields.disabled = true;
     status.textContent = "Saving…";
     try {
       current = await api("supervisor_settings", change);
-      status.textContent = "Supervisor settings saved.";
+      if (change.op === "gate") {
+        displayGate();
+        classifierStatus.textContent = current.classifierAvailability;
+      }
+      status.textContent = change.op === "gate" ? "Trigger settings saved." : "Supervisor settings saved.";
     } catch (error) { status.textContent = error.message; }
     finally {
       display();
-      switchInput.disabled = controls.disabled = false;
+      switchInput.disabled = controls.disabled = gateFields.disabled = false;
       if (input.isConnected && document.activeElement === document.body) input.focus();
     }
   };
+  function displayGate() {
+    gateMode.value = current.gate.mode;
+    classifier.value = current.gate.classifier;
+    classifier.disabled = gateMode.value === "Rule";
+    cooldown.value = current.gate.cooldownSeconds;
+    for (const [id, input] of conditions) input.checked = current.gate.conditions.includes(id);
+  }
   display();
-  settings.append(master, controls, status);
+  displayGate();
+  settings.append(master, controls, triggerForm, status);
 
   const capability = box("section", "supervisor-settings-section");
   const facts = box("dl", "metadata");
-  for (const [name, detail] of Object.entries(data.capabilities)) facts.append(node("dt", name), node("dd", detail));
+  const classifierStatus = node("dd", data.capabilities.Classifier);
+  for (const [name, detail] of Object.entries(data.capabilities)) facts.append(node("dt", name), name === "Classifier" ? classifierStatus : node("dd", detail));
   capability.append(node("h2", "Availability"), facts);
 
   const diagnostic = box("section", "supervisor-settings-section");
