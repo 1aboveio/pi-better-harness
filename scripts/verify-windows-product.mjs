@@ -64,7 +64,7 @@ function verifyBootstrap(directory) {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 180000,
   });
 }
-function verify(directory, mode = "fresh") {
+function verify(directory, mode = "fresh", stateRoot = root) {
   const fixtures = [
     ["./fixtures/windows-public-tools.mjs", "windows-public-tools.mjs"],
     ["./fixtures/subagent-console.ps1", "subagent-console.ps1"],
@@ -78,10 +78,11 @@ function verify(directory, mode = "fresh") {
   if (mode !== "fresh") flags.push("--recover");
   if (mode === "switch-cache") flags.push("--switch-cache");
   if (mode === "fallback") flags.push("--check-fallback");
+  if (stateRoot !== root) flags.push("--split-state");
   let launchEnv = env;
   if (mode === "fallback") launchEnv = { ...env, PI_SERVER_RUNTIME_ROOT: join(ancestor, "rejected-cache") };
-  else if (mode !== "fresh" && approvedCache) launchEnv = { ...env, LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: approvedCache };
-  execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...flags], {
+  else if (approvedCache && (mode !== "fresh" || stateRoot !== root)) launchEnv = { ...env, LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: approvedCache };
+  execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", stateRoot, ...flags], {
     cwd: directory, env: launchEnv, stdio: "inherit", windowsHide: true, timeout: 840000,
   });
 }
@@ -228,7 +229,7 @@ function verifyStartupProfile(directory, entries, modes) {
     });
   }
 }
-function verifyC1Experiment() {
+function verifyC1Experiment(install) {
   const releases = join(approvedCache, "releases");
   const entries = readdirSync(releases).filter(name => /^[a-f0-9]{64}$/.test(name));
   assert.equal(entries.length, 1, "Expected one verified Windows runtime release");
@@ -240,6 +241,7 @@ function verifyC1Experiment() {
   const artifactScript = fileURLToPath(new URL("./experiments/c1-artifact.mjs", import.meta.url));
   const probeScript = fileURLToPath(new URL("./experiments/c1-windows-probe.mjs", import.meta.url));
   const bootstrapProbe = fileURLToPath(new URL("./experiments/trusted-bootstrap-probe.mjs", import.meta.url));
+  const managedEntryProbe = fileURLToPath(new URL("./experiments/managed-entry-probe.mjs", import.meta.url));
   const invoke = (args, cwd = packages) => {
     const result = spawnSync(node, args, {
       cwd, env: { SystemRoot: process.env.SystemRoot, TEMP: temp, TMP: temp },
@@ -257,11 +259,12 @@ function verifyC1Experiment() {
   assert.equal(build(repeatArtifact), digest, "Repeated builder manifest differs");
   console.log("C1 repeated artifact manifest", digest);
 
-  for (const [name, directory] of [
+  const layouts = [
     ["strict", approvedCache],
     ["volume-0x4", readFileSync("corporate-volume-cache.txt", "utf8")],
     ["profile-0x1201bf", readFileSync("corporate-c1-profile-child.txt", "utf8")],
-  ]) {
+  ];
+  for (const [name, directory] of layouts) {
     const destination = join(directory, "c1-verified-tree");
     const anchor = name === "strict" ? directory : dirname(directory);
     const marker = join(anchor, "node_modules", "pi-1066-marker");
@@ -284,10 +287,26 @@ function verifyC1Experiment() {
       assert.notEqual(after.stock.cjsRequireResolve, before.stock.cjsRequireResolve);
       assert.notEqual(after.stock.esmImportMetaResolve, before.stock.esmImportMetaResolve);
       assert.notEqual(after.stock.findPackageJSON.selectedPath, before.stock.findPackageJSON.selectedPath);
+      console.log(invoke([managedEntryProbe, destination, name], directory).trim());
     } finally {
       rmSync(marker, { recursive: true, force: true });
     }
   }
+  const failures = [];
+  for (const [name, directory] of layouts.slice(1)) {
+    const state = mkdtempSync(join(directory, "split-state-"));
+    try {
+      verify(install, "fresh", state);
+      verify(install, "offline", state);
+      console.log(JSON.stringify({ probe: "managed-split-state", case: name, status: "passed", codeCache: approvedCache }));
+    } catch (error) {
+      console.error(JSON.stringify({ probe: "managed-split-state", case: name, status: "failed", error: error.message }));
+      failures.push(error);
+    } finally {
+      rmSync(state, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 });
+    }
+  }
+  if (failures.length) throw new AggregateError(failures, "Split code and state acceptance failed");
 }
 
 try {
@@ -327,7 +346,7 @@ try {
         assert.equal(existsSync(join(approvedCache, "releases")), false);
         verify(install, "switch-cache");
         assert.ok(readdirSync(join(approvedCache, "releases")).length, "cold start did not populate the override cache");
-        if (process.argv.includes("--c1-experiment")) verifyC1Experiment();
+        if (process.argv.includes("--c1-experiment")) verifyC1Experiment(install);
       }
       const reinstall = join(packages, "clean reinstall");
       mkdirSync(reinstall);

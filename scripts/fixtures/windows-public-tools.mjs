@@ -17,6 +17,7 @@ const agent = join(root, "agent"), workspace = join(root, "project"), session = 
 const recovering = process.argv.includes("--recover");
 const switchingCache = process.argv.includes("--switch-cache");
 const checkFallback = process.argv.includes("--check-fallback");
+const splitState = process.argv.includes("--split-state");
 mkdirSync(agent, { recursive: true }); mkdirSync(workspace, { recursive: true });
 const { defaultSandboxPermissions } = await import(pathToFileURL(join(harness, "node_modules/pi-better-sandbox/permissions.ts")));
 const permissions = defaultSandboxPermissions();
@@ -177,6 +178,7 @@ try {
       const identity = JSON.parse(status.stdout);
       assert.equal(identity.agentDir, agent);
       assert.ok(identity.instanceId);
+      if (splitState) assert.doesNotMatch(status.stderr, /PI_SERVER_RUNTIME_ROOT was unavailable/i);
       if (checkFallback) {
         const message = "PI_SERVER_RUNTIME_ROOT was unavailable. Using runtime cache " + join(env.LOCALAPPDATA, "PiBetter", "managed-runtime");
         assert.equal(status.stderr.includes(message), !instance, status.stderr);
@@ -202,6 +204,7 @@ try {
     }));
     const started = await call("subagent_spawn", { prompt, model: "test/model", tools: "read", callback: false }, true);
     assert.ok(!started.isError && started.result.details?.runId, output(started));
+    if (splitState) assert.equal(started.result.details.executionMode, "managed", output(started));
     // call() has observed the foreground process exit. Only now may its child complete.
     writeFileSync(join(workspace, "release-" + hash(prompt)), "");
     await recover("subagent_result", { id: started.result.details.runId, all: true }, result);
@@ -236,6 +239,7 @@ try {
     const bg = await call("bg_task_spawn", { shell: false, argv: [process.execPath, "-e", `console.log(${JSON.stringify(result)})`] });
     const task = bg.result.details?.id;
     assert.ok(!bg.isError && task, output(bg));
+    if (splitState) assert.equal(bg.result.details.executionMode, "managed", output(bg));
     await recover("bg_task_log", { id: task }, result);
     if (process.platform === "win32") {
       const refused = await call("subagent_spawn", { prompt: "Check required confinement", tools: "read", sandbox: true, callback: false });

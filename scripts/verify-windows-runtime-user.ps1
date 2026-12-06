@@ -166,6 +166,7 @@ try {
                 Copy-Item "$PSScriptRoot/experiments/c1-artifact.mjs","$PSScriptRoot/experiments/c1-windows-probe.mjs" $experiments.FullName
                 Copy-Item "$PSScriptRoot/experiments/loader-boundary-comparison.mjs" $experiments.FullName
                 Copy-Item "$PSScriptRoot/experiments/trusted-bootstrap-probe.mjs" $experiments.FullName
+                Copy-Item "$PSScriptRoot/experiments/managed-entry-probe.mjs" $experiments.FullName
                 $fixtureServer = Join-Path $root 'packages/pi-better-server'
                 $fixtureFormat = New-Item -ItemType Directory -Path "$fixtureServer/scripts/private-runtime" -Force
                 $fixtureStartup = New-Item -ItemType Directory -Path "$fixtureServer/src/startup" -Force
