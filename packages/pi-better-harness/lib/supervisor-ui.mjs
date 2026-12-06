@@ -382,10 +382,19 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     const controls = element("div", undefined, "actions");
     const selection = {workspace:row.workspace, sessionId:row.sessionId, eventId:row.id};
     const invoke = (op, message) => async event => {
+      const version = generation;
       const control = event.currentTarget;
       control.disabled = true;
-      try { put(await request(op, selection)); status.textContent = message; }
-      catch (error) { status.textContent = error.message; control.disabled = false; }
+      try {
+        const updated = await request(op, selection);
+        if (version !== generation) return;
+        put(updated);
+        status.textContent = message;
+      } catch (error) {
+        if (version !== generation) return;
+        status.textContent = error.message;
+        control.disabled = false;
+      }
     };
     if (row.reviewId) controls.append(link("Open steering review", reviewHref(row.reviewId)));
     else if (!row.requested) controls.append(button("Request review", invoke("event-review", "Scoped review requested.")));

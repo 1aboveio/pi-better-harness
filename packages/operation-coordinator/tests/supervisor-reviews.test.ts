@@ -63,8 +63,13 @@ test("owner filters page observations and recover event, diagnosis, confirmation
         CROSS JOIN supervisor_events e ON e.seq = source.event_seq
         WHERE source.workspace = ? AND source.session_id = ? AND source.trigger_type = ? AND source.result = ? AND source.seq > ?
         ORDER BY source.seq LIMIT ?`);
+    const requestPlan = queryDb.prepare(`EXPLAIN QUERY PLAN SELECT * FROM supervisor_events
+        WHERE workspace = ? AND session_id = ? AND requested = 1 AND seq > ? ORDER BY seq LIMIT 16`);
     for (const count of [1, 16]) {
-        for (let i = 0; i < count; i++) events.record({ ...scope, sessionId: `unrelated-${i}` }, row(`unrelated-${count}-${i}`));
+        for (let i = 0; i < count; i++) {
+            const foreign = events.record({ ...scope, sessionId: `unrelated-${i}` }, row(`unrelated-${count}-${i}`))!;
+            events.request(foreign);
+        }
         const before = events.page(filter, {}).cursor;
         const observed = events.record(scope, row(`observation-${count}`))!;
         assert.equal(events.page(filter, { after: before }).events[0]?.id, observed.id);
@@ -72,6 +77,10 @@ test("owner filters page observations and recover event, diagnosis, confirmation
         const plan = replayPlan.all(scope.workspace, scope.sessionId, filter.trigger, filter.result, before, 33).map(row => String(row.detail));
         assert.match(plan.join("\n"), /SEARCH source .*workspace=\? AND session_id=\? AND trigger_type=\? AND result=\? AND seq>\?/);
         assert.match(plan.join("\n"), /SEARCH e USING INTEGER PRIMARY KEY/);
+        for (const after of [0, observed.sequence]) {
+            assert.match(String(requestPlan.get(scope.workspace, scope.sessionId, after)?.detail),
+                /SEARCH supervisor_events USING INDEX supervisor_events_requested \(workspace=\? AND session_id=\? AND seq>\?\)/);
+        }
     }
     const missed = events.reportMissed(events.get(scope, "saved-0")!);
     assert.equal(events.reportMissed(missed).missedId, missed.missedId);

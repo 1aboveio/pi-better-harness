@@ -55,13 +55,21 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     finally { clearTimeout(timer); }
   }
 
-  async function readRequests(active: ExtensionContext) {
+  async function readRequests(active: ExtensionContext, attachment: Attachment) {
     if (!events || !scenarioRevision("stall-diagnosis")) return;
     readingEvents = true;
     eventWake = false;
+    const current = () => ctx === active && connection === attachment;
     try {
-      const result = await eventRequest("event-requests", {});
-      if (ctx === active) await events.requested(active, result.events);
+      let after = 0;
+      while (current() && scenarioRevision("stall-diagnosis")) {
+        if (!active.isIdle()) { eventWake = true; break; }
+        const page = await eventRequest("event-requests", { after }) as { events: SupervisorEvent[] };
+        if (!current() || !page.events.length) break;
+        if (!active.isIdle()) { eventWake = true; break; }
+        await events.requested(active, page.events);
+        after = page.events.at(-1)!.sequence;
+      }
     } catch { /* Requests remain in SQLite for reattachment. */ }
     finally { readingEvents = false; if (eventWake) schedule(); }
   }
@@ -84,7 +92,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       if (!available()) { connection?.client.close(); return; }
       if (!connection && (active.isIdle() || events && scenarioRevision("stall-diagnosis"))) void attach(active);
       else if (connection && active.isIdle()) {
-        if (eventWake && !readingEvents) void readRequests(active);
+        if (eventWake && !readingEvents) void readRequests(active, connection);
         if (full || wakes.size) void drain(active, connection);
       }
     });
@@ -248,7 +256,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       }
       reconnects = 0;
     } catch { client.close(); }
-    finally { draining = false; if (full || wakes.size) schedule(); }
+    finally { draining = false; if (full || wakes.size || eventWake) schedule(); }
   }
 
   function defer(generation: number) {

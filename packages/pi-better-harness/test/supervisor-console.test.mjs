@@ -263,6 +263,55 @@ test("Supervisor reviews use authenticated requests and explicit decisions in th
   assert.equal(deliveries.length, 2);
 });
 
+test("late Supervisor event actions leave the newly selected filter and cursor intact", {
+  skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:30000,
+}, async t => {
+  const web = await consoleServer(t);
+  const browser = consoleBrowser(t, "f");
+  await browser("open", new URL("/supervisor/events#" + web.token, web.url).href);
+  for (const [label, op, update] of [
+    ["Report missed trigger", "event-missed", {missedId:"report"}],
+    ["Request review", "event-review", {requested:true}],
+  ]) {
+    const result = JSON.parse(await browser("eval", `(async () => {
+      const {mountSupervisorEvents} = await import('/supervisor-ui.mjs');
+      history.replaceState(null, '', '?sessionId=A');
+      const [content, actions, status] = Array.from({length:3}, () => document.createElement('div'));
+      const fixture = document.createElement('section');
+      fixture.append(content, actions, status);
+      document.body.append(fixture);
+      const row = {id:'event-A', sequence:1, workspace:'/workspace', sessionId:'A', trigger:'healthy-wait',
+        at:1, gate:{source:'Rule', result:'skip', reason:'Waiting'}};
+      const response = Promise.withResolvers();
+      let action, refresh;
+      const request = async (op, fields) => {
+        if (op !== 'events') { action = {op, fields}; return response.promise; }
+        if (fields.after !== undefined) refresh = fields;
+        return fields.sessionId === 'A' ? {cursor:10, events:[row]} : {cursor:20, events:[]};
+      };
+      const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+      mountSupervisorEvents({request, content, actions, status});
+      await flush();
+      content.querySelector('summary').click();
+      [...content.querySelectorAll('button')].find(button => button.textContent === ${JSON.stringify(label)}).click();
+      content.querySelectorAll('form input')[1].value = 'B';
+      content.querySelector('form').requestSubmit();
+      await flush();
+      response.resolve({...row, ...${JSON.stringify(update)}});
+      await flush();
+      actions.querySelector('button').click();
+      await flush();
+      const result = {action, refresh, filter:location.search, rows:content.querySelectorAll('.supervisor-event').length, notice:status.textContent};
+      fixture.remove();
+      return result;
+    })()`));
+    assert.deepEqual(result, {
+      action:{op, fields:{workspace:"/workspace", sessionId:"A", eventId:"event-A"}},
+      refresh:{sessionId:"B", after:20}, filter:"?sessionId=B", rows:0, notice:"",
+    }, label);
+  }
+});
+
 test("headless owners configure Supervisor and review owner-scoped Events and Pending", {
   skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:120000,
 }, async t => {
@@ -275,6 +324,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const { observedProfile } = await import("../../pi-better-background-tasks/src/shared-runtime-profile.ts");
   const { OUTCOME_ENTRY } = await import("../extensions/task-context/outcome-state.ts");
   const { waitFor } = await import("../../pi-better-server/test/helpers.ts");
+  const { openStore } = await import("../../operation-coordinator/src/store.ts");
   const root = realpathSync(mkdtempSync(join(tmpdir(), "sv-")));
   const ownerDir = join(root, "owner"), otherDir = join(root, "other");
   for (const agentDir of [ownerDir, otherDir]) mkdirSync(agentDir);
@@ -621,8 +671,33 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
 
   await stopRuntime();
   await startRuntime();
+  const foreignScope = {...scope, sessionId:peerManager.getSessionId()};
+  const ids = Array.from({length:17}, (_, index) => `reconnect-${index}`);
+  const history = openStore({path:join(ownerDir, "operation-coordinator.sqlite")});
+  try {
+    for (const [ownerScope, eventIds] of [[scope, ids], [foreignScope, ["peer-queued"]]]) {
+      for (const id of eventIds) history.supervisorEvents().record(ownerScope, {
+        id, trigger:"healthy-wait", at:1, branch:"older-branch", outcome:"older-outcome", outcomeRevision:"older-revision",
+        settingsRevision:"older-setting", evidenceRevision:id, evidence:"An earlier wait", timing:"Registered wait",
+        gate:{source:"Rule", result:"skip", reason:"Registered wait"},
+      });
+    }
+  } finally { history.close(); }
+  assert.match((await api("events", scope)).coverage, /disconnected/);
+  for (const id of ids) assert.equal((await api("event-review", {...scope, eventId:id})).requested, true);
+  assert.equal((await api("event-review", {...foreignScope, eventId:"peer-queued"})).requested, true);
   const restarted = await headless(ownerDir, SessionManager.open(sessionFile));
   assert.match(await restarted.review(), /No completed review/);
+  const readRequests = async () => (await api("events", scope)).events.filter(row => ids.includes(row.id));
+  await waitFor("all 17 requests to reach a diagnosis after reconnection", async () => {
+    const rows = await readRequests();
+    return rows.length === ids.length && rows.every(row => !row.requested && row.diagnosis === "Historical evidence is outside the current stall scope");
+  }, 5000).catch(async error => {
+    t.diagnostic(`Still queued after reattachment: ${(await readRequests()).filter(row => row.requested).map(row => row.id).join(", ")}`);
+    throw error;
+  });
+  assert.equal((await api("event-detail", {...foreignScope, eventId:"peer-queued"})).requested, true);
+  assert.deepEqual(steering(SessionManager.open(sessionFile)).map(entry => entry.content), [approved]);
   const restartedWeb = await consoleServer(t, ownerDir);
   await open(restartedWeb, "/supervisor/settings");
   await enabled(true);

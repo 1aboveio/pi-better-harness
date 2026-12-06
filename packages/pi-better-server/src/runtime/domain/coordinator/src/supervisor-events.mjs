@@ -61,10 +61,10 @@ export class SupervisorEvents {
         this.alive();
         run(this.ctx, `UPDATE supervisor_events SET requested = 1 WHERE seq = ? AND requested = 0 AND review_id IS NULL`, row.sequence);
     }
-    requested(scope) {
+    requested(scope, after = 0) {
         this.alive();
-        return getRows(this.ctx, `SELECT * FROM supervisor_events WHERE workspace = ? AND session_id = ? AND requested = 1
-            ORDER BY seq LIMIT 16`, scope.workspace, scope.sessionId).map(event);
+        return getRows(this.ctx, `SELECT * FROM supervisor_events WHERE workspace = ? AND session_id = ? AND requested = 1 AND seq > ?
+            ORDER BY seq LIMIT 16`, scope.workspace, scope.sessionId, after).map(event);
     }
     diagnose(row, diagnosis, draft) {
         this.alive();

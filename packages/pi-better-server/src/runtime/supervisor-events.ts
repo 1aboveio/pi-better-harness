@@ -58,7 +58,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
         if (!saved) throw new Error("Supervisor event unavailable for this owner.");
         return saved;
       }
-      if (command.action === "event-requests") return { events: journal.requested(scope) };
+      if (command.action === "event-requests") return { events: journal.requested(scope, cursor(command.after)) };
       if (command.action !== "event-diagnose") throw new Error("Unknown Supervisor event action.");
       const row = journal.get(scope, text(command.eventId, "event ID"));
       if (!row || row.gate.result !== "review" && !row.requested) throw new Error("Supervisor event is unavailable for diagnosis.");
