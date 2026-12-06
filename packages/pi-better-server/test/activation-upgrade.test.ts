@@ -550,6 +550,22 @@ test("installed compatible upgrade reconnects a session while its durable backgr
   assert.equal(store.getWait(waitRef)?.phase, "waiting");
 
   const previousGeneration = remote.generation;
+  // A different assignment has ended, but its published claim must still fence a late writer.
+  const worker = { kind: "worker-conversation" as const, sessionId: "prior-worker", workspace: env.cwd };
+  const assignmentId = "prior-assignment";
+  store.registerAssignment({ assignmentId, owner: worker, recipient: operation.owner });
+  store.registerOperation({ operationId: "prior-operation", taskId: "bgs_0123456789abcdef0123", launchToken: "prior-token", owner: worker,
+    observer: { kind: "local-supervisor", version: "1" } });
+  store.recordTerminalOutcome({ operationId: "prior-operation", eventId: "prior-exit", owner: worker, outcome: "failed", reason: "Exited", evidence: [] });
+  const prior = store.registerWait({ owner: worker, origin: { assignmentRef: assignmentId },
+    dependencies: [{ operationId: "prior-operation" }], continuationNote: "Inspect result" }).wait;
+  const claim = store.claimResume({ waitId: prior.waitId, generation: prior.generation, expectedCancelEpoch: 0,
+    lease: { ownerId: "previous-manager" }, reservedCheckpointId: "prior-checkpoint" }).claim;
+  store.publishResumeAttempt({ waitId: prior.waitId, generation: prior.generation, claimId: claim.claimId,
+    claimToken: claim.claimToken, attemptId: "prior-attempt", launchToken: "prior-launch" });
+  store.recordAssignmentOutcome({ assignmentId, owner: worker, recipient: operation.owner, revision: 1, outcome: "failed",
+    reason: "Terminal with retained writer fence", processUncertain: true, evidence: [],
+    waits: [{ waitId: prior.waitId, generation: prior.generation, cancelEpoch: 0 }] });
   const outcome = await installed(after, "upgrade-with-task");
   assert.ok(["ready", "deferred"].includes(outcome.status), JSON.stringify(outcome));
   const next = await waitFor("automatic reconnection while the task is held", () => {
