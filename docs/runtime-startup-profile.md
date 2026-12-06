@@ -6,6 +6,8 @@ When a loaded component requests Managed or Auto, Pi gives one shared startup at
 
 A successful attempt retains the verified Server instance with one connection for the process lifetime. A lost connection can reconnect to that same instance within a bounded deadline. Task-ID log and stop requests use the same owner fence as launches. After Server replacement, open a new Pi process to verify the new instance and recover work from its existing receipts and recorded ownership.
 
+When startup did not verify an owner, explicit task inspection and cancellation can still use an already running Server. Each request verifies the registration, transport, and recorded live owner before sending a task request. The existing task authorization still applies. This does not start Server or change the startup decision.
+
 Auto can select Direct after a classified infrastructure failure and a successful shared-state check by that component. Each Auto participant checks its own ability to verify shared state. Every Direct launch still checks its requested capabilities, stored state and current permission policy. Explicit Managed reports a startup failure as unavailable. Direct does not provide durable wait, worker continuation, or Supervisor capabilities unless a separate component selects Managed and supplies the verified Server capability required by the feature.
 
 ## Server consumers

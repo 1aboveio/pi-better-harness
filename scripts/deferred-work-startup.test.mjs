@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -13,6 +13,9 @@ import background from "../packages/pi-better-background-tasks/src/index.ts";
 import goal from "../packages/pi-better-goal/src/index.ts";
 import subagents from "../packages/pi-better-subagents/index.ts";
 import supervisor from "../packages/pi-better-harness/extensions/supervisor/index.ts";
+import { claimDaemonOwner, inspectDaemonOwner } from "../packages/pi-better-server/src/daemon-owner.ts";
+import { foregroundProfile } from "../packages/harness-settings/runtime-profile.ts";
+import { verifyManagedFallbackState } from "../packages/harness-settings/runtime-fallback-state.ts";
 
 for (const resumed of [false, true]) {
   test(`ordinary Pi input with a stalled runtime handshake in a ${resumed ? "restored" : "fresh"} session`, { timeout: 15000 }, async t => {
@@ -169,3 +172,99 @@ for (const resumed of [false, true]) {
     }
   });
 }
+
+test("explicit task tools verify existing state after a cache-only startup failure", { timeout: 15_000 }, async t => {
+  const root = realpathSync(mkdtempSync("/tmp/pi-existing-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
+  const release = claimDaemonOwner(root);
+  const recorded = inspectDaemonOwner(root);
+  assert.equal(recorded.status, "live");
+  const owner = { agentDir: root, serverDir: root, instanceId: recorded.owner.token };
+  const requests = [];
+  const sockets = new Set();
+  const server = createServer(socket => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => sockets.delete(socket));
+    createInterface({ input: socket }).on("line", line => {
+      const request = JSON.parse(line);
+      requests.push(request.type);
+      const data = request.type === "hello" ? { ...owner, capabilities: request.requiredCapabilities } :
+        request.type === "runtime_background_tool" ? { content: [{ type: "text", text: "existing Background task" }] } :
+        { status: "ready", instanceId: owner.instanceId, scopeRevision: "1", seq: 1, rows: [], totalMatching: 0 };
+      socket.write(JSON.stringify({ id: request.id, success: true, data }) + "\n");
+    });
+  });
+  let session;
+  t.after(async () => {
+    if (session) {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      session.dispose();
+    }
+    for (const socket of sockets) socket.destroy();
+    await new Promise(resolve => server.close(resolve));
+    release();
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const socketPath = join(root, "pi-server.sock");
+  server.listen(socketPath);
+  await once(server, "listening");
+  chmodSync(socketPath, 0o600);
+  const registration = join(root, "server-registration-v1.json");
+  writeFileSync(registration, JSON.stringify({ version: 1, agentDir: root, serverDir: root }), { mode: 0o666 });
+  chmodSync(registration, 0o666);
+  const client = new URL(`data:text/javascript,${encodeURIComponent(`export function ensureRuntimeInBackground() {
+    throw Object.assign(new Error('Fixture executable cache is unavailable'), {
+      code: 'MANAGED_STARTUP_UNAVAILABLE', phase: 'runtime-cache-root',
+    });
+  }`)}`);
+  const profile = foregroundProfile(root);
+  const verifyState = () => verifyManagedFallbackState(root, new URL("../packages/pi-better-subagents/runtime-client/src/runtime/", import.meta.url));
+  profile.join("subagents", { client, verifyState });
+  profile.join("backgroundTasks", { client, verifyState });
+  const settingsManager = SettingsManager.inMemory();
+  const resourceLoader = new DefaultResourceLoader({ cwd: root, agentDir: root, settingsManager,
+    noExtensions: true, noSkills: true, noContextFiles: true, noThemes: true, noPromptTemplates: true,
+    extensionFactories: [subagents, background] });
+  await resourceLoader.reload();
+  assert.deepEqual(resourceLoader.getExtensions().errors, []);
+  ({ session } = await createAgentSession({ cwd: root, agentDir: root, sessionManager: SessionManager.inMemory(root), settingsManager, resourceLoader }));
+  await session.bindExtensions({ mode: "rpc" });
+  const startup = await profile.start();
+  assert.equal(startup.managed.failure.stage, "runtime-cache-root");
+  assert.deepEqual(startup.backends, {});
+  assert.match(startup.refusals.backgroundTasks.message, /Unsafe runtime registration/);
+
+  const ctx = session.extensionRunner.createContext();
+  const taskId = "bgs_00000000000000000001";
+  const calls = [
+    ["bg_task_log", { id: taskId }], ["bg_task_stop", { id: taskId }], ["subagent_list", { source: "managed", all: true, limit: 1 }],
+  ];
+  const run = (name, params, phase) => session.getToolDefinition(name).execute(`${phase}-${name}`, params, undefined, undefined, ctx);
+  for (const [name, params] of calls) await assert.rejects(run(name, params, "unsafe"), /Unsafe runtime registration/);
+  assert.deepEqual(requests, [], "refusing untrusted registration must precede network and task requests");
+
+  chmodSync(registration, 0o600);
+  chmodSync(socketPath, 0o666);
+  for (const [name, params] of calls) await assert.rejects(run(name, params, "unsafe-socket"), /Unsafe runtime socket/);
+  assert.deepEqual(requests, [], "refusing an unsafe socket must precede network and task requests");
+
+  chmodSync(socketPath, 0o600);
+  const expectedOwner = owner.instanceId;
+  owner.instanceId = "wrong-owner";
+  for (const [name, params] of calls) await assert.rejects(run(name, params, "mismatch"), /Managed runtime owner changed/);
+  assert.equal(requests.filter(type => type === "runtime_background_tool" || type === "runtime_get_snapshot").length, 0);
+
+  owner.instanceId = expectedOwner;
+  for (const [name, params] of calls) {
+    const result = await run(name, params, "trusted");
+    assert.ok(!result.isError, JSON.stringify(result));
+    if (name.startsWith("bg_")) assert.match(result.content[0].text, /existing Background task/);
+  }
+  assert.equal(requests.filter(type => type === "runtime_background_tool").length, 2);
+  assert.equal(requests.filter(type => type === "runtime_get_snapshot").length, 1);
+  assert.ok(!requests.includes("runtime_get_status"), "explicit recovery must not reopen the startup decision");
+});

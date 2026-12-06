@@ -11,6 +11,7 @@ import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } fro
 import { backgroundListNeedsHistory, backgroundObservation } from "./work-observation.domain.mjs";
 import { supervisorConsultTool, supervisorOutcome } from "./ci-observation.domain.mjs";
 import { isHostedRuntime, observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
+import { verifyExistingManagedOwner } from "./shared-runtime-fallback-state.domain.mjs";
 /** Native host proof carries scope and captured policy. Watch evidence can reference the native session file. */
 export async function requestBackgroundTool(pi, ctx, key, tool, params, parameters, signal, existingTask = false) {
     if (signal?.aborted)
@@ -38,9 +39,13 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
         await backgroundObservation(pi, ctx);
     }
     signal?.throwIfAborted();
-    const root = realpathSync(agentDir);
-    const registration = JSON.parse(readFileSync(join(root, 'server-registration-v1.json'), 'utf8'));
-    if (registration.version !== 1 || registration.agentDir !== root)
+    const frozenOwner = startup?.managed.status === 'available' ? startup.managed.owner : undefined;
+    const existingOwner = existingTask && !frozenOwner
+        ? await verifyExistingManagedOwner(agentDir, new URL('../runtime-client/src/runtime/', import.meta.url)) : undefined;
+    signal?.throwIfAborted();
+    const root = existingOwner?.agentDir ?? realpathSync(agentDir);
+    const registration = existingOwner ?? JSON.parse(readFileSync(join(root, 'server-registration-v1.json'), 'utf8'));
+    if (!existingOwner && (registration.version !== 1 || registration.agentDir !== root))
         throw new Error('Invalid runtime registration');
     const module = new URL('./shared-work-client.mjs', import.meta.url).href;
     const { connectWorkClient } = await import(module);
@@ -57,7 +62,7 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
     signal?.addEventListener('abort', abort, { once: true });
     try {
         const hello = await client.ready;
-        verifyRuntimeOwner(startup?.managed.status === 'available' ? startup.managed.owner : undefined, registration.serverDir, hello.instanceId);
+        verifyRuntimeOwner(frozenOwner ?? existingOwner, registration.serverDir, hello.instanceId);
         const policy = currentForegroundSandboxPolicy(pi);
         const branch = ctx.sessionManager.getBranch();
         const branchIds = branch.map(entry => entry.id).filter((value) => typeof value === 'string');

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { socketPathFor, WorkClient, connectWorkClient } from "./shared-work-client.mjs";
 import { observedProfile, verifyRuntimeOwner, type RuntimeOwner } from "./shared-runtime-profile.ts";
+import { verifyExistingManagedOwner } from "./shared-runtime-fallback-state.ts";
 export const TERMINAL_NAVIGATOR_RETENTION_MS = 30_000;
 
 let client: WorkClient | undefined;
@@ -149,12 +150,15 @@ async function collect(candidate: WorkClient, current: number) {
     return collecting;
 }
 
-async function openTransport(agentDir: string, signal?: AbortSignal, owner?: RuntimeOwner) {
-    const root = await realpath(agentDir);
-    const registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal }));
-    if (registration.version !== 1 || registration.agentDir !== root) throw new Error("Invalid canonical runtime registration");
+async function openTransport(agentDir: string, signal?: AbortSignal, owner?: RuntimeOwner, verifyExisting = false) {
+    const existingOwner = verifyExisting && !owner
+        ? await verifyExistingManagedOwner(agentDir, new URL("./runtime-client/src/runtime/", import.meta.url)) : undefined;
+    signal?.throwIfAborted();
+    const root = existingOwner?.agentDir ?? await realpath(agentDir);
+    const registration = existingOwner ?? JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal }));
+    if (!existingOwner && (registration.version !== 1 || registration.agentDir !== root)) throw new Error("Invalid canonical runtime registration");
     const candidate = await connectWorkClient(socketPathFor(registration.serverDir), root, [], { signal, timeoutMs: 2500 });
-    try { verifyRuntimeOwner(owner, registration.serverDir, (await candidate.ready).instanceId); }
+    try { verifyRuntimeOwner(owner ?? existingOwner, registration.serverDir, (await candidate.ready).instanceId); }
     catch (error) { candidate.close(); throw error; }
     return candidate;
 }
@@ -242,6 +246,7 @@ async function ensureObservation() {
 
 async function query(scope: object, exact = false) {
     const current = generation;
+    const signal = connectionAbort.signal;
     const root = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
     const profile = observedProfile(root);
     if (profile?.restartRequired("subagents")) throw profile.componentUnavailable("subagents");
@@ -249,8 +254,9 @@ async function query(scope: object, exact = false) {
     if (current !== generation) throw new Error("runtime-unavailable: observation closed");
     if (!context) {
         // An explicit status/history request may inspect an existing daemon.
-        // It does not activate a session subscription or acquire retention.
-        const candidate = await openTransport(root, connectionAbort.signal, startup?.managed.status === "available" ? startup.managed.owner : undefined);
+        // It does not activate a session subscription or start a daemon.
+        const owner = startup?.managed.status === "available" ? startup.managed.owner : undefined;
+        const candidate = await openTransport(root, signal, owner, true);
         try { return await candidate.get(scope); }
         finally { candidate.close(); }
     }

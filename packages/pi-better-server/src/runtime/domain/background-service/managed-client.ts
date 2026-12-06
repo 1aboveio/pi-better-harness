@@ -11,6 +11,7 @@ import { backgroundListNeedsHistory, backgroundObservation } from './work-observ
 import { supervisorConsultTool, supervisorOutcome } from './ci-observation.js';
 import type { RuntimeFailure } from './shared-runtime-mode.ts';
 import { isHostedRuntime, observedProfile, verifyRuntimeOwner, waitForProfile } from './shared-runtime-profile.ts';
+import { verifyExistingManagedOwner } from './shared-runtime-fallback-state.ts';
 /** Native host proof carries scope and captured policy. Watch evidence can reference the native session file. */
 export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, parameters?: unknown, signal?: AbortSignal, existingTask = false): Promise<any> {
     if (signal?.aborted)
@@ -36,9 +37,13 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
         await backgroundObservation(pi, ctx);
     }
     signal?.throwIfAborted();
-    const root = realpathSync(agentDir);
-    const registration = JSON.parse(readFileSync(join(root, 'server-registration-v1.json'), 'utf8'));
-    if (registration.version !== 1 || registration.agentDir !== root)
+    const frozenOwner = startup?.managed.status === 'available' ? startup.managed.owner : undefined;
+    const existingOwner = existingTask && !frozenOwner
+        ? await verifyExistingManagedOwner(agentDir, new URL('../runtime-client/src/runtime/', import.meta.url)) : undefined;
+    signal?.throwIfAborted();
+    const root = existingOwner?.agentDir ?? realpathSync(agentDir);
+    const registration = existingOwner ?? JSON.parse(readFileSync(join(root, 'server-registration-v1.json'), 'utf8'));
+    if (!existingOwner && (registration.version !== 1 || registration.agentDir !== root))
         throw new Error('Invalid runtime registration');
     const module = new URL('./shared-work-client.mjs', import.meta.url).href;
     const { connectWorkClient } = await import(module);
@@ -55,7 +60,7 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     signal?.addEventListener('abort', abort, { once: true });
     try {
         const hello = await client.ready;
-        verifyRuntimeOwner(startup?.managed.status === 'available' ? startup.managed.owner : undefined, registration.serverDir, hello.instanceId);
+        verifyRuntimeOwner(frozenOwner ?? existingOwner, registration.serverDir, hello.instanceId);
         const policy = currentForegroundSandboxPolicy(pi);
         const branch = ctx.sessionManager.getBranch();
         const branchIds = branch.map(entry => entry.id).filter((value): value is string => typeof value === 'string');
