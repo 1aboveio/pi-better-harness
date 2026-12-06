@@ -8,7 +8,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const platform = "win32-x64";
 assert.equal(`${process.platform}-${process.arch}`, platform);
-const packs = resolve(process.argv[2]);
+const probeFlag = "--sealed-runtime-probe";
+const runSealedRuntimeProbe = process.argv.includes(probeFlag);
+const [packsArg, exchange = "exchange", stageDir] = process.argv.slice(2).filter(arg => arg !== probeFlag);
+const packs = resolve(packsArg);
 const readJson = path => JSON.parse(readFileSync(path, "utf8"));
 const harness = readdirSync(packs).filter(name => /^pi-better-harness-.*\.tgz$/.test(name));
 assert.equal(harness.length, 1);
@@ -73,6 +76,12 @@ async function verify(staging) {
   const version = execFileSync(runtime.node, ["--version"], { encoding: "utf8" }).trim();
   assert.equal(version, "v" + manifest.build.nodeVersion);
   assert.deepEqual(readJson(runtime.manifestPath), runtime);
+  if (runSealedRuntimeProbe) {
+    execFileSync(runtime.node, [fileURLToPath(new URL("./sealed-runtime-probe.mjs", import.meta.url)), runtime.root], {
+      cwd: staging, env: { SystemRoot: process.env.SystemRoot, TEMP: staging, TMP: staging },
+      stdio: "inherit", windowsHide: true, timeout: 45_000,
+    });
+  }
   const cached = { ...options, offline: true };
   const [first, second] = await Promise.all([stageLocalRuntime(cached), stageLocalRuntime(cached)]);
   assert.deepEqual(first, runtime);
@@ -92,7 +101,7 @@ async function verify(staging) {
   await assert.rejects(stageLocalRuntime({ ...cached, installRoot: linked }), /unsafe directory/);
   assert.equal(execFileSync(runtime.node, ["--version"], { encoding: "utf8" }).trim(), version);
   execFileSync(runtime.node, ["--input-type=module", "-e", `import {verifyWindowsService} from ${JSON.stringify(new URL("./verify-windows-runtime-service.mjs", import.meta.url).href)};
-    await verifyWindowsService(${JSON.stringify(runtime)}, ${JSON.stringify(staging)}, ${JSON.stringify(resolve(process.argv[3] ?? "exchange"))});`],
+    await verifyWindowsService(${JSON.stringify(runtime)}, ${JSON.stringify(staging)}, ${JSON.stringify(resolve(exchange))});`],
     { stdio: "inherit", windowsHide: true, timeout: 100000 });
   const archive = join(runtime.root, "artifact.gz");
   chmodSync(archive, 0o600);
@@ -101,13 +110,14 @@ async function verify(staging) {
   console.log(`Verified ${runtime.node} ${version}, isolated SDK/server import, concurrent offline reuse, cancellation, junction and cache integrity checks.`);
 }
 
-if (process.argv[4]) {
-  await verify(process.argv[4]);
+if (stageDir) {
+  await verify(stageDir);
 } else {
   const staging = mkdtempSync(join(profile.homedir, "pi Windows runtime "));
   try {
     // Windows holds a loaded .node file until process exit.
-    execFileSync(process.execPath, [fileURLToPath(import.meta.url), packs, resolve(process.argv[3] ?? "exchange"), staging], {
+    execFileSync(process.execPath, [fileURLToPath(import.meta.url), packs, resolve(exchange), staging,
+      ...(runSealedRuntimeProbe ? [probeFlag] : [])], {
       stdio: "inherit", windowsHide: true,
     });
   } finally {

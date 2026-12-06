@@ -70,7 +70,7 @@ jobs:
       - name: Verify packaged staging, concurrent reuse and cross-user IPC
         if: ${{ !inputs.windows_corporate_baseline }}
         shell: powershell
-        run: .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs
+        run: .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs -SealedRuntimeProbe
   # Selects the lanes a change has to prove. Every job below still runs so the
   # required check names keep reporting; only the expensive work is conditional.
   changes:

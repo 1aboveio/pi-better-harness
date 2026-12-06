@@ -22,6 +22,23 @@ Pinned macOS arm64 Node. Both locations held only researcher-created JSON marker
 
 The initial assertion that the resolve hook would also reject `require.resolve()` failed. The observed distinction agrees with the pinned CJS helper, which calls `_resolveFilename` directly for `.resolve()`. A closed graph could exclude or replace these call sites, but the tested hook does not enforce that. The experiment establishes resolver behavior for literal JSON and a builtin. Static ESM, ordinary CJS script entry, TS, package-scope reads before registration, cache behavior, worker inheritance and real application launch remain unqualified. [Pinned CJS helper](https://github.com/nodejs/node/blob/v24.14.1/lib/internal/modules/helpers.js#L161) · [Pinned CJS hook dispatch](https://github.com/nodejs/node/blob/v24.14.1/lib/internal/modules/cjs/loader.js#L1110)
 
+## Canonical lifecycle inventory
+
+This inventory follows the current Windows managed-runtime implementation from the installed client through each trusted launch boundary. The paths are canonical source locations or, where indicated, the generated modules that the staged runtime uses. These are source observations. The Windows lane below exercises selected paths under A's strict policy. B, C1 and C2 are unqualified at every lifecycle boundary.
+
+| Trusted phase | Current path and inputs | Qualification status |
+| --- | --- | --- |
+| Installed client and artifact selection | `ensureRuntimeInBackground` starts `startup-worker.mjs` with the client module URL and explicit `execArgv`. `ensureRuntime` resolves the installed Server package with `createRequire().resolve()`, reads the client platform record and Server source/build archives, decodes and checks identity. It queries the registered owner before staging on an absent socket. The Pi host and installed client are trusted inputs outside the staged release. [Client](../../packages/pi-better-server/src/runtime/client.ts#L68) · [Startup worker](../../packages/pi-better-server/src/runtime/startup-worker.mjs) · [Artifact format](../../packages/pi-better-server/src/startup/artifact.ts#L66) | Historical packaging and live-owner controls. Installed-client resolution is outside the JSON probe. |
+| Initial stage and cache reuse | `stageLocalRuntime` checks the cache, creates private scratch, verifies the payload, writes the installer and format modules, and either extracts the checked distribution with System32 `tar.exe` or copies the checked cached executable. It hashes Node before starting the scratch installer with a stage-local CWD, Node-only PATH and explicit environment. The cache selection and OS extractor precede any candidate JS loader. [Local staging](../../packages/pi-better-server/src/startup/stage-local.ts#L129) | Historical strict cold stage, concurrent offline reuse, cancellation and junction refusal. No changed-ancestor proof. |
+| npm, SDK verification and publication | The installer validates the payload and Node/platform, serializes per build, and runs pinned npm with the copied lock and configuration in isolated scratch. It then uses a separate Node process to check SDK version and import Server with the candidate as CWD. Publication records file hashes and renames the prepared release; reuse validates inventory and payload files. Verification runs application imports before the release is published. [Private installer](../../packages/pi-better-server/scripts/private-runtime/installer.ts#L135) | Historical strict staging and cache tamper checks, plus macOS SDK/Server import. Neither B's installer boundary nor C's preassembly publication is qualified. |
+| Server bootstrap and guardian | Cold `ensureRuntime` launches the staged `node` and `src/cli.ts` with service-state CWD and inherited environment minus `NODE_OPTIONS` and activation/rollback variables. The CLI checks the transport and startup admission, then enters the guardian. The guardian launches the guarded CLI and handles restart; the server can rebind a missing guardian. Guardian subprocess calls carry `process.execArgv`. The guarded CLI imports `server.ts`; the daemon independently checks state and claims the service owner. [Client launch](../../packages/pi-better-server/src/runtime/client.ts#L183) · [CLI](../../packages/pi-better-server/src/cli.ts#L73) · [Guardian](../../packages/pi-better-server/src/runtime/guardian.ts) · [Daemon](../../packages/pi-better-server/src/server.ts) | Historical installed service smoke. The new image probe observes one staged process, with no guardian or restart claim. |
+| Activation, upgrade and rollback | The installed entry runs staged `cli.ts activate`. The CLI reads the runtime manifest and the activation coordinator invokes `cli.ts activation-worker` as a separate process. Candidate launch selects the request's Node and entrypoint, inherits environment with activation variables rewritten, and uses the service-state CWD. Registration changes and pre-adoption rollback are governed by owner identity, durable journals and rollback permits. The legacy `ensureDaemon` path also has a separate launch. [Installed activation](../../packages/pi-better-server/src/startup/install-local.ts) · [Activation](../../packages/pi-better-server/src/startup/activation.ts#L225) · [Startup admission](../../packages/pi-better-server/src/startup/admission.ts#L45) · [Legacy ensure](../../packages/pi-better-server/src/startup/ensure.ts#L67) | Candidate launch, upgrade and rollback are unqualified. Each transition needs its own resolver and image evidence. |
+| Detached background runner | The supervisor spawns the emitted `generated/runner.mjs` via the current Node by default, using the task CWD and inherited environment plus launch overrides. The runner is trusted code even in the task CWD. Its Windows ownership path loads Koffi and can start a Node job wrapper before the authorized task executable. [Invocation](../../packages/pi-better-server/src/runtime/domain/background-service/supervisor/invocation.ts) · [Spawn](../../packages/pi-better-server/src/runtime/domain/background-service/supervisor/supervisor.ts#L307) · [Runner](../../packages/pi-better-server/src/runtime/domain/background-service/supervisor/runner.ts#L290) | Generated closure, task CWD and wrapper entrypoints need candidate qualification. |
+| Managed subagent and SDK | Server `subagent-launch.ts` imports the generated launch host. The host supplies `process.execPath` and the emitted `managed-worker.mjs`. `spawn.domain.mjs` starts the worker with its selected environment and CWD. `managed-launch-bootstrap.mjs` fences the attempt using the journal, lease and preflight/policy digests before SDK task code. `managed-worker.mjs` calls `import.meta.resolve()` for the SDK and imports the sibling CLI `main.js`, including the trusted preflight extension factory. [Server entry](../../packages/pi-better-server/src/runtime/subagent-launch.ts) · [Launch host](../../packages/pi-better-server/src/runtime/domain/subagents/managed-launch-host.domain.mjs#L384) · [Spawn](../../packages/pi-better-server/src/runtime/domain/subagents/spawn.domain.mjs#L50) · [Worker](../../packages/pi-better-server/src/runtime/domain/subagents/managed-worker.mjs) · [Bootstrap](../../packages/pi-better-server/src/runtime/domain/subagents/managed-launch-bootstrap.mjs) | The historical Windows worker-tree fixture exercises `child-runtime.mjs` and process identity. It does not qualify the managed SDK launch or recovery. |
+| Worker threads and remaining child launches | The client startup worker loads a module URL from `workerData`. The daemon query worker uses `execArgv: []` on initial start and on replacement. Managed launch host cleanup/failure threads and the subagent workspace-preparation thread also have explicit argument arrays. An entrypoint-local hook does not cover these threads. The detached runner and managed subagent have their own subprocess argument construction. [Startup worker](../../packages/pi-better-server/src/runtime/startup-worker.mjs) · [Query worker and recovery](../../packages/pi-better-server/src/runtime/query-executor.ts#L139) · [Cleanup and failure workers](../../packages/pi-better-server/src/runtime/domain/subagents/managed-launch-host.domain.mjs#L349) · [Workspace preparation](../../packages/pi-better-server/src/runtime/domain/subagents/index.domain.mjs#L2068) | Candidate thread startup and restart, and preload/option propagation on each child, are untested. |
+
+The staged SDK, generated internal extensions and task-launch wrappers are part of the trusted closure. Hosted sessions use `DefaultResourceLoader` with session CWD, agent directory and settings, and managed subagents can receive authorized `--extension` paths. Task executable, task CWD, workspace resources and operator-selected extensions follow their existing admission and permission model. A release manifest can establish provenance for trusted runtime code. It cannot establish the trustworthiness of arbitrary operator code once admitted. [Hosted session loader](../../packages/pi-better-server/src/registry.ts#L399) · [Subagent extension arguments](../../packages/pi-better-server/src/runtime/domain/subagents/index.domain.mjs#L3399)
+
 ## Candidate comparison
 
 | Option | Cold stage and offline implications | Upgrade and maintenance implications | Evidence decision |
@@ -67,14 +84,16 @@ On darwin arm64, five SDK import processes took 3.65 seconds on the first run an
 
 The [existing `windows-corporate` run](https://github.com/1aboveio/pi-better-harness/actions/runs/47572889417) completed on Windows Server 2025 x64 at `65d207bcf8dfe875ab7f22d38e2ef4af65e63533`. The installed-package lane ran under a disposable ordinary account and logged an inheritable `0x1201bf` on the synthetic profile fixture before and after the run. Doctor and Managed showed strict-policy refusal, Auto used Direct, and the separate packaged staging/concurrent-reuse/IPC step passed. The hosted workflow's launcher uses Node 22 and the artifact pin is Node 24.14.1. The disposable NTFS volume in that fixture has trusted full-control grants and provides a strict-compatible positive control. It does not exercise the isolated untrusted `0x4` volume-root case. [Workflow](../../.github/workflows/ci.yml#L25) · [Fixture](../../scripts/verify-windows-runtime-user.ps1#L58)
 
-The following is ready for the CI owner to run against an existing remote ref as the strict-policy baseline. Use the normal candidate branch lane for a future reviewed fixture. The `windows_corporate_baseline` switch selects the old #1044 revision and is unnecessary here. No new run was dispatched for this spike.
+The opt-in `windows-corporate` job now enables `-SealedRuntimeProbe` on its existing packaged staging step. The verifier checks that its account is an ordinary user and verifies the staged executable digest. It then runs the three JSON modes in separate pinned Node processes. In a separate probe process it uses the staged Windows binding for a read-only process creation-time query, checks Koffi package metadata, and reports the actual Node, Koffi, `kernel32`, `advapi32` and `ntdll` image paths. Node's report implementation enumerates loaded Windows modules with `EnumProcessModules` and `GetModuleFileNameW`. The log is a point-in-time snapshot of selected loaded images. DLL lookup history, bootstrap image closure and other native call sites still need qualification. [Corporate CI step](../../.github/workflows/ci.yml#L70) · [Ordinary-user verifier](../../scripts/verify-windows-managed-artifact.mjs) · [Node Windows image enumeration](https://github.com/nodejs/node/blob/v24.14.1/src/debug_utils.cc#L470)
+
+The CI owner can dispatch the workflow after the research commit is on the selected remote ref. The `windows_corporate_baseline` switch selects the old #1044 revision. The new native observations are pending dispatch.
 
 ```bash
 gh workflow view ci.yml --repo 1aboveio/pi-better-harness
 gh run view 47572889417 --repo 1aboveio/pi-better-harness --json jobs,headSha,headBranch
 gh run view 47572889417 --repo 1aboveio/pi-better-harness --log
-# For the CI owner on a remote ref with this workflow:
-gh workflow run ci.yml --repo 1aboveio/pi-better-harness --ref main \
+# For the CI owner, with the remote branch containing this commit:
+gh workflow run ci.yml --repo 1aboveio/pi-better-harness --ref "$RESEARCH_REF" \
   -f windows_corporate=true -f windows_corporate_baseline=false
 ```
 
@@ -83,8 +102,8 @@ gh workflow run ci.yml --repo 1aboveio/pi-better-harness --ref main \
 | Current strict-policy control and safe fixed NTFS volume | Historical native pass on the older ref above. Repeat on the exact candidate revision. Capture runner image, OS build, file system, Node archive/executable digests and effective user/token. |
 | Protected child below corporate OI/CI `0x1201bf` and fixed-volume-root `0x4` | Corporate strict refusal observed. Both candidate positive cases and exact `0x4` strict refusal remain untested. Reuse the isolated VHDX and ordinary account, with distinct peer identity and production policy unchanged. Capture redacted SDDL and effective rights before and after. |
 | Negative ACL and integrity controls | Require evidence for untrusted modify, delete or replace rights, owner/DACL changes, unsafe inheritance, reparse/substitution, stale or tampered state/code and concurrent publication. Use only disposable fixture paths and deterministic data. |
-| Resolver, package metadata and native images | JSON probe passed on macOS with the observed API gaps. Repeat with pinned Windows Node, then check actual candidate preloads and positive/negative marker controls, conditions, caches, actual Koffi and other native resources, startup and shared-library image provenance. Record actual system library paths and policy disposition using a native process and image trace such as [Microsoft Process Monitor](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon). |
-| Trusted runtime lifecycle and compatibility | Explorer owns the canonical inventory of installer/verification, entrypoints and environment across Server, guardian restart, activation, runner, managed subagent/bootstrap, workers and child processes, plus extension and task entrypoint boundaries. Use the inventory to drive native install, cold and cached start, restart/recovery and deterministic provider/worker evidence. Developer owns fixture and artifact implementation. |
+| Resolver, package metadata and native images | Checked-in JSON probe passed on macOS. The corporate job now requests the pinned Windows rerun and selected staged image provenance. Candidate preloads, static and TS loading, package scopes, cache handling and the rest of the native load graph remain untested. Capture image loads and relevant failed lookups with a native trace such as [Microsoft Process Monitor](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon). |
+| Trusted runtime lifecycle and compatibility | Use the inventory above to qualify install, cold and cached launch, activation and rollback, guardian restart, detached runners, managed subagents and replacement threads. Capture a deterministic provider/worker run on the reviewed candidate. |
 
 A native Windows Server run can qualify fixture behavior on that build. Corporate Windows 11 application control, endpoint controls and proxies remain separately unverified. Reopen the ACL admission question only after both target cases and adverse controls pass for the full trusted lifecycle on Windows x64 under the ordinary account. Preserve the runtime identity and owner fencing throughout upgrade and rollback. Coordinate follow-up with the Runtime Doctor and candidate-selection owners from #1049 and #1045. [Issue acceptance criteria](https://github.com/1aboveio/pi-better-harness/issues/1066)
 
@@ -213,58 +232,8 @@ for i in 1 2 3; do
 done
 ```
 
-Run the resolution probe using the same `spike` and `node` variables. The temporary fixture contains JSON only. The resolver callback is intentionally limited to one known alias and builtins.
+Run the [checked-in probe](../../scripts/fixtures/sealed-runtime-probe.mjs) from the repo root with the verified Node 24.14.1 executable for your platform. Use the same `repo` and `node` variables to run it after the footprint probe above. It creates its own temporary JSON fixture and runs each mode in a fresh process. The optional Windows observation argument is supplied by the packaged staging verifier.
 
 ```bash
-fixture="$spike/resolution"
-mkdir -p "$fixture/node_modules/pi-1066-marker" "$fixture/private"
-cd "$fixture"
-printf '%s\n' '{"name":"pi-1066-marker","exports":"./marker.json"}' > node_modules/pi-1066-marker/package.json
-printf '%s\n' '{"fixture":"outside-data"}' > node_modules/pi-1066-marker/marker.json
-printf '%s\n' '{"name":"private-fixture","type":"module","imports":{"#marker":"./inside.json"}}' > private/package.json
-printf '%s\n' '{"fixture":"inside-data"}' > private/inside.json
-cd private
-for mode in baseline load-only resolve-allowlist; do
-  "$node" --no-global-search-paths --input-type=module - "$mode" <<'JS'
-import { createRequire, findPackageJSON, registerHooks } from 'node:module';
-import assert from 'node:assert/strict';
-const mode = process.argv[2];
-const req = createRequire(import.meta.url);
-const pkg = 'pi-1066-marker';
-const inside = new URL('./inside.json', import.meta.url).href;
-const deny = () => { throw new Error('fixture-blocked'); };
-if (mode === 'load-only') registerHooks({ load(url, context, next) {
-  if (url.includes('/node_modules/pi-1066-marker/')) deny();
-  return next(url, context);
-} });
-if (mode === 'resolve-allowlist') registerHooks({ resolve(specifier, context, next) {
-  if (specifier === '#marker') return { url: inside, format: 'json', shortCircuit: true };
-  if (specifier.startsWith('node:')) return next(specifier, context);
-  return deny();
-} });
-const base = path => path.split(/[\\/]/).at(-1);
-const probes = {
-  cjsResolve: () => base(req.resolve(pkg)),
-  esmResolve: () => base(import.meta.resolve(pkg)),
-  metadata: () => base(findPackageJSON(pkg, import.meta.url)),
-  cjsRead: () => req(pkg).fixture,
-  esmRead: async () => (await import(pkg, { with: { type: 'json' } })).default.fixture,
-  cjsInside: () => req('#marker').fixture,
-  esmInside: async () => (await import('#marker', { with: { type: 'json' } })).default.fixture,
-  builtin: () => typeof req('node:fs').readFile,
-};
-const results = {};
-for (const [name, run] of Object.entries(probes)) {
-  try { results[name] = await run(); }
-  catch (error) { results[name] = error.message; }
-}
-const read = mode === 'baseline' ? 'outside-data' : 'fixture-blocked';
-assert.deepEqual(results, {
-  cjsResolve: 'marker.json', esmResolve: mode === 'resolve-allowlist' ? 'fixture-blocked' : 'marker.json',
-  metadata: 'package.json', cjsRead: read, esmRead: read,
-  cjsInside: 'inside-data', esmInside: 'inside-data', builtin: 'function',
-});
-console.log(mode, JSON.stringify(results));
-JS
-done
+"$node" "$repo/scripts/fixtures/sealed-runtime-probe.mjs"
 ```
