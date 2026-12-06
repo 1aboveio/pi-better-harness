@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -13,6 +13,8 @@ assert.ok(["pi product test", "piwintest"].includes(username.toLowerCase()), "Ex
 assert.doesNotMatch(execFileSync("whoami.exe", ["/groups", "/fo", "csv"], { encoding: "utf8" }), /S-1-5-32-544/);
 const registry = process.argv[2] === "--registry";
 const sandboxBaseline = process.argv.includes("--sandbox-baseline");
+const corporate = process.argv.includes("--corporate-profile");
+const baseline = process.argv.includes("--baseline");
 let candidates;
 if (registry) {
   assert.match(process.argv[3] ?? "", /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "Expected a published Harness version");
@@ -20,14 +22,14 @@ if (registry) {
 } else {
   const packs = resolve(process.argv[2]);
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-  assert.equal(candidates.length, process.argv.includes("--direct-only") ? 3 : 4);
-  if (sandboxBaseline) {
+  assert.equal(candidates.length, 4);
+  if (sandboxBaseline || corporate) {
     for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
   }
 }
-const ancestor = process.argv.includes("--corporate-profile") ? join(homedir, "managed-policy-fixture") : homedir;
+const ancestor = corporate ? join(homedir, "managed-policy-fixture") : homedir;
 const root = mkdtempSync(join(ancestor, "Windows managed tools "));
-const approvedCache = process.argv.includes("--corporate-profile") ? readFileSync("corporate-cache.txt", "utf8") : undefined;
+const approvedCache = corporate ? readFileSync("corporate-cache.txt", "utf8") : undefined;
 const packages = approvedCache ? mkdtempSync(join(dirname(approvedCache), "packages-")) : root;
 const install = join(packages, "npm install");
 mkdirSync(install);
@@ -83,26 +85,120 @@ function verify(directory, mode = "fresh") {
     cwd: directory, env: launchEnv, stdio: "inherit", windowsHide: true, timeout: 840000,
   });
 }
-function verifyDirect(directory, entry) {
+function verifyDirect(directory, entry, backgroundEntry) {
   for (const path of ["scripts/smoke-direct-subagents.mjs", "packages/pi-better-server/package.json", "packages/pi-better-server/test/support/subagent-offline-model.ts"]) {
     const dest = join(directory, path);
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(fileURLToPath(new URL("../" + path, import.meta.url)), dest);
   }
-  execFileSync(process.execPath, ["--import", "tsx", "scripts/smoke-direct-subagents.mjs", entry], {
+  execFileSync(process.execPath, ["--import", "tsx", "scripts/smoke-direct-subagents.mjs", entry, backgroundEntry], {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 180000,
   });
 }
+function verifyDoctor(directory) {
+  const agent = join(root, "doctor private agent");
+  const transport = join(root, "doctor private transport");
+  const doctorEnv = { ...env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: transport, NODE_DISABLE_COMPILE_CACHE: "1",
+    PATH: dirname(process.execPath) + ";" + env.PATH,
+    ...(approvedCache ? { LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: join(ancestor, "doctor-rejected-cache") } : {}) };
+  const run = flags => execFileSync(process.env.ComSpec, ["/d", "/c", `node_modules\\.bin\\pi-better-doctor.cmd ${flags}`], {
+    cwd: directory, env: doctorEnv, encoding: "utf8", windowsHide: true, timeout: 30000,
+  });
+  const processSnapshot = () => execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+    "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -like ('*' + $env:DOCTOR_ROOT + '*') } | Select-Object -ExpandProperty ProcessId | Sort-Object"],
+  { env: { ...env, DOCTOR_ROOT: root }, encoding: "utf8", timeout: 10000 });
+  const before = processSnapshot();
+  const json = run("--json");
+  const report = JSON.parse(json);
+  assert.equal(report.schemaVersion, 1);
+  assert.equal(report.mode, "passive");
+  assert.equal(report.redacted, true);
+  assert.ok(report.checks.some(c => c.id === "artifact.pi-better-subagents" && c.status === "pass"), json);
+  assert.ok(report.checks.some(c => c.id === "direct.mode" && c.evidence.mode === "auto"), json);
+  assert.ok(report.checks.some(c => c.id === "native.windows" && c.status === "pass"), json);
+  assert.equal(existsSync(agent), false);
+  assert.equal(existsSync(transport), false);
+  assert.equal(processSnapshot(), before);
+  const text = run("");
+  for (const secret of [username, "doctor private agent", "doctor private transport", "S-1-5-21-111111111-222222222-333333333-5555"]) {
+    assert.equal(json.toLowerCase().includes(secret.toLowerCase()), false);
+    assert.equal(text.toLowerCase().includes(secret.toLowerCase()), false);
+  }
+  // The installed native addon stays mapped for the lifetime of its Node process.
+  const policyFixture = fileURLToPath(new URL("./fixtures/windows-doctor-policy.installed.mjs", import.meta.url));
+  execFileSync(process.execPath, [policyFixture], {
+    cwd: directory, env: doctorEnv, stdio: "inherit", windowsHide: true, timeout: 30000,
+  });
+  console.log("Installed Runtime Doctor reports denied policy log reads as unknown and excludes unrelated event evidence in JSON and text.");
+  if (approvedCache) {
+    assert.ok(report.primaryBlockers.includes("cache.configured-cache"), json);
+    assert.ok(report.checks.some(c => c.id === "cache.configured-cache" && c.reason === "untrusted-allow" && c.evidence.rightsMask), json);
+    const active = JSON.parse(run("--json --probe"));
+    assert.ok(active.checks.some(c => c.id === "probe.managed-node" && c.status === "not-tested"), JSON.stringify(active));
+  }
+  console.log("Installed Runtime Doctor passive report (synthetic fixture):\n" + text);
+  const archive = join(directory, "node_modules", "pi-better-server", "runtime-artifacts", "source.gz");
+  const held = `${archive}.fixture-held`;
+  renameSync(archive, held);
+  try {
+    const artifactReason = () => JSON.parse(run("--json")).checks.find(c => c.id === "artifact.pi-better-subagents")?.reason;
+    assert.equal(artifactReason(), "archive-missing");
+    writeFileSync(archive, "not a runtime archive", { flag: "wx" });
+    assert.equal(artifactReason(), "archive-invalid");
+  } finally {
+    rmSync(archive, { force: true });
+    renameSync(held, archive);
+  }
+}
+function verifyDirectBackground(directory, entries, autoCache, combined = false) {
+  const fixture = "direct-background-tools.mjs";
+  copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), join(directory, fixture));
+  const args = combined ? ["--import", "tsx", fixture, "--combined", ...entries] : [fixture, ...entries];
+  execFileSync(process.execPath, args, {
+    cwd: directory, env: { ...env, ...(autoCache && { PI_TEST_BACKGROUND_AUTO_CACHE: autoCache }) },
+    stdio: "inherit", windowsHide: true, timeout: 240000,
+  });
+}
+function verifyCorporateAuto(directory, entry, subagents, label) {
+  for (const [source, name] of [["./fixtures/windows-auto-subagents.mjs", "windows-auto-subagents.mjs"],
+    ["../packages/pi-better-server/test/support/subagent-offline-model.ts", "subagent-offline-model.mts"]]) {
+    copyFileSync(fileURLToPath(new URL(source, import.meta.url)), join(directory, name));
+  }
+  const policy = join(homedir, "managed-auto-policy-fixture");
+  for (const mode of ["direct", "auto"]) {
+    const agent = join(policy, `${label}-${mode}`);
+    const workspace = join(packages, `${label}-${mode}`);
+    mkdirSync(workspace);
+    try {
+      execFileSync(process.execPath, ["--import", "tsx", "windows-auto-subagents.mjs", entry, subagents, agent, policy,
+        workspace, mode, ...(baseline ? ["--baseline"] : []), ...(!baseline && label === "harness" ? ["--doctor"] : [])], {
+        cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 240000,
+      });
+    } finally {
+      for (const path of [agent, agent + "-status"]) {
+        try { rmSync(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 350 }); }
+        catch (error) { console.error("Corporate fixture cleanup failed", path, error); process.exitCode = 1; }
+      }
+    }
+  }
+}
+function installStandalone(parent) {
+  const standalone = join(parent, "standalone");
+  mkdirSync(standalone);
+  const standalonePacks = candidates.filter(path => /pi-better-(?:server|subagents|background-tasks)-[^/\\]+\.tgz$/.test(path));
+  assert.equal(standalonePacks.length, 3);
+  npmRun(standalone, ["install", ...standalonePacks, ...sdk]);
+  return standalone;
+}
 try {
   npmRun(install, ["install", ...candidates, ...sdk]);
+  if (!registry && !baseline) verifyDoctor(install);
   if (process.argv.includes("--direct-only")) {
-    verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts");
-    const standalone = join(root, "standalone");
-    mkdirSync(standalone);
-    const standalonePacks = candidates.filter(path => /pi-better-(?:server|subagents)-[^/\\]+\.tgz$/.test(path));
-    assert.equal(standalonePacks.length, 2);
-    npmRun(standalone, ["install", ...standalonePacks, ...sdk]);
-    verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts");
+    verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts", "node_modules/pi-better-harness/extensions/background-tasks/index.ts");
+    verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), undefined, true);
+    const standalone = installStandalone(root);
+    verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts");
+    verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts", "node_modules/pi-better-subagents/index.ts"], undefined, true);
   } else {
     if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
     const manifest = join(install, "node_modules/pi-better-harness/package.json");
@@ -115,15 +211,16 @@ try {
       assert.equal(dependency.version, harness.dependencies[name]);
       console.log(name, dependency.version);
     }
-    if (sandboxBaseline) {
+    if (!baseline && sandboxBaseline) {
       const pi = JSON.parse(readFileSync(join(install, "node_modules/@earendil-works/pi-coding-agent/package.json")));
       console.log("Host Node", process.version, process.arch, "Pi", pi.version);
       verify(install);
-    } else {
+    } else if (!baseline) {
       if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
       verify(install);
       if (defaultCache) {
         assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache");
+        verifyDirectBackground(install, ["node_modules/pi-better-harness/extensions/background-tasks/index.ts"], defaultCache);
         verify(install, "fallback");
         assert.equal(existsSync(join(approvedCache, "releases")), false);
         verify(install, "switch-cache");
@@ -140,12 +237,25 @@ try {
       npmRun(upgrade, ["install", ...candidates]);
       verify(upgrade, "offline");
     }
+    // Finish Managed acceptance before the ACL fixture uses the same runner and test volume.
+    if (corporate) {
+      verifyCorporateAuto(install, "node_modules/pi-better-harness/extensions/subagents/index.ts",
+        dirname(installed.resolve("pi-better-subagents/package.json")), "harness");
+      const standalone = installStandalone(packages);
+      verifyCorporateAuto(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-subagents", "standalone");
+      if (!baseline && !sandboxBaseline && defaultCache) {
+        verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts"], defaultCache);
+      }
+    }
+    if (baseline) console.log("Baseline observation complete");
   }
 } catch (error) {
   console.error("Installed-package acceptance failed", error);
   throw error;
 } finally {
   // The service releases its logs and SQLite handles after the idle timeout.
-  rmSync(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 });
-  if (packages !== root) rmSync(packages, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 });
+  for (const path of new Set([root, packages])) {
+    try { rmSync(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 }); }
+    catch (error) { console.error("Installed-package cleanup failed", path, error); process.exitCode = 1; }
+  }
 }

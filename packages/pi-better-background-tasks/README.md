@@ -8,6 +8,16 @@ For the decisions governing execution, progress, waits, and notifications, see t
 
 Use `pi-better-background-tasks` when a command should keep running while the foreground Pi session stays free. It is best for dev servers, long scripts, queue watchers, deploy checks, log tails, and other command-driven work.
 
+## Execution Modes
+
+In the bundled Harness, open `/harness-settings` and choose **Runtime → Background Tasks override**. Standalone installs use `piBetterHarness.backgroundTasks.executionMode` in the Pi agent's `settings.json`. **Inherit** uses `piBetterHarness.runtime.executionMode`, which defaults to **Auto**. Explicit component overrides, including **Auto**, take precedence.
+
+- **Managed** supervises work through Pi Better Server. It supports recovery across foreground restarts, durable waits, `watch_delivery`, and assignment continuation.
+- **Direct** runs ordinary spawns, batches, and watches asynchronously in the live foreground. Keep Pi open for callbacks and inspect the terminal status or log. Reload, session replacement, and graceful quit attempt to clean up owned work and release foreground evidence. Unverified cleanup is reported with its available evidence path. A forced exit can lose evidence or leave work running.
+- **Auto** prefers Managed for each new launch. Local tasks can use Direct after a recognized infrastructure failure with evidence of non-admission and successful Direct launch checks. A policy refusal, cancellation, an uncertain receipt, or partial admission rules out fallback. Use the original task ID to inspect or stop work after a mode change. The receipt identifies the backend, the original owner and the applicable capabilities.
+
+Sandbox permissions apply in both backends. A structured SSH task can keep its own remote tmux session. The SSH option `remote.session=direct` selects a weaker-stop remote adapter independently of the Background Tasks execution mode.
+
 ## Runtime Status
 
 Run `pi-background-runtime-status` to ensure the manifest-pinned local server and
@@ -30,8 +40,8 @@ The API is `runtime-client/src/runtime/client.mjs`, exporting `ensureRuntime`.
 
 - Start long-running commands without blocking the current turn.
 - Watch commands until success, failure, or timeout.
-- Keep task metadata and logs available across reloads.
-- Retain completed task artifacts for seven days, then remove them during rate-limited maintenance.
+- Recover Managed task metadata and logs across reloads.
+- Retain completed Managed task artifacts for seven days, then remove them during rate-limited maintenance.
 - Show active work in Pi's background-work navigator.
 - Report quiet work and suspected stalls separately from task lifecycle.
 - Confine local task writes to the project directory when `pi-better-sandbox` is enabled.

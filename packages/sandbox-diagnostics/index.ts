@@ -329,12 +329,15 @@ function issues(losses: DiagnosticLosses): DiagnosticIssue[] {
   return result;
 }
 
+type SandboxDiagnosticsOptions = {
+  context: DiagnosticContext; version: string; policy: () => unknown; backend: () => string | undefined;
+  agentDir?: () => string; onError?: (error: unknown) => void; now?: () => number;
+  relay?: (report: DiagnosticReport) => void;
+};
+
 export class SandboxDiagnostics {
-  constructor(private readonly options: {
-    context: DiagnosticContext; version: string; policy: () => unknown; backend: () => string | undefined;
-    agentDir?: () => string; onError?: (error: unknown) => void; now?: () => number;
-    relay?: (report: DiagnosticReport) => void;
-  }) {}
+  private readonly options: SandboxDiagnosticsOptions;
+  constructor(options: SandboxDiagnosticsOptions) { this.options = options; }
   private relayKey?: Buffer;
   private readonly pending = new Map<string, DiagnosticResource>();
   private report(error: unknown): void { try { this.options.onError?.(error); } catch { /* Diagnostics never change tool outcomes. */ } }

@@ -32,7 +32,7 @@ const groups: [string, string, string[]][] = [
   ["Background", "Waits and activity", ["setting:tool-call-guard", "setting:background-review-interval", "action:Inspect current activity"]],
   ["Background", "Results", [CALLBACK_SETTING_ID]],
   ["Display", "Work panels", ["setting:navigator-sticky", "setting:outcome-todo-display"]],
-  ["Display", "Transcript", ["setting:tool-output", "setting:tool-animation", "action:Tool output"]],
+  ["Display", "Transcript", ["setting:tool-output", "action:Tool output"]],
   ["Supervision", "Scenarios", ["setting:supervisor-mode", "supervisor:scenarios"]],
   ["Supervision", "Recovery", ["action:Recovery commitments"]],
   ["OpenAI Optimization", "Context", ["setting:native-compaction"]],
@@ -41,6 +41,7 @@ const groups: [string, string, string[]][] = [
   ["Prompts", "Experiments", ["action:Capture next response", "action:Capture task", "action:Load evaluation cases", "action:Export reviewed replay", "action:Case-based proposals"]],
   ["Remote", "Sessions", ["action:Remote sessions", "action:Move session to host"]],
   ["Audio", "Playback", ["action:Read aloud", "action:Stop playback"]],
+  ["Runtime", "Execution modes", ["setting:runtime-mode", "setting:subagents-runtime-mode", "setting:background-runtime-mode"]],
 ];
 
 function groupSettings(items: MenuItem[]): MenuSection[] {
@@ -68,17 +69,20 @@ function presentControl(control: SettingsControl) {
   const copy = controlCopy.get(control.id);
   const labels = copy?.values;
   const display = (raw: string) => labels && Object.hasOwn(labels, raw) ? labels[raw]! : raw;
-  const description = (typeof control.description === "string" && control.description.trim()) || copy?.description;
   const values = control.values.map(display);
+  const describe = () => {
+    const description = control.description?.trim() || copy?.description;
+    return [description ?? `Available values are ${values.join(", ")}.`, copy && "Saved as a user default."].filter(Boolean).join("\n");
+  };
   const raw = control.get();
   const item: MenuItem = {
     id: `setting:${control.id}`,
     label: copy?.label ?? control.label,
     kind: values.length === 2 && values.includes("On") && values.includes("Off") ? "toggle" : "choice",
     value: display(raw),
-    description: [description ?? `Available values are ${values.join(", ")}.`, copy && "Saved as a user default."].filter(Boolean).join("\n"),
+    description: describe(),
   };
-  return { control, item, raw, display };
+  return { control, item, raw, display, describe };
 }
 
 function presentLink(link: SettingsLink): MenuItem {
@@ -150,6 +154,7 @@ export async function chooseHarnessSetting(ctx: ExtensionCommandContext, links: 
         }).then(() => {
           entry.raw = control.get();
           item.value = display(entry.raw);
+          for (const entry of entries) entry.item.description = entry.describe();
           report("Setting saved.");
         }).catch(error => report(error instanceof Error ? error.message : String(error), true))
           .finally(() => { changing = false; });

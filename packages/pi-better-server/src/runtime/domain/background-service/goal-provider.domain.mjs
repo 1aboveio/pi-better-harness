@@ -21,7 +21,7 @@ export function collectBackgroundTaskGoalActivity(metas = listMetas(), ctx, now 
         nextDeadline: deadlines.length ? Math.min(...deadlines) : null,
     };
 }
-export function registerBackgroundTasksGoalProvider(pi) {
+export function registerBackgroundTasksGoalProvider(pi, directActivity) {
     const emitProvider = () => {
         pi.events?.emit(GOAL_REGISTER_PROVIDER_EVENT, {
             id: "background-tasks",
@@ -29,6 +29,9 @@ export function registerBackgroundTasksGoalProvider(pi) {
             scope: "session",
             activityVersion: 1,
             getActivity: async (ctx, options) => {
+                const direct = directActivity?.();
+                if (direct)
+                    return collectBackgroundTaskGoalActivity(direct, ctx);
                 const snapshot = await backgroundGoalObservation(pi, ctx, options?.cachedOnly);
                 if (!snapshot && options?.cachedOnly)
                     return { providerId: "background-tasks", coverage: "unverified", items: [], nextDeadline: null };

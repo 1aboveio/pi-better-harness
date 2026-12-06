@@ -5,7 +5,7 @@ import { inspectMeta } from "./registry.domain.mjs";
 export const BACKGROUND_ADAPTER_REQUEST = "pi-better-background-tasks:adapter-request";
 export const BACKGROUND_ADAPTER_VERSION = 1;
 /** The schemas belong to one registerTools invocation, never to a module singleton. */
-export function advertiseBackgroundAdapter(pi, schemas) {
+export function advertiseBackgroundAdapter(pi, schemas, directLocal) {
     const unsubscribe = pi.events?.on(BACKGROUND_ADAPTER_REQUEST, (data) => {
         const request = data;
         if (request?.version !== BACKGROUND_ADAPTER_VERSION || typeof request.name !== "string" ||
@@ -14,14 +14,14 @@ export function advertiseBackgroundAdapter(pi, schemas) {
         const parameters = schemas.get(request.name);
         if (!parameters)
             return;
-        const admission = classify(pi, request.name, request.input);
+        const admission = classify(pi, request.name, request.input, directLocal);
         if (admission)
             request.reply({ version: BACKGROUND_ADAPTER_VERSION, parameters, admission, executionControls: 1 });
     });
     pi.on("session_shutdown", () => { if (typeof unsubscribe === "function")
         unsubscribe(); });
 }
-function classify(pi, name, input) {
+function classify(pi, name, input, directLocal) {
     if (!input || typeof input !== "object" || Array.isArray(input))
         return;
     const params = input;
@@ -36,7 +36,7 @@ function classify(pi, name, input) {
             const jobs = Array.isArray(params.jobs) ? params.jobs : [];
             const remote = jobs.some((job) => job !== null && typeof job === "object" &&
                 Boolean(job.ssh));
-            return remote ? undefined : "local-launch";
+            return remote || params.shared?.ssh ? undefined : "local-launch";
         }
         case "bg_task_watch":
             action = "watch";
@@ -69,6 +69,8 @@ function classify(pi, name, input) {
         return "registry";
     if (action !== "stop" || typeof params.id !== "string" || !params.id)
         return;
+    if (directLocal?.(params.id))
+        return "registry";
     // Never trust caller flags about locality. Missing/corrupt metadata is not proof
     // of a local stop; a remote stop can execute SSH in the trusted Pi process.
     const meta = inspectMeta(params.id).meta;

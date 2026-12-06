@@ -9,6 +9,10 @@ on:
         description: Run the installed-package corporate ACL fixture as an ordinary user
         type: boolean
         default: false
+      windows_corporate_baseline:
+        description: Observe the #1044 base packages with the current corporate fixture
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,20 +28,47 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        if: inputs.windows_corporate_baseline
+        with:
+          ref: 78945d0ea94fcc4112c0ff84daaa179aa2ac93f8
+          path: corporate-baseline
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - if: ${{ !inputs.windows_corporate_baseline }}
+        run: npm ci
       - run: node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts
-      - name: Pack release candidates and verify the installed public tools
+        if: ${{ !inputs.windows_corporate_baseline }}
+      - name: Observe the installed packages from the baseline revision
+        if: inputs.windows_corporate_baseline
         shell: powershell
         run: |
+          Push-Location corporate-baseline
+          try {
+            $sha = git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or $sha -ne '78945d0ea94fcc4112c0ff84daaa179aa2ac93f8') { throw "Unexpected baseline revision $sha" }
+            Write-Host "Package baseline: $sha, fixture revision: $env:GITHUB_SHA"
+            npm.cmd ci --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm.cmd pack --silent --pack-destination .. -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          New-Item -ItemType Directory -Path runtime-packs | Out-Null
+          Move-Item -Path *.tgz -Destination runtime-packs
+          & .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs -Product -CorporateProfile -CorporateBaseline
+      - name: Pack release candidates and verify the installed public tools
+        if: ${{ !inputs.windows_corporate_baseline }}
+        shell: powershell
+        run: |
+          Write-Host "Package candidate and fixture revision: $env:GITHUB_SHA"
           New-Item -ItemType Directory -Path runtime-packs | Out-Null
           npm.cmd pack --silent --pack-destination runtime-packs -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs -Product -CorporateProfile
       - name: Verify packaged staging, concurrent reuse and cross-user IPC
+        if: ${{ !inputs.windows_corporate_baseline }}
         shell: powershell
         run: .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs
   # Selects the lanes a change has to prove. Every job below still runs so the
@@ -98,6 +129,11 @@ jobs:
         if: ${{ matrix.group == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-server
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-standalone.test.ts
+      - name: Runtime Doctor on POSIX
+        if: ${{ matrix.group == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          npm run build:doctor -w pi-better-server
+          node --import tsx --test packages/pi-better-server/test/runtime-doctor.test.ts packages/pi-better-harness/test/runtime-doctor-cli.test.ts
       - name: Prove real socket recipient backpressure recovery
         if: ${{ matrix.group == 'runtime' && !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-server
@@ -248,7 +284,10 @@ jobs:
 
       - name: Managed runtime NTFS directory and state ACLs
         if: env.AFFECTED == 'true'
-        run: node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts
+        run: |
+          npm run build:doctor -w pi-better-server
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts packages/pi-better-server/test/runtime-doctor.test.ts packages/pi-better-harness/test/runtime-doctor-cli.test.ts
 
       - name: Refresh shared launch and policy sources
         if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
@@ -280,11 +319,13 @@ jobs:
         with:
           node-version: 24
 
-      - name: Installed Direct workers under an ordinary Windows account
+      - name: Installed runtime modes for both components under an ordinary Windows account
         if: env.AFFECTED == 'true'
         run: |
           New-Item -ItemType Directory packs | Out-Null
-          npm pack -w pi-better-server -w pi-better-subagents -w pi-better-harness --pack-destination packs
+          npm pack -w pi-better-server --pack-destination packs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm pack -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness --pack-destination packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly
 
@@ -596,6 +637,9 @@ jobs:
             node_modules/pi-better-subagents/supervisor-client.mjs \
             extensions/recap/summary.ts \
             extensions/settings/index.ts \
+            extensions/runtime-doctor/index.ts \
+            bin/pi-better-doctor.mjs \
+            lib/runtime-doctor.mjs \
             extensions/harness-instructions/index.ts \
             extensions/harness-instructions/AGENTS.md \
             extensions/harness-instructions/modules/communication.md \

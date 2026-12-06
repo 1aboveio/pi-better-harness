@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { cursorKind } from "./shared-log-utils.js";
+import { classifyBackgroundStartupFailure } from "./execution-mode.js";
 
 const hostedClients = new WeakSet<object>();
 const connectionAborts = new WeakMap<object, AbortController>();
@@ -98,7 +99,8 @@ function observationClient(pi: ExtensionAPI, scope: { background: boolean; cwd: 
       const ensure = async (timeoutMs?: number, signal?: AbortSignal) => {
         const installer = new URL("../runtime-client/src/runtime/client.mjs", import.meta.url).href;
         const { ensureRuntimeInBackground } = await import(installer);
-        await ensureRuntimeInBackground({ agentDir: root, serverDir: process.env.PI_SERVER_DIR, timeoutMs, signal });
+        await ensureRuntimeInBackground({ agentDir: root, serverDir: process.env.PI_SERVER_DIR, timeoutMs, signal })
+          .catch((error: unknown) => classifyBackgroundStartupFailure(error, signal));
       };
       let registration;
       try { registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal })); }

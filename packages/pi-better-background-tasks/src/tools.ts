@@ -18,6 +18,8 @@ import {
   formatStatus,
   formatDurableStatusMetadata,
   formatStopResult,
+  listEntryLimit,
+  selectDirectListRecords,
   type OutputOptions,
 } from "./output.js";
 import { cursorKind, readOutputControls } from "./shared-log-utils.js";
@@ -26,12 +28,13 @@ import { registerDeliveryObserver } from "./delivery-observer.js";
 import { getObservedWaitHost } from "./observed-wait-client.js";
 import type { DurableTaskKind, DurableLaunch, WaitView } from "./observed-waits.js";
 import { backgroundListNeedsHistory, backgroundObservation } from "./work-observation.js";
-import { inspectMeta, listMetasForOrigin, readMeta, writeMeta } from "./registry.js";
+import { directRegistry, inspectMeta, listMetasForOrigin, readMeta, writeMeta } from "./registry.js";
 import type { WatchTaskParams, BackgroundTaskRuntime } from "./runtime.js";
 import { backgroundProcessDiagnosticsAccess, ForegroundSandboxBlockedError } from "./sandbox.js";
 import { inspectTaskProcess } from "./task-diagnostics.js";
 import type { BackgroundTaskCallbackOrigin, BackgroundTaskMeta } from "./types.js";
 import { FIRST_WATCH_CHECK_WAIT_MS, isTerminalStatus } from "./types.js";
+import type { DirectBackgroundFrontend } from "./direct-frontend.js";
 
 export { formatLaunch } from "./output.js";
 
@@ -297,7 +300,7 @@ const BACKGROUND_ORCHESTRATION_GUIDELINES = [
   "Do not treat launch as completion of the parent milestone; relevant background work must be terminal, inspected, and integrated before verification or completion.",
 ];
 
-export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNavigator = refreshBackgroundTasksNavigator, options: { resumeLocal?: boolean } = {}): void {
+export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNavigator = refreshBackgroundTasksNavigator, options: { resumeLocal?: boolean; directLocal?: (id: string) => boolean } = {}): void {
   let activeSession: BackgroundTaskCallbackOrigin | undefined;
   const getActiveSession = () => activeSession;
   const schemas = new Map<string, object>();
@@ -307,7 +310,7 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
     schemas.set(definition.name, parameters);
     pi.registerTool({ ...definition, parameters });
   };
-  advertiseBackgroundAdapter(pi, schemas);
+  advertiseBackgroundAdapter(pi, schemas, options.directLocal);
 
   pi.on("session_start", async (_event, ctx) => {
     setCallbackBatchContext(pi, ctx);
@@ -335,7 +338,7 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
   });
   pi.on("tool_execution_start", (event) => { getCallbackBatcher(pi).toolStarted(event.toolCallId); });
   pi.on("tool_execution_end", async (event) => { await getCallbackBatcher(pi).toolEnded(event.toolCallId); });
-  pi.on("session_before_switch", () => {
+  if (options.resumeLocal !== false) pi.on("session_before_switch", () => {
     activeSession = undefined;
     cancelCallbackBatch(pi);
   });
@@ -353,6 +356,12 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const origin = getCallbackOrigin(ctx);
       activeSession = origin;
+      if (directRegistry.getStore()) {
+        const { spawnTask } = runtime ?? await import("./runtime.js");
+        const meta = spawnTask(pi, params, ctx.cwd, origin, getActiveSession);
+        refreshNavigator(ctx);
+        return text(formatLaunch(meta), { id: meta.id });
+      }
       let receipt: DurableLaunch | undefined;
       const durable = await durableLaunchText(pi, "process", params, ctx, launch => { receipt = launch; });
       if (durable !== undefined) {
@@ -390,6 +399,14 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const origin = getCallbackOrigin(ctx);
       activeSession = origin;
+      if (directRegistry.getStore()) {
+        const { startWatchTask, awaitFirstWatchCheck } = runtime ?? await import("./runtime.js");
+        const meta = startWatchTask(pi, params, ctx.cwd, origin, getActiveSession);
+        const outcome = await awaitFirstWatchCheck(meta.id, FIRST_WATCH_CHECK_WAIT_MS, signal);
+        const latest = readMeta(meta.id) ?? meta;
+        refreshNavigator(ctx);
+        return text(formatLaunch(latest, outcome), { id: meta.id });
+      }
       let receipt: DurableLaunch | undefined;
       const durable = await durableLaunchText(pi, "watch", params, ctx, launch => { receipt = launch; });
       if (durable !== undefined) {
@@ -666,6 +683,23 @@ function listOptions(params: Record<string, unknown>, origin?: BackgroundTaskCal
   };
 }
 
+/** Combine one indexed Managed page with the owning foreground's in-memory Direct rows. */
+export async function mixedBackgroundList(pi: ExtensionAPI, params: Record<string, unknown>, ctx: ExtensionContext,
+  direct: DirectBackgroundFrontend, signal?: AbortSignal) {
+  const options = listOptions(params, getCallbackOrigin(ctx));
+  const records = selectDirectListRecords(direct.records(), options);
+  if (!records.length) return undefined;
+  const snapshot = await backgroundObservation(pi, ctx, true, options.all, {
+    limit: listEntryLimit(options.limit), statuses: options.statuses, cursor: options.cursor,
+  }, { timeoutMs: 60_000, signal });
+  signal?.throwIfAborted();
+  const index = snapshot.backgroundIndex;
+  if (snapshot.status !== "ready" || !index?.page?.resource) {
+    throw new Error(snapshot.reason ?? "Background history is unavailable for the combined list");
+  }
+  return text(formatList(options, index, { records, read: direct.read }));
+}
+
 async function actionText(
   pi: ExtensionAPI,
   params: Record<string, unknown>,
@@ -732,6 +766,7 @@ async function runAction(
       return withNavigatorRefresh(ctx, await formatStop(pi, String(params.id), ctx, getActiveSession, statusOptions(params, callbackOrigin), runtime));
     }
     case "clear": {
+      if (directRegistry.getStore()) return withNavigatorRefresh(ctx, formatClear(params, statusOptions(params, callbackOrigin)));
       const host = getObservedWaitHost(pi);
       await host?.refreshManagedResults();
       const durableId = typeof params.id === "string" && params.id && host?.isDurableTask(params.id) === true;
@@ -756,6 +791,7 @@ async function durableAwareList(
   ctx: ExtensionContext,
 ): Promise<string> {
   const options = listOptions(params, origin);
+  if (directRegistry.getStore()) return formatList(options);
   const history = backgroundListNeedsHistory(params);
   const snapshot = origin && !unavailableSessionOrigins.has(origin) ? await backgroundObservation(pi, ctx, history, params.all === true,
     { limit: options.limit, statuses: options.statuses, cursor: options.cursor }) : undefined;
@@ -839,6 +875,7 @@ async function durableLaunchText(
   ctx: ExtensionContext,
   onLaunch?: (launch: DurableLaunch) => void,
 ): Promise<string | undefined> {
+  if (directRegistry.getStore()) return undefined;
   const host = getObservedWaitHost(pi);
   if (!host || params.ssh || !host.available && !host.hasActivated) return undefined;
   try {
@@ -852,6 +889,7 @@ async function durableLaunchText(
 }
 
 async function durableStatusText(pi: ExtensionAPI, id: string, ctx: ExtensionContext, params: Record<string, unknown>): Promise<string | undefined> {
+  if (directRegistry.getStore()) return undefined;
   const host = getObservedWaitHost(pi);
   if (!host || !host.isDurableTask(id)) return undefined;
   try {
@@ -880,6 +918,7 @@ async function durableLogText(
   params: Record<string, unknown>,
   ctx: ExtensionContext,
 ): Promise<string | undefined> {
+  if (directRegistry.getStore()) return undefined;
   const host = getObservedWaitHost(pi);
   if (!host || !host.isDurableTask(id)) return undefined;
   try {
@@ -896,6 +935,7 @@ async function durableLogText(
 }
 
 async function durableStopText(pi: ExtensionAPI, id: string, ctx: ExtensionContext, requestId?: string): Promise<string | undefined> {
+  if (directRegistry.getStore()) return undefined;
   const host = getObservedWaitHost(pi);
   if (!host || !host.isDurableTask(id)) return undefined;
   try {

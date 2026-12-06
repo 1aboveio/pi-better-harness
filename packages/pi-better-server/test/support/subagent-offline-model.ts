@@ -16,20 +16,29 @@ export function continuationModels(baseUrl: string) {
 }
 
 /** Clean workers use the SDK's real OpenAI transport against this offline provider. */
-export async function startContinuationModel(artifacts: string) {
+export async function startContinuationModel(artifacts: string, onRequest?: (prompt: string) => void) {
   const sockets = new Set<import("node:net").Socket>();
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const server = createServer(async (request, response) => {
     try {
-    let bytes = "";
+      let bytes = "";
     for await (const chunk of request) { bytes += chunk; if (bytes.length > 1024 * 1024) { response.writeHead(413).end(); return; } }
     const body = JSON.parse(bytes);
     const content = body.messages?.filter((message: any) => message.role === "user").at(-1)?.content ?? "";
     const prompt = typeof content === "string" ? content : content.map((part: any) => part.text ?? "").join("");
+    onRequest?.(prompt);
     const key = createHash("sha256").update(prompt).digest("hex");
     writeFileSync(join(artifacts, `request-${key}.json`), JSON.stringify({ model: body.model, prompt }));
     const path = join(artifacts, `control-${key}.json`);
     const control = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+    if (control.captureToolExchange) {
+      const toolResponses = body.messages.filter((message: any) => message.role === "tool");
+      writeFileSync(join(artifacts, `${toolResponses.length ? "tool-results" : "tool-loadout"}-${key}.json`), JSON.stringify({
+        toolNames: body.tools?.map((tool: any) => tool.function.name) ?? [],
+        system: body.messages.filter((message: any) => ["system", "developer"].includes(message.role)),
+        toolResponses,
+      }));
+    }
     if (control.holdForForegroundExit) {
       const released = join(artifacts, `release-${key}`);
       await new Promise<void>((resolve, reject) => {

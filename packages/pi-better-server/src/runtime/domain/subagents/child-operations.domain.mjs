@@ -47,6 +47,9 @@ export function supportsParkingBoundary(version = PI_CODING_AGENT_VERSION) {
 }
 /** Reads the parent-provided child environment without touching any other session source. */
 export function readChildOperationBridgeConfig(env = process.env) {
+    if (env[OPERATIONS_ENABLED_ENV] === "direct") {
+        return { status: "disabled", reason: "Direct Subagents cannot use the worker operation bridge. Ask the owning foreground session to run ordinary background tasks, or use Managed Subagents and Background Tasks for supervised operations and durable waits." };
+    }
     const required = [
         OPERATIONS_ENDPOINT_ENV,
         OPERATIONS_TOKEN_ENV,
@@ -736,6 +739,12 @@ export function installChildOperationBridge(pi, options = {}) {
         return starting;
     });
     pi.on("before_agent_start", (event, ctx) => {
+        if (state.status === "disabled" && env[OPERATIONS_ENABLED_ENV] === "direct" && state.lastError) {
+            if (!supportsPromptSections(event.systemPromptOptions))
+                return { systemPrompt: `${event.systemPrompt}\n\n${state.lastError}` };
+            event.systemPromptOptions.sections.worker_operations = state.lastError;
+            return;
+        }
         if (!state.descriptor?.capabilities.reportAssignment)
             return;
         const instruction = `Assignment completion: call report_assignment_result before returning. Evidence sources must resolve inside this assigned workspace: ${JSON.stringify(ctx.cwd)}. A sibling output directory is outside that boundary; use an existing workspace file or place the reportable artifact inside the workspace. Use offset and max_bytes for evidence larger than 65536 bytes. Continue remaining local work within the existing deadline, or report a concrete blocker; do not infer a tool-call budget from the number of calls you have made.`;

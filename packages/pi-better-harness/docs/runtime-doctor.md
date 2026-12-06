@@ -1,0 +1,60 @@
+# Runtime Doctor
+
+Run the Doctor included with `pi-better-harness` from a shell where your installed npm commands are on `PATH`. Use the same shell environment and account that launch Pi. The CLI needs a working host Node 22 or later. If the npm shim cannot locate Node, fix that launch first. Inside Pi, `/harness-doctor` opens a scrollable report with a copy action.
+
+```sh
+pi-better-doctor
+pi-better-doctor --json
+pi-better-doctor --probe --json
+```
+
+The default report observes the current machine. It checks packaged build pins and archives, the production cache candidates, existing registration, Windows directory security and, where verified, the existing service's local status handshake. It does not start the runtime, stage code, migrate settings, or upload the report. Windows policy evidence comes from at most 32 recent events per channel over five minutes and matches observed executable paths. A difference in event path representation, an inaccessible log, or no matching event leaves policy unknown.
+
+Doctor reads the saved requested and effective execution modes for Subagents and Background Tasks. `modeSource` follows the settings UI and identifies a `component` override, the `global` choice, or the product `default`. The CLI has no live launch receipts. Inside Pi, Doctor can also report backend observations and confirmed Auto fallback from the current session. An untested backend or a missing fallback receipt stays unconfirmed, even when the filesystem and launcher checks pass.
+
+`--probe` and `/harness-doctor --probe` opt into disposable storage checks and restricted process launches. The Managed process check runs a verified cached Node with `--version`. The Direct check uses the worker bootstrap with `--version` only when Doctor can identify and verify the SDK launcher. An OS execution refusal stops later launches, including the Windows policy-log reader. Each process check has a three-second deadline. Ctrl+C at the CLI or Esc in Pi cancels collection. Actual launch preflight depends on the requested tools, model, and permissions. Even two successful launcher probes do not establish that a public launch will succeed.
+
+Treat `missing` as a path component or artifact that was absent. Treatments differ by stage. A fresh cache can be absent before the first Managed launch. An absent package pin or archive calls for checking the matching installed package set. `untrusted-allow` indicates that production refused a grant. `ancestor-up-1` identifies the candidate's immediate parent. Share the category, scope, and mask with IT when asking for an approved private cache. Keep registration and durable state separate from the executable cache.
+
+## Shareable reports
+
+Both views use the same redacted report. Paths appear as fixed product-relative components, candidate roles, or ancestor distances. Report data omits account names, SIDs, command lines, credential values and event messages. Footprints are logical bytes and may be partial. On Windows, the CI fixture is a synthetic ordinary-user Windows Server environment. Its results do not describe a particular enterprise Windows 11 machine.
+
+Illustrative excerpt:
+
+```text
+Runtime Doctor v1 (passive, redacted)
+Primary blockers: cache.configured-cache
+[fail] cache.configured-cache (untrusted-allow) Production refused an untrusted Allow ACE. object=ancestor-up-1 principal=untrusted-or-unresolved rightsMask=0x1201bf scope=code-ancestor aceFlags=0x10 inherited=true inheritsToFiles=false inheritsToDirectories=false inheritOnly=false
+[pass] direct.mode (mode-resolved) Saved Subagents execution mode. mode=auto source=product-default requestedMode=inherit effectiveMode=auto modeSource=default
+[unknown] auto.fallback (no-launch-receipt) Auto can fall back only when Managed fails before submission. Doctor did not observe a public-tool launch receipt.
+```
+
+JSON v1 fields:
+
+- `schemaVersion` is `1`. `redacted` is `true`. `mode` is `passive` or `probe`.
+- `primaryBlockers` lists check IDs for observed failures. An individual candidate refusal is primary only if all candidates are known to be blocked.
+- `checks` contains `id`, `stage`, `status`, `severity`, `confidence`, `reason`, `detail`, `evidence`, and an optional `remedy`. Use `id` and `reason` for programmatic filtering and expect new checks and codes over time. `detail` and `remedy` are for display.
+- `status` is `pass`, `fail`, `warn`, `unknown`, or `not-tested`. `severity` is `info`, `warning`, or `error`. `confidence` is `observed`, `inferred`, `unavailable`, or `not-probed`. Each check defines its evidence keys. Values contain only redacted strings, numbers, booleans, null, or arrays of strings.
+- The CLI exits successfully when it produces a report, including when that report identifies blockers. It returns `2` for invalid arguments and `1` if it cannot load the report engine.
+
+```json
+{
+  "schemaVersion": 1,
+  "redacted": true,
+  "mode": "passive",
+  "primaryBlockers": [],
+  "checks": [
+    {
+      "id": "probe",
+      "stage": "probe",
+      "status": "not-tested",
+      "severity": "info",
+      "confidence": "not-probed",
+      "reason": "opt-in-required",
+      "detail": "Active checks require an explicit --probe.",
+      "evidence": {}
+    }
+  ]
+}
+```

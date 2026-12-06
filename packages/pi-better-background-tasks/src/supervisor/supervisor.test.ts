@@ -715,6 +715,8 @@ describe("shipped runner artifact", () => {
 
     // The emitted JS closure is the supported entrypoint at the same install path.
     const installedRunner = join(packageRoot, "src", "supervisor", "generated", "runner.mjs");
+    // This companion is launched by URL. Load it without IPC to verify its own imports.
+    execFileSync(process.execPath, [join(dirname(installedRunner), "direct-windows-job.mjs")]);
     const supervisor = createLocalSupervisor({ directory, runnerPath: installedRunner });
     const started = await supervisor.start({
       token: "installed-token-0001",
@@ -738,7 +740,7 @@ describe("shipped runner artifact", () => {
     expect(names.length).toBeGreaterThanOrEqual(7);
     expect(readdirSync(reassembled).filter((name) => name.endsWith(".mjs")).sort()).toEqual(names);
     for (const name of names) {
-      expect(readFileSync(join(reassembled, name), "utf8")).toBe(readFileSync(join(generated, name), "utf8"));
+      expect(readFileSync(join(reassembled, name), "utf8"), name).toBe(readFileSync(join(generated, name), "utf8"));
       // A shipped closure may only reach Node builtins; a relative .ts import under
       // node_modules would be the unsupported type-stripping path again.
       const code = readFileSync(join(generated, name), "utf8");

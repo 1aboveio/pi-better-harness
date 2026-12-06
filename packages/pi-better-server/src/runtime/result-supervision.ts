@@ -1,8 +1,11 @@
 import { join } from "node:path";
 import { existsSync, watch, type FSWatcher } from "node:fs";
 import { createRequire } from "node:module";
+import { isDeepStrictEqual } from "node:util";
 import { acquireMutationStore } from "./mutation-store.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
+import { DeliveryDriftAdvice } from "./delivery-drift-advice.ts";
+import { consumeDeliveryWatchTerminal } from "./delivery-drift-intake.ts";
 // @ts-expect-error Generated canonical supervisor.
 import { createLocalSupervisor } from "./domain/background/supervisor/supervisor.mjs";
 // @ts-expect-error Generated canonical durable stop records.
@@ -46,7 +49,10 @@ export class RuntimeResultSupervision {
   private assignmentCleanupReason?: string;
   get reason() { return this.assignmentCleanupReason ?? this.observationReason; }
   private verificationMs: number;
+  private readonly root: string;
+  private deliveryDriftAdvice?: DeliveryDriftAdvice;
   constructor(root: string, epoch: string, verificationMs = 30_000) {
+    this.root = root;
     this.verificationMs = verificationMs;
     this.epoch = epoch;
     this.hostId = `server:${epoch}`;
@@ -87,8 +93,25 @@ export class RuntimeResultSupervision {
     this.active.delete(id); this.dirty.delete(id);
     this.taskWatchers.get(id)?.close(); this.taskWatchers.delete(id);
   }
-  livenessReasons() { return [...this.active.values()].flatMap(entry => entry.reason ? [entry.reason] : []); }
+  livenessReasons() {
+    const operations = [...this.active.values()].flatMap(entry => entry.reason ? [entry.reason] : []);
+    return operations.concat(this.deliveryDriftAdvice?.livenessReasons() ?? []);
+  }
   manages(operationId: string) { return this.active.has(operationId); }
+  canHandoffRunner(operationId: string, taskId: string) {
+    const entry = this.active.get(operationId);
+    if (!entry || entry.reason?.kind !== "runner" || entry.reason.id !== taskId
+      || entry.grant.epoch !== this.epoch || entry.grant.hostId !== this.hostId) return false;
+    const operation = this.store.getOperation(operationId);
+    const grant = this.store.resultSupervision(operationId);
+    const hasExactAuthority = operation?.phase === "running" && operation.taskId === taskId && operation.launchToken === entry.grant.launchToken
+      && operation.supervision?.hostId === this.hostId && operation.authorityRef === entry.grant.authorityRef
+      && isDeepStrictEqual(operation.owner, entry.grant.owner) && isDeepStrictEqual(grant, entry.grant);
+    if (!hasExactAuthority) return false;
+    const inspection = createLocalSupervisor({ directory: entry.grant.directory }).snapshot(taskId);
+    return inspection?.token === entry.grant.launchToken && !inspection.terminal
+      && verifyProcessIdentity(inspection.claim?.pid, inspection.claim?.pidStartTime) === "verified";
+  }
   reconcile() {
     if (this.closed) return;
     const release = this.budget.enter("control");
@@ -166,6 +189,18 @@ export class RuntimeResultSupervision {
           continue;
         }
         if (inspection.terminal) {
+          const deliveryWatch = grant.capability.captured.deliveryWatch;
+          if (deliveryWatch) {
+            try {
+              const reviews = this.store.supervisorReviews();
+              consumeDeliveryWatchTerminal(this.root, reviews, operation, deliveryWatch, inspection, undefined,
+                (record, review, sessionFile, current) => {
+                  this.deliveryDriftAdvice ??= new DeliveryDriftAdvice(this.root, reviews);
+                  this.deliveryDriftAdvice.enrich(record, review, sessionFile, current);
+                });
+            }
+            catch (error) { this.observationReason = `Delivery drift evidence unavailable: ${String(error)}`; }
+          }
           this.store.publishSupervisedResult({ operationId: operation.operationId,
             epoch: this.epoch, publication: supervisorTerminalPublication(operation, inspection) });
           this.metrics.publications++; this.forget(id);
@@ -258,8 +293,8 @@ export class RuntimeResultSupervision {
     this.closed = true; if (this.timer) clearTimeout(this.timer); this.watcher?.close();
     for (const watcher of this.taskWatchers.values()) watcher.close();
     this.taskWatchers.clear();
-    if (this.assignmentCleanup) {
-      this.closing = this.assignmentCleanup.then(() => this.releaseStore());
+    if (this.assignmentCleanup || this.deliveryDriftAdvice) {
+      this.closing = Promise.allSettled([this.assignmentCleanup, this.deliveryDriftAdvice?.close()]).then(() => this.releaseStore());
     } else {
       this.releaseStore();
       this.closing = Promise.resolve();

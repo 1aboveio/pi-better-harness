@@ -14,6 +14,13 @@ import { SANDBOX_POLICY_CHANNEL } from "./permission-policy.ts";
 import { canonicalJson } from "./operation-bridge-types.ts";
 import { activeChildProviders } from "./config.ts";
 import { captureLaunchContext } from "./launch-context.ts";
+import type { RuntimeFailure } from "./shared-runtime-mode.ts";
+import { verifyManagedFallbackState as verifyFallbackState } from "./shared-runtime-fallback-state.ts";
+
+/** The code cache may be unavailable while task state and its authority are still private. */
+export function verifyManagedFallbackState() {
+    return verifyFallbackState(getAgentDir(), new URL("./runtime-client/src/runtime/", import.meta.url));
+}
 
 /** The fixed Pi host issues execution grants. Catalog registration grants no execution. */
 export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, signal?: AbortSignal) {
@@ -30,10 +37,12 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || !isPrivateRuntimePath(directory, stat)) throw new Error("Unsafe launch admission directory");
-    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-subagent-launch-v1"], { signal }).catch(classifyRuntimeConnectionError);
+    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-subagent-launch-v1"], { signal })
+        .catch(error => classifyRuntimeConnectionError(error, "launch-connection"));
     const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(directory, `${id}.json`);
     let unsubscribe: unknown;
     let dispatched = false;
+    let launchFailure: unknown;
     const revoke = () => {
         // Retry removal in the launch promise, where an I/O error can reach the caller.
         try { rmSync(path, { force: true }); } catch { client.close(); }
@@ -70,9 +79,12 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
         dispatched = true;
         return await client.request("runtime_launch_subagent", { authority: { id, secret } });
     } catch (error) {
+        launchFailure = error;
         if (!dispatched) signal?.throwIfAborted();
         if ((error as NodeJS.ErrnoException)?.code === "LAUNCH_OUTCOME_UNKNOWN") {
-            return { isError: true, details: { status: "outcome_unknown" }, content: [{ type: "text",
+            const failure: RuntimeFailure = { reason: "outcome-unknown", stage: "launch-receipt",
+                message: (error as Error).message, admission: "unknown" };
+            return { isError: true, details: { status: "outcome_unknown", failure }, content: [{ type: "text",
                 text: "Launch receipt unavailable. Check subagent_list in this session before retrying. One or more workers may already be running." }] };
         }
         throw error;
@@ -81,9 +93,11 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
         if (typeof unsubscribe === "function") unsubscribe();
         client.close();
         try { rmSync(path, { force: true }); }
-        catch (error) {
-            throw new Error("Cannot remove the subagent launch grant." +
-                (dispatched ? " Check subagent_list in this session before retrying. One or more workers may already be running." : ""), { cause: error });
+        catch (cleanupError) {
+            const message = "Cannot remove the subagent launch grant." +
+                (dispatched ? " Check subagent_list in this session before retrying. One or more workers may already be running." : "");
+            if (launchFailure) throw new AggregateError([launchFailure, cleanupError], message, { cause: launchFailure });
+            throw new Error(message, { cause: cleanupError });
         }
     }
 }

@@ -16,6 +16,7 @@
     "runtime-artifacts/*.build.gz",
     "src",
     "dist/install.mjs",
+    "dist/doctor.mjs",
     "!src/shared-ssh-core/test-support/**",
     "scripts",
     "codex-plugin",
@@ -46,9 +47,10 @@
     ]
   },
   "scripts": {
-    "pretest": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-domain.mjs",
+    "pretest": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-domain.mjs && npm run build:doctor",
     "build:installer": "esbuild src/startup/install-local.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/install.mjs",
-    "prepack": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-client.mjs pi-better-server && npm run build:installer",
+    "build:doctor": "esbuild src/runtime/doctor.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/doctor.mjs",
+    "prepack": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-client.mjs pi-better-server && npm run build:installer && npm run build:doctor",
     "postinstall": "node scripts/install-local.mjs --postinstall",
     "test": "node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=4 test/*.test.ts",
     "typecheck": "tsc --noEmit",

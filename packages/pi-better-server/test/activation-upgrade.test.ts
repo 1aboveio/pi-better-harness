@@ -9,6 +9,9 @@ import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
 import { acquireMutationStore } from "../src/runtime/mutation-store.ts";
 import { DaemonClient } from "../src/client.ts";
 import { inspectDaemonOwner } from "../src/daemon-owner.ts";
+import { RemoteClientSession } from "../src/remote-client/session.ts";
+import { openUpgradeTransport } from "../src/remote-client/upgrade-transport.ts";
+import { resolveTarget } from "../src/remote/target.ts";
 import { hasActivationReservations, readActivationJournal } from "../src/startup/activation.ts";
 import { activationArgs } from "../src/startup/commands.ts";
 import type { Readiness } from "../src/startup/ensure.ts";
@@ -18,9 +21,10 @@ import { gate, makeEnv, waitFor, type Env } from "./helpers.ts";
 import { stageDependencies } from "./support/staged-dependencies.ts";
 
 const packageDir = fileURLToPath(new URL("../", import.meta.url));
-function staged(env: Env, seed: string): StagedRuntime {
+function staged(env: Env, seed: string, backgroundResultRecovery?: 1): StagedRuntime {
   const identity = { format: 1 as const, sourceDigest: digest(seed), dependencyLockDigest: digest("test SDK symlink"), piSdkVersion: PI_VERSION,
-    nodeVersion: "24.14.1", platform: `${process.platform}-${process.arch}` as "darwin-arm64", protocolVersion: 1, serverVersion: "0.1.0" };
+    nodeVersion: "24.14.1", platform: `${process.platform}-${process.arch}` as "darwin-arm64", protocolVersion: 1, serverVersion: "0.1.0",
+    ...(backgroundResultRecovery && { backgroundResultRecovery }) };
   const build = { ...identity, contentId: digest(stable(identity)) };
   const installRoot = join(env.root, "managed");
   const root = join(installRoot, "releases", build.contentId);
@@ -462,6 +466,148 @@ test("pending background observation and active background work protect the owne
   assert.equal((await client.call({ type: "prompt", sessionId, message: "swallow during background work" })).success, true);
   gate(env, "background").release();
   await successor(t, env, after);
+});
+
+test("installed compatible upgrade reconnects a session while its durable background task is running", { timeout: 60_000 }, async t => {
+  const env = fixture(t);
+  env.vars.PI_FAKE_BACKGROUND_TOOLS = "1";
+  const settingsPath = join(env.agentDir, "settings.json");
+  writeFileSync(settingsPath, JSON.stringify({
+    ...JSON.parse(readFileSync(settingsPath, "utf8")),
+    extensions: [fileURLToPath(new URL("../../pi-better-background-tasks/src/index.ts", import.meta.url))],
+  }));
+  const before = staged(env, "durable-task-before", 1), after = staged(env, "durable-task-after", 1);
+  const installed = (runtime: StagedRuntime, id: string) =>
+    run(env, runtime, [...activationArgs(runtime, env.agentDir, env.serverDir, id), "--installed"]).result;
+  const initial = await installed(before, "initial");
+  assert.equal(initial.status, "ready", JSON.stringify(initial));
+  const old = await connected(t, env, initial.readiness);
+  assert.equal(old.server?.build?.contentId, before.build.contentId);
+  const created = await old.call({ type: "create_session", cwd: env.cwd, model: { provider: "fake", modelId: "fake-1" } });
+  const sessionId = created.sessionId!;
+  let replacement: DaemonClient | undefined;
+  let disconnected = false;
+  const remote = await RemoteClientSession.connect(old, sessionId, {
+    reconnectAfterUpgrade: (notice, signal) => {
+      assert.deepEqual(notice, { operationId: "upgrade-with-task", buildId: after.build.contentId });
+      return openUpgradeTransport({ socket: initial.readiness.socketPath, agent: "pi", managedRuntime: true },
+        { resolveTarget, timeoutMs: 15_000 }, signal, notice.buildId);
+    },
+    onReconnected: client => { replacement = client; },
+    onDisconnect: () => { disconnected = true; },
+  });
+  t.after(() => remote.dispose());
+
+  async function tool(name: string, params: Record<string, unknown>) {
+    const prompt = `background fixture ${JSON.stringify({ name, params })}`;
+    await remote.prompt(prompt);
+    let recentMessages: unknown;
+    const result = await waitFor(`settled ${name} result`, async () => {
+      const snapshot = (await (replacement ?? old).call({ type: "client_snapshot", sessionId })).data;
+      recentMessages = snapshot.messages.slice(-3);
+      const input = snapshot.messages.findLastIndex((message: any) => message.role === "user" && message.content?.[0]?.text === prompt);
+      const call = snapshot.messages[input + 1]?.content?.find((part: any) => part.type === "toolCall" && part.name === name);
+      if (input < 0 || !call || snapshot.state.isStreaming || snapshot.messages.at(-1)?.stopReason !== "stop") return;
+      return snapshot.messages.slice(input + 2).find((message: any) => message.role === "toolResult" && message.toolCallId === call.id);
+    }, 5_000).catch(error => { throw new Error(`${String(error)}\n${JSON.stringify(recentMessages)}`); });
+    assert.equal(result.isError, false, `${name}: ${JSON.stringify(result)}`);
+    return result;
+  }
+
+  const started = join(env.gateDir, "background.started");
+  const released = join(env.gateDir, "background.release");
+  const job = `const fs = require('node:fs');
+    fs.appendFileSync(${JSON.stringify(started)}, process.pid + '\\n');
+    const timer = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(released)})) return;
+      clearInterval(timer);
+      console.log('durable upgrade task completed');
+    }, 20);`;
+  const launch = await tool("bg_task_spawn", { shell: false, callback: true, timeout_seconds: 45, argv: [process.execPath, "-e", job] });
+  const { id: taskId, operationId } = launch.details;
+  assert.ok(taskId && operationId, JSON.stringify(launch));
+  await waitFor("durable task to start", gate(env, "background").started);
+  const execution = readFileSync(started, "utf8");
+  assert.match(execution, /^\d+\n$/);
+  const { store, release } = acquireMutationStore(env.agentDir);
+  t.after(release);
+  const operation = store.getOperation(operationId);
+  assert.ok(operation, `missing durable operation ${operationId}`);
+  assert.equal(operation.taskId, taskId);
+  assert.equal(operation.owner.sessionId, sessionId);
+  const grant = store.resultSupervision(operationId);
+  assert.ok(grant, `missing result supervision grant for ${operationId}`);
+  assert.equal(grant.epoch, old.server?.instanceId, "the original daemon supervises the accepted task");
+  const taskDir = join(grant.directory, "tasks", taskId);
+  const resultPath = join(taskDir, "result.json");
+  t.after(async () => {
+    await waitFor("fixture runner to finish after gate release", () => existsSync(resultPath), 5_000);
+  });
+  const waitResult = await tool("wait_for_operations", { task_ids: [taskId], continuation_note: "Interpret the task result after upgrade" });
+  const { waitId, generation } = waitResult.details;
+  assert.ok(waitId && generation, JSON.stringify(waitResult));
+  const waitRef = { waitId, generation };
+  assert.equal(store.getWait(waitRef)?.phase, "waiting");
+
+  const previousGeneration = remote.generation;
+  const outcome = await installed(after, "upgrade-with-task");
+  assert.ok(["ready", "deferred"].includes(outcome.status), JSON.stringify(outcome));
+  const next = await waitFor("automatic reconnection while the task is held", () => {
+    assert.equal(disconnected, false, "the client lost the session during activation");
+    return replacement;
+  }).catch(async error => {
+    const status = await old.call({ type: "runtime_upgrade_status" }).then(response => response.data, () => undefined);
+    const log = readFileSync(join(env.serverDir, "activation.log"), "utf8");
+    const blockers = status?.blockers?.slice(0, 8);
+    throw new Error(`${String(error)}\n${JSON.stringify(outcome)}\n${JSON.stringify(blockers)}\n${log.trimEnd().split("\n").slice(-8).join("\n")}`);
+  });
+  assert.equal(next.server?.build?.contentId, after.build.contentId);
+  assert.notEqual(next.server?.instanceId, old.server?.instanceId);
+  assert.notEqual(remote.generation, previousGeneration);
+  assert.equal(remote.sessionId, sessionId);
+  await assert.rejects(old.call({ type: "list_sessions" }), /closed/);
+  await waitFor("installed activation to publish the replacement as ready", () => {
+    const journal = readActivationJournal(env.serverDir);
+    return journal?.phase === "ready" && journal.readiness?.hello.instanceId === next.server?.instanceId;
+  });
+  const owner = inspectDaemonOwner(env.serverDir);
+  assert.equal(owner.status === "live" && owner.owner.token, next.server?.instanceId);
+  const stillRunning = store.getOperation(operationId);
+  assert.equal(stillRunning?.taskId, taskId);
+  assert.equal(stillRunning?.launchToken, operation.launchToken);
+  assert.equal(stillRunning?.terminalRevision, 0);
+  assert.equal(store.getWait(waitRef)?.phase, "waiting");
+  assert.equal(existsSync(resultPath), false);
+  assert.equal(existsSync(released), false);
+  process.kill(Number(execution.trim()), 0);
+  const running = await tool("bg_task_status", { id: taskId });
+  assert.match(JSON.stringify(running.content), new RegExp(`${taskId}.*running`, "i"));
+
+  gate(env, "background").release();
+  await waitFor("the registered wait to settle", () => store.getWait(waitRef)?.phase === "ready");
+  const terminal = store.getOperation(operationId);
+  assert.equal(terminal?.terminalOutcome, "succeeded");
+  assert.equal(terminal?.terminalRevision, 1);
+  const outbox = () => store.listOutbox({ ...waitRef, recipient: operation.owner });
+  const delivery = await waitFor("the native session's durable completion receipt", () =>
+    outbox().find((event: any) => event.deliveredAt !== null));
+  assert.equal(delivery.operationId, operationId);
+  assert.equal(delivery.terminalRevision, terminal.terminalRevision);
+  const completions = () => remote.sessionManager.getBranch().filter((entry: any) =>
+    entry.type === "custom_message" && entry.customType === "background-completion-batch"
+    && entry.details?.completionEventIds?.includes(delivery.eventId));
+  await waitFor("completion in the reconnected session transcript", () => completions().length);
+  const log = await tool("bg_task_log", { id: taskId });
+  assert.match(JSON.stringify(log.content), /durable upgrade task completed/);
+  const acknowledged = await tool("acknowledge_operation_result", { wait_id: waitId, generation,
+    terminal_revisions: { [operationId]: terminal.terminalRevision }, disposition: "continue", note: "Observed successful result after the upgrade" });
+  assert.equal(acknowledged.details?.phase, "consumed", JSON.stringify(acknowledged));
+  assert.equal(store.getWait(waitRef)?.phase, "consumed");
+  assert.equal(outbox().length, 1);
+  assert.equal(completions().length, 1);
+  const persisted = readFileSync(created.data.sessionFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(persisted.filter(entry => entry.type === "custom_message" && entry.details?.completionEventIds?.includes(delivery.eventId)).length, 1);
+  assert.equal(readFileSync(started, "utf8"), execution, "the held command executed once across both daemon builds");
 });
 
 test("an upgrade's fresh observation leaves admission open and rechecks work started during that await", { timeout: 45_000 }, async t => {

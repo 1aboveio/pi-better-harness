@@ -12,22 +12,26 @@ import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, u
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 let posixPi;
+export function windowsPiLauncher(getPackageDir) {
+    const root = realpathSync(getPackageDir());
+    const manifest = join(root, "package.json");
+    const { bin } = JSON.parse(readFileSync(manifest, "utf8"));
+    const entry = typeof bin === "string" ? bin : bin?.pi;
+    if (typeof entry !== "string" || !entry.trim())
+        throw new Error(`Missing Pi CLI bin in ${manifest}`);
+    const launcher = realpathSync(resolve(root, entry));
+    const local = relative(root, launcher);
+    if (local === ".." || local.startsWith(`..${sep}`) || isAbsolute(local)
+        || !/^(?:\.[cm]?js|\.exe)$/i.test(extname(launcher)) || !statSync(launcher).isFile()) {
+        throw new Error(`Invalid Pi CLI bin ${entry} in ${manifest}: expected a JavaScript file or executable inside the package`);
+    }
+    return launcher;
+}
 /** The active SDK owns its Windows npm bin. POSIX launchers keep their own interpreter. */
 export function childRuntimeCommand(directory, args, getPackageDir) {
     let launcher;
     if (process.platform === "win32") {
-        const root = realpathSync(getPackageDir());
-        const manifest = join(root, "package.json");
-        const { bin } = JSON.parse(readFileSync(manifest, "utf8"));
-        const entry = typeof bin === "string" ? bin : bin?.pi;
-        if (typeof entry !== "string" || !entry.trim())
-            throw new Error(`Missing Pi CLI bin in ${manifest}`);
-        launcher = realpathSync(resolve(root, entry));
-        const local = relative(root, launcher);
-        if (local === ".." || local.startsWith(`..${sep}`) || isAbsolute(local)
-            || !/^(?:\.[cm]?js|\.exe)$/i.test(extname(launcher)) || !statSync(launcher).isFile()) {
-            throw new Error(`Invalid Pi CLI bin ${entry} in ${manifest}: expected a JavaScript file or executable inside the package`);
-        }
+        launcher = windowsPiLauncher(getPackageDir);
     }
     else {
         if (posixPi === undefined) {

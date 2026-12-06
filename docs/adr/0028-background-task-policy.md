@@ -13,11 +13,28 @@ Accepted. This ADR owns Background task execution, progress, waits and the condi
 
 ## Execution and ownership
 
+Background Tasks uses the same execution-mode preference and fallback contract
+as Subagents. A component override takes priority over the Harness default.
+The mode affects new operations only. Inspect and cancel existing tasks through
+their original owner and captured permissions. Direct can only serve work with
+supported Direct semantics and successful preflight. Durable waits and recovery
+depend on the capabilities in the operation's receipt. [Execution modes](0023-unified-server-runtime.md#execution-modes-1022-1056)
+
 Use a Background process for a long-running command and a Background watch for repeated checks of an external condition. The parent can do independent work and then register a wait. The session or worker that owns the result interprets it. For example, a watch that observes CI reach a terminal state can succeed even when the CI run failed. [Execution concurrency](0016-unified-execution-concurrency.md) and [observed wait ownership](0020-observed-waits-retain-an-owner.md) define the shared rules.
 
 For a supervised local task (`bgs_`), the detached runner executes the command. The canonical local server observes progress, imports terminal evidence, and arranges delivery to the recorded recipient. A frontend can close and later recover the same task. An ambiguous launch is reported as lost when the evidence warrants it. Starting another command requires a new launch. SSH and legacy `bg_` tasks use their existing execution adapters. [Unified server runtime](0023-unified-server-runtime.md)
 
 Each new local launch uses the Background sandbox permissions captured at admission. The same permissions apply when observation resumes. [Sandbox policy](0027-sandbox-tools-and-permissions.md)
+
+### Execution modes
+
+- **Managed** uses Server supervision and the existing durable operation, delivery, wait and assignment contracts. An unavailable Server causes the launch to fail.
+- **Direct** supervises ordinary processes, batches and watches in the live foreground Pi session. It keeps output, exit evidence, ownership and callback delivery there. Direct task IDs stay bound to that foreground and workspace even if the mode setting changes. Durable waits, assignment continuation and `watch_delivery` require Managed.
+- **Auto** tries Managed for each new launch. Direct is eligible only for supported ordinary operations when the Managed startup path provides evidence that nothing was submitted and Direct passes its own storage and sandbox checks. Refusals, cancellation, unsafe shared state, unknown receipts and partial batches grant no authority to retry a command.
+
+On reload, session replacement or graceful quit, the foreground cancels Direct checks and requests termination of its owned processes. Windows commands run inside a kill-on-close Job Object. POSIX commands use a dedicated process group. Direct stop and timeout report whether the original group is gone and whether whole-tree cleanup is unproven. After the leader has exited, Direct only probes the original group without delivering a signal. The foreground reports unproven cleanup and retains the available diagnostic files on teardown. An abrupt foreground exit or a remote disconnect can also leave cleanup unverified. Direct never adopts those processes or restarts their commands in another session. SSH tmux continues to provide remote durability and a remote stop operation while reachable. `remote.session=direct` selects a one-shot SSH adapter with weaker remote-stop guarantees, independently of Background execution mode.
+
+Direct runs launch admission once for the operation. Navigator rows use the in-process metadata updated by the owning runtime. Opening a Direct row's detail or explicitly inspecting a task can read that task's evidence. Direct has no periodic Server status or history query. [Runtime performance principles](0032-runtime-performance-design.md)
 
 When a subagent assignment ends, the coordinator records a durable obligation to stop its still-running tasks. The supervisor verifies ownership before signalling a process, preserves its logs and reports cleanup as pending until it can establish the result. Cleanup survives restarts and applies only to tasks owned by that assignment. A parked worker retains its assignment and its tasks. [Original assignment cleanup decision](0025-assignment-terminal-task-cleanup.md)
 

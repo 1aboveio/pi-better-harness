@@ -43,6 +43,7 @@ export function createServerArchiveParts(platforms: readonly RuntimePlatform[], 
   const commonIdentity = {
     format: 1 as const, sourceDigest: digest(stable(files)), piSdkVersion: lock.packages[""].dependencies["@earendil-works/pi-coding-agent"],
     nodeVersion: PINNED_NODE_VERSION, dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
+    backgroundResultRecovery: 1 as const,
   };
   const headers = platforms.map(platform => {
     const identity = { ...commonIdentity, platform };
@@ -62,16 +63,16 @@ function gzipMember(text: string): Buffer {
   return bytes;
 }
 
-export function readPackagedServerArchive(packageDir: string, platform: RuntimePlatform): Buffer {
+export function readPackagedServerArchive(packageDir: string, platform: RuntimePlatform, read: (path: string) => Buffer = readFileSync): Buffer {
   const directory = join(packageDir, "runtime-artifacts");
   let header: Buffer;
-  try { header = readFileSync(join(directory, `${platform}.build.gz`)); }
+  try { header = read(join(directory, `${platform}.build.gz`)); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     // Older pinned packages ship a complete archive for each platform.
-    return readFileSync(join(directory, `${platform}.gz`));
+    return read(join(directory, `${platform}.gz`));
   }
-  return Buffer.concat([header, readFileSync(join(directory, "source.gz"))]);
+  return Buffer.concat([header, read(join(directory, "source.gz"))]);
 }
 
 export function decodeServerArchive(bytes: Buffer): ArtifactPayload {
@@ -91,8 +92,8 @@ export function readOwnBuild(): ServerBuild | undefined {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 }
 
-export function readStagedRuntime(manifestPath: string): StagedRuntime {
-  const runtime = validateStaged(JSON.parse(readFileSync(manifestPath, "utf8")));
+export function readStagedRuntime(manifestPath: string, readJson = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"))): StagedRuntime {
+  const runtime = validateStaged(readJson(manifestPath));
   if (runtime.manifestPath !== manifestPath || dirname(manifestPath) !== runtime.root) throw new Error("Staging: manifest location mismatch");
   return runtime;
 }

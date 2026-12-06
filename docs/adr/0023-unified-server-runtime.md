@@ -55,15 +55,29 @@ LaunchRecipe 保存子会话使用的 managed release 路径。server 更新后�
 现有安装器保留已发布 release，只删除本次安装的 staging。将来增加 release 清理时，必须把运行中、等待中及仍可恢复的 LaunchRecipe 引用纳入回收条件。保留版本文件不创建进程，也不阻止 server 空闲退出。
 
 Local staging uses the host Node process to verify the selected artifact and the official Node distribution. It invokes the system archive extractor by absolute path and starts the verified private Node with an argument array. On Windows x64 it reads the official ZIP and stages under the current user's profile. The same private installer checks the locked SDK, verifies an isolated server import and publishes the content-addressed release under the existing build lock. SSH staging retains its remote transport. Installed artifacts and end-to-end platform support have separate acceptance checks.
-### Subagent execution modes (#1022)
+### Execution modes (#1022, #1056)
 
-Auto is the default for new Subagents launches. It tries Managed on every
-launch and falls back to Direct for eligible tasks if the runtime cannot start
-or connect before submission. A permission or policy refusal, cancellation, or
-uncertain launch receipt never triggers another submission. The operator can
-also select Managed or Direct to use that backend exclusively.
+New tasks use an explicit component override, then the global runtime setting,
+then Auto. Inherit follows the global setting. Legacy explicit Subagents Auto
+is a component override. The settings menu reads saved values without probing
+the runtime. Managed and Direct select one backend. These operator preferences
+govern routing independently of OS sandbox activation and SSH session type.
+
+Auto tries Managed first. The shared decision requires an infrastructure failure,
+evidence of no submission or authoritative non-admission for the entire request,
+Direct support for that task and independently passed Direct preflight. A policy
+refusal, unsafe trust boundary, cancellation, unsupported capability, ambiguous
+receipt or partial batch rules out fallback. Each adapter owns its authorization,
+lifecycle and receipt. The executable-cache ACL failure classified by #1044 is
+eligible only after confirming the shared state and Direct preflight are safe.
+
+`harness-runtime-mode:request-v1` returns per-component `RuntimeModeStatus`
+snapshots on request. `backends` distinguish support from observed availability
+and untested state. `backend` and `fallback` describe the last observed launch.
+The receiver supplies `reply(status)`. Reading status does not start a runtime.
+
 The foreground calls the existing catalog resolver and launch implementation
-locally. It owns each worker through a private inherited process channel until
+locally for Direct Subagents. It owns each worker through a private inherited process channel until
 exit. The worker reuses Pi CLI discovery, preflight and the task permission
 policy. Direct runs have no managed admission, parked waits, durable
 continuation or cross-session adoption. Switching the setting transfers no

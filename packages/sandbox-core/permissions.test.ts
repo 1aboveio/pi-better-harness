@@ -84,13 +84,24 @@ describe("shared capability decisions", () => {
                 allowed: false, path: denied, reason: "write-denied", deniedBy: denied,
             });
             assert.equal(evaluateReadAccess(outside, policy).allowed, false);
-            assert.equal(evaluateReadAccess("/usr/bin/env", policy).allowed, true);
+            assert.equal(evaluateReadAccess("/usr/bin/env", policy).allowed, process.platform !== "win32");
         }
         for (const outsideProject of ["off", "read", "read-write"] as const) {
             const policy = compileWritePolicy({ writableRoot: project, home,
                 permissions: { ...modes, outsideProject } });
             assert.equal(evaluateReadAccess(outside, policy).allowed, outsideProject !== "off");
             assert.equal(evaluateWriteAccess(outside, policy).allowed, outsideProject === "read-write");
+        }
+    }));
+
+    it("uses the requested outside permission for Unix runtime path names on Windows", () => fixture((_base, project, home) => {
+        const windows = { platform: () => "win32" };
+        for (const outsideProject of ["off", "read"] as const) {
+            const policy = compileWritePolicy({ writableRoot: project, home, permissions: { ...modes, outsideProject } }, windows);
+            for (const path of ["/usr/bin/env", "/dev", "/System/Library", "/Windows/System32/cmd.exe"]) {
+                assert.equal(evaluateReadAccess(path, policy, windows).allowed, outsideProject === "read", path);
+            }
+            assert.ok(evaluateReadAccess(join(project, "entry.cjs"), policy, windows).allowed);
         }
     }));
 

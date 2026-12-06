@@ -29,6 +29,11 @@ import { SharedCatalog } from "./runtime/catalog.ts";
 import { acquireMutationStore, mutationStoreMetrics } from "./runtime/mutation-store.ts";
 import { WorkQueryExecutor, type SubscriptionTrace } from "./runtime/query-executor.ts";
 import { createSubagentLaunch } from "./runtime/subagent-launch.ts";
+import { supervisorReviewControl } from "./runtime/supervisor-review-control.ts";
+import { acceptSupervisorConsoleGrant } from "./runtime/supervisor-console-admission.ts";
+import { createDeliveryReviewVerifier } from "./runtime/supervisor-delivery-verifier.ts";
+import { deliveryDriftEvent, deliveryDriftSessionFile } from "./runtime/delivery-drift-intake.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SupervisorRecipientRuntime } from "./runtime/supervisor-recipient.ts";
 
 export interface DaemonOptions extends Partial<LifecycleConfig> {
   /** Defaults to `~/.pi/agent/server` (or `$PI_SERVER_DIR`). */
@@ -49,6 +54,8 @@ export interface DaemonOptions extends Partial<LifecycleConfig> {
   cancellationFault?: (stage: import("./runtime/cancellation.ts").CancellationStage) => void;
   /** Private fixture hook; no protocol command, parameters or authority are passed. */
   rpcEvidence?: { bind(read: () => unknown): void; event(plane: string, slot: number, phase: string): void };
+  /** Internal producer port. Browser requests only carry review and event references. */
+  supervisorReviewSources?: Parameters<typeof supervisorReviewControl>[1];
 }
 
 export interface Daemon {
@@ -193,7 +200,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       readonly busy: boolean;
       lifecycleReasons(): unknown[];
       enterSessionOperation(): () => void;
-      withIdleSessions<T>(purpose: "upgrade", run: (live: HostedSession[], lease: IdleSessionsLease) => Promise<T>): Promise<T>;
+      withIdleSessions<T>(purpose: "upgrade", run: (live: HostedSession[], lease: IdleSessionsLease) => Promise<T>,
+        backgroundHandoff?: () => ReadonlyMap<string, string>): Promise<T>;
     } }).maintenance;
     const safeUpgrade = !!(build && instanceId && sessionMaintenance
       && typeof sessionMaintenance.withIdleSessions === "function" && "publishRuntimeEvent" in HostedSession.prototype);
@@ -201,6 +209,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     if(controlStore.store.backgroundRequests().hasPending()) void initializeBackground().catch(error => log(`Background request recovery unavailable: ${String(error)}`));
     const reconnectControllers = new Map<ConnectionControl, boolean>();
     let upgradeFenced = false;
+    const currentReview = options.supervisorReviewSources?.current ?? createDeliveryReviewVerifier(resultRoot, {
+      sessionFile: review => deliveryDriftSessionFile(resultRoot, review),
+      liveSession: review => registry.get(review.owner.sessionId)?.session.sessionManager,
+      allowed: review => !upgradeFenced && !registry.ownership.blockedReason(review.owner.sessionId),
+    });
+    const recipients = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => controlStore.store.supervisorReviews(), currentReview);
+    const reviewControl = supervisorReviewControl(controlStore.store.supervisorReviews(), options.supervisorReviewSources ?? {
+      current: currentReview, event: sessionId => deliveryDriftEvent(resultRoot, sessionId),
+    }, record => recipients.notify(record));
     const setUpgradeFence = (epoch: string | null) => {
       const lease = acquireMutationStore(realpathSync(getAgentDir()));
       try { lease.store.setUpgradeFence(epoch); } finally { lease.release(); }
@@ -210,6 +227,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     setUpgradeFence(null);
     let upgradeCommitted = false;
     let upgradeBlockers: unknown[] = [];
+    async function observeUpgradeBlockers(request: UpgradeRequest, transferable: Map<string, string>) {
+      const verifyBackgroundRunners = request.runtime.build.backgroundResultRecovery === 1 && resultSupervision !== undefined;
+      const reasons = await work().upgradeObligations(verifyBackgroundRunners);
+      transferable.clear();
+      if (!verifyBackgroundRunners) return reasons;
+      // The reader locates unsettled work. The supervisor verifies its runner
+      // and the durable authority the successor restores after this owner exits.
+      for (const reason of reasons) {
+        if ((reason.kind === "unsettled-operation" && reason.observer === "local-supervisor")
+          && resultSupervision?.canHandoffRunner(reason.operationId, reason.id)) {
+          transferable.set(reason.operationId, reason.id);
+        }
+      }
+      return reasons.filter(reason => !(reason.id && transferable.get(reason.operationId) === reason.id
+        && (reason.kind === "runner" || (reason.kind === "unsettled-operation" && reason.observer === "local-supervisor"))));
+    }
     const companions = new CompanionManager({
       socketPath,
       ...options.companion,
@@ -246,6 +279,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       };
       const control = new ConnectionControl(send);
       let greeted = false;
+      let greetedForAgentDirectory = false;
       const catalogCommand = catalog.connection();
       let catalogSubscription: { close(): void } | undefined;
       let workQueries: ReturnType<WorkQueryExecutor["connect"]> | undefined;
@@ -304,11 +338,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               reconnectControllers.set(control, Array.isArray(command.capabilities) && command.capabilities.includes("runtime-reconnect-v1"));
               if (!greeted && command.runtimeRoot === undefined) startupUntil = Math.max(startupUntil, now() + startupGraceMs);
               greeted = true;
+              greetedForAgentDirectory = command.runtimeRoot === verdict.data.agentDir;
               return reply({ data: verdict.data });
             }
             send(failure(id, type, verdict.error));
             socket.end(); // an incompatible client gets the reason, then the door
             return;
+          }
+          if (type === "console_supervisor_reviews") {
+            if (!greetedForAgentDirectory || !instanceId) throw new Error("Supervisor review requires the current agent directory.");
+            if (runtimeInFlight >= 32 || socket.writableLength > 4 * 1024 * 1024) throw new Error("runtime-overloaded");
+            const releaseControl = controlStore.budget.enter("control");
+            if (!releaseControl) throw new Error("runtime-overloaded: control source capacity");
+            runtimeInFlight++;
+            try {
+              const request = acceptSupervisorConsoleGrant(resultRoot, instanceId, command.authority, command.payload);
+              return reply({ data: await reviewControl.handle(request) });
+            }
+            finally { releaseControl(); runtimeInFlight--; }
           }
           if (type === "runtime_get_status") {
             if (!greeted) throw new Error("runtime_get_status requires hello");
@@ -392,6 +439,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             });
             catalogSubscription = subscription;
             return reply({ data: subscription.snapshot });
+          }
+          if (type === SUPERVISOR_RECIPIENT_COMMAND) {
+            if (!greeted) throw new Error("Supervisor recipient requires hello.");
+            if (runtimeInFlight >= 32 || socket.writableLength > 4 * 1024 * 1024) throw new Error("runtime-overloaded");
+            const releaseControl = controlStore.budget.enter("control");
+            if (!releaseControl) throw new Error("runtime-overloaded: control source capacity");
+            runtimeInFlight++;
+            try {
+              return reply({ data: await recipients.handle(socket, command, reviewId => {
+                if (socket.writableLength > 4 * 1024 * 1024) socket.destroy();
+                else send({ type: "event", event: { type: SUPERVISOR_RECIPIENT_EVENT, reviewId } } as unknown as ServerMessage);
+              }) });
+            } finally { runtimeInFlight--; releaseControl(); }
           }
           if (["runtime_register_catalog", "runtime_get_catalog", "runtime_get_catalog_scope", "runtime_edit_catalog", "runtime_supervisor_review"].includes(type)) {
             if (!greeted) throw new Error(`${type} requires hello`);
@@ -582,7 +642,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           inFlight--;
           requests.delete(request);
           // A passive console poll (including its handshake) cannot change session ownership.
-          if (type !== "console_frame" && type !== "console_inventory" && type !== "hello") {
+          if (type !== "console_frame" && type !== "console_inventory" && type !== "console_supervisor_reviews" && type !== "hello") {
             if (registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
             else zeroSince ??= now();
           }
@@ -608,6 +668,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       socket.on("error", () => undefined);
       socket.on("close", () => {
         catalogSubscription?.close();
+        recipients.close(socket);
         catalog.admission.close(socket);
         workQueries?.close();
         sockets.delete(socket);
@@ -672,6 +733,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                 if (live.some(hosted => hosted.activityChecking)) throw new Error("Wait for remote activity observation to finish before upgrading");
                 await Promise.all(live.map(hosted => hosted.refreshActivity()));
                 if (draining) return;
+                const transferable = new Map<string, string>();
+                const initialBlockers = request.runtime.build.backgroundResultRecovery === 1 && resultSupervision
+                  ? await observeUpgradeBlockers(request, transferable) : undefined;
+                upgradeBlockers = initialBlockers ?? [];
+                if (draining) return;
                 await sessionMaintenance.withIdleSessions("upgrade", async (live, lease) => {
                   // Older attached views have no replacement-transport contract. Let them detach first.
                   const legacyController = () => live.some(hosted => hosted.controllerIs(controller =>
@@ -679,7 +745,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                   if (legacyController()) throw new Error("Waiting for legacy controllers to detach");
                   // HostedSession idleness does not cover detached accepted work.
                   // Unknown observation fails closed for an irreversible activation.
-                  upgradeBlockers = await work().upgradeObligations();
+                  upgradeBlockers = initialBlockers ?? await observeUpgradeBlockers(request, transferable);
                   if (cleanupBlocksShutdown() || hasQueuedCleanup()) upgradeBlockers.push({ kind: "assignment-cleanup", id: resultSupervision?.hostId });
                   if (upgradeBlockers.length) throw new Error(`Waiting for runtime work: ${JSON.stringify(upgradeBlockers)}`);
                   if (launches?.cleaningRegistry) throw new Error("Waiting for subagent registry cleanup");
@@ -688,7 +754,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                   // for the final authoritative check, releasing them on every busy pass.
                   setUpgradeFence(instanceId!);
                   try {
-                    upgradeBlockers = await work().upgradeObligations();
+                    upgradeBlockers = await observeUpgradeBlockers(request, transferable);
                     if (upgradeBlockers.length || inFlight > 0 || launches?.busy || backgroundTools?.busy
                       || resultSupervision?.busy || cancellations?.busy || cleanupBlocksShutdown() || hasQueuedCleanup()) {
                       throw new Error("Waiting for work admitted during the upgrade check");
@@ -700,7 +766,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                       type: "runtime_upgrade", phase: "restarting", operationId: request.operationId, buildId: request.runtime.build.contentId,
                     });
                   }
-                });
+                }, () => transferable);
               } catch (error) {
                 if (!upgradeBlockers.length) upgradeBlockers = [{ kind: "upgrade-unavailable", reason: String(error) }];
                 log(`upgrade waiting: ${String(error)}`);

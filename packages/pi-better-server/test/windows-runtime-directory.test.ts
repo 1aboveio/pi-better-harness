@@ -9,8 +9,9 @@ import test from "node:test";
 import { runtimeRoot, verifyWindowsRuntimeState } from "../src/runtime/root.ts";
 import { prepareLocalRuntimeRoot } from "../src/startup/stage-local.ts";
 import { checkWindowsContents, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../src/runtime/windows-directory.ts";
+import { collectDoctorReport } from "../src/runtime/doctor.ts";
 
-test("private managed state under corporate ancestor ACEs", { skip: process.platform !== "win32" }, () => {
+test("private managed state under corporate ancestor ACEs", { skip: process.platform !== "win32" }, async () => {
   const ancestor = mkdtempSync(join(userInfo().homedir, "pi-acl-"));
   function acl(path: string, rights?: string, inherit = false) {
     const script = `
@@ -36,7 +37,10 @@ test("private managed state under corporate ancestor ACEs", { skip: process.plat
   try {
     acl(ancestor, "Write,ReadAndExecute");
     const before = acl(ancestor);
-    assert.throws(() => ensureWindowsCodeDirectory(join(ancestor, "code")), /untrusted Allow access mask/);
+    const cache = join(ancestor, "code");
+    const productionMask = (error: unknown) => error instanceof Error ? /untrusted Allow access mask (0x[0-9a-f]+)/.exec(error.message)?.[1] : undefined;
+    let mask: string | undefined;
+    assert.throws(() => ensureWindowsCodeDirectory(cache), error => Boolean(mask = productionMask(error)));
     const agent = join(ancestor, "agent");
     const root = runtimeRoot(agent, join(agent, "managed-runtime", "transport"));
     assert.deepEqual(runtimeRoot(agent, join(ancestor, "other-server")), root);
@@ -45,6 +49,22 @@ test("private managed state under corporate ancestor ACEs", { skip: process.plat
     writeFileSync(db, "");
     acl(db, "Read");
     assert.throws(() => verifyWindowsRuntimeState(root), /sqlite-wal.*untrusted Allow/);
+    const selectedCache = process.env.PI_SERVER_RUNTIME_ROOT;
+    process.env.PI_SERVER_RUNTIME_ROOT = cache;
+    try {
+      const harnessManifest = fileURLToPath(new URL("../../pi-better-harness/package.json", import.meta.url));
+      const doctor = await collectDoctorReport({ harnessManifest, agentDir: agent });
+      const refusal = doctor.checks.find(check => check.id === "cache.configured-cache");
+      assert.equal(refusal?.reason, "untrusted-allow");
+      assert.equal(refusal?.evidence.rightsMask, mask);
+      assert.equal(refusal?.evidence.scope, "code-ancestor");
+      assert.equal(refusal?.evidence.object, "ancestor-up-1");
+      assert.equal(doctor.checks.find(check => check.id === "state.admission")?.evidence.object, "operation-coordinator.sqlite-wal");
+      assert.equal(acl(ancestor), before);
+    } finally {
+      if (selectedCache === undefined) delete process.env.PI_SERVER_RUNTIME_ROOT;
+      else process.env.PI_SERVER_RUNTIME_ROOT = selectedCache;
+    }
     acl(db, "remove");
     const journal = join(root.serverDir, "activation.json");
     writeFileSync(journal, "invalid journal");

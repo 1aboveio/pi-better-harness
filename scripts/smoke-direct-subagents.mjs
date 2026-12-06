@@ -11,7 +11,10 @@ import { continuationModels, startContinuationModel } from "../packages/pi-bette
 
 // Accept an installed Harness entrypoint or a standalone Subagents entrypoint.
 const extension = resolve(process.argv[2]);
-const dir = mkdtempSync(join(tmpdir(), "direct-smoke-"));
+const backgroundExtension = process.argv[3] ? resolve(process.argv[3]) : undefined;
+assert.ok(existsSync(extension), `Missing installed extension entrypoint ${extension}`);
+if (backgroundExtension) assert.ok(existsSync(backgroundExtension), `Missing installed extension entrypoint ${backgroundExtension}`);
+const dir = mkdtempSync(join(tmpdir(), "sa-"));
 const agentDir = join(dir, "agent");
 mkdirSync(agentDir);
 process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -19,8 +22,11 @@ process.env.PI_BETTER_CALLBACK_BATCH_MS = "50";
 process.env.PI_OFFLINE = "1";
 process.env.PATH = [resolve("node_modules/.bin"), process.env.PATH].join(delimiter);
 for (const key of ["TMPDIR", "TEMP", "TMP"]) process.env[key] = dir;
-const model = await startContinuationModel(dir);
-const serverDir = realpathSync(dir);
+const requests = [];
+const model = await startContinuationModel(dir, prompt => requests.push(prompt));
+// Keep the socket path short without changing the canonical registered directory.
+const serverDir = join(realpathSync(dir), "s");
+mkdirSync(serverDir);
 const pipeHash = createHash("sha256").update(userInfo().homedir.toLowerCase()).update("\0").update(serverDir.toLowerCase()).digest("hex");
 const socketPath = process.platform === "win32" ? "\\\\.\\pipe\\pi-better-server-" + pipeHash : join(serverDir, "pi-server.sock");
 let managedConnections = 0;
@@ -35,16 +41,24 @@ const probe = createServer(socket => {
         const { id, type, requiredCapabilities } = JSON.parse(line);
         const reply = (data) => socket.write(JSON.stringify({ id, success: true, data }) + "\n");
         const refuse = (error) => socket.write(JSON.stringify({ id, success: false, error }) + "\n");
-        if (type === "hello" && runtime === "offline") return refuse("runtime-unavailable: fixture offline");
+        if (type === "hello" && runtime === "offline") return refuse("runtime-unhealthy: hello timed out");
         if (type === "hello" && runtime === "catalog only" && requiredCapabilities.includes("runtime-subagent-launch-v1")) {
             return refuse("capability-mismatch: required runtime capability is unavailable");
+        }
+        if (type === "hello" && runtime === "launch offline" && requiredCapabilities.includes("runtime-subagent-launch-v1")) {
+            return refuse("runtime-unhealthy: hello timed out");
         }
         if (type === "hello") return reply({ instanceId: "smoke", capabilities: [] });
         if (type === "runtime_bind_catalog_host" || type === "runtime_register_catalog") return reply({});
         if (type !== "runtime_launch_subagent") return refuse("Unsupported fixture request");
         submissions++;
         if (runtime === "lost receipt") return socket.destroy();
-        if (runtime === "refused") return refuse("Launch denied by policy");
+        if (runtime === "refused") return refuse("runtime-unavailable: launch denied by policy");
+        if (runtime === "partial batch") {
+            const receipt = { status: "partial", launched: [{ job: 1, name: "reviewer", id: "managed-first" }],
+                failed: [{ job: 2, name: "explorer", reason: "fixture admission refused" }], skipped: [] };
+            return reply({ details: receipt, structuredContent: receipt, content: [{ type: "text", text: "Partial Managed receipt" }] });
+        }
         return reply({ content: [{type: "text", text: "Managed receipt"}], details: { launched: true, runId: "managed-fixture" } });
     });
 });
@@ -61,12 +75,13 @@ async function waitFor(check) {
 }
 try {
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "test", defaultModel: "model",
-        piBetterHarness: { subagents: { executionMode: "direct" } } }));
+        piBetterHarness: { runtime: { executionMode: "direct" }, subagents: { executionMode: "inherit" } } }));
     writeFileSync(join(agentDir, "models.json"), JSON.stringify(continuationModels(model.baseUrl)));
-    const { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+    const { createAgentSession, createEventBus, DefaultResourceLoader, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+    const eventBus = createEventBus();
     const settingsManager = SettingsManager.create(dir, agentDir);
-    const loader = new DefaultResourceLoader({ cwd: dir, agentDir, settingsManager, noExtensions: true,
-        additionalExtensionPaths: [extension], noSkills: true, noContextFiles: true });
+    const loader = new DefaultResourceLoader({ cwd: dir, agentDir, settingsManager, eventBus, noExtensions: true,
+        additionalExtensionPaths: [extension, ...(backgroundExtension ? [backgroundExtension] : [])], noSkills: true, noContextFiles: true });
     await loader.reload();
     const manager = SessionManager.create(dir, dir);
     ({ session } = await createAgentSession({ cwd: dir, agentDir, settingsManager, sessionManager: manager, resourceLoader: loader }));
@@ -81,16 +96,68 @@ try {
         assert.ok(!result.isError, JSON.stringify(result));
         return result;
     };
-    assert.equal((await call("subagent_settings", {})).details.executionMode, "direct");
+    assert.deepEqual((await call("subagent_settings", {})).details.runtimeMode,
+        { requestedMode: "inherit", effectiveMode: "direct", source: "global" });
     assert.match(JSON.stringify(await call("agents_catalog", { action: "list" })), /role\.explorer/);
     const options = { model: "test/model", thinking: "off", tools: "read", skills: [], isolation: false };
     await assert.rejects(() => call("subagent_spawn", { ...options, session_id: "prior", prompt: "Resume." }), /continuation requires Managed/);
     if (process.platform === "win32") {
         await assert.rejects(() => call("subagent_spawn", { ...options, sandbox: true, prompt: "Require confinement." }), /sandbox unavailable/i);
     }
+    if (backgroundExtension) {
+        const marker = join(dir, "bridge-command-launches.txt");
+        const command = { shell: false, argv: [process.execPath, "-e",
+            `require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'ran\\n')`], callback: false };
+        const ordinary = await call("bg_task_spawn", command);
+        assert.equal(ordinary.details.executionMode, "direct");
+        await waitFor(async () => (await call("bg_task_status", { id: ordinary.details.id })).content[0].text.includes("succeeded"));
+        const refusedPrompt = "This worker must never begin.";
+        const digest = prompt => createHash("sha256").update(prompt).digest("hex");
+        const before = await call("subagent_list", { source: "direct" });
+        await assert.rejects(() => call("subagent_spawn", { ...options, prompt: refusedPrompt,
+            tools: "read,bg_task_spawn,bg_task_status,bg_task_log,wait_for_operations,acknowledge_operation_result" }),
+        /Run ordinary background work in the owning foreground session, or select Managed Subagents and Background Tasks/);
+        assert.deepEqual(await call("subagent_list", { source: "direct" }), before);
+        assert.ok(!existsSync(join(dir, `request-${digest(refusedPrompt)}.json`)));
+        for (const [name, args] of [
+            ["bg_task_spawn", command],
+            ["wait_for_operations", { task_ids: [ordinary.details.id], continuation_note: "Wait from the worker" }],
+        ]) {
+            const prompt = `Try the worker operation ${name}.`;
+            const key = digest(prompt);
+            const toolCallId = `attempt-${name}`;
+            writeFileSync(join(dir, `control-${key}.json`), JSON.stringify({ captureToolExchange: true }));
+            writeFileSync(join(dir, `tool-call-${key}.json`), JSON.stringify({ id: toolCallId, name, arguments: args }));
+            const worker = await call("subagent_spawn", { ...options, prompt, callback: false });
+            const resultPath = join(dir, `tool-results-${key}.json`);
+            await waitFor(async () => {
+                const status = (await call("subagent_result", { id: worker.details.runId })).details.status;
+                assert.doesNotMatch(status ?? "", /failed|parked|lost|cancelled/);
+                return status === "completed";
+            });
+            const loadout = JSON.parse(readFileSync(join(dir, `tool-loadout-${key}.json`), "utf8"));
+            assert.match(JSON.stringify(loadout.system), /Direct Subagents cannot use the worker operation bridge.*owning foreground session.*Managed Subagents and Background Tasks/);
+            for (const tool of ["bg_task_spawn", "bg_task_watch", "wait_for_operations", "acknowledge_operation_result", "report_assignment_result"]) {
+                assert.ok(!loadout.toolNames.includes(tool), `Direct worker advertised ${tool}`);
+            }
+            const { toolResponses } = JSON.parse(readFileSync(resultPath, "utf8"));
+            assert.equal(toolResponses.length, 1);
+            assert.equal(toolResponses[0].tool_call_id, toolCallId);
+            assert.match(JSON.stringify(toolResponses[0].content), /not found|unknown tool|not available/i);
+        }
+        assert.equal(readFileSync(marker, "utf8"), "ran\n", "Worker operation replayed the foreground command");
+        assert.equal(managedConnections, 0, "Direct worker operation reached the Managed socket");
+        assert.ok(!existsSync(join(agentDir, "background-tool-admission")));
+        assert.ok(!existsSync(join(agentDir, "subagent-launch-admission")));
+        assert.ok(!existsSync(join(agentDir, "operation-coordinator.sqlite")));
+        console.log("Installed Direct workers refused bridge admission and attempted spawn/wait without Managed contact, parking, or replay", backgroundExtension);
+    }
     const batch = await call("subagent_spawn_batch", { shared: options,
         jobs: ["explorer", "reviewer"].map(role => ({ role, prompt: "Return the deterministic answer." })) });
     assert.equal(batch.details.launched.length, 2, JSON.stringify(batch));
+    assert.equal(batch.details.executionMode, "direct");
+    assert.equal(batch.details.requestedExecutionMode, "direct");
+    assert.deepEqual(batch.structuredContent, batch.details);
     for (const {id} of batch.details.launched) {
         await waitFor(async () => {
             const result = await call("subagent_result", { id });
@@ -113,43 +180,86 @@ try {
     assert.equal((await call("subagent_result", { id: slow.details.runId })).details.status, "cancelled");
     assert.equal(managedConnections, 0, "Direct operations must not connect to a registered daemon");
     assert.ok(!existsSync(join(agentDir, "subagent-launch-admission")));
+    const directRunIds = async () => (await call("subagent_list", { source: "direct", limit: 10, max_bytes: 4096 })).content[0].text.match(/sa_[a-z0-9]+_[a-z0-9]+/g);
+    const beforeRefusedRuns = await directRunIds();
     assert.equal((await call("subagent_settings", {})).details.executionMode, "managed");
+    await assert.rejects(() => call("subagent_spawn", { ...options, prompt: "Refuse unavailable explicit Managed." }), /hello timed out/);
     writeFileSync(registration, "{}");
     await assert.rejects(() => call("subagent_spawn", { ...options, prompt: "Refuse managed admission." }), /registration/i);
-    delete saved.piBetterHarness.subagents.executionMode;
+    saved.piBetterHarness.subagents.executionMode = "auto";
     writeFileSync(settingsPath, JSON.stringify(saved));
-    assert.equal((await call("subagent_settings", {})).details.executionMode, "auto");
-    const spawn = () => call("subagent_spawn", { ...options, prompt: "Return the deterministic answer.", callback: false });
+    assert.deepEqual((await call("subagent_settings", {})).details.runtimeMode,
+        { requestedMode: "auto", effectiveMode: "auto", source: "component" });
+    const spawn = (prompt = "Return the deterministic answer.") => call("subagent_spawn", { ...options, prompt, callback: false });
     await assert.rejects(spawn, /registration/i);
     writeFileSync(registration, JSON.stringify({ version: 1, agentDir: realpathSync(agentDir), serverDir }));
     await assert.rejects(() => call("subagent_spawn", { ...options, session_id: "prior", prompt: "Resume." }), /continuation requires Managed/);
+    await assert.rejects(() => call("subagent_spawn_batch", { shared: { ...options, allow_nested: true }, jobs: [{ prompt: "Nested job." }] }), /Nested delegation requires Managed/);
+    await assert.rejects(() => call("subagent_spawn", { ...options, workflow: { runId: "inactive", step: "1" } }), /No active workflow authorized/);
     await assert.rejects(() => call("subagent_spawn", { ...options, prompt: "Cancelled." }, AbortSignal.abort()), /abort/i);
+    if (process.platform === "win32") {
+        await assert.rejects(() => call("subagent_spawn", { ...options, sandbox: true, prompt: "Auto must honor required confinement." }), /sandbox unavailable/i);
+    }
+    const policyChannel = "pi-better-sandbox:policy";
+    eventBus.emit(policyChannel, { state: "enabled", permissions: { enabled: true, commands: false, network: false,
+        projectFiles: "read", outsideProject: "off", storedCredentials: "off" } });
+    await assert.rejects(() => spawn("Forbidden by the Main sandbox."), /Main sandbox profile disables commands/);
+    eventBus.emit(policyChannel, { state: "inactive" });
+    const unsafeAdmission = join(agentDir, "subagent-launch-admission");
+    writeFileSync(unsafeAdmission, "not an admission directory");
+    await assert.rejects(spawn, /Unsafe launch admission directory/);
+    rmSync(unsafeAdmission);
+    assert.deepEqual(await directRunIds(), beforeRefusedRuns);
     assert.match(JSON.stringify(await call("agents_catalog", { action: "list" })), /role\.explorer/);
     const fallback = await spawn();
     assert.equal(fallback.details.executionMode, "direct");
+    assert.equal(fallback.details.requestedExecutionMode, "auto");
+    assert.equal(fallback.details.fallback.stage, "catalog-connection");
+    assert.equal(fallback.details.fallback.admission, "not-submitted");
+    assert.equal(fallback.details.fallback.reason, "infrastructure-unavailable");
     await waitFor(async () => (await call("subagent_result", { id: fallback.details.runId })).details.status === "completed");
     assert.match((await call("subagent_list", {})).content[0].text, new RegExp(fallback.details.runId));
     assert.equal(submissions, 0);
     runtime = "catalog only";
-    const autoBatch = await call("subagent_spawn_batch", { shared: options, jobs: [
+    const batchParams = { shared: options, jobs: [
         { role: "reviewer", prompt: "Return the deterministic answer." },
         { role: "explorer", prompt: "Return the deterministic answer." },
-    ] });
+    ] };
+    await assert.rejects(() => call("subagent_spawn_batch", batchParams), /capability-mismatch/);
+    runtime = "launch offline";
+    const autoBatch = await call("subagent_spawn_batch", batchParams);
     assert.equal(autoBatch.details.executionMode, "direct");
+    assert.equal(autoBatch.details.fallback.stage, "launch-connection");
     assert.equal(autoBatch.details.launched.length, 2);
+    assert.deepEqual(autoBatch.structuredContent, autoBatch.details);
     for (const {id} of autoBatch.details.launched) {
         await waitFor(async () => (await call("subagent_result", { id })).details.status === "completed");
     }
     assert.equal(submissions, 0);
+    const beforeManaged = await directRunIds();
     runtime = "online";
-    assert.equal((await spawn()).details.runId, "managed-fixture");
+    const managed = await spawn();
+    assert.equal(managed.details.runId, "managed-fixture");
+    assert.equal(managed.details.executionMode, "managed");
     runtime = "refused";
-    await assert.rejects(spawn, /Launch denied by policy/);
+    await assert.rejects(() => spawn("Managed policy refusal control."), /launch denied by policy/);
     runtime = "lost receipt";
-    await assert.rejects(spawn, /outcome_unknown/);
+    await assert.rejects(() => spawn("Lost managed receipt control."), /outcome_unknown/);
     assert.equal(submissions, 3);
+    assert.deepEqual(await directRunIds(), beforeManaged, "A managed refusal or lost receipt must not launch Direct");
+    assert.deepEqual(requests.filter(prompt => ["Managed policy refusal control.", "Lost managed receipt control.",
+        "Forbidden by the Main sandbox."].includes(prompt)), []);
+    runtime = "partial batch";
+    const partial = await call("subagent_spawn_batch", batchParams);
+    assert.deepEqual(partial.details.launched.map(job => job.id), ["managed-first"]);
+    assert.equal(partial.structuredContent.executionMode, "managed");
+    assert.equal(partial.details.fallback, undefined);
+    assert.equal(submissions, 4);
+    assert.deepEqual(await directRunIds(), beforeManaged, "A partial Managed batch must not launch Direct");
     assert.equal((await call("subagent_result", { id: fallback.details.runId })).details.status, "completed");
-    assert.match((await call("subagent_list", { source: "direct" })).content[0].text, new RegExp(fallback.details.runId));
+    for (const id of [fallback.details.runId, ...autoBatch.details.launched.map(run => run.id)]) {
+        assert.ok((await directRunIds()).includes(id), `Direct run ${id} is missing from the foreground list`);
+    }
     console.log("Direct workers and auto routing passed: single and batch fallback, recovery, policy refusal and lost receipt.", extension);
 } finally {
     await session?.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });

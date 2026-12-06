@@ -4,15 +4,32 @@ import { join } from "node:path";
 import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
 import { catalogSnapshotFromWire, defaultUserRoot } from "./catalog-store.domain.mjs";
 import { catalogHostAuthority } from "./catalog-host-admission.domain.mjs";
+import { managedStartupFailure } from "./shared-runtime-mode.domain.mjs";
 /** Raised only during runtime startup or connection, before application requests. */
 export class ManagedRuntimeUnavailable extends Error {
+    phase;
+    constructor(phase, cause) {
+        super(cause.message, { cause });
+        this.phase = phase;
+    }
 }
-export function classifyRuntimeConnectionError(error) {
+function classifyRuntimeStartupError(error) {
+    if (error instanceof Error) {
+        const failure = managedStartupFailure(error);
+        if (failure)
+            throw new ManagedRuntimeUnavailable(failure.stage, error);
+        // An ENOENT or permission error from startup is not a socket error.
+        throw new Error(error.message, { cause: error });
+    }
+    throw error;
+}
+export function classifyRuntimeConnectionError(error, phase) {
     if (error instanceof Error && (["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT"].includes(error.code ?? "")
-        || error.message.startsWith("runtime-unavailable:")
+        || error.message === "runtime-unavailable: disconnected; resync required"
+        || error.message === "runtime-unavailable: reconnect deadline exceeded; task state is unknown, retry after recovery"
         || error.message === "capability-mismatch: required runtime capability is unavailable"
         || error.message === "runtime-unhealthy: hello timed out"))
-        throw new ManagedRuntimeUnavailable(error.message, { cause: error });
+        throw new ManagedRuntimeUnavailable(phase, error);
     throw error;
 }
 /** Short-lived catalog connection. No transcript or permission authority travels here. */
@@ -28,14 +45,14 @@ export async function openSharedCatalog(cwd, userRoot = defaultUserRoot(), sessi
             throw error;
         if (observeOnly)
             throw new Error("Catalog unavailable. Start the server to inspect this host.");
-        await waitForCatalogSetup(ensureCatalogRuntime(agentDir, undefined, undefined, signal), signal).catch(classifyRuntimeConnectionError);
+        await waitForCatalogSetup(ensureCatalogRuntime(agentDir, undefined, undefined, signal), signal);
         registration = JSON.parse(readFileSync(join(agentDir, "server-registration-v1.json"), "utf8"));
     }
     if (registration.version !== 1 || registration.agentDir !== agentDir)
         throw new Error("Invalid canonical runtime registration");
     const client = observeOnly
         ? await connectWorkClient(socketPathFor(registration.serverDir), agentDir, ["runtime-catalog-v1"], { timeoutMs: 2500, signal })
-        : await connectCatalogClient(agentDir, registration.serverDir, undefined, signal).catch(classifyRuntimeConnectionError);
+        : await connectCatalogClient(agentDir, registration.serverDir, undefined, signal).catch(error => classifyRuntimeConnectionError(error, "catalog-connection"));
     const register = async (setupSignal) => {
         const authority = await hostAuthority(agentDir, cwd, socketPathFor(registration.serverDir));
         setupSignal?.throwIfAborted();
@@ -109,5 +126,8 @@ export function waitForCatalogSetup(pending, signal) {
 async function ensureCatalogRuntime(agentDir, serverDir, timeoutMs, signal) {
     const path = "./runtime-client/src/runtime/client.mjs";
     const { ensureRuntimeInBackground } = await import(path);
-    await ensureRuntimeInBackground({ agentDir, serverDir, timeoutMs, signal });
+    await ensureRuntimeInBackground({ agentDir, serverDir, timeoutMs, signal }).catch(error => {
+        signal?.throwIfAborted();
+        classifyRuntimeStartupError(error);
+    });
 }

@@ -1,13 +1,153 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-const fixture = vi.hoisted(() => ({ request: vi.fn(), enqueue: vi.fn(), urgent: vi.fn(), observe: undefined as undefined | (() => void) }));
+const fixture = vi.hoisted(() => ({ request: vi.fn(), history: vi.fn(), enqueue: vi.fn(), urgent: vi.fn(), observe: undefined as undefined | (() => void) }));
 vi.mock('./managed-client.js', () => ({ requestBackgroundTool: fixture.request }));
-vi.mock('./work-observation.js', () => ({ onBackgroundObservation: (_pi: unknown, callback: () => void) => { fixture.observe = callback; return () => { }; } }));
+vi.mock('./work-observation.js', () => ({ backgroundObservation: fixture.history, onBackgroundObservation: (_pi: unknown, callback: () => void) => { fixture.observe = callback; return () => { }; } }));
 vi.mock('./shared-callback-batcher.js', () => ({ getCallbackBatcher: () => ({ enqueue: fixture.enqueue,deliverUrgent:fixture.urgent }) }));
 import { createManagedBackgroundFrontend } from './managed-frontend.js';
+import { ManagedStartupFailure } from './execution-mode.js';
+import { DirectPreflightFailure } from './direct-frontend.js';
+import { resolveRuntimeMode, RUNTIME_MODE_STATUS_REQUEST, type RuntimeModeStatus } from './shared-runtime-mode.ts';
 import { createBackgroundTasksNavigator } from './navigator-provider.js';
 import { NAVIGATOR_PANEL_WIDGET_KEY, setNavigatorPanel } from './shared-navigator-panels.ts';
+import { rowCursorKey } from './shared-log-utils.js';
 const context = (branch: any[] = []) => ({ cwd: '/workspace', isIdle: () => true, sessionManager: { getSessionId: () => 'native', getBranch: () => branch } } as any);
-beforeEach(() => { fixture.request.mockReset(); fixture.enqueue.mockReset();fixture.urgent.mockReset(); fixture.observe = undefined; });
+beforeEach(() => { fixture.request.mockReset(); fixture.history.mockReset(); fixture.enqueue.mockReset();fixture.urgent.mockReset(); fixture.observe = undefined; });
+
+it('shares one sorted, filtered, byte-bounded page across all three list aliases', async () => {
+    const ctx = context();
+    const origin = { cwd: ctx.cwd, sessionId: 'native' };
+    const record = (id: string, startedAt: number, status = 'failed') => ({
+        id, startedAt, status, kind: 'process', callbackOrigin: origin, name: '界'.repeat(120),
+    });
+    const resource = 'fixture:all:failed';
+    const managedRows = [record('bgs_recent', 5), record('bgs_older', 2)];
+    fixture.history.mockImplementation(async (_pi, _ctx, _history, _all, { limit, cursor }) => {
+        const anchor = rowCursorKey(cursor, resource);
+        const remaining = managedRows.filter(row => !anchor || row.startedAt < anchor.time);
+        return { status: 'ready', backgroundIndex: {
+            records: remaining.slice(0, limit).map(meta => ({ id: meta.id, found: true, readable: true, meta })),
+            page: { resource, total: managedRows.length, before: managedRows.length - remaining.length,
+                unreadable: 0, unknown: 0, contentRevision: 'content', failureRevision: 'failure' },
+        } };
+    });
+    fixture.request.mockResolvedValue({ tasks: [] });
+    const directRows = [record('bg_direct_middle', 4), record('bg_direct_oldest', 1),
+        record('bg_direct_succeeded', 6, 'succeeded'), { ...record('bg_direct_dismissed', 7), dismissedAt: 8 },
+        { ...record('bg_direct_foreign', 9), callbackOrigin: { ...origin, sessionId: 'foreign' } }];
+    const direct = { records: () => directRows.values(), read: (work: () => unknown) => work() } as any;
+    const tools = new Map<string, any>();
+    const pi = { registerTool: (tool: any) => tools.set(tool.name, tool) } as any;
+    const { proxy, host } = createManagedBackgroundFrontend(pi, { selection: () => resolveRuntimeMode('direct', 'managed'), direct });
+    const aliases = ['bg_task_list', 'bg_task', 'bg_status', 'bg_task_list'];
+    for (const name of new Set(aliases)) proxy.registerTool({ name } as any);
+    host.start(ctx, false);
+    const call = async (name: string, cursor?: string) => {
+        const result = await tools.get(name).execute('list', {
+            ...(name !== 'bg_task_list' && { action: 'list' }), all: true, status: ['failed'], limit: 1, max_bytes: 360, cursor,
+        }, undefined, undefined, ctx);
+        const text = result.content.map((part: { text: string }) => part.text).join('\n');
+        expect(Buffer.byteLength(text)).toBeLessThanOrEqual(360);
+        return text;
+    };
+    try {
+        let cursor: string | undefined;
+        for (const [index, id] of ['bgs_recent', 'bg_direct_middle', 'bgs_older', 'bg_direct_oldest'].entries()) {
+            const page = await call(aliases[index]!, cursor);
+            expect(page.match(/^(?:bgs_|bg_direct_)\S+/gm)).toEqual([id]);
+            expect(page).toContain('4 background tasks');
+            cursor = page.match(/\bnextCursor=(\S+)/)?.[1];
+            if (index < 3) expect(cursor).toBeDefined();
+        }
+        expect(cursor).toBeUndefined();
+        expect(fixture.history).toHaveBeenCalledTimes(4);
+        expect(fixture.history.mock.calls.every(([, , history, all, page]) => history && all && page.limit === 1 && page.statuses[0] === 'failed')).toBe(true);
+    } finally { host.close(); }
+});
+describe('Auto Background admission', () => {
+    const startup = (message: string) => new ManagedStartupFailure({ reason: 'infrastructure-unavailable',
+        stage: 'runtime-directory-selection', admission: 'not-submitted', message }, new Error(message));
+    function setup() {
+        const tools = new Map<string, any>();
+        const handlers = new Map<string, (payload: any) => void>();
+        const pi = { registerTool: (definition: any) => tools.set(definition.name, definition),
+            events: { on(name: string, handler: (payload: any) => void) { handlers.set(name, handler); } } } as any;
+        const preflight = vi.fn(async () => {});
+        const local = vi.fn(async () => ({ content: [], details: { id: 'bg_direct_fixture' } }));
+        const direct = { run: (_ctx: unknown, run: () => unknown, authorize: () => void) => { authorize(); return run(); },
+            preflight, noteDecision: vi.fn(), decision: vi.fn() } as any;
+        const { host, proxy } = createManagedBackgroundFrontend(pi, { selection: () => resolveRuntimeMode('direct', 'auto'), direct });
+        proxy.registerTool({ name: 'bg_task_spawn', execute: local } as any);
+        proxy.registerTool({ name: 'bg_task_spawn_batch', execute: local } as any);
+        const ctx = context();
+        host.start(ctx, false);
+        const status = () => {
+            let snapshot: RuntimeModeStatus | undefined;
+            handlers.get(RUNTIME_MODE_STATUS_REQUEST)?.({ reply: (status: RuntimeModeStatus) => { snapshot = status; } });
+            return snapshot;
+        };
+        return { preflight, local, host, status, run: (name = 'bg_task_spawn', signal?: AbortSignal) => tools.get(name).execute('fixture-call', {}, signal, undefined, ctx) };
+    }
+
+    it('tries the Direct adapter once after a confirmed startup refusal, then prefers Managed on a later launch', async () => {
+        const { host, run, preflight, local, status } = setup();
+        expect(status()?.backends.managed.availability.status).toBe('untested');
+        expect(fixture.request).not.toHaveBeenCalled();
+        fixture.request.mockRejectedValueOnce(startup('synthetic runtime ACL refusal'));
+        const fallback = await run();
+        expect(fallback.details).toMatchObject({ executionMode: 'direct', fallbackReason: 'synthetic runtime ACL refusal' });
+        expect(preflight).toHaveBeenCalledOnce();
+        expect(local).toHaveBeenCalledOnce();
+        expect(status()).toMatchObject({ requestedMode: 'auto', effectiveMode: 'auto', source: 'component', backend: 'direct',
+            fallback: { admission: 'not-submitted', stage: 'runtime-directory-selection' }, backends: {
+                managed: { availability: { status: 'unavailable' } }, direct: { availability: { status: 'available' } },
+            } });
+        fixture.request.mockResolvedValueOnce({ content: [], details: { id: 'bgs_managed' } }).mockResolvedValue({ tasks: [] });
+        expect((await run()).details).toMatchObject({ id: 'bgs_managed', executionMode: 'managed' });
+        expect(status()).toMatchObject({ backend: 'managed', backends: { managed: { availability: { status: 'available' } } } });
+        expect(status()?.fallback).toBeUndefined();
+        expect(local).toHaveBeenCalledOnce();
+        host.close();
+    });
+
+    it.each(['unsafe registration', 'sandbox policy refused', 'LAUNCH_OUTCOME_UNKNOWN'])('preserves the original failure %s', async reason => {
+        const { host, run, preflight, local } = setup();
+        fixture.request.mockRejectedValueOnce(new Error(reason));
+        await expect(run()).rejects.toThrow(reason);
+        expect(preflight).not.toHaveBeenCalled();
+        expect(local).not.toHaveBeenCalled();
+        host.close();
+    });
+
+    it('preserves partially admitted batches and refuses cancellation or unsafe Direct storage', async () => {
+        const { host, run, preflight, local } = setup();
+        const batch = { launched: [{ id: 'bgs_original', job: 1 }], failed: [{ job: 2, error: 'connection closed' }] };
+        fixture.request.mockResolvedValueOnce({ content: [], details: batch }).mockResolvedValueOnce({ tasks: [] });
+        expect((await run('bg_task_spawn_batch')).details).toMatchObject(batch);
+        fixture.request.mockRejectedValue(new Error('cancelled', { cause: startup('startup unavailable') }));
+        await expect(run()).rejects.toThrow(/cancelled/i);
+        fixture.request.mockRejectedValue(startup('startup unavailable'));
+        await expect(run('bg_task_spawn', AbortSignal.abort())).rejects.toThrow(/abort/i);
+        expect(preflight).not.toHaveBeenCalled();
+        preflight.mockRejectedValueOnce(new Error('Unsafe Direct storage'));
+        await expect(run()).rejects.toThrow(/startup unavailable\s+Direct refused: Error: Unsafe Direct storage/);
+        expect(local).not.toHaveBeenCalled();
+        host.close();
+    });
+
+    it.each([false, true])('records unsafe Direct preflight in Doctor after prior launch=%s', async priorLaunch => {
+        const { host, run, preflight, local, status } = setup();
+        fixture.request.mockRejectedValue(startup('startup unavailable'));
+        if (priorLaunch) await run();
+        expect(status()?.backends.direct.availability.status).toBe(priorLaunch ? 'available' : 'untested');
+        const error = new DirectPreflightFailure('unsafe-trust-boundary', 'shared-runtime-state', 'Unsafe launch admission directory');
+        preflight.mockRejectedValueOnce(error);
+        await expect(run()).rejects.toThrow(/Unsafe launch admission directory/);
+        expect(status()?.backends.managed.availability.status).toBe('unavailable');
+        expect(status()?.backends.direct.availability).toEqual({ status: 'unavailable', failure: error.failure });
+        expect(local).toHaveBeenCalledTimes(priorLaunch ? 1 : 0);
+        host.close();
+    });
+});
 describe('managed native UI boundary', () => {
     it('keeps running tasks beside the todo when an older server includes a pending callback pointer', async () => {
       const pi = { registerTool() {} } as any;

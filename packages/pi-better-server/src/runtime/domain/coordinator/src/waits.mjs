@@ -245,7 +245,8 @@ export function registerWait(ctx, input) {
             if (pending) {
                 throw new StoreError("pending-wait-generation", `Wait ${requestedWaitId} generation ${Number(pending.generation)} is still ${columnText(pending, "phase")}. A second pending generation is refused; consume, cancel or take over the existing one first.`);
             }
-            generation = existing.length === 0 ? 1 : Number(existing[0].generation) + 1;
+            const latest = existing[0];
+            generation = latest ? Number(latest.generation) + 1 : 1;
         }
         else {
             const otherPending = getRow(ctx, `SELECT * FROM waits

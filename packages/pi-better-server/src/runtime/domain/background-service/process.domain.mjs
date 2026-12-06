@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { accessSync, appendFileSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 /** Known Git for Windows locations; `bash -lc` needs a real bash, not the WSL shim. */
 const WINDOWS_BASH_CANDIDATES = [
     "C:\\Program Files\\Git\\bin\\bash.exe",
@@ -235,21 +236,37 @@ export function withWindowsLogRedirect(spec, logPath) {
     }
     return { ...spec, command: `${redirectLine}\n${spec.command}` };
 }
-export function spawnCommand(spec, logPath, detached) {
+export function spawnCommand(spec, logPath, detached, owned = false) {
     validateCommandSpec(spec);
     mkdirSync(dirname(logPath), { recursive: true });
     const windows = process.platform === "win32";
-    const launchSpec = windows ? withWindowsLogRedirect(spec, logPath) : spec;
+    const launchSpec = windows && !owned ? withWindowsLogRedirect(spec, logPath) : spec;
     let fd;
     let stdio;
     if (windows) {
-        stdio = ["ignore", "ignore", "ignore"];
+        stdio = owned ? ["ignore", "pipe", "pipe"] : ["ignore", "ignore", "ignore"];
     }
     else {
         fd = openSync(logPath, "a");
         stdio = ["ignore", fd, fd];
     }
-    const child = spawnArgs(launchSpec, detached, stdio);
+    let child;
+    try {
+        child = spawnArgs(launchSpec, detached, stdio, owned);
+    }
+    catch (error) {
+        if (fd !== undefined)
+            closeSync(fd);
+        throw error;
+    }
+    if (windows && owned) {
+        const append = (chunk) => { try {
+            appendFileSync(logPath, chunk);
+        }
+        catch { /* log unavailable */ } };
+        child.stdout?.on("data", append);
+        child.stderr?.on("data", append);
+    }
     const marker = `\n--- spawn ${new Date().toISOString()} pid=${child.pid ?? "unknown"} ---\n`;
     try {
         if (fd !== undefined) {
@@ -312,10 +329,17 @@ export function spawnCommand(spec, logPath, detached) {
  *
  * So the child leads its own process group, and a timeout signals that group.
  */
-export function runCommandOnce(spec, maxBufferBytes = 1024 * 1024, timeoutMs) {
+export function runCommandOnce(spec, maxBufferBytes, timeoutMs) {
+    return collectCommand(spec, maxBufferBytes, timeoutMs);
+}
+export function runOwnedCommandOnce(spec, timeoutMs, signal) {
+    return collectCommand(spec, undefined, timeoutMs, signal);
+}
+function collectCommand(spec, maxBufferBytes = 1024 * 1024, timeoutMs, ownership) {
     validateCommandSpec(spec);
     const startedAt = Date.now();
-    const child = spawnArgs(spec, true, ["ignore", "pipe", "pipe"]);
+    ownership?.throwIfAborted();
+    const child = spawnArgs(spec, true, ["ignore", "pipe", "pipe"], Boolean(ownership));
     const cap = Math.max(1, Math.floor(maxBufferBytes));
     const stdoutCapture = createCaptureBuffer();
     const stderrCapture = createCaptureBuffer();
@@ -330,9 +354,25 @@ export function runCommandOnce(spec, maxBufferBytes = 1024 * 1024, timeoutMs) {
         // The group outlives the leader as long as any member is alive, so the
         // kernel keeps the id reserved and this stays addressable after the spawned
         // process itself has been reaped.
+        let drain;
+        let drainExpired = false;
+        if (ownership && process.platform !== "win32")
+            child.once("exit", () => {
+                // Keep reading buffered output. A descendant can hold the pipes open
+                // after the leader exits, so bound the drain without another signal.
+                drain = setTimeout(() => {
+                    drainExpired = true;
+                    child.stdout?.destroy();
+                    child.stderr?.destroy();
+                }, 250);
+            });
         const signalGroup = (signal) => {
             if (child.pid === undefined)
                 return;
+            if (ownership) {
+                stopOwnedCommand(child);
+                return;
+            }
             try {
                 stopProcessGroup(child.pid, undefined, signal);
             }
@@ -356,16 +396,17 @@ export function runCommandOnce(spec, maxBufferBytes = 1024 * 1024, timeoutMs) {
             // SIGTERM is a request. Whatever still holds the output pipes after the
             // grace period is exactly what would keep this promise pending, so the
             // group is killed outright rather than waited on.
-            escalation = setTimeout(() => {
-                try {
-                    signalGroup("SIGKILL");
-                }
-                catch (error) {
-                    settle();
-                    reject(error);
-                }
-            }, TERMINATION_GRACE_MS);
-            escalation.unref();
+            if (!ownership)
+                escalation = setTimeout(() => {
+                    try {
+                        signalGroup("SIGKILL");
+                    }
+                    catch (error) {
+                        settle();
+                        reject(error);
+                    }
+                }, TERMINATION_GRACE_MS);
+            escalation?.unref();
         }, Math.max(1, timeoutMs));
         timeout?.unref();
         const settle = () => {
@@ -373,13 +414,28 @@ export function runCommandOnce(spec, maxBufferBytes = 1024 * 1024, timeoutMs) {
                 clearTimeout(timeout);
             if (escalation)
                 clearTimeout(escalation);
+            if (drain)
+                clearTimeout(drain);
+            ownership?.removeEventListener("abort", abort);
         };
+        const abort = () => {
+            try {
+                stopOwnedCommand(child);
+            }
+            catch (error) {
+                settle();
+                reject(error);
+            }
+        };
+        ownership?.addEventListener("abort", abort, { once: true });
         child.on("error", (error) => {
             settle();
             reject(error);
         });
         child.on("close", (exitCode, signal) => {
             settle();
+            const cleanup = ownership && (timedOut || ownership.aborted || process.platform !== "win32")
+                ? inspectOwnedCommandCleanup(child) : undefined;
             const stdout = finishCapture(stdoutCapture);
             const stderr = finishCapture(stderrCapture);
             const captureTruncated = stdout.discardedBytes > 0 || stderr.discardedBytes > 0;
@@ -391,12 +447,46 @@ export function runCommandOnce(spec, maxBufferBytes = 1024 * 1024, timeoutMs) {
                 startedAt,
                 endedAt: Date.now(),
                 ...(timedOut ? { timedOut: true } : {}),
+                ...(cleanup && (timedOut || drainExpired || ownership?.aborted || cleanup === "posix-group-unverified") ? { ownedProcessCleanup: cleanup } : {}),
                 ...(stdout.discardedBytes > 0 ? { stdoutDiscardedBytes: stdout.discardedBytes } : {}),
                 ...(stderr.discardedBytes > 0 ? { stderrDiscardedBytes: stderr.discardedBytes } : {}),
                 ...(captureTruncated ? { captureTruncated: true } : {}),
             });
         });
     });
+}
+/** POSIX signals only while the owned group leader is still held by this child handle. */
+export function stopOwnedCommand(child) {
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null)
+        return;
+    if (process.platform === "win32") {
+        if (!child.kill("SIGKILL")) {
+            throw new Error("Could not terminate the owned Windows Job Object launcher");
+        }
+        return;
+    }
+    try {
+        process.kill(-child.pid, "SIGKILL");
+    }
+    catch (error) {
+        if (error.code !== "ESRCH")
+            throw error;
+    }
+}
+/** After close, only a signal-zero probe is safe. Group absence cannot establish whole-tree cleanup. */
+export function inspectOwnedCommandCleanup(child) {
+    if (child.pid === undefined)
+        return undefined;
+    if (process.platform === "win32")
+        return "windows-job-closed";
+    try {
+        process.kill(-child.pid, 0);
+    }
+    catch (error) {
+        if (error.code === "ESRCH")
+            return "posix-group-gone";
+    }
+    return "posix-group-unverified";
 }
 function createCaptureBuffer() {
     return { chunks: [], storedBytes: 0, discardedBytes: 0, truncated: false };
@@ -535,9 +625,21 @@ export function commandExecution(spec) {
     const resolved = process.platform === "win32" ? spec.resolvedWindowsShell : undefined;
     return { execPath: resolved ?? resolveDefaultShell(), execArgs: [spec.loginShell === false ? "-c" : "-lc", spec.command] };
 }
-function spawnArgs(spec, detached, stdio) {
+function spawnArgs(spec, detached, stdio, owned = false) {
     const env = { ...process.env, ...spec.env };
     const { execPath, execArgs } = commandExecution(spec);
+    if (owned && process.platform === "win32") {
+        // Keep the helper's own startup environment separate from the command's
+        // environment (including preloads). The IPC channel also detects host exit.
+        const helperEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "NODE_OPTIONS"));
+        const child = spawn(process.execPath, [fileURLToPath(new URL("./direct-windows-job.mjs", import.meta.url))], {
+            cwd: spec.cwd, env: helperEnv, windowsHide: true,
+            stdio: [...stdio, "ipc"],
+        });
+        child.send({ execPath, execArgs, env }, (error) => { if (error)
+            child.kill(); });
+        return child;
+    }
     return spawn(execPath, execArgs, {
         cwd: spec.cwd,
         env,

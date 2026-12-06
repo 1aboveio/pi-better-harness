@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSettingsRegistry } from "../packages/pi-better-harness/extensions/settings/registry.ts";
 import { chooseHarnessSetting } from "../packages/pi-better-harness/extensions/settings/page.ts";
+import { runtimeModeControls } from "../packages/pi-better-harness/extensions/settings/runtime-modes.ts";
 import harnessSettings from "../packages/pi-better-harness/extensions/settings/index.ts";
 import backgroundTasks from "../packages/pi-better-background-tasks/src/index.ts";
 import { getKeybindings, setKeybindings, KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
@@ -96,6 +97,40 @@ test("Background contributes the review interval and the native selector saves i
   registry.dispose();
 });
 
+test("Runtime settings save all three selectors and show the effective component sources", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "runtime-settings-menu-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
+    const path = join(dir, "settings.json");
+    writeFileSync(path, '{"piBetterHarness":{"runtime":{"executionMode":"managed"},"subagents":{"executionMode":"auto"}}}');
+    let page;
+    const ctx = { ui: { custom(build) { return new Promise(resolve => { page = build({}, theme, {}, resolve); }); } } };
+    const opening = chooseHarnessSetting(ctx, [], "setting:runtime-mode", undefined, runtimeModeControls());
+    const render = () => page.render(100).join("\n");
+    assert.match(render(), /Default execution mode\s+Managed/);
+    const change = async () => { page.handleInput("\r"); await new Promise(resolve => setImmediate(resolve)); };
+    await change();
+    assert.match(render(), /Default execution mode\s+Direct/);
+    page.handleInput("\x1b[B");
+    assert.match(render(), /Effective mode: Auto \(component override\)/);
+    await change();
+    assert.match(render(), /Effective mode: Managed \(component override\)/);
+    page.handleInput("\x1b[B");
+    assert.match(render(), /Effective mode: Direct \(global setting\)/);
+    await change();
+    assert.match(render(), /Effective mode: Auto \(component override\)/);
+    page.handleInput("\x1b");
+    await opening;
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).piBetterHarness, {
+      runtime: { executionMode: "direct" }, subagents: { executionMode: "managed" }, backgroundTasks: { executionMode: "auto" },
+    });
+  } finally {
+    process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the selected setting explains its effect at narrow and wide terminal widths", async () => {
   let page;
   const ctx = { ui: { custom(build) { return new Promise(resolve => { page = build({}, theme, {}, resolve); }); } } };
@@ -118,7 +153,7 @@ test("the selected setting explains its effect at narrow and wide terminal width
 });
 
 test("keyboard order groups controls with their package pages and keeps third-party contributions reachable", async () => {
-  const controls = ["tool-animation", "extra-control", "background-review-interval",
+  const controls = ["extra-control", "background-review-interval",
     "goal-auto-start", "tool-output", "navigator-sticky", "outcome-todo-ledger", "tool-call-guard"]
     .map(id => ({ id, label: id, values: ["Off", "On"], get: () => "Off", change() {} }));
   const links = ["agents", "extra-page", "sandbox", "subagents"]
@@ -132,7 +167,7 @@ test("keyboard order groups controls with their package pages and keeps third-pa
     "Auto-start Goals", "Project work ledger",
     "Subagent settings", "Agent catalog", "Sandbox settings",
     "Foreground wait guard", "Background wait reviews", "Completion delivery",
-    "Pin work panels", "tool-output", "Tool progress animation",
+    "Pin work panels", "tool-output",
     "extra-control", "extra-page",
   ];
   const firstInTab = new Set(["Subagent settings", "Sandbox settings", "Foreground wait guard", "Pin work panels", "extra-control"]);

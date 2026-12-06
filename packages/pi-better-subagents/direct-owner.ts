@@ -8,7 +8,7 @@ import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import type { SpawnResult } from "./spawn.ts";
 
 const activeChildren = new Map<string, SpawnResult>();
-const launchSignal = new AsyncLocalStorage<AbortSignal | undefined>();
+const launchContext = new AsyncLocalStorage<{ signal?: AbortSignal; authorize?: () => void }>();
 export function stopDirectChild(id: string) {
     const child = activeChildren.get(id);
     if (!child) throw new Error("Direct worker ownership is unavailable.");
@@ -38,7 +38,12 @@ export class DirectOwner {
 
     assertOpen(): void {
         if (this.closed) throw new Error("The foreground session ended during Direct launch.");
-        launchSignal.getStore()?.throwIfAborted();
+        launchContext.getStore()?.signal?.throwIfAborted();
+    }
+
+    authorizeSpawn(): void {
+        this.assertOpen();
+        launchContext.getStore()?.authorize?.();
     }
 
     run<T>(fn: () => T): T {
@@ -56,8 +61,8 @@ export class DirectOwner {
         return directStorage.run(this.root, fn);
     }
 
-    async launch<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
-        const pending = this.run(() => launchSignal.run(signal, fn));
+    async launch<T>(signal: AbortSignal | undefined, fn: () => Promise<T>, authorize?: () => void): Promise<T> {
+        const pending = this.run(() => launchContext.run({ signal, authorize }, fn));
         this.launches.add(pending);
         try { return await pending; }
         finally { this.launches.delete(pending); }

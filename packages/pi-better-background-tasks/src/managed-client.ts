@@ -4,17 +4,20 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { backgroundDigest, backgroundParametersDigest } from './managed-authority.js';
+import { backgroundDigest, backgroundParametersDigest, canonicalSupervisorSessionFile } from './managed-authority.js';
 import { readAdmissionStartToken, readProcessStartTokenFresh } from './process-identity.js';
 import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } from './sandbox.js';
 import { backgroundListNeedsHistory, backgroundObservation } from './work-observation.js';
 import { supervisorConsultTool, supervisorOutcome } from './ci-observation.js';
-/** Native host proof carries scope and captured policy, never a transcript or module path. */
+import type { RuntimeFailure } from './shared-runtime-mode.ts';
+/** Native host proof carries scope and captured policy. Watch evidence can reference the native session file. */
 export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, parameters?: unknown, signal?: AbortSignal): Promise<any> {
     if (signal?.aborted)
         throw new Error('Background request cancelled before admission');
     const input = params && typeof params === 'object' ? params as Record<string, unknown> : {};
-    const list = tool === 'bg_task_list' || (tool === 'bg_task' && input.action === 'list');
+    const spawning = ['bg_task_spawn', 'bg_task_spawn_batch', 'bg_task_watch'].includes(tool)
+        || tool === 'bg_task' && (input.action === 'spawn' || input.action === 'watch');
+    const list = tool === 'bg_task_list' || (['bg_task', 'bg_status'].includes(tool) && input.action === 'list');
     if (list && backgroundListNeedsHistory(input)) {
         // The root history index is shared. Wait on its read plane before acquiring
         // a grant or entering the serialized tool queue, even for an all-session list.
@@ -38,6 +41,7 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ['runtime-background-execution-v1'], { signal });
     const id = randomUUID(), secret = randomBytes(32).toString('hex'), path = join(directory, `${id}.json`);
     let off: unknown;
+    let requestError: unknown;
     const abort = () => client.close();
     signal?.addEventListener('abort', abort, { once: true });
     try {
@@ -50,11 +54,16 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
             throw new Error('Background tools require a native session identity');
         const version = hello.capabilities?.includes("runtime-background-admission-v2") ? 2 : 1;
         const start = version === 2 ? readAdmissionStartToken(process.pid) : readProcessStartTokenFresh(process.pid);
+        const outcome = ['bg_task_spawn', 'bg_task_watch', 'bg_task', '__background_poll', '__background_receipt', 'watch_delivery', supervisorConsultTool].includes(tool)
+            ? supervisorOutcome(branch) : undefined;
+        const projectTrusted = ctx.isProjectTrusted();
         const record = { version, id, secretHash: createHash('sha256').update(secret).digest('hex'), instanceId: hello.instanceId,
-            owner: { kind: 'parent-session', sessionId, workspace: realpathSync(ctx.cwd) }, branchIds, projectTrusted: ctx.isProjectTrusted(),
+            owner: { kind: 'parent-session', sessionId, workspace: realpathSync(ctx.cwd) }, branchIds, projectTrusted,
             pid: process.pid, start, key, tool, params, parametersDigest: parameters === undefined ? undefined : backgroundParametersDigest(parameters), policy,
-            supervisorOutcome: ['bg_task_spawn', 'bg_task_watch', 'bg_task', '__background_poll', '__background_receipt', supervisorConsultTool].includes(tool)
-                ? supervisorOutcome(branch) : undefined };
+            supervisorOutcome: outcome, supervisorOutcomeAt: tool === 'watch_delivery' && outcome
+                ? branch.find(entry => entry.id === outcome.id)?.timestamp : undefined,
+            supervisorSessionFile: tool === 'watch_delivery' && projectTrusted
+                ? canonicalSupervisorSessionFile(ctx.sessionManager.getSessionFile()) : undefined };
         const staged = `${path}.tmp`;
         writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
         renameSync(staged, path);
@@ -67,13 +76,25 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
         finally {
             checking = false;
         } });
-        return await client.request('runtime_background_tool', { authority: { id, secret } });
+        signal?.throwIfAborted();
+        return await client.request('runtime_background_tool', { authority: { id, secret } }, { trackLaunchOutcome: spawning });
+    }
+    catch (error) {
+        requestError = error;
+        if ((error as NodeJS.ErrnoException)?.code !== 'LAUNCH_OUTCOME_UNKNOWN') throw error;
+        const failure: RuntimeFailure = { reason: 'outcome-unknown', stage: 'launch-receipt', admission: 'unknown', message: (error as Error).message };
+        return { isError: true, details: { status: 'outcome_unknown', failure }, content: [{ type: 'text',
+            text: 'Background launch receipt unavailable. Inspect this session’s tasks before retrying. The command may already be running.' }] };
     }
     finally {
         if (typeof off === 'function')
             off();
         signal?.removeEventListener('abort', abort);
         client.close();
-        rmSync(path, { force: true });
+        try { rmSync(path, { force: true }); }
+        catch (cleanupError) {
+            if (requestError) throw new AggregateError([requestError, cleanupError], 'Cannot remove the Background launch grant. Inspect task status before retrying.', { cause: requestError });
+            throw cleanupError;
+        }
     }
 }
