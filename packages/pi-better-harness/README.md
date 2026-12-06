@@ -416,6 +416,9 @@ once in already-open terminals to load the extension. Select a terminal to see
 its live Pi screen at the terminal's current dimensions. Browser and terminal
 input share the same editor, menus and dialogs. A daemon session with no attached
 interactive Pi terminal shows its read-only output.
+On a connected interactive session, switch to **Conversation** for a scrollable
+message history with expandable tool calls. The two views share the message
+draft. **Settings → Appearance** sets the console theme to Light, Dark or System.
 Closing the last console tab releases the web connections. The terminals and
 their current work continue.
 

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, rmSync, watch } from "node:fs";
 import { join } from "node:path";
 import { localSessionDirectory, viewerFile } from "./local-session-discovery.mjs";
@@ -22,6 +22,118 @@ function conversation(ctx) {
   return messages.reverse();
 }
 
+const TOOL_INPUT_CHARS = 2048;
+const TOOL_OUTPUT_CHARS = 4096;
+const TOOL_OUTPUT_PARTS = 64;
+// Alongside the 60,000-character transcript and bounded metadata, this leaves
+// room under the 1 MiB WebSocket limit even at six JSON bytes per code unit.
+const TOOL_DETAIL_CHARS = 40000;
+
+function toolInput(args, limit) {
+  let text = "";
+  function append(chunk) {
+    const remaining = limit - text.length;
+    text += chunk.slice(0, remaining);
+    return chunk.length <= remaining;
+  }
+  function appendString(value) {
+    return append(JSON.stringify(value.slice(0, limit - text.length)));
+  }
+  // Write a JSON prefix without serializing entire arguments before clipping.
+  function write(value, depth) {
+    if (typeof value === "string") return appendString(value);
+    if (value === null || typeof value === "boolean" || typeof value === "number") return append(JSON.stringify(value));
+    if (typeof value !== "object" || depth >= 8) return false;
+    if (Array.isArray(value)) {
+      if (!append("[")) return false;
+      for (let i = 0; i < value.length; i++) {
+        if ((i > 0 && !append(",")) || !write(value[i], depth + 1)) return false;
+      }
+      return append("]");
+    }
+    if (!append("{")) return false;
+    let first = true;
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      if ((!first && !append(",")) || !appendString(key) || !append(":") || !write(value[key], depth + 1)) return false;
+      first = false;
+    }
+    return append("}");
+  }
+  const clipped = !write(args, 0);
+  return { text, clipped };
+}
+
+function toolOutput(content, limit) {
+  if (typeof content === "string") return { text: content.slice(0, limit), clipped: content.length > limit };
+  let text = "";
+  const count = content?.length ?? 0;
+  for (let i = 0; i < Math.min(count, TOOL_OUTPUT_PARTS); i++) {
+    const part = content[i];
+    if (part?.type !== "text" || typeof part.text !== "string" || !part.text) continue;
+    const chunk = (text ? 1 : 0) + part.text.length;
+    const remaining = limit - text.length;
+    if (text && remaining > 0) text += "\n";
+    text += part.text.slice(0, limit - text.length);
+    if (chunk > remaining) return { text, clipped: true };
+  }
+  return { text, clipped: count > TOOL_OUTPUT_PARTS };
+}
+
+function conversationEntries(manager, pending, turnStart) {
+  const entries = [], results = new Map();
+  let remaining = 60000;
+  let detailRemaining = TOOL_DETAIL_CHARS;
+  let clipped = false;
+  let entry = manager.getLeafEntry();
+  for (let scanned = 0; entry && scanned < 320 && entries.length < 80 && remaining > 0; scanned++) {
+    const { id, parentId, message: m } = entry;
+    entry = parentId && manager.getEntry(parentId);
+    if (id === turnStart || m?.role === "user") pending = false;
+    if (m?.role === "toolResult") results.set(m.toolCallId, m);
+    if (m?.role !== "user" && m?.role !== "assistant") continue;
+    const parts = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content || [];
+    const entryId = id.length <= 64 ? id : `#${createHash("sha256").update(id).digest("hex")}`;
+    if (m.role === "assistant" && m.stopReason === "error") {
+      const message = m.errorMessage || "Pi could not complete this reply.";
+      const text = message.slice(0, Math.min(remaining, 4000));
+      clipped ||= text.length < message.length;
+      entries.push({ id: `${entryId}:error`, role: "error", text });
+      remaining -= text.length;
+    }
+    let j = parts.length - 1;
+    for (; j >= 0 && entries.length < 80 && remaining > 0; j--) {
+      const part = parts[j], key = `${entryId}:${j}`;
+      if (part.type === "text" && part.text) {
+        const text = part.text.slice(0, remaining);
+        clipped ||= text.length < part.text.length;
+        entries.push({ id: key, role: m.role, text });
+        remaining -= text.length;
+      } else if (m.role === "assistant" && part.type === "toolCall") {
+        const result = results.get(part.id);
+        results.delete(part.id);
+        const status = result ? (result.isError ? "Failed" : "Done") : pending ? "Pending" : "No result";
+        const tool = { id: key, role: "tool", name: part.name.slice(0, 120), status };
+        if (part.arguments !== undefined) {
+          const input = toolInput(part.arguments, Math.min(detailRemaining, TOOL_INPUT_CHARS));
+          if (input.text) tool.input = input.text;
+          if (input.clipped) tool.inputClipped = true;
+          detailRemaining -= input.text.length;
+        }
+        const output = toolOutput(result?.content, Math.min(detailRemaining, TOOL_OUTPUT_CHARS));
+        if (output.text) tool.output = output.text;
+        if (output.clipped) tool.outputClipped = true;
+        detailRemaining -= output.text.length;
+        entries.push(tool);
+      }
+    }
+    clipped ||= j >= 0;
+    // An unresolved call from an older assistant reply is no longer running.
+    if (m.role === "assistant") pending = false;
+  }
+  return { entries: entries.reverse(), limited: Boolean(entry) || clipped };
+}
+
 export function registerLocalSessions(pi, agentDir) {
   let current;
   pi.on("session_start", (_event, ctx) => {
@@ -29,12 +141,41 @@ export function registerLocalSessions(pi, agentDir) {
     if (!ctx.hasUI || (ctx.mode && ctx.mode !== "tui")) return;
     const dir = localSessionDirectory(agentDir);
     const id = randomUUID(), sockets = new Map();
-    let closed = false, running = !ctx.isIdle(), updatedAt = Date.now(), mirror;
+    const manager = ctx.sessionManager;
+    const canReadConversation = typeof manager.getLeafEntry === "function" && typeof manager.getEntry === "function";
+    let closed = false, running = !ctx.isIdle(), updatedAt = Date.now(), mirror, conversationRefresh, turnStart;
     function releaseMirror() {
       if ([...sockets.values()].some(peer => peer.observed)) return;
       mirror?.close(); mirror = undefined;
     }
-    const row = () => ({ id, sessionId: ctx.sessionManager.getSessionId?.(), name: ctx.sessionManager.getSessionName?.() || ctx.sessionManager.getSessionId(), cwd: ctx.cwd, running, updatedAt });
+    let sessionName;
+    const row = () => {
+      const sessionId = manager.getSessionId?.();
+      sessionName ??= manager.getSessionName?.() || "";
+      return { id, sessionId, name: sessionName || sessionId, cwd: ctx.cwd, running, updatedAt, conversation: canReadConversation };
+    };
+    function conversationFrame() {
+      const session = row();
+      return {
+        type: "conversation",
+        row: {
+          ...session,
+          sessionId: session.sessionId?.slice(0, 256),
+          name: session.name?.slice(0, 1024),
+          cwd: session.cwd?.slice(0, 4096)
+        },
+        ...conversationEntries(manager, running, turnStart)
+      };
+    }
+    function refreshConversation() {
+      if (conversationRefresh || ![...sockets.values()].some(peer => peer.conversation)) return;
+      // Let Pi append the finalized message before reading the branch.
+      conversationRefresh = setImmediate(() => {
+        conversationRefresh = undefined;
+        let frame;
+        for (const peer of sockets.values()) if (peer.conversation) peer.send(frame ??= conversationFrame());
+      });
+    }
     const push = (ws, value) => ws.send(JSON.stringify(value));
     function sync(file) {
       if (closed || !viewerFile.test(file)) return;
@@ -61,7 +202,7 @@ export function registerLocalSessions(pi, agentDir) {
         peer.send = value => { if (peer.verified && ws.readyState === WebSocket.OPEN) push(ws, value); };
         ws.on("error", () => ws.terminate());
         ws.on("close", () => {
-          peer.verified = false; peer.observed = false;
+          peer.verified = false; peer.observed = false; peer.conversation = false;
           releaseMirror();
           if (sockets.get(file) !== peer) return;
           retry = setTimeout(() => { sockets.delete(file); sync(file); }, 1000);
@@ -76,15 +217,20 @@ export function registerLocalSessions(pi, agentDir) {
               peer.verified = true;
               peer.send({ type: "row", row: row() });
             } else if (msg.type === "observe") {
+              const wasObserved = peer.observed, hadConversation = peer.conversation;
               peer.observed = msg.active === true;
+              peer.conversation = canReadConversation && msg.conversation === true;
               if (peer.observed && ctx.ui?.setWidget) {
                 mirror ??= mirrorTui(ctx.ui,screen => {
                   for (const observer of sockets.values()) if (observer.observed) observer.send({type:"tui",row:row(),screen});
                 });
-                const screen = mirror.frame();
-                if (screen) peer.send({type:"tui",row:row(),screen});
+                if (!wasObserved || msg.refresh === "terminal" || !Object.hasOwn(msg, "conversation")) {
+                  const screen = mirror.frame();
+                  if (screen) peer.send({type:"tui",row:row(),screen});
+                }
               } else if (peer.observed) peer.send({ type: "frame", row: row(), messages: conversation(ctx) });
               else releaseMirror();
+              if (peer.conversation && (!hadConversation || msg.refresh === "conversation")) peer.send(conversationFrame());
             } else if (msg.type === "input" && peer.observed && typeof msg.data === "string" && msg.data.length <= 65536) {
               mirror?.input(msg.data);
             } else if (msg.type === "send" && typeof msg.text === "string" && msg.text.trim() && msg.text.length <= 32000) {
@@ -103,7 +249,24 @@ export function registerLocalSessions(pi, agentDir) {
     });
     for (const file of readdirSync(dir)) sync(file);
     current = {
+      refreshConversation,
+      rename(name) {
+        sessionName = name || "";
+        updatedAt = Date.now();
+        let screen, messages;
+        for (const peer of sockets.values()) if (peer.verified) {
+          const metadata = row();
+          peer.send({ type: "row", row: metadata });
+          if (!peer.observed) continue;
+          if (mirror) {
+            screen ??= mirror.frame();
+            if (screen) peer.send({ type: "tui", row: metadata, screen });
+          } else peer.send({ type: "frame", row: metadata, messages: messages ??= conversation(ctx) });
+        }
+        refreshConversation();
+      },
       update(busy) {
+        if (busy === true) turnStart = canReadConversation ? manager.getLeafEntry()?.id : undefined;
         if (busy !== undefined) running = busy;
         updatedAt = Date.now();
         let messages;
@@ -112,12 +275,17 @@ export function registerLocalSessions(pi, agentDir) {
           if (busy !== undefined) peer.send({ type: "row", row: row() });
           if (peer.observed && !mirror) peer.send({ type: "frame", row: row(), messages: messages ??= conversation(ctx) });
         }
+        refreshConversation();
       },
-      close() { closed = true; watcher.close(); for (const peer of sockets.values()) peer.stop(); }
+      close() { closed = true; clearImmediate(conversationRefresh); watcher.close(); for (const peer of sockets.values()) peer.stop(); }
     };
   });
   pi.on("agent_start", () => current?.update(true));
   pi.on("agent_end", () => current?.update(false));
+  pi.on("session_info_changed", ({ name }) => current?.rename(name));
+  pi.on("message_end", ({ message }) => {
+    if (["user", "assistant", "toolResult"].includes(message.role)) current?.refreshConversation();
+  });
   pi.on("turn_end", () => current?.update());
   pi.on("session_tree", () => current?.update());
   pi.on("session_shutdown", () => { current?.close(); current = undefined; });
