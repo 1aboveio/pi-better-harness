@@ -140,6 +140,12 @@ The metadata column records a returned path. It does not establish that an actua
 
 For the next experiment, qualify a trusted bootstrap on the three existing ACL fixtures. Require the outside package and metadata controls to pass before testing the full Managed lifecycle. If local trusted assembly is also available without IT changes, keep A as the simpler distribution. If local npm assembly is the remaining blocker, use C1 for the same verified launch contract. Keep current admission until the destination, native loading and lifecycle checks pass.
 
+## Trusted bootstrap integration checks
+
+A bootstrap probe should compare the output of the same verified input before and after changing inert ancestor metadata. A path returned by a metadata API, a change in the selected data, and an effect on a Managed task are separate observations. Run the probe under the strict-compatible control and both exact ACL fixtures. Record the Node identity and which input files were verified before each launch. A successful closed test graph qualifies only that graph.
+
+The current Managed graph needs separate integration work before a bootstrap can cover it. The startup worker, query worker, and managed failure worker explicitly choose empty `execArgv` arrays. They would need explicit bootstrap entry points. Managed worker startup resolves the SDK by package name, and the Koffi fallback calls `require.resolve()` before the native load. Include those entry points when qualifying a candidate. [Startup worker](../../packages/pi-better-server/src/runtime/client.ts#L88) · [Query worker](../../packages/pi-better-server/src/runtime/query-executor.ts#L152) · [Failure worker](../../packages/pi-better-server/src/runtime/domain/subagents/managed-launch-host.domain.mjs#L572) · [SDK worker](../../packages/pi-better-server/src/runtime/domain/subagents/managed-worker.mjs#L11) · [Native binding](../../packages/pi-better-server/src/runtime/windows-native.ts#L17)
+
 ## Reproduction
 
 From the checkout root on macOS arm64, run the footprint probe in Bash. It stages only released artifacts and the checked-in dependency lock into a fresh temporary directory. `curl`, `jq`, `rg`, `shasum`, `unzip` and BSD `tar` are required. To retry a single target after an interruption, use a fresh measurement directory and restrict the `for target` loop to that target. For Windows qualification, use the pinned Windows executable and native npm behavior.

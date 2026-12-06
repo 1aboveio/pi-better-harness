@@ -239,6 +239,7 @@ function verifyC1Experiment() {
   const repeatArtifact = join(packages, "c1-artifact-repeat");
   const artifactScript = fileURLToPath(new URL("./experiments/c1-artifact.mjs", import.meta.url));
   const probeScript = fileURLToPath(new URL("./experiments/c1-windows-probe.mjs", import.meta.url));
+  const bootstrapProbe = fileURLToPath(new URL("./experiments/trusted-bootstrap-probe.mjs", import.meta.url));
   const invoke = (args, cwd = packages) => {
     const result = spawnSync(node, args, {
       cwd, env: { SystemRoot: process.env.SystemRoot, TEMP: temp, TMP: temp },
@@ -270,6 +271,19 @@ function verifyC1Experiment() {
       writeFileSync(join(marker, "marker.json"), JSON.stringify({ fixture: "outside-data" }), { flag: "wx" });
       invoke([artifactScript, "stage", artifact, digest, destination]);
       console.log(invoke([probeScript, destination, name], directory).trim());
+      const observeBootstrap = () => {
+        const observation = JSON.parse(invoke([bootstrapProbe, destination, name], directory));
+        console.log(JSON.stringify(observation));
+        assert.equal(observation.status, "observed");
+        return observation.controls;
+      };
+      const before = observeBootstrap();
+      writeFileSync(join(marker, "package.json"), JSON.stringify({ name: "pi-1066-marker", exports: "./package.json" }));
+      const after = observeBootstrap();
+      assert.deepEqual(after.closed, before.closed, "Ancestor metadata changed the verified test graph");
+      assert.notEqual(after.stock.cjsRequireResolve, before.stock.cjsRequireResolve);
+      assert.notEqual(after.stock.esmImportMetaResolve, before.stock.esmImportMetaResolve);
+      assert.notEqual(after.stock.findPackageJSON.selectedPath, before.stock.findPackageJSON.selectedPath);
     } finally {
       rmSync(marker, { recursive: true, force: true });
     }
