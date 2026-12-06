@@ -546,14 +546,18 @@ The page shows availability and the personal Catalog values for the `role.superv
 | Scenario | What the owner receives |
 | --- | --- |
 | CI observation recovery | A suggestion to resume observation of the original GitHub run when its local watcher exits and a fresh check confirms the run is active. Use `supervisor_consult` for the managed observer. |
-| Diagnose stalled Goals | **Supervisor Events** records Rule decisions for repeated reads and healthy waits. **Supervisor Pending** holds any resulting steering draft for approval. |
+| Diagnose stalled Goals | **Supervisor Events** records repeated reads, healthy waits, commit changes, selected tool outcomes and no-progress deadlines. **Supervisor Pending** holds any resulting steering draft for approval. |
 | Review Goal scope | A review of changed Todo steps against the latest user instruction and Goal. The owner chooses which steps to keep or prune. Use `supervisor_review` for an on-demand review. |
 | Shared daemon fault diagnosis | A shared read-plane diagnosis with an owner-specific verification step when a runtime read fails and the daemon confirms degraded or rebuilding inventory. |
 | Consolidate authorization requests | Owners in a trusted workspace can use `supervisor_request_decision` for the same proposal. The dialog shows the reference, operation, host, resource, side effect, workspace and validity period. Execution still needs the permissions normally required by the tool. |
 | Follow up on recovery commitments | Use `supervisor_followup` to record the action, expected verification and actual tool results. Read progress with `/harness-settings supervisor-followup`. Request one reminder with `/harness-settings supervisor-followup remind <id> <minutes>`. |
 | Review repeated merge-queue failures | Review drafts from qualifying `watch_delivery` evidence appear in **Supervisor Pending** in the Web Console. |
 
-Use **Supervisor Events** to filter by workspace, session, trigger and Rule result. Expand a saved event to inspect the evidence, request a scoped review or report a missed trigger. Confirmation queues the exact approved text for the owning session. The recipient receipt appears after Pi persists the message, and a change to the Outcome or stall evidence can retire the queued delivery before it sends.
+Use **Event triggers** in Supervisor Settings to select the conditions and set the review cooldown. Commit changes are sampled at owner turn boundaries. The no-progress deadline uses the Goal stall interval while the owner is running. A registered healthy wait is always recorded as a Rule skip.
+
+**Auto** uses a Pi classifier configured as `provider/model` and falls back to Rule checks when the classifier is unavailable or fails. **Decision** records classification failures. **Rule** makes no classifier requests. Pi resolves the model and its credentials from the owning session’s registry. Availability can differ across owners. The selected classifier receives the bounded trigger description and timing. A classifier Skip completes the gate without opening a diagnosis or steering review.
+
+Use **Supervisor Events** to filter by workspace, session, trigger and gate result. Expand an event to see its actual source, fallback reason, recorded circuit state and supporting evidence, request a scoped review or report a missed trigger. Confirmation queues the exact approved text for the owning session. The recipient receipt appears after Pi persists the message, and a change to the Outcome or stall evidence can retire the queued delivery before it sends.
 
 ## When To Use
 

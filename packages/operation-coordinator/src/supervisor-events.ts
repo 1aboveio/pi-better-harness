@@ -3,6 +3,14 @@ import { SupervisorReviews, type SupervisorReviewOwner } from "./supervisor-revi
 
 export type SupervisorEventScope = { workspace: string; sessionId: string };
 export type SupervisorEventFilters = Partial<SupervisorEventScope> & { trigger?: string; result?: string };
+export type SupervisorGate = {
+    source: string;
+    result: "skip" | "review" | "failure" | "suppressed";
+    reason: string;
+    mode?: "Auto" | "Decision" | "Rule";
+    failure?: string;
+    circuit?: { state: "closed" } | { state: "open"; until: number };
+};
 export type SupervisorObservation = {
     id: string;
     trigger: string;
@@ -14,7 +22,7 @@ export type SupervisorObservation = {
     settingsRevision: string;
     evidence: string;
     timing: string;
-    gate: { source: string; result: "skip" | "review" | "failure" | "suppressed"; reason: string };
+    gate: SupervisorGate;
 };
 
 function event(row: Record<string, unknown>) {
@@ -108,7 +116,7 @@ export class SupervisorEvents {
         return this.ctx.transaction(() => {
             const current = this.get(row, row.id)!;
             if (current.missedId) return current;
-            const { record } = new SupervisorReviews(this.ctx, this.alive).recordMissedTrigger({ ...this.source(row), reason: "Reported missed stall trigger" });
+            const { record } = new SupervisorReviews(this.ctx, this.alive).recordMissedTrigger({ ...this.source(row), reason: `Reported missed ${row.trigger} trigger` });
             run(this.ctx, `UPDATE supervisor_events SET missed_id = ? WHERE seq = ?`, record.id, row.sequence);
             return this.get(row, row.id)!;
         });
@@ -117,6 +125,7 @@ export class SupervisorEvents {
     private source(row: SupervisorEvent) {
         const owner: SupervisorReviewOwner = { kind: "parent-session", workspace: row.workspace, sessionId: row.sessionId, branchId: row.branch };
         return { owner, scenario: "stall-diagnosis", subject: row.id, outcomeRevision: row.outcome,
-            evidence: { revision: row.evidenceRevision, capturedAt: row.at, summary: row.evidence, links: [] }, reason: "Repeated-read stall" };
+            evidence: { revision: row.evidenceRevision, capturedAt: row.at, summary: row.evidence, links: [] },
+            reason: row.trigger === "repeated-read" ? "Repeated-read stall" : `${row.trigger.charAt(0).toUpperCase()}${row.trigger.slice(1).replaceAll("-", " ")}` };
     }
 }
