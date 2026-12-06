@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { unlink } from "node:fs/promises";
-import { basename, delimiter, join, resolve } from "node:path";
+import { basename, delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 const { createLocalBashOperations, getShellConfig } = PiCodingAgent;
@@ -195,25 +195,29 @@ async function spawnTracked(file, fileArgs, options) {
     const { waitForChildProcess, trackDetachedChildPid, untrackDetachedChildPid } = await childProcessLifecycle();
     if (options.signal?.aborted)
         throw new Error("aborted");
+    options.beforeSpawn?.();
     return await new Promise((resolvePromise, reject) => {
-        const child = spawn(file, [...fileArgs], { cwd: options.cwd, detached: true, shell: false,
+        const detached = !options.windowsChild;
+        const child = spawn(file, [...fileArgs], { cwd: options.cwd, detached, windowsHide: !!options.windowsChild, shell: false,
             env: options.env, stdio: ["ignore", "pipe", "pipe"] });
         let timedOut = false;
         const kill = () => {
             if (child.pid) {
-                try {
-                    process.kill(-child.pid, "SIGKILL");
+                if (detached) {
+                    try {
+                        process.kill(-child.pid, "SIGKILL");
+                        return;
+                    }
+                    catch { /* Stop the child directly. */ }
                 }
-                catch {
-                    child.kill("SIGKILL");
-                }
+                child.kill("SIGKILL");
             }
         };
         const timer = options.timeout === undefined ? undefined : setTimeout(() => { timedOut = true; kill(); }, options.timeout * 1000);
-        if (child.pid)
+        if (detached && child.pid)
             trackDetachedChildPid(child.pid);
         const cleanup = () => {
-            if (child.pid)
+            if (detached && child.pid)
                 untrackDetachedChildPid(child.pid);
             if (timer)
                 clearTimeout(timer);
@@ -240,7 +244,7 @@ async function spawnTracked(file, fileArgs, options) {
         });
     });
 }
-export function createTaskExecutor(controller, shellPath = () => undefined, diagnostics) {
+export function createTaskExecutor(controller, shellPath = () => undefined, diagnostics, windowsCodex) {
     return async (target, cwd, options) => {
         options = { ...options, env: taskExecutionEnvironment({ ...process.env, ...options.env }) };
         const tool = target.kind === "argv" ? "run_application" : "bash";
@@ -259,6 +263,59 @@ export function createTaskExecutor(controller, shellPath = () => undefined, diag
         const configuredShell = shellPath();
         const local = createLocalBashOperations(configuredShell ? { shellPath: configuredShell } : {});
         const plan = controller.requireLaunchPlan();
+        if (process.platform === "win32" && windowsCodex) {
+            if (!plan.confined || !windowsCodex.acceptsWorkspace(plan.policy.writableRoot))
+                throw new Error("Windows Codex requires an explicitly selected workspace boundary.");
+            const { policy } = plan;
+            const p = policy.permissions;
+            if (!p?.commands || !p.network || p.projectFiles !== "read-write" || p.outsideProject !== "read" ||
+                p.storedCredentials === "read-write" || target.kind !== "argv" || p.shell === false) {
+                throw new Error("The Windows Codex candidate cannot enforce this policy or command.");
+            }
+            if (realpathSync.native(cwd) !== realpathSync.native(policy.writableRoot))
+                throw new Error("Unexpected Codex workspace");
+            const { compileWritePolicy } = await import("./shared-sandbox-core.domain.mjs");
+            const compiled = compileWritePolicy(policy);
+            const paths = new Map([[":root", "read"], [compiled.writableRoot, "write"]]);
+            for (const root of compiled.runtimeWrite ?? [])
+                paths.set(root, "write");
+            for (const root of compiled.denyWrite)
+                paths.set(root, "read");
+            for (const root of compiled.credentialPaths ?? [])
+                paths.set(root, p.storedCredentials === "off" ? "deny" : "read");
+            // The legacy runner applies ACLs to existing objects. A deny rule for
+            // a missing name under a write grant cannot prevent its creation.
+            const writable = [...paths].filter(([, access]) => access === "write").map(([root]) => root);
+            for (const [name, access] of paths) {
+                if (name === ":root" || access === "write")
+                    continue;
+                if (!writable.some(root => {
+                    const child = relative(root, name);
+                    return !isAbsolute(child) && child !== ".." && !child.startsWith(".." + sep);
+                }))
+                    continue;
+                try {
+                    statSync(name);
+                }
+                catch {
+                    throw new Error(`Windows Codex cannot protect the missing or inaccessible path ${name} inside a writable directory.`);
+                }
+            }
+            const rules = Array.from(paths, ([name, access]) => JSON.stringify(name) + " = " + JSON.stringify(access)).join(", ");
+            const args = ["-c", 'windows.sandbox="elevated"', "-c", "features.prefer_mxc=false",
+                "-c", "permissions.harness={filesystem={" + rules + "}, network={enabled=true}}",
+                "sandbox", "--include-managed-config", "--permission-profile", "harness", "--", target.execPath, ...target.execArgs];
+            return spawnTracked(windowsCodex.executable, args, {
+                cwd, env: { ...options.env, CODEX_HOME: windowsCodex.home }, signal: options.signal,
+                onData: options.onData, timeout: effectiveCommandTimeout(options.timeout, p), reportSignal: true, windowsChild: true,
+                beforeSpawn() {
+                    if (!windowsCodex.acceptsWorkspace(policy.writableRoot) ||
+                        JSON.stringify(controller.requireLaunchPlan()) !== JSON.stringify(plan)) {
+                        throw new Error("Windows workspace permissions changed before launch.");
+                    }
+                },
+            });
+        }
         if (!plan.confined) {
             // A disabled profile restricts nothing: keep the platform's own behavior.
             if (target.kind === "shell") {

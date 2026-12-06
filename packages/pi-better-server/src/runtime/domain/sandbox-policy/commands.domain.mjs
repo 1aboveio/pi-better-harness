@@ -62,6 +62,26 @@ export function createSandboxCommandHandler({ controller, denyRules, onStateChan
         const [verb = "", ...tail] = trimmed.split(/\s+/);
         const subcommand = verb.toLowerCase();
         const rest = trimmed.slice(verb.length).trim();
+        if (subcommand === "workspace" && controller.status().platform === "win32") {
+            if (rest === "strict") {
+                controller.selectStrictWorkspace();
+            }
+            else if (rest === "codex" && ctx.hasUI && controller.isUserEnabled()) {
+                const accepted = await controller.selectWindowsWorkspace(root => ctx.ui.confirm("Use the Codex workspace boundary for this Main session?", `Commands can create, replace and delete writable files in ${root}. Outside this project, folders granting write access to Everyone may remain writable. Credentials, protected paths and network settings still apply.`));
+                if (!accepted) {
+                    ctx.ui.notify("Codex workspace selection was canceled.", "info");
+                    return;
+                }
+            }
+            else {
+                ctx.ui.notify("Use workspace strict, or request Main confinement and select workspace codex in an interactive session.", "warning");
+                return;
+            }
+            const status = controller.status();
+            onStateChange(status);
+            ctx.ui.notify(formatSandboxReport(status), status.state === "enabled" ? "info" : "warning");
+            return;
+        }
         if (subcommand === "diagnostics") {
             await handleDiagnosticsCommand(rest, ctx);
             return;

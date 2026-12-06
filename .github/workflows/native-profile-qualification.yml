@@ -1,0 +1,24 @@
+name: Qualify native Windows permission profile
+on:
+  workflow_dispatch:
+  push:
+    branches: [probe/windows-codex-owner-344]
+permissions:
+  contents: read
+jobs:
+  policy:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.5
+      - shell: powershell
+        run: .\scripts\fixtures\windows-legacy\run.ps1 -Policy
