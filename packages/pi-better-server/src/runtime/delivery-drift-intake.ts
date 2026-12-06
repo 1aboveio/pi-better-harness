@@ -63,7 +63,7 @@ interface OperatorProgress {
   verifiedAtMs: number;
   evidenceUrl: string;
 }
-interface NativeProgressContext {
+export interface NativeProgressContext {
   workspace: string;
   sessionId: string;
   sessionFile: string | undefined;
@@ -359,13 +359,28 @@ function operatorProgressCapture(root: string, context: NativeProgressContext, t
 
 /** Resolve the exact binding shown to the operator before taking an attestation. */
 export function deliveryProgressForOperator(root: string, context: NativeProgressContext, target: DeliveryWatchTarget,
-  head: string, evidenceUrl: string) {
-  if (!validEvidenceUrl(evidenceUrl)) return;
+  head: string) {
   const capture = operatorProgressCapture(root, context, target, head);
-  if (capture) return { scope: progressScope(capture, head), criterion: capture.outcome.acceptanceCriterion };
+  if (capture) return { scope: progressScope(capture, head), criterion: capture.outcome.acceptanceCriterion,
+    branch: capture.owner.branchId, policy: capture.backgroundPolicy,
+    verified: readProgress(root, capture, head, Date.now()) };
 }
 
-/** Called by the native interactive command after explicit operator confirmation. */
+/** Resolve one owner and subject from the existing watch projection without scanning watch histories. */
+export function deliveryProgressCandidate(root: string, owner: Pick<OwnerIdentity, "workspace" | "sessionId">) {
+  const event = deliveryDriftEvent(root, owner.sessionId);
+  if (!event || event.source.owner.workspace !== owner.workspace) return;
+  const [repo, pr] = event.source.subject.split("#");
+  const target = deliveryWatchTarget(repo, Number(pr));
+  if (!target || subjectOf(target) !== event.source.subject) return;
+  const history = readHistory(scopePath(root, event.source.owner, target));
+  const head = history?.queue.at(-1)?.candidate.headSha;
+  const sessionFile = history?.launch.supervisorSessionFile;
+  if (!exactHead(head) || !sessionFile || canonicalSupervisorSessionFile(sessionFile) !== sessionFile) return;
+  return { target, head, sessionFile };
+}
+
+/** Called by the authenticated Web Console after explicit operator confirmation. */
 export function recordOperatorDeliveryProgress(root: string, context: NativeProgressContext, target: DeliveryWatchTarget,
   head: string, scope: string, evidenceUrl: string): "recorded" | "duplicate" | undefined {
   const capture = operatorProgressCapture(root, context, target, head);

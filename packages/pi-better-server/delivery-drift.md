@@ -6,7 +6,7 @@ The result supervisor checks the runner's launch identity and complete stdout at
 
 ## Independently verified progress
 
-In the owning Pi session, run `/harness-settings supervisor-verify-delivery owner/repo#PR full-head-SHA https://verification-permalink` after independently checking evidence of progress. The command displays the exact candidate and current Outcome criterion and asks the operator to verify the link supports both. It requires a prior qualified observation for that head and the original native owner and branch. The private progress record is bound to that owner, settings revision, Outcome entry and criterion, PR, and full head. Agent tool results and legacy progress with no candidate binding cannot establish an advance.
+Open the owner's **Supervisor Events** in the Web Console and use **Record verified PR progress** after independently checking the evidence. The form shows the bound PR, full head SHA and active Outcome criterion. Submit an HTTPS permalink that establishes progress for that candidate and criterion. Supervisor refreshes the PR head and rechecks the owner, branch, settings and Outcome before saving the attestation. It requires a prior qualified observation for that candidate. A steering receipt only records message delivery.
 
 The daemon reads this record when it evaluates a qualified dequeue and when it revalidates a review for confirmation or handoff. Dequeues at or before the recorded advance no longer count toward a review. A newer advance makes the existing review stale, and two later qualified failures can produce a new review when the failure evidence changes.
 

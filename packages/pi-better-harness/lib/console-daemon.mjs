@@ -57,14 +57,16 @@ export async function consoleDaemon(dir,args) {
     return {status:error.name === "HandshakeError" ? "Incompatible" : "Unreachable",reason:error.message,dir,serverDir,observedAt:new Date().toISOString()};
   }
   const observedAt = new Date().toISOString();
-  const timeout = args.action === "supervisor_reviews" && args.op === "confirm" ? 16_000 : 5000;
+  const timeout = args.action === "supervisor_reviews" && ["confirm", "progress-record"].includes(args.op) ? 18_000 : 5000;
   const timer = setTimeout(() => client.close(),timeout);
   const call = async (type,fields) => (await client.call({type,...fields})).data;
   try {
     if (args.action === "supervisor_runtime_status") return {status:"Running", hello:client.server};
     if (args.action === "supervisor_reviews") {
-      const {op, id:reviewId, cursor, after, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at, workspace, trigger, result} = args;
-      const payload = {op,reviewId,cursor,after,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at,workspace,trigger,result};
+      const {op, id:reviewId, cursor, after, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at, workspace, trigger, result,
+        requestId, answer, commitmentId, commitmentEntry, minutes, head, binding, evidenceUrl} = args;
+      const payload = {op,reviewId,cursor,after,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at,workspace,trigger,result,
+        requestId,answer,commitmentId,commitmentEntry,minutes,head,binding,evidenceUrl};
       const {prepareSupervisorConsoleGrant} = await serverModule(dir,"runtime/supervisor-console-admission.ts");
       const {instanceId,agentDir} = client.server;
       if (!instanceId || !agentDir) throw Error("Supervisor review requires a current daemon.");

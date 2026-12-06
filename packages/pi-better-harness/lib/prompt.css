@@ -192,6 +192,14 @@ mark { background: #d3eecf; color: var(--ink) }
 .supervisor-event-heading .pill,.supervisor-event-heading time { margin-inline-start: 10px }
 .supervisor-event-heading time { color: var(--muted); font-size: 12px; font-weight: normal }
 .supervisor-event .actions { flex-wrap: wrap }
+.supervisor-owner-actions { padding: 16px 20px; margin-block: 0 16px; overflow-wrap: anywhere }
+.supervisor-owner-actions > div + div { margin-block-start: 18px; padding-block-start: 16px; border-top: 1px solid var(--line) }
+.supervisor-owner-actions h2 { font-size: 16px; margin-block: 0 8px }
+.supervisor-owner-actions .metadata, .supervisor-rows details > .metadata { grid-template-columns: minmax(0, max-content) minmax(0, 1fr) }
+.supervisor-action-controls { border: 0; margin: 0; padding: 0; min-inline-size: 0; flex-wrap: wrap }
+.supervisor-owner-form fieldset { display: flex; align-items: end; gap: 8px; margin-block-start: 12px }
+.supervisor-owner-form label { display: grid; gap: 4px; flex: 1 1 14rem; min-width: 0; color: var(--muted); font-size: 12px }
+.supervisor-owner-form input[type="number"] { max-width: 8rem }
 .supervisor-row-head,.supervisor-row-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px }
 .supervisor-row-head { justify-content: space-between; font-weight: 650 }
 .supervisor-row-meta { margin-top: 4px; color: var(--muted); font-size: 12px }
@@ -229,5 +237,6 @@ mark { background: #d3eecf; color: var(--ink) }
 @media(max-width: 760px) {
   .supervisor-rows > li,.supervisor-detail { padding-inline: 12px }
   .supervisor-detail .metadata { column-gap: 10px }
+  .supervisor-owner-actions .metadata, .supervisor-rows details > .metadata { grid-template-columns: minmax(0, 40%) minmax(0, 1fr); column-gap: 10px }
   .supervisor-settings-section .metadata { grid-template-columns: minmax(0, 40%) minmax(0,1fr); column-gap: 10px }
 }
