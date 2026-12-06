@@ -13,7 +13,8 @@ export const SUPERVISOR_RECIPIENT_EVENT = "runtime_supervisor_recipient_ready";
 type RecipientScope = { workspace: string; sessionId: string };
 export type SupervisorWake = { type: typeof SUPERVISOR_RECIPIENT_EVENT; reviewId: string } |
   { type: "runtime_supervisor_event_ready" } |
-  { type: "runtime_supervisor_event_verify"; eventId: string; nonce: string };
+  { type: "runtime_supervisor_event_verify"; eventId: string; nonce: string } |
+  { type: "runtime_supervisor_scope_verify"; branch: string; outcome: string; nonce: string };
 type Attachment = { authority: unknown; scope: RecipientScope; wake: (event: SupervisorWake) => void; writerId: string; events: boolean;
   checks: Map<string, (fresh: boolean | undefined) => void> };
 type Journal = Pick<SupervisorReviews, "recipientDeliveries" | "claimDelivery" | "releaseUnsentDeliveryClaim" | "recordDeliveryReceipt" | "invalidate">;
@@ -56,12 +57,15 @@ export class SupervisorRecipientRuntime {
   private readonly admission: CatalogAdmission;
   private readonly reviews: () => Journal;
   private readonly current: CurrentSupervisorReview;
+  private readonly attached?: (scope: RecipientScope, path: unknown) => void;
 
-  constructor(agentDir: string, admission: CatalogAdmission, reviews: () => Journal, current: CurrentSupervisorReview) {
+  constructor(agentDir: string, admission: CatalogAdmission, reviews: () => Journal, current: CurrentSupervisorReview,
+    attached?: (scope: RecipientScope, path: unknown) => void) {
     this.agentDir = agentDir;
     this.admission = admission;
     this.reviews = reviews;
     this.current = current;
+    this.attached = attached;
   }
 
   /** Invoke after confirmation commits. The wake contains an ID only. */
@@ -85,9 +89,19 @@ export class SupervisorRecipientRuntime {
   }
 
   verifyEvent(scope: RecipientScope, eventId: string) {
+    if (!this.observing(scope)) return;
+    return this.check(scope, nonce => ({ type: "runtime_supervisor_event_verify", eventId, nonce }));
+  }
+
+  verifyScope(scope: RecipientScope, branch: string, outcome: string) {
+    return this.check(scope, nonce => ({ type: "runtime_supervisor_scope_verify", branch, outcome, nonce }));
+  }
+
+  private check(scope: RecipientScope, event: (nonce: string) => SupervisorWake) {
     const key = recipientKey(scope);
     const attachment = this.recipients.get(key);
-    if (!attachment?.events || attachment.checks.size >= 16) return;
+    if (!attachment) return;
+    if (attachment.checks.size >= 16) return Promise.resolve(undefined);
     const nonce = randomUUID();
     return new Promise<boolean | undefined>(resolve => {
       const finish = (fresh: boolean | undefined) => {
@@ -97,7 +111,7 @@ export class SupervisorRecipientRuntime {
       };
       const timer = setTimeout(() => finish(undefined), 2000);
       attachment.checks.set(nonce, finish);
-      attachment.wake({ type: "runtime_supervisor_event_verify", eventId, nonce });
+      attachment.wake(event(nonce));
     });
   }
 
@@ -125,10 +139,13 @@ export class SupervisorRecipientRuntime {
       // Earlier attachments may still report a durable receipt for a send they already made.
       this.sockets.set(socket, attachment);
       this.recipients.set(recipientKey(scope), attachment);
+      this.attached?.(scope, grant.supervisorSessionFile);
       return { status: "attached", writerId: attachment.writerId };
     }
-    if (action === "verify-event") {
-      this.eventScope(socket);
+    if (action === "verify-event" || action === "verify-scope") {
+      const attachment = this.sockets.get(socket);
+      if (!attachment || this.recipients.get(recipientKey(attachment.scope)) !== attachment) throw new Error("Supervisor verification requires the current Pi owner.");
+      this.admission.verify(attachment.authority, socket);
       if (typeof command.nonce !== "string" || typeof command.fresh !== "boolean") throw new Error("Invalid Supervisor verification response.");
       this.sockets.get(socket)?.checks.get(command.nonce)?.(command.fresh);
       return { status: "verified" };

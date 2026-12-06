@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import test from "node:test";
 import { WorkClient } from "../src/runtime/work-client.mjs";
+import { prepareSupervisorConsoleGrant } from "../src/runtime/supervisor-console-admission.ts";
 
 test("isolated daemon admits live owners, consolidates decisions and honors live settings", { timeout: 30_000 }, async t => {
   const root = realpathSync(mkdtempSync("/tmp/pisv-"));
@@ -69,9 +70,18 @@ test("isolated daemon admits live owners, consolidates decisions and honors live
   const scope = { reference: "run-1", operation: "stop watcher", host: "localhost", resource: "observer-1", effect: "local process stopped" };
   set(true);
   const leader = await rpc(0, "decision-request", { scope });
-  assert.equal(leader.status, "ask");
+  assert.equal(leader.status, "pending");
   assert.equal((await rpc(1, "decision-request", { scope })).status, "pending");
-  assert.equal((await rpc(0, "decision-answer", { scope, token: leader.token, answer: "approved" })).status, "approved");
+  await assert.rejects(rpc(0, "decision-answer", { scope, token: leader.token, answer: "approved" }), /Unsupported decision action/);
+  const payload = { op: "authorization-answer", requestId: leader.token, answer: "approved" };
+  await assert.rejects(clients[0]!.request("console_supervisor_reviews", { payload }), /authenticated local Web Console/);
+  const { instanceId } = await clients[0]!.ready;
+  const grant = prepareSupervisorConsoleGrant(agent, instanceId, payload);
+  try {
+    await assert.rejects(clients[0]!.request("console_supervisor_reviews", { payload: { ...payload, answer: "denied" }, authority: grant.authority }), /authenticated local Web Console/);
+    assert.equal((await clients[0]!.request("console_supervisor_reviews", { payload, authority: grant.authority })).status, "approved");
+    await assert.rejects(clients[0]!.request("console_supervisor_reviews", { payload, authority: grant.authority }), /authenticated local Web Console/);
+  } finally { grant.close(); }
   assert.equal((await rpc(1, "decision-query", { scope })).status, "approved");
   assert.equal((await rpc(2, "decision-query", { scope: { ...scope, host: "other" } })).status, "missing");
   const cpu = async () => { const result = once(child, "message"); child.send("cpu"); return (await result)[0]; };

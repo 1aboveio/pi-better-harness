@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { readOwnerBranch } from "../src/runtime/supervisor-delivery-verifier.ts";
+import { createSupervisorRecovery } from "../src/runtime/supervisor-recovery.ts";
+
+test("a one-time reminder survives reopen and reads only the changed owner's transcript", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-recovery-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["commitment-followup"] } } }));
+  for (const unrelated of [1, 16]) {
+    let now = 1_000;
+    const reads: string[] = [], checks: string[] = [];
+    const service = () => createSupervisorRecovery(root, {
+      allowed: () => true,
+      branch(owner, path) { reads.push(owner.sessionId); return readOwnerBranch(path, owner); },
+      async current(owner) { checks.push(owner.sessionId); return true; },
+      now: () => now,
+    });
+    const recovery = service();
+    const owner = { workspace: root, sessionId: `target-${unrelated}` };
+    for (const sessionId of [owner.sessionId, ...Array.from({ length: unrelated }, (_, index) => `unrelated-${index}`)]) {
+      const path = join(root, `${sessionId}.jsonl`);
+      const timestamp = new Date(now).toISOString();
+      writeFileSync(path, [
+        { type: "session", version: 3, id: sessionId, timestamp, cwd: root },
+        { type: "custom", id: "outcome", parentId: null, timestamp, customType: "pi-better-harness:outcome", data: { outcome: { status: "active" } } },
+        { type: "custom", id: "attempt", parentId: "outcome", timestamp, customType: "pi-better-harness:supervisor-commitment",
+          data: { id: "fixture-commitment", outcome: "outcome", action: "Restore the observer", verification: "Read the stage", status: "attempted", evidence: "call-1", observed: "Restart reported" } },
+      ].map(entry => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+      recovery.attach({ workspace: root, sessionId }, path);
+    }
+    const selection = { commitmentId: "fixture-commitment", commitmentEntry: "attempt", minutes: 1 };
+    const settled = await Promise.allSettled([recovery.schedule(owner, selection), recovery.schedule(owner, selection)]);
+    assert.equal(settled.filter(result => result.status === "fulfilled").length, 1);
+    const rejected = settled.find(result => result.status === "rejected");
+    assert.match(rejected?.reason.message, /already scheduled/);
+    const restarted = service();
+    assert.deepEqual((await restarted.list(owner)).commitments[0]?.reminder, { due: 61_000, status: "scheduled" });
+    now = 61_000;
+    const [item] = (await restarted.list(owner)).commitments;
+    assert.deepEqual(item?.reminder, { due: 61_000, status: "due" });
+    assert.equal(item?.canRemind, false);
+    assert.equal(item?.history[0]?.evidence, "call-1");
+    assert.deepEqual(reads, Array(6).fill(owner.sessionId));
+    assert.deepEqual(checks, Array(2).fill(owner.sessionId));
+    t.diagnostic(JSON.stringify({ unrelated, transcriptReads: reads.length, ownerChecks: checks.length, persistedReminders: 1 }));
+  }
+});

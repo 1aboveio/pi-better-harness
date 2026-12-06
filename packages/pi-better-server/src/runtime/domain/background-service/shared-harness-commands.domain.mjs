@@ -39,9 +39,6 @@ const features = [
             ] } },
     { name: "better-activity", tab: "Background", label: "Inspect current activity" },
     { name: "tool-output", tab: "Display", label: "Tool output", link: "tool-output", operations: { "Transcript": [["Compact", "minimal"], ["Full", "normal"]] } },
-    { name: "supervisor-followup", tab: "Supervision", label: "Recovery commitments", operations: { "Commitments": [
-                ["View commitments", ""], ["Schedule a reminder", "remind", "Commitment ID and minutes"],
-            ] } },
     { name: "recap-prompt", tab: "Prompts", label: "Recap prompt", link: "recap-prompt" },
     { name: "prompt-capture", tab: "Prompts", label: "Capture next response" },
     { name: "prompt-task-capture", tab: "Prompts", label: "Capture task", operations: { "Capture": [["Capture", "", "Task manifest path"]] } },

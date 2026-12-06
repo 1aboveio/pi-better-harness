@@ -13,7 +13,7 @@ const pages = {
   sessions: ["Sessions", "Sessions by workspace"],
   supervisor: ["Supervisor", "Steering reviews"],
   "supervisor-events": ["Supervisor Events", "Observations and decisions"],
-  "supervisor-pending": ["Supervisor Pending", "Steering reviews"],
+  "supervisor-pending": ["Supervisor Pending", "Steering reviews and operation authorizations"],
   "supervisor-settings": ["Supervisor Settings", "Agent directory preferences"],
   catalog: ["Agent Catalog", "Roles and named agents"],
   mcp: ["MCP", "Servers configured on this host"],

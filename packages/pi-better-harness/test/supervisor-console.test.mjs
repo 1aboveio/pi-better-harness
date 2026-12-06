@@ -323,6 +323,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const { default: background } = await import("../../pi-better-background-tasks/src/index.ts");
   const { observedProfile } = await import("../../pi-better-background-tasks/src/shared-runtime-profile.ts");
   const { OUTCOME_ENTRY } = await import("../extensions/task-context/outcome-state.ts");
+  const { captureDeliveryWatch, consumeDeliveryWatchTerminal } = await import("../../pi-better-server/src/runtime/delivery-drift-intake.ts");
   const { waitFor } = await import("../../pi-better-server/test/helpers.ts");
   const { openStore } = await import("../../operation-coordinator/src/store.ts");
   const root = realpathSync(mkdtempSync(join(tmpdir(), "sv-")));
@@ -410,6 +411,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
       extensionFactories:[...(withBackground ? [background] : []), pi => { extension = pi; installSupervisor(pi, openSupervisorClient); }],
     });
     await resourceLoader.reload();
+    settingsManager.setProjectTrusted(true);
     const {session} = await createAgentSession({cwd:root, agentDir, settingsManager, resourceLoader, sessionManager, modelRuntime});
     await session.bindExtensions({mode:"print", onError:error => { throw Error(error.stack ?? error.error); }});
     sessions.push(session);
@@ -444,12 +446,14 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const seed = { input:0, output:0, cacheRead:0, cacheWrite:0 };
   manager.appendMessage({role:"assistant", api:"openai-completions", provider:"fixture-diagnosis", model:"fixture-model", stopReason:"stop", timestamp:Date.now(),
     content:[{type:"text", text:"Prepared fixture."}], usage:{...seed, totalTokens:0, cost:{...seed,total:0}}});
-  manager.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Check the build", status:"active"}});
+  const criterion = "Observe the build for the tracked candidate";
+  const outcome = manager.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Check the build", doneWhen:[criterion], status:"active"}});
   manager.appendCustomEntry("fixture-branch", {});
   const sessionFile = manager.getSessionFile();
   assert.ok(sessionFile);
   const owner = await headless(ownerDir, manager, true);
   const peerManager = SessionManager.create(root, ownerDir);
+  peerManager.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Check the same build", status:"active"}});
   peerManager.appendCustomEntry("fixture-branch", {});
   const peer = await headless(ownerDir, peerManager);
   const ownerClient = await owner.connect(), peerClient = await peer.connect();
@@ -486,6 +490,51 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await enabled(true);
   assert.match(await owner.review(), /No completed review/);
   assert.match(await peer.review(), /No completed review/);
+
+  const proposal = {reference:"build-observer-42", operation:"Restart observer", host:"build-host.example", resource:"observer-42", effect:"Interrupt the fixture observer once"};
+  const ownerAnswer = owner.tool("supervisor_request_decision", proposal);
+  const peerAnswer = peer.tool("supervisor_request_decision", proposal);
+  // Retain any early failure until the browser has had a chance to inspect Pending.
+  ownerAnswer.catch(() => {});
+  peerAnswer.catch(() => {});
+  await waitFor("both owners joined one authorization", async () => {
+    const {authorizations} = await api("pending-list");
+    return authorizations.length === 1 && authorizations[0].owners.length === 2;
+  });
+  await browser("find", "role", "link", "click", "--name", "Supervisor Pending");
+  const showAuthorization = async () => {
+    await browser("wait", "--text", "Authorize an operation · Restart observer");
+    await browser("find", "text", "Authorize an operation · Restart observer", "click", "--exact");
+    for (const value of [...Object.values(proposal), root, manager.getSessionId(), peerManager.getSessionId(), "Decision expires"]) {
+      await browser("wait", "--text", value);
+    }
+  };
+  await showAuthorization();
+  const captures1085 = process.env.PI_SUPERVISOR_SCREENSHOTS;
+  if (captures1085) await browser("screenshot", join(captures1085, "1085-pending-authorization.png"), "--full");
+  await browser("set", "viewport", "390", "844");
+  assert.equal(await browser("eval", "document.documentElement.scrollWidth === innerWidth"), "true");
+  if (captures1085) await browser("screenshot", join(captures1085, "1085-pending-authorization-mobile.png"), "--full");
+  await browser("set", "viewport", "1280", "900");
+  const clickAuthorization = `Array.from(document.querySelectorAll('button')).find(button => button.textContent === 'Authorize exact operation').click()`;
+  await browser("eval", `window.authorizationRace = new BroadcastChannel('authorization-race'); authorizationRace.onmessage = () => ${clickAuthorization}`);
+  await browser("tab", "new", "--label", "authorization-race", new URL("/supervisor/pending#" + web.token, web.url).href);
+  await showAuthorization();
+  await browser("eval", `new BroadcastChannel('authorization-race').postMessage(true); ${clickAuthorization}`);
+  const authorizationResult = async () => {
+    await browser("wait", "--fn", `/Operation authorized|already answered or expired/.test(document.getElementById('notice').textContent)`);
+    return browser("get", "text", "#notice");
+  };
+  const secondResult = await authorizationResult();
+  await browser("tab", "close", "authorization-race");
+  const firstResult = await authorizationResult();
+  assert.equal([firstResult, secondResult].filter(result => result === "Operation authorized.").length, 1);
+  assert.equal((await ownerAnswer).details.status, "approved");
+  assert.equal((await peerAnswer).details.status, "approved");
+  for (const session of [manager, peerManager]) {
+    assert.equal(session.getEntries().filter(entry => entry.customType === "pi-better-harness:supervisor-decision" && entry.data.status === "approved").length, 1);
+  }
+  assert.equal((await ownerClient.decision("decision-query", {...proposal, resource:"observer-43"})).status, "missing");
 
   assert.equal((await observedProfile(ownerDir)?.start())?.managed.status, "available");
   const task = await owner.tool("bg_task_spawn", {shell:false, callback:false, timeout_seconds:45,
@@ -652,8 +701,15 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await browser("fill", ".supervisor-confirmation textarea", approved);
   const beforeRestart = (await api("events", scope)).cursor;
   const lost = once(daemon, "exit");
-  await browser("find", "role", "button", "click", "--name", "Send to session", "--exact");
+  const clickSend = `Array.from(document.querySelectorAll('button')).find(button => button.textContent === 'Send to session').click()`;
+  await browser("eval", `window.steerRace = new BroadcastChannel('steer-race'); steerRace.onmessage = () => ${clickSend}`);
+  await browser("tab", "new", "--label", "steering-race", new URL(`/supervisor?review=${draft.id}#${web.token}`, web.url).href);
+  await browser("wait", "--text", "Inspect the build state.");
+  await browser("find", "role", "button", "click", "--name", "Edit & send", "--exact");
+  await browser("fill", ".supervisor-confirmation textarea", approved);
+  await browser("eval", `new BroadcastChannel('steer-race').postMessage(true); ${clickSend}`);
   assert.deepEqual(await lost, [null, "SIGKILL"]);
+  await browser("tab", "close", "steering-race");
   assert.ok(existsSync(droppedReceipt));
   const [appended] = steering(SessionManager.open(sessionFile));
   assert.equal(appended?.content, approved);
@@ -668,6 +724,78 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.deepEqual((await api("events", {...scope, after:catchUp.cursor})).events, []);
   assert.deepEqual(steering(SessionManager.open(sessionFile)).map(entry => entry.content), [approved]);
   assert.deepEqual(steering(peerManager), []);
+
+  const recoveryText = "Restart the build observer";
+  const verifyText = "Check that the observer reports the current stage";
+  await owner.tool("supervisor_followup", {action:"accept", recovery:recoveryText, verification:verifyText});
+  const {commitments:[commitment]} = await api("recovery-list", scope);
+  assert.equal(commitment.action, recoveryText);
+  manager.appendMessage({role:"toolResult", toolCallId:"restart-observer", toolName:"fixture_restart", content:[{type:"text", text:"Restarted"}], isError:false, timestamp:Date.now()});
+  await owner.tool("supervisor_followup", {action:"attempt", id:commitment.id, toolCallId:"restart-observer", observation:"Observer restarted"});
+  const target = {repository:"fixtures/project", pullRequest:42};
+  const head = "a9".repeat(20), nextHead = "c5".repeat(20);
+  const now = Date.now(), url = "https://github.com/fixtures/project";
+  const operationId = "fixture-delivery-watch", token = "fixture-token", taskId = "fixture-task";
+  const watchOwner = {...scope, kind:"parent-session"};
+  const capture = captureDeliveryWatch(ownerDir, {operationId, owner:watchOwner, branchIds:manager.getBranch().map(entry => entry.id),
+    repo:target.repository, pr:target.pullRequest, outcome:{id:outcome, doneWhen:[criterion]},
+    outcomeTimestamp:manager.getEntry(outcome).timestamp, supervisorSessionFile:sessionFile, backgroundPolicy:null}, now);
+  assert.ok(capture, "the watcher binds to the current owner and Outcome");
+  const output = JSON.stringify({outcome:"DEQUEUED", terminal:true, reason:"checks-failed",
+    pr:{readable:true, state:"OPEN", headRefOid:head, url:`${url}/pull/42`}, queue:{readable:true, queued:false},
+    batchPr:{readable:true, number:315, url:`${url}/pull/315`}, supervisorEvidence:{version:1, source:"mergify-current-provider-exit",
+      headSha:head, initialHeadSha:head, admissionId:"mergify-1", queuedAtMs:now, dequeuedAtMs:now, observedAtMs:now,
+      commentUrl:`${url}/pull/42#issuecomment-1`, finalBatch:{number:315, headSha:"b".repeat(40), failedJobs:[{name:"Build", url:`${url}/actions/runs/1/job/1`}]}}});
+  const stdout = join(root, "watch-stdout");
+  writeFileSync(stdout, output);
+  consumeDeliveryWatchTerminal(ownerDir, {recordReview() { assert.fail("One dequeue must not generate a review"); }},
+    {operationId, owner:watchOwner, launchToken:token, taskId}, capture, {token, launch:{operationId}, terminal:true, logs:{stdout},
+      result:{kind:"process", attestedBy:"runner", status:"failed", exitCode:4, timedOut:false, signal:null, token, taskId,
+        stdoutDiscardedBytes:0, stdoutBytes:Buffer.byteLength(output), startedAt:now, endedAt:now}}, now);
+  const watcher = join(ownerDir, "skills", "mergify", "scripts");
+  mkdirSync(watcher, {recursive:true});
+  writeFileSync(join(watcher, "watch-pr-delivery.mjs"), "");
+  const headFile = join(root, "provider-head");
+  writeFileSync(headFile, head);
+  writeFileSync(join(watcher, "observe-supervisor-delivery.mjs"), `
+    import {readFileSync} from 'node:fs';
+    if (JSON.stringify(process.argv.slice(2)) !== '["--repo","fixtures/project","--pr","42","--json"]') process.exit(1);
+    console.log(JSON.stringify({head:readFileSync(${JSON.stringify(headFile)}, 'utf8'), state:'open-unqueued', observedAtMs:Date.now()}));
+  `);
+  const ownerEvents = "/supervisor/events?" + new URLSearchParams(scope);
+  await open(web, ownerEvents);
+  await browser("wait", "--text", recoveryText);
+  await browser("find", "text", `Attempted · ${recoveryText}`, "click", "--exact");
+  await browser("wait", "--text", verifyText);
+  await browser("wait", "--text", "Observer restarted · Tool result restart-observer");
+  await browser("find", "role", "button", "click", "--name", "Schedule reminder", "--exact");
+  await browser("wait", "--text", "Recovery reminder scheduled.");
+  await browser("wait", "--text", head);
+  await browser("wait", "--text", criterion);
+  await browser("wait", "--text", `${target.repository}#${target.pullRequest}`);
+  const evidence = `${url}/actions/runs/22/job/22`;
+  const recordProgress = async () => {
+    await browser("fill", 'input[type="url"]', evidence);
+    await browser("find", "role", "button", "click", "--name", "Record verified progress", "--exact");
+  };
+  writeFileSync(headFile, nextHead);
+  await recordProgress();
+  await browser("wait", "--text", "The bound PR head or active Outcome changed");
+  assert.equal((await api("progress-open", scope)).verified, undefined);
+  writeFileSync(headFile, head);
+  await recordProgress();
+  await browser("wait", "--text", "Verified PR progress recorded.");
+  await browser("wait", "--text", evidence);
+  if (captures1085) await browser("screenshot", join(captures1085, "1085-owner-events.png"), "--full");
+  assert.equal((await api("progress-open", scope)).verified.evidenceUrl, evidence);
+  await browser("set", "viewport", "390", "844");
+  assert.equal(await browser("eval", "document.documentElement.scrollWidth === innerWidth"), "true");
+  if (captures1085) await browser("screenshot", join(captures1085, "1085-owner-events-mobile.png"), "--full");
+  await browser("set", "viewport", "1280", "900");
+  manager.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Check the build", doneWhen:["A different criterion"], status:"active"}});
+  await recordProgress();
+  await browser("wait", "--text", "The bound PR head or active Outcome changed");
+  assert.equal(await api("progress-open", scope), null);
 
   await stopRuntime();
   await startRuntime();

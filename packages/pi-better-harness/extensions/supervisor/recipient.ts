@@ -12,6 +12,7 @@ import { readGoalPreferences } from "pi-better-goal/src/preferences.ts";
 import { restoreOutcome } from "../task-context/outcome-state.ts";
 import { scenarioRevision } from "../settings/supervisor.ts";
 import { reconcileSupervisorDelivery } from "./delivery.ts";
+import { scopeEvidence } from "./evidence.ts";
 import { verifyRuntimeOwner, type RuntimeOwner } from "../shared-runtime-profile.ts";
 
 type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery };
@@ -38,7 +39,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   const waiting = new Set<(value?: Attachment) => void>();
   let eventWake = false;
   let readingEvents = false;
-  const available = () => !!(scenarioRevision(scenario) || events && scenarioRevision("stall-diagnosis"));
+  const available = () => !!(scenarioRevision(scenario) || scenarioRevision("commitment-followup") || events && scenarioRevision("stall-diagnosis"));
 
   async function eventRequest(action: string, fields: Record<string, unknown>) {
     if (!ctx || !available()) throw new Error("Supervisor observation coverage unavailable");
@@ -108,6 +109,9 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   async function attach(active: ExtensionContext) {
     const file = active.sessionManager.getSessionFile();
     if (opening || retry || !file || !existsSync(file)) return;
+    const registrationPath = join(getAgentDir(), "server-registration-v1.json");
+    // The registration watcher schedules the first attempt when Managed becomes available.
+    if (!existsSync(registrationPath)) return;
     const controller = new AbortController();
     opening = controller;
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(2500)]);
@@ -127,7 +131,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     };
     try {
       const agentDir = realpathSync(getAgentDir());
-      const registration = JSON.parse(readFileSync(join(agentDir, "server-registration-v1.json"), "utf8"));
+      const registration = JSON.parse(readFileSync(registrationPath, "utf8"));
       if (registration.version !== 1 || registration.agentDir !== agentDir || typeof registration.serverDir !== "string" ||
         realpathSync(registration.serverDir) !== registration.serverDir) throw new Error("Invalid canonical runtime registration");
       serverDir = registration.serverDir as string;
@@ -142,15 +146,21 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         const instanceId = attached.server?.instanceId;
         if (!instanceId) throw new Error("Missing daemon instance for recipient attachment");
         verifyRuntimeOwner(expected, serverDir, instanceId);
-        grant = prepareCatalogHostGrant(agentDir, instanceId, active);
+        grant = prepareCatalogHostGrant(agentDir, instanceId, active, {}, true);
         await attached.call({ type: "runtime_bind_catalog_host", authority: grant.authority });
         attached.onEvent(({ event }) => {
-          const wake = event as { type?: string; reviewId?: string; eventId?: string; nonce?: string } | undefined;
+          const wake = event as { type?: string; reviewId?: string; eventId?: string; nonce?: string; branch?: string; outcome?: string } | undefined;
           if (wake?.type === "runtime_supervisor_event_ready") { eventWake = true; schedule(); return; }
           if (wake?.type === "runtime_supervisor_event_verify" && wake.eventId && wake.nonce && events && ctx === active) {
             let fresh = false;
             try { fresh = events.verify(active, wake.eventId); } catch { /* The original scope is unavailable. */ }
             void attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "verify-event", nonce: wake.nonce, fresh }).catch(() => {});
+            return;
+          }
+          if (wake?.type === "runtime_supervisor_scope_verify" && wake.nonce && ctx === active) {
+            const branch = active.sessionManager.getBranch();
+            const fresh = branch.some(entry => entry.id === wake.branch) && scopeEvidence(branch)?.outcomeId === wake.outcome;
+            void attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "verify-scope", nonce: wake.nonce, fresh }).catch(() => {});
             return;
           }
           if (wake?.type !== SUPERVISOR_RECIPIENT_EVENT || typeof wake.reviewId !== "string") return;

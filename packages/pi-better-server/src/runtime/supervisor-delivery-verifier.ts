@@ -9,7 +9,8 @@ import type { SupervisorReviewRecord } from "../../../operation-coordinator/src/
 import type { ForegroundSandboxPlan, ForegroundSandboxPolicy } from "../../../pi-better-background-tasks/src/sandbox.ts";
 import type { CommandSpec } from "../../../pi-better-background-tasks/src/types.ts";
 import { effectiveBackgroundPolicy } from "./background-policy.ts";
-import { currentDeliveryDriftRevision, deliveryDriftBackgroundPolicy, deliveryDriftScenario, type TrustedDeliveryCandidateCheck } from "./delivery-drift-intake.ts";
+import { currentDeliveryDriftRevision, deliveryDriftBackgroundPolicy, deliveryDriftScenario, deliveryProgressCandidate,
+  deliveryProgressForOperator, recordOperatorDeliveryProgress, type NativeProgressContext, type TrustedDeliveryCandidateCheck } from "./delivery-drift-intake.ts";
 import { deliveryWatchMaxAgeMs, deliveryWatchTarget, exactHead, type DeliveryWatchTarget } from "./delivery-watch-terminal.ts";
 import { reviewRevision } from "./supervisor-admission.ts";
 // @ts-expect-error Fixed generated Background launch capability.
@@ -33,9 +34,13 @@ type RefreshAuthority = { plan: ForegroundSandboxPlan; timeoutMs: number };
 
 function refreshAuthority(root: string, review: SupervisorReviewRecord, settings: string, branch: SessionEntry[]): RefreshAuthority | undefined {
   const captured = deliveryDriftBackgroundPolicy(root, review, settings);
+  return candidateAuthority(root, review.owner.workspace, captured, branch);
+}
+
+function candidateAuthority(root: string, workspace: string, captured: ForegroundSandboxPolicy | null | undefined,
+  branch: SessionEntry[]): RefreshAuthority | undefined {
   if (captured === undefined) return;
   // A captured policy must still be enforceable, even when today's profiles are off.
-  const workspace = review.owner.workspace;
   const original: ForegroundSandboxPlan = planFor(captured ?? undefined);
   if (original.confined && (original.writableRoot !== workspace || !original.permissions)) return;
   const current = readPermissionSettings({ agentDir: () => root }).background;
@@ -81,7 +86,7 @@ async function readSupervisorCandidate(root: string, target: DeliveryWatchTarget
 }
 
 /** Read the active persisted path without opening a writable SDK SessionManager. */
-export async function readOwnerBranch(path: string, owner: SupervisorReviewRecord["owner"]): Promise<SessionEntry[] | undefined> {
+export async function readOwnerBranch(path: string, owner: Pick<SupervisorReviewRecord["owner"], "workspace" | "sessionId">): Promise<SessionEntry[] | undefined> {
   try {
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -111,6 +116,54 @@ export async function readOwnerBranch(path: string, owner: SupervisorReviewRecor
       if (leaf === null) return branch.reverse();
     } finally { await file.close(); }
   } catch { return; }
+}
+
+export function createDeliveryProgressControl(root: string, sources: {
+  branch(owner: { workspace: string; sessionId: string }, path: string): Promise<SessionEntry[] | undefined>;
+  allowed(sessionId: string): boolean;
+  current?(owner: { workspace: string; sessionId: string }, branch: string, outcome: string): Promise<boolean | undefined> | undefined;
+  candidate?: typeof readSupervisorCandidate;
+}) {
+  async function load(owner: { workspace: string; sessionId: string }) {
+    if (!sources.allowed(owner.sessionId) || !reviewRevision(root, deliveryDriftScenario)) return;
+    const candidate = deliveryProgressCandidate(root, owner);
+    if (!candidate) return;
+    const branch = await sources.branch(owner, candidate.sessionFile);
+    const outcome = branch && supervisorOutcome(branch) as NativeProgressContext["outcome"] | undefined;
+    if (!branch || !outcome || !sources.allowed(owner.sessionId)) return;
+    const context = { ...owner, sessionFile: candidate.sessionFile, outcome, branchIds: branch.map(entry => entry.id),
+      outcomeTimestamp: branch.find(entry => entry.id === outcome.id)?.timestamp };
+    const binding = deliveryProgressForOperator(root, context, candidate.target, candidate.head);
+    if (binding) return { ...candidate, context, binding, branch };
+  }
+
+  return {
+    async open(owner: { workspace: string; sessionId: string }) {
+      const row = await load(owner);
+      if (!row) return null;
+      const { target, head, binding } = row;
+      return { ...owner, target, head, scope: binding.scope, criterion: binding.criterion, verified: binding.verified };
+    },
+    async record(owner: { workspace: string; sessionId: string }, command: Record<string, unknown>) {
+      const stale = () => new Error("The bound PR head or active Outcome changed, or its current evidence is unavailable. Refresh Events.");
+      const before = await load(owner);
+      if (!before || before.head !== command.head || before.binding.scope !== command.binding) throw stale();
+      if (typeof command.evidenceUrl !== "string") throw new Error("Enter an HTTPS evidence link.");
+      const authority = candidateAuthority(root, owner.workspace, before.binding.policy, before.branch);
+      if (!authority) throw stale();
+      const observed = await (sources.candidate ?? readSupervisorCandidate)(root, before.target, owner.workspace, authority);
+      const now = Date.now();
+      if (!observed || observed.head !== before.head || observed.observedAtMs > now || now - observed.observedAtMs > deliveryWatchMaxAgeMs) throw stale();
+      const verified = sources.current?.(owner, before.binding.branch, before.context.outcome.id);
+      if (verified && !await verified) throw stale();
+      const after = await load(owner);
+      if (!after || after.head !== before.head || after.binding.scope !== before.binding.scope ||
+          JSON.stringify(candidateAuthority(root, owner.workspace, after.binding.policy, after.branch)) !== JSON.stringify(authority)) throw stale();
+      const result = recordOperatorDeliveryProgress(root, after.context, after.target, after.head, after.binding.scope, command.evidenceUrl);
+      if (!result) throw new Error("Enter an HTTPS evidence link.");
+      return { status: result };
+    },
+  };
 }
 
 export function createDeliveryReviewVerifier(root: string, sources: {
