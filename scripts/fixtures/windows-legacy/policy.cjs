@@ -13,7 +13,9 @@ async function main() {
         fs.writeFileSync(file, 'writable');
         fs.unlinkSync(file);
         assert.throws(() => fs.writeFileSync('.env', 'changed'), { code: /EPERM|EACCES/ });
-        console.log('native-owner', execFileSync('whoami.exe', { encoding: 'utf8' }).trim());
+        const identity = execFileSync('whoami.exe', { encoding: 'utf8' }).trim();
+        assert.match(identity, /\\CodexSandboxOnline$/i);
+        console.log('native-owner', identity);
         process.exitCode = 37;
         return;
     }
@@ -38,7 +40,7 @@ async function main() {
         return;
     }
     assert.doesNotMatch(execFileSync('whoami.exe', ['/groups'], { encoding: 'utf8' }), /S-1-5-32-544\b/);
-    console.log('Accepted workspace notice: writable workspace files may be deleted; shared outside folders can remain writable.');
+    console.log('Fixture selected Codex workspace semantics for this launch.');
     fs.writeFileSync('.env', 'synthetic');
     const r = await run({ kind: 'argv', execPath: process.execPath, execArgs: [__filename, codex, codexHome, 'payload'] },
         workspace, { onData: b => process.stdout.write(b), timeout: 25 });

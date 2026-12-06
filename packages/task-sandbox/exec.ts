@@ -219,23 +219,27 @@ async function spawnTracked(file: string, fileArgs: readonly string[], options: 
     signal?: AbortSignal | undefined;
     timeout?: number | undefined;
     reportSignal?: boolean;
+    windowsChild?: boolean;
 }): Promise<{ exitCode: number | null }> {
     const { waitForChildProcess, trackDetachedChildPid, untrackDetachedChildPid } = await childProcessLifecycle();
     if (options.signal?.aborted) throw new Error("aborted");
     return await new Promise<{ exitCode: number | null }>((resolvePromise, reject) => {
-        const child = spawn(file, [...fileArgs], { cwd: options.cwd, detached: true, shell: false,
+        const detached = !options.windowsChild;
+        const child = spawn(file, [...fileArgs], { cwd: options.cwd, detached, windowsHide: !!options.windowsChild, shell: false,
             env: options.env, stdio: ["ignore", "pipe", "pipe"] });
         let timedOut = false;
         const kill = () => {
             if (child.pid) {
-                try { process.kill(-child.pid, "SIGKILL"); }
-                catch { child.kill("SIGKILL"); }
+                if (detached) {
+                    try { process.kill(-child.pid, "SIGKILL"); return; } catch { /* Stop the child directly. */ }
+                }
+                child.kill("SIGKILL");
             }
         };
         const timer = options.timeout === undefined ? undefined : setTimeout(() => { timedOut = true; kill(); }, options.timeout * 1000);
-        if (child.pid) trackDetachedChildPid(child.pid);
+        if (detached && child.pid) trackDetachedChildPid(child.pid);
         const cleanup = () => {
-            if (child.pid) untrackDetachedChildPid(child.pid);
+            if (detached && child.pid) untrackDetachedChildPid(child.pid);
             if (timer) clearTimeout(timer);
             options.signal?.removeEventListener("abort", kill);
         };
@@ -300,7 +304,7 @@ export function createTaskExecutor(
                 "sandbox", "--include-managed-config", "--permission-profile", "harness", "--", target.execPath, ...target.execArgs];
             return spawnTracked(windowsCodex.executable, args, {
                 cwd, env: { ...options.env, CODEX_HOME: windowsCodex.home }, signal: options.signal,
-                onData: options.onData, timeout: effectiveCommandTimeout(options.timeout, p), reportSignal: true,
+                onData: options.onData, timeout: effectiveCommandTimeout(options.timeout, p), reportSignal: true, windowsChild: true,
             });
         }
         if (!plan.confined) {

@@ -196,24 +196,27 @@ async function spawnTracked(file, fileArgs, options) {
     if (options.signal?.aborted)
         throw new Error("aborted");
     return await new Promise((resolvePromise, reject) => {
-        const child = spawn(file, [...fileArgs], { cwd: options.cwd, detached: true, shell: false,
+        const detached = !options.windowsChild;
+        const child = spawn(file, [...fileArgs], { cwd: options.cwd, detached, windowsHide: !!options.windowsChild, shell: false,
             env: options.env, stdio: ["ignore", "pipe", "pipe"] });
         let timedOut = false;
         const kill = () => {
             if (child.pid) {
-                try {
-                    process.kill(-child.pid, "SIGKILL");
+                if (detached) {
+                    try {
+                        process.kill(-child.pid, "SIGKILL");
+                        return;
+                    }
+                    catch { /* Stop the child directly. */ }
                 }
-                catch {
-                    child.kill("SIGKILL");
-                }
+                child.kill("SIGKILL");
             }
         };
         const timer = options.timeout === undefined ? undefined : setTimeout(() => { timedOut = true; kill(); }, options.timeout * 1000);
-        if (child.pid)
+        if (detached && child.pid)
             trackDetachedChildPid(child.pid);
         const cleanup = () => {
-            if (child.pid)
+            if (detached && child.pid)
                 untrackDetachedChildPid(child.pid);
             if (timer)
                 clearTimeout(timer);
@@ -285,7 +288,7 @@ export function createTaskExecutor(controller, shellPath = () => undefined, diag
                 "sandbox", "--include-managed-config", "--permission-profile", "harness", "--", target.execPath, ...target.execArgs];
             return spawnTracked(windowsCodex.executable, args, {
                 cwd, env: { ...options.env, CODEX_HOME: windowsCodex.home }, signal: options.signal,
-                onData: options.onData, timeout: effectiveCommandTimeout(options.timeout, p), reportSignal: true,
+                onData: options.onData, timeout: effectiveCommandTimeout(options.timeout, p), reportSignal: true, windowsChild: true,
             });
         }
         if (!plan.confined) {
