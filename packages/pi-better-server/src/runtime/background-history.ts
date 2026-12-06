@@ -39,6 +39,7 @@ export class BackgroundHistory {
   private scheduled = false;
   private timer?: ReturnType<typeof setInterval>;
   private changes = 0;
+  get revision() { return this.changes; }
   private observedVersion = "";
   private imported = false;
   private dirty = new Set<string>();
@@ -65,8 +66,8 @@ export class BackgroundHistory {
       CREATE INDEX background_history_process ON background_history(dismissed, workspace, session, spawn_pid, state, started DESC, id DESC);
       CREATE INDEX background_history_state ON background_history(dismissed, state, started DESC, id DESC);
       CREATE INDEX background_history_order ON background_history(dismissed, started DESC, id DESC);
-      CREATE TABLE background_history_revisions (workspace TEXT, session TEXT, state TEXT, content INTEGER, failure INTEGER,
-        PRIMARY KEY (workspace, session, state));`);
+      CREATE TABLE background_history_revisions (workspace TEXT, session TEXT, state TEXT, durable INTEGER, content INTEGER, failure INTEGER,
+        PRIMARY KEY (workspace, session, state, durable));`);
   }
 
   private sourceVersion() {
@@ -131,7 +132,8 @@ export class BackgroundHistory {
   }
 
   repairOperation(op: any, id: string) {
-    if (!this.activated || !this.imported || this.closed) return;
+    if (!this.activated || this.closed) return;
+    if (!this.imported) { this.invalidateOperation(id); return; }
     const previous = this.db.prepare("SELECT signature FROM background_history WHERE key=?").get(`d:${id}`);
     if (op?.owner_kind !== "parent-session" || op.observer_kind !== "local-supervisor") {
       if (previous) this.invalidateOperation(id);
@@ -229,9 +231,12 @@ export class BackgroundHistory {
     const page = pageRows(records, { resource, cursor: scope.cursor, limit: scope.limit ?? 10, maxBytes: Number.MAX_SAFE_INTEGER,
       indexed: { total: Number(aggregate.n), before }, keyOf: (meta: any) => ({ time: meta.startedAt, id: meta.id }), render: () => "" });
     const revisionStates = scope.statuses?.length ? [...new Set([...scope.statuses, ...(scope.statuses.includes("running") ? ["starting"] : [])])] : ["*"];
+    const revisionOwner = !scope.backgroundAll && scope.cwd !== durableWorkspace
+      ? "(workspace = ? OR (workspace = ? AND durable = 1))" : "workspace = ?";
+    const revisionWorkspaces = scope.backgroundAll ? [""] : scope.cwd === durableWorkspace ? [scope.cwd] : [scope.cwd, durableWorkspace];
     const revisions = this.db.prepare(`SELECT sum(content) AS content, sum(failure) AS failure FROM background_history_revisions
-      WHERE workspace IN (?, ?) AND session = ? AND state IN (${revisionStates.map(() => "?").join(",")})`)
-      .get(scope.backgroundAll ? "" : scope.cwd, scope.backgroundAll ? "" : durableWorkspace, scope.backgroundAll ? "" : scope.sessionId || `process:${scope.processId ?? -1}`, ...revisionStates);
+      WHERE ${revisionOwner} AND session = ? AND state IN (${revisionStates.map(() => "?").join(",")})`)
+      .get(...revisionWorkspaces, scope.backgroundAll ? "" : scope.sessionId || `process:${scope.processId ?? -1}`, ...revisionStates);
     const diagnosticScope = ownerWhere ? ` AND (known = 0 OR (${ownerWhere}))` : "";
     const diagnostics = this.db.prepare(`SELECT sum(unreadable) AS unreadable, sum(known = 0 AND unreadable = 0) AS unknown
       FROM background_history WHERE dismissed = 0${diagnosticScope}`).get(...ownerArgs);
@@ -269,9 +274,9 @@ export class BackgroundHistory {
       const keys = new Map([[JSON.stringify([row.workspace, session, row.state]), [row.workspace, session, row.state]],
         [JSON.stringify([row.workspace, session, "*"]), [row.workspace, session, "*"]],
         [JSON.stringify(["", "", row.state]), ["", "", row.state]], [JSON.stringify(["", "", "*"]), ["", "", "*"]]]);
-      for (const key of keys.values()) this.db.prepare(`INSERT INTO background_history_revisions VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(workspace, session, state) DO UPDATE SET content = content + excluded.content, failure = failure + excluded.failure`)
-        .run(...key, content ? 1 : 0, failure ? 1 : 0);
+      for (const key of keys.values()) this.db.prepare(`INSERT INTO background_history_revisions VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(workspace, session, state, durable) DO UPDATE SET content = content + excluded.content, failure = failure + excluded.failure`)
+        .run(...key, Number(row.key.startsWith("d:")), content ? 1 : 0, failure ? 1 : 0);
     };
     const updateFailure = (key: string, failure: string) => {
       const old = previous.get(key);

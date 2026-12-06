@@ -158,6 +158,39 @@ test("a symlinked session receives durable updates and retains its legacy origin
   }
 });
 
+for (const count of [1, 16]) test(`clearing a parent callback leaves ${count} unrelated history subscribers idle`, async t => {
+  const root = mkdtempSync(join(tmpdir(), "background-history-notification-"));
+  const store = openStore({ path: join(root, "operation-coordinator.sqlite"), now: () => Date.now() - 60000 });
+  const model = new WorkReadModel(root, "history-notification", { baseDir: join(root, "raw"),
+    durableDir: join(root, "archive"), supervisorDirectory: join(root, "supervisor"), intervalMs: 60000 });
+  const owner = { kind: "parent-session", workspace: root, sessionId: "parent" };
+  const scope = { background: true, cwd: root, sessionId: owner.sessionId };
+  const queries: WorkQueries[] = [];
+  try {
+    const id = taskId(1);
+    store.registerOperation({ operationId: id, taskId: id, launchToken: id, owner, observer });
+    store.recordTerminalOutcome({ operationId: id, eventId: id, owner, outcome: "succeeded", evidence: [{ kind: "terminal-record", ref: id }] });
+    store.setParentCallbackPending(id, true);
+    await model.reconcile();
+    await t.waitFor(() => assert.equal(model.snapshot({ ...scope, backgroundHistory: true }).status, "ready"));
+    const parentFrames: SnapshotFrame[] = [], otherFrames: SnapshotFrame[] = [];
+    for (let i = 0; i <= count; i++) {
+      const query = frameCollector(model, i ? otherFrames : parentFrames);
+      queries.push(query);
+      query.handle({ type: "runtime_subscribe", scope: i ? { ...scope, sessionId: "other-" + i, backgroundHistory: true } : scope });
+    }
+    const reads = model.backgroundCounters.historyQueries;
+    assert.equal(store.setParentCallbackPending(id, false), true);
+    await model.reconcile(false);
+    await t.waitFor(() => assert.equal(parentFrames.length, 1));
+    assert.equal(parentFrames[0]!.snapshot.rows.length, 0);
+    assert.equal(model.backgroundCounters.historyQueries - reads, 0);
+    assert.equal(otherFrames.length, 0);
+  } finally {
+    queries.forEach(query => query.close()); await model.close(); store.close(); rmSync(root, { recursive: true, force: true });
+  }
+});
+
 for (const unrelatedSessions of [1, 16]) for (const hasLegacyTasks of [false, true]) test(
   `publishing with ${unrelatedSessions} unrelated sessions (legacy tasks: ${hasLegacyTasks})`, async t => {
   const root = mkdtempSync(join(tmpdir(), "background-notifications-"));
