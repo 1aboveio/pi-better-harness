@@ -134,7 +134,14 @@ export function createAssignmentReader(path, inboxPath = ":memory:", derivedConn
             if (!["1", "2", "3", "4"].includes(version)) throw new Error("Unsupported coordinator schema during upgrade");
             const obligations = db.prepare("SELECT operation_id, task_id, observer_kind FROM operations WHERE phase='running' AND terminal_revision=0").all()
                 .map(row => ({ kind: "unsettled-operation", id: row.task_id, operationId: row.operation_id, observer: row.observer_kind }));
-            const reasons = db.prepare("SELECT claim_id AS id, state FROM resume_claims WHERE state IN ('claimed', 'published')").all()
+            // A terminal assignment retains its published claim to fence duplicate writers.
+            // The successor sees that same fence. Live workers are checked independently.
+            const terminalClaim = version === "4" ? `AND NOT (c.state = 'published' AND EXISTS (
+                SELECT 1 FROM assignment_outcome_waits a JOIN waits w USING (wait_id, generation)
+                WHERE a.wait_id = c.wait_id AND a.generation = c.generation AND w.dispatch_disarmed = 1
+            ))` : "";
+            const reasons = db.prepare(`SELECT claim_id AS id, state FROM resume_claims c
+                WHERE state IN ('claimed', 'published') ${terminalClaim}`).all()
                 .map(row => ({ kind: "resume-claim", id: row.id, state: row.state }));
             for (const row of db.prepare("SELECT wait_id, generation, phase FROM waits WHERE owner_kind='worker-conversation' AND phase NOT IN ('consumed', 'cancelled') AND dispatch_disarmed=0").all()) {
                 reasons.push({ kind: "worker-wait", id: row.wait_id, generation: row.generation, phase: row.phase });

@@ -40,6 +40,18 @@ test("terminal failure atomically disarms dispatch, transfers pins, and preserve
     assert.equal(events[0].eventId, outcome.eventId);
 });
 
+test("terminal assignment retains the writer fence without blocking a runtime handoff", async () => {
+    const { h, input, claim } = fixture();
+    const { createAssignmentReader } = await import('../assignment-observation.mjs');
+    const reader = createAssignmentReader(h.path);
+    try {
+        assert.ok(reader.upgradeObligations().some(row => row.id === claim.claimId));
+        h.store.recordAssignmentOutcome(input);
+        assert.deepEqual(reader.upgradeObligations(), []);
+        assert.equal(h.store.listResumeClaims()[0].state, 'published');
+    } finally { reader.close(); }
+});
+
 test("decision replay survives reload and cannot rewrite terminal truth", () => {
     const { h, input } = fixture();
     const outcome = h.store.recordAssignmentOutcome(input);
