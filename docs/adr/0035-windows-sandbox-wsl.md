@@ -14,6 +14,12 @@ Keep policy compilation in sandbox-core and preserve the existing Main, Direct, 
 
 ## Released Codex legacy runner as a reference
 
+### First-delivery policy on Windows
+
+Select the Codex elevated, dedicated-account runner for the first native adapter on hosts without ProcessContainer. A user may opt into its workspace boundary after seeing the filesystem notice: commands can create, replace and delete files in writable directories, and project-external directories that already grant write access to Everyone can remain writable. A shared write grant by itself does not disqualify a launch under this explicitly selected boundary. This opt-in applies to Windows native execution only. [Codex Windows guidance](https://learn.chatgpt.com/docs/windows/windows-sandbox#codex-warns-that-some-folders-are-writable-by-everyone)
+
+Use the existing `read-write` permission value for a newly selected writable workspace. Preserve saved `write` (write without delete), strict outside-project policies and explicit deny rules. Choosing a different filesystem boundary requires an explicit human selection. Surface the notice before execution and identify the selected boundary in status. An owner without that selection must retain strict admission. Credential and runtime protections, network policy and process ownership still apply. Missing provisioning or an unsupported rule must refuse the payload before launch.
+
 Use the released Codex `elevated` Windows runner as the reference for a native backend on hosts without ProcessContainer. One administrator provisioned the disposable caller's Codex home. A standard account then ran Codex CLI 0.173.0 with `windows.sandbox="elevated"`, `features.prefer_mxc=false` and the `:workspace` permission profile. The workload identified its account as `codexsandboxoffline`. The Harness comparison used the archived scoped-code launcher and a separate standard account. Both ran the same on-disk Node 22.23.5 workload. [Pinned workload and observer](https://github.com/1aboveio/pi-better-harness/tree/69d5bfd14e3eae2a0d7afefa3dea70d3d0d13d04/scripts/fixtures/windows-legacy) · [Codex provisioning and platform guidance](https://learn.chatgpt.com/docs/windows/windows-sandbox#it-led-provisioning-for-the-legacy-elevated-sandbox)
 
 | Windows x64 host | Codex elevated | Harness scoped-code prototype |
