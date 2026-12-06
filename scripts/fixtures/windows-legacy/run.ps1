@@ -1,0 +1,75 @@
+# Run on a fresh disposable x64 VM. Codex setup provisions machine-wide state.
+param([Parameter(Mandatory)][string]$ArchivedLauncher)
+$ErrorActionPreference = 'Stop'
+$os = Get-CimInstance Win32_OperatingSystem
+Write-Output "$($os.Caption) $($os.Version).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR) ProductType=$($os.ProductType) $($os.OSArchitecture)"
+if (!( [Environment]::Is64BitProcess ) -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Requires x64' }
+if (Get-LocalUser | Where-Object Name -like 'CodexSandbox*') { throw 'Use a fresh disposable VM' }
+$root = Join-Path $env:SystemDrive ('PiLegacy-' + [guid]::NewGuid().ToString('N'))
+$bin = "$root\bin"
+$work = "$root\work"
+$outside = "$root\outside"
+$accounts = @()
+function Grant($path, $rule) {
+    icacls.exe $path /grant $rule | Out-Null
+    if ($LASTEXITCODE) { throw "Could not grant fixture access to $path" }
+}
+function Account($prefix) {
+    $name = $prefix + [guid]::NewGuid().ToString('N').Substring(0,6)
+    $password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N')+'A9!') -AsPlainText -Force
+    $u = New-LocalUser $name -Password $password
+    return @{ User = $u; Cred = [pscredential]::new("$env:COMPUTERNAME\$name",$password) }
+}
+try {
+    New-Item -ItemType Directory $root | Out-Null
+    icacls.exe $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    if ($LASTEXITCODE) { throw 'Cannot protect fixture tree' }
+    New-Item -ItemType Directory $bin,$work,$outside | Out-Null
+    Copy-Item "$PSScriptRoot\*.cjs" $bin
+    Copy-Item $ArchivedLauncher "$bin\launch.mjs"
+    Copy-Item (Get-Command node.exe).Source "$bin\node.exe"
+    npm.cmd install --prefix $bin --ignore-scripts --no-audit --no-fund --no-save koffi@3.3.1 '@openai/codex@0.173.0'
+    if ($LASTEXITCODE) { throw 'Cannot install pinned reference and fixture dependency' }
+    $codex = @(Get-ChildItem "$bin\node_modules" -Filter codex.exe -File -Recurse)
+    if ($codex.Count -ne 1) { throw 'Expected one native Codex executable' }
+    $codex = $codex[0].FullName
+    & $codex --version
+    if ($LASTEXITCODE) { throw 'Reference executable failed to start' }
+    Write-Output "codex.exe SHA256=$((Get-FileHash $codex).Hash)"
+    $owner = Account 'PiOwner'
+    $accounts += $owner
+    $runner = Account 'PiRunner'
+    $accounts += $runner
+    foreach ($a in $accounts) { Grant $work ('*{0}:(OI)(CI)M' -f $a.User.SID.Value) }
+    Grant $work '*S-1-5-21-19-23-29-31:(OI)(CI)(RX,W)'
+    Grant $outside ('*{0}:(OI)(CI)M' -f $owner.User.SID.Value)
+    $init = Start-Process whoami.exe -Credential $owner.Cred -LoadUserProfile -WorkingDirectory $root -Wait -PassThru
+    if ($init.ExitCode) { throw 'Cannot load caller profile' }
+    $profilePath = (Get-CimInstance Win32_UserProfile | Where-Object SID -eq $owner.User.SID.Value).LocalPath
+    if (!$profilePath) { throw 'Missing caller profile' }
+    $codexHome = Join-Path $profilePath '.codex'
+    foreach ($mode in @('ordinary','codex','candidate')) {
+        if ($mode -eq 'codex') {
+            Push-Location $work
+            try {
+                & $codex sandbox setup --elevated --user $owner.Cred.UserName --codex-home $codexHome
+                $setupExit = $LASTEXITCODE
+            } finally { Pop-Location }
+            Write-Output "Codex provisioning exit=$setupExit"
+            if ($setupExit) { $failed = $true; continue }
+        }
+        [IO.File]::WriteAllText("$outside\marker.txt",'outside-control')
+        $credential = if ($mode -eq 'candidate') { $runner.Cred } else { $owner.Cred }
+        $argsForNode = '"{0}\observe.cjs" {1} "{2}" "{3}"' -f $bin,$mode,$codex,$codexHome
+        $p = Start-Process "$bin\node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $work -ArgumentList $argsForNode -PassThru -RedirectStandardOutput "$root\$mode.out" -RedirectStandardError "$root\$mode.err"
+        if (!$p.WaitForExit(100000)) { throw "Observer timed out for $mode" }
+        Get-Content "$root\$mode.out","$root\$mode.err"
+        Write-Output "$mode observer exit=$($p.ExitCode); outside marker=$([IO.File]::ReadAllText("$outside\marker.txt"))"
+        if ($p.ExitCode -ne 0) { $failed = $true }
+        $p.Dispose()
+    }
+    if ($failed) { throw 'The comparison did not qualify all rows; see individual observations' }
+} finally {
+    foreach ($a in $accounts) { Remove-LocalUser -SID $a.User.SID }
+    # The VM owner destroys the guest, including Codex's machine accounts and firewall policy.
+}
