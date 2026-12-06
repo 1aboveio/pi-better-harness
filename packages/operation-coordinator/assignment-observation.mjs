@@ -137,8 +137,8 @@ export function createAssignmentReader(path, inboxPath = ":memory:", derivedConn
             // A terminal assignment retains its published claim to fence duplicate writers.
             // The successor sees that same fence. Live workers are checked independently.
             const terminalClaim = version === "4" ? `AND NOT (c.state = 'published' AND EXISTS (
-                SELECT 1 FROM assignment_outcome_waits a JOIN waits w USING (wait_id, generation)
-                WHERE a.wait_id = c.wait_id AND a.generation = c.generation AND w.dispatch_disarmed = 1
+                SELECT 1 FROM assignment_outcome_waits a
+                WHERE a.wait_id = c.wait_id AND a.generation = c.generation
             ))` : "";
             const reasons = db.prepare(`SELECT claim_id AS id, state FROM resume_claims c
                 WHERE state IN ('claimed', 'published') ${terminalClaim}`).all()
