@@ -261,6 +261,7 @@ export function createTaskExecutor(
     controller: TaskFileController,
     shellPath: () => string | undefined = () => undefined,
     diagnostics?: Pick<SandboxDiagnostics, "observe">,
+    windowsCodex?: { executable: string; home: string; filesystem: "codex-workspace" },
 ): TaskExec {
     return async (target, cwd, options) => {
         options = { ...options, env: taskExecutionEnvironment({ ...process.env, ...options.env }) };
@@ -279,6 +280,30 @@ export function createTaskExecutor(
         const configuredShell = shellPath();
         const local = createLocalBashOperations(configuredShell ? { shellPath: configuredShell } : {});
         const plan = controller.requireLaunchPlan();
+        if (process.platform === "win32" && windowsCodex) {
+            if (!plan.confined || windowsCodex.filesystem !== "codex-workspace") throw new Error("Windows Codex requires an explicitly selected workspace boundary.");
+            const { policy } = plan;
+            const p = policy.permissions;
+            if (!p?.commands || !p.network || p.projectFiles !== "read-write" || p.outsideProject !== "read" ||
+                p.storedCredentials === "read-write" || target.kind !== "argv" || p.shell === false) {
+                throw new Error("The Windows Codex candidate cannot enforce this policy or command.");
+            }
+            if (realpathSync.native(cwd) !== realpathSync.native(policy.writableRoot)) throw new Error("Unexpected Codex workspace");
+            const { compileWritePolicy } = await import("./shared-sandbox-core.ts");
+            const compiled = compileWritePolicy(policy);
+            const paths = new Map<string, string>([[":root", "read"], [compiled.writableRoot, "write"]]);
+            for (const root of compiled.runtimeWrite ?? []) paths.set(root, "write");
+            for (const root of compiled.denyWrite) paths.set(root, "read");
+            for (const root of compiled.credentialPaths ?? []) paths.set(root, p.storedCredentials === "off" ? "deny" : "read");
+            const rules = Array.from(paths, ([name, access]) => JSON.stringify(name) + " = " + JSON.stringify(access)).join(", ");
+            const args = ["-c", 'windows.sandbox="elevated"', "-c", "features.prefer_mxc=false",
+                "-c", "permissions.harness={filesystem={" + rules + "}, network={enabled=true}}",
+                "sandbox", "--include-managed-config", "--permission-profile", "harness", "--", target.execPath, ...target.execArgs];
+            return spawnTracked(windowsCodex.executable, args, {
+                cwd, env: { ...options.env, CODEX_HOME: windowsCodex.home }, signal: options.signal,
+                onData: options.onData, timeout: effectiveCommandTimeout(options.timeout, p), reportSignal: true,
+            });
+        }
         if (!plan.confined) {
             // A disabled profile restricts nothing: keep the platform's own behavior.
             if (target.kind === "shell") {

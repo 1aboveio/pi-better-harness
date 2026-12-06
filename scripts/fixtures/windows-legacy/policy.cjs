@@ -1,0 +1,65 @@
+const assert = require('node:assert/strict');
+const { execFileSync, spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { setTimeout: sleep } = require('node:timers/promises');
+
+async function main() {
+    const [codex, codexHome, action] = process.argv.slice(2);
+    const workspace = process.cwd();
+    if (action === 'payload') {
+        const file = path.join(workspace, 'writable marker.txt');
+        fs.writeFileSync(file, 'writable');
+        fs.unlinkSync(file);
+        assert.throws(() => fs.writeFileSync('.env', 'changed'), { code: /EPERM|EACCES/ });
+        console.log('native-owner', execFileSync('whoami.exe', { encoding: 'utf8' }).trim());
+        process.exitCode = 37;
+        return;
+    }
+    const home = path.dirname(codexHome);
+    Object.assign(process.env, { HOME: home, USERPROFILE: home, CODEX_HOME: codexHome,
+        APPDATA: path.join(home, 'AppData', 'Roaming'), LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
+        TEMP: path.join(home, 'AppData', 'Local', 'Temp'), TMP: path.join(home, 'AppData', 'Local', 'Temp') });
+    const native = pathToFileURL(path.join(__dirname, 'harness', 'shared-task-exec.ts')).href;
+    const { createTaskExecutor } = await import(native);
+    const policyModule = pathToFileURL(path.join(__dirname, 'harness', 'policy.ts')).href;
+    const { PACKAGED_DENY_WRITE_TEMPLATES, resolveDenyWriteTemplates } = await import(policyModule);
+    const denyWrite = resolveDenyWriteTemplates(PACKAGED_DENY_WRITE_TEMPLATES, workspace);
+    const controller = { requireLaunchPlan: () => ({ confined: true, profilePath: path.join(home, 'profile'),
+        policy: { writableRoot: workspace, home, denyWrite, permissions: { projectFiles: 'read-write',
+            outsideProject: 'read', storedCredentials: 'read', commands: true, network: true } } }) };
+    const run = createTaskExecutor(controller, undefined, undefined,
+        { executable: codex, home: codexHome, filesystem: 'codex-workspace' });
+    if (action === 'owner') {
+        const r = await run({ kind: 'argv', execPath: process.execPath,
+            execArgs: [path.join(__dirname, 'tree.cjs'), '-', 'managed'] }, workspace, { onData: b => process.stdout.write(b) });
+        process.exitCode = r.exitCode;
+        return;
+    }
+    assert.doesNotMatch(execFileSync('whoami.exe', ['/groups'], { encoding: 'utf8' }), /S-1-5-32-544\b/);
+    console.log('Accepted workspace notice: writable workspace files may be deleted; shared outside folders can remain writable.');
+    fs.writeFileSync('.env', 'synthetic');
+    const r = await run({ kind: 'argv', execPath: process.execPath, execArgs: [__filename, codex, codexHome, 'payload'] },
+        workspace, { onData: b => process.stdout.write(b), timeout: 25 });
+    console.log('native command exit', r.exitCode, 'protected marker', fs.readFileSync('.env', 'utf8'));
+    assert.equal(r.exitCode, 37);
+    assert.equal(fs.readFileSync('.env', 'utf8'), 'synthetic');
+    const owner = spawn(process.execPath, [__filename, codex, codexHome, 'owner'], { stdio: 'inherit' });
+    try {
+        const deadline = Date.now() + 20000;
+        while (!fs.existsSync('managed-tree.json.ready') && owner.exitCode === null && Date.now() < deadline) await sleep(100);
+        const pair = JSON.parse(fs.readFileSync('managed-tree.json', 'utf8'));
+        const live = () => {
+            const table = execFileSync('tasklist.exe', ['/fo', 'csv', '/nh'], { encoding: 'utf8' });
+            return pair.map(pid => table.includes(',"' + pid + '",'));
+        };
+        assert.deepEqual(live(), [true,true]);
+        owner.kill();
+        await sleep(1500);
+        const after = live();
+        console.log('after actual task executor owner stopped', after);
+        assert.deepEqual(after, [false,false]);
+    } finally { if (owner.exitCode === null) owner.kill(); }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });
