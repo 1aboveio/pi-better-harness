@@ -21,18 +21,28 @@ jobs:
           sparse-checkout: scripts/windows-native-probe/account
           path: archived
           persist-credentials: false
-      - name: Boot the Microsoft Windows 10 Enterprise evaluation
+      - name: Fetch and verify the Microsoft Windows 10 Enterprise evaluation
         shell: bash
         run: |
           set -euo pipefail
           test -c /dev/kvm
           cd "$RUNNER_TEMP"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2
+          iso=19045.2006.220908-0225.22h2_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso
+          aria2c -x 12 -s 12 --file-allocation=none --timeout=30 --max-tries=3 \
+            -o "$iso" "https://software-static.download.prss.microsoft.com/dbazure/988969d5-f34g-4e03-ac9d-1f9786c66750/$iso"
+          echo "ef7312733a9f5d7d51cfa04ac497671995674ca5e1058d5164d6028f0938d668  $iso" | sha256sum --check
+          mv "$iso" windows10.iso
+      - name: Boot the guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h .
           mkdir oem exchange
           chmod 777 exchange
-          iso=19045.2006.220908-0225.22h2_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso
-          curl --retry 3 -fLsS "https://software-static.download.prss.microsoft.com/dbazure/988969d5-f34g-4e03-ac9d-1f9786c66750/$iso" -o "$iso"
-          echo "ef7312733a9f5d7d51cfa04ac497671995674ca5e1058d5164d6028f0938d668  $iso" | sha256sum --check
           zip=node-v22.23.5-win-x64.zip
           curl --retry 3 -fLsS "https://nodejs.org/dist/v22.23.5/$zip" -o "$zip"
           curl --retry 3 -fLsS https://nodejs.org/dist/v22.23.5/SHASUMS256.txt | grep "  $zip$" | sha256sum --check
@@ -41,8 +51,13 @@ jobs:
           cp "$GITHUB_WORKSPACE"/archived/scripts/windows-native-probe/account/launch.mjs oem/
           docker run -d --name win10 --device=/dev/kvm --device=/dev/net/tun --cap-add NET_ADMIN \
             -e RAM_SIZE=5G -e CPU_CORES=2 -e DISK_SIZE=32G -e ALLOCATE=N -e VERSION=10e \
-            -v "$PWD/$iso:/custom.iso:ro" -v "$PWD/oem:/oem:ro" -v "$PWD/exchange:/shared" \
+            -v "$PWD/windows10.iso:/custom.iso:ro" -v "$PWD/oem:/oem:ro" -v "$PWD/exchange:/shared" \
             dockurr/windows@sha256:59f8bed19cfd49cf1701debe34f9df6311e61a4e2ae68aa9f41206e2184e31cc
+      - name: Collect the standard-account results
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
           for i in $(seq 1 105); do
             if test -f exchange/exit.txt; then
               cat exchange/probe.log
