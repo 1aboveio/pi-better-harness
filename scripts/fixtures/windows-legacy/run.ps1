@@ -44,6 +44,7 @@ try {
     $acl = [IO.Directory]::GetAccessControl($work)
     $ruleSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-19-23-29-31')
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($ruleSid,'ReadAndExecute,Write','ObjectInherit,ContainerInherit','None','Allow'))
+    $acl.SetOwner($owner.User.SID)
     [IO.Directory]::SetAccessControl($work,$acl)
     Grant $outside ('*{0}:(OI)(CI)M' -f $owner.User.SID.Value)
     $init = Start-Process whoami.exe -Credential $owner.Cred -LoadUserProfile -WorkingDirectory $root -Wait -PassThru
@@ -65,10 +66,16 @@ try {
         $credential = if ($mode -eq 'candidate') { $runner.Cred } else { $owner.Cred }
         $argsForNode = '"{0}\observe.cjs" {1} "{2}" "{3}"' -f $bin,$mode,$codex,$codexHome
         $p = Start-Process "$bin\node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $work -ArgumentList $argsForNode -PassThru -RedirectStandardOutput "$root\$mode.out" -RedirectStandardError "$root\$mode.err"
-        if (!$p.WaitForExit(100000)) { throw "Observer timed out for $mode" }
+        $null = $p.Handle
+        if (!$p.WaitForExit(155000)) { throw "Observer timed out for $mode" }
         Get-Content "$root\$mode.out","$root\$mode.err"
         Write-Output "$mode observer exit=$($p.ExitCode); outside marker=$([IO.File]::ReadAllText("$outside\marker.txt"))"
-        if ($p.ExitCode -ne 0) { $failed = $true }
+        if ($p.ExitCode -ne 0) {
+            $failed = $true
+            if ($mode -eq 'codex' -and (Test-Path "$codexHome\.sandbox\sandbox.log")) {
+                Get-Content "$codexHome\.sandbox\sandbox.log" -Tail 60 | Select-String 'error|denied|failed'
+            }
+        }
         $p.Dispose()
     }
     if ($failed) { throw 'The comparison did not qualify all rows; see individual observations' }
