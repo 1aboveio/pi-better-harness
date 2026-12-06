@@ -35,6 +35,7 @@ function unknownLaunchReceipt(cause) {
 /** SDK-free observation stream. Cached snapshots are the only synchronous read API. */
 export class WorkClient {
     lastSubscriptionTrace;
+    lastSnapshotTrace;
     socket;
     snapshot;
     pending = new Map();
@@ -108,8 +109,12 @@ export class WorkClient {
             return Promise.reject(new Error("runtime-unavailable: disconnected; resync required"));
         if (this.pending.size >= 32)
             return Promise.reject(new Error("runtime-unhealthy: too many in-flight queries"));
-        const trace = type === "runtime_subscribe" ? { id: `sub-${randomUUID()}`, sentAt: Date.now() } : undefined;
-        if (trace)
+        const snapshotRead = type === "runtime_get_snapshot";
+        const tracePrefix = snapshotRead ? "snap" : type === "runtime_subscribe" ? "sub" : undefined;
+        const trace = tracePrefix ? { id: `${tracePrefix}-${randomUUID()}`, sentAt: Date.now() } : undefined;
+        if (snapshotRead)
+            this.lastSnapshotTrace = trace;
+        else if (trace)
             this.lastSubscriptionTrace = trace;
         const id = trace?.id ?? `work-${++this.sequence}`;
         return new Promise((resolve, reject) => {
@@ -120,7 +125,8 @@ export class WorkClient {
                 this.pending.delete(id);
                 if (trace)
                     trace.timedOutAt = Date.now();
-                rejectPending(new Error(`runtime-unhealthy: ${type} timed out${trace ? ` (${trace.id})` : ""}`));
+                const error = new Error(`runtime-unhealthy: ${type} timed out${trace ? ` (${trace.id})` : ""}`);
+                rejectPending(snapshotRead ? Object.assign(error, { snapshotTrace: trace }) : error);
             }, subagentLaunch ? 120_000 : 5000);
             this.pending.set(id, { resolve: value => {
                     if (trace)
@@ -137,7 +143,7 @@ export class WorkClient {
                 }, reject: error => {
                     if (trace)
                         trace.receivedAt = Date.now();
-                    reject(error);
+                    reject(snapshotRead ? Object.assign(error, { snapshotTrace: trace }) : error);
                 }, rejectPending, timer });
             this.socket.write(JSON.stringify({ id, type, ...params }) + "\n");
         });

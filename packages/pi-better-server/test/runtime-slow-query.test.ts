@@ -4,7 +4,9 @@ import { fork } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { WorkClient } from "../src/runtime/work-client.mjs";
+import { connectRuntimeSocket } from "../src/runtime/windows-native.ts";
 import { privateRuntimeNode } from "./private-runtime-node.ts";
 
 test("a wedged reader cannot delay the configured idle fence after the last client disconnects", { timeout: 10000 }, async () => {
@@ -51,27 +53,68 @@ test("real daemon isolates caller timeout, controls and worker recovery for two 
   });
   let errors = ""; child.stderr!.on("data", chunk => { errors += chunk; });
   const clients: WorkClient[] = [];
+  let legacy: ReturnType<typeof connectRuntimeSocket> | undefined;
   try {
     const [started] = await Promise.race([once(child, "message"), once(child, "exit").then(() => { throw new Error(errors); })]);
     for (let i = 0; i < 2; i++) { const client = new WorkClient(started.socket, agent); clients.push(client); await client.ready; }
     const [a, b] = clients;
     await b!.subscribe({});
     const epoch = b!.snapshot!.instanceId;
+    legacy = connectRuntimeSocket(started.socket);
+    const lines = createInterface({ input: legacy });
+    const legacyRequest = async (message: object) => {
+      const response = once(lines, "line");
+      legacy!.write(JSON.stringify(message) + "\n");
+      return JSON.parse((await response)[0]);
+    };
+    const hello = await legacyRequest({ id: "work-1", type: "hello", protocolVersion: 1, runtimeRoot: agent });
+    assert.equal(hello.success, true);
+    const scope = { id: "sa_slow" };
     const blocked = once(child, "message");
     const began = performance.now();
-    const slow = assert.rejects(a!.request("runtime_get_snapshot", { scope: { id: "sa_slow" } }), /runtime-timeout/);
+    const legacyRead = legacyRequest({ id: "work-2", type: "runtime_get_snapshot", scope });
     assert.equal((await blocked)[0].type, "query-blocked");
+
+    const coalesced = [a!, b!].map(client => {
+      const read = client.request("runtime_get_snapshot", { scope });
+      const trace = client.lastSnapshotTrace!;
+      return { trace, rejection: assert.rejects(read, { message: /runtime-timeout/, snapshotTrace: trace }) };
+    });
     await new Promise(resolve => setTimeout(resolve, 1000));
-    const other = b!.get({ limit: 2 });
+    const other = b!.request("runtime_get_snapshot", { scope: { limit: 2 } });
+    const queued = b!.lastSnapshotTrace!;
     const control = performance.now();
     const status = await b!.request("runtime_get_status");
     assert.equal(status.hostedSessions, 0);
     assert.deepEqual(await a!.request("runtime_unsubscribe"), { unsubscribed: true });
     const controlMs = performance.now() - control;
-    await slow;
+    const oldReply = await legacyRead;
+    assert.equal(oldReply.id, "work-2");
+    assert.equal(oldReply.success, false);
+    assert.match(oldReply.error, /runtime-timeout/);
+    await Promise.all(coalesced.map(({ rejection }) => rejection));
     assert.equal((await other).status, "ready");
     const timeoutMs = performance.now() - began;
-    assert.equal((await b!.request("runtime_get_metrics")).executor.restarts, 0);
+    const metrics = await b!.request("runtime_get_metrics");
+    assert.equal(metrics.executor.restarts, 0);
+    assert.equal(metrics.executor.singleflightHits, 2);
+    const [first, second] = coalesced.map(({ trace }) => {
+      assert.ok(trace.receivedAt! >= trace.sentAt);
+      assert.equal(trace.timedOutAt, undefined);
+      const remote = metrics.snapshotTraces.find((entry: any) => entry.id === trace.id);
+      assert.ok(trace.sentAt <= remote.serverReceivedAt);
+      assert.ok(remote.workerStartedAt <= remote.serverReceivedAt, "joined a read that the worker had already started");
+      assert.ok(remote.replySentAt >= remote.serverReceivedAt);
+      assert.equal(remote.blockingReadType, undefined);
+      return remote;
+    });
+    assert.notEqual(first.id, second.id);
+    assert.equal(first.workerStartedAt, second.workerStartedAt);
+    assert.equal(metrics.snapshotTraces.some((trace: any) => trace.id === oldReply.id), false);
+    const queuedTrace = metrics.snapshotTraces.find((entry: any) => entry.id === queued.id);
+    assert.equal(queuedTrace.blockingReadType, "runtime_get_snapshot");
+    assert.ok(queuedTrace.workerStartedAt >= queuedTrace.serverReceivedAt);
+    assert.ok(queuedTrace.replySentAt >= queuedTrace.workerStartedAt && queued.receivedAt! >= queuedTrace.workerStartedAt);
     assert.equal(b!.snapshot!.instanceId, epoch);
     child.send("release-query");
     const wedged = once(child, "message"); child.send("wedge");
@@ -87,6 +130,7 @@ test("real daemon isolates caller timeout, controls and worker recovery for two 
     t.diagnostic(JSON.stringify({ timeoutMs, controlMs, restartMs: performance.now() - restart,
       metrics: await b!.request("runtime_get_metrics") }));
   } finally {
+    legacy?.destroy();
     clients.forEach(client => client.close());
     if (child.exitCode === null && child.signalCode === null) {
       const exited = once(child, "exit"); child.send("stop");

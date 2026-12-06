@@ -11,14 +11,14 @@ import { HostSourceWatches } from "./source-watch.ts";
 const INBOX_DIAGNOSTICS_WAIT_MS = 100;
 
 export interface EncodedRead { json: string }
-export interface SubscriptionTrace {
-  id: string; serverReceivedAt: number; workerStartedAt?: number; replySentAt?: number;
+interface ReadWorkerStart { at?: number }
+export interface ReadRequestTrace {
+  id: string; serverReceivedAt: number; workerStart?: ReadWorkerStart; replySentAt?: number; blockingReadType?: string;
 }
 interface Waiter { connection: number; expiresAt: number; deadline: ReturnType<typeof setTimeout>; resolve(value: EncodedRead): void; reject(error: Error): void }
 interface Query {
-  trace?: SubscriptionTrace;
-  id: number; key?: string; command: Record<string, unknown>; connection: number;
-  enqueued: number; started?: number; progressAt: number; waiters: Set<Waiter>;
+  id: number; key?: string; command: Record<string, unknown> & { type: string }; connection: number;
+  enqueued: number; started?: number; workerStart?: ReadWorkerStart; progressAt: number; waiters: Set<Waiter>;
 }
 export type ReadStream = Pick<Duplex, "destroyed" | "writableLength" | "write" | "on" | "once" | "off">;
 interface Stream { socket: ReadStream; paused: boolean; generation: number; drain: () => void; close: () => void }
@@ -228,7 +228,7 @@ export class WorkQueryExecutor {
     this.streams.set(connection, { socket, paused: false, generation: 0, drain, close });
     socket.on("drain", drain); socket.once("close", close);
     if (this.failure) this.scheduleRecovery();
-    return { handle: (command: Record<string, unknown>, trace?: SubscriptionTrace) => this.request(connection, command, trace), close };
+    return { handle: (command: Record<string, unknown>, trace?: ReadRequestTrace) => this.request(connection, command, trace), close };
   }
 
   async snapshot(scope: Record<string, unknown>): Promise<any> { return JSON.parse((await this.request(0, {type:"runtime_get_snapshot",scope})).json); }
@@ -284,7 +284,7 @@ export class WorkQueryExecutor {
     return ready;
   }
 
-  private request(connection: number, input: Record<string, unknown>, trace?: SubscriptionTrace): Promise<EncodedRead> {
+  private request(connection: number, input: Record<string, unknown>, trace?: ReadRequestTrace): Promise<EncodedRead> {
     if (connection !== 0 && !this.streams.has(connection)) return Promise.reject(new Error("runtime-unavailable: client disconnected"));
     if (input.type === "runtime_get_metrics") {
       return this.sampleInbox().then(fresh => ({ json: JSON.stringify({ ...this.metrics(), inboxDiagnosticsFresh: fresh }) }));
@@ -307,8 +307,8 @@ export class WorkQueryExecutor {
       this.workerConnections.delete(connection);
       return Promise.resolve({ json: '{"unsubscribed":true}' });
     }
-    if (!["runtime_get_snapshot", "runtime_subscribe", "runtime_unsubscribe", "runtime_get_liveness", "runtime_get_upgrade_obligations"].includes(String(input.type))) return Promise.reject(new Error("Unsupported read operation"));
-    const command: Record<string, unknown> = { type: input.type, sinceSeq: input.sinceSeq, instanceId: input.instanceId };
+    if (typeof input.type !== "string" || !["runtime_get_snapshot", "runtime_subscribe", "runtime_unsubscribe", "runtime_get_liveness", "runtime_get_upgrade_obligations"].includes(input.type)) return Promise.reject(new Error("Unsupported read operation"));
+    const command: Query["command"] = { type: input.type, sinceSeq: input.sinceSeq, instanceId: input.instanceId };
     if (command.type === "runtime_subscribe" && Number.isSafeInteger(input.subscriptionGeneration)) {
       command.subscriptionGeneration = input.subscriptionGeneration;
     }
@@ -322,6 +322,7 @@ export class WorkQueryExecutor {
     }
     const key = command.type === "runtime_get_snapshot" ? JSON.stringify([this.revision, command.scope]) : undefined;
     let query = key ? this.flights.get(key) : undefined;
+    if (trace && key && this.active && query !== this.active) trace.blockingReadType = this.active.command.type;
     if (query) this.coalesced++;
     else {
       if (this.queue.length + (this.active ? 1 : 0) >= (this.options.capacity ?? 64)) {
@@ -329,11 +330,12 @@ export class WorkQueryExecutor {
         return Promise.reject(new Error("runtime-overloaded: read queue is full; retry later"));
       }
       const id = ++this.counter;
-      query = { id, key, command, trace, connection: key ? 0 : connection, enqueued: performance.now(), progressAt: Date.now(), waiters: new Set() };
+      query = { id, key, command, connection: key ? 0 : connection, enqueued: performance.now(), progressAt: Date.now(), waiters: new Set() };
       this.queue.push(query);
       if (key) this.flights.set(key, query);
     }
     const admitted = query;
+    if (trace) trace.workerStart = admitted.workerStart ??= {};
     const result = new Promise<EncodedRead>((resolve, reject) => {
       const waiter: Waiter = { connection, resolve, reject,
         expiresAt: Date.now() + (this.options.timeoutMs ?? 4000),
@@ -353,17 +355,24 @@ export class WorkQueryExecutor {
     if (this.waits.length > 128) this.waits.shift();
     const stream = this.streams.get(query.connection);
     if (stream) { stream.generation++; this.workerConnections.add(query.connection); }
+    // A traced snapshot caller can join a legacy or internal read after dispatch.
+    const traceRead = query.key !== undefined || query.workerStart !== undefined;
     this.worker.postMessage({ type: "query", id: query.id, connection: query.connection,
-      generation: stream?.generation ?? 0, traceSubscription: !!query.trace, command: query.command });
+      generation: stream?.generation ?? 0, traceRead, command: query.command });
   }
 
   private receive(message: any) {
     if (this.failure) return;
-    this.lastResponse = performance.now();
-    if (message.type === "subscription-started") {
-      if (this.active?.trace && this.active.id === message.id) this.active.trace.workerStartedAt = message.at;
+    if (message.type === "read-started") {
+      const query = this.active;
+      if (query && query.id === message.id) {
+        // Subscription starts already counted toward liveness. Snapshot starts are diagnostic only.
+        if (query.command.type === "runtime_subscribe") this.lastResponse = performance.now();
+        (query.workerStart ??= {}).at = message.at;
+      }
       return;
     }
+    this.lastResponse = performance.now();
     if (message.type === "heartbeat") { this.worker.postMessage({ type: "heartbeat-consumed" }); return; }
     // Replies to cancelled reads carry no fresh observation or metrics authority.
     if (message.type === "reply" && (!this.active || message.id !== this.active.id || !this.active.waiters.size)) {

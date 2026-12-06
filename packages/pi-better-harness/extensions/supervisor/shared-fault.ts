@@ -7,7 +7,7 @@ const ENTRY = "pi-better-harness:shared-read-fault";
 const readers = new Set(["bg_task_status", "bg_task_log", "bg_task_list", "bg_task_wait_list", "subagent_status", "subagent_list", "subagent_result"]);
 type Row = { operation: string; revision: string; incident: string; state: "open" | "verified"; text: string };
 export function matchReadFailure(event: ToolResultEvent) {
-  return event.isError && event.content.some(b => b.type === "text" && /^(?:Error: )?(?:runtime-unhealthy: runtime_get_snapshot timed out|Runtime scope is still rebuilding; retry the observation\.|runtime-unhealthy: read worker (?:exited|failed|unresponsive)[^\n]*)$/.test(b.text.trim()));
+  return event.isError && event.content.some(b => b.type === "text" && /^(?:Error: )?(?:runtime-unhealthy: runtime_get_snapshot timed out(?: \(snap-[a-f0-9-]{36}\))?|Runtime scope is still rebuilding; retry the observation\.|runtime-unhealthy: read worker (?:exited|failed|unresponsive)[^\n]*)$/.test(b.text.trim()));
 }
 export function registerSharedFault(pi: ExtensionAPI, connect: typeof openSupervisorClient) {
   const inFlight = new Map<string, AbortController>();

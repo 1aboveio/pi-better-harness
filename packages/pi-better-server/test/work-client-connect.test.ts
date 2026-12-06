@@ -17,8 +17,10 @@ async function fixture(t: TestContext, handler: (socket: Socket, message: any) =
 }
 const reply=(s: Socket,m: any)=>s.write(JSON.stringify({id:m.id,success:true,data:{capabilities:[]}})+'\n');
 test('a pending launch keeps its receipt while an ordinary read times out', async t => {
+ let snapshotId: string | undefined;
  const f = await fixture(t, (socket, message) => {
    if (message.type === 'hello') reply(socket, message);
+   if (message.type === 'runtime_get_snapshot') snapshotId = message.id;
    if (message.type === 'runtime_launch_subagent') {
      setTimeout(() => socket.write(JSON.stringify({id: message.id, success: true, data: {status: 'partial'}}) + '\n'), 5500);
    }
@@ -29,7 +31,16 @@ test('a pending launch keeps its receipt while an ordinary read times out', asyn
    await client.ready;
    const [receipt] = await Promise.all([
      client.request('runtime_launch_subagent'),
-     assert.rejects(client.request('runtime_get_snapshot'), /timed out/),
+     assert.rejects(client.request('runtime_get_snapshot'), (error: Error & { snapshotTrace?: unknown }) => {
+       const trace = client.lastSnapshotTrace;
+       assert.ok(trace, 'snapshot timeout keeps its local trace');
+       assert.equal(trace.id, snapshotId);
+       assert.equal(error.snapshotTrace, trace);
+       assert.equal(error.message, `runtime-unhealthy: runtime_get_snapshot timed out (${trace.id})`);
+       assert.ok(trace.timedOutAt! >= trace.sentAt);
+       assert.equal(trace.receivedAt, undefined);
+       return true;
+     }),
    ]);
    assert.deepEqual(receipt, {status: 'partial'});
  } finally { client.close(); }
