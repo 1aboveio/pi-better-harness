@@ -1,9 +1,9 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { supervisorDecision, decisionDurationMs } from "../src/runtime/supervisor-decisions.ts";
+import { supervisorDecision, answerSupervisorDecision, pendingSupervisorDecisions, decisionDurationMs } from "../src/runtime/supervisor-decisions.ts";
 import { SharedReadDiagnosis } from "../src/runtime/shared-read-diagnosis.ts";
 
 test("three affected owners get one shared read-plane diagnosis; a verified recovery separates recurrences", () => {
@@ -22,22 +22,43 @@ test("three affected owners get one shared read-plane diagnosis; a verified reco
 test("one answer survives reopen and is valid only for the exact proposal and trusted workspace", t => {
   const root = mkdtempSync(join(tmpdir(), "pi-decisions-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  const settings = (revision: string) => writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: {
+    supervisorMode: { enabled: true, revision, scenarios: ["shared-decisions"] },
+  } }));
+  settings("one");
   const scope = { reference: "deployment-123", operation: "stop observer", host: "r5", resource: "observer-12", effect: "interrupt local watcher" };
   const owner = { sessionId: "a", cwd: root, projectTrusted: true };
   const ask = (sessionId: string, action: string, extra: object = {}, now = 0) =>
     supervisorDecision(root, { ...owner, sessionId }, { scope, action, ...extra }, now);
   const leader = ask("a", "decision-request");
-  assert.equal(leader.status, "ask");
-  const token = "token" in leader ? leader.token : undefined;
+  assert.equal(leader.status, "pending");
+  const token = leader.token;
   assert.ok(token);
-  assert.equal(ask("b", "decision-request").status, "pending");
-  assert.equal(ask("b", "decision-answer", { token, answer: "approved" }).status, "stale");
-  assert.equal(ask("a", "decision-answer", { token, answer: "approved" }).status, "approved");
-  assert.equal(ask("b", "decision-query").status, "approved");
+  assert.equal(ask("b", "decision-request").token, token);
+  assert.throws(() => ask("a", "decision-answer", { token, answer: "approved" }), /Unsupported decision action/);
+  const [pending] = pendingSupervisorDecisions(root, true, 0).authorizations;
+  assert.deepEqual(pending?.owners, ["a", "b"]);
+  assert.deepEqual(pending?.scope, scope);
+  assert.equal(pending?.workspace, root);
+  assert.equal(pending?.expires, 120_000);
+  const answer = (requestId: string, decision: string, now = 0) => answerSupervisorDecision(root, { requestId, answer: decision }, now);
+  assert.equal(answer(token, "approved").status, "approved");
+  assert.throws(() => answer(token, "denied"), /already answered or expired/);
+  assert.equal(ask("b", "decision-query", { token }).status, "approved");
   for (const field of ["reference", "host", "resource", "effect", "operation"]) {
     assert.equal(ask("a", "decision-query", { scope: { ...scope, [field]: "different" } }).status, "missing");
   }
   assert.equal(supervisorDecision(root, { ...owner, cwd: root + "/different" }, { action: "decision-query", scope }, 0).status, "missing");
   assert.throws(() => supervisorDecision(root, { ...owner, projectTrusted: false }, { action: "decision-query", scope }));
   assert.equal(ask("b", "decision-query", {}, decisionDurationMs + 1).status, "missing");
+  const expired = ask("a", "decision-request", {}, decisionDurationMs).token!;
+  assert.throws(() => answer(expired, "approved", decisionDurationMs + 120_000), /expired/);
+  const replacement = ask("a", "decision-request", {}, decisionDurationMs + 120_000).token!;
+  assert.notEqual(expired, replacement);
+  assert.equal(ask("a", "decision-query", { token: expired }, decisionDurationMs + 120_000).status, "stale");
+  settings("two");
+  assert.throws(() => answer(replacement, "approved", decisionDurationMs + 120_000), /expired/);
+  assert.equal(pendingSupervisorDecisions(root, false, decisionDurationMs + 120_000).count, 0);
+  const afterSettingsChange = ask("a", "decision-request", {}, decisionDurationMs + 120_000).token!;
+  assert.equal(answer(afterSettingsChange, "denied", decisionDurationMs + 120_000).status, "denied");
 });

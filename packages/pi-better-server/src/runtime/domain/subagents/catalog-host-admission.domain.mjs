@@ -13,7 +13,7 @@ function hostScope(ctx, overlay) {
         overlayDigest: overlayDigest(overlay) };
 }
 /** Issue the existing private host credential on a caller-owned transport. */
-export function prepareCatalogHostGrant(agentDir, instanceId, ctx, overlay = {}) {
+export function prepareCatalogHostGrant(agentDir, instanceId, ctx, overlay = {}, sessionFile = false) {
     const scope = hostScope(ctx, overlay);
     const root = join(realpathSync(agentDir), "catalog-host-admission");
     mkdirSync(root, { mode: 0o700, recursive: true });
@@ -27,7 +27,8 @@ export function prepareCatalogHostGrant(agentDir, instanceId, ctx, overlay = {})
     if (!pidStartTime)
         throw new Error("catalog-host-identity-unavailable");
     try {
-        writeFileSync(staging, JSON.stringify({ version: 1, id, generation, serverInstance: instanceId, pid: process.pid, pidStartTime, secretHash: hash(secret), ...scope }), { mode: 0o600, flag: "wx" });
+        writeFileSync(staging, JSON.stringify({ version: 1, id, generation, serverInstance: instanceId, pid: process.pid, pidStartTime, secretHash: hash(secret), ...scope,
+            supervisorSessionFile: sessionFile ? ctx.sessionManager?.getSessionFile?.() : undefined }), { mode: 0o600, flag: "wx" });
         renameSync(staging, path);
     }
     finally {

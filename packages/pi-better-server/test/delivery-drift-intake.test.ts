@@ -8,19 +8,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 // @ts-expect-error Fixed generated native client used by the managed runtime.
 import { requestBackgroundTool } from "../src/runtime/domain/background-service/managed-client.domain.mjs";
 // @ts-expect-error Fixed generated native client observation.
 import { closeBackgroundObservation } from "../src/runtime/domain/background-service/work-observation.domain.mjs";
 import type { Store } from "../../operation-coordinator/src/store.ts";
-import { registerDeliveryProgress } from "../../pi-better-harness/extensions/supervisor/delivery-progress.ts";
 import { createBackgroundTools } from "../src/runtime/background-tools.ts";
 import { currentDeliveryDriftRevision, deliveryDriftEvent, deliveryDriftSessionFile } from "../src/runtime/delivery-drift-intake.ts";
 import { parseDeliveryWatchTerminal } from "../src/runtime/delivery-watch-terminal.ts";
 import { acquireMutationStore } from "../src/runtime/mutation-store.ts";
 import { RuntimeResultSupervision } from "../src/runtime/result-supervision.ts";
-import { createDeliveryReviewVerifier } from "../src/runtime/supervisor-delivery-verifier.ts";
+import { createDeliveryProgressControl, createDeliveryReviewVerifier, readOwnerBranch } from "../src/runtime/supervisor-delivery-verifier.ts";
 import { supervisorReviewControl } from "../src/runtime/supervisor-review-control.ts";
 import { socketPathFor } from "../src/runtime/work-client.mjs";
 import { continuationModels } from "./support/subagent-offline-model.ts";
@@ -123,11 +122,6 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     sessionFile: review => deliveryDriftSessionFile(root, review), liveSession: () => undefined, allowed: () => true,
   });
   const control = supervisorReviewControl(reviews, { current, event: sessionId => deliveryDriftEvent(root, sessionId) });
-  let progressCommand!: Parameters<ExtensionAPI["registerCommand"]>[1];
-  registerDeliveryProgress({ registerCommand(name, command) {
-    assert.equal(name, "supervisor-verify-delivery");
-    progressCommand = command;
-  } });
   const nativeBranch = (activeOutcome = outcome, anchor = "watch-315") => [{
     id: activeOutcome.id, parentId: null, type: "custom", customType: "pi-better-harness:outcome", timestamp: new Date(began).toISOString(),
     data: { version: 1, outcome: { ...activeOutcome, status: "active" } },
@@ -138,20 +132,10 @@ test("authenticated watch_delivery results survive restart, coalesce replays and
     head, state: "open-unqueued", latestAdmissionId: admission === undefined ? undefined : `mergify-${admission}`, latestBatchHead: batchHead,
   }));
 
-  async function verifyProgress(attempt: number, options: {
-    candidate?: string; sessionId?: string; activeOutcome?: typeof outcome; anchor?: string; accepted?: boolean;
-  } = {}) {
-    const { candidate = head, sessionId = owner.sessionId, activeOutcome = outcome, anchor, accepted = true } = options;
-    const link = `${url}/actions/runs/${attempt}/job/${attempt}`;
-    const notifications: string[] = [];
-    let prompt: string | undefined;
-    const ctx = { hasUI: true, cwd: root, isProjectTrusted: () => true, sessionManager: {
-      getSessionId: () => sessionId, getSessionFile: () => sessionFile, getBranch: () => nativeBranch(activeOutcome, anchor),
-    }, ui: { async confirm(_title: string, message: string) { prompt = message; return accepted; },
-      notify(message: string) { notifications.push(message); } } } as unknown as ExtensionCommandContext;
-    await progressCommand.handler(`${target.repository}#${target.pullRequest} ${candidate} ${link}`, ctx);
-    return { prompt, notifications };
-  }
+  let liveBranch: SessionEntry[] | undefined;
+  const progress = createDeliveryProgressControl(root, { allowed: () => true,
+    branch: (scope, file) => liveBranch ? Promise.resolve(liveBranch) : readOwnerBranch(file, scope) });
+  const evidenceLink = (attempt: number) => `${url}/actions/runs/${attempt}/job/${attempt}`;
   const modelRequests: Array<{ model: string; messages: Array<{ role: string; content: string }> }> = [];
   const modelServer = createModelServer(async (request, response) => {
     let payload = "";
@@ -375,15 +359,23 @@ Use the configured Supervisor instructions to select a targeted check.
     assert.equal(reviews.countPending(), 1, "new admission with equivalent evidence must not create a notification");
     assert.equal(modelRequests.length, 1, "replay and equivalent admission must not call the provider again");
     assert.equal(deliveryDriftEvent(root, owner.sessionId)?.source.evidence.links[0], `${url}/pull/42#issuecomment-3`);
-    for (const options of [{ candidate: batchHead }, { sessionId: "other" }, { anchor: "unrelated-branch" },
-      { activeOutcome: { ...outcome, id: "outcome-2" } }, { activeOutcome: { ...outcome, doneWhen: ["Update docs"] } }]) {
-      assert.equal((await verifyProgress(21, options)).prompt, undefined, "out-of-scope verification cannot be accepted");
+    const binding = await progress.open(owner);
+    assert.deepEqual(binding?.target, target);
+    assert.equal(binding?.head, head);
+    assert.equal(binding?.criterion, outcome.doneWhen[0]);
+    assert.equal(await progress.open({ ...owner, sessionId: "other" }), null);
+    const verifyProgress = (attempt: number, suppliedHead = head) => progress.record(owner,
+      { head: suppliedHead, binding: binding?.scope, evidenceUrl: evidenceLink(attempt) });
+    await assert.rejects(verifyProgress(21, batchHead), /PR head or active Outcome changed/);
+    for (const stale of [nativeBranch(outcome, "unrelated-branch"), nativeBranch({ ...outcome, id: "outcome-2" }),
+      nativeBranch({ ...outcome, doneWhen: ["Update docs"] })]) {
+      liveBranch = stale as SessionEntry[];
+      await assert.rejects(verifyProgress(21), /PR head or active Outcome changed/);
     }
-    assert.deepEqual((await verifyProgress(21, { accepted: false })).notifications, []);
-    const verified = await verifyProgress(21);
-    assert.ok(verified.prompt?.includes(`${target.repository}#${target.pullRequest} at ${head}`));
-    assert.ok(verified.prompt?.includes(outcome.doneWhen[0]!));
-    assert.deepEqual(verified.notifications, ["Verified delivery progress recorded."]);
+    liveBranch = undefined;
+    const verified = await Promise.all([verifyProgress(21), verifyProgress(21)]);
+    assert.deepEqual(verified.map(result => result.status).sort(), ["duplicate", "recorded"]);
+    assert.equal((await progress.open(owner))?.verified?.evidenceUrl, evidenceLink(21));
     await watch(verdict(4, began + 4, 0, "different"));
     assert.equal(reviews.countPending(), 1, "a verified advance clears earlier failures from the comparison");
     await watch(verdict(5, began + 5, 0, "integration"));
@@ -397,9 +389,9 @@ Use the configured Supervisor instructions to select a targeted check.
     assert.ok(recentReview);
     showCandidate(5);
     assert.deepEqual(await current(recentReview), { outcomeRevision: recentReview.outcomeRevision, evidenceRevision: recentReview.evidenceRevision });
-    assert.deepEqual((await verifyProgress(21)).notifications, ["This verification was already recorded."]);
+    assert.equal((await verifyProgress(21)).status, "duplicate");
     assert.deepEqual(await current(recentReview), { outcomeRevision: recentReview.outcomeRevision, evidenceRevision: recentReview.evidenceRevision });
-    assert.deepEqual((await verifyProgress(22)).notifications, ["Verified delivery progress recorded."]);
+    assert.equal((await verifyProgress(22)).status, "recorded");
     const obsolete = await control.handle({ op: "confirm", reviewId: recentReview.id, expectedRevision: recentReview.revision,
       evidenceRevision: recentReview.evidenceRevision });
     assert.ok(obsolete && "decision" in obsolete);

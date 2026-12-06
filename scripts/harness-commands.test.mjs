@@ -63,14 +63,12 @@ test("real Pi registers only the requested Harness entries, with every enabled a
     const routes = (await entry.getArgumentCompletions("")).map(item => item.value);
     assert.deepEqual(routes, ["agents", "better-activity", "detach", "dynamic-workflow", "goal", "ledger", "prompt-capture",
       "prompt-export", "prompt-import", "prompt-learning", "prompt-task-capture", "read-aloud", "read-aloud-stop",
-      "recap-prompt", "remote", "sandbox", "subagents", "supervisor-followup", "supervisor-verify-delivery", "todo", "tool-output", "workflow"]);
+      "recap-prompt", "remote", "sandbox", "subagents", "todo", "tool-output", "workflow"]);
     assert.deepEqual((await entry.getArgumentCompletions("todo pi")).map(item => item.value), ["todo pin auto", "todo pin on", "todo pin off"]);
     assert.equal(await entry.getArgumentCompletions("sandbox"), null, "Enter runs a complete action");
     const notices = [];
     await entry.handler("read-aloud-stop", { mode: "rpc", ui: { notify: text => notices.push(text) } });
     assert.match(notices[0], /playback/);
-    await entry.handler("supervisor-verify-delivery", { hasUI: true, ui: { notify: text => notices.push(text) } });
-    assert.match(notices[1], /^Use \/harness-settings supervisor-verify-delivery /);
   }
   const tabs = [];
   await commands.get("harness-settings").handler("", { mode: "tui", sessionManager: { getBranch: () => [] }, ui: {
@@ -101,12 +99,12 @@ test("real Pi registers only the requested Harness entries, with every enabled a
       page.handleInput("\x1b");
     }),
   } });
-  assert.ok(tabs.every(screen => !screen.includes("Prompt manager")));
+  assert.ok(tabs.every(screen => !screen.includes("Prompt manager") && !screen.includes("Supervision") && !screen.includes("Recovery commitments")));
   const expectedRows = [
     ["Current Todo", "Project ledgers", "Skill workflow", "Start or continue dynamic workflow"],
     ["Delegation mode", "Concurrent subagents", "Agent catalog", "Historical subagent waits"],
     ["Sandbox settings", "Sandbox activation", "Sandbox rules and diagnostics"],
-    ["Inspect current activity"], ["Tool output"], ["Recovery commitments"],
+    ["Inspect current activity"], ["Tool output"],
     ["Recap prompt", "Capture next response", "Capture task", "Load evaluation cases", "Export reviewed replay", "Case-based proposals"],
     ["Remote sessions", "Move session to host"], ["Read aloud", "Stop playback"],
   ];

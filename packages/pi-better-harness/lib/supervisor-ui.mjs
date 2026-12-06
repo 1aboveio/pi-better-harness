@@ -193,10 +193,42 @@ function reviewDetail(review, request, refresh, refreshButton, status) {
   return panel;
 }
 
+function authorizationRow(record, request, reload, status) {
+  const row = element("li");
+  const details = element("details");
+  details.append(element("summary", `Authorize an operation · ${record.scope.operation}`, "supervisor-event-heading"));
+  const fields = element("dl", undefined, "metadata");
+  for (const [label, value] of Object.entries({
+    "Trusted workspace": record.workspace, "Affected owners": record.owners.join(", "),
+    "Operation": record.scope.operation, "Host": record.scope.host, "Resource": record.scope.resource,
+    "Side effect": record.scope.effect, "Reference": record.scope.reference,
+    "Decision expires": instant(record.expires), "Answer valid for": `${record.durationMinutes} minutes`,
+  })) {
+    const field = element("dd");
+    field.append(value);
+    fields.append(element("dt", label), field);
+  }
+  const controls = element("fieldset", undefined, "actions supervisor-action-controls");
+  const decide = answer => async () => {
+    controls.disabled = true;
+    try {
+      await request("authorization-answer", {requestId:record.id, answer});
+      await reload(answer === "approved" ? "Operation authorized." : "Operation denied.");
+    } catch (error) {
+      status.textContent = error.message;
+      controls.disabled = false;
+    }
+  };
+  controls.append(button("Authorize exact operation", decide("approved"), true), button("Deny operation", decide("denied")));
+  details.append(fields, controls);
+  row.append(details);
+  return row;
+}
+
 export function mountSupervisor({request, loadList, content, actions, status}) {
   const params = new URLSearchParams(location.search);
   const id = params.get("review"), session = params.get("sessionId");
-  let reviews = new Map(), nextCursor;
+  let reviews = new Map(), nextCursor, authorizations = [];
   const refresh = button("Refresh", () => load());
   refresh.prepend(icon("refresh-cw")); actions.replaceChildren(refresh);
   const back = link(id ? "Back to Pending" : "View all reviews", id ? "/supervisor/pending" : "/supervisor");
@@ -206,7 +238,8 @@ export function mountSupervisor({request, loadList, content, actions, status}) {
   function drawList() {
     const panel = element("section", undefined, "panel supervisor-list");
     const list = element("ul", undefined, "supervisor-rows");
-    list.setAttribute("aria-label", "Supervisor reviews");
+    list.setAttribute("aria-label", authorizations.length ? "Supervisor decisions" : "Supervisor reviews");
+    for (const record of authorizations) list.append(authorizationRow(record, request, load, status));
     for (const review of reviews.values()) {
       if (session && session !== review.sessionId) continue;
       const row = element("li");
@@ -247,6 +280,7 @@ export function mountSupervisor({request, loadList, content, actions, status}) {
       } else {
         const result = await loadList(cursor);
         if (!cursor) reviews = new Map();
+        authorizations = result.authorizations ?? [];
         for (const review of result.reviews) reviews.set(review.id, review);
         nextCursor = result.nextCursor;
         drawList();
@@ -325,6 +359,100 @@ export function observeSupervisorSession(info, request, loadList) {
   };
 }
 
+function ownerActions(request, panel, status) {
+  let version = 0;
+  let timers = [];
+
+  return async function load(scope) {
+    const current = ++version;
+    for (const timer of timers) clearTimeout(timer);
+    timers = [];
+    panel.replaceChildren();
+    panel.hidden = !scope.workspace || !scope.sessionId;
+    if (panel.hidden) return;
+    const owner = {workspace:scope.workspace, sessionId:scope.sessionId};
+    const recovery = element("div"), progress = element("div");
+    panel.append(recovery, progress);
+    async function show(list, op, title, draw) {
+      list.append(element("h2", title));
+      const pending = element("p", "Loading…");
+      list.append(pending);
+      try {
+        const data = await request(op, owner);
+        if (version !== current) return;
+        pending.remove();
+        draw(list, data);
+      } catch (error) {
+        pending.textContent = error.message;
+      }
+    }
+    function form(label, type, action, options, submit) {
+      const form = element("form", undefined, "supervisor-owner-form");
+      const controls = element("fieldset", undefined, "supervisor-action-controls"), field = element("label", label), input = element("input");
+      input.type = type;
+      input.required = true;
+      Object.assign(input, options);
+      field.append(input);
+      const save = element("button", action, "primary");
+      controls.append(field, save);
+      form.append(controls);
+      form.onsubmit = async event => {
+        event.preventDefault();
+        controls.disabled = true;
+        try {
+          status.textContent = await submit(input.value);
+          if (version === current) void load(scope);
+        } catch (error) {
+          status.textContent = error.message;
+          controls.disabled = false;
+        }
+      };
+      return form;
+    }
+    await Promise.all([
+      show(recovery, "recovery-list", "Recovery commitments", (list, data) => {
+        if (!data.commitments.length) list.append(element("p", data.available ? "No recorded recovery commitments." : "Recovery history unavailable."));
+        for (const item of data.commitments) {
+          const section = element("details", undefined, "supervisor-record");
+          section.append(element("summary", `${state(item.status)} · ${item.action}`), element("p", item.verification));
+          for (const update of item.history) {
+            const text = element("p", `${state(update.status)} · `);
+            text.append(instant(update.at));
+            if (update.observed) text.append(` · ${update.observed}`);
+            if (update.evidence) text.append(` · Tool result ${update.evidence}`);
+            section.append(text);
+          }
+          if (item.reminder) {
+            const date = instant(item.reminder.due), reminder = element("p");
+            const draw = label => reminder.replaceChildren(label, " · ", date);
+            draw({scheduled:"Reminder scheduled", due:"Recovery reminder due", retired:"Reminder retired"}[item.reminder.status]);
+            if (item.reminder.status === "scheduled") timers.push(setTimeout(() => void load(scope), Math.max(0, item.reminder.due - Date.now())));
+            if (item.reminder.status === "due") section.open = true;
+            section.append(reminder);
+          }
+          if (item.canRemind) section.append(form("Remind in minutes", "number", "Schedule reminder", {min:1, max:1440, value:30}, async minutes => {
+            await request("recovery-remind", {...owner, commitmentId:item.id, commitmentEntry:item.entry, minutes:Number(minutes)});
+            return "Recovery reminder scheduled.";
+          }));
+          list.append(section);
+        }
+      }),
+      show(progress, "progress-open", "Record verified PR progress", (list, item) => {
+        if (!item) { list.append(element("p", "No tracked PR head bound to this owner’s active Outcome.")); return; }
+        const fields = element("dl", undefined, "metadata");
+        for (const [label, value] of Object.entries({Owner:item.sessionId, "Bound PR":`${item.target.repository}#${item.target.pullRequest}`,
+          "Full head SHA":item.head, "Outcome criterion":item.criterion})) fields.append(element("dt", label), element("dd", value));
+        list.append(fields);
+        if (item.verified) appendRecord(list, "Verified PR progress", {Evidence:item.verified.evidenceUrl, "Verified at":new Date(item.verified.verifiedAtMs).toISOString()});
+        list.append(form("Evidence link", "url", "Record verified progress", {maxLength:1024}, async evidenceUrl => {
+          const result = await request("progress-record", {...owner, head:item.head, binding:item.scope, evidenceUrl});
+          return result.status === "duplicate" ? "This verification was already recorded." : "Verified PR progress recorded.";
+        }));
+      }),
+    ]);
+  };
+}
+
 export function mountSupervisorEvents({request, content, actions, status}) {
   const params = new URLSearchParams(location.search);
   const filters = element("form", undefined, "supervisor-filters");
@@ -352,8 +480,10 @@ export function mountSupervisorEvents({request, content, actions, status}) {
   const more = button("Load older events", () => load("older"));
   footer.append(more); footer.hidden = true;
   panel.append(empty, list, footer);
-  content.replaceChildren(filters, coverage, panel);
-  const refresh = button("Refresh", () => load("live"));
+  const ownerPanel = element("section", undefined, "panel supervisor-owner-actions");
+  const loadOwner = ownerActions(request, ownerPanel, status);
+  content.replaceChildren(filters, coverage, ownerPanel, panel);
+  const refresh = button("Refresh", () => { void loadOwner(scope); void load("live"); });
   refresh.prepend(icon("refresh-cw")); actions.replaceChildren(refresh);
 
   let scope = values(), after, before, busy = false, timer, generation = 0;
@@ -387,6 +517,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     appendRecord(details, "Record IDs", { Event: row.id, Decision: row.decisionId, ...(row.reviewId && { Review: row.reviewId }) }, true);
     const controls = element("div", undefined, "actions");
     const selection = {workspace:row.workspace, sessionId:row.sessionId, eventId:row.id};
+    if (!scope.sessionId || !scope.workspace) controls.append(link("Open owner Events", eventsHref(selection)));
     const invoke = (op, message) => async event => {
       const version = generation;
       const control = event.currentTarget;
@@ -462,10 +593,12 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     rows.clear(); list.replaceChildren(); footer.hidden = empty.hidden = true;
     coverage.textContent = "Checking observation coverage…";
     status.textContent = "";
+    void loadOwner(scope);
     void load("live");
   };
   addEventListener("pagehide", () => clearTimeout(timer));
   addEventListener("pageshow", event => { if (event.persisted) void load("live"); });
   document.addEventListener("visibilitychange", () => document.hidden ? clearTimeout(timer) : void load("live"));
+  void loadOwner(scope);
   void load("live");
 }

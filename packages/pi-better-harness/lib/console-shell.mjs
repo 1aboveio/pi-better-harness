@@ -52,7 +52,7 @@ export function mountShell(sessionList, observeSession) {
         return;
       }
       pending.textContent = String(count);
-      pending.parentElement.setAttribute("aria-label", `Supervisor Pending, ${count} ${count === 1 ? "review" : "reviews"}`);
+      pending.parentElement.setAttribute("aria-label", `Supervisor Pending, ${count} ${count === 1 ? "decision" : "decisions"}`);
     }
   };
 }

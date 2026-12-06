@@ -29,17 +29,23 @@ export function registerDecisionTool(pi: ExtensionAPI, connect: typeof openSuper
       const scope = scopeEvidence(branch);
       const revision = scope?.revision;
       if (!scope || !revision || !ctx.isProjectTrusted()) return reply("requires an active Goal in a trusted workspace");
-      const current = () => ctx.sessionManager.getSessionId() === session &&
+      const outcome = scope.outcomeId;
+      const current = () => ctx.isProjectTrusted() && ctx.sessionManager.getSessionId() === session &&
         scopeEvidence(ctx.sessionManager.getBranch())?.revision === revision && scenarioRevision("shared-decisions") === setting;
       const key = digest(JSON.stringify([proposal.reference, proposal.operation, proposal.host, proposal.resource, proposal.effect]));
-      const index = branch.map(e => {
-        if (e.type !== "custom" || e.customType !== ENTRY) return false;
-        const r = e.data as DecisionRecord;
-        return r.proposal === key && r.outcome === scope.outcomeId && r.owner === session;
-      }).lastIndexOf(true);
-      const entry = branch[index];
-      const last = entry?.type === "custom" ? entry.data as DecisionRecord : undefined;
+      function receiptIndex(entries: typeof branch) {
+        for (let i = entries.length - 1; i >= 0; i--) {
+          const entry = entries[i];
+          if (entry?.type !== "custom" || entry.customType !== ENTRY) continue;
+          const record = entry.data as DecisionRecord;
+          if (record.proposal === key && record.outcome === outcome && record.owner === session) return i;
+        }
+        return -1;
+      }
       if (verifyToolCallId) {
+        const index = receiptIndex(branch);
+        const entry = branch[index];
+        const last = entry?.type === "custom" ? entry.data as DecisionRecord : undefined;
         if (last?.status !== "approved") return reply("no approved decision in this Goal");
         if (last.result === verifyToolCallId) return reply(last.successful ? "verified" : "verification failed");
         const proof = branch.slice(index + 1).find(e => e.type === "message" && e.message.role === "toolResult" &&
@@ -52,28 +58,26 @@ export function registerDecisionTool(pi: ExtensionAPI, connect: typeof openSuper
       const signal = abort ? AbortSignal.any([deadline, abort]) : deadline;
       const client = await connect(pi, ctx, signal);
       try {
-        let result = await client.decision(ctx.hasUI ? "decision-request" : "decision-query", proposal);
-        if (result.status === "ask") {
-          const token = result.token;
-          const lines = Object.entries(proposal).map(([k, v]) => `${k}: ${v}`);
-          const scope = `${lines.join("\n")}\n\nApplies for ${result.durationMinutes} minutes to owners requesting this exact action in ${result.workspace}.`;
-          const choice = current() && !signal.aborted ? await ctx.ui.select(scope, ["Approve", "Deny"], { signal, timeout: result.timeoutMs }) : undefined;
-          const answer = !current() || signal.aborted || !choice ? "cancelled" : choice === "Approve" ? "approved" : "denied";
-          result = await client.decision("decision-answer", proposal, token, answer);
-        } else {
-          // Other owners wait for this question's answer without opening another dialog.
-          while (result.status === "pending" && current() && !signal.aborted) {
-            await delay(1500, undefined, { signal });
-            result = await client.decision("decision-query", proposal);
-          }
+        let result = await client.decision("decision-request", proposal);
+        const token = result.token;
+        while (result.status === "pending" && current() && !signal.aborted) {
+          if (result.expires !== undefined && Date.now() >= result.expires) return reply("expired");
+          await delay(1500, undefined, { signal });
+          result = await client.decision("decision-query", proposal, token);
         }
         if (!current()) return reply("stale");
         if (result.status === "approved" || result.status === "denied") {
+          const latest = ctx.sessionManager.getBranch();
+          const entry = latest[receiptIndex(latest)];
+          const last = entry?.type === "custom" ? entry.data as DecisionRecord : undefined;
           if (last?.status !== result.status || last.expires !== result.expires)
             pi.appendEntry(ENTRY, { owner: session, proposal: key, outcome: scope.outcomeId, status: result.status, expires: result.expires } satisfies DecisionRecord);
           else if (last.result) return reply(`${result.status} · ${last.successful ? "verified" : "verification failed"}`);
         }
         return reply(result.status);
+      } catch (error) {
+        if (signal.aborted) return reply(abort?.aborted ? "cancelled" : "expired");
+        throw error;
       } finally { client.close(); }
     },
   });

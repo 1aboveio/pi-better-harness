@@ -30,7 +30,7 @@ function fixture(t, scenario, client = {}, render = JSON.stringify, modelDelay =
 
 function sessionFixture(dir, sessionManager, client = {}, render = JSON.stringify, modelDelay = 20) {
   const handlers = new Map(), tools = new Map(), messages = [], requests = [];
-  const ctx = { sessionManager, cwd: dir, modelRegistry: {
+  const ctx = { sessionManager, cwd: dir, isIdle: () => true, modelRegistry: {
     find: () => ({ id: "model", provider: "test" }),
     getProviderAuth: async () => ({ auth: {} }),
     getProvider: () => ({ streamSimple: (_model, context) => { requests.push(context); return { result: async () => {
@@ -210,24 +210,21 @@ test("shared read faults suppress duplicate delivery and verify recovery only fo
   assert.deepEqual(rows(), ["open", "verified"]);
 });
 
-test("only the owner UI may answer a grouped authorization request, including a denial", async t => {
+test("interactive and headless owners both request the shared decision without prompting in Pi", async t => {
   const calls = [];
-  const f = fixture(t, "shared-decisions", { decision: async (action, _proposal, token, answer) => {
-    calls.push([action, token, answer]);
-    return action === "decision-request" ? { status: "ask", token: "t", workspace: "repo", durationMinutes: 60 } : { status: answer ?? "missing" };
+  const f = fixture(t, "shared-decisions", { decision: async (action, proposal) => {
+    calls.push([action, proposal]);
+    return { status: "denied", expires: 100_000 };
   } });
   const proposal = { reference: "case1", operation: "restart", resource: "observer", host: "local", effect: "restart one observer" };
-  const ctx = { ...f.ctx, isProjectTrusted: () => true, hasUI: true, ui: { select: async title => {
-    assert.match(title, /restart one observer/);
-    return "Deny";
-  } } };
+  const ctx = { ...f.ctx, isProjectTrusted: () => true, hasUI: true, ui: { select: () => assert.fail("The owner must not open a terminal dialog") } };
   const run = ctx => f.tools.get("supervisor_request_decision").execute("id", proposal, undefined, undefined, ctx);
   assert.equal((await run(ctx)).details.status, "denied");
-  assert.deepEqual(calls[1], ["decision-answer", "t", "denied"]);
-  assert.equal((await run({ ...ctx, hasUI: false })).details.status, "missing");
+  assert.equal((await run({ ...ctx, hasUI: false })).details.status, "denied");
+  assert.deepEqual(calls, [["decision-request", proposal], ["decision-request", proposal]]);
   f.settings(false);
   assert.equal((await run(ctx)).details.status, "disabled");
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 2);
 });
 
 test("a covered owner attaches its own verification to the settled decision", async t => {

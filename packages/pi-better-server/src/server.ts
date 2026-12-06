@@ -31,10 +31,12 @@ import { WorkQueryExecutor, type ReadRequestTrace } from "./runtime/query-execut
 import { createSubagentLaunch } from "./runtime/subagent-launch.ts";
 import { supervisorReviewControl } from "./runtime/supervisor-review-control.ts";
 import { acceptSupervisorConsoleGrant } from "./runtime/supervisor-console-admission.ts";
-import { createDeliveryReviewVerifier } from "./runtime/supervisor-delivery-verifier.ts";
+import { createDeliveryProgressControl, createDeliveryReviewVerifier, readOwnerBranch } from "./runtime/supervisor-delivery-verifier.ts";
 import { deliveryDriftEvent, deliveryDriftSessionFile } from "./runtime/delivery-drift-intake.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview } from "./runtime/supervisor-recipient.ts";
 import { supervisorEventRuntime } from "./runtime/supervisor-events.ts";
+import { answerSupervisorDecision, pendingSupervisorDecisions } from "./runtime/supervisor-decisions.ts";
+import { createSupervisorRecovery } from "./runtime/supervisor-recovery.ts";
 
 export interface DaemonOptions extends Partial<LifecycleConfig> {
   /** Defaults to `~/.pi/agent/server` (or `$PI_SERVER_DIR`). */
@@ -222,7 +224,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     const currentReview: CurrentSupervisorReview = review =>
       review.scenario === "stall-diagnosis" ? events.current(review) : deliveryReview(review);
     const reviews = controlStore.store.supervisorReviews();
-    const recipients = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => reviews, currentReview);
+    const allowed = (id: string) => !upgradeFenced && !registry.ownership.blockedReason(id);
+    const readSupervisorBranch = async (owner: { workspace: string; sessionId: string }, path: string) => {
+      const live = registry.get(owner.sessionId)?.session.sessionManager;
+      if (live) {
+        if (live.getSessionId() === owner.sessionId && realpathSync(live.getCwd()) === owner.workspace) return live.getBranch();
+        return;
+      }
+      return readOwnerBranch(path, owner);
+    };
+    const currentScope = (owner: { workspace: string; sessionId: string }, branch: string, outcome: string) => recipients.verifyScope(owner, branch, outcome);
+    const recovery = createSupervisorRecovery(resultRoot, { allowed, branch: readSupervisorBranch, current: currentScope });
+    const recipients: SupervisorRecipientRuntime = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => reviews, currentReview, recovery.attach);
+    const progress = createDeliveryProgressControl(resultRoot, { allowed, branch: readSupervisorBranch, current: currentScope });
     const events = supervisorEventRuntime(resultRoot, controlStore.store.supervisorEvents(), recipients,
       id => reviews.getById(id), id => !upgradeFenced && !registry.ownership.blockedReason(id));
     const reviewControl = supervisorReviewControl(reviews, {
@@ -397,6 +411,25 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             try {
               const request = acceptSupervisorConsoleGrant(resultRoot, instanceId, command.authority, command.payload);
               if (["events", "event-detail", "event-review", "event-missed"].includes(String(request.op))) return reply({ data: events.console(request) });
+              if (["recovery-list", "recovery-remind", "progress-open", "progress-record"].includes(String(request.op))) {
+                if (typeof request.workspace !== "string" || !request.workspace || request.workspace.length > 4096 ||
+                    typeof request.sessionId !== "string" || !request.sessionId || request.sessionId.length > 256) throw new Error("Select an owner in Events.");
+                const owner = { workspace: request.workspace, sessionId: request.sessionId };
+                if (request.op === "recovery-list") return reply({ data: await recovery.list(owner) });
+                if (request.op === "recovery-remind") return reply({ data: await recovery.schedule(owner, request) });
+                if (request.op === "progress-open") return reply({ data: await progress.open(owner) });
+                return reply({ data: await progress.record(owner, request) });
+              }
+              if (request.op === "authorization-answer") {
+                if (upgradeFenced) throw new Error("Supervisor decisions are unavailable during runtime upgrade.");
+                return reply({ data: answerSupervisorDecision(resultRoot, request) });
+              }
+              if (request.op === "pending" || request.op === "pending-list" || request.op === "list") {
+                const data = await reviewControl.handle(request) as { pendingCount: number };
+                const listAuthorizations = request.op === "pending-list";
+                const { count, authorizations } = pendingSupervisorDecisions(resultRoot, listAuthorizations);
+                return reply({ data: { ...data, pendingCount: data.pendingCount + count, ...(listAuthorizations && { authorizations }) } });
+              }
               return reply({ data: await reviewControl.handle(request) });
             }
             finally { releaseControl(); runtimeInFlight--; }
