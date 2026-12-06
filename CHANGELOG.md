@@ -4,6 +4,64 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.69.0] - 2026-12-06
+
+### Added
+
+- Run `pi-better-doctor` or `/harness-doctor` to inspect runtime archives, cache selection, launcher availability, and effective execution modes. The default report is read-only and redacts account details. Use `--probe` to opt into bounded launch checks.
+- Set a default runtime mode for the Harness and override it separately for Subagents and Background Tasks. Existing work stays with the backend that started it.
+- Choose Compact or Full tool output in the Navigator. Supervisor can review merge-queue workflows when their observed state diverges from delivery rules.
+
+### Changed
+
+- Background Tasks can run directly under the foreground Pi session. Auto mode can switch to Direct when Managed confirms that it did not admit the work.
+- The Server package stores one compressed runtime source shared across supported platforms. Subagents and Background Tasks verify the assembled archive before starting it.
+- On native Windows, required sandbox confinement refuses the operation before starting it. The updated diagnostics explain why and show the setting for explicitly unconfined work.
+
+### Fixed
+
+- On Windows, refuse direct launches of command scripts whose required wrapper is unavailable.
+
+## [pi-better-server@0.12.0] - 2026-12-06
+
+### Added
+
+- Runtime Doctor reports archive, cache, launcher, and execution mode diagnostics for the installed runtime.
+
+### Changed
+
+- Ship one compressed source archive plus a build header for each supported platform. Task clients verify the same assembled archive and can still read the previous layout.
+- Let verified Background Task runners survive a Server upgrade and reconnect to their recorded owner.
+
+## [pi-better-subagents@0.43.0] - 2026-12-06
+
+### Changed
+
+- Subagents inherit the Harness runtime mode unless a component override or launch request selects another mode. Auto can fall back to Direct when the Managed runtime rejects a Windows cache before admitting the launch.
+- Verify the runtime assembled from the pinned Server package. The Navigator shows the provider's current row and supports the Compact and Full tool styles.
+
+## [pi-better-background-tasks@0.22.0] - 2026-12-06
+
+### Added
+
+- Run background tasks in Direct mode under the foreground Pi session. Auto selects Direct after confirmed Managed non-admission when the launch policy allows it. Existing tasks stay with their recorded backend after settings change.
+
+### Changed
+
+- Verify the runtime assembled from the pinned Server package and reconnect to verified task runners after a Server upgrade.
+
+## [pi-better-sandbox@0.15.7] - 2026-12-06
+
+### Fixed
+
+- Keep Unix runtime read exceptions out of the Windows file policy and clarify the diagnostics when native Windows confinement is unavailable.
+
+## [pi-better-goal@0.18.8] - 2026-12-06
+
+### Changed
+
+- Update standalone Goal to use the shared Harness settings and runtime mode controls.
+
 ## [pi-better-harness@0.68.4] - 2026-12-06
 
 ### Changed
