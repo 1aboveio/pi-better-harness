@@ -51,8 +51,8 @@ async function checkOwnerDeath() {
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     try {
         const deadline = Date.now() + 25000;
-        while (!fs.existsSync(ready) && owner.exitCode === null && Date.now() < deadline) await sleep(100);
-        if (!fs.existsSync(ready)) throw new Error('No live process tree observed');
+        while (!fs.existsSync(ready + '.ready') && owner.exitCode === null && Date.now() < deadline) await sleep(100);
+        if (!fs.existsSync(ready + '.ready')) throw new Error('No live process tree observed');
         const pids = JSON.parse(fs.readFileSync(ready, 'utf8'));
         const live = () => {
             const list = execFileSync('tasklist.exe', ['/fo', 'csv', '/nh'], { encoding: 'utf8' });

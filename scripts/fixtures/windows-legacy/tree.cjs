@@ -5,8 +5,8 @@ const [, mode] = process.argv.slice(2);
 
 if (process.argv[2] === 'child') {
     const file = path.resolve(mode + '-tree.json');
-    fs.writeFileSync(file + '.tmp', JSON.stringify([process.ppid, process.pid]));
-    fs.renameSync(file + '.tmp', file);
+    fs.writeFileSync(file, JSON.stringify([process.ppid, process.pid]));
+    fs.writeFileSync(file + '.ready', 'ready');
 } else {
     spawn(process.execPath, [__filename, 'child', mode], { stdio: 'ignore' });
 }
