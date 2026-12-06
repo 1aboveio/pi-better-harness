@@ -29,6 +29,7 @@ function summary(row: SupervisorReviewSummary) {
 function detail(row: SupervisorReviewRecord) {
   return {
     ...summary(row), draft: row.originalText, expected: row.verification, evidence: row.evidence,
+    branch: row.owner.branchId, outcomeRevision: row.outcomeRevision, eventId: row.scenario === "stall-diagnosis" ? row.subject : undefined,
     timing: row.timing?.replaceAll("-", "_") ?? null, advice: row.advice?.replaceAll("-", "_") ?? null,
     approvedText: row.delivery?.approvedText, receipt: row.delivery?.receipt,
     attempts: row.delivery ? { count: row.delivery.attempts, lastAt: row.delivery.lastAttemptAt } : undefined,
@@ -61,9 +62,9 @@ export function supervisorReviewControl(reviews: Reviews, sources: ReviewSources
       const op = command.op;
       if (op === "event") return sources.event(text(command.sessionId, "sessionId"))?.display ?? null;
       if (op === "pending") return { pendingCount: reviews.countPending() };
-      if (op === "list") {
+      if (op === "list" || op === "pending-list") {
         const before = command.cursor === undefined ? undefined : integer(command.cursor, "cursor");
-        const rows = reviews.list({ before, limit: pageSize + 1 });
+        const rows = reviews.list({ before, pendingOnly: op === "pending-list", limit: pageSize + 1 });
         return {
           pendingCount: reviews.countPending(), reviews: rows.slice(0, pageSize).map(summary),
           nextCursor: rows.length > pageSize ? rows[pageSize - 1]?.sequence : undefined,

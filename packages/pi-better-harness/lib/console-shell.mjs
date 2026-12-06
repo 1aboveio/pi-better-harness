@@ -2,7 +2,8 @@ import { mountLocalSessions } from "/local-session-ui.mjs";
 
 const sections = [
   ["server", "Server", "server"], ["sessions", "Sessions", "panels-top-left"],
-  ["supervisor", "Supervisor", "bell"],
+  ["supervisor/pending", "Supervisor Pending", "bell"],
+  ["supervisor/events", "Supervisor Events", "list"],
   ["supervisor/settings", "Supervisor Settings", "sliders-horizontal"],
   ["prompts/edit", "Prompts", "sliders-horizontal"], ["catalog", "Agent Catalog", "layout-grid"],
   ["mcp", "MCP", "network"], ["skills", "Skills", "list"], ["tools", "Tools", "square-terminal"]
@@ -30,8 +31,8 @@ export function mountShell(sessionList, observeSession) {
     const a = document.createElement("a");
     a.href = "/" + path;
     a.append(icon(glyph), label);
-    if (path === "supervisor") a.append(pending);
-    if (path.startsWith("supervisor") ? location.pathname === a.pathname : section === path.split("/")[0]) {
+    if (path === "supervisor/pending") a.append(pending);
+    if (path.startsWith("supervisor") ? location.pathname === a.pathname || path === "supervisor/pending" && location.pathname === "/supervisor" : section === path.split("/")[0]) {
       a.setAttribute("aria-current", "page");
       document.querySelector(".crumb strong").textContent = label;
       document.title = label + " · Pi Better Harness";
@@ -48,7 +49,7 @@ export function mountShell(sessionList, observeSession) {
         return;
       }
       pending.textContent = String(count);
-      pending.parentElement.setAttribute("aria-label", `Supervisor, ${count} pending ${count === 1 ? "review" : "reviews"}`);
+      pending.parentElement.setAttribute("aria-label", `Supervisor Pending, ${count} ${count === 1 ? "review" : "reviews"}`);
     }
   };
 }

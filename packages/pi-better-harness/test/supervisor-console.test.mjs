@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import { register } from "tsx/esm/api";
 import { WebSocketServer } from "ws";
 import { startPromptWeb } from "../lib/prompt-web.mjs";
@@ -150,7 +151,7 @@ test("Supervisor reviews use authenticated requests and explicit decisions in th
   const wait = text => browser("wait", "--text", text);
   const open = path => browser("open", origin + path);
   const operations = () => requests.filter(body => !["list", "open", "pending", "event"].includes(body.op));
-  const badge = '.rail a[href="/supervisor"] .supervisor-count';
+  const badge = '.rail a[href="/supervisor/pending"] .supervisor-count';
   const confirm = '.supervisor-confirmation button.primary';
   const captures = process.env.PI_SUPERVISOR_SCREENSHOTS;
 
@@ -262,13 +263,17 @@ test("Supervisor reviews use authenticated requests and explicit decisions in th
   assert.equal(deliveries.length, 2);
 });
 
-test("headless owners share live Supervisor settings and Web catalog preferences by agent directory", {
-  skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:90000,
+test("headless owners configure Supervisor and review owner-scoped Events and Pending", {
+  skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:120000,
 }, async t => {
   register();
-  const { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+  const { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+  const { createAssistantMessageEventStream, InMemoryCredentialStore } = await import("@earendil-works/pi-ai");
   const { openSupervisorClient } = await import("pi-better-subagents/supervisor-client.mjs");
   const { installSupervisor } = await import("../extensions/supervisor/index.ts");
+  const { default: background } = await import("../../pi-better-background-tasks/src/index.ts");
+  const { observedProfile } = await import("../../pi-better-background-tasks/src/shared-runtime-profile.ts");
+  const { OUTCOME_ENTRY } = await import("../extensions/task-context/outcome-state.ts");
   const root = realpathSync(mkdtempSync(join(tmpdir(), "sv-")));
   const ownerDir = join(root, "owner"), otherDir = join(root, "other");
   for (const agentDir of [ownerDir, otherDir]) mkdirSync(agentDir);
@@ -284,7 +289,10 @@ test("headless owners share live Supervisor settings and Web catalog preferences
     baseUrl:"https://example.invalid", api:"openai-completions", apiKey:"fixture-token", models:[{id:"fixture-model"}],
   }}}));
   const oldDir = process.env.PI_CODING_AGENT_DIR;
+  const oldStall = process.env.PI_BETTER_STALL_MS;
   process.env.PI_CODING_AGENT_DIR = ownerDir;
+  process.env.PI_BETTER_STALL_MS = "1";
+  const releaseWait = join(root, "release-wait");
   const sessions = [], clients = [];
   let daemon;
   async function stopRuntime() {
@@ -301,10 +309,13 @@ test("headless owners share live Supervisor settings and Web catalog preferences
     }
   }
   t.after(async () => {
+    writeFileSync(releaseWait, "release");
     try { await stopRuntime(); }
     finally {
       if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = oldDir;
+      if (oldStall === undefined) delete process.env.PI_BETTER_STALL_MS;
+      else process.env.PI_BETTER_STALL_MS = oldStall;
       rmSync(serverDir, {recursive:true, force:true});
       rmSync(root, {recursive:true, force:true});
     }
@@ -319,20 +330,47 @@ test("headless owners share live Supervisor settings and Web catalog preferences
     });
     await Promise.race([once(daemon, "message"), once(daemon, "exit").then(([code, signal]) => { throw Error(`Supervisor daemon exited before ready (${code ?? signal})`); })]);
   }
-  async function headless(agentDir, sessionManager = SessionManager.inMemory(root)) {
+  let diagnosisCalls = 0, answerAdvice = true;
+  async function headless(agentDir, sessionManager = SessionManager.inMemory(root), withBackground = false) {
     const settingsManager = SettingsManager.inMemory({});
     let extension;
+    const cost = {input:0, output:0, cacheRead:0, cacheWrite:0};
+    const modelRuntime = await ModelRuntime.create({credentials:new InMemoryCredentialStore(), refreshOnCreate:false,
+      modelsPath:join(agentDir, "models.json"), modelsStorePath:join(agentDir, "models-store.json")});
+    modelRuntime.registerProvider("fixture-diagnosis", {api:"openai-completions", baseUrl:"https://example.invalid", apiKey:"fixture-token",
+      models:[{id:"fixture-model", name:"Fixture", input:["text"], reasoning:false, contextWindow:128000, maxTokens:1024, cost}],
+      streamSimple(model, context) {
+        if (JSON.stringify(context).includes("The owner repeated an identical read")) diagnosisCalls++;
+        const stream = createAssistantMessageEventStream();
+        const answer = answerAdvice ? {advice:"Inspect the build state.", evidence:["observation"], expected:"See a new stage.", steps:[]} : {advice:null};
+        const message = {role:"assistant", api:model.api, provider:model.provider, model:model.id, stopReason:"stop", timestamp:Date.now(),
+          content:[{type:"text", text:JSON.stringify(answer)}], usage:{...cost, totalTokens:0, cost:{...cost, total:0}}};
+        stream.push({type:"done", reason:"stop", message});
+        stream.end(message);
+        return stream;
+      },
+    });
     const resourceLoader = new DefaultResourceLoader({cwd:root, agentDir, settingsManager,
       noExtensions:true, noSkills:true, noContextFiles:true, noPromptTemplates:true, noThemes:true,
-      extensionFactories:[pi => { extension = pi; installSupervisor(pi, openSupervisorClient); }],
+      extensionFactories:[...(withBackground ? [background] : []), pi => { extension = pi; installSupervisor(pi, openSupervisorClient); }],
     });
     await resourceLoader.reload();
-    const {session} = await createAgentSession({cwd:root, agentDir, settingsManager, resourceLoader, sessionManager});
-    await session.bindExtensions({mode:"print"});
+    const {session} = await createAgentSession({cwd:root, agentDir, settingsManager, resourceLoader, sessionManager, modelRuntime});
+    await session.bindExtensions({mode:"print", onError:error => { throw Error(error.stack ?? error.error); }});
     sessions.push(session);
     const ctx = session.extensionRunner.createContext();
     assert.equal(ctx.hasUI, false);
     return {
+      async tool(name, input) {
+        const tool = session.extensionRunner.getToolDefinition(name);
+        assert.ok(tool, name);
+        const result = await tool.execute(`${name}-test`, input, undefined, undefined, ctx);
+        await this.result(name, input, result);
+        return result;
+      },
+      result(toolName, input, result) {
+        return session.extensionRunner.emitToolResult({type:"tool_result", toolName, toolCallId:`${toolName}-test`, input, isError:false, ...result});
+      },
       async review() {
         const tool = session.extensionRunner.getToolDefinition("supervisor_review");
         return (await tool.execute("inspect", {scenario:"scope-review"}, undefined, undefined, ctx)).content[0].text;
@@ -347,13 +385,25 @@ test("headless owners share live Supervisor settings and Web catalog preferences
 
   await startRuntime();
   const manager = SessionManager.create(root, ownerDir);
+  const seed = { input:0, output:0, cacheRead:0, cacheWrite:0 };
+  manager.appendMessage({role:"assistant", api:"openai-completions", provider:"fixture-diagnosis", model:"fixture-model", stopReason:"stop", timestamp:Date.now(),
+    content:[{type:"text", text:"Prepared fixture."}], usage:{...seed, totalTokens:0, cost:{...seed,total:0}}});
+  manager.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Check the build", status:"active"}});
   manager.appendCustomEntry("fixture-branch", {});
   const sessionFile = manager.getSessionFile();
   assert.ok(sessionFile);
-  const owner = await headless(ownerDir, manager);
+  const owner = await headless(ownerDir, manager, true);
   const peer = await headless(ownerDir);
   const ownerClient = await owner.connect(), peerClient = await peer.connect();
   const web = await consoleServer(t, ownerDir), other = await consoleServer(t, otherDir);
+  const api = async (op, fields = {}) => {
+    const origin = new URL(web.url).origin;
+    const response = await fetch(new URL("/api", origin), {method:"POST", headers:{origin, authorization:`Bearer ${web.token}`, "content-type":"application/json"},
+      body:JSON.stringify({action:"supervisor_reviews", op, ...fields})});
+    const body = await response.json();
+    assert.ok(response.ok, body.error);
+    return body.result;
+  };
   const browser = consoleBrowser(t, "s");
   const open = (web, path) => browser("open", new URL(path + "#" + web.token, web.url).href);
   const checked = selector => browser("is", "checked", selector);
@@ -378,6 +428,38 @@ test("headless owners share live Supervisor settings and Web catalog preferences
   await enabled(true);
   assert.match(await owner.review(), /No completed review/);
   assert.match(await peer.review(), /No completed review/);
+
+  assert.equal((await observedProfile(ownerDir)?.start())?.managed.status, "available");
+  const task = await owner.tool("bg_task_spawn", {shell:false, callback:false, timeout_seconds:45,
+    argv:[process.execPath, "-e", `const t=setInterval(()=>{if(require('node:fs').existsSync(${JSON.stringify(releaseWait)}))clearInterval(t)},50)`]});
+  assert.ok(task.details?.id, JSON.stringify(task));
+  const waitResult = await owner.tool("wait_for_operations", {task_ids:[task.details.id], continuation_note:"Inspect the completed build."});
+  assert.equal(waitResult.details?.phase, "waiting", JSON.stringify(waitResult));
+  assert.equal(waitResult.details.ownerKind, "parent-session", JSON.stringify(waitResult.details));
+  const scope = {workspace:root, sessionId:manager.getSessionId()};
+  let observed;
+  for (let i = 0; i < 30; i++) {
+    observed = await api("events", scope);
+    if (observed.events.length) break;
+    await delay(100);
+  }
+  assert.equal(observed.events[0]?.gate.result, "skip", JSON.stringify(observed));
+  const steering = session => session.getEntries().filter(entry => entry.customType === "pi-better-harness:supervisor-delivery");
+  await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
+  await browser("wait", "--text", "Rule Skip").catch(async error => {
+    t.diagnostic(await browser("snapshot"));
+    t.diagnostic(await browser("errors"));
+    throw error;
+  });
+  await browser("click", ".supervisor-event-heading");
+  await browser("wait", "--text", "A registered wait accounts for the lack of progress.");
+  assert.equal(diagnosisCalls, 0);
+  assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
+  await browser("find", "role", "button", "click", "--name", "Report missed trigger", "--exact");
+  await browser("wait", "--text", "Missed trigger recorded.");
+  writeFileSync(releaseWait, "release");
+  await browser("find", "role", "link", "click", "--name", "Supervisor Settings", "--exact");
+  await enabled(true);
 
   const admission = await ownerClient.review("scope-review", "begin");
   assert.ok(admission.token);
@@ -405,6 +487,46 @@ test("headless owners share live Supervisor settings and Web catalog preferences
   const override = await peerClient.role();
   assert.equal(override.model, "fixture-diagnosis/fixture-model");
   assert.equal(override.effort, "low");
+
+  const read = path => owner.result("read", {path}, {content:[{type:"text", text:"Same bounded fixture"}]});
+  const matchReads = async path => {
+    await read(path);
+    await delay(5); // Cross the production detector's positive minimum interval.
+    await read(path);
+    await read(path);
+  };
+  await matchReads("build-state");
+  await read("build-state");
+  await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
+  await browser("wait", "--text", "Rule Review");
+  await browser("click", ".supervisor-rows > li:first-child .supervisor-event-heading");
+  await browser("wait", "--text", "Draft ready");
+  assert.equal(diagnosisCalls, 1);
+  await browser("click", '.rail a[href="/supervisor/pending"]');
+  await browser("wait", "--text", "Send steering · Repeated-read stall");
+  await browser("find", "role", "link", "click", "--name", "Send steering · Repeated-read stall", "--exact");
+  await browser("wait", "--text", "Inspect the build state.");
+  assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
+  await browser("find", "role", "button", "click", "--name", "Edit & send", "--exact");
+  const approved = "Check the current build stage.\nKeep the original scope.";
+  await browser("fill", ".supervisor-confirmation textarea", approved);
+  await browser("find", "role", "button", "click", "--name", "Send to session", "--exact");
+  await browser("wait", "--text", "Confirmation recorded.");
+  const draftId = (await api("events", {...scope, trigger:"repeated-read", result:"review"})).events[0].reviewId;
+  for (let i = 0; i < 30 && !(await api("open", {id:draftId})).receipt; i++) await delay(100);
+  await browser("find", "role", "button", "click", "--name", "Refresh", "--exact");
+  await browser("wait", "--text", "Recipient receipt");
+  assert.deepEqual(steering(SessionManager.open(sessionFile)).map(entry => entry.content), [approved]);
+
+  answerAdvice = false;
+  await matchReads("logs");
+  await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
+  await browser("wait", ".supervisor-rows > li:first-child .supervisor-event-heading");
+  await browser("click", ".supervisor-rows > li:first-child .supervisor-event-heading");
+  await browser("wait", "--text", "No advice");
+  assert.deepEqual(steering(SessionManager.open(sessionFile)).map(entry => entry.content), [approved]);
+  await browser("find", "role", "link", "click", "--name", "Supervisor Settings", "--exact");
+  await browser("wait", "--text", "Available in the personal model registry");
   await browser("select", 'select[name="effort"]', "inherit");
   await catalogClick("Save personal defaults", effective("effort", "Inherited · unset in catalog"));
   assert.equal((await peerClient.role()).effort, null);

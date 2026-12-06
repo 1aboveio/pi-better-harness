@@ -21,6 +21,7 @@ import { repairFailedResume } from "./recovery.domain.mjs";
 import { recordAssignmentOutcome, getAssignmentOutcome, inspectAssignmentOutcome, consumeAssignmentOutcome, registerAssignment, receiptAssignmentOutcome } from "./assignment-outcomes.domain.mjs";
 import { describeOwnerDiff, normalizeOwner, requireCounter, requireId, requirePath, } from "./validate.domain.mjs";
 import { ensureSchema } from "./schema.domain.mjs";
+import { SupervisorEvents } from "./supervisor-events.domain.mjs";
 import { ensureAssignmentChanges } from "./assignment-changes.domain.mjs";
 import { createContext, openDatabase, run } from "./sqlite.domain.mjs";
 import { getOperation as readOperationRecord, listAssignmentCleanupOperations as readAssignmentCleanupOperations, listOperations as readOperationRecords, listRunningSupervisedBy as readRunningSupervisedBy, releaseSupervision as writeSupervisionRelease, recordSupervision as writeSupervision, recordTerminalOutcome as writeTerminalOutcome, registerOperation as writeOperation, } from "./operations.domain.mjs";
@@ -57,6 +58,7 @@ export function openStore(options) {
         expireWaits() { alive(); return expireWaits(ctx); },
         subagentLaunchJournal() { alive(); return new SubagentLaunchJournal(ctx, alive); },
         supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive); },
+        supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },
         resultScopeManaged(scope) { alive(); return resultScopeManaged(ctx, scope); },
         handoffResultScope(input) { alive(); return handoffResultScope(ctx, input); },
         resultSupervision(id) { alive(); return resultSupervision(ctx, id); },

@@ -5,6 +5,7 @@ import { DaemonClient } from "pi-better-server/src/client.ts";
 import { socketPathFor } from "pi-better-server/src/runtime/socket.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SUPERVISOR_RECIPIENT_PAGE_SIZE, withSupervisorRecipientWriter } from "pi-better-server/src/runtime/supervisor-recipient.ts";
 import type { SupervisorReviewDelivery } from "../../../operation-coordinator/src/supervisor-reviews.ts";
+import type { SupervisorEvent } from "../../../operation-coordinator/src/supervisor-events.ts";
 import { prepareCatalogHostGrant } from "pi-better-subagents/catalog-host-admission.ts";
 import { reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
 import { readGoalPreferences } from "pi-better-goal/src/preferences.ts";
@@ -17,7 +18,10 @@ type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery };
 type Attachment = { client: DaemonClient; agentDir: string; writerId: string };
 const scenario = "delivery-drift";
 
-export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: RuntimeOwner) {
+export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: RuntimeOwner, events?: {
+  verify(ctx: ExtensionContext, id: string): boolean;
+  requested(ctx: ExtensionContext, events: SupervisorEvent[]): Promise<void>;
+}) {
   let ctx: ExtensionContext | undefined;
   let connection: Attachment | undefined;
   let opening: AbortController | undefined;
@@ -31,6 +35,36 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   let deferred = false;
   let boundaryGeneration = 0;
   const wakes = new Set<string>();
+  const waiting = new Set<(value?: Attachment) => void>();
+  let eventWake = false;
+  let readingEvents = false;
+  const available = () => !!(scenarioRevision(scenario) || events && scenarioRevision("stall-diagnosis"));
+
+  async function eventRequest(action: string, fields: Record<string, unknown>) {
+    if (!ctx || !available()) throw new Error("Supervisor observation coverage unavailable");
+    const attached = connection ?? await new Promise<Attachment | undefined>(resolve => {
+      if (waiting.size >= 16) return resolve(undefined);
+      const finish = (value?: Attachment) => { clearTimeout(timer); waiting.delete(finish); resolve(value); };
+      const timer = setTimeout(finish, 5000);
+      waiting.add(finish);
+      schedule();
+    });
+    if (!attached || attached !== connection) throw new Error("Supervisor owner disconnected");
+    const timer = setTimeout(() => attached.client.close(), 5000);
+    try { return (await attached.client.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action, ...fields })).data; }
+    finally { clearTimeout(timer); }
+  }
+
+  async function readRequests(active: ExtensionContext) {
+    if (!events || !scenarioRevision("stall-diagnosis")) return;
+    readingEvents = true;
+    eventWake = false;
+    try {
+      const result = await eventRequest("event-requests", {});
+      if (ctx === active) await events.requested(active, result.events);
+    } catch { /* Requests remain in SQLite for reattachment. */ }
+    finally { readingEvents = false; if (eventWake) schedule(); }
+  }
 
   function runtimeChanged() {
     clearTimeout(retry);
@@ -47,15 +81,17 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       scheduled = false;
       const active = ctx;
       if (!active) return;
-      if (!scenarioRevision(scenario)) { connection?.client.close(); return; }
-      if (!active.isIdle()) return;
-      if (!connection) void attach(active);
-      else if (full || wakes.size) void drain(active, connection);
+      if (!available()) { connection?.client.close(); return; }
+      if (!connection && (active.isIdle() || events && scenarioRevision("stall-diagnosis"))) void attach(active);
+      else if (connection && active.isIdle()) {
+        if (eventWake && !readingEvents) void readRequests(active);
+        if (full || wakes.size) void drain(active, connection);
+      }
     });
   }
 
   function reconnect(active: ExtensionContext) {
-    if (ctx !== active || retry || reconnects >= 7 || !scenarioRevision(scenario)) return;
+    if (ctx !== active || retry || reconnects >= 7 || !available()) return;
     const delay = 250 * 2 ** reconnects++;
     retry = setTimeout(() => { retry = undefined; schedule(); }, delay);
     retry.unref();
@@ -71,7 +107,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     let grant: ReturnType<typeof prepareCatalogHostGrant> | undefined;
     let serverDir: string | undefined;
     const observeRestart = () => {
-      if (serverDir && ctx === active && scenarioRevision(scenario)) {
+      if (serverDir && ctx === active && available()) {
         stopRuntimeWatch ??= observeNames(serverDir, ["pi-server.sock", "daemon-owner"], runtimeChanged);
       }
     };
@@ -101,17 +137,26 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         grant = prepareCatalogHostGrant(agentDir, instanceId, active);
         await attached.call({ type: "runtime_bind_catalog_host", authority: grant.authority });
         attached.onEvent(({ event }) => {
-          const wake = event as { type?: string; reviewId?: string } | undefined;
+          const wake = event as { type?: string; reviewId?: string; eventId?: string; nonce?: string } | undefined;
+          if (wake?.type === "runtime_supervisor_event_ready") { eventWake = true; schedule(); return; }
+          if (wake?.type === "runtime_supervisor_event_verify" && wake.eventId && wake.nonce && events && ctx === active) {
+            let fresh = false;
+            try { fresh = events.verify(active, wake.eventId); } catch { /* The original scope is unavailable. */ }
+            void attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "verify-event", nonce: wake.nonce, fresh }).catch(() => {});
+            return;
+          }
           if (wake?.type !== SUPERVISOR_RECIPIENT_EVENT || typeof wake.reviewId !== "string") return;
           if (wakes.size < 64) wakes.add(wake.reviewId);
           else full = true;
           schedule();
         });
-        const { data } = await attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "attach", authority: grant.authority, writerFence: true });
+        const { data } = await attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "attach", authority: grant.authority, writerFence: true, events: !!events });
         if (data?.status !== "attached" || typeof data.writerId !== "string") throw new Error("Missing Supervisor recipient writer fence");
         signal.throwIfAborted();
         if (ctx !== active) throw new Error("Pi recipient session changed");
         connection = { client: attached, agentDir, writerId: data.writerId };
+        for (const finish of waiting) finish(connection);
+        eventWake = !!events;
         stopRuntimeWatch?.();
         stopRuntimeWatch = undefined;
         full = true;
@@ -135,17 +180,18 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       try { return (await client.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action, ...fields })).data; }
       finally { clearTimeout(timeout); }
     };
-    const process = async ({ scenario, delivery }: Dispatch) => {
+    const process = async ({ scenario, delivery, eventId }: Dispatch & { eventId?: string }) => {
       const { id: reviewId, deliveryId, owner, outcomeRevision, approvedText, attempts } = delivery;
       if (!owner.branchId || !current()) return;
       const revision = scenarioRevision(scenario);
       const generation = boundaryGeneration;
       const binding = { reviewId, deliveryId };
+      const stallFresh = () => scenario !== "stall-diagnosis" || !!eventId && events?.verify(active, eventId) === true;
       let claimId: string | undefined;
       const result = await reconcileSupervisorDelivery(pi, {
         currentContext: current,
         allowsNoTurnAppend: () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario) === revision &&
-          !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId),
+          stallFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId),
         async claimPending() {
           if (!idle()) return false;
           const reply = await request("claim", binding);
@@ -173,7 +219,8 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         await request("receipt", { ...binding, entryId: result.entryId, deliveredAt: result.deliveredAt });
       }
       if (result.status === "pending" && current()) {
-        const status = !claimId && result.reason === "scope-changed" ? (await request("check", binding)).status : undefined;
+        const status = !claimId && (result.reason === "scope-changed" || !stallFresh() || !revision && scenario === "stall-diagnosis")
+          ? (await request("check", binding)).status : undefined;
         if (!claimId && status !== "stale" && current()) defer(generation);
       }
     };
@@ -239,8 +286,9 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     stopRuntimeWatch = undefined;
     full = deferred = false;
     wakes.clear();
+    for (const finish of waiting) finish();
   });
-  return start;
+  return Object.assign(start, { eventRequest });
 }
 
 const directoryWatches = new Map<string, { handle: FSWatcher; byName: Map<string, Set<() => void>> }>();

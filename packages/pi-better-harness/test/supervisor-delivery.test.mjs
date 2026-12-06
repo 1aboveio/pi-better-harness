@@ -19,7 +19,7 @@ import { startPromptWeb } from "../lib/prompt-web.mjs";
 import { CatalogAdmission } from "../../pi-better-server/src/runtime/catalog-admission.ts";
 import { prepareCatalogHostGrant } from "../../pi-better-subagents/catalog-host-admission.ts";
 import { socketPathFor } from "../../pi-better-server/src/runtime/socket.ts";
-import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SupervisorRecipientRuntime } from "../../pi-better-server/src/runtime/supervisor-recipient.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime } from "../../pi-better-server/src/runtime/supervisor-recipient.ts";
 
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const outcome = (manager, status = "active") => manager.appendCustomEntry(OUTCOME_ENTRY, {
@@ -104,9 +104,9 @@ for (const [mode, boundary] of [["tui", "busy"], ["rpc", "settled"]]) {
             replaceRuntime();
             return;
           }
-          const data = await connectionRuntime.handle(socket, command, reviewId => {
+          const data = await connectionRuntime.handle(socket, command, event => {
             woken.push(sessionId);
-            send({ type: "event", event: { type: SUPERVISOR_RECIPIENT_EVENT, reviewId } });
+            send({ type: "event", event });
           });
           if (command.action === "claim" && data.status === "claimed") {
             heldClaim.durable.resolve(data);
