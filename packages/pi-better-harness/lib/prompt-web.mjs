@@ -37,7 +37,7 @@ async function listen(dispatch, ui = false, agentDir) {
       "/markdown.mjs":[import.meta.resolve("marked"),"text/javascript"],
       "/prompt-report.mjs": ["prompt-report.mjs", "text/javascript"], "/manager.css": ["prompt.css", "text/css"] };
     const pathname = req.url.split("?")[0];
-    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|supervisor|catalog|skills|tools|mcp)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
+    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|supervisor(?:\/settings)?|catalog|skills|tools|mcp)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
     if (ui && req.method === "GET" && page && Array.isArray(page)) {
       const [file, type] = page;
       try {
@@ -99,6 +99,10 @@ export async function startPromptWeb(dir, catalogContext, promptConnection) {
   const inventory = hostInventories(dir);
   const authenticate = mcpAuthenticator(dir);
   return listen(async args => {
+    if (args.action === "supervisor_settings" || args.action === "supervisor_catalog") {
+      const { supervisorSettingsAction } = await import("./console-supervisor-settings.mjs");
+      return supervisorSettingsAction(dir, args);
+    }
     if (args.action === "mcp_authenticate") return authenticate(args.server);
     if (args.action === "save_personal_defaults" || (args.action === "host_inventory" && args.inventory === "catalog")) {
       const ctx = catalogContext?.();

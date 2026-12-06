@@ -35,8 +35,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
     const recoveryWindowMs = 10 * 60_000;
     const interruptedStatuses = ['failed', 'timed_out', 'lost'];
     const settingRevision = () => draining() ? undefined : ci.ciObservationRevision({ agentDir: () => root });
-    const recoveryEnabled = () => settingRevision() !== undefined;
-    const recovery = new CiRecovery(recoveryEnabled, {
+    const recovery = new CiRecovery(settingRevision, {
         async read(run, signal, evidence, policy) {
             if (!evidence.policy) return;
             const fresh = sandbox.planFor(policy);
@@ -285,9 +284,9 @@ export async function createBackgroundTools(root: string, instance: string, drai
                 };
                 if (record.tool === ci.supervisorConsultTool) {
                     const reply = (status: string, text: string) => ({ content: [{ type: 'text', text }], details: { status } });
-                    if (!recoveryEnabled()) {
+                    if (!settingRevision()) {
                         invalidateRecovery();
-                        return reply('disabled', 'CI observation recovery is disabled or the daemon is draining. Check Supervisor mode and /harness-settings → Supervisor scenarios → CI observation recovery.');
+                        return reply('disabled', 'CI observation recovery is disabled or the daemon is draining. In the Web Console sidebar, open Supervisor Settings and check Supervisor mode and CI observation recovery.');
                     }
                     const evidence = typeof record.params?.id === 'string' && ciEvidence(record.params.id);
                     if (!evidence || !recoveryInput) return reply('outside-scope', 'No supported watcher belongs to this active Outcome and branch.');
@@ -427,7 +426,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                             if (!evidence || !candidate.direct && !evidence.callback) { recoveryCandidates.delete(index); continue; }
                             if (liveRuns.has(`${evidence.run.repo}:${evidence.run.runId}:${evidence.run.attempt}`)) continue;
                             let check;
-                            try { check = recovery.inspect(evidence, { ...recoveryInput, authorization: authority.backgroundDigest([recoveryInput.authorization, supervisorRevision]) }); }
+                            try { check = recovery.inspect(evidence, { ...recoveryInput, settingRevision: supervisorRevision, authorization: authority.backgroundDigest([recoveryInput.authorization, supervisorRevision]) }); }
                             catch { continue; /* Do not replace unreadable intervention history. */ }
                             if (check.status !== 'ready') {
                                 if (check.status === 'checking') retryAfterMs = Math.min(retryAfterMs ?? 1000, 1000);

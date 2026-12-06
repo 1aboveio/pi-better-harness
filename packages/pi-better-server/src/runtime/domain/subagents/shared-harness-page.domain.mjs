@@ -23,7 +23,6 @@ const groups = [
     ["Background", "Results", [CALLBACK_SETTING_ID]],
     ["Display", "Work panels", ["setting:navigator-sticky", "setting:outcome-todo-display"]],
     ["Display", "Transcript", ["setting:tool-output", "action:Tool output"]],
-    ["Supervision", "Scenarios", ["setting:supervisor-mode", "supervisor:scenarios"]],
     ["Supervision", "Recovery", ["action:Recovery commitments"]],
     ["OpenAI Optimization", "Context", ["setting:native-compaction"]],
     ["Prompts", "Session recap", ["setting:session-recap", "link:recap-prompt", "action:Recap prompt"]],

@@ -256,7 +256,7 @@ The navigation stays in place while the selection scrolls. Esc returns from a pa
 | Sandbox | Sandbox activation, permissions, protected paths and diagnostics |
 | Background | Current activity, wait reviews and completion delivery |
 | Display | Pinned panels and tool output |
-| Supervision | Supervisor mode, scenarios and recovery commitments |
+| Supervision | Recovery commitments |
 | OpenAI Optimization | Responses compaction |
 | Prompts | Recaps, prompt editor and prompt experiments |
 | Remote | Connect to a host, pull a session or move it to a host |
@@ -539,7 +539,9 @@ pi -e ./packages/pi-better-harness/extensions/settings/index.ts
 
 ### Agent Supervisor
 
-In `/harness-settings`, use **Supervisor scenarios** to choose which scenarios to run. **Supervisor mode** turns that selection on or off. You can edit the selection while the mode is off. First use starts with an empty selection. Settings apply to sessions sharing the Pi agent directory. Turning the mode off preserves the selection and lets existing tasks continue.
+Open **Supervisor Settings** in the Web Console sidebar (`pi-better-harness web`). First use starts Off with an empty selection. You can select scenarios while Supervisor is off. Settings apply live to sessions sharing the Pi agent directory, including headless sessions. Turning the mode off preserves the selection and invalidates in-flight diagnosis.
+
+The page shows availability and the personal Catalog values for the `role.supervisor` model, reasoning effort and instructions. Save an override, choose **Inherit** for an individual model or effort, or restore the bundled defaults. Project and saved session overrides can affect the preferences used for a specific owner. Goal wake admission and watcher evidence are checked for the actual owner and operation when they are needed.
 
 | Scenario | What the owner receives |
 | --- | --- |
@@ -549,6 +551,7 @@ In `/harness-settings`, use **Supervisor scenarios** to choose which scenarios t
 | Shared daemon fault diagnosis | A shared read-plane diagnosis with an owner-specific verification step when a runtime read fails and the daemon confirms degraded or rebuilding inventory. |
 | Consolidate authorization requests | Owners in a trusted workspace can use `supervisor_request_decision` for the same proposal. The dialog shows the reference, operation, host, resource, side effect, workspace and validity period. Execution still needs the permissions normally required by the tool. |
 | Follow up on recovery commitments | Use `supervisor_followup` to record the action, expected verification and actual tool results. Read progress with `/harness-settings supervisor-followup`. Request one reminder with `/harness-settings supervisor-followup remind <id> <minutes>`. |
+| Review repeated merge-queue failures | Review drafts from qualifying `watch_delivery` evidence appear in **Supervisor** in the Web Console. |
 
 ## When To Use
 

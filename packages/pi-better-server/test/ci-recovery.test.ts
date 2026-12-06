@@ -13,7 +13,13 @@ import { acquireMutationStore } from '../src/runtime/mutation-store.ts';
 import { CiRecovery, diagnoseCiRecovery, type RecoveryDependencies } from '../src/runtime/ci-recovery.ts';
 import { CatalogSources } from '../src/runtime/catalog-sources.ts';
 
-test('original CI owner recovers the same run across disable, consultation and a lost receipt', { timeout: 15_000 }, async t => {
+function holdDiagnosis() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+}
+
+for (const trigger of ['poll', 'consult'] as const) test(`CI ${trigger} requires a fresh diagnosis after the Web Off/On cycle`, { timeout: 15_000 }, async t => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'bg-ci-recovery-')));
     const env = { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PATH: process.env.PATH };
     process.env.PI_CODING_AGENT_DIR = root;
@@ -22,13 +28,15 @@ test('original CI owner recovers the same run across disable, consultation and a
     writeFileSync(stage, 'Build');
     writeFileSync(calls, 'dispatch #123\n');
     writeFileSync(join(root, 'gh'), `#!/usr/bin/env node
-const fs = require('node:fs');
+;(async () => {
+const fs = await import('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(calls)}, args.join(' ') + '\\n');
 if (args[0] !== 'run' || args[2] !== '123') process.exit(90);
 if (args[1] === 'watch') process.exit(1);
 if (args[1] !== 'view' || args[3] !== '--repo' || args[4] !== 'github.com/example/project') process.exit(91);
 console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress', jobs: [{ name: 'CI', status: 'in_progress', steps: [{ name: fs.readFileSync(${JSON.stringify(stage)}, 'utf8'), status: 'in_progress' }] }] }));
+})().catch(error => { console.error(error); process.exitCode = 1; });
 `, { mode: 0o700 });
     const admission = join(root, 'background-tool-admission');
     mkdirSync(admission, { mode: 0o700 });
@@ -50,15 +58,14 @@ console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress',
             assert.equal(context.tools, undefined);
             const evidence = JSON.parse(context.messages[0].content[0].text);
             assert.deepEqual(evidence.outcome, outcome);
-            assert.deepEqual(evidence.stage.steps, ['CI / Build']);
-            return { stopReason: 'stop', content: [{ type: 'text', text: 'RESUME_OBSERVATION' }] };
+            assert.deepEqual(evidence.stage.steps, [diagnoses === 1 ? 'CI / Build' : 'CI / Test']);
+            const answer = diagnoses === 1 && trigger === 'consult' ? 'NO_ACTION' : 'RESUME_OBSERVATION';
+            return { stopReason: 'stop', content: [{ type: 'text', text: answer }] };
         },
     };
     let recordedInput: Parameters<RecoveryDependencies['diagnose']>[0] | undefined;
-    let releaseDiagnosis!: () => void;
-    let diagnosisStarted!: () => void;
-    const started = new Promise<void>(resolve => { diagnosisStarted = resolve; });
-    const complete = new Promise<void>(resolve => { releaseDiagnosis = resolve; });
+    const first = holdDiagnosis();
+    const second = holdDiagnosis();
     let diagnoses = 0;
     let host: Awaited<ReturnType<typeof createBackgroundTools>> | undefined;
     let agedOut = false, historyReads = 0;
@@ -80,8 +87,7 @@ console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress',
             diagnoses++;
             recordedInput = input;
             const answer = await diagnoseCiRecovery(model as any, catalog.load({ cwd: root, userRoot: root, projectTrusted: true }), input, signal);
-            diagnosisStarted();
-            await complete;
+            await (diagnoses === 1 ? first : second).promise;
             return answer;
         },
     });
@@ -106,33 +112,39 @@ console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress',
     }
     const poll = () => request('__background_poll');
     const recoveryFrom = (result: any) => result.deliveries.find((item: any) => item.notification.event?.customType === 'background-ci-observation-recovery');
-    const setting = (enabled: boolean, scenarios: string[]) => writeFileSync(join(root, 'settings.json'), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled, scenarios } } }));
+    const webSettingsModule = '../../pi-better-harness/lib/console-supervisor-settings.mjs';
+    const { supervisorSettingsAction } = await import(webSettingsModule);
+    const settings = (change: object) => supervisorSettingsAction(root, { action: 'supervisor_settings', ...change });
+    const enable = (enabled: boolean) => settings({ op: 'enabled', enabled });
     try {
         host = await create();
-        const { details: { id } } = await request('bg_task_spawn', { shell: false, argv: ['gh', 'run', 'watch', '123', '--repo', 'example/project'] });
-        assert.equal((await request('supervisor_consult', { id })).details.status, 'disabled');
+        const { details: { id } } = await request('bg_task_spawn', { shell: false, callback: trigger === 'poll', argv: ['gh', 'run', 'watch', '123', '--repo', 'example/project'] });
+        const disabled = await request('supervisor_consult', { id });
+        assert.equal(disabled.details.status, 'disabled');
+        assert.match(disabled.content[0].text, /Web Console sidebar, open Supervisor Settings/);
         await until(poll, result => result.tasks.some((task: any) => task.id === id && task.terminal));
-        setting(true, []);
+        await enable(true);
         assert.equal((await request('supervisor_consult', { id })).details.status, 'disabled');
         assert.equal(diagnoses, 0);
-        setting(true, ['ci-observation']);
-        await poll();
-        await started;
+        await settings({ op: 'scenario', id: 'ci-observation', selected: true });
+        if (trigger === 'consult') assert.equal((await request('supervisor_consult', { id })).details.status, 'queued');
+        await until(poll, () => diagnoses === 1);
         assert.deepEqual(recordedInput?.run, { repo: 'example/project', runId: '123', attempt: 1, outcomeId: 'outcome-1' });
         assert.equal((await request('supervisor_consult', { id }, { owner: { ...owner, sessionId: 'other' } })).details.status, 'outside-scope');
         assert.equal((await request('supervisor_consult', { id }, { branchIds: ['outcome-1', 'other-branch'] })).details.status, 'outside-scope');
-        assert.equal((await request('supervisor_consult', { id })).details.status, 'queued');
-        setting(false, ['ci-observation']);
-        // The result finishes while disabled; it does not authorize notification.
-        releaseDiagnosis();
-        await delay(30);
-        assert.equal(recoveryFrom(await poll()), undefined);
+        await enable(false);
+        await enable(true);
         writeFileSync(stage, 'Test');
-        setting(true, ['ci-observation']);
+        first.resolve();
+        if (trigger === 'consult') assert.equal((await request('supervisor_consult', { id })).details.status, 'queued');
+        await until(poll, result => {
+            assert.equal(recoveryFrom(result), undefined, 'a pre-switch diagnosis cannot authorize a handoff');
+            return diagnoses === 2;
+        });
+        second.resolve();
         const handoff = recoveryFrom(await until(poll, result => !!recoveryFrom(result)));
         assert.match(handoff.notification.event.content, /CI \/ Test/);
-        assert.equal(diagnoses, 1);
-        assert.deepEqual(requested, ['openai/gpt-6.1-sol']);
+        assert.deepEqual(requested, ['openai/gpt-6.1-sol', 'openai/gpt-6.1-sol']);
         const ownerRead = handoff.notification.event.content.match(/`gh ([^`]+)`/)?.[1];
         assert.ok(ownerRead);
         assert.equal(JSON.parse(execFileSync('gh', ownerRead.split(' '), { encoding: 'utf8' })).jobs[0].steps[0].name, 'Test');
@@ -141,19 +153,24 @@ console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress',
         agedOut = true;
         historyReads = 0;
         host = await create();
+        if (trigger === 'consult') assert.equal((await request('supervisor_consult', { id })).details.status, 'queued');
         const replay = recoveryFrom(await until(poll, result => !!recoveryFrom(result)));
-        assert.equal(historyReads, 1);
+        assert.equal(historyReads, trigger === 'poll' ? 1 : 0);
         assert.equal(replay.receiptId, handoff.receiptId);
-        assert.equal(diagnoses, 1);
+        assert.equal(diagnoses, 2);
         assert.deepEqual(await request('__background_receipt', { token: replay.token, delivered: true }), { receipted: true });
+        await enable(false);
+        await enable(true);
+        if (trigger === 'consult') assert.equal((await request('supervisor_consult', { id })).details.status, 'queued');
         assert.equal(recoveryFrom(await poll()), undefined);
+        assert.equal(diagnoses, 2);
         const commands = readFileSync(calls, 'utf8').trim().split('\n');
         assert.equal(commands.filter(line => line.startsWith('dispatch')).length, 1);
         assert.equal(commands.filter(line => line.startsWith('run watch')).length, 1);
         assert.ok(commands.slice(1).every(line => /^run (watch|view) 123 /.test(line)));
         t.diagnostic('The original owner read Test on run 123, attempt 1; fixture recorded one dispatch and one original watcher.');
     } finally {
-        releaseDiagnosis();
+        first.resolve(); second.resolve();
         await host?.close();
         supervision.close(); store.release(); ports.delete(root);
         for (const [name, value] of Object.entries(env)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
@@ -164,7 +181,7 @@ console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress',
 test('diagnosis timeout stays terminal across repeated observations and host replacement', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ci-diagnosis-timeout-'));
     const outcome = { id: 'outcome', objective: 'Verify CI', doneWhen: [], boundaries: [] };
-    const input = { outcome, authorization: 'current', policy: undefined, projectTrusted: false };
+    const input = { outcome, authorization: 'current', settingRevision: 'enabled', policy: undefined, projectTrusted: false };
     const evidence = {
         run: { repo: 'example/project', runId: '123', attempt: 1 },
         inspection: { taskDir: dir, status: 'lost', terminal: true },
@@ -178,7 +195,7 @@ test('diagnosis timeout stays terminal across repeated observations and host rep
             return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
         },
     };
-    const makeRecovery = () => new CiRecovery(() => true, deps, writeFileSync, 10);
+    const makeRecovery = () => new CiRecovery(() => 'enabled', deps, writeFileSync, 10);
     const first = makeRecovery();
     const replacement = makeRecovery();
     try {

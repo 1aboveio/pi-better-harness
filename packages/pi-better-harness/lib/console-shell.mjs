@@ -3,6 +3,7 @@ import { mountLocalSessions } from "/local-session-ui.mjs";
 const sections = [
   ["server", "Server", "server"], ["sessions", "Sessions", "panels-top-left"],
   ["supervisor", "Supervisor", "bell"],
+  ["supervisor/settings", "Supervisor Settings", "sliders-horizontal"],
   ["prompts/edit", "Prompts", "sliders-horizontal"], ["catalog", "Agent Catalog", "layout-grid"],
   ["mcp", "MCP", "network"], ["skills", "Skills", "list"], ["tools", "Tools", "square-terminal"]
 ];
@@ -30,7 +31,7 @@ export function mountShell(sessionList, observeSession) {
     a.href = "/" + path;
     a.append(icon(glyph), label);
     if (path === "supervisor") a.append(pending);
-    if (section === path.split("/")[0]) {
+    if (path.startsWith("supervisor") ? location.pathname === a.pathname : section === path.split("/")[0]) {
       a.setAttribute("aria-current", "page");
       document.querySelector(".crumb strong").textContent = label;
       document.title = label + " · Pi Better Harness";

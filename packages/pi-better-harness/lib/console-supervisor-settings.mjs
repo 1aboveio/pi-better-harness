@@ -1,0 +1,67 @@
+import { accessSync, constants, statSync } from "node:fs";
+import { delimiter, join } from "node:path";
+import { register } from "tsx/esm/api";
+import { consoleDaemon } from "./console-daemon.mjs";
+
+register();
+const { readSupervisorSettings, setSupervisorEnabled, setSupervisorScenario, supervisorScenarios } = await import("../extensions/settings/supervisor.ts");
+const { resolveDeliveryWatcher } = await import("pi-better-background-tasks/src/delivery-observer.ts");
+
+function gitHubCliAvailable() {
+  return (process.env.PATH ?? "").split(delimiter).filter(Boolean).some(dir => {
+    const path = join(dir, process.platform === "win32" ? "gh.exe" : "gh");
+    try { accessSync(path, constants.X_OK); return statSync(path).isFile(); }
+    catch { return false; }
+  });
+}
+
+function readCapabilities(dir, runtime, catalog) {
+  let watcher;
+  try { watcher = resolveDeliveryWatcher(dir); }
+  catch { /* Discovery is passive. A missing watcher cannot provide queue evidence. */ }
+  const managed = runtime.status === "Running";
+  const gh = gitHubCliAvailable();
+  const model = catalog?.modelAvailable === true;
+  const capabilities = {
+    "Managed runtime": managed ? "Connected" : runtime.reason ?? runtime.status,
+    "Diagnostic model": model ? "Available in the personal model registry" : "Unavailable in the personal model registry",
+    "Classifier": "Unavailable · Rule checks only",
+    "GitHub CI watcher": gh ? "GitHub CLI installed · eligible CI run required" : "GitHub CLI unavailable",
+    "Mergify delivery watcher": watcher ? "Installed · compatible terminal evidence required" : "Watcher unavailable",
+    "Goal / wake": "Depends on the owning session’s Goal and resume gate",
+  };
+  const status = {
+    "ci-observation": !gh ? "Unavailable · GitHub CLI missing" : "Conditional · CI watch and owner wake admission required",
+    "stall-diagnosis": "Runnable · repeated reads on an active Goal required",
+    "scope-review": "Runnable · active Goal with unfinished Todo required",
+    "shared-fault": "Runnable · shared read fault required",
+    "shared-decisions": "Terminal only · headless authorization unavailable",
+    "commitment-followup": "Runnable · failed recovery commitment required",
+    "delivery-drift": watcher ? "Conditional · compatible evidence from watch_delivery required" : "Unavailable · Mergify watcher missing",
+  };
+  const diagnoses = new Set(["ci-observation", "stall-diagnosis", "scope-review", "commitment-followup"]);
+  return { capabilities, scenarios: [...supervisorScenarios].map(([id, label]) => ({ id, label,
+    availability: !managed ? "Unavailable · Managed runtime disconnected"
+      : diagnoses.has(id) && !model ? "Unavailable · personal diagnostic model unavailable" : status[id],
+  })) };
+}
+
+export async function supervisorSettingsAction(dir, args) {
+  const seams = {agentDir: () => dir};
+  if (args.action === "supervisor_catalog") {
+    const { saveSupervisorDefaults } = await import("./console-catalog.mjs");
+    await saveSupervisorDefaults(dir, args);
+    return true;
+  }
+  if (args.op === "enabled" && typeof args.enabled === "boolean") return setSupervisorEnabled(args.enabled, seams);
+  if (args.op === "scenario" && typeof args.selected === "boolean") return setSupervisorScenario(args.id, args.selected, seams);
+  if (args.op !== "read") throw Error("Invalid Supervisor settings action.");
+  const settings = readSupervisorSettings(seams);
+  const runtime = await consoleDaemon(dir, {action:"supervisor_runtime_status"}).catch(error => ({status:"Unavailable", reason:error.message}));
+  let catalog, catalogError;
+  if (runtime.status === "Running") {
+    try { catalog = await (await import("./console-catalog.mjs")).supervisorCatalog(dir); }
+    catch (error) { catalogError = error.message; }
+  } else catalogError = "Connect the local Managed runtime to view diagnostic preferences.";
+  return { dir, settings, catalog, catalogError, ...readCapabilities(dir, runtime, catalog) };
+}

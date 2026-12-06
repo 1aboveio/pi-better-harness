@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "../shared-harness-settings.ts";
+import { harnessSettingsPath, readHarnessSettings, updateHarnessSetting, type HarnessSettingsSeams } from "../shared-harness-settings.ts";
 
 const key = "supervisorMode";
-const options = new Map([
+export const supervisorScenarios = new Map([
   ["ci-observation", "CI observation recovery"],
   ["stall-diagnosis", "Diagnose stalled Goals"],
   ["scope-review", "Review Goal scope"],
@@ -33,7 +32,7 @@ export function enabledScenarios(): string[] {
     if (!file) return [];
     const stamp = [path, file.dev, file.ino, file.ctimeMs, file.size].join("/");
     if (cache?.stamp === stamp) return cache.scenarios;
-    const setting = decode(readHarnessSetting(key));
+    const setting = readSupervisorSettings();
     cache = { stamp, revision: setting.revision ?? "initial", scenarios: setting.enabled ? setting.scenarios : [] };
     return cache.scenarios;
   } catch { return []; }
@@ -43,43 +42,23 @@ export function scenarioRevision(scenario: string) {
   if (enabledScenarios().includes(scenario)) return cache?.revision;
 }
 
-export function readSupervisorSettings() {
-  return decode(readHarnessSetting(key));
+export function readSupervisorSettings(seams?: HarnessSettingsSeams) {
+  return decode(readHarnessSettings(seams)[key]);
 }
 
-export function setSupervisorEnabled(enabled: boolean) {
-  updateHarnessSetting(key, raw => {
+export function setSupervisorEnabled(enabled: boolean, seams?: HarnessSettingsSeams) {
+  return updateHarnessSetting(key, raw => {
     const current = decode(raw);
-    return current.enabled === enabled ? raw : { ...current, enabled, revision: randomUUID() };
-  });
+    return current.enabled === enabled ? current : { ...current, enabled, revision: randomUUID() };
+  }, seams);
 }
 
-export async function openSupervisorScenarios(ctx: Pick<ExtensionCommandContext, "ui">): Promise<void> {
-  const { createSettingsMenu } = await import("./menu.ts");
-  let selected: string | undefined;
-  while (true) {
-    const { enabled, scenarios } = readSupervisorSettings();
-    const choice = await ctx.ui.custom<string | undefined>((tui, theme, _kb, done) => createSettingsMenu({
-      title: "Supervisor scenarios", theme, selected, height: () => tui.terminal?.rows ?? 32,
-      sections: [{
-        title: enabled ? "Supervisor mode is on" : "Supervisor mode is off",
-        items: [...options].map(([id, label]) => ({
-          id, label, kind: "toggle", value: scenarios.includes(id) ? "[x]" : "[ ]",
-          description: enabled ? "Checked scenarios run for sessions sharing this agent directory."
-            : "Checked scenarios will run when you turn on Supervisor mode.",
-        })),
-      }],
-      activate: item => done(item.id),
-      back: () => done(undefined),
-    }));
-    if (choice === undefined) return;
-    selected = choice;
-    const include = !scenarios.includes(choice);
-    updateHarnessSetting(key, raw => {
-      const current = decode(raw);
-      if (current.scenarios.includes(choice) === include) return raw;
-      const next = include ? [...current.scenarios, choice] : current.scenarios.filter(id => id !== choice);
-      return { ...current, scenarios: next, revision: randomUUID() };
-    });
-  }
+export function setSupervisorScenario(id: string, selected: boolean, seams?: HarnessSettingsSeams) {
+  if (!supervisorScenarios.has(id)) throw Error("Unknown Supervisor scenario.");
+  return updateHarnessSetting(key, raw => {
+    const current = decode(raw);
+    if (current.scenarios.includes(id) === selected) return current;
+    const scenarios = selected ? [...current.scenarios, id] : current.scenarios.filter(item => item !== id);
+    return { ...current, scenarios, revision: randomUUID() };
+  }, seams);
 }

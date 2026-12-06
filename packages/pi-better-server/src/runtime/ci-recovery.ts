@@ -66,31 +66,35 @@ export async function diagnoseCiRecovery(runtime: ModelRuntime, catalog: Catalog
 }
 
 type Decision = 'pending' | 'diagnosing' | 'recommended' | 'no-action' | 'diagnosis-failed' | 'delivered';
+type DecisionRecord = { decision: Decision; settingRevision?: string };
 type Job = { controller: AbortController; done: Promise<void> };
 
 /** Uses the original task's retained evidence; the managed Background host owns handoff and receipt. */
 export class CiRecovery {
     private readonly jobs = new Map<string, Job>();
     private readonly fresh = new Map<string, { checkedAt: number; authorization: string; stage?: RunStage }>();
-    private readonly enabled: () => boolean;
+    private readonly settingRevision: () => string | undefined;
     private readonly deps: RecoveryDependencies;
     private readonly writeAtomic: (path: string, value: string) => void;
     private readonly timeoutMs: number;
-    constructor(enabled: () => boolean, deps: RecoveryDependencies, writeAtomic: (path: string, value: string) => void, timeoutMs = diagnosisTimeoutMs) {
-        this.enabled = enabled;
+    constructor(settingRevision: () => string | undefined, deps: RecoveryDependencies, writeAtomic: (path: string, value: string) => void, timeoutMs = diagnosisTimeoutMs) {
+        this.settingRevision = settingRevision;
         this.deps = deps;
         this.writeAtomic = writeAtomic;
         this.timeoutMs = timeoutMs;
     }
 
     private path(evidence: Observation) { return join(evidence.inspection.taskDir, 'ci-observation-recovery.json'); }
-    private decision(evidence: Observation): Decision | undefined {
-        try { return JSON.parse(readFileSync(this.path(evidence), 'utf8')).decision; }
+    private decision(evidence: Observation, settingRevision: string): Decision | undefined {
+        try {
+            const record: DecisionRecord = JSON.parse(readFileSync(this.path(evidence), 'utf8'));
+            if (record.decision === 'delivered' || record.settingRevision === settingRevision) return record.decision;
+        }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
-    private save(evidence: Observation, decision: Decision) { this.writeAtomic(this.path(evidence), JSON.stringify({ decision })); }
+    private save(evidence: Observation, record: DecisionRecord) { this.writeAtomic(this.path(evidence), JSON.stringify(record)); }
     receiptId(evidence: Observation) { return `ci-observation:${evidence.operation.operationId}:${evidence.operation.terminalRevision}`; }
-    delivered(evidence: Observation) { this.save(evidence, 'delivered'); }
+    delivered(evidence: Observation) { this.save(evidence, { decision: 'delivered' }); }
 
     cancelPending() {
         for (const job of this.jobs.values()) job.controller.abort();
@@ -98,11 +102,11 @@ export class CiRecovery {
     }
     async close() { this.cancelPending(); await Promise.allSettled([...this.jobs.values()].map(job => job.done)); }
 
-    inspect(evidence: Observation, input: { outcome: Outcome; authorization: string; policy: unknown; projectTrusted: boolean }) {
+    inspect(evidence: Observation, input: { outcome: Outcome; authorization: string; settingRevision: string; policy: unknown; projectTrusted: boolean }) {
         const { operation, inspection, run } = evidence;
         if (!operation.terminalRevision || !['failed', 'timed_out', 'lost'].includes(inspection.status)
             || !inspection.terminal || inspection.stopRequestedAt !== undefined) return { status: 'not-interrupted' } as const;
-        const id = this.receiptId(evidence), decision = this.decision(evidence);
+        const id = this.receiptId(evidence), decision = this.decision(evidence, input.settingRevision);
         if (decision === 'delivered' || decision === 'no-action' || decision === 'diagnosis-failed') return { status: decision } as const;
         if (this.jobs.has(id)) return { status: 'checking' } as const;
         if (decision === 'diagnosing') return { status: 'diagnosis-failed' } as const;
@@ -113,6 +117,8 @@ export class CiRecovery {
         }
         if (this.jobs.size >= 4) return { status: 'checking' } as const;
         const controller = new AbortController();
+        const current = () => !controller.signal.aborted && this.settingRevision() === input.settingRevision;
+        const save = (decision: Decision) => this.save(evidence, { decision, settingRevision: input.settingRevision });
         const done = Promise.resolve().then(async () => {
             let stage: RunStage | null | undefined;
             const remember = () => {
@@ -122,33 +128,35 @@ export class CiRecovery {
             };
             const read = (signal: AbortSignal) => this.deps.read(run, signal, evidence, input.policy);
             try {
-                if (!this.enabled() || controller.signal.aborted) return;
+                if (!current()) return;
                 stage = await this.bounded(controller.signal, read);
-                if (stage && this.enabled() && decision !== 'recommended') {
-                    this.save(evidence, 'diagnosing');
+                if (!current()) return;
+                if (stage && decision !== 'recommended') {
+                    save('diagnosing');
                     try {
                         const confirmed = await this.bounded(controller.signal, signal => this.deps.diagnose({
                             outcome: input.outcome, run, watcherStatus: inspection.status, stage: stage!,
                             workspace: operation.owner.workspace, projectTrusted: input.projectTrusted,
                         }, signal));
-                        this.save(evidence, confirmed ? 'recommended' : 'no-action');
+                        if (!current()) return;
+                        save(confirmed ? 'recommended' : 'no-action');
                         // Never deliver from the possibly stale pre-diagnosis read.
-                        if (confirmed && this.enabled()) stage = await this.bounded(controller.signal, read);
+                        if (confirmed) stage = await this.bounded(controller.signal, read);
                     } catch (error) {
-                        if (this.decision(evidence) === 'diagnosing') {
-                            if (controller.signal.aborted) this.save(evidence, 'pending');
-                            else this.save(evidence, 'diagnosis-failed');
+                        if (this.decision(evidence, input.settingRevision) === 'diagnosing') {
+                            if (controller.signal.aborted) save('pending');
+                            else if (current()) save('diagnosis-failed');
                         }
                         throw error;
                     }
                 }
-                if (this.enabled() && !controller.signal.aborted) {
-                    if (stage === null) this.save(evidence, 'no-action');
+                if (current()) {
+                    if (stage === null) save('no-action');
                     else remember();
                 }
             } catch {
                 stage = undefined;
-                if (!controller.signal.aborted) remember();
+                if (current()) remember();
             }
         }).finally(() => { this.jobs.delete(id); });
         this.jobs.set(id, { controller, done });
