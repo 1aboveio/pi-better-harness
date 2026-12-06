@@ -195,6 +195,7 @@ async function spawnTracked(file, fileArgs, options) {
     const { waitForChildProcess, trackDetachedChildPid, untrackDetachedChildPid } = await childProcessLifecycle();
     if (options.signal?.aborted)
         throw new Error("aborted");
+    options.beforeSpawn?.();
     return await new Promise((resolvePromise, reject) => {
         const detached = !options.windowsChild;
         const child = spawn(file, [...fileArgs], { cwd: options.cwd, detached, windowsHide: !!options.windowsChild, shell: false,
@@ -263,7 +264,7 @@ export function createTaskExecutor(controller, shellPath = () => undefined, diag
         const local = createLocalBashOperations(configuredShell ? { shellPath: configuredShell } : {});
         const plan = controller.requireLaunchPlan();
         if (process.platform === "win32" && windowsCodex) {
-            if (!plan.confined || windowsCodex.filesystem !== "codex-workspace")
+            if (!plan.confined || !windowsCodex.acceptsWorkspace(plan.policy.writableRoot))
                 throw new Error("Windows Codex requires an explicitly selected workspace boundary.");
             const { policy } = plan;
             const p = policy.permissions;
@@ -307,6 +308,12 @@ export function createTaskExecutor(controller, shellPath = () => undefined, diag
             return spawnTracked(windowsCodex.executable, args, {
                 cwd, env: { ...options.env, CODEX_HOME: windowsCodex.home }, signal: options.signal,
                 onData: options.onData, timeout: effectiveCommandTimeout(options.timeout, p), reportSignal: true, windowsChild: true,
+                beforeSpawn() {
+                    if (!windowsCodex.acceptsWorkspace(policy.writableRoot) ||
+                        JSON.stringify(controller.requireLaunchPlan()) !== JSON.stringify(plan)) {
+                        throw new Error("Windows workspace permissions changed before launch.");
+                    }
+                },
             });
         }
         if (!plan.confined) {

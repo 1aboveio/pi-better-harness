@@ -40,7 +40,9 @@ try {
     }
     if (!$Policy) { Copy-Item $ArchivedLauncher "$bin\launch.mjs" }
     Copy-Item (Get-Command node.exe).Source "$bin\node.exe"
-    npm.cmd install --prefix $bin --ignore-scripts --no-audit --no-fund --no-save koffi@3.3.1 '@openai/codex@0.173.0' '@earendil-works/pi-coding-agent@1.7.0'
+    $dependencies = @('koffi@3.3.1', '@openai/codex@0.173.0')
+    if ($Policy) { $dependencies += @('@earendil-works/pi-coding-agent@1.7.0', 'proper-lockfile@4.1.2') }
+    npm.cmd install --prefix $bin --ignore-scripts --no-audit --no-fund --no-save @dependencies
     if ($LASTEXITCODE) { throw 'Cannot install pinned reference and fixture dependency' }
     $codex = @(Get-ChildItem "$bin\node_modules" -Filter codex.exe -File -Recurse)
     if ($codex.Count -ne 1) { throw 'Expected one native Codex executable' }

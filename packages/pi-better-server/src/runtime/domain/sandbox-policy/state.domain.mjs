@@ -45,6 +45,7 @@ export class ForegroundSandboxController {
     #denyTemplates = PACKAGED_DENY_WRITE_TEMPLATES;
     #defaultEnabled = false;
     #sessionOverride;
+    #windowsWorkspace = { accepted: false };
     #profileDir;
     #permissions;
     #policyProblem;
@@ -65,6 +66,7 @@ export class ForegroundSandboxController {
             ? []
             : resolveDenyWriteTemplates(this.#denyTemplates, projectRoot, this.#seams));
         this.#defaultEnabled = defaultEnabled;
+        this.#windowsWorkspace = { accepted: false };
         this.#sessionOverride = undefined;
         this.#permissions = undefined;
         this.#policyProblem = undefined;
@@ -77,12 +79,14 @@ export class ForegroundSandboxController {
     }
     /** Turn protection off for this session; persistence belongs to the extension. */
     disable() {
+        this.#windowsWorkspace = { accepted: false };
         this.#sessionOverride = false;
         this.#policyProblem = undefined;
         return this.status();
     }
     /** Apply a newly persisted default immediately and clear the session override. */
     applyDefault(defaultEnabled) {
+        this.selectStrictWorkspace();
         this.#defaultEnabled = defaultEnabled;
         this.#sessionOverride = undefined;
         return this.status();
@@ -91,9 +95,26 @@ export class ForegroundSandboxController {
     isUserEnabled() {
         return this.#sessionOverride ?? this.#defaultEnabled;
     }
+    async selectWindowsWorkspace(confirm) {
+        const root = this.#projectRoot;
+        const scope = this.#windowsWorkspace;
+        if (!root || this.#unsafeRootReason || !this.isUserEnabled() || this.status().platform !== "win32")
+            return false;
+        if (!await confirm(root) || scope !== this.#windowsWorkspace || !this.isUserEnabled())
+            return false;
+        scope.accepted = true;
+        return true;
+    }
+    acceptsWindowsWorkspace(root) {
+        return this.#windowsWorkspace.accepted && this.#projectRoot === root && this.isUserEnabled();
+    }
+    selectStrictWorkspace() {
+        this.#windowsWorkspace = { accepted: false };
+    }
     /** Apply human-selected profiles. Disabled profiles keep their detail values. */
     setPermissionSettings(settings) {
         this.#permissions = parseSandboxPermissions(settings);
+        this.selectStrictWorkspace();
         this.#policyProblem = undefined;
         this.#sessionOverride = settings.main.enabled;
         return this.status();
@@ -151,6 +172,7 @@ export class ForegroundSandboxController {
                     ...(this.#projectRoot ? [join(this.#projectRoot, ".pi")] : []), ...this.#runtimePaths])
                 : this.#denyWrite,
             platform: support.platform,
+            ...(profile === "main" && support.platform === "win32" ? { windowsWorkspaceAccepted: this.#windowsWorkspace.accepted } : {}),
             readPolicy: enabled && permissions && (permissions.projectFiles === "off" || permissions.outsideProject === "off" || permissions.storedCredentials === "off") ? "restricted" : "unrestricted",
             networkPolicy: enabled && permissions?.network === false ? "blocked" : "unrestricted",
             ...(this.#permissions ? {
@@ -274,6 +296,7 @@ export class ForegroundSandboxController {
     }
     /** Drop the generated profiles this session created. */
     dispose() {
+        this.selectStrictWorkspace();
         if (this.#taskScratch) {
             rmSync(this.#taskScratch.path, { recursive: true, force: true });
             this.#taskScratch = undefined;

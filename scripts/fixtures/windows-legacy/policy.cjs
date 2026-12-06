@@ -43,6 +43,25 @@ async function main() {
         PI_CODING_AGENT_DIR: path.join(workspace, '.probe-agent') });
     const native = pathToFileURL(path.join(__dirname, 'harness', 'shared-task-exec.ts')).href;
     const { createTaskExecutor } = await import(native);
+    const { ForegroundSandboxController } = await import(pathToFileURL(path.join(__dirname, 'harness', 'state.ts')).href);
+    const { createSandboxCommandHandler } = await import(pathToFileURL(path.join(__dirname, 'harness', 'commands.ts')).href);
+    const session = new ForegroundSandboxController();
+    session.beginSession(workspace, true);
+    const command = createSandboxCommandHandler({ controller: session, onStateChange() {} });
+    const select = (hasUI, confirm) => command('workspace codex', { hasUI, ui: { confirm, notify() {} } });
+    await select(false, () => assert.fail('headless prompt'));
+    assert.equal(session.acceptsWindowsWorkspace(workspace), false);
+    await select(true, () => false);
+    assert.equal(session.acceptsWindowsWorkspace(workspace), false);
+    await select(true, () => { session.beginSession(workspace, true); return true; });
+    assert.equal(session.acceptsWindowsWorkspace(workspace), false);
+    await select(true, (title, text) => {
+        assert.ok(text.includes(workspace) && text.includes('delete') && text.includes('Everyone'));
+        return true;
+    });
+    assert.equal(session.acceptsWindowsWorkspace(workspace), true);
+    assert.equal(session.acceptsWindowsWorkspace(fixture), false);
+    console.log('Workspace notice: headless, canceled and stale confirmations refused; current session accepted.');
     const policyModule = pathToFileURL(path.join(__dirname, 'harness', 'policy.ts')).href;
     const { PACKAGED_DENY_WRITE_TEMPLATES, resolveDenyWriteTemplates } = await import(policyModule);
     const denyWrite = resolveDenyWriteTemplates(PACKAGED_DENY_WRITE_TEMPLATES, workspace);
@@ -51,7 +70,7 @@ async function main() {
     const controller = { requireLaunchPlan: () => ({ confined: true, profilePath: path.join(home, 'profile'),
         policy: { writableRoot: workspace, home, denyWrite, permissions } }) };
     const run = createTaskExecutor(controller, undefined, undefined,
-        { executable: codex, home: codexHome, filesystem: 'codex-workspace' });
+        { executable: codex, home: codexHome, acceptsWorkspace: root => session.acceptsWindowsWorkspace(root) });
     if (action === 'owner') {
         const r = await run({ kind: 'argv', execPath: process.execPath,
             execArgs: [path.join(__dirname, 'tree.cjs'), '-', 'managed'] }, workspace, { onData: b => process.stdout.write(b) });
@@ -108,5 +127,8 @@ async function main() {
     assert.equal(fs.readFileSync(path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json'), 'utf8'), 'synthetic credential');
     assert.equal(fs.readFileSync(path.join(fixture, 'outside', 'marker.txt'), 'utf8'), 'outside-control');
     assert.equal(fs.readFileSync('.env.local', 'utf8'), 'synthetic local');
+    await command('workspace strict', { hasUI: true, ui: { notify() {} } });
+    await assert.rejects(run(rejectedTarget, workspace, { onData: b => process.stdout.write(b) }), /explicitly selected/);
+    assert.equal(fs.existsSync(sentinel), false);
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

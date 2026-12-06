@@ -50,6 +50,9 @@ export function formatSandboxReport(status) {
         `Reads:         ${status.readPolicy}${status.readPolicy === "unrestricted" ? " (every filesystem path)" : " (selected file permissions)"}`,
         `Network:       ${status.networkPolicy}`,
         `Platform:      ${status.platform}`,
+        ...(status.windowsWorkspaceAccepted === undefined ? [] : [
+            `Main workspace boundary: ${status.windowsWorkspaceAccepted ? "Codex (writable files may be deleted; outside Everyone grants may allow writes)" : "strict"}`,
+        ]),
         `Backend:       ${status.backend ?? "(none resolved)"}`,
         `Executable:    ${status.executable ?? "(none resolved)"}`,
         "Write-denied paths:",
