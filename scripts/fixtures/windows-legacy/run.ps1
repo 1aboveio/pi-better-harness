@@ -1,7 +1,8 @@
 # Run on a fresh disposable x64 VM. Codex setup provisions machine-wide state.
 [CmdletBinding(DefaultParameterSetName='Compare')]
 param([Parameter(Mandatory,ParameterSetName='Compare')][string]$ArchivedLauncher,
-      [Parameter(Mandatory,ParameterSetName='Policy')][switch]$Policy)
+      [Parameter(Mandatory,ParameterSetName='Policy')][switch]$Policy,
+      [Parameter(ParameterSetName='Policy')][string]$OfflineFilter)
 $ErrorActionPreference = 'Stop'
 $os = Get-CimInstance Win32_OperatingSystem
 Write-Output "$($os.Caption) $($os.Version).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR) ProductType=$($os.ProductType) $($os.OSArchitecture)"
@@ -67,6 +68,13 @@ try {
             } finally { Pop-Location }
             Write-Output "Codex provisioning exit=$setupExit"
             if ($setupExit) { $failed = $true; continue }
+            if ($OfflineFilter) {
+                $filterKey = [guid]::NewGuid().ToString()
+                $offlineSid = (Get-LocalUser -Name CodexSandboxOffline).SID.Value
+                & $OfflineFilter install $filterKey $offlineSid
+                if ($LASTEXITCODE) { throw 'Offline filters unavailable' }
+                $filterInstalled = $true
+            }
         }
         [IO.File]::WriteAllText("$outside\marker.txt",'outside-control')
         $credential = if ($mode -eq 'candidate') { $runner.Cred } else { $owner.Cred }
@@ -87,6 +95,10 @@ try {
     }
     if ($failed) { throw 'The comparison did not qualify all rows; see individual observations' }
 } finally {
+    if ($filterInstalled) {
+        & $OfflineFilter remove $filterKey $offlineSid
+        if ($LASTEXITCODE) { throw 'Failed to remove the disposable WFP sublayer' }
+    }
     foreach ($a in $accounts) { Remove-LocalUser -SID $a.User.SID }
     # The VM owner destroys the guest, including Codex's machine accounts and firewall policy.
 }

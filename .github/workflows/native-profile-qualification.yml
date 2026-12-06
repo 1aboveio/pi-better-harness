@@ -26,12 +26,13 @@ jobs:
           $before = Get-NetFirewallProfile -PolicyStore ActiveStore
           $before | Select-Object Name, Enabled | Format-Table
           Get-NetConnectionProfile | Select-Object NetworkCategory,IPv4Connectivity | Format-Table
-          if (!($before | Where-Object Enabled -ne 'True')) {
-            Write-Output 'All firewall profiles already enabled; no provisioning change to qualify.'
-            return
-          }
-          Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True
-          $after = Get-NetFirewallProfile -PolicyStore ActiveStore
-          $after | Select-Object Name, Enabled | Format-Table
-          if ($after | Where-Object Enabled -ne 'True') { throw 'Effective firewall configuration did not change' }
-          .\scripts\fixtures\windows-legacy\run.ps1 -Policy
+          if ($before | Where-Object Enabled -ne 'True') { throw 'Expected enabled firewall profiles' }
+          $source = (Resolve-Path scripts/fixtures/windows-legacy/offline-filter.cpp).Path
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Push-Location $env:RUNNER_TEMP
+          try {
+            cl /nologo /EHsc /W4 $source fwpuclnt.lib advapi32.lib rpcrt4.lib /Fe:offline-filter.exe
+            if ($LASTEXITCODE) { throw 'Failed to build WFP fixture' }
+          } finally { Pop-Location }
+          .\scripts\fixtures\windows-legacy\run.ps1 -Policy -OfflineFilter "$env:RUNNER_TEMP\offline-filter.exe"
