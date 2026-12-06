@@ -32,3 +32,4 @@ packages/pi-better-background-tasks/runtime-client/
 
 # Local Windows verification configuration, session journal and evidence
 .winvm/
+/packages/pi-better-harness/lib/session-chat.bundle.mjs

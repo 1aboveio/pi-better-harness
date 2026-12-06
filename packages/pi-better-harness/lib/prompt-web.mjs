@@ -15,6 +15,7 @@ async function listen(dispatch, ui = false, agentDir) {
   if (!webUiEnabled()) throw Error(webUiDisabledMessage);
   const token = randomBytes(32).toString("hex");
   let origin;
+  let sourceChatBundle;
   const server = createServer(async (req, res) => {
     res.setHeader("cache-control", "no-store");
     res.setHeader("referrer-policy", "no-referrer");
@@ -32,16 +33,29 @@ async function listen(dispatch, ui = false, agentDir) {
       "/console-shell.mjs":["console-shell.mjs","text/javascript"],
       "/supervisor-ui.mjs":["supervisor-ui.mjs","text/javascript"],
       "/local-session-ui.mjs":["local-session-ui.mjs","text/javascript"],
+      "/session-chat.mjs":["session-chat.bundle.mjs","text/javascript"],
+      "/session-chat.css":["session-chat.css","text/css"],
+      "/session-theme.mjs":["session-theme.mjs","text/javascript"],
+      "/session-theme.css":["session-theme.css","text/css"],
       "/console-logo.png":["console-logo.png","image/png"], "/console-icons.svg":["console-icons.svg","image/svg+xml"],
       "/prompt-layout.mjs":["prompt-layout.mjs","text/javascript"],
       "/markdown.mjs":[import.meta.resolve("marked"),"text/javascript"],
       "/prompt-report.mjs": ["prompt-report.mjs", "text/javascript"], "/manager.css": ["prompt.css", "text/css"] };
     const pathname = req.url.split("?")[0];
-    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|supervisor(?:\/(?:settings|events|pending))?|catalog|skills|tools|mcp)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
+    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|supervisor(?:\/(?:settings|events|pending))?|catalog|skills|tools|mcp|settings)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
     if (ui && req.method === "GET" && page && Array.isArray(page)) {
       const [file, type] = page;
       try {
-        const body = readFileSync(new URL(file, import.meta.url));
+        let body;
+        try {
+          body = readFileSync(new URL(file, import.meta.url));
+        } catch (error) {
+          if (file !== "session-chat.bundle.mjs" || error.code !== "ENOENT") throw error;
+          // Source checkouts build on first use. Published packages ship the built asset.
+          sourceChatBundle ??= import("./build-session-chat.mjs").then(async ({ buildSessionChat }) =>
+            (await buildSessionChat()).outputFiles[0].contents);
+          body = await sourceChatBundle;
+        }
         res.writeHead(200, { "content-type": type.startsWith("text/") ? type + "; charset=utf-8" : type }).end(body);
       } catch (error) {
         res.writeHead(error.code === "ENOENT" ? 404 : 500).end();

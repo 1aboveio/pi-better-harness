@@ -1,0 +1,65 @@
+body:has(.conversation-page) { height: 100dvh; min-height: 340px; grid-template-rows: minmax(0, 1fr) }
+body:has(.conversation-page) > .crumb { display: none }
+.conversation-page { display: flex; flex-direction: column; height: 100%; min-height: 0; max-width: none; padding: 0 24px 8px }
+.conversation-page .session-page-header { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--chat-border) }
+.conversation-page .detail-back { display: grid; place-items: center; width: 36px; height: 36px; margin: 0; flex: none; border-radius: 6px }
+.conversation-page .detail-back:hover { background: var(--session-hover) }
+.conversation-page .detail-back .icon { display: block; transform: rotate(180deg) }
+.conversation-page .detail-back span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+.conversation-page .page-head { flex: 1; min-width: 0; margin: 0; gap: 8px }
+.conversation-page h1 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 18px; font-weight: 650 }
+.conversation-page #subtitle { display: none }
+.conversation-page > #content, .conversation-page .detail-grid { flex: 1; display: grid; min-height: 0 }
+.conversation-page .detail-grid { grid-template-rows: minmax(0, 1fr); align-items: stretch }
+.conversation-page .detail-info { align-self: start; overflow: auto; margin-top: 12px; max-height: calc(100% - 12px) }
+.session-chat { --thread-width: 652px; min-width: 0; min-height: 0; display: grid; grid-template-rows: minmax(0,1fr) auto auto; color: var(--chat-foreground) }
+.session-chat-body, .chat-scroller { min-width: 0; min-height: 0; height: 100%; position: relative }
+.chat-viewport { height: 100%; overflow: auto; overscroll-behavior: contain; scrollbar-color: var(--chat-border) transparent }
+.chat-transcript { width: min(100%, var(--thread-width)); margin-inline: auto; padding: 18px 18px 44px; display: flex; flex-direction: column; gap: 16px }
+.chat-empty { padding: 12px 0; color: var(--chat-muted) }
+.session-chat [data-slot=message] { display: flex; font: 15px/1.65 var(--sans); overflow-wrap: anywhere }
+.session-chat [data-slot=message][data-align=end] { justify-content: flex-end }
+.session-chat [data-slot=message-content] { min-width: 0; max-width: 100% }
+.session-chat [data-align=end] [data-slot=message-content] { max-width: 86% }
+.session-chat [data-slot=message] h3 { margin: 0 0 5px; color: var(--chat-muted); font-size: 12px; font-weight: 650 }
+.session-chat [data-align=end] h3 { text-align: right }
+.session-chat [data-role=error] h3 { color: var(--chat-error) }
+.session-chat [data-slot=message] p { white-space: pre-wrap }
+.session-chat [data-slot=bubble] { padding: 11px 15px; border-radius: 8px; background: var(--session-hover) }
+.chat-tool { margin-block: -5px }
+.chat-tool-trigger { padding: 4px 7px; min-height: 32px; max-width: 100%; background: transparent; border-color: transparent; color: var(--chat-muted) }
+.chat-tool-trigger:hover { background: var(--session-hover); color: var(--chat-foreground) }
+.chat-tool-line { display: flex; align-items: center; gap: 8px; min-width: 0; text-align: left }
+.chat-tool-line svg, .chat-scroll-button svg { width: 15px; height: 15px; flex: none; stroke-width: 1.7 }
+.chat-tool-line code { color: var(--chat-foreground); min-width: 0 }
+.chat-tool-status { flex: none; font: 12px var(--sans) }
+.chat-tool-status[data-status=Failed] { color: var(--chat-error) }
+.chat-tool-trigger[aria-expanded=true] .chat-tool-chevron { transform: rotate(90deg) }
+.chat-tool-panel { min-width: 0; margin: 5px 0 10px 7px; padding: 10px 12px; border: 1px solid var(--chat-border); border-radius: 6px; background: var(--chat-surface) }
+.chat-tool-panel h3 { font-size: 12px; color: var(--chat-muted); margin-bottom: 5px }
+.chat-tool-panel :is(pre,p) + h3 { margin-top: 12px }
+.chat-tool-panel pre { max-height: 15rem; overflow: auto; overflow-wrap: anywhere }
+.chat-tool-panel p { color: var(--chat-muted); font-size: 13px }
+.chat-scroll-button { position: absolute; bottom: 4px; right: max(6px, calc((100% - var(--thread-width)) / 2)); width: 34px; padding: 0; border-radius: 50%; color: var(--chat-foreground); background: var(--chat-surface); border-color: var(--chat-border) }
+.chat-scroll-button:hover { background: var(--session-hover) }
+.session-chat .detail-composer, .session-chat .detail-footer { width: min(100% - 36px, var(--thread-width) - 36px); margin-inline: auto }
+.session-chat .detail-composer { align-items: flex-end; background: var(--chat-surface); border: 1px solid var(--chat-border); border-radius: 8px; padding: 6px }
+.session-chat .detail-composer:focus-within { outline: 2px solid var(--chat-accent); outline-offset: 2px }
+.session-chat .detail-composer textarea { field-sizing: content; resize: vertical; border: 0; outline: 0; min-height: 37px; max-height: 22dvh; font: 15px/1.5 var(--sans) }
+.session-chat .detail-composer button { color: var(--chat-accent-foreground); background: var(--chat-accent); border-color: transparent }
+.session-chat .detail-composer button:hover:not(:disabled) { filter: brightness(.9) }
+[data-session-theme] .session-chat .detail-footer { background: transparent; padding: 4px 2px 0; flex-wrap: wrap }
+@media (max-width: 760px) {
+  body:has(.conversation-page) { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) }
+  body:has(.conversation-page) .rail { grid-row: 1 }
+  .conversation-page { grid-column: 1; grid-row: 2; padding-inline: 12px }
+  .conversation-page .session-page-header { align-items: flex-start; gap: 4px }
+  .conversation-page .page-head { flex-direction: column; align-items: start }
+  .conversation-page .page-head h1 { margin: 7px 0 0 }
+  .conversation-page .chat-details-toggle { display: inline-flex; min-height: 34px; color: var(--chat-foreground); background: var(--chat-surface); border-color: var(--chat-border) }
+  .conversation-page .detail-info { display: none; margin: 0; max-height: 25dvh }
+  .conversation-page .detail-grid.chat-details-open { grid-template-rows: minmax(0, 1fr) auto; padding-bottom: 4px }
+  .conversation-page .detail-grid.chat-details-open .detail-info { display: block }
+  .chat-transcript { padding: 18px 4px 44px }
+  .session-chat .detail-composer, .session-chat .detail-footer { width: 100% }
+}

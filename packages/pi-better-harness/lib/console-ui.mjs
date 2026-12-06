@@ -1,6 +1,7 @@
 import { agentDirectory, icon, mountShell, observeSupervisorPending } from "/console-shell.mjs";
 import { sessionDetail } from "/local-session-ui.mjs";
 import { historyHref, mountSupervisor, mountSupervisorEvents, observeSupervisorSession, reviewHref } from "/supervisor-ui.mjs";
+import { themePreference } from "/session-theme.mjs";
 const el = id => document.getElementById(id);
 const token = location.hash.slice(1) || sessionStorage.getItem("prompt-token");
 if (token) sessionStorage.setItem("prompt-token",token);
@@ -18,7 +19,8 @@ const pages = {
   catalog: ["Agent Catalog", "Roles and named agents"],
   mcp: ["MCP", "Servers configured on this host"],
   skills: ["Skills", "Skills installed on this host"],
-  tools: ["Tools", "Tools available on this host"]
+  tools: ["Tools", "Tools available on this host"],
+  settings: ["Settings", ""]
 };
 const [title, subtitle] = sessionId?.startsWith("local-") ? ["Session", "Connected terminal"] :
   sessionId ? ["Session TUI", "Read-only terminal"] : pages[page];
@@ -631,7 +633,18 @@ async function overview(action = "console_status") {
   sessionList?.updateDaemon(data);
   if (data.status !== "Running" && !inspect) { el("notice").textContent = data.reason || data.status; return; }
 }
-if (page === "supervisor-events") {
+if (page === "settings") {
+  const appearance = box("section", "settings-appearance");
+  appearance.setAttribute("aria-labelledby", "settings-appearance-title");
+  const heading = node("h2", "Appearance"); heading.id = "settings-appearance-title";
+  const row = box("div", "settings-theme-row"), label = node("span", "Theme"), mount = node("div");
+  const status = node("p"); status.setAttribute("role", "status");
+  row.append(label, mount);
+  appearance.append(heading, row, status);
+  content.append(appearance);
+  import("/session-chat.mjs").then(({ mountThemeMenu }) => mountThemeMenu(mount, themePreference))
+    .catch(() => { status.textContent = "Could not load theme settings. Reload the page to try again."; });
+} else if (page === "supervisor-events") {
   mountSupervisorEvents({request:requestReview,content,actions:el("actions"),status:el("notice")});
 } else if (page === "supervisor" || page === "supervisor-pending") {
   mountSupervisor({request:requestReview,loadList:loadReviews,content,actions:el("actions"),status:el("notice")});
