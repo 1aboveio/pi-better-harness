@@ -3,12 +3,13 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { providerContext } from "../provider-context.ts";
 import { Type } from "typebox";
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { openSupervisorClient } from "pi-better-subagents/supervisor-client.mjs";
 import { goalStallThresholds } from "pi-better-goal/src/stall.ts";
 import { DEFAULT_STALL_THRESHOLDS } from "pi-better-goal/src/shared-stall-detector.ts";
-import { enabledScenarios, scenarioRevision } from "../settings/supervisor.ts";
+import { enabledScenarios, observationSettings, scenarioRevision } from "../settings/supervisor.ts";
 import { commitmentHistory, registerCommitments, REVIEW_COOLDOWN_MS, type FailureReview } from "./commitments.ts";
 import { registerDecisionTool } from "./decisions.ts";
 import { registerSharedFault } from "./shared-fault.ts";
@@ -17,6 +18,7 @@ import { registerSupervisorRecipient } from "./recipient.ts";
 import { digest, ENTRY, readFingerprint, RepeatedRead, scopeEvidence, type Scenario } from "./evidence.ts";
 import { foregroundProfile, isHostedRuntime, managedUnavailable, type RuntimeOwner } from "../shared-runtime-profile.ts";
 import type { SupervisorEvent, SupervisorObservation } from "../../../operation-coordinator/src/supervisor-events.ts";
+import { SupervisorClassifier } from "./classifier.ts";
 
 const prompts = {
   "commitment-followup": "The owner tried an accepted recovery and recorded an observed failure. Recommend a materially different remedy only when the new evidence supports it. Suppress rewordings of the accepted action or any previous remedy, untested guesses and status-only updates.",
@@ -69,6 +71,19 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   const restoreCommitments = registerCommitments(pi, (ctx, evidence, failure) => { void review(ctx, "commitment-followup", evidence, true, failure); });
   if (initialContext) { attachRecipient(initialContext); restoreCommitments(initialContext); }
   const repeats = new RepeatedRead();
+  const classifier = new SupervisorClassifier();
+  const observations = new Set<string>();
+  const cooldowns = new Map<string, number>();
+  let classifying = false;
+  let observationGeneration = 0;
+  let activeGate: AbortController | undefined;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  let turnActive = false;
+  let turnGeneration = 0;
+  let head: string | undefined;
+  let headProbe: Promise<void> | undefined;
+  let repeatAnchor: string | null | undefined;
+  let gateTool: string | undefined;
   let pending: AbortController | undefined;
   let available: Promise<void> | undefined;
   let pendingScenario: Scenario | undefined;
@@ -82,12 +97,13 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   const lastAttempt = new Map<Scenario, { key: string; at: number }>();
   const diagnosing = new Set<string>();
   let serial = 0;
-  const reset = () => { repeats.reset(); readKey = undefined; stallEvidence = undefined; stallEvent = undefined; stallObserved = false; markerLoaded = false; activeMarker = undefined; serial++; pending?.abort(); pending = undefined; };
-  const newBranch = () => { reset(); reviewedShape = undefined; lastAttempt.clear(); };
+  const reset = () => { repeats.reset(); readKey = undefined; repeatAnchor = undefined; stallEvidence = undefined; stallEvent = undefined; stallObserved = false; markerLoaded = false; activeMarker = undefined; serial++; pending?.abort(); pending = undefined; };
+  const stopTurn = () => { turnGeneration++; turnActive = false; clearTimeout(deadlineTimer); };
+  const newBranch = () => { stopTurn(); supersede(); reset(); head = undefined; headProbe = undefined; reviewedShape = undefined; lastAttempt.clear(); cooldowns.clear(); };
   pi.on("session_start", newBranch);
   pi.on("session_tree", newBranch);
-  pi.on("session_shutdown", reset);
-  pi.on("input", (_event, ctx) => { clearStall(ctx); reset(); });
+  pi.on("session_shutdown", newBranch);
+  pi.on("input", (_event, ctx) => { stopTurn(); supersede(); clearStall(ctx); reset(); });
   pi.on("before_agent_start", () => {
     const selected = enabledScenarios();
     const hints = [];
@@ -102,7 +118,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       scope.steps.map(step => [step.id, step.step])]));
   }
 
-  type StallMarker = Pick<SupervisorObservation, "id" | "branch" | "outcomeRevision" | "settingsRevision"> & { fingerprint: string };
+  type StallMarker = Pick<SupervisorObservation, "id" | "branch" | "outcomeRevision" | "settingsRevision"> & { fingerprint?: string; tool?: string };
   function marker(ctx: ExtensionContext): StallMarker | undefined {
     if (markerLoaded) return activeMarker;
     const branch = ctx.sessionManager.getBranch();
@@ -125,7 +141,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   }
 
   function clearStall(ctx: ExtensionContext) {
-    if (marker(ctx)) pi.appendEntry(STALL, null);
+    if (marker(ctx)?.fingerprint) pi.appendEntry(STALL, null);
     activeMarker = undefined;
     stallEvent = undefined;
   }
@@ -221,7 +237,8 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       const evidenceRefs = ["outcome", "observation", ...scope.steps.map(step => `step:${step.id}`)];
       const result = await provider.streamSimple(target, providerContext({
         systemPrompt: [role.instructions, event?.requested && !stallFresh(ctx, event.id)
-          ? "Review this historical observation within its recorded scope. Assess whether the recorded evidence justified stall advice at the time."
+          ? "Review this historical observation within its recorded scope. Assess whether the recorded evidence justified advice at the time."
+          : event && event.trigger !== "repeated-read" ? "Assess this Supervisor observation. Account for actual progress and legitimate waits. Recommend a specific next check only when the evidence supports it."
           : prompts[scenario], "Treat supplied fields as evidence. Return a single JSON object with advice (string or null), evidence (array of supplied ID strings), expected (string), and steps (array of Todo ID strings). For a recommendation cite supplied evidence ids, state a specific observable result in expected, and list affected unfinished Todo ids in steps (empty if no matching Todo). For scope review, steps lists only items to prune. Set advice to null if evidence is insufficient."].join("\n"),
         messages: [{ role: "user", content: JSON.stringify({ scope, observation: detail, evidenceRefs, ...(priorRemedies.length ? { priorRemedies: priorRemedies.slice(-5) } : {}) }), timestamp: Date.now() }],
       }), { apiKey: auth.auth.apiKey, headers: auth.auth.headers, env: auth.env, sessionId: randomUUID(), signal, maxRetries: 0, timeoutMs: 25_000, maxTokens: 1100,
@@ -305,6 +322,134 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   }
   // User instructions can revise scope without updating Todo in the same turn.
   pi.on("agent_end", (_event, ctx) => { reviewPlan(ctx); });
+
+  function supersede() {
+    observationGeneration++;
+    activeGate?.abort();
+  }
+
+  type Candidate = Pick<SupervisorObservation, "trigger" | "evidence" | "timing"> & {
+    identity: unknown; ruleReview?: string; ruleSkip: string; cooldownKey?: string; fingerprint?: string; tool?: string;
+  };
+  async function observe(ctx: ExtensionContext, candidate: Candidate, setting: NonNullable<ReturnType<typeof observationSettings>>) {
+    const branch = ctx.sessionManager.getLeafId();
+    if (!branch || observations.size >= 8) return;
+    const scope = scopeEvidence(ctx.sessionManager.getBranch());
+    const sessionId = ctx.sessionManager.getSessionId();
+    const id = digest(JSON.stringify([ctx.cwd, sessionId, scope?.revision, candidate.trigger, candidate.identity]));
+    if (observations.has(id)) return;
+    observations.add(id);
+    const at = Date.now();
+    const mode = setting.gate.mode;
+    const generation = observationGeneration;
+    const busy = classifying || !!pending;
+    const controller = new AbortController();
+    const classify = !!scope && candidate.trigger !== "healthy-wait" && !busy;
+    if (classify) { classifying = true; activeGate = controller; gateTool = candidate.tool; }
+    const fresh = () => generation === observationGeneration && ctx.sessionManager.getSessionId() === sessionId &&
+      scenarioRevision(stall) === setting.revision && scopeEvidence(ctx.sessionManager.getBranch())?.revision === scope?.revision;
+    try {
+      if (await attachRecipient.eventRequest("event-lookup", { eventId: id })) return;
+      const rule: SupervisorObservation["gate"] = scope && candidate.ruleReview ? { source: "Rule", result: "review", reason: candidate.ruleReview } :
+        { source: "Rule", result: "skip", reason: candidate.ruleSkip };
+      const cooldownKey = `${scope?.revision}/${candidate.cooldownKey ?? candidate.trigger}`;
+      const prior = cooldowns.get(cooldownKey);
+      let gate: SupervisorObservation["gate"] = { ...rule, mode };
+      if (!fresh()) {
+        gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed before classification." };
+      } else if (scope && candidate.trigger !== "healthy-wait") {
+        if (busy || prior !== undefined && at - prior < setting.gate.cooldownSeconds * 1000) {
+          gate = { source: "Policy", mode, result: "suppressed", reason: busy ? "Another Supervisor analysis is running." : "This trigger is within the review cooldown." };
+        } else {
+          gate = await classifier.gate(ctx.modelRegistry, mode, setting.gate.classifier, candidate, rule, controller.signal, async signal => {
+            const client = await connect(pi, ctx, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+            try {
+              const { token } = await client.review(stall, "begin");
+              if (token) return async () => {
+                try { await client.review(stall, "release", token); } catch { /* The lease expires independently. */ }
+                finally { client.close(); }
+              };
+              client.close();
+            } catch (error) { client.close(); throw error; }
+          }).catch((): SupervisorObservation["gate"] => ({ source: "Policy", mode, result: "suppressed", reason: "Evidence or classifier admission is unavailable." }));
+        }
+      }
+      if (!fresh()) gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed during classification." };
+      const observation: SupervisorObservation = { id, at, branch, trigger: candidate.trigger, outcome: scope?.outcomeId ?? "none",
+        outcomeRevision: scope?.revision ?? "none", settingsRevision: setting.revision, evidenceRevision: digest(id),
+        evidence: candidate.evidence, timing: candidate.timing, gate };
+      const row: SupervisorEvent = await attachRecipient.eventRequest("event-record", { observation });
+      if (row.gate.result !== "review" || row.diagnosis !== null || row.reviewId || !fresh()) {
+        if (row.gate.result === "review" && !fresh()) await diagnose(id, "Evidence or settings changed");
+        return;
+      }
+      if (cooldowns.size >= 64) cooldowns.delete(cooldowns.keys().next().value!);
+      cooldowns.set(cooldownKey, at);
+      clearStall(ctx);
+      stallEvent = observation;
+      stallEvidence = observation.evidence;
+      activeMarker = { id, branch, outcomeRevision: observation.outcomeRevision, settingsRevision: setting.revision, fingerprint: candidate.fingerprint, tool: candidate.tool };
+      if (candidate.fingerprint) pi.appendEntry(STALL, activeMarker);
+      await runStall(ctx, row);
+    } catch { /* A disconnected owner cannot create a steering review. */ }
+    finally {
+      observations.delete(id);
+      if (activeGate === controller) { activeGate = undefined; classifying = false; gateTool = undefined; }
+    }
+  }
+
+  function armDeadline(ctx: ExtensionContext) {
+    clearTimeout(deadlineTimer);
+    const setting = observationSettings();
+    const branch = ctx.sessionManager.getLeafId();
+    if (!turnActive || !setting?.gate.conditions.includes("no-progress") || !branch) return;
+    const minimum = Math.min(goalStallThresholds().stallMs ?? DEFAULT_STALL_THRESHOLDS.stallMs, 2_147_483_647);
+    deadlineTimer = setTimeout(() => {
+      if (scenarioRevision(stall) !== setting.revision) return;
+      void observe(ctx, { trigger: "no-progress", identity: branch, evidence: "No commit, successful edit or plan update was observed during the owner’s active turn.",
+        timing: `Owner progress deadline reached after ${minimum} ms.`, ruleReview: "The owner crossed the no-progress deadline.",
+        ruleSkip: "No active Outcome is available." }, setting);
+    }, minimum);
+    deadlineTimer.unref();
+  }
+
+  function observeHead(ctx: ExtensionContext) {
+    const setting = observationSettings();
+    if (!setting?.gate.conditions.includes("commit-change")) { head = undefined; return; }
+    if (headProbe || !ctx.sessionManager.getSessionFile()) return headProbe;
+    const previous = head;
+    const revision = setting.revision;
+    const generation = turnGeneration;
+    const probe = new Promise<void>(resolve => {
+      execFile("git", ["rev-parse", "--verify", "HEAD"], { cwd: ctx.cwd, timeout: 1500, maxBuffer: 1024, windowsHide: true }, (error, output) => {
+        if (generation !== turnGeneration || scenarioRevision(stall) !== revision) return resolve();
+        const next = output.trim();
+        if (error || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(next)) { head = undefined; return resolve(); }
+        head = next;
+        if (previous && previous !== next) {
+          supersede();
+          clearStall(ctx);
+          armDeadline(ctx);
+          void observe(ctx, { trigger: "commit-change", identity: [ctx.sessionManager.getLeafId(), previous, next],
+            evidence: `Workspace HEAD changed from ${previous} to ${next}.`, timing: "Observed at an owner turn boundary.",
+            ruleSkip: "A commit change is recorded as workspace progress." }, setting);
+        }
+        resolve();
+      });
+    });
+    headProbe = probe;
+    void probe.then(() => { if (headProbe === probe) headProbe = undefined; });
+    return probe;
+  }
+  pi.on("agent_start", async (_event, ctx) => {
+    turnActive = true;
+    await observeHead(ctx);
+    armDeadline(ctx);
+  });
+  pi.on("agent_settled", async (_event, ctx) => {
+    stopTurn();
+    await observeHead(ctx);
+  });
   pi.registerTool({
     name: "supervisor_review", label: "Review Goal",
     description: "Consult Supervisor about scope or a possible progress stall. Shares the proactive review and returns prior advice without another push.",
@@ -321,60 +466,66 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   pi.on("tool_result", (event, ctx) => {
     if (event.toolName.startsWith("supervisor_")) return;
     if (event.toolName === "update_todo" && !event.isError) {
+      supersede();
       clearStall(ctx);
       reset();
+      armDeadline(ctx);
       recordProgress(ctx);
       if (event.input.todo || event.input.goal || event.input.outcome) reviewPlan(ctx);
-      return;
     }
-    const settingsRevision = scenarioRevision(stall);
-    if (!settingsRevision) { if (activeMarker) clearStall(ctx); repeats.reset(); stallObserved = false; return; }
-    const value = readFingerprint(event);
+    const setting = observationSettings();
+    if (!setting) { if (activeMarker) clearStall(ctx); repeats.reset(); stallObserved = false; return; }
+    const conditions = setting.gate.conditions;
+    const value = conditions.includes("repeated-read") ? readFingerprint(event) : undefined;
     const restored = marker(ctx);
-    if (restored && (restored.fingerprint !== value?.fingerprint || restored.settingsRevision !== settingsRevision)) clearStall(ctx);
+    if (restored && (restored.fingerprint && restored.fingerprint !== value?.fingerprint || restored.settingsRevision !== setting.revision)) clearStall(ctx);
     if (value?.fingerprint !== readKey) {
-      if (pendingScenario === stall) pending?.abort();
+      if (readKey) {
+        supersede();
+        if (pendingScenario === stall) pending?.abort();
+      }
       readKey = value?.fingerprint;
       stallEvidence = undefined;
-      stallObserved = !!activeMarker;
+      repeatAnchor = ctx.sessionManager.getLeafId();
+      stallObserved = !!activeMarker?.fingerprint;
     }
     const at = Date.now();
     const wait = event.toolName === "wait_for_operations" && !event.isError ? event.details as { waitId?: string; generation?: number; phase?: string; ownerKind?: string; settled?: boolean } : undefined;
     const healthy = wait?.ownerKind === "parent-session" && wait.phase === "waiting" && wait.settled === false && typeof wait.waitId === "string";
+    if (healthy) {
+      supersede();
+      clearStall(ctx);
+      clearTimeout(deadlineTimer);
+      void observe(ctx, { trigger: "healthy-wait", identity: [wait.waitId, wait.generation],
+        evidence: `Owned durable wait ${wait.waitId!.slice(0, 128)} generation ${wait.generation} is waiting on registered operations.`,
+        timing: "Observed when the owner registered the wait.", ruleSkip: "A registered wait accounts for the lack of progress." }, setting);
+      return;
+    }
+    if (!event.isError && ["edit", "write"].includes(event.toolName)) {
+      supersede();
+      clearStall(ctx);
+      armDeadline(ctx);
+    }
+    if (!event.isError && (gateTool === event.toolName || activeMarker?.tool === event.toolName)) {
+      supersede();
+      clearStall(ctx);
+    }
+    const condition = event.isError ? "tool-error" : "tool-success";
+    if (conditions.includes(condition) && event.toolCallId) {
+      const tool = event.toolName.slice(0, 128);
+      void observe(ctx, { trigger: "tool-outcome", identity: [event.toolCallId, ctx.sessionManager.getLeafId()], cooldownKey: `${condition}:${tool}`, tool,
+        evidence: `${tool} ${event.isError ? "reported an error" : "completed successfully"}.`, timing: "Observed when the owning Pi received the tool result.",
+        ruleSkip: event.isError ? "A tool error alone does not establish a stall." : "The tool completed successfully." }, setting);
+    }
     const minimum = goalStallThresholds().stallMs ?? DEFAULT_STALL_THRESHOLDS.stallMs;
     if (!value) repeats.reset();
     const since = value && !stallObserved ? repeats.record(value.fingerprint, at, minimum) : undefined;
-    if (!healthy && since === undefined) return;
-
-    const branch = ctx.sessionManager.getLeafId();
-    if (!branch) return;
-    const scope = scopeEvidence(ctx.sessionManager.getBranch());
-    const evidence = healthy ? `Owned durable wait ${wait.waitId?.slice(0, 128)} generation ${wait.generation} is waiting on registered operations.` :
-      `Repeated successful ${value!.tool} calls on ${value!.target} since ${new Date(since!).toISOString()} with identical arguments and output. Evidence ${value!.fingerprint}.`;
-    const cooldown = lastAttempt.get(stall);
-    const signature = digest(JSON.stringify([scope?.revision, value?.fingerprint, settingsRevision]));
-    const suppressed = !healthy && cooldown?.key === signature && at - cooldown.at < REVIEW_COOLDOWN_MS;
-    const gate: SupervisorObservation["gate"] = healthy ? { source: "Rule", result: "skip", reason: "A registered wait accounts for the lack of progress." } :
-      !scope ? { source: "Rule", result: "skip", reason: "No active Outcome is available." } :
-      suppressed ? { source: "Rule", result: "suppressed", reason: "This evidence is within the review cooldown." } :
-      { source: "Rule", result: "review", reason: "Identical successful reads crossed the stall interval." };
-    const id = healthy ? digest(JSON.stringify([ctx.sessionManager.getSessionId(), wait.waitId, wait.generation])) : randomUUID();
-    const observation: SupervisorObservation = { id, at, branch, trigger: healthy ? "healthy-wait" : "repeated-read", outcome: scope?.outcomeId ?? "none",
-      outcomeRevision: scope?.revision ?? "none", settingsRevision, evidenceRevision: digest(JSON.stringify([id, value?.fingerprint])),
-      evidence, gate, timing: healthy ? "Observed when the owner registered the wait." : `At least three matching reads across ${at - since!} ms (threshold ${minimum} ms).` };
-    if (!healthy) stallObserved = true;
-    if (gate.result === "review" && value) {
-      stallEvent = observation;
-      stallEvidence = evidence;
-      activeMarker = { id, branch, outcomeRevision: observation.outcomeRevision, settingsRevision, fingerprint: value.fingerprint };
-      pi.appendEntry(STALL, activeMarker);
-    }
-    void attachRecipient.eventRequest("event-record", { observation }).then(async (row: SupervisorEvent) => {
-      if (gate.result !== "review") return;
-      const analysis = runStall(ctx, row);
-      lastAttempt.set(stall, { key: signature, at });
-      await analysis;
-    }).catch(() => { if (!healthy && stallEvent?.id === id) stallObserved = false; });
+    if (!value || since === undefined) return;
+    stallObserved = true;
+    void observe(ctx, { trigger: "repeated-read", identity: [repeatAnchor, value.fingerprint], fingerprint: value.fingerprint,
+      cooldownKey: `repeated-read:${value.fingerprint}`, evidence: `Repeated successful ${value.tool} calls on ${value.target} with identical arguments and output. Evidence ${value.fingerprint}.`,
+      timing: `At least three matching reads across ${at - since} ms (threshold ${minimum} ms).`,
+      ruleReview: "Identical successful reads crossed the stall interval.", ruleSkip: "No active Outcome is available." }, setting);
   });
 }
 

@@ -4,6 +4,7 @@ import { reviewRevision } from "./supervisor-admission.ts";
 import type { SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
 
 const scenario = "stall-diagnosis";
+const triggers = ["healthy-wait", "repeated-read", "commit-change", "tool-outcome", "no-progress"];
 function text(value: unknown, name: string, max = 256) {
   if (typeof value !== "string" || !value.trim() || value.length > max) throw new Error(`Invalid ${name}.`);
   return value;
@@ -19,14 +20,21 @@ function observation(value: unknown): SupervisorObservation {
   if (!value || typeof value !== "object") throw new Error("Invalid Supervisor observation.");
   const row = value as Partial<SupervisorObservation>;
   const gate = row.gate;
-  if (!gate || gate.source !== "Rule" || !["skip", "review", "suppressed", "failure"].includes(gate.result) ||
-      (row.trigger !== "healthy-wait" && row.trigger !== "repeated-read") ||
+  const trigger = row.trigger;
+  if (!gate || !trigger || !triggers.includes(trigger) || typeof gate.source !== "string" || !/^(Rule|Policy|Pi classifier|[\w.-]+\/[\w.\-/:@]+)$/.test(gate.source) ||
+      !["skip", "review", "suppressed", "failure"].includes(gate.result) ||
       typeof row.at !== "number" || !Number.isSafeInteger(row.at) || row.at < 0) throw new Error("Invalid Supervisor observation.");
-  return { id: text(row.id, "event ID"), trigger: row.trigger, at: row.at, branch: text(row.branch, "branch"),
+  if (gate.mode !== undefined && !["Auto", "Decision", "Rule"].includes(gate.mode)) throw new Error("Invalid Supervisor gate mode.");
+  const circuit = gate.circuit;
+  if (circuit && (circuit.state !== "closed" && (circuit.state !== "open" || !Number.isSafeInteger(circuit.until) || circuit.until < 0)))
+    throw new Error("Invalid Supervisor circuit state.");
+  return { id: text(row.id, "event ID"), trigger, at: row.at, branch: text(row.branch, "branch"),
     outcome: text(row.outcome, "Outcome"), outcomeRevision: text(row.outcomeRevision, "Outcome revision"),
     evidenceRevision: text(row.evidenceRevision, "evidence revision"), settingsRevision: text(row.settingsRevision, "settings revision"),
     evidence: text(row.evidence, "evidence", 1024), timing: text(row.timing, "timing", 500),
-    gate: { source: gate.source, result: gate.result, reason: text(gate.reason, "Rule rationale", 500) } };
+    gate: { source: text(gate.source, "gate source", 200), result: gate.result, reason: text(gate.reason, "gate rationale", 500),
+      mode: gate.mode, failure: gate.failure === undefined ? undefined : text(gate.failure, "classifier failure", 200),
+      circuit: circuit?.state === "open" ? { state: "open", until: circuit.until } : circuit && { state: "closed" } } };
 }
 
 export function supervisorEventRuntime(root: string, journal: SupervisorEvents, recipients: SupervisorRecipientRuntime,
@@ -51,6 +59,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
     },
     owner(socket: object, command: Record<string, unknown>) {
       const scope = recipients.eventScope(socket);
+      if (command.action === "event-lookup") return journal.get(scope, text(command.eventId, "event ID")) ?? null;
       if (command.action === "event-record") {
         const row = observation(command.observation);
         if (setting() !== row.settingsRevision) throw new Error("Supervisor settings changed before observation.");
@@ -76,12 +85,12 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       if (command.workspace !== undefined) filters.workspace = text(command.workspace, "workspace", 4096);
       if (command.sessionId !== undefined) filters.sessionId = text(command.sessionId, "session ID");
       if (command.trigger !== undefined) filters.trigger = text(command.trigger, "trigger type");
-      if (command.result !== undefined) filters.result = text(command.result, "Rule result");
+      if (command.result !== undefined) filters.result = text(command.result, "gate result");
       if (command.op === "events") {
         const page = journal.page(filters, { before: cursor(command.cursor), after: cursor(command.after) });
         const enabled = !!setting();
         const covered = filters.workspace && filters.sessionId ? recipients.observing({ workspace: filters.workspace, sessionId: filters.sessionId }) : null;
-        return { ...page, events: page.events.map(publicEvent), coverage: !enabled ? "Repeated-read observations are off." :
+        return { ...page, events: page.events.map(publicEvent), coverage: !enabled ? "Supervisor observations are off." :
           covered === null ? "Observation coverage depends on the owning Pi connection." : covered ? "Owning Pi connected." : "Owning Pi disconnected. Showing saved observations." };
       }
       if (!filters.workspace || !filters.sessionId) throw new Error("Select a workspace and session for this event.");
@@ -90,7 +99,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       if (command.op === "event-detail") return publicEvent(row);
       if (command.op === "event-missed") return publicEvent(journal.reportMissed(row));
       if (command.op !== "event-review") throw new Error("Unknown Supervisor event operation.");
-      if (!setting()) throw new Error("Repeated-read observations are off.");
+      if (!setting()) throw new Error("Supervisor observations are off.");
       journal.request(row);
       recipients.notifyEvent(row);
       return publicEvent(journal.get(row, row.id)!);

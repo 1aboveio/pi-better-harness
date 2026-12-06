@@ -190,6 +190,7 @@ mark { background: #d3eecf; color: var(--ink) }
 .supervisor-coverage { color: var(--muted); font-size: 13px; margin-block-end: 12px }
 .supervisor-event-heading { font-weight: 650; cursor: pointer }
 .supervisor-event-heading .pill,.supervisor-event-heading time { margin-inline-start: 10px }
+.supervisor-event-heading .pill { text-transform: none; white-space: normal; overflow-wrap: anywhere; max-width: calc(100% - 10px) }
 .supervisor-event-heading time { color: var(--muted); font-size: 12px; font-weight: normal }
 .supervisor-event .actions { flex-wrap: wrap }
 .supervisor-row-head,.supervisor-row-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px }
@@ -226,6 +227,8 @@ mark { background: #d3eecf; color: var(--ink) }
 .supervisor-settings-section p:empty { display: none }
 .supervisor-settings-section .catalog-defaults { grid-template-columns: minmax(0,1fr) }
 .supervisor-settings-section .catalog-defaults label { grid-template-columns: minmax(0,1fr) }
+.supervisor-trigger-form .catalog-defaults label.supervisor-trigger-choice { display: flex; align-items: center; gap: 10px }
+.supervisor-trigger-choice input { width: auto; margin: 0 }
 @media(max-width: 760px) {
   .supervisor-rows > li,.supervisor-detail { padding-inline: 12px }
   .supervisor-detail .metadata { column-gap: 10px }
