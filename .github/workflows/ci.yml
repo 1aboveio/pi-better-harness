@@ -175,7 +175,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: ${{ matrix.group == 'launch' && '24.14.1' || '24' }}
           cache: npm
       - name: Install dependencies
         run: npm ci
@@ -879,6 +879,10 @@ jobs:
       - name: Accept tool loading and use permissions in a real SDK worker
         if: matrix.shard == 2
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/continuation.test.mjs
+      - name: Select pinned Node for managed launch tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.1
       - name: Prove subagent launch and bootstrap ownership on Node 24
         working-directory: packages/pi-better-server
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-shard="${{ matrix.shard }}/2" test/runtime-subagent-*.test.ts

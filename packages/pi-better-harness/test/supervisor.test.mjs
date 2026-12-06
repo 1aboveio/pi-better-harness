@@ -200,11 +200,12 @@ test("shared read faults suppress duplicate delivery and verify recovery only fo
   const emit = (id, isError, text) => f.fire("tool_result", { toolName: "bg_task_log", input: { id },
     content: [{ type: "text", text }], isError });
   const failure = "runtime-unhealthy: runtime_get_snapshot timed out";
-  emit("owner-task", false, failure);
+  const correlated = `${failure} (snap-a4de14cc-c053-448a-ad2e-fdc2ad6e3829)`;
+  emit("owner-task", false, correlated);
   await wait(0);
   assert.equal(f.messages.length, 0);
-  emit("owner-task", true, failure);
-  emit("owner-task", true, failure);
+  emit("owner-task", true, correlated);
+  emit("owner-task", true, correlated);
   await wait(0);
   emit("owner-task", true, failure);
   await wait(0);

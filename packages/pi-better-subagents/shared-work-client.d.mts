@@ -1,6 +1,7 @@
 export function socketPathFor(serverDir: string): string;
 export class WorkClient {
     constructor(socketPath: string, agentDir: string, requiredCapabilities?: string[]);
+    lastSnapshotTrace?: { id: string; sentAt: number; receivedAt?: number; timedOutAt?: number };
     ready: Promise<any>;
     request(type: string, params?: object): Promise<any>;
     snapshot?: any;
