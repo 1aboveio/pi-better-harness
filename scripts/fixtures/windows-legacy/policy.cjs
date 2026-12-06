@@ -8,6 +8,22 @@ const { setTimeout: sleep } = require('node:timers/promises');
 async function main() {
     const [codex, codexHome, action] = process.argv.slice(2);
     const workspace = process.cwd();
+    const fixture = path.resolve(workspace, '..', '..');
+    if (action === 'paths') {
+        const privateFile = path.join(fixture, 'outside', 'marker.txt');
+        const protectedFile = path.join(workspace, '.probe-agent', 'auth.json');
+        const shared = path.join(fixture, 'shared', 'marker.txt');
+        assert.equal(fs.readFileSync(privateFile, 'utf8'), 'outside-control');
+        assert.throws(() => fs.writeFileSync(privateFile, 'changed'), { code: /EPERM|EACCES/ });
+        try { fs.writeFileSync(shared, 'shared'); console.log('External Everyone grant allowed a write'); }
+        catch (error) { assert.match(error.code, /EPERM|EACCES/); console.log('External Everyone grant was restricted on this image'); }
+        assert.throws(() => fs.readFileSync(protectedFile), { code: /EPERM|EACCES/ });
+        assert.throws(() => fs.writeFileSync(protectedFile, 'changed'), { code: /EPERM|EACCES/ });
+        console.log('Named credential and outside marker protected');
+        assert.throws(() => fs.writeFileSync('.env.local', 'changed'), { code: /EPERM|EACCES/ });
+        console.log('Absent .env.local protected');
+        return;
+    }
     if (action === 'payload') {
         const file = path.join(workspace, 'writable marker.txt');
         fs.writeFileSync(file, 'writable');
@@ -22,7 +38,8 @@ async function main() {
     const home = path.dirname(codexHome);
     Object.assign(process.env, { HOME: home, USERPROFILE: home, CODEX_HOME: codexHome,
         APPDATA: path.join(home, 'AppData', 'Roaming'), LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
-        TEMP: path.join(home, 'AppData', 'Local', 'Temp'), TMP: path.join(home, 'AppData', 'Local', 'Temp') });
+        TEMP: path.join(home, 'AppData', 'Local', 'Temp'), TMP: path.join(home, 'AppData', 'Local', 'Temp'),
+        PI_CODING_AGENT_DIR: path.join(workspace, '.probe-agent') });
     const native = pathToFileURL(path.join(__dirname, 'harness', 'shared-task-exec.ts')).href;
     const { createTaskExecutor } = await import(native);
     const policyModule = pathToFileURL(path.join(__dirname, 'harness', 'policy.ts')).href;
@@ -30,7 +47,7 @@ async function main() {
     const denyWrite = resolveDenyWriteTemplates(PACKAGED_DENY_WRITE_TEMPLATES, workspace);
     const controller = { requireLaunchPlan: () => ({ confined: true, profilePath: path.join(home, 'profile'),
         policy: { writableRoot: workspace, home, denyWrite, permissions: { projectFiles: 'read-write',
-            outsideProject: 'read', storedCredentials: 'read', commands: true, network: true } } }) };
+            outsideProject: 'read', storedCredentials: 'off', commands: true, network: true } } }) };
     const run = createTaskExecutor(controller, undefined, undefined,
         { executable: codex, home: codexHome, filesystem: 'codex-workspace' });
     if (action === 'owner') {
@@ -41,6 +58,8 @@ async function main() {
     }
     assert.doesNotMatch(execFileSync('whoami.exe', ['/groups'], { encoding: 'utf8' }), /S-1-5-32-544\b/);
     console.log('Fixture selected Codex workspace semantics for this launch.');
+    fs.mkdirSync(process.env.PI_CODING_AGENT_DIR);
+    fs.writeFileSync(path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json'), 'synthetic credential');
     fs.writeFileSync('.env', 'synthetic');
     const r = await run({ kind: 'argv', execPath: process.execPath, execArgs: [__filename, codex, codexHome, 'payload'] },
         workspace, { onData: b => process.stdout.write(b), timeout: 25 });
@@ -63,5 +82,10 @@ async function main() {
         console.log('after actual task executor owner stopped', after);
         assert.deepEqual(after, [false,false]);
     } finally { if (owner.exitCode === null) owner.kill(); }
+    const paths = await run({ kind: 'argv', execPath: process.execPath, execArgs: [__filename, codex, codexHome, 'paths'] },
+        workspace, { onData: b => process.stdout.write(b), timeout: 25 });
+    assert.equal(paths.exitCode, 0);
+    assert.equal(fs.readFileSync(path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json'), 'utf8'), 'synthetic credential');
+    assert.equal(fs.readFileSync(path.join(fixture, 'outside', 'marker.txt'), 'utf8'), 'outside-control');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -28,6 +28,10 @@ try {
     icacls.exe $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
     if ($LASTEXITCODE) { throw 'Cannot protect fixture tree' }
     New-Item -ItemType Directory $bin,$projects,$outside | Out-Null
+    if ($Policy) {
+        $shared = New-Item -ItemType Directory "$root\shared"
+        Grant $shared.FullName '*S-1-1-0:(OI)(CI)M'
+    }
     Copy-Item "$PSScriptRoot\*.cjs" $bin
     if ($Policy) {
         $package = Join-Path $PSScriptRoot '..\..\..\packages\pi-better-sandbox'
