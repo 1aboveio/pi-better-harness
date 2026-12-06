@@ -106,9 +106,9 @@ if (runtimeRoot !== undefined) {
 
   const sharedObjects = process.report.getReport().sharedObjects;
   const observedImage = (expected) => {
-    const canonical = realpathSync(expected).toLowerCase();
+    const canonical = realpathSync.native(expected).toLowerCase();
     const matches = sharedObjects.filter(path => basename(path).toLowerCase() === basename(canonical));
-    assert.deepEqual(matches.map(path => realpathSync(path).toLowerCase()), [canonical], `Loaded image ${basename(expected)}`);
+    assert.deepEqual(matches.map(path => realpathSync.native(path).toLowerCase()), [canonical], `Loaded image ${basename(expected)}`);
     return matches[0];
   };
   const system = join(windowsSystemRoot(), "System32");
