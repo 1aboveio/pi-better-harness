@@ -86,23 +86,24 @@ The [existing `windows-corporate` run](https://github.com/1aboveio/pi-better-har
 
 The opt-in `windows-corporate` job now enables `-SealedRuntimeProbe` on its existing packaged staging step. The verifier checks that its account is an ordinary user and verifies the staged executable digest. It then runs the three JSON modes in separate pinned Node processes. In a separate probe process it uses the staged Windows binding for a read-only process creation-time query, checks Koffi package metadata, and reports the actual Node, Koffi, `kernel32`, `advapi32` and `ntdll` image paths. Node's report implementation enumerates loaded Windows modules with `EnumProcessModules` and `GetModuleFileNameW`. The log is a point-in-time snapshot of selected loaded images. DLL lookup history, bootstrap image closure and other native call sites still need qualification. [Corporate CI step](../../.github/workflows/ci.yml#L70) · [Ordinary-user verifier](../../scripts/verify-windows-managed-artifact.mjs) · [Node Windows image enumeration](https://github.com/nodejs/node/blob/v24.14.1/src/debug_utils.cc#L470)
 
-The CI owner can dispatch the workflow after the research commit is on the selected remote ref. The `windows_corporate_baseline` switch selects the old #1044 revision. The new native observations are pending dispatch.
+The [native rerun](https://github.com/1aboveio/pi-better-harness/actions/runs/47615340571) passed at `5b1f8293ad80b4440c311bc2c867f50556c8867f`. The ordinary-account verifier observed both hooks block the external JSON load and permit the internal one. The `load-only` hook still returned external paths from ESM and CommonJS resolution and metadata lookup. The `resolve-allowlist` hook blocked ESM resolution, while CommonJS resolution and metadata lookup still returned external paths. The staged Node 24.14.1 and Koffi 3.4.0 images matched the selected release. The three observed Windows DLLs matched System32. The same job passed packaged staging, concurrent offline reuse, junction and cache integrity checks, and denied a distinct peer account access to both tested pipe directions. These results apply to the incumbent strict layout and the separate JSON probe. [Job log](https://github.com/1aboveio/pi-better-harness/actions/runs/47615340571/job/145974092841)
+
+To repeat the test, dispatch the opt-in workflow on a remote research ref. The `windows_corporate_baseline` switch selects the old #1044 revision.
 
 ```bash
 gh workflow view ci.yml --repo 1aboveio/pi-better-harness
-gh run view 47572889417 --repo 1aboveio/pi-better-harness --json jobs,headSha,headBranch
-gh run view 47572889417 --repo 1aboveio/pi-better-harness --log
-# For the CI owner, with the remote branch containing this commit:
+gh run view 47615340571 --repo 1aboveio/pi-better-harness --json jobs,headSha,headBranch
+gh run view 47615340571 --repo 1aboveio/pi-better-harness --log
 gh workflow run ci.yml --repo 1aboveio/pi-better-harness --ref "$RESEARCH_REF" \
   -f windows_corporate=true -f windows_corporate_baseline=false
 ```
 
 | Required evidence | Status and follow-up |
 | --- | --- |
-| Current strict-policy control and safe fixed NTFS volume | Historical native pass on the older ref above. Repeat on the exact candidate revision. Capture runner image, OS build, file system, Node archive/executable digests and effective user/token. |
+| Current strict-policy control and safe fixed NTFS volume | Native passes on the historical baseline and research ref above. Repeat when testing an integrated candidate. Capture runner image, OS build, file system, Node archive/executable digests and effective user/token. |
 | Protected child below corporate OI/CI `0x1201bf` and fixed-volume-root `0x4` | Corporate strict refusal observed. Both candidate positive cases and exact `0x4` strict refusal remain untested. Reuse the isolated VHDX and ordinary account, with distinct peer identity and production policy unchanged. Capture redacted SDDL and effective rights before and after. |
 | Negative ACL and integrity controls | Require evidence for untrusted modify, delete or replace rights, owner/DACL changes, unsafe inheritance, reparse/substitution, stale or tampered state/code and concurrent publication. Use only disposable fixture paths and deterministic data. |
-| Resolver, package metadata and native images | Checked-in JSON probe passed on macOS. The corporate job now requests the pinned Windows rerun and selected staged image provenance. Candidate preloads, static and TS loading, package scopes, cache handling and the rest of the native load graph remain untested. Capture image loads and relevant failed lookups with a native trace such as [Microsoft Process Monitor](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon). |
+| Resolver, package metadata and native images | JSON probe results match on macOS and Windows. The pinned Windows probe verified five selected image paths. Candidate preloads, static and TS loading, package scopes, cache handling and the rest of the native load graph remain untested. Capture image loads and relevant failed lookups with a native trace such as [Microsoft Process Monitor](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon). |
 | Trusted runtime lifecycle and compatibility | Use the inventory above to qualify install, cold and cached launch, activation and rollback, guardian restart, detached runners, managed subagents and replacement threads. Capture a deterministic provider/worker run on the reviewed candidate. |
 
 A native Windows Server run can qualify fixture behavior on that build. Corporate Windows 11 application control, endpoint controls and proxies remain separately unverified. Reopen the ACL admission question only after both target cases and adverse controls pass for the full trusted lifecycle on Windows x64 under the ordinary account. Preserve the runtime identity and owner fencing throughout upgrade and rollback. Coordinate follow-up with the Runtime Doctor and candidate-selection owners from #1049 and #1045. [Issue acceptance criteria](https://github.com/1aboveio/pi-better-harness/issues/1066)
