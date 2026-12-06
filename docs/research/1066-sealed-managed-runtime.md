@@ -124,6 +124,22 @@ In every case, CommonJS and ESM resolved and read the outside JSON marker, and `
 
 The fixture created the benign marker. It did not demonstrate a peer supplying a dependency to a real Managed launch. The experiment imported a verified C1 tree and exercised the existing Managed lifecycle separately with the incumbent artifact. C1 Managed launch, Guardian restart, workers, activation and rollback remain unqualified. A successor design must close ancestor lookup before a lifecycle pass can support any change in cache admission.
 
+## Does a closed loader require a preassembled release?
+
+C1 becomes optional if the current installer (A) can assemble the release in a trusted location available to the ordinary user, and a verified bootstrap closes module, metadata and native loading before the installed tree runs. A currently runs the pinned installer, npm and the SDK/Server import check under the selected cache ancestry. Changing the runtime loader alone leaves that earlier boundary in place. Separate the trusted assembly location from the destination in any A experiment, verify the destination copy against the assembly inventory, and retain the existing destination-local publication and rollback checks. C1 moves npm off the host and uses the same destination verification and launch requirements. [Local staging](../../packages/pi-better-server/src/startup/stage-local.ts#L129) · [Pinned installer](../../packages/pi-better-server/scripts/private-runtime/installer.ts#L145)
+
+The [loader comparison](../../scripts/experiments/loader-boundary-comparison.mjs) ran against inert JSON packages on macOS arm64 and on [native Windows x64 as an ordinary user](https://github.com/1aboveio/pi-better-harness/actions/runs/47669035526/job/146143594634), using Node `24.14.1`. The Windows revision was `e89afaff33f76e1c37b13a109e709367ada0bc07`. All modes disabled global module search, and the in-tree package loaded through CommonJS and ESM in each mode.
+
+| Mode | External JSON via CommonJS and ESM | External `require.resolve()` | External `findPackageJSON()` | Direct `fs` read of external JSON |
+| --- | --- | --- | --- | --- |
+| Stock | Loaded | Returned path | Returned path | Read |
+| `--permission` with read access only to the fixture tree | Denied | Denied | Returned path | Denied |
+| Targeted synchronous resolver map for the two fixture names | Denied | Returned path | Returned path | Read |
+
+The metadata column records a returned path. It does not establish that an actual Managed worker consumed that metadata. Neither tested mechanism qualifies as a complete loader boundary. The comparison used a disposable temporary tree, and the same Windows job separately reran the exact-ACL C1 staging and strict-policy controls. It did not run the new constraints throughout Managed or validate trusted scratch availability on the affected machines.
+
+For the next experiment, qualify a trusted bootstrap on the three existing ACL fixtures. Require the outside package and metadata controls to pass before testing the full Managed lifecycle. If local trusted assembly is also available without IT changes, keep A as the simpler distribution. If local npm assembly is the remaining blocker, use C1 for the same verified launch contract. Keep current admission until the destination, native loading and lifecycle checks pass.
+
 ## Reproduction
 
 From the checkout root on macOS arm64, run the footprint probe in Bash. It stages only released artifacts and the checked-in dependency lock into a fresh temporary directory. `curl`, `jq`, `rg`, `shasum`, `unzip` and BSD `tar` are required. To retry a single target after an interruption, use a fresh measurement directory and restrict the `for target` loop to that target. For Windows qualification, use the pinned Windows executable and native npm behavior.
