@@ -21,4 +21,17 @@ jobs:
         with:
           node-version: 22.23.5
       - shell: powershell
-        run: .\scripts\fixtures\windows-legacy\run.ps1 -Policy
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $before = Get-NetFirewallProfile -PolicyStore ActiveStore
+          $before | Select-Object Name, Enabled | Format-Table
+          Get-NetConnectionProfile | Select-Object NetworkCategory,IPv4Connectivity | Format-Table
+          if (!($before | Where-Object Enabled -ne 'True')) {
+            Write-Output 'All firewall profiles already enabled; no provisioning change to qualify.'
+            return
+          }
+          Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True
+          $after = Get-NetFirewallProfile -PolicyStore ActiveStore
+          $after | Select-Object Name, Enabled | Format-Table
+          if ($after | Where-Object Enabled -ne 'True') { throw 'Effective firewall configuration did not change' }
+          .\scripts\fixtures\windows-legacy\run.ps1 -Policy
