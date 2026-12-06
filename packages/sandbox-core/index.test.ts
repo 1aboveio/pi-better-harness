@@ -314,6 +314,19 @@ describe("sandbox-core support diagnostics", () => {
 
     // @covers sandbox.backend-selection
     // @level unit
+    it("refuses a required Windows wrapper before writing a profile for a legacy caller", () => {
+        const base = mkdtempSync(join(tmpdir(), "sbxcore-win32-"));
+        try {
+            const args = sandboxArgs(base, base);
+            assert.throws(() => buildSandboxCommand(args, { platform: () => "win32" }), /unsupported on win32/);
+            assert.equal(existsSync(args.profilePath), false);
+        } finally {
+            rmSync(base, { recursive: true, force: true });
+        }
+    });
+
+    // @covers sandbox.backend-selection
+    // @level unit
     it("routes backend discovery through the injected seams instead of the host", () => {
         let looked = 0;
         const seams = {
