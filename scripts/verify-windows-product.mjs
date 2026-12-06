@@ -228,6 +228,52 @@ function verifyStartupProfile(directory, entries, modes) {
     });
   }
 }
+function verifyC1Experiment() {
+  const releases = join(approvedCache, "releases");
+  const entries = readdirSync(releases).filter(name => /^[a-f0-9]{64}$/.test(name));
+  assert.equal(entries.length, 1, "Expected one verified Windows runtime release");
+  const source = join(releases, entries[0]);
+  const { root: runtimeRoot, node } = JSON.parse(readFileSync(join(source, "runtime.json"), "utf8"));
+  assert.equal(runtimeRoot, source);
+  const artifact = join(packages, "c1-artifact");
+  const repeatArtifact = join(packages, "c1-artifact-repeat");
+  const artifactScript = fileURLToPath(new URL("./experiments/c1-artifact.mjs", import.meta.url));
+  const probeScript = fileURLToPath(new URL("./experiments/c1-windows-probe.mjs", import.meta.url));
+  const invoke = (args, cwd = packages) => {
+    const result = spawnSync(node, args, {
+      cwd, env: { SystemRoot: process.env.SystemRoot, TEMP: temp, TMP: temp },
+      encoding: "utf8", windowsHide: true, timeout: 240000,
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, [result.stdout, result.stderr].filter(Boolean).join("\n"));
+    return result.stdout;
+  };
+  const build = directory => invoke([artifactScript, "build", source, directory]).trim().split(/\r?\n/).at(-1);
+  const digest = build(artifact);
+  assert.match(digest, /^[a-f0-9]{64}$/);
+  assert.equal(build(repeatArtifact), digest, "Repeated builder manifest differs");
+  console.log("C1 repeated artifact manifest", digest);
+
+  for (const [name, directory] of [
+    ["strict", approvedCache],
+    ["volume-0x4", readFileSync("corporate-volume-cache.txt", "utf8")],
+    ["profile-0x1201bf", readFileSync("corporate-c1-profile-child.txt", "utf8")],
+  ]) {
+    const destination = join(directory, "c1-verified-tree");
+    const anchor = name === "strict" ? directory : dirname(directory);
+    const marker = join(anchor, "node_modules", "pi-1066-marker");
+    mkdirSync(marker, { recursive: true });
+    try {
+      writeFileSync(join(marker, "package.json"), JSON.stringify({ name: "pi-1066-marker", exports: "./marker.json" }), { flag: "wx" });
+      writeFileSync(join(marker, "marker.json"), JSON.stringify({ fixture: "outside-data" }), { flag: "wx" });
+      invoke([artifactScript, "stage", artifact, digest, destination]);
+      console.log(invoke([probeScript, destination, name], directory).trim());
+    } finally {
+      rmSync(marker, { recursive: true, force: true });
+    }
+  }
+}
+
 try {
   npmRun(install, ["install", ...candidates, ...sdk]);
   if (!registry && !baseline) verifyDoctor(install);
@@ -265,6 +311,7 @@ try {
         assert.equal(existsSync(join(approvedCache, "releases")), false);
         verify(install, "switch-cache");
         assert.ok(readdirSync(join(approvedCache, "releases")).length, "cold start did not populate the override cache");
+        if (process.argv.includes("--c1-experiment")) verifyC1Experiment();
       }
       const reinstall = join(packages, "clean reinstall");
       mkdirSync(reinstall);

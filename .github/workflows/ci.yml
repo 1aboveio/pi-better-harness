@@ -13,6 +13,10 @@ on:
         description: Observe the #1044 base packages with the current corporate fixture
         type: boolean
         default: false
+      windows_corporate_c1:
+        description: Run the isolated C1 artifact and loader experiment
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -66,7 +70,7 @@ jobs:
           New-Item -ItemType Directory -Path runtime-packs | Out-Null
           npm.cmd pack --silent --pack-destination runtime-packs -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs -Product -CorporateProfile
+          & .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs -Product -CorporateProfile -C1Experiment:('${{ inputs.windows_corporate_c1 }}' -eq 'true')
       - name: Verify packaged staging, concurrent reuse and cross-user IPC
         if: ${{ !inputs.windows_corporate_baseline }}
         shell: powershell

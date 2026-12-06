@@ -6,11 +6,13 @@ param(
     [Parameter(ParameterSetName='Provision')][switch] $CorporateBaseline,
     [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(ParameterSetName='Provision')][switch] $SealedRuntimeProbe,
+    [Parameter(ParameterSetName='Provision')][switch] $C1Experiment,
     [Parameter(Mandatory,ParameterSetName='Peer')][string] $ObservePipeIn
 )
 $ErrorActionPreference = 'Stop'
 if ($CorporateBaseline -and (!$Product -or !$CorporateProfile)) { throw 'CorporateBaseline requires Product and CorporateProfile.' }
 if ($SealedRuntimeProbe -and $Product) { throw 'SealedRuntimeProbe requires the packaged staging fixture.' }
+if ($C1Experiment -and (!$Product -or !$CorporateProfile -or $CorporateBaseline -or $DirectOnly)) { throw 'C1Experiment requires the current corporate product fixture.' }
 
 function Test-ForeignPipe([string] $exchange) {
     $endpoint = [IO.File]::ReadAllText("$exchange/pipe.txt")
@@ -152,6 +154,24 @@ try {
             $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($unknown,'ReadAndExecute,Write','ContainerInherit,ObjectInherit','None','Allow'))
             Set-Acl -LiteralPath $autoPolicy.FullName -AclObject $acl
             $autoBefore = Read-FixtureAllowAce $autoPolicy.FullName $unknown 0x1201bf 'ObjectInherit,ContainerInherit' 'Synthetic Auto ancestor before'
+            if ($C1Experiment) {
+                # Only the disposable child has a protected DACL. The tested ancestor keeps its inheritable grant.
+                $profileChild = New-Item -ItemType Directory -Path (Join-Path $autoPolicy.FullName 'c1-private')
+                Set-Acl -LiteralPath $profileChild.FullName -AclObject $volumeAcl
+                $profileChildBefore = Get-Acl -LiteralPath $profileChild.FullName
+                if (!$profileChildBefore.AreAccessRulesProtected) { throw 'Expected a protected C1 profile child.' }
+                $volumeChildBefore = (Get-Acl -LiteralPath $rejectCache.FullName).Sddl
+                [IO.File]::WriteAllText("$root/corporate-c1-profile-child.txt",$profileChild.FullName)
+                $experiments = New-Item -ItemType Directory -Path "$scripts/experiments"
+                Copy-Item "$PSScriptRoot/experiments/c1-artifact.mjs","$PSScriptRoot/experiments/c1-windows-probe.mjs" $experiments.FullName
+                $fixtureServer = Join-Path $root 'packages/pi-better-server'
+                $fixtureFormat = New-Item -ItemType Directory -Path "$fixtureServer/scripts/private-runtime" -Force
+                $fixtureStartup = New-Item -ItemType Directory -Path "$fixtureServer/src/startup" -Force
+                $repoServer = Join-Path $PSScriptRoot '../packages/pi-better-server'
+                Copy-Item "$repoServer/src/startup/artifact.ts" $fixtureStartup.FullName
+                Copy-Item "$repoServer/scripts/private-runtime/format.ts","$repoServer/scripts/private-runtime/package.json","$repoServer/scripts/private-runtime/package-lock.json" $fixtureFormat.FullName
+                $productArgs += '--c1-experiment'
+            }
             $productArgs += '--corporate-profile','--batch-session'
             if ($CorporateBaseline) { $productArgs += '--baseline' }
         }
@@ -178,6 +198,11 @@ try {
                 }
                 $autoAfter = Read-FixtureAllowAce $autoPolicy.FullName $unknown 0x1201bf 'ObjectInherit,ContainerInherit' 'Synthetic Auto ancestor after'
                 if ($autoAfter -ne $autoBefore -or (Get-Acl $policy.FullName).Sddl -ne $before) { throw 'Corporate profile fixture ACL changed.' }
+                if ($C1Experiment) {
+                    if ((Get-Acl -LiteralPath $profileChild.FullName).Sddl -ne $profileChildBefore.Sddl -or
+                        (Get-Acl -LiteralPath $rejectCache.FullName).Sddl -ne $volumeChildBefore) { throw 'C1 fixture child ACL changed.' }
+                    Write-Host 'C1 fixture child ACLs were unchanged.'
+                }
             } catch {
                 if ($child.ExitCode -eq 0) { throw }
                 Write-Host "Post-run ACL verification also failed: $($_.Exception.Message)"
