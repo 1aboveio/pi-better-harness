@@ -41,7 +41,10 @@ try {
     $runner = Account 'PiRunner'
     $accounts += $runner
     foreach ($a in $accounts) { Grant $work ('*{0}:(OI)(CI)M' -f $a.User.SID.Value) }
-    Grant $work '*S-1-5-21-19-23-29-31:(OI)(CI)(RX,W)'
+    $acl = [IO.Directory]::GetAccessControl($work)
+    $ruleSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-19-23-29-31')
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($ruleSid,'ReadAndExecute,Write','ObjectInherit,ContainerInherit','None','Allow'))
+    [IO.Directory]::SetAccessControl($work,$acl)
     Grant $outside ('*{0}:(OI)(CI)M' -f $owner.User.SID.Value)
     $init = Start-Process whoami.exe -Credential $owner.Cred -LoadUserProfile -WorkingDirectory $root -Wait -PassThru
     if ($init.ExitCode) { throw 'Cannot load caller profile' }
