@@ -77,7 +77,7 @@ export function createSupervisorRecovery(root: string, sources: {
           const due = reminder.get(owner.workspace, owner.sessionId, item.outcome, item.id)?.due;
           const active = item.outcome === view.outcome && item.status !== "verified";
           return { ...item, history, canRemind: !!revision && active && due === undefined,
-            ...(typeof due === "number" && { reminder: { due, status: due <= now() ? "due" : active ? "scheduled" : "retired" } }) };
+            ...(typeof due === "number" && { reminder: { due, status: !active ? "retired" : due <= now() ? "due" : "scheduled" } }) };
         }) };
       });
     },

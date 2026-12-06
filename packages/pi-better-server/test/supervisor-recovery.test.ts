@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -40,12 +40,52 @@ test("a one-time reminder survives reopen and reads only the changed owner's tra
     const restarted = service();
     assert.deepEqual((await restarted.list(owner)).commitments[0]?.reminder, { due: 61_000, status: "scheduled" });
     now = 61_000;
-    const [item] = (await restarted.list(owner)).commitments;
+    const commitments = (await restarted.list(owner)).commitments;
+    assert.equal(commitments.length, 1);
+    const [item] = commitments;
     assert.deepEqual(item?.reminder, { due: 61_000, status: "due" });
     assert.equal(item?.canRemind, false);
     assert.equal(item?.history[0]?.evidence, "call-1");
     assert.deepEqual(reads, Array(6).fill(owner.sessionId));
     assert.deepEqual(checks, Array(2).fill(owner.sessionId));
     t.diagnostic(JSON.stringify({ unrelated, transcriptReads: reads.length, ownerChecks: checks.length, persistedReminders: 1 }));
+  }
+});
+
+test("a retired reminder cannot come due after verification or an Outcome change", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-retired-reminder-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["commitment-followup"] } } }));
+  for (const retirement of ["verified", "inactive Outcome"]) {
+    await t.test(retirement, async () => {
+      let now = 1_000;
+      const owner = { workspace: root, sessionId: retirement };
+      const path = join(root, `${owner.sessionId}.jsonl`);
+      const customEntry = (id: string, parentId: string | null, customType: string, data: unknown) => ({
+        type: "custom", id, parentId, timestamp: new Date(now).toISOString(), customType: `pi-better-harness:${customType}`, data,
+      });
+      const item = { id: "recovery", outcome: "outcome", action: "Restore service", verification: "Check status", status: "attempted" };
+      writeFileSync(path, [
+        { type: "session", version: 3, id: owner.sessionId, timestamp: new Date(now).toISOString(), cwd: root },
+        customEntry("outcome", null, "outcome", { outcome: { status: "active" } }),
+        customEntry("attempt", "outcome", "supervisor-commitment", item),
+      ].map(entry => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+      const service = createSupervisorRecovery(root, { allowed: () => true,
+        branch: (owner, path) => readOwnerBranch(path, owner), current: async () => true, now: () => now });
+      service.attach(owner, path);
+      const { due } = await service.schedule(owner, { commitmentId: item.id, commitmentEntry: "attempt", minutes: 1 });
+      now = due - 1;
+      const update = retirement === "verified"
+        ? customEntry("verified", "attempt", "supervisor-commitment", { ...item, status: "verified", evidence: "check" })
+        : customEntry("new-outcome", "attempt", "outcome", { outcome: { status: "active" } });
+      appendFileSync(path, JSON.stringify(update) + "\n");
+
+      const reminder = async () => (await service.list(owner)).commitments[0]?.reminder;
+      assert.deepEqual(await reminder(), { due, status: "retired" });
+      now = due;
+      assert.deepEqual(await reminder(), { due, status: "retired" });
+      now = due + 1;
+      assert.deepEqual(await reminder(), { due, status: "retired" });
+    });
   }
 });
