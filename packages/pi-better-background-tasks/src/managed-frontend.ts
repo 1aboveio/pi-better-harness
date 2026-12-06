@@ -42,6 +42,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
     const cachedTask = (id: string) => rows.find(row => row.id === id) ?? retainedTasks.get(id);
     let adoptedScope: string | undefined;
     let observing = false;
+    let requestedNavigatorObservation = false;
     const scopeOf = (context: ExtensionContext) => JSON.stringify([context.cwd, context.sessionManager.getSessionId()]);
     const ownership = new Map<string, { operationId: string; owner: { kind: string; sessionId: string; workspace: string } }>();
     const adoptContext = (context: ExtensionContext) => {
@@ -210,10 +211,17 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
         void reconcile().catch(() => { if (generation === version) observing = false; });
     };
     const host = {
-        activateManagedTools() { if (managedSelected()) for (const register of managedRegistrations.splice(0)) register(); },
+        activateManagedTools() {
+            if (!managedSelected()) return;
+            for (const register of managedRegistrations.splice(0)) register();
+            if (requestedNavigatorObservation) {
+                requestedNavigatorObservation = false;
+                activate();
+            }
+        },
         async reconcileNow() { await reconcile(); while (refresh) await refresh; },
         start(context: ExtensionContext, restore = true) {
-            adoptContext(context); generation++; observing = false;
+            adoptContext(context); generation++; observing = false; requestedNavigatorObservation = false;
             if (restore) activate();
         },
         noteParentContext(context: ExtensionContext) { adoptContext(context); generation++; if (managedSelected()) void reconcile().catch(() => undefined); },
@@ -223,6 +231,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             handoffRetry = attentionRetry = undefined;
             retryAt = Infinity;
             observing = false;
+            requestedNavigatorObservation = false;
             ctx = undefined;
             adoptedScope = undefined;
             generation++;
@@ -370,7 +379,10 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
         } });
     registerObservedWaitClient(proxy, host as unknown as ObservedWaitHost);
     const ui: ManagedBackgroundNavigator = {
-        onOpen: () => { if (managedSelected()) activate(); },
+        onOpen: () => {
+            if (managedSelected()) activate();
+            else if (ctx && profile?.snapshot().managed.status === 'pending') requestedNavigatorObservation = true;
+        },
         rows: () => legacyRows,
         prepareDetail(id, options) {
             const lines = options?.logTailLines ?? 40, key = `${id}:${lines}`;

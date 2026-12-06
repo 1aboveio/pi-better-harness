@@ -41,6 +41,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
     const cachedTask = (id) => rows.find(row => row.id === id) ?? retainedTasks.get(id);
     let adoptedScope;
     let observing = false;
+    let requestedNavigatorObservation = false;
     const scopeOf = (context) => JSON.stringify([context.cwd, context.sessionManager.getSessionId()]);
     const ownership = new Map();
     const adoptContext = (context) => {
@@ -260,15 +261,23 @@ export function createManagedBackgroundFrontend(pi, routing) {
             observing = false; });
     };
     const host = {
-        activateManagedTools() { if (managedSelected())
+        activateManagedTools() {
+            if (!managedSelected())
+                return;
             for (const register of managedRegistrations.splice(0))
-                register(); },
+                register();
+            if (requestedNavigatorObservation) {
+                requestedNavigatorObservation = false;
+                activate();
+            }
+        },
         async reconcileNow() { await reconcile(); while (refresh)
             await refresh; },
         start(context, restore = true) {
             adoptContext(context);
             generation++;
             observing = false;
+            requestedNavigatorObservation = false;
             if (restore)
                 activate();
         },
@@ -280,6 +289,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
             handoffRetry = attentionRetry = undefined;
             retryAt = Infinity;
             observing = false;
+            requestedNavigatorObservation = false;
             ctx = undefined;
             adoptedScope = undefined;
             generation++;
@@ -462,8 +472,12 @@ export function createManagedBackgroundFrontend(pi, routing) {
         } });
     registerObservedWaitClient(proxy, host);
     const ui = {
-        onOpen: () => { if (managedSelected())
-            activate(); },
+        onOpen: () => {
+            if (managedSelected())
+                activate();
+            else if (ctx && profile?.snapshot().managed.status === 'pending')
+                requestedNavigatorObservation = true;
+        },
         rows: () => legacyRows,
         prepareDetail(id, options) {
             const lines = options?.logTailLines ?? 40, key = `${id}:${lines}`;

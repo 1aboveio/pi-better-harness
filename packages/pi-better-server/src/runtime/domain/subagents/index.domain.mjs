@@ -1918,14 +1918,14 @@ function createSubagentTranscriptComponent(detail, theme) {
     }
     return container;
 }
-function ensureSubagentProvider() {
+function ensureSubagentProvider(onOpen = () => { void activateWorkObservation(); }) {
     if (unregisterSubagentProvider)
         return;
     const provider = {
         id: "subagents",
         label: "Subagents",
         priority: 10,
-        onOpen: () => { void activateWorkObservation(); },
+        onOpen,
         visibleCount: () => navigatorRunningCount(),
         // The last worker becoming terminal must not hide its retained result.
         showSection: (rows) => rows.length > 0,
@@ -2813,7 +2813,13 @@ function installSubagents(pi, managed) {
     // coordinator follow-ups that fire outside a tool-call stack (#65).
     healthPi = pi;
     recoverWorkerWaitsAfterExit = reconcileWorkerWaits;
-    ensureSubagentProvider();
+    let requestedNavigatorObservation = false;
+    ensureSubagentProvider(() => {
+        if (profile?.snapshot().managed.status === "pending")
+            requestedNavigatorObservation = true;
+        else
+            void activateWorkObservation();
+    });
     registerSubagentsGoalProvider(pi);
     observeSandboxPermissions(pi);
     // Record admission identities during registration: inventory actions are not
@@ -4885,6 +4891,7 @@ function installSubagents(pi, managed) {
         // switch), so the previous session's teardown no longer applies: the
         // replacing session owns this instance's supervision loops (#625).
         sessionTornDown = false;
+        requestedNavigatorObservation = false;
         const startupPending = profile?.start();
         pendingNavigatorDismissals.clear();
         await foreground.close();
@@ -4922,7 +4929,8 @@ function installSubagents(pi, managed) {
             bindManagedObservation(ctx);
             if (!hasWorkObservationContext() || !activeCallbackOrigin)
                 return;
-            if (shouldRestoreWorkObservation(event, ctx.sessionManager)) {
+            if (requestedNavigatorObservation || shouldRestoreWorkObservation(event, ctx.sessionManager)) {
+                requestedNavigatorObservation = false;
                 restoreObservation = setImmediate(() => { void activateWorkObservation(); });
             }
             else {

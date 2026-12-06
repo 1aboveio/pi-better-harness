@@ -39,10 +39,7 @@ function supervisor(pi: ExtensionAPI) {
     description: "Inspect recorded recovery commitments",
     handler: async (args, ctx) => ctx.ui.notify(args.trim() ? unavailable() : commitmentHistory(ctx), args.trim() ? "warning" : "info"),
   });
-  api.registerCommand("supervisor-verify-delivery", {
-    description: "Record independently verified delivery progress with Managed execution",
-    handler: async (_args, ctx) => ctx.ui.notify(unavailable(), "warning"),
-  });
+  registerDeliveryProgress(api, unavailable);
   let active: ExtensionContext | undefined;
   let installed = false;
   pi.on("session_shutdown", () => { active = undefined; });

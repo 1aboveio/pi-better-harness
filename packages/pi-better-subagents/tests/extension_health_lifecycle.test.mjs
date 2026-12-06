@@ -460,11 +460,17 @@ describe("#325 lost runs", () => {
             const prior = Object.fromEntries(["PI_CODING_AGENT_DIR", "PI_SUBAGENT_DURABLE_DIR", "PI_CONTINUATION_SLEEP_MS"].map(key => [key, process.env[key]]));
             process.env.PI_CONTINUATION_SLEEP_MS = "30000";
             const fixture = await continuationFixture({ root, artifacts, workspace: root });
-            const h = fixture.makeHarness(); await h.ready;
+            let h = fixture.makeHarness({ ui: true }); await h.ready;
             let id, pid;
             try {
                 ({ id, pid } = await spawnRun(h, { cwd: root }));
+                const sessionFile = h.sessionFile;
+                assert.ok(existsSync(sessionFile), "the original recipient is saved before replacement");
                 await loseManagedWorker(fixture, { id, pid }, artifacts);
+                await assert.rejects(h.tools.get("subagent_result").execute("old-owner", { id }), /Managed runtime owner changed/);
+                assert.equal(readMeta(id)?.lostCallbackSentAt, undefined, "the previous foreground cannot consume the replacement's callback");
+                await h.shutdown();
+                h = fixture.makeHarness({ sessionFile }); await h.ready;
                 assert.ok(await waitFor(() => readMeta(id)?.lostCallbackSentAt && h.sent.some(item => item.message?.customType === "subagent-health" && item.message.content.includes(id))), "actual lost-health handoff settled");
                 const meta = readMeta(id), log = meta.logPath;
                 const { readOutcome } = await import("../assignment-outcomes.ts");

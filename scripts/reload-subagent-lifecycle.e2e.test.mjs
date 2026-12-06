@@ -256,6 +256,8 @@ async function recoverInterruptedWork() {
   let id;
   try {
     await host.start();
+    await host.session.prompt("Prepare the recovery recipient.");
+    await host.session.waitForIdle();
     host.session.sessionManager.appendCustomEntry("recovery-recipient", {});
     const spawned = await host.call("subagent_spawn", { prompt: "reload survives", model: "reload-subagent/offline",
       tools: "read,write", clean: false, sandbox: false, cwd: project });

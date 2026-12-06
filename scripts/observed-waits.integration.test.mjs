@@ -866,8 +866,7 @@ async function openProductionParent(project) {
 
     const storePath = join(agentDir, "operation-coordinator.sqlite");
     await waitUntil(() => existsSync(storePath), "the Background observed-waits store to open");
-    // session_start handlers are asynchronous: give the Subagents coordinator its
-    // service probe before the first spawn can read `workerOperations.available`.
+    // Wait for the registered wait service before asking the model to launch work.
     await waitUntil(async () => {
         try {
             return !(await callSessionTool(session, "bg_task_wait_list")).includes("unavailable");
@@ -875,18 +874,18 @@ async function openProductionParent(project) {
             return false;
         }
     }, "the Background observed-waits service to become available");
-    await sleep(250);
-
     const tools = session.agent.state.tools;
     for (const name of ["subagent_spawn", "wait_for_operations", "acknowledge_operation_result", "bg_task_wait_cancel"]) {
         assert.ok(tools.some((tool) => tool.name === name), `${name} is in the real parent inventory`);
     }
-    const inventory = await waitUntil(() => existsSync(parentTrace) && readJson(parentTrace), "the extension-visible parent inventory", 10_000);
+    return { session, agentDir, storePath, errors, previousAgentDir, previousParentTrace, parentTrace };
+}
+
+function assertProductionParentInventory({ parentTrace }) {
+    const inventory = readJson(parentTrace);
     assert.equal(realpathSync(inventory.markerSource), realpathSync(OFFLINE_EXTENSION), "the marker tool reports its real extension source path through pi.getAllTools()");
     assert.equal(inventory.sawWaitTool, true);
     assert.equal(inventory.sawSpawnTool, true);
-
-    return { session, agentDir, storePath, errors, previousAgentDir, previousParentTrace, inventory };
 }
 
 test("the parent delivery recipe registers the bundled watcher, attributes it to the session, and consumes its verdict", { timeout: 120_000 }, async () => {
@@ -1072,6 +1071,7 @@ test("production subagent_spawn launches a real CLI worker that parks, and the p
 
         await host.session.prompt("launch the production CLI worker now");
         await host.session.waitForIdle();
+        assertProductionParentInventory(host);
         const spawnResult = host.session.sessionManager.getEntries()
             .filter((entry) => entry.type === "message")
             .map((entry) => entry.message)
@@ -1297,6 +1297,7 @@ test("cancelling a parked assignment after the production continuation CLI is pu
         host = await openProductionParent(project);
         await host.session.prompt("launch the production CLI worker now");
         await host.session.waitForIdle();
+        assertProductionParentInventory(host);
         const spawnResult = host.session.sessionManager.getEntries()
             .filter((entry) => entry.type === "message")
             .map((entry) => entry.message)

@@ -1971,13 +1971,13 @@ function createSubagentTranscriptComponent(detail: BackgroundWorkDetail, theme: 
     return container;
 }
 
-function ensureSubagentProvider(): void {
+function ensureSubagentProvider(onOpen = () => { void activateWorkObservation(); }): void {
     if (unregisterSubagentProvider) return;
     const provider: BackgroundWorkProvider = {
         id: "subagents",
         label: "Subagents",
         priority: 10,
-        onOpen: () => { void activateWorkObservation(); },
+        onOpen,
         visibleCount: () => navigatorRunningCount(),
         // The last worker becoming terminal must not hide its retained result.
         showSection: (rows) => rows.length > 0,
@@ -2830,7 +2830,11 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     // coordinator follow-ups that fire outside a tool-call stack (#65).
     healthPi = pi;
     recoverWorkerWaitsAfterExit = reconcileWorkerWaits;
-    ensureSubagentProvider();
+    let requestedNavigatorObservation = false;
+    ensureSubagentProvider(() => {
+        if (profile?.snapshot().managed.status === "pending") requestedNavigatorObservation = true;
+        else void activateWorkObservation();
+    });
     registerSubagentsGoalProvider(pi);
     observeSandboxPermissions(pi);
     // Record admission identities during registration: inventory actions are not
@@ -4951,6 +4955,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         // switch), so the previous session's teardown no longer applies: the
         // replacing session owns this instance's supervision loops (#625).
         sessionTornDown = false;
+        requestedNavigatorObservation = false;
         const startupPending = profile?.start();
         pendingNavigatorDismissals.clear();
         await foreground.close();
@@ -4978,7 +4983,8 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             if (sessionTornDown || foreground !== sessionOwner) return;
             bindManagedObservation(ctx);
             if (!hasWorkObservationContext() || !activeCallbackOrigin) return;
-            if (shouldRestoreWorkObservation(event, ctx.sessionManager)) {
+            if (requestedNavigatorObservation || shouldRestoreWorkObservation(event, ctx.sessionManager)) {
+                requestedNavigatorObservation = false;
                 restoreObservation = setImmediate(() => { void activateWorkObservation(); });
             } else {
                 restoreObservation = setImmediate(warmWorkRuntime);
