@@ -330,8 +330,9 @@ export function mountSupervisorEvents({request, content, actions, status}) {
   const filters = element("form", undefined, "supervisor-filters");
   const fields = new Map();
   for (const [key, label, choices] of [["workspace", "Workspace"], ["sessionId", "Session"],
-    ["trigger", "Trigger", [["", "All triggers"], ["healthy-wait", "Healthy wait"], ["repeated-read", "Repeated read"]]],
-    ["result", "Rule result", [["", "All results"], ["skip", "Skip"], ["review", "Review"], ["suppressed", "Suppressed"], ["failure", "Failure"]]]]) {
+    ["trigger", "Trigger", [["", "All triggers"], ["healthy-wait", "Healthy wait"], ["repeated-read", "Repeated read"],
+      ["commit-change", "Commit change"], ["tool-outcome", "Tool outcome"], ["no-progress", "No progress"]]],
+    ["result", "Gate result", [["", "All results"], ["skip", "Skip"], ["review", "Review"], ["suppressed", "Suppressed"], ["failure", "Failure"]]]]) {
     const field = element("label", label), input = element(choices ? "select" : "input");
     if (choices) input.append(...choices.map(([value, text]) => new Option(text, value)));
     input.value = params.get(key) || "";
@@ -371,6 +372,11 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     const heading = element("summary", label, "supervisor-event-heading");
     heading.append(element("span", `${row.gate.source} ${state(row.gate.result)}`, "pill"), instant(row.at));
     details.append(heading, element("p", row.gate.reason));
+    if (row.gate.mode) appendRecord(details, "Gate", {
+      Mode: row.gate.mode,
+      ...(row.gate.failure && { [row.gate.mode === "Auto" ? "Fallback reason" : "Classifier failure"]: row.gate.failure }),
+      ...(row.gate.circuit && { "Classifier circuit at decision": row.gate.circuit.state === "open" ? `Open until ${new Date(row.gate.circuit.until).toLocaleString()}` : "Closed" }),
+    });
     appendRecord(details, "Scope", { Workspace: row.workspace, Session: row.sessionId, Branch: row.branch, "Outcome revision": row.outcomeRevision });
     appendRecord(details, "Evidence", row.evidence);
     appendRecord(details, "Timing", row.timing);
