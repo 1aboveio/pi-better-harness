@@ -17,6 +17,10 @@ on:
         description: Run the isolated C1 artifact and loader experiment
         type: boolean
         default: false
+      windows_msix_placement:
+        description: Test isolated per-user MSIX code placement without changing device policy
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,8 +30,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  windows-msix-placement:
+    if: inputs.windows_corporate && inputs.windows_msix_placement
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify pretrusted MSIX placement as an ordinary Windows user
+        shell: powershell
+        run: .\scripts\experiments\msix-placement.ps1
   windows-corporate:
-    if: inputs.windows_corporate
+    if: inputs.windows_corporate && !inputs.windows_msix_placement
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
