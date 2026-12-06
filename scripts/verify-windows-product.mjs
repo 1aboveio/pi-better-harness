@@ -249,6 +249,8 @@ function verifyC1Experiment() {
     return result.stdout;
   };
   const build = directory => invoke([artifactScript, "build", source, directory]).trim().split(/\r?\n/).at(-1);
+  const loaderComparison = fileURLToPath(new URL("./experiments/loader-boundary-comparison.mjs", import.meta.url));
+  console.log(invoke([loaderComparison]).trim());
   const digest = build(artifact);
   assert.match(digest, /^[a-f0-9]{64}$/);
   assert.equal(build(repeatArtifact), digest, "Repeated builder manifest differs");
