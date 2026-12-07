@@ -4,7 +4,7 @@ import { delegationPrompt } from "./delegation.domain.mjs";
 import { DEFAULT_TIMING_MINUTES } from "./timing.domain.mjs";
 import { EXECUTION_POLICY_TEXT, publishExecutionPolicy, supportsPromptSections } from "./shared-execution-policy.domain.mjs";
 export const SUBAGENT_SETTINGS_CONTEXT = "pi-better-subagents-settings";
-export function effectiveSubagentSettings(settings, runningCount, pendingCount) {
+export function subagentPromptSettings(settings) {
     const timing = settings.timing ?? {
         toolWaitMinutes: DEFAULT_TIMING_MINUTES.toolWait,
         stuckMinutes: DEFAULT_TIMING_MINUTES.stuck,
@@ -14,7 +14,6 @@ export function effectiveSubagentSettings(settings, runningCount, pendingCount) 
         settings.executionMode ?? "auto", settings.runtimeMode, settings.delegationMode, settings.maxConcurrent, settings.sources.delegationMode, settings.sources.maxConcurrent,
         timing.toolWaitMinutes, timing.stuckMinutes, timing.sources.toolWaitMinutes, timing.sources.stuckMinutes,
     ])).digest("hex").slice(0, 12);
-    const occupiedSlots = runningCount + pendingCount;
     return {
         revision,
         executionMode: settings.executionMode ?? "auto",
@@ -26,9 +25,12 @@ export function effectiveSubagentSettings(settings, runningCount, pendingCount) 
         stuckMinutes: timing.stuckMinutes,
         timingSources: timing.sources,
         ...(timing.error ? { timingError: timing.error } : {}),
-        runningCount, pendingCount, occupiedSlots,
-        availableSlots: Math.max(0, settings.maxConcurrent - occupiedSlots)
     };
+}
+export function effectiveSubagentSettings(settings, runningCount, pendingCount) {
+    const occupiedSlots = runningCount + pendingCount;
+    return { ...subagentPromptSettings(settings), runningCount, pendingCount, occupiedSlots,
+        availableSlots: Math.max(0, settings.maxConcurrent - occupiedSlots) };
 }
 function alertMinutes(value) {
     return value === 0 ? "off" : `${value}m`;

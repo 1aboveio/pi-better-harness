@@ -65,7 +65,7 @@ import { BUILTIN_TOOLS } from "./extensions.ts";
 import { ORDINARY_TOOL_PROVIDERS, activeChildProviders, ordinaryChildConfig, addEditablePatch, loadConfig, writeDelegationMode, writeSubagentSettings, isConcurrencyCap, normalizeConcurrencyCap, normalizeTools, resolveExtensionPath, configPath, selfDir, SAFE_DEFAULT_TOOLS, SAFE_CLEAN_TOOLS } from "./config.ts";
 import { settingsHeight, type PaneOptions } from "./shared-harness-menu.ts";
 import { createSubagentSettingsPage, type SubagentSettingsHandlers } from "./settings-page.ts";
-import { deliverSubagentPrompt, effectiveSubagentSettings, formatSubagentSettings, subagentSettingsTool, SUBAGENT_SETTINGS_CONTEXT } from "./effective-settings.ts";
+import { deliverSubagentPrompt, effectiveSubagentSettings, formatSubagentSettings, subagentPromptSettings, subagentSettingsTool, SUBAGENT_SETTINGS_CONTEXT } from "./effective-settings.ts";
 import { STEER_FILE_ENV, readSteerReceipt } from "./child-steer.ts";
 import {
     continuationTimingParams,
@@ -476,7 +476,7 @@ function interruptCurrentSessionSubagents(reason: string, ctx: ExtensionContext)
     const origin = callbackOriginFromContext(ctx);
     const now = Date.now();
     const interrupted: RunMeta[] = [];
-    for (const summary of listMetasForParent(process.pid)) {
+    for (const summary of listActiveMetasForParent(process.pid)) {
         if (summary.management) continue;
         if (!ownedByThisParent(summary)) continue;
         if (summary.status !== "running" && summary.status !== "orphaned") continue;
@@ -2560,8 +2560,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         defaultStuckMinutes: number;
         timingError?: string;
     }
-    const timingState = (): TimingMinutesState => {
-        const cfg = loadConfig();
+    const timingState = (cfg = loadConfig()): TimingMinutesState => {
         const envFor = (key: "toolWaitMinutes" | "stuckMinutes"): string | undefined => {
             const raw = key === "toolWaitMinutes" ? process.env[TIMING_ENV.toolWait] : process.env[TIMING_ENV.stuck];
             return raw !== undefined && raw.trim() !== "" ? raw : undefined;
@@ -2664,10 +2663,10 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         } finally { syncHealthTicker(); }
         return true;
     };
-    const effectiveSettings = () => {
+    const settingsConfig = (): Parameters<typeof subagentPromptSettings>[0] => {
         const timing = timingState();
         const selection = runtimeMode();
-        return effectiveSubagentSettings({
+        return {
             executionMode: managed ? "managed" : selection.effectiveMode,
             runtimeMode: selection,
             delegationMode: activeDelegationMode(), maxConcurrent: activeConcurrencyCap(),
@@ -2678,8 +2677,9 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 sources: { toolWaitMinutes: timing.toolWaitSource, stuckMinutes: timing.stuckSource },
                 ...(timing.timingError ? { error: timing.timingError } : {}),
             },
-        }, countRunning(), capacityGate().pending);
+        };
     };
+    const effectiveSettings = () => effectiveSubagentSettings(settingsConfig(), countRunning(), capacityGate().pending);
     const saveSettings = (): { ok: boolean; message: string } => {
         try {
             const skills = activeSkills();
@@ -4679,23 +4679,24 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     });
     const settingsHandlers = (ctx: ExtensionCommandContext): SubagentSettingsHandlers => ({
         get: () => {
-            const settings = effectiveSettings();
+            const cfg = loadConfig();
+            const defaultMode = normalizeDelegationMode(cfg.delegationMode);
+            const defaultCap = normalizeConcurrencyCap(cfg.maxConcurrent);
             const skills = activeSkills();
-            const timing = timingState();
+            const timing = timingState(cfg);
             return {
-                mode: settings.delegationMode, runtimeMode: subagentRuntimeMode(), maxConcurrent: settings.maxConcurrent,
-                gitWorkspace: activeWorkspace(),
+                mode: delegationOverride ?? defaultMode, runtimeMode: subagentRuntimeMode(), maxConcurrent: capOverride ?? defaultCap,
+                gitWorkspace: workspaceOverride ?? (cfg.gitWorkspace === "worktree" ? "worktree" : "clone"),
                 maxMinutes: timing.maxMinutes,
-                modeSource: settings.sources.delegationMode,
-                capSource: settings.sources.maxConcurrent,
-                defaultMode: normalizeDelegationMode(loadConfig().delegationMode),
-                defaultCap: normalizeConcurrencyCap(loadConfig().maxConcurrent),
-                toolWaitMinutes: settings.toolWaitMinutes, stuckMinutes: settings.stuckMinutes,
-                toolWaitSource: settings.timingSources.toolWaitMinutes,
-                stuckSource: settings.timingSources.stuckMinutes,
+                modeSource: delegationOverride ? "session" : "config",
+                capSource: capOverride !== undefined ? "session" : "config",
+                defaultMode, defaultCap,
+                toolWaitMinutes: timing.toolWaitMinutes, stuckMinutes: timing.stuckMinutes,
+                toolWaitSource: timing.toolWaitSource,
+                stuckSource: timing.stuckSource,
                 defaultToolWaitMinutes: timing.defaultToolWaitMinutes,
                 defaultStuckMinutes: timing.defaultStuckMinutes,
-                ...(settings.timingError ? { timingError: settings.timingError } : {}),
+                ...(timing.timingError ? { timingError: timing.timingError } : {}),
                 skillsMode: skills.mode, skillsPaths: skills.paths, skillsSource: skills.source,
                 skillsError: skills.error,
             };
@@ -4870,7 +4871,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     // Sections on a host that renders them; text only where it renders none.
     // Returning a prompt on modern pi would set forceSystemPrompt, and the request
     // would then carry a snapshot, so sections published after it never arrive.
-    pi.on("before_agent_start", (event) => deliverSubagentPrompt(event, effectiveSettings(),
+    pi.on("before_agent_start", (event) => deliverSubagentPrompt(event, subagentPromptSettings(settingsConfig()),
         profile && profile.snapshot().backends.backgroundTasks !== "managed" ? FOREGROUND_EXECUTION_POLICY_TEXT : undefined));
 
     // ---- live-status lifecycle -----------------------------------------

@@ -688,6 +688,27 @@ describe("AC1 — subagent_spawn persists process identity into meta.json", () =
 });
 
 describe("session_shutdown child ownership (#625)", () => {
+    it("records interruption for a foreground-owned active child only in the exiting session", async () => {
+        const handlers = new Map();
+        betterSubagents({ registerTool() {}, on(name, handler) { handlers.set(name, handler); } });
+        const cwd = tmpdir();
+        const owned = nextRunId(), sibling = nextRunId();
+        try {
+            for (const [id, sessionId] of [[owned, "exiting"], [sibling, "other"]]) {
+                writeMeta({ id, status: "running", pid: DEAD_PID, spawnPid: process.pid, cwd,
+                    callbackOrigin: { cwd, sessionId }, promptPreview: id, startedAt: Date.now(),
+                    logPath: join(runDir(id), "output.log"), sessionId: id });
+            }
+            await handlers.get("session_shutdown")({ reason: "quit" }, { cwd, hasUI: false,
+                sessionManager: { getSessionId: () => "exiting" }, ui: { setWidget() {}, notify() {} } });
+            assert.equal(readMeta(owned).supervisionInterruptedReason, "quit");
+            assert.equal(readMeta(owned).status, "running");
+            assert.equal(readMeta(sibling).supervisionInterruptedAt, undefined);
+            assert.equal(readMeta(sibling).status, "running");
+        } finally {
+            for (const id of [owned, sibling]) rmSync(runDir(id), { recursive: true, force: true });
+        }
+    });
     for (const reason of ["reload", "quit"]) {
         it(`keeps managed subagents alive across a ${reason} without recording a foreground supervision interruption`, async () => {
             const h = await makeHarness({ cwd: tmpdir(), sessionId: `interrupt-${reason}` });

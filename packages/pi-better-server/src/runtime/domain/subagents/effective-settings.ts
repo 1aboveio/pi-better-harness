@@ -39,15 +39,15 @@ export interface EffectiveSubagentSettings {
     availableSlots: number;
 }
 
-export function effectiveSubagentSettings(
+type PromptSettings = Omit<EffectiveSubagentSettings, "runningCount" | "pendingCount" | "occupiedSlots" | "availableSlots">;
+
+export function subagentPromptSettings(
     settings: Pick<EffectiveSubagentSettings, "delegationMode" | "maxConcurrent" | "sources"> & {
         timing?: EffectiveTimingSettings;
         executionMode?: ExecutionMode;
         runtimeMode?: ResolvedRuntimeMode;
     },
-    runningCount: number,
-    pendingCount: number,
-): EffectiveSubagentSettings {
+): PromptSettings {
     const timing = settings.timing ?? {
         toolWaitMinutes: DEFAULT_TIMING_MINUTES.toolWait,
         stuckMinutes: DEFAULT_TIMING_MINUTES.stuck,
@@ -57,7 +57,7 @@ export function effectiveSubagentSettings(
         settings.executionMode ?? "auto", settings.runtimeMode, settings.delegationMode, settings.maxConcurrent, settings.sources.delegationMode, settings.sources.maxConcurrent,
         timing.toolWaitMinutes, timing.stuckMinutes, timing.sources.toolWaitMinutes, timing.sources.stuckMinutes,
     ])).digest("hex").slice(0, 12);
-    const occupiedSlots = runningCount + pendingCount;
+
     return {
         revision,
         executionMode: settings.executionMode ?? "auto",
@@ -69,7 +69,12 @@ export function effectiveSubagentSettings(
         stuckMinutes: timing.stuckMinutes,
         timingSources: timing.sources,
         ...(timing.error ? { timingError: timing.error } : {}),
-        runningCount, pendingCount, occupiedSlots,
+    };
+}
+
+export function effectiveSubagentSettings(settings: Parameters<typeof subagentPromptSettings>[0], runningCount: number, pendingCount: number): EffectiveSubagentSettings {
+    const occupiedSlots = runningCount + pendingCount;
+    return { ...subagentPromptSettings(settings), runningCount, pendingCount, occupiedSlots,
         availableSlots: Math.max(0, settings.maxConcurrent - occupiedSlots) };
 }
 
@@ -77,7 +82,7 @@ function alertMinutes(value: number): string {
     return value === 0 ? "off" : `${value}m`;
 }
 
-export function formatSubagentSettings(settings: EffectiveSubagentSettings): string {
+export function formatSubagentSettings(settings: PromptSettings): string {
     const manual = settings.delegationMode === "manual";
     const capacity = manual
         ? "The limit is a ceiling, not a target. In manual mode it bounds only work the user or an active workflow explicitly delegates; no slot count is an invitation to launch work."
@@ -132,7 +137,7 @@ export interface PromptSectionTarget {
  */
 const SUBAGENT_DELEGATION_NOTE = "Treat the Subagent settings block in this section as the authoritative delegation mode, cap, and timing-alert settings. Its delegation guidance replaces earlier mode-specific guidance, including guidance in a plan. Live occupancy is not pushed into context: inspect subagent_settings when it matters, and never treat the concurrency limit as a target number of agents.";
 
-export function publishSubagentSettings<T extends object>(options: T, settings: EffectiveSubagentSettings): T {
+export function publishSubagentSettings<T extends object>(options: T, settings: PromptSettings): T {
     // Note first, block last inside the section: the note introduces the block it
     // describes. Section order in the prompt is a separate concern, decided by
     // publication order, so the note never claims a position in the whole prompt.
@@ -180,7 +185,7 @@ export interface BeforeAgentStartEvent {
  * deliver nothing on a host this package still declares support for. There the
  * guidance is appended as text, which is what those hosts did before sections.
  */
-export function deliverSubagentPrompt(event: BeforeAgentStartEvent, settings: EffectiveSubagentSettings, executionPolicy = EXECUTION_POLICY_TEXT): { systemPrompt: string } | undefined {
+export function deliverSubagentPrompt(event: BeforeAgentStartEvent, settings: PromptSettings, executionPolicy = EXECUTION_POLICY_TEXT): { systemPrompt: string } | undefined {
     if (!supportsPromptSections(event.systemPromptOptions)) {
         // Both packages carry this policy, so appending blindly would print it
         // once per publisher; keep the text path idempotent as it used to be.
