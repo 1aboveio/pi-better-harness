@@ -63,15 +63,20 @@ function parseShard(args) {
   throw new Error("Usage: node scripts/test-ci-workspaces.mjs [--shard INDEX/TOTAL] (safe positive integers, 1 <= INDEX <= TOTAL)");
 }
 
+// Keep the longer workspaces away from the slow Subagents partition on shard 2.
+const fiveWayAssignments = new Map([
+  ["packages/pi-better-background-tasks", 3],
+  ["packages/pi-better-sandbox", 5],
+  ["packages/sandbox-diagnostics", 5],
+]);
+
 export function runWorkspaceTests(root, args = []) {
   const shard = parseShard(args);
   for (const [position, workspace] of selectWorkspaces(root).entries()) {
     const splitSuite = shard && workspace === "packages/pi-better-subagents";
     if (shard && !splitSuite) {
-      // The five-way CI matrix has spare time in shard 3. Keep the long
-      // Background suite off shard 2, which also owns slow Subagents files.
-      const index = shard.total === 5 && workspace === "packages/pi-better-background-tasks"
-        ? 3 : position % shard.total + 1;
+      const assigned = shard.total === 5 ? fiveWayAssignments.get(workspace) : undefined;
+      const index = assigned ?? position % shard.total + 1;
       if (index !== shard.index) continue;
     }
     const args = ["run", splitSuite ? "test:shard" : "test", "--workspace", workspace];

@@ -35,7 +35,9 @@ if (registry) {
 const ancestor = corporate ? join(homedir, "managed-policy-fixture") : homedir;
 const root = mkdtempSync(join(ancestor, "Windows managed tools "));
 const approvedCache = corporate ? readFileSync("corporate-cache.txt", "utf8") : undefined;
-const packages = approvedCache ? mkdtempSync(join(dirname(approvedCache), "packages-")) : root;
+let packages = root;
+if (approvedCache) packages = mkdtempSync(join(dirname(approvedCache), "packages-"));
+else if (directSuite) packages = mkdtempSync(resolve("exchange", "Windows packages "));
 const install = join(packages, "npm install");
 const npm = join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js");
 const local = join(homedir, "AppData/Local"), temp = join(local, "Temp");
@@ -237,7 +239,7 @@ try {
       verifyStartupProfile(install, ["subagents", "background-tasks", "supervisor"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), ["direct", "auto", "mixed"]);
     }
     if (directSuite !== "harness") {
-      const standalone = installStandalone(root);
+      const standalone = installStandalone(packages);
       verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts");
       verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts", "node_modules/pi-better-subagents/index.ts"], true);
       verifyStartupProfile(standalone, ["node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts"], ["auto"]);

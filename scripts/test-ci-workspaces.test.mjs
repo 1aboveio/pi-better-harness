@@ -93,14 +93,22 @@ test("valid empty shards succeed without running scripts but still validate work
   assert.match(invalid.stderr, /Expected exactly one pi-better-server workspace; found 0/);
 });
 
-test("the five-way CI split runs the Background suite only on its assigned shard", (t) => {
+test("the five-way CI split runs the longer workspace suites once, on their assigned shards", (t) => {
   const root = fixture(t);
   workspace(root, "pi-better-server", {});
-  workspace(root, "pi-better-background-tasks", { scripts: { test: "node -p '42'" } });
+  const assignments = [
+    ["pi-better-background-tasks", 3],
+    ["pi-better-sandbox", 5],
+    ["sandbox-diagnostics", 5],
+  ];
+  for (const [name] of assignments) {
+    workspace(root, name, { scripts: { test: `node -e "console.log('ran:${name}')"` } });
+  }
   for (const index of [1, 2, 3, 4, 5]) {
     const result = run(root, ["--shard", `${index}/5`]);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(/^42$/m.test(result.stdout), index === 3);
+    const ran = result.stdout.split(/\r?\n/).filter(line => line.startsWith("ran:"));
+    assert.deepEqual(ran, assignments.filter(([, shard]) => index === shard).map(([name]) => `ran:${name}`));
   }
 });
 

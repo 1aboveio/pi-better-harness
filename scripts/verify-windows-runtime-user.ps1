@@ -45,13 +45,19 @@ $name = if ($Product) { 'Pi Product Test' } else { 'Pi Runtime Test' }
 $password = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'z9A!') -AsPlainText -Force
 $user = New-LocalUser -Name $name -Password $password
 try {
-    $root = Join-Path $env:PUBLIC ("pi-runtime-fixtures-" + [guid]::NewGuid())
+    # CI checks out and packs on its work volume. Keep the disposable install there too.
+    $fixtureVolume = if ($DirectSuite -and $env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:PUBLIC }
+    $root = Join-Path $fixtureVolume ("pi-runtime-fixtures-" + [guid]::NewGuid())
     $scripts = New-Item -ItemType Directory -Path "$root/scripts" -Force
     Copy-Item "$PSScriptRoot/verify-windows-managed-artifact.mjs" $scripts.FullName
     Copy-Item $Packs "$root/packs" -Recurse
     Copy-Item (Get-Command node.exe).Source "$root/node.exe"
     Copy-Item "$PSScriptRoot/verify-windows-runtime-service.mjs" $scripts.FullName
     $exchange = New-Item -ItemType Directory -Path "$root/exchange"
+    if ($DirectSuite) {
+        icacls.exe $root /grant ("*{0}:(OI)(CI)RX" -f $user.SID.Value) | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not grant read access to the disposable fixture.' }
+    }
     icacls.exe $exchange.FullName /grant ("*{0}:(OI)(CI)M" -f $user.SID.Value) | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the test rendezvous.' }
     $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
