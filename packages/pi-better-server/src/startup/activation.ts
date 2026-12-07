@@ -308,7 +308,7 @@ export async function activateStagedRuntime(options: ActivateOptions): Promise<A
           const probe = await defaultActivationPorts.probe(serverDir);
           if (matches(probe, journal) && installSlotFree()) { unreserve(); return result(journal); }
         } else if (journal.phase === "recovery-required" || (journal.reason && !(installReservation
-          && journal.phase === "prepared" && journal.operationId === request.operationId && worker.exitCode === null && worker.signalCode === null))) {
+          && journal.phase === "prepared" && currentInstall(request, installReservation) && worker.exitCode === null && worker.signalCode === null))) {
           if (journal.rollbackPermit !== undefined) unreserve();
           return result(journal);
         }
@@ -364,6 +364,10 @@ export const defaultActivationPorts: ActivationPorts = {
         || !ownerIdentityVerified(owner.owner) || !validInstall(request, installReservation)) return "retry";
       // Older POSIX daemons already implement graceful shutdown and durable runner recovery.
       process.kill(owner.owner.pid, "SIGTERM");
+      // The owner has been asked to stop. Losing the last observer now must not cancel startup.
+      journal.phase = "stopping";
+      delete journal.reason;
+      save(journal);
       return;
     }
     const legacy = !hello.capabilities?.includes("idle-upgrade-admission-v1");
@@ -570,6 +574,14 @@ export async function runActivationWorker(request: UpgradeRequest, ports: Activa
     save(journal);
     let scheduled = false;
     while (!committed(journal.phase)) {
+      if (!scheduled && installReservation && !currentInstall(request, installReservation)) {
+        const outcome = superseded();
+        if (!hasActivationReservations(journal)) {
+          journal.cancelledBeforeStop = true;
+          defer(journal, cancelledReason);
+        }
+        return outcome;
+      }
       if (!hasActivationReservations(journal)) {
         journal.cancelledBeforeStop = true;
         journal.reason = cancelledReason;
@@ -837,11 +849,17 @@ export function adoptActivation(serverDir: string, operationId: string, build: S
   save(journal);
 }
 
-/** No await is allowed between the final lease check, stop fence, and draining commitment. */
 function validInstall(request: UpgradeRequest, reservation: string): boolean {
-  return /^[0-9a-f]{64}$/.test(reservation) && existsSync(join(request.serverDir, RESERVATIONS, reservation)) && currentInstall(request, reservation);
+  if (!/^[0-9a-f]{64}$/.test(reservation)) return false;
+  try {
+    const receipt = JSON.parse(readFileSync(join(request.serverDir, RESERVATIONS, reservation), "utf8"));
+    // A retry can join an older journal for the same target. Its reservation belongs to the new caller.
+    return typeof receipt.operationId === "string" && (receipt.targetBuildId ?? receipt.buildId) === request.runtime.build.contentId
+      && currentInstall({ ...request, operationId: receipt.operationId }, reservation);
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }
 
+/** No await is allowed between the final lease check, stop fence, and draining commitment. */
 export function commitActivationStop(request: UpgradeRequest, lease: IdleSessionsLease | string, drain: () => void): void {
   const journal = readActivationJournal(request.serverDir);
   const owner = inspectDaemonOwner(request.serverDir);

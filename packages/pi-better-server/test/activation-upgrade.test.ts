@@ -434,6 +434,12 @@ for (const legacy of [false, true]) test(`local install replaces a ${legacy ? "l
   const sessionId = await session(old, env);
   const prompt = old.call({ type: "prompt", sessionId, message: "ask upgrade answer" }).catch(() => undefined);
   await waitFor("pending dialog", async () => (await old.call({ type: "get_state", sessionId })).data.needsInput[0]);
+  // A previous installer exited before it scheduled the prepared build.
+  const prepared = readActivationJournal(env.serverDir)!;
+  writeFileSync(join(env.serverDir, "activation.json"), JSON.stringify({ version: 1, phase: "prepared", emptyNamespace: false,
+    agentDir: env.agentDir, serverDir: env.serverDir, reservationVersion: 2,
+    operationId: "previous-install", desiredBuild: after.build, runtime: after,
+    previousBuild: before.build, previousRuntime: before, previousOwner: prepared.candidateOwner }));
   const result = await run(env, after, [...activationArgs(after, env.agentDir, env.serverDir, "replace-dialog"), "--installed"]).result;
   assert.equal(result.status, "ready", JSON.stringify(result));
   const ready = await successor(t, env, after);
