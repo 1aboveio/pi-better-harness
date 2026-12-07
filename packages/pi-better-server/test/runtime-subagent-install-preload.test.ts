@@ -1,0 +1,202 @@
+import assert from "node:assert/strict";
+import { execFile, fork, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { build } from "esbuild";
+import { digest, nodeDistribution, stable } from "../scripts/private-runtime/format.ts";
+import { inspectDaemonOwner, ownerIsAlive, ownerIdentityVerified } from "../src/daemon-owner.ts";
+import { createServerArtifact, decodeServerArtifact, ownPackageDir } from "../src/startup/artifact.ts";
+import type { ActivationResult, RuntimePlatform, StagedRuntime } from "../src/startup/managed-types.ts";
+import { makeEnv, waitFor } from "./helpers.ts";
+import { privateRuntimeNode } from "./private-runtime-node.ts";
+import { stageDependencies } from "./support/staged-dependencies.ts";
+import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
+import { readBoundedTail } from "../../pi-better-subagents/shared-log-utils.ts";
+
+const { observeFixtureChild, stopFixtureChild } = await import(String("../../pi-better-subagents/tests/fixture-child.mjs"));
+
+// Seed a private release for the real postinstall to verify and reuse. Resolve
+// SDK dependencies from the cache's parent directory, outside the release inventory.
+function seedRelease(packageDir: string, agentDir: string, executable: string): StagedRuntime {
+  const platform = `${process.platform}-${process.arch}` as RuntimePlatform;
+  const artifact = createServerArtifact({ platform, packageDir });
+  const installRoot = join(agentDir, "managed-runtime");
+  const root = join(installRoot, "releases", artifact.build.contentId);
+  const nodePath = nodeDistribution(platform).nodePath;
+  const runtime = { format: 1 as const, root, installRoot, build: artifact.build, node: join(root, nodePath),
+    entrypoint: join(root, "src", "cli.ts"), manifestPath: join(root, "runtime.json") };
+  const inventory: Record<string, string> = {};
+  const write = (path: string, bytes: Buffer | string) => {
+    const target = join(root, path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, bytes, { mode: 0o600 });
+    inventory[path] = `0:${digest(bytes)}`;
+  };
+  for (const file of decodeServerArtifact(artifact).files) write(file.path, Buffer.from(file.data, "base64"));
+  write("artifact.gz", artifact.bytes);
+  write("managed-build.json", stable(runtime.build));
+  write("runtime.json", stable(runtime));
+  mkdirSync(dirname(runtime.node), { recursive: true });
+  copyFileSync(executable, runtime.node);
+  chmodSync(runtime.node, 0o700);
+  inventory[nodePath] = `${0o100}:${digest(readFileSync(runtime.node))}`;
+  writeFileSync(join(root, "integrity.json"), stable(inventory));
+  stageDependencies(installRoot);
+  return runtime;
+}
+
+test("managed workers and a later retry deliver to the original session after the installer preload disappears", {
+  timeout: 65_000,
+  skip: process.platform === "win32" ? "The npm postinstall hook activates managed runtimes on POSIX" : false,
+}, async t => {
+  const { node } = privateRuntimeNode();
+  const { root, agentDir, serverDir, cwd, vars } = makeEnv();
+  const packageDir = join(agentDir, "npm", "node_modules", "pi-better-server");
+  mkdirSync(packageDir, { recursive: true });
+  mkdirSync(join(packageDir, "scripts"));
+  for (const path of ["package.json", "src", "scripts/private-runtime", "scripts/install-local.mjs"]) {
+    cpSync(join(ownPackageDir, path), join(packageDir, path), { recursive: true });
+  }
+  await build({ entryPoints: [join(ownPackageDir, "src/startup/install-local.ts")], bundle: true,
+    platform: "node", format: "esm", target: "node22", outfile: join(packageDir, "dist/install.mjs") });
+  const runtime = seedRelease(packageDir, agentDir, node);
+
+  const entered = join(cwd, "entered"), release = join(cwd, "release");
+  const model = await startContinuationModel(cwd);
+  let parent: ChildProcess | undefined;
+  t.after(async () => {
+    try {
+      if (parent) {
+        try { await stopFixtureChild(parent, { stop: true }); }
+        finally {
+          if (parent.exitCode === null && parent.signalCode === null) {
+            const exited = once(parent, "exit");
+            parent.kill("SIGKILL");
+            await exited;
+          }
+        }
+      }
+    } finally {
+      try {
+        for (const lock of ["daemon-owner", "guardian-owner", "activation-owner"]) {
+          const state = inspectDaemonOwner(serverDir, lock);
+          if (state.status !== "live") continue;
+          assert.ok(ownerIdentityVerified(state.owner), `verify fixture ${lock} before stopping it`);
+          try { process.kill(state.owner.pid, "SIGTERM"); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+          await waitFor(`fixture ${lock} ${state.owner.pid} to exit`, () => !ownerIsAlive(state.owner), 8000);
+        }
+      } finally {
+        await model.close();
+      }
+    }
+  });
+  writeFileSync(join(agentDir, "models.json"), JSON.stringify(continuationModels(model.baseUrl)));
+  writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline-fixture" } }));
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ piBetterHarness: { subagents: {
+    defaultTools: "read", maxConcurrent: 1,
+    providerExtensions: { openai: new URL("./support/subagent-offline-model.ts", import.meta.url).pathname },
+  } } }));
+  writeFileSync(release, "release");
+
+  const env: NodeJS.ProcessEnv = { ...vars, PATH: process.env.PATH, HOME: root, TMPDIR: root, TMP: root, TEMP: root,
+    PI_SUBAGENT_DURABLE_DIR: join(agentDir, "subagents"), PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
+    PI_SERVER_DAEMON_IDLE_MS: "0", PI_SERVER_SESSION_IDLE_MS: "0", PI_OFFLINE: "1",
+    LAUNCH_BACKGROUND: "1", LAUNCH_WORKSPACE: cwd, LAUNCH_ENTERED: entered, LAUNCH_RELEASE: release,
+    CONTINUATION_CONTEXT: JSON.stringify({ sessionId: "installer-preload-parent", sessionDir: join(root, "sessions") }),
+  };
+  const preload = join(cwd, ".tmp", "pi-update-use-cached-node-20261207.mjs");
+  const witness = join(root, "preload-ran");
+  const installer = join(packageDir, "scripts/install-local.mjs");
+  mkdirSync(dirname(preload));
+  writeFileSync(preload, `import {writeFileSync} from "node:fs";
+    if (process.argv[1] === ${JSON.stringify(installer)}) writeFileSync(${JSON.stringify(witness)}, String(process.pid));
+  `);
+  const { stdout } = await promisify(execFile)(node, [installer, "--postinstall"], {
+    cwd, env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` }, timeout: 25_000, signal: t.signal,
+  });
+  assert.ok(existsSync(witness), "the npm postinstall command actually loaded the temporary module");
+  const installed = JSON.parse(stdout) as ActivationResult;
+  assert.equal(installed.status, "ready", `${stdout}\n${readBoundedTail(join(serverDir, "activation.log"), 4096).text}`);
+  assert.equal(installed.readiness.hello.build?.contentId, runtime.build.contentId);
+  const initialOwner = inspectDaemonOwner(serverDir);
+  assert.equal(initialOwner.status, "live");
+  assert.equal(initialOwner.owner.token, installed.readiness.hello.instanceId);
+  unlinkSync(preload);
+
+  const foreground = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], {
+    execPath: node, execArgv: ["--import", "tsx"], env, stdio: ["ignore", "ignore", "pipe", "ipc"],
+  });
+  parent = foreground;
+  const parentExit = observeFixtureChild(foreground);
+  const replies = new Map();
+  foreground.on("message", (message: any) => {
+    if (message.ready) replies.set("ready", message);
+    else if (message.id !== undefined) replies.set(message.id, message);
+  });
+  const receive = (id: string) => waitFor(`SDK foreground reply ${id}`, () => {
+    assert.equal(foreground.exitCode, null, parentExit.stderr);
+    assert.equal(foreground.signalCode, null, parentExit.stderr);
+    return replies.get(id);
+  });
+  const { sessionId, sessionFile } = await receive("ready");
+  assert.equal(sessionId, "installer-preload-parent");
+  assert.ok(sessionFile.startsWith(join(root, "sessions") + "/"), "callback recipient is a saved fixture session");
+
+  let firstId: string | undefined;
+  for (const key of ["initial-launch", "delayed-retry"]) {
+    await t.test(key, async () => {
+      assert.ok(!existsSync(preload));
+      if (key === "delayed-retry") {
+        const fired = join(cwd, "retry-fired");
+        foreground.send({ id: "retry-timer", key: "retry-timer", tool: "bg_task_spawn", params: {
+          shell: false, callback: true, argv: [node, "-e",
+            `setTimeout(() => require('node:fs').writeFileSync(process.argv[1], 'ready'), 100)`, fired],
+        } });
+        const timer = await receive("retry-timer");
+        assert.equal(timer.error, undefined, timer.stack);
+        assert.ok(timer.result.details.operationId, JSON.stringify(timer.result));
+        const eventId = `background-terminal:${timer.result.details.operationId}`;
+        const receipt = await waitFor("retry timer callback in the original session", () => {
+          const lines = readFileSync(sessionFile, "utf8").split("\n");
+          return lines.slice(0, -1).filter(line => line.includes(eventId)).map(line => JSON.parse(line)).find(entry =>
+            entry.type === "custom_message" && entry.customType === "background-completion-batch"
+              && entry.details?.completionEventIds?.includes(eventId));
+        });
+        assert.match(receipt.content, /status=succeeded/);
+        assert.equal(readFileSync(fired, "utf8"), "ready");
+      }
+      foreground.send({ id: key, key, params: { prompt: "Execute the installer preload fixture", model: "openai/gpt-4.1",
+        callback: true, tools: "read", skills: [] } });
+      const reply = await receive(key);
+      assert.equal(reply.error, undefined, reply.stack ?? parentExit.stderr);
+      assert.equal(reply.result.details.launched, true, JSON.stringify(reply.result));
+      const id = reply.result.details.runId;
+      if (key === "initial-launch") firstId = id;
+      else assert.notEqual(id, firstId, "the retry must launch a new worker");
+      const runDir = join(root, "pi-better-subagents", "runs", id);
+      const metaPath = join(runDir, "meta.json");
+      const meta = await waitFor(`terminal state for ${id}`, () => {
+        if (!existsSync(metaPath)) return;
+        const current = JSON.parse(readFileSync(metaPath, "utf8"));
+        return !["running", "orphaned"].includes(current.status) && current;
+      });
+      const output = readBoundedTail(join(runDir, "output.log"), 4096);
+      assert.equal(meta.status, "completed", `Managed worker ${id} after preload removal:\n${output.error ?? output.text}`);
+      assert.ok(existsSync(`${entered}.${meta.pid}`), `worker ${id} reached the offline provider`);
+      const callback = await waitFor(`completion callback for ${id} in session ${sessionId}`, () => {
+        if (!existsSync(sessionFile)) return;
+        const lines = readFileSync(sessionFile, "utf8").split("\n");
+        return lines.slice(0, -1).filter(line => line.includes(id)).map(line => JSON.parse(line)).find(entry =>
+          entry.type === "custom_message" && entry.customType === "background-completion-batch"
+            && entry.content.includes(`subagent_result id=${JSON.stringify(id)}`));
+      });
+      assert.match(callback.content, /status=succeeded/);
+      assert.deepEqual(inspectDaemonOwner(serverDir), initialOwner, "the server started by the installer handled the launch and callback");
+    });
+  }
+});
