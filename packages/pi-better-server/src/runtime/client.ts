@@ -179,20 +179,25 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) throw new Error("Runtime timeout must be from 1 to 120000 ms");
   const platform = supportedPlatform();
   const directory = fileURLToPath(new URL("../../artifacts/", import.meta.url));
-  const root = runtimeRoot(options.agentDir, options.serverDir ?? join(options.agentDir, "server"));
   const manifestPath = (version: string) => join(directory, `${serverArchiveVariant(platform, version)}.json`);
   const versions = BUNDLED_NODE_VERSIONS.filter(version => version === PINNED_NODE_VERSION || existsSync(manifestPath(version)));
+  let serverDir: string;
+  let defaultManifest: Pick<ServerArtifact, "build" | "sha256">;
   const readArtifact = (version: string): ServerArtifact => {
-    const manifest = JSON.parse(readFileSync(manifestPath(version), "utf8"));
-    const serverDir = dirname(createRequire(import.meta.url).resolve("pi-better-server/package.json"));
+    const manifest = version === PINNED_NODE_VERSION ? defaultManifest : JSON.parse(readFileSync(manifestPath(version), "utf8"));
     const artifact = { ...manifest, bytes: readPackagedServerArchive(serverDir, platform, readFileSync, version) };
     decodeServerArtifact(artifact);
     if (artifact.build.platform !== platform || artifact.build.nodeVersion !== version) throw new Error(`Artifact targets ${artifact.build.platform} with Node ${artifact.build.nodeVersion}, expected ${platform} with Node ${version}`);
     return artifact;
   };
+  let root: ReturnType<typeof runtimeRoot>;
   let artifact: ServerArtifact;
   let active: ReturnType<typeof readActiveRuntime>;
   try {
+    defaultManifest = JSON.parse(readFileSync(manifestPath(PINNED_NODE_VERSION), "utf8"));
+    // On Windows, resolving the runtime root can load the native addon in Server.
+    serverDir = dirname(createRequire(import.meta.url).resolve("pi-better-server/package.json"));
+    root = runtimeRoot(options.agentDir, options.serverDir ?? join(options.agentDir, "server"));
     active = readActiveRuntime(root.serverDir);
     const activeVersion = active?.build.nodeVersion;
     // Reconnect to the committed variant even when selection inputs have since changed.
