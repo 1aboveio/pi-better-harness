@@ -3,7 +3,7 @@ import { isAbsolute, posix, win32 } from "node:path";
 import type { RuntimePlatform, ServerBuild, StagedRuntime } from "../../src/startup/managed-types.ts";
 
 export const PINNED_NODE_VERSION = "24.14.1";
-export const SUPPORTED_NODE_VERSIONS = [PINNED_NODE_VERSION, "22.22.2"] as const;
+export const BUNDLED_NODE_VERSIONS = [PINNED_NODE_VERSION, "22.22.2"] as const;
 // Artifact targets include distributions whose managed installer is still in development.
 // Archive hashes come from nodejs.org/dist/v24.14.1/SHASUMS256.txt. Executable hashes
 // identify the node binary extracted from each verified archive.
@@ -41,21 +41,45 @@ const NODE_22_DISTRIBUTIONS = {
 
 const distributions = { [PINNED_NODE_VERSION]: NODE_DISTRIBUTIONS, "22.22.2": NODE_22_DISTRIBUTIONS };
 
-export function nodeDistribution(platform: RuntimePlatform, version: string = PINNED_NODE_VERSION) {
-  if (!Object.hasOwn(distributions, version) || !Object.hasOwn(NODE_DISTRIBUTIONS, platform)) {
+export function isSupportedManagedNode(version: unknown): version is string {
+  if (typeof version !== "string" || !/^(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})$/.test(version)) return false;
+  const [major, minor] = version.split(".").map(Number);
+  return major! >= 24 || major === 22 && minor! >= 19;
+}
+
+export function managedNodeDownload(platform: RuntimePlatform, version: string) {
+  if (!isSupportedManagedNode(version) || !Object.hasOwn(NODE_DISTRIBUTIONS, platform)) {
     throw new Error(`Unsupported managed Node ${version} for ${platform}`);
   }
   const windows = platform === "win32-x64";
   const directory = `node-v${version}-${windows ? "win-x64" : platform}`;
   const filename = directory + (windows ? ".zip" : ".tar.gz");
   return {
-    ...distributions[version as keyof typeof distributions][platform],
     directory,
     url: `https://nodejs.org/dist/v${version}/${filename}`,
     executable: `${directory}/${windows ? "node.exe" : "bin/node"}`,
     nodePath: windows ? "node/node.exe" : "node/bin/node",
     npmPath: windows ? "node/node_modules/npm/bin/npm-cli.js" : "node/lib/node_modules/npm/bin/npm-cli.js",
   };
+}
+
+export function knownNodeIntegrity(platform: RuntimePlatform, version: string): ServerBuild["nodeIntegrity"] {
+  return Object.hasOwn(distributions, version) && Object.hasOwn(NODE_DISTRIBUTIONS, platform)
+    ? distributions[version as keyof typeof distributions][platform] : undefined;
+}
+
+function validNodeIntegrity(value: ServerBuild["nodeIntegrity"]): boolean {
+  return [value?.archiveSha256, value?.executableSha256].every(hash => typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash));
+}
+
+export function nodeDistribution(platform: RuntimePlatform, version: string = PINNED_NODE_VERSION, integrity?: ServerBuild["nodeIntegrity"]) {
+  const paths = managedNodeDownload(platform, version);
+  const known = knownNodeIntegrity(platform, version);
+  const pins = known ?? integrity;
+  if (!pins || !validNodeIntegrity(pins) || (known && integrity && stable(known) !== stable(integrity))) {
+    throw new Error(`Missing or invalid managed Node integrity for ${version} on ${platform}`);
+  }
+  return { ...paths, archiveSha256: pins.archiveSha256, executableSha256: pins.executableSha256 };
 }
 
 export function digest(value: string | Buffer): string { return createHash("sha256").update(value).digest("hex"); }
@@ -66,11 +90,12 @@ export function stable(value: any): string {
 }
 export function validateBuild(value: any): ServerBuild {
   if (!value || value.format !== 1 || !Object.hasOwn(NODE_DISTRIBUTIONS, value.platform)
-    || typeof value.nodeVersion !== "string" || !Object.hasOwn(distributions, value.nodeVersion)
+    || !isSupportedManagedNode(value.nodeVersion)
     || !/^\d+\.\d+\.\d+$/.test(value.piSdkVersion) || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(value.serverVersion)
     || !Number.isSafeInteger(value.protocolVersion) || value.protocolVersion < 1
     || (value.backgroundResultRecovery !== undefined && value.backgroundResultRecovery !== 1)
     || ![value.contentId, value.sourceDigest, value.dependencyLockDigest].every((v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v))) throw new Error("Artifact: invalid build metadata or unsupported platform");
+  nodeDistribution(value.platform, value.nodeVersion, value.nodeIntegrity);
   const { contentId, ...identity } = value;
   if (digest(stable(identity)) !== contentId) throw new Error("Artifact: content identity mismatch");
   return value;
@@ -119,7 +144,7 @@ export function validateStaged(value: any): StagedRuntime {
   }
   if (value.root !== paths.join(value.installRoot, "releases", value.build.contentId)
     || value.root.toLowerCase().split(paths.sep).includes("node_modules")
-    || value.node !== paths.join(value.root, nodeDistribution(value.build.platform, value.build.nodeVersion).nodePath)
+    || value.node !== paths.join(value.root, nodeDistribution(value.build.platform, value.build.nodeVersion, value.build.nodeIntegrity).nodePath)
     || value.entrypoint !== paths.join(value.root, "src/cli.ts") || value.manifestPath !== paths.join(value.root, "runtime.json")) throw new Error("Staging: runtime path identity mismatch");
   return value;
 }

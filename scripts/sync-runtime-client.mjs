@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { tsImport } from "tsx/esm/api";
 
 const { createServerArchiveParts, decodeServerArchive, readPackagedServerArchive, serverArchiveVariant } = await tsImport("../packages/pi-better-server/src/startup/artifact.ts", import.meta.url);
-const { NODE_DISTRIBUTIONS, PINNED_NODE_VERSION, SUPPORTED_NODE_VERSIONS, digest } = await tsImport("../packages/pi-better-server/scripts/private-runtime/format.ts", import.meta.url);
+const { NODE_DISTRIBUTIONS, PINNED_NODE_VERSION, BUNDLED_NODE_VERSIONS, digest } = await tsImport("../packages/pi-better-server/scripts/private-runtime/format.ts", import.meta.url);
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const localServer = join(root, "packages/pi-better-server");
@@ -18,7 +18,7 @@ async function buildWorkspaceArchives() {
   await import("./sync-runtime-domain.mjs");
   const archiveDir = join(localServer, "runtime-artifacts");
   mkdirSync(archiveDir, {recursive:true});
-  const { source, headers } = createServerArchiveParts(platforms, localServer, SUPPORTED_NODE_VERSIONS);
+  const { source, headers } = createServerArchiveParts(platforms, localServer, BUNDLED_NODE_VERSIONS);
   writeFileSync(join(archiveDir, "source.gz"), source);
   for (const { build, bytes } of headers) {
     writeFileSync(join(archiveDir, `${serverArchiveVariant(build.platform, build.nodeVersion)}.build.gz`), bytes);
@@ -34,11 +34,11 @@ for (const name of clients) {
   if (manifest.name !== "pi-better-server" || manifest.version !== pinned) throw Error(name + " requires pi-better-server@" + pinned);
   // A fresh workspace has no generated archives. A supplied published package must be complete.
   if (selected && !process.env.PI_RUNTIME_SERVER_PACKAGE_DIR && source === localServer &&
-      ["source.gz", ...platforms.flatMap(platform => SUPPORTED_NODE_VERSIONS.map(version => `${serverArchiveVariant(platform, version)}.build.gz`))]
+      ["source.gz", ...platforms.flatMap(platform => BUNDLED_NODE_VERSIONS.map(version => `${serverArchiveVariant(platform, version)}.build.gz`))]
         .some(file => !existsSync(join(source, "runtime-artifacts", file)))) {
     await buildWorkspaceArchives();
   }
-  const artifacts = platforms.flatMap(platform => SUPPORTED_NODE_VERSIONS.flatMap(version => {
+  const artifacts = platforms.flatMap(platform => BUNDLED_NODE_VERSIONS.flatMap(version => {
     if (version !== PINNED_NODE_VERSION && !existsSync(join(source, "runtime-artifacts", `${serverArchiveVariant(platform, version)}.build.gz`))) return [];
     const bytes = readPackagedServerArchive(source, platform, readFileSync, version);
     const {build} = decodeServerArchive(bytes);

@@ -73,11 +73,11 @@ test("installed native bootstrap loads without a TypeScript loader, including un
     assert.match(task.stderr, /Missing trusted runtime paths/);
     const worker = run("managed-worker.mjs");
     assert.equal(worker.status, 1);
-    const [major, minor, patch] = process.versions.node.split(".").map(Number);
-    const supported = major >= 24 || (major === 22 && (minor > 22 || (minor === 22 && patch >= 2)));
+    const [major, minor] = process.versions.node.split(".").map(Number);
+    const supported = major >= 24 || (major === 22 && minor >= 19);
     assert.match(worker.stderr, supported
         ? /Managed worker has no admitted launch intent/
-        : /Managed subagents require Node 22\.22\.2/);
+        : /Managed subagents require Node 22\.19\.0/);
 });
 
 test("installed native bootstrap verifies admission and records exactly one writer", async t => {

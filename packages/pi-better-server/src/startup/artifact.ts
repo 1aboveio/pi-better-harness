@@ -8,13 +8,13 @@ import { PINNED_NODE_VERSION, digest, nodeDistribution, stable, validateBuild, v
 export const ownPackageDir = fileURLToPath(new URL("../../", import.meta.url));
 
 /** Only shipped source and explicitly named runtime resources enter the build. */
-export function createServerArtifact(options: { platform: RuntimePlatform; packageDir?: string; nodeVersion?: string }): ServerArtifact {
-  const { source, headers: [header] } = createServerArchiveParts([options.platform], options.packageDir, [options.nodeVersion ?? PINNED_NODE_VERSION]);
+export function createServerArtifact(options: { platform: RuntimePlatform; packageDir?: string; nodeVersion?: string; nodeIntegrity?: ServerBuild["nodeIntegrity"] }): ServerArtifact {
+  const { source, headers: [header] } = createServerArchiveParts([options.platform], options.packageDir, [options.nodeVersion ?? PINNED_NODE_VERSION], options.nodeIntegrity);
   const bytes = Buffer.concat([header!.bytes, source]);
   return { build: header!.build, bytes, sha256: digest(bytes) };
 }
 
-export function createServerArchiveParts(platforms: readonly RuntimePlatform[], root = ownPackageDir, nodeVersions: readonly string[] = [PINNED_NODE_VERSION]) {
+export function createServerArchiveParts(platforms: readonly RuntimePlatform[], root = ownPackageDir, nodeVersions: readonly string[] = [PINNED_NODE_VERSION], nodeIntegrity?: ServerBuild["nodeIntegrity"]) {
   for (const path of ["package.json", "scripts", "scripts/private-runtime", "scripts/private-runtime/package-lock.json"]) {
     if (lstatSync(join(root, path)).isSymbolicLink()) throw new Error(`Artifact: symlink is forbidden: ${path}`);
   }
@@ -46,7 +46,7 @@ export function createServerArchiveParts(platforms: readonly RuntimePlatform[], 
     backgroundResultRecovery: 1 as const,
   };
   const headers = platforms.flatMap(platform => nodeVersions.map(nodeVersion => {
-    const identity = { ...commonIdentity, platform, nodeVersion };
+    const identity = { ...commonIdentity, platform, nodeVersion, ...(nodeIntegrity ? { nodeIntegrity } : {}) };
     const build: ServerBuild = { ...identity, contentId: digest(stable(identity)) };
     validatePayload({ format: 1, build, files });
     return { build, bytes: gzipMember(`{"build":${stable(build)}`) };
@@ -61,6 +61,15 @@ function gzipMember(text: string): Buffer {
   // Normalize the gzip OS field across build hosts.
   bytes[9] = 3;
   return bytes;
+}
+
+export function retargetServerArtifact(artifact: ServerArtifact, nodeVersion: string, nodeIntegrity?: ServerBuild["nodeIntegrity"]): ServerArtifact {
+  const payload = decodeServerArtifact(artifact);
+  const { contentId: _id, nodeIntegrity: _previous, ...original } = payload.build;
+  const identity = { ...original, nodeVersion, ...(nodeIntegrity ? { nodeIntegrity } : {}) };
+  const build = validateBuild({ ...identity, contentId: digest(stable(identity)) });
+  const bytes = Buffer.concat([gzipMember(`{"build":${stable(build)}`), gzipMember(`,"files":${stable(payload.files)},"format":1}`)]);
+  return { build, bytes, sha256: digest(bytes) };
 }
 
 export function serverArchiveVariant(platform: RuntimePlatform, nodeVersion: string): string {

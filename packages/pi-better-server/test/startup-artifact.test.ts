@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { createServerArtifact, createServerArchiveParts, decodeServerArtifact, ownPackageDir, readPackagedServerArchive, readStagedRuntime, serverArchiveVariant } from "../src/startup/artifact.ts";
-import { digest, stable } from "../scripts/private-runtime/format.ts";
+import { digest, isSupportedManagedNode, stable } from "../scripts/private-runtime/format.ts";
 
 test("Pi supplies the extension's TypeBox while the private runtime installs its own", () => {
   const extension = JSON.parse(readFileSync(join(ownPackageDir, "package.json"), "utf8"));
@@ -73,7 +73,18 @@ test("packaged Node variants share source and bind the selected version into the
   assert.equal(node22.build.sourceDigest, node24.build.sourceDigest);
   assert.deepEqual(readPackagedServerArchive(packageDir, platform, read), node24.bytes);
   assert.deepEqual(readPackagedServerArchive(packageDir, platform, read, "22.22.2"), node22.bytes);
-  assert.throws(() => createServerArtifact({ packageDir, platform, nodeVersion: "22.19.0" }), /unsupported platform/);
+  for (const nodeVersion of ["22.19.0", "22.22.11", "24.21.0", "26.1.0"]) {
+    assert.equal(isSupportedManagedNode(nodeVersion), true);
+    const nodeIntegrity = { archiveSha256: "a".repeat(64), executableSha256: "b".repeat(64) };
+    const candidate = createServerArtifact({ packageDir, platform, nodeVersion, nodeIntegrity });
+    assert.deepEqual(decodeServerArtifact(candidate).build.nodeIntegrity, nodeIntegrity);
+    assert.equal(decodeServerArtifact(candidate).build.nodeVersion, nodeVersion);
+  }
+  for (const nodeVersion of ["22.18.9", "23.11.1", "24.0.0-rc.1", "../../22.22.2"]) {
+    assert.equal(isSupportedManagedNode(nodeVersion), false);
+    assert.throws(() => createServerArtifact({ packageDir, platform, nodeVersion }), /unsupported platform/);
+  }
+  assert.throws(() => createServerArtifact({ packageDir, platform, nodeVersion: "22.19.0" }), /Missing or invalid managed Node integrity/);
 });
 
 test("artifact rejects symlink source and corrupt compressed data", (t) => {

@@ -117,7 +117,7 @@ try {
     await delay(200);
   }
   if (acquired) writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, work }), { flag: "wx", mode: 0o600 });
-  const distribution = nodeDistribution(payload.build.platform, payload.build.nodeVersion);
+  const distribution = nodeDistribution(payload.build.platform, payload.build.nodeVersion, payload.build.nodeIntegrity);
   const runtime = validateStaged({ format: 1, build: payload.build, root: finalRoot, node: join(finalRoot, distribution.nodePath), entrypoint: join(finalRoot, "src/cli.ts"), manifestPath: join(finalRoot, "runtime.json"), installRoot });
   const release = lstatSync(finalRoot, { throwIfNoEntry: false });
   if (release) {

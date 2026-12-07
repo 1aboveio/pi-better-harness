@@ -2,12 +2,13 @@ import { execFile } from "node:child_process";
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { checkWindowsContents, checkWindowsExecuteAccess, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { windowsSystemRoot } from "../runtime/windows-native.ts";
-import { digest, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
+import { digest, isSupportedManagedNode, knownNodeIntegrity, managedNodeDownload, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
 import { decodeServerArtifact } from "./artifact.ts";
 import { download, MAX_DOWNLOAD_BYTES, type StageRuntimeOptions } from "./install.ts";
-import type { RuntimePlatform, StagedRuntime } from "./managed-types.ts";
+import type { RuntimePlatform, ServerBuild, StagedRuntime } from "./managed-types.ts";
 
 const execute = promisify(execFile);
 const windows = process.platform === "win32";
@@ -157,14 +158,14 @@ function readCachedNodeArchive(root: string, distribution: ReturnType<typeof nod
   }
 }
 
-export function selectLocalNodeVersion(platform: RuntimePlatform, versions: readonly string[], options: LocalRoot, activeVersion?: string): string {
+export function selectLocalNodeVersion(platform: RuntimePlatform, versions: readonly string[], options: LocalRoot, activeVersion?: string, fallback = versions[0]!): string {
   const requested = process.env.PI_SERVER_NODE_VERSION;
-  if (requested !== undefined && !versions.includes(requested)) {
-    throw new Error(`Unsupported PI_SERVER_NODE_VERSION ${JSON.stringify(requested)} for ${platform}. Available: ${versions.join(", ")}`);
+  if (requested !== undefined && !isSupportedManagedNode(requested)) {
+    throw new Error(`Unsupported PI_SERVER_NODE_VERSION ${JSON.stringify(requested)} for ${platform}; use a stable Node 22.19.0 or newer.`);
   }
   if (requested) return requested;
-  if (activeVersion && versions.includes(activeVersion)) return activeVersion;
-  if (versions.length === 1) return versions[0]!;
+  if (isSupportedManagedNode(activeVersion)) return activeVersion;
+
   const roots = options.installRoot ? [options.installRoot] : localRuntimeRootCandidates(options.agentDir!).map(candidate => candidate.path!);
   const host = process.versions.node;
   const preferred = versions.includes(host) ? [host, ...versions.filter(version => version !== host)] : versions;
@@ -173,7 +174,41 @@ export function selectLocalNodeVersion(platform: RuntimePlatform, versions: read
       if (lstatSync(nodeArchivePath(root, nodeDistribution(platform, version)), { throwIfNoEntry: false })?.isFile()) return version;
     }
   }
-  return versions[0]!;
+  return fallback;
+}
+
+/** Resolve an official archive once, before committing its hashes to a new build. */
+export async function resolveNodeIntegrity(platform: RuntimePlatform, version: string, options?: LocalRoot, signal?: AbortSignal): Promise<ServerBuild["nodeIntegrity"]> {
+  const paths = managedNodeDownload(platform, version);
+  if (knownNodeIntegrity(platform, version)) return undefined;
+  const filename = basename(paths.url);
+  const checksums = new URL("SHASUMS256.txt", paths.url);
+  const response = await fetch(checksums, { redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]) });
+  if (!response.ok) throw new Error(`Node ${version} checksums: HTTP ${response.status} from ${checksums}`);
+  const archiveSha256 = (await response.text()).split("\n").map(line => line.trim().split(/\s+/))
+    .find(([hash, file]) => file === filename && /^[a-f0-9]{64}$/.test(hash ?? ""))?.[0];
+  if (!archiveSha256) throw new Error(`Node ${version} checksums: no official digest for ${filename}`);
+  const root = options && prepareLocalRuntimeRoot(options);
+  const work = mkdtempSync(join(root ?? tmpdir(), ".node-download-"));
+  try {
+    const archive = join(work, "node.archive");
+    const cachePath = root && nodeArchivePath(root, { ...paths, archiveSha256, executableSha256: "" });
+    const cached = root && readCachedNodeArchive(root, { ...paths, archiveSha256, executableSha256: "" });
+    const bytes = cached || await download(paths.url, `sha256-${archiveSha256}`, signal);
+    writeFileSync(archive, bytes, { mode: 0o600 });
+    const tar = windows ? join(windowsSystemRoot(), "System32", "tar.exe") : "/usr/bin/tar";
+    const { stdout } = await execute(tar, ["-xOf", archive, paths.executable], { signal, encoding: "buffer", maxBuffer: MAX_DOWNLOAD_BYTES, timeout: 30_000, windowsHide: true });
+    if (!stdout.length) throw new Error(`Node ${version} archive has no executable for ${platform}`);
+    if (cachePath) cacheVerifiedArchive(archive, cachePath);
+    return { archiveSha256, executableSha256: digest(stdout) };
+  } finally { rmSync(work, { recursive: true, force: true, maxRetries: 3 }); }
+}
+
+function cacheVerifiedArchive(source: string, destination: string): void {
+  try { linkSync(source, destination); }
+  catch (error) {
+    if (!["EEXIST", "ENOTSUP", "EPERM", "EACCES", "EMLINK"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+  }
 }
 
 export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot): Promise<StagedRuntime> {
@@ -185,7 +220,7 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
   if (artifact.build.platform !== `${process.platform}-${process.arch}`) throw new Error("Runtime staging: artifact platform does not match target");
   const root = prepareLocalRuntimeRoot(options);
   const systemRoot = windows ? windowsSystemRoot() : undefined;
-  const distribution = nodeDistribution(artifact.build.platform, artifact.build.nodeVersion);
+  const distribution = nodeDistribution(artifact.build.platform, artifact.build.nodeVersion, artifact.build.nodeIntegrity);
   const finalRoot = join(root, "releases", artifact.build.contentId);
   const work = mkdtempSync(join(root, ".stage-"));
   const node = join(work, distribution.nodePath);
@@ -250,10 +285,7 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
     if (!lstatSync(node).isFile() || digest(readFileSync(node)) !== distribution.executableSha256) throw new Error("Node executable integrity mismatch");
     if (!reuse) {
       // Publish only complete verified bytes. Other installers may have cached them already.
-      try { linkSync(join(work, "node.archive"), nodeArchivePath(root, distribution)); }
-      catch (error) {
-        if (!["EEXIST", "ENOTSUP", "EPERM", "EACCES", "EMLINK"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-      }
+      cacheVerifiedArchive(join(work, "node.archive"), nodeArchivePath(root, distribution));
     }
     chmodSync(node, 0o700);
     signal?.throwIfAborted();

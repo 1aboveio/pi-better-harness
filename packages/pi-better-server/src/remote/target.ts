@@ -11,6 +11,7 @@ import { createProcessRunner } from "./process-runner.ts";
 import { ensureArgs, parseReadiness, remoteActivationScript, remoteEnsureScript } from "../startup/commands.ts";
 import { absolutePath, discoverLocalRuntime, INSTALL_GUIDANCE, parseRuntime, probeRemoteRuntime, remoteRuntimeScript, shellQuote } from "../startup/runtime.ts";
 import { createServerArtifact } from "../startup/artifact.ts";
+import { resolveNodeIntegrity } from "../startup/stage-local.ts";
 import { stageRuntime } from "../startup/install.ts";
 import type { ActivationResult, RemoteCommandResult, RunRemote, ServerBuild, StagedRuntime } from "../startup/managed-types.ts";
 
@@ -218,7 +219,9 @@ export async function resolveTarget(options: TargetOptions): Promise<Target> {
       remoteDir = absolutePath(remoteDir ?? probe.runtime?.defaultServerDir ?? posix.join(agentDir, "server"), "--remote-dir");
       progress("server");
       upgradeProgress("artifact");
-      const artifact = createServerArtifact({ platform: probe.platform, nodeVersion: process.env.PI_SERVER_NODE_VERSION });
+      const nodeVersion = process.env.PI_SERVER_NODE_VERSION;
+      const nodeIntegrity = nodeVersion ? await resolveNodeIntegrity(probe.platform, nodeVersion) : undefined;
+      const artifact = createServerArtifact({ platform: probe.platform, nodeVersion, nodeIntegrity });
       desiredBuild = artifact.build;
       const staged = await stageRuntime({
         // stageRuntime checks cancellation before work, then uses this same port for scratch cleanup.

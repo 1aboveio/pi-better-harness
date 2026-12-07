@@ -9,10 +9,10 @@ import { connectRuntimeSocket as connect, windowsSystemRoot } from "./windows-na
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { RuntimeCacheUnavailable, selectLocalNodeVersion, stageLocalRuntime } from "../startup/stage-local.ts";
+import { resolveNodeIntegrity, RuntimeCacheUnavailable, selectLocalNodeVersion, stageLocalRuntime } from "../startup/stage-local.ts";
 import { inspectDaemonOwner } from "../daemon-owner.ts";
-import { decodeServerArtifact, readActiveRuntime, readPackagedServerArchive, serverArchiveVariant } from "../startup/artifact.ts";
-import { PINNED_NODE_VERSION, SUPPORTED_NODE_VERSIONS } from "../../scripts/private-runtime/format.ts";
+import { decodeServerArtifact, readActiveRuntime, readPackagedServerArchive, retargetServerArtifact, serverArchiveVariant } from "../startup/artifact.ts";
+import { isSupportedManagedNode, PINNED_NODE_VERSION, BUNDLED_NODE_VERSIONS, validateBuild } from "../../scripts/private-runtime/format.ts";
 import type { RuntimePlatform, ServerArtifact, ServerBuild } from "../startup/managed-types.ts";
 import { managedNodeLaunch } from "./node-options.ts";
 import { runtimeRoot } from "./root.ts";
@@ -181,7 +181,7 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   const directory = fileURLToPath(new URL("../../artifacts/", import.meta.url));
   const root = runtimeRoot(options.agentDir, options.serverDir ?? join(options.agentDir, "server"));
   const manifestPath = (version: string) => join(directory, `${serverArchiveVariant(platform, version)}.json`);
-  const versions = SUPPORTED_NODE_VERSIONS.filter(version => version === PINNED_NODE_VERSION || existsSync(manifestPath(version)));
+  const versions = BUNDLED_NODE_VERSIONS.filter(version => version === PINNED_NODE_VERSION || existsSync(manifestPath(version)));
   const readArtifact = (version: string): ServerArtifact => {
     const manifest = JSON.parse(readFileSync(manifestPath(version), "utf8"));
     const serverDir = dirname(createRequire(import.meta.url).resolve("pi-better-server/package.json"));
@@ -196,10 +196,18 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
     active = readActiveRuntime(root.serverDir);
     const activeVersion = active?.build.nodeVersion;
     // Reconnect to the committed variant even when selection inputs have since changed.
-    const version = activeVersion && versions.some(candidate => candidate === activeVersion)
-      ? activeVersion : selectLocalNodeVersion(platform, versions, { agentDir: root.agentDir, installRoot: options.installRoot });
-    artifact = readArtifact(version);
+    const installOptions = { agentDir: root.agentDir, installRoot: options.installRoot };
+    const version = isSupportedManagedNode(activeVersion)
+      ? activeVersion : selectLocalNodeVersion(platform, versions, installOptions);
+    if (versions.some(candidate => candidate === version)) artifact = readArtifact(version);
+    else {
+      const base = readArtifact(PINNED_NODE_VERSION);
+      if (options.offline && !active) throw new RuntimeCacheUnavailable("runtime-cache-miss", `Offline cache miss: Node ${version} has no verified active build`);
+      const integrity = active ? validateBuild(active.build).nodeIntegrity : await resolveNodeIntegrity(platform, version, installOptions, options.signal);
+      artifact = retargetServerArtifact(base, version, integrity);
+    }
   } catch (error) {
+    if (error instanceof RuntimeCacheUnavailable) throw new RuntimeStartupUnavailable(error.phase, error.message, { cause: error });
     const message = `runtime-unavailable: invalid managed runtime installation for ${platform}. Reinstall the task package and its pinned pi-better-server dependency together. ${String(error)}`;
     if (["ENOENT", "MODULE_NOT_FOUND"].includes((error as NodeJS.ErrnoException).code ?? "")) {
       throw new RuntimeStartupUnavailable("runtime-installation", message, { cause: error });
