@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { ensureWindowsDirectory } from "../../pi-better-server/src/runtime/windows-directory.ts";
@@ -27,10 +27,10 @@ test("passive Doctor reports saved mode without migrating it, starting workers o
     const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: transport, NODE_DISABLE_COMPILE_CACHE: "1",
       PI_SERVER_RUNTIME_ROOT: join(root, secret), PI_SUBAGENT_DURABLE_DIR: join(agent, "durable"), OPENAI_API_KEY: secret,
       TMPDIR: temp, TEMP: temp, TMP: temp };
-    const run = (args: string[]) => {
+    const run = (args: string[], { printsPath = false } = {}) => {
       const child = spawnSync(process.execPath, [cli, ...args], { env, timeout: 30000, cwd: project, encoding: "utf8" });
       assert.equal(child.status, 0, child.stderr);
-      assert.equal(child.stdout.includes(root), false);
+      if (!printsPath) assert.equal(child.stdout.includes(root), false);
       assert.equal(child.stdout.includes(secret), false);
       return child.stdout;
     };
@@ -65,5 +65,16 @@ test("passive Doctor reports saved mode without migrating it, starting workers o
     });
     assert.equal(readFileSync(settingsPath, "utf8"), settings);
     assert.deepEqual(readdirSync(agent).sort(), ["extensions", "settings.json"]);
+
+    const path = run(["--export"], { printsPath: true }).trim();
+    assert.equal(realpathSync(dirname(dirname(path))), realpathSync(temp));
+    const exported = readFileSync(path, "utf8");
+    assert.equal(exported.includes(root), false);
+    assert.equal(exported.includes(secret), false);
+    assert.deepEqual(JSON.parse(exported), modern);
+    if (!windows) {
+      assert.equal(statSync(dirname(path)).mode & 0o777, 0o700);
+      assert.equal(statSync(path).mode & 0o777, 0o600);
+    }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
