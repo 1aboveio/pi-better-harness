@@ -52,7 +52,7 @@ import { BUILTIN_TOOLS } from "./extensions.domain.mjs";
 import { ORDINARY_TOOL_PROVIDERS, activeChildProviders, ordinaryChildConfig, addEditablePatch, loadConfig, writeDelegationMode, writeSubagentSettings, isConcurrencyCap, normalizeConcurrencyCap, normalizeTools, resolveExtensionPath, configPath, selfDir, SAFE_DEFAULT_TOOLS, SAFE_CLEAN_TOOLS } from "./config.domain.mjs";
 import { settingsHeight } from "./shared-harness-menu.domain.mjs";
 import { createSubagentSettingsPage } from "./settings-page.domain.mjs";
-import { deliverSubagentPrompt, effectiveSubagentSettings, subagentSettingsTool } from "./effective-settings.domain.mjs";
+import { deliverSubagentPrompt, effectiveSubagentSettings, subagentPromptSettings, subagentSettingsTool } from "./effective-settings.domain.mjs";
 import { STEER_FILE_ENV, readSteerReceipt } from "./child-steer.domain.mjs";
 import { continuationTimingParams, configuredMaxMinutes, decideTiming, describeTiming, DEFAULT_TIMING_MINUTES, emptyProgress, foldProgress, formatTimingLimits, isTimingMinutes, isProgressRelevantLine, resolveRunTiming, steerText, stuckAlertText, TIMING_ENV, timingParameterSchemas, toolWaitAlertText, validatedTimingMinutes, } from "./timing.domain.mjs";
 import { readAppendedLines } from "./log-cursor.domain.mjs";
@@ -280,7 +280,7 @@ function interruptCurrentSessionSubagents(reason, ctx) {
     const origin = callbackOriginFromContext(ctx);
     const now = Date.now();
     const interrupted = [];
-    for (const summary of listMetasForParent(process.pid)) {
+    for (const summary of listActiveMetasForParent(process.pid)) {
         if (summary.management)
             continue;
         if (!ownedByThisParent(summary))
@@ -2513,8 +2513,7 @@ function installSubagents(pi, managed) {
         ...params,
         max_minutes: params.max_minutes ?? timingOverride.maxMinutes,
     });
-    const timingState = () => {
-        const cfg = loadConfig();
+    const timingState = (cfg = loadConfig()) => {
         const envFor = (key) => {
             const raw = key === "toolWaitMinutes" ? process.env[TIMING_ENV.toolWait] : process.env[TIMING_ENV.stuck];
             return raw !== undefined && raw.trim() !== "" ? raw : undefined;
@@ -2624,10 +2623,10 @@ function installSubagents(pi, managed) {
         }
         return true;
     };
-    const effectiveSettings = () => {
+    const settingsConfig = () => {
         const timing = timingState();
         const selection = runtimeMode();
-        return effectiveSubagentSettings({
+        return {
             executionMode: managed ? "managed" : selection.effectiveMode,
             runtimeMode: selection,
             delegationMode: activeDelegationMode(), maxConcurrent: activeConcurrencyCap(),
@@ -2638,8 +2637,9 @@ function installSubagents(pi, managed) {
                 sources: { toolWaitMinutes: timing.toolWaitSource, stuckMinutes: timing.stuckSource },
                 ...(timing.timingError ? { error: timing.timingError } : {}),
             },
-        }, countRunning(), capacityGate().pending);
+        };
     };
+    const effectiveSettings = () => effectiveSubagentSettings(settingsConfig(), countRunning(), capacityGate().pending);
     const saveSettings = () => {
         try {
             const skills = activeSkills();
@@ -4603,23 +4603,24 @@ function installSubagents(pi, managed) {
     });
     const settingsHandlers = (ctx) => ({
         get: () => {
-            const settings = effectiveSettings();
+            const cfg = loadConfig();
+            const defaultMode = normalizeDelegationMode(cfg.delegationMode);
+            const defaultCap = normalizeConcurrencyCap(cfg.maxConcurrent);
             const skills = activeSkills();
-            const timing = timingState();
+            const timing = timingState(cfg);
             return {
-                mode: settings.delegationMode, runtimeMode: subagentRuntimeMode(), maxConcurrent: settings.maxConcurrent,
-                gitWorkspace: activeWorkspace(),
+                mode: delegationOverride ?? defaultMode, runtimeMode: subagentRuntimeMode(), maxConcurrent: capOverride ?? defaultCap,
+                gitWorkspace: workspaceOverride ?? (cfg.gitWorkspace === "worktree" ? "worktree" : "clone"),
                 maxMinutes: timing.maxMinutes,
-                modeSource: settings.sources.delegationMode,
-                capSource: settings.sources.maxConcurrent,
-                defaultMode: normalizeDelegationMode(loadConfig().delegationMode),
-                defaultCap: normalizeConcurrencyCap(loadConfig().maxConcurrent),
-                toolWaitMinutes: settings.toolWaitMinutes, stuckMinutes: settings.stuckMinutes,
-                toolWaitSource: settings.timingSources.toolWaitMinutes,
-                stuckSource: settings.timingSources.stuckMinutes,
+                modeSource: delegationOverride ? "session" : "config",
+                capSource: capOverride !== undefined ? "session" : "config",
+                defaultMode, defaultCap,
+                toolWaitMinutes: timing.toolWaitMinutes, stuckMinutes: timing.stuckMinutes,
+                toolWaitSource: timing.toolWaitSource,
+                stuckSource: timing.stuckSource,
                 defaultToolWaitMinutes: timing.defaultToolWaitMinutes,
                 defaultStuckMinutes: timing.defaultStuckMinutes,
-                ...(settings.timingError ? { timingError: settings.timingError } : {}),
+                ...(timing.timingError ? { timingError: timing.timingError } : {}),
                 skillsMode: skills.mode, skillsPaths: skills.paths, skillsSource: skills.source,
                 skillsError: skills.error,
             };
@@ -4808,7 +4809,7 @@ function installSubagents(pi, managed) {
     // Sections on a host that renders them; text only where it renders none.
     // Returning a prompt on modern pi would set forceSystemPrompt, and the request
     // would then carry a snapshot, so sections published after it never arrive.
-    pi.on("before_agent_start", (event) => deliverSubagentPrompt(event, effectiveSettings(), profile && profile.snapshot().backends.backgroundTasks !== "managed" ? FOREGROUND_EXECUTION_POLICY_TEXT : undefined));
+    pi.on("before_agent_start", (event) => deliverSubagentPrompt(event, subagentPromptSettings(settingsConfig()), profile && profile.snapshot().backends.backgroundTasks !== "managed" ? FOREGROUND_EXECUTION_POLICY_TEXT : undefined));
     // ---- live-status lifecycle -----------------------------------------
     pi.on("agent_start", async (_event, ctx) => {
         setCallbackBatchContext(pi, ctx);

@@ -1544,10 +1544,16 @@ function ensureActiveParentIndex(directory, parentPid) {
         return;
     }
     catch {
-        // Build the active set from the already owner-scoped parent index.
+        // Older registries may have live children without an active index.
     }
     indexIdsCache.delete(directory);
-    const active = listMetasForParent(parentPid).filter((meta) => isActiveStatus(meta.status));
+    // Durable attempt archives contain only completions. A new parent PID
+    // must not backfill its entire historical index just to find live work.
+    const parentDirectory = join(baseDir(), "by-parent", String(parentPid));
+    const candidates = existsSync(join(parentDirectory, ".initialized"))
+        ? readIndexedMetas(parentDirectory)
+        : listMetas({ includeArchived: false });
+    const active = candidates.filter((meta) => meta.spawnPid === parentPid && isActiveStatus(meta.status));
     mkdirSync(directory, { recursive: true });
     for (const meta of active)
         writeIndexEntry(directory, meta.id);
