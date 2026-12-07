@@ -348,7 +348,7 @@ jobs:
       - name: Verify installed startup profiles as an ordinary Windows user
         env:
           SUITE: ${{ matrix.suite }}
-        run: ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly -DirectSuite $env:SUITE
+        run: ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly -DirectSuite $env:SUITE -SeedNpmCache
 
   windows-verify:
     name: windows-verify
@@ -390,7 +390,7 @@ jobs:
       fail-fast: false
       matrix:
         pi-version: ["1.2.0", "1.7.0"]
-        partition: ["1/3", "2/3", "3/3", standalone, recovery]
+        partition: ["1/4", "2/4", "3/4", "4/4", standalone, recovery]
     steps:
       - uses: actions/checkout@v4
 

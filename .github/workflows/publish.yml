@@ -69,10 +69,11 @@ jobs:
           npm --version
 
       - name: Install dependencies
+        if: inputs.harness_docs_base == ''
         # The lockfile records registry tarball URLs from registry.npmmirror.com.
         # npm 11 defaults allow-remote=none, so allow committed lockfile URLs
         # during install while publish still targets registry.npmjs.org below.
-        run: npm ci --allow-remote=all
+        run: npm ci --allow-remote=all --no-audit --no-fund
 
       - name: Resolve package
         id: package
@@ -102,7 +103,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Read the published Server archives pinned by the client
-        if: contains(fromJSON('["pi-better-subagents","pi-better-background-tasks","pi-better-harness"]'), inputs.package)
+        if: inputs.harness_docs_base == '' && contains(fromJSON('["pi-better-subagents","pi-better-background-tasks","pi-better-harness"]'), inputs.package)
         env:
           WORKSPACE: ${{ steps.package.outputs.workspace }}
         run: |
@@ -146,9 +147,10 @@ jobs:
           echo "HARNESS_DOCS_TARBALL=$archive" >> "$GITHUB_ENV"
           echo "npm_config_ignore_scripts=true" >> "$GITHUB_ENV"
 
-      - name: Pack dry run
+      - name: Pack and verify the release tarball
         env:
           PACKAGE: ${{ steps.package.outputs.name }}
+          VERSION: ${{ steps.package.outputs.version }}
           WORKSPACE: ${{ steps.package.outputs.workspace }}
         run: |
           set -euo pipefail
@@ -157,7 +159,17 @@ jobs:
             node -e 'const data=require(process.argv[1]); const p=Array.isArray(data) ? data[0] : Object.values(data)[0]; if (!p?.files?.some((f) => f.path === process.argv[2])) throw new Error("missing " + process.argv[2]);' "$1" "$2"
           }
 
-          npm pack --dry-run -w "$WORKSPACE" --json --registry=https://registry.npmjs.org/ > /tmp/package-pack.json
+          if [[ -n "${HARNESS_DOCS_TARBALL:-}" ]]; then
+            tarball="$HARNESS_DOCS_TARBALL"
+            npm pack "$tarball" --dry-run --json --registry=https://registry.npmjs.org/ > /tmp/package-pack.json
+          else
+            pack_dir=$(mktemp -d)
+            npm pack -w "$WORKSPACE" --json --pack-destination "$pack_dir" --registry=https://registry.npmjs.org/ > /tmp/package-pack.json
+            tarball="$pack_dir/$PACKAGE-$VERSION.tgz"
+          fi
+          test -s "$tarball"
+          jq -e --arg package "$PACKAGE" --arg version "$VERSION" \
+            'length == 1 and .[0].name == $package and .[0].version == $version' /tmp/package-pack.json
           case "$PACKAGE" in
             pi-better-background-tasks)
               check_pack_file /tmp/package-pack.json src/shared-navigator.ts
@@ -337,22 +349,20 @@ jobs:
               '
               ;;
           esac
+          echo "RELEASE_TARBALL=$tarball" >> "$GITHUB_ENV"
 
       - name: Publish package
         env:
           PACKAGE: ${{ steps.package.outputs.name }}
           VERSION: ${{ steps.package.outputs.version }}
-          WORKSPACE: ${{ steps.package.outputs.workspace }}
         run: |
           set -euo pipefail
           # The registry's version document, not only `npm view`, whose cache can lag a
           # publish by minutes: a rerun after a slow publish must skip, not republish.
           if node scripts/npm-version-visible.mjs "$PACKAGE" "$VERSION"; then
             echo "Skipping ${PACKAGE}@${VERSION}; already published."
-          elif [[ -n "${HARNESS_DOCS_TARBALL:-}" ]]; then
-            npm publish "$HARNESS_DOCS_TARBALL" --registry=https://registry.npmjs.org/
           else
-            npm publish -w "$WORKSPACE" --registry=https://registry.npmjs.org/
+            npm publish "$RELEASE_TARBALL" --registry=https://registry.npmjs.org/
           fi
 
       - name: Verify npm version

@@ -42,20 +42,36 @@ const local = join(homedir, "AppData/Local"), temp = join(local, "Temp");
 const redirectedLocal = approvedCache && join(dirname(approvedCache), "LocalAppData");
 const defaultCache = redirectedLocal && join(redirectedLocal, "PiBetter", "managed-runtime");
 mkdirSync(temp, { recursive: true });
+const npmCache = process.argv.includes("--seeded-npm-cache") ? resolve("exchange", "npm-cache") : join(local, "npm-cache");
 const env = { ...process.env, USERPROFILE: homedir, LOCALAPPDATA: redirectedLocal || local, APPDATA: join(homedir, "AppData/Roaming"),
-  TEMP: temp, TMP: temp, npm_config_cache: join(local, "npm-cache") };
+  TEMP: temp, TMP: temp, npm_config_cache: npmCache };
 delete env.PI_SERVER_RUNTIME_ROOT;
 const sdk = ["@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"];
 function npmRun(directory, args) {
   const cachePolicy = registry ? "--prefer-online" : "--prefer-offline";
   const started = performance.now();
+  const logs = directSuite && join(root, "npm-timings");
   try {
     console.log("Running npm", args[0], "in", directory);
-    execFileSync(process.execPath, [npm, ...args, "--save-exact", cachePolicy, "--no-audit", "--no-fund"], {
+    execFileSync(process.execPath, [npm, ...args, "--save-exact", cachePolicy, "--no-audit", "--no-fund",
+      ...(logs ? ["--timing", `--logs-dir=${logs}`] : [])], {
       cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
     });
   } finally {
     console.log("npm", args[0], "elapsed seconds:", ((performance.now() - started) / 1000).toFixed(1));
+    if (logs && existsSync(logs)) {
+      const timing = readdirSync(logs).find(name => name.endsWith("-timing.json"));
+      if (timing) {
+        try {
+          const { timers } = JSON.parse(readFileSync(join(logs, timing), "utf8"));
+          console.log("npm install timings (ms):", Object.fromEntries(
+            Object.entries(timers ?? {}).filter(([name]) => /^(idealTree|reify)(:[A-Za-z]+)?$/.test(name)),
+          ));
+        } catch {
+          console.log("npm did not finish writing phase timings.");
+        }
+      }
+    }
   }
 }
 // Run the detached bootstrap and its SDK CLI against the same npm installation.

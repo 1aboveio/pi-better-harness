@@ -6,6 +6,7 @@ param(
     [Parameter(ParameterSetName='Provision')][switch] $CorporateBaseline,
     [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(ParameterSetName='Provision')][ValidateSet('harness', 'standalone')][string] $DirectSuite,
+    [Parameter(ParameterSetName='Provision')][switch] $SeedNpmCache,
     [Parameter(ParameterSetName='Provision')][switch] $SealedRuntimeProbe,
     [Parameter(Mandatory,ParameterSetName='Peer')][string] $ObservePipeIn
 )
@@ -13,6 +14,7 @@ $ErrorActionPreference = 'Stop'
 if ($CorporateBaseline -and (!$Product -or !$CorporateProfile)) { throw 'CorporateBaseline requires Product and CorporateProfile.' }
 if ($SealedRuntimeProbe -and $Product) { throw 'SealedRuntimeProbe requires the packaged staging fixture.' }
 if ($DirectSuite -and (!$Product -or !$DirectOnly -or $CorporateProfile)) { throw 'DirectSuite requires Product and DirectOnly without CorporateProfile.' }
+if ($SeedNpmCache -and !$DirectSuite) { throw 'SeedNpmCache requires DirectSuite.' }
 
 function Test-ForeignPipe([string] $exchange) {
     $endpoint = [IO.File]::ReadAllText("$exchange/pipe.txt")
@@ -56,6 +58,16 @@ try {
     $modules = New-Item -ItemType Directory -Path "$root/node_modules"
     $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
     Copy-Item $npm "$($modules.FullName)/npm" -Recurse
+    if ($SeedNpmCache) {
+        # Copy only the content cache into the ordinary user's existing writable exchange.
+        $sourceCache = npm.cmd config get cache
+        if ($LASTEXITCODE -ne 0) { throw 'Could not locate the runner npm cache.' }
+        $content = Join-Path $sourceCache '_cacache'
+        $seed = New-Item -ItemType Directory -Path "$($exchange.FullName)/npm-cache"
+        if (Test-Path -LiteralPath $content) {
+            Copy-Item -LiteralPath $content -Destination $seed.FullName -Recurse
+        }
+    }
     if ($Product) {
         $productArgs = @('scripts/verify-windows-product.mjs','packs')
         if ($CorporateProfile) {
@@ -121,6 +133,7 @@ try {
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/package.json" "$root/packages/pi-better-server"
         if ($DirectOnly) { $productArgs += '--direct-only' }
         if ($DirectSuite) { $productArgs += "--direct-suite=$DirectSuite" }
+        if ($SeedNpmCache) { $productArgs += '--seeded-npm-cache' }
         $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
             -ArgumentList $productArgs -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
         if ($CorporateProfile) {
