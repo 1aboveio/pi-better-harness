@@ -27,7 +27,7 @@ if (registry) {
 } else {
   const packs = resolve(process.argv[2]);
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-  assert.equal(candidates.length, directSuite === "standalone" ? 3 : 4);
+  assert.equal(candidates.length, 4);
   if (sandboxBaseline || corporate) {
     for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
   }
