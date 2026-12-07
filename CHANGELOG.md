@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.71.1] - 2026-12-07
+
+- Reduce the pause after pressing Enter on the first prompt and when opening Agents settings by avoiding subagent registry scans. (#1099)
+
+## [pi-better-server@0.14.1] - 2026-12-07
+
+- Use the active child index during shutdown and reuse the parent index when rebuilding it. (#1099)
+
+## [pi-better-subagents@0.44.1] - 2026-12-07
+
+- Read live occupancy only when needed for capacity checks. Prompt preparation and the Agents settings page now read configuration directly. (#1099)
+
+## [pi-better-background-tasks@0.23.1] - 2026-12-07
+
+- Pin the shared server to 0.14.1 so Background Tasks and Subagents use the same runtime.
+
 ## [pi-better-harness@0.71.0] - 2026-12-07
 
 - Replace the local managed server during npm upgrades and reconnect compatible foreground Pi clients on their next tool call. Independent background commands continue. Clients already running older extension code need one restart. (#1096)
