@@ -1,12 +1,18 @@
 # Runtime Doctor
 
-Run the Doctor included with `pi-better-harness` from a shell where your installed npm commands are on `PATH`. Use the same shell environment and account that launch Pi. The CLI needs a working host Node 22 or later. If the npm shim cannot locate Node, fix that launch first. Inside Pi, `/harness-doctor` opens a scrollable report with a copy action.
+Run the Doctor included with `pi-better-harness` from a shell where your installed npm commands are on `PATH`. Use the same shell environment and account that launch Pi. The CLI needs a working host Node 22 or later. If the npm shim cannot locate Node, fix that launch first.
+
+Inside Pi, `/harness-doctor` opens a color-coded summary with primary blockers first. Press `D` to switch between the summary and all checks. Use the arrow keys to scroll one line or `B` and `F` to move by a page. Press `C` to copy the full text report or `E` to save the full redacted JSON report in the system temporary folder. Pi shows the file path. Run `/harness-doctor --export` to collect and save the report in one step.
 
 ```sh
 pi-better-doctor
+pi-better-doctor --full
 pi-better-doctor --json
 pi-better-doctor --probe --json
+pi-better-doctor --export
 ```
+
+In an interactive shell, the default output is a short, color-coded summary. Use `--full` to see every check. When stdout is redirected, the default output is the full plain-text report. `--export` prints the path to the JSON file it saved in the system temporary folder.
 
 The default report observes the current machine. It checks packaged build pins and archives, the production cache candidates, existing registration, Windows directory security and, where verified, the existing service's local status handshake. It does not start the runtime, stage code, migrate settings, or upload the report. Windows policy evidence comes from at most 32 recent events per channel over five minutes and matches observed executable paths. A difference in event path representation, an inaccessible log, or no matching event leaves policy unknown.
 
@@ -36,7 +42,7 @@ JSON v1 fields:
 - `primaryBlockers` lists check IDs for observed failures. An individual candidate refusal is primary only if all candidates are known to be blocked.
 - `checks` contains `id`, `stage`, `status`, `severity`, `confidence`, `reason`, `detail`, `evidence`, and an optional `remedy`. Use `id` and `reason` for programmatic filtering and expect new checks and codes over time. `detail` and `remedy` are for display.
 - `status` is `pass`, `fail`, `warn`, `unknown`, or `not-tested`. `severity` is `info`, `warning`, or `error`. `confidence` is `observed`, `inferred`, `unavailable`, or `not-probed`. Each check defines its evidence keys. Values contain only redacted strings, numbers, booleans, null, or arrays of strings.
-- The CLI exits successfully when it produces a report, including when that report identifies blockers. It returns `2` for invalid arguments and `1` if it cannot load the report engine.
+- The CLI exits successfully when it produces a report, including when that report identifies blockers. It returns `2` for invalid arguments and `1` if it cannot load the report engine or save a requested export.
 
 ```json
 {
