@@ -909,6 +909,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Require the macOS Seatbelt backend
+        id: seatbelt
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
       - name: Prove lifecycle, cancellation and crash recovery
         working-directory: packages/pi-better-server
@@ -916,6 +917,17 @@ jobs:
           node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=3 \
             test/runtime-lifecycle.test.ts test/daemon-owner.test.ts \
             test/runtime-cancellation.test.ts test/runtime-result-supervision.test.ts
+      # Reuse the installation without making either proof depend on the other.
+      - name: Select pinned Node for the second managed launch shard
+        id: launch-node
+        if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.1
+      - name: Prove subagent launch and bootstrap ownership on Node 24 (2/2)
+        if: ${{ !cancelled() && steps.launch-node.outcome == 'success' }}
+        working-directory: packages/pi-better-server
+        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-shard=2/2 test/runtime-subagent-*.test.ts
 
   macos-subagent:
     name: macos-sandbox (subagent ${{ matrix.suite }})
@@ -926,7 +938,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [continuation, launch-2, launch-1]
+        suite: [continuation, launch-1]
     env:
       # Turns "no backend, so skip" into a hard failure on a lane whose whole
       # point is that backend.
@@ -942,7 +954,6 @@ jobs:
       - name: Require the macOS Seatbelt backend
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
       - uses: actions/setup-node@v4
-        if: matrix.suite != 'launch-2'
         with:
           node-version: 24
       - name: Accept checkout recovery under macOS Seatbelt
@@ -952,16 +963,14 @@ jobs:
         if: matrix.suite == 'continuation'
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/continuation.test.mjs
       - name: Select pinned Node for managed launch tests
-        if: startsWith(matrix.suite, 'launch-')
+        if: matrix.suite == 'launch-1'
         uses: actions/setup-node@v4
         with:
           node-version: 24.14.1
-      - name: Prove subagent launch and bootstrap ownership on Node 24
-        if: startsWith(matrix.suite, 'launch-')
+      - name: Prove subagent launch and bootstrap ownership on Node 24 (1/2)
+        if: matrix.suite == 'launch-1'
         working-directory: packages/pi-better-server
-        env:
-          SUITE: ${{ matrix.suite }}
-        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-shard="${SUITE#launch-}/2" test/runtime-subagent-*.test.ts
+        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-shard=1/2 test/runtime-subagent-*.test.ts
 
   macos-confined-packages:
     name: macos-sandbox (confined packages)
