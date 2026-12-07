@@ -34,6 +34,32 @@ function Assert-WriteDenied([string] $operation, [string] $path, [scriptblock] $
     throw "Ordinary user was granted $operation on $path."
 }
 
+function Assert-PackagedResult([string] $case, [string] $path, [string] $log, [int] $pidFromLaunch,
+    [string] $sid, [int] $sessionId, [string] $packageFullName) {
+    $result = Get-Content -LiteralPath $path -Raw | ConvertFrom-StringData
+    $result.case = $case
+    Write-Observation 'packaged-processes' $result
+    if ($result.launcherPid -ne "$pidFromLaunch" -or $result.sid -ne $sid -or $result.sessionId -ne "$sessionId" -or
+        $result.packageFullName -ne $packageFullName) {
+        throw 'Launcher PID, ordinary-user SID, session or package identity did not match the request.'
+    }
+    if ($result.exitCode -ne '0' -or $result.nodePackageFullName -ne $packageFullName -or [int] $result.nodePid -le 0) {
+        throw "Packaged Node fixture failed (exit $($result.exitCode)). See $log for Node and launcher evidence."
+    }
+    return $result
+}
+
+function Write-PackagedLog([string] $case, [string] $path) {
+    try {
+        if (Test-Path -LiteralPath $path) {
+            Write-Host "--- $(Split-Path -Leaf $path) ---"
+            Get-Content -LiteralPath $path -Tail 30 | ForEach-Object { Write-Host $_ }
+        }
+    } catch {
+        Write-Observation 'packaged-log-unavailable' @{ case = $case; path = $path; message = $_.Exception.Message }
+    }
+}
+
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -ne 'Desktop') {
     throw 'MSIX placement requires native x64 Windows PowerShell on the hosted Windows runner.'
 }
@@ -147,12 +173,15 @@ if ($ProbeSid) {
         }
 
         $stage = 'activate and verify the registered desktop application'
+        $activationStep = $stage
+        $activationFailure = $null
         $clock.Restart()
         $outcome = 'failed'
         $phase = 'prepare'
         $aumid = "$($package.PackageFamilyName)!$applicationId"
         $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
-        $appState = Join-Path (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Packages') "$($package.PackageFamilyName)\LocalState"
+        $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
+        $appState = Join-Path $localAppData "Packages\$($package.PackageFamilyName)\LocalState"
         $resultPath = Join-Path $appState 'placement.result'
         $activationLog = Join-Path $appState 'placement.log'
         try {
@@ -174,35 +203,107 @@ if ($ProbeSid) {
             }
             if (![IO.File]::Exists($resultPath)) { throw "Activation returned PID $activatedPid but no packaged result appeared within 30 seconds at $resultPath." }
             $phase = 'verify packaged result'
-            $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-StringData
-            Write-Observation 'packaged-processes' $result
-            if ($result.launcherPid -ne "$activatedPid" -or $result.sid -ne $ProbeSid -or $result.sessionId -ne "$sessionId" -or
-                $result.packageFullName -ne $package.PackageFullName) {
-                throw 'Activated launcher PID, ordinary-user SID, session or package identity did not match the request.'
-            }
-            if ($result.exitCode -ne '0' -or $result.nodePackageFullName -ne $package.PackageFullName -or [int] $result.nodePid -le 0) {
-                throw "Packaged Node fixture failed (exit $($result.exitCode)). See placement.log for Node and launcher evidence."
-            }
+            $null = Assert-PackagedResult 'activation' $resultPath $activationLog $activatedPid $ProbeSid $sessionId $package.PackageFullName
             $outcome = 'passed'
         } catch {
             $cause = $_.Exception.GetBaseException()
             Write-Observation 'activation-failure' @{
                 aumid = $aumid; phase = $phase; message = $cause.Message; hresult = ('0x{0:X8}' -f $cause.HResult); log = $activationLog
             }
-            if ($directFailure) { $stage = $directStep; throw $directFailure }
-            throw
+            if ($phase -eq 'activate' -and $cause -is [Runtime.InteropServices.COMException] -and
+                $cause.HResult -eq -2147024891 -and $cause.Message.StartsWith('CoCreateInstance(ApplicationActivationManager) failed:')) {
+                $outcome = 'session-refused'
+            } else {
+                $activationFailure = $_
+            }
         } finally {
             Write-Observation 'case-result' @{ case = 'activation'; outcome = $outcome; elapsedMs = $clock.ElapsedMilliseconds }
+            Write-PackagedLog 'activation' $activationLog
+        }
+
+        $stage = 'launch and verify the packaged command via AppExecutionAlias'
+        $aliasFailure = $null
+        $aliasCleanupFailure = $null
+        $aliasProcess = $null
+        $aliasLog = Join-Path $appState 'placement-alias.log'
+        $aliasResultPath = Join-Path $appState 'placement-alias.result'
+        # The alternate-credential worker can inherit the runner's PATH. Use this user's OS-created link directly.
+        $aliasPath = Join-Path $localAppData "Microsoft\WindowsApps\$PackageName.exe"
+        $clock.Restart()
+        $outcome = 'failed'
+        $phase = 'discover user AppExecutionAlias'
+        try {
+            Write-Observation 'alias-request' @{ path = $aliasPath; sid = $ProbeSid; sessionId = $sessionId; log = $aliasLog }
+            $aliasItem = Get-Item -LiteralPath $aliasPath -Force
+            if ($aliasItem.PSIsContainer -or !($aliasItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Expected a Windows-provisioned AppExecutionAlias reparse point at $aliasPath."
+            }
+            Write-Observation 'alias-discovered' @{ path = $aliasPath; attributes = [string] $aliasItem.Attributes }
+
+            $phase = 'CreateProcess on AppExecutionAlias'
+            $start = [Diagnostics.ProcessStartInfo]::new($aliasPath, '--alias-probe')
+            $start.UseShellExecute = $false
+            $start.WorkingDirectory = $state
+            $aliasProcess = [Diagnostics.Process]::Start($start)
+            if (!$aliasProcess) { throw 'CreateProcess on the alias returned no process.' }
+            $aliasPid = $aliasProcess.Id
+            Write-Observation 'alias-started' @{ path = $aliasPath; pid = $aliasPid; elapsedMs = $clock.ElapsedMilliseconds }
+
+            $phase = 'wait for alias process exit'
+            if (!$aliasProcess.WaitForExit(30000)) { throw "Alias PID $aliasPid did not exit within 30 seconds." }
+            $aliasExit = $aliasProcess.ExitCode
+            Write-Observation 'alias-exited' @{ pid = $aliasPid; exitCode = $aliasExit; elapsedMs = $clock.ElapsedMilliseconds }
+
+            $phase = 'read alias-specific packaged result'
+            if (![IO.File]::Exists($aliasResultPath)) {
+                throw "Alias PID $aliasPid exited with code $aliasExit before producing $aliasResultPath."
+            }
+            $phase = 'verify alias process and packaged Node identity and exit'
+            $result = Assert-PackagedResult 'alias' $aliasResultPath $aliasLog $aliasPid $ProbeSid $sessionId $package.PackageFullName
+            if ($aliasExit -ne 0) { throw "Alias PID $aliasPid exited with code $aliasExit." }
+
+            $phase = 'verify alias Node named-pipe exchange'
+            $exchanges = @(Select-String -LiteralPath $aliasLog -SimpleMatch '"event":"node-pipe"')
+            if ($exchanges.Count -ne 1) { throw "Expected one Node named-pipe exchange in $aliasLog, found $($exchanges.Count)." }
+            $exchange = $exchanges[0].Line | ConvertFrom-Json
+            if ($exchange.event -ne 'node-pipe' -or $exchange.pid -ne [int] $result.nodePid -or
+                $exchange.node -ne $node -or $exchange.version -ne "v$nodeVersion" -or
+                $exchange.pipe -notmatch '^\\\\\.\\pipe\\PiMsixPlacement-[a-f0-9-]{36}$' -or
+                $exchange.child.pid -le 0 -or $exchange.child.pid -eq $exchange.pid -or
+                $exchange.child.node -ne $node -or $exchange.child.marker -ne $marker -or
+                $exchange.child.challenge -notmatch '^[a-f0-9-]{36}$') {
+                throw "Named-pipe evidence did not match the packaged Node process or its child. See $aliasLog."
+            }
+            $outcome = 'passed'
+        } catch {
+            $aliasFailure = $_
+            $cause = $_.Exception.GetBaseException()
+            $failureDetails = @{
+                path = $aliasPath; phase = $phase; message = $cause.Message; hresult = ('0x{0:X8}' -f $cause.HResult); log = $aliasLog
+            }
+            if ($cause -is [ComponentModel.Win32Exception]) { $failureDetails.win32Error = $cause.NativeErrorCode }
+            Write-Observation 'alias-failure' $failureDetails
+        } finally {
+            Write-Observation 'case-result' @{ case = 'alias'; outcome = $outcome; elapsedMs = $clock.ElapsedMilliseconds }
+            Write-PackagedLog 'alias' $aliasLog
             try {
-                if (Test-Path -LiteralPath $activationLog) {
-                    Write-Host '--- placement.log ---'
-                    Get-Content -LiteralPath $activationLog -Tail 30 | ForEach-Object { Write-Host $_ }
+                if ($aliasProcess) {
+                    try {
+                        if (!$aliasProcess.HasExited) {
+                            $aliasProcess.Kill()
+                            if (!$aliasProcess.WaitForExit(5000)) { throw 'Alias process did not exit after termination.' }
+                        }
+                    } finally { $aliasProcess.Dispose() }
                 }
             } catch {
-                Write-Observation 'activation-log-unavailable' @{ path = $activationLog; message = $_.Exception.Message }
+                $aliasCleanupFailure = $_
+                Write-Observation 'cleanup-failure' @{ step = 'finish the AppExecutionAlias process'; message = $_.Exception.Message }
             }
         }
         if ($directFailure) { $stage = $directStep; throw $directFailure }
+        if ($activationFailure) { $stage = $activationStep; throw $activationFailure }
+        if ($aliasFailure) { throw $aliasFailure }
+        if ($aliasCleanupFailure) { throw $aliasCleanupFailure }
         Write-Observation 'result' @{ outcome = 'passed'; nodeVersion = $nodeVersion }
     } catch {
         Write-Observation 'probe-failure' @{
@@ -306,9 +407,11 @@ try {
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
          xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+         xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-         IgnorableNamespaces="uap uap10 rescap">
+         IgnorableNamespaces="uap uap3 uap10 desktop rescap">
   <Identity Name="$PackageName" Publisher="$publisher" Version="1.0.0.0" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>Pi MSIX Placement Fixture</DisplayName>
@@ -323,6 +426,13 @@ try {
     <Application Id="$applicationId" Executable="placement.exe" uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
       <uap:VisualElements DisplayName="Pi MSIX Placement Fixture" Description="Disposable test fixture"
                           BackgroundColor="transparent" Square150x150Logo="logo150.png" Square44x44Logo="logo44.png" />
+      <Extensions>
+        <uap3:Extension Category="windows.appExecutionAlias" Executable="placement.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap3:AppExecutionAlias>
+            <desktop:ExecutionAlias Alias="$PackageName.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+      </Extensions>
     </Application>
   </Applications>
   <Capabilities><rescap:Capability Name="runFullTrust" /></Capabilities>

@@ -75,9 +75,10 @@ public static class MsixPlacement
         return name.ToString();
     }
 
-    // The registered desktop entry runs this without arguments or inherited stdout/stderr.
-    public static int Main()
+    // Keep alias evidence separate from the argument-free AUMID activation.
+    public static int Main(string[] args)
     {
+        string recordName = args.Length == 1 && args[0] == "--alias-probe" ? "placement-alias" : "placement";
         var family = new StringBuilder(256);
         int length = family.Capacity;
         int error = GetCurrentPackageFamilyName(ref length, family);
@@ -94,7 +95,7 @@ public static class MsixPlacement
         using (var self = Process.GetCurrentProcess())
         using (var identity = WindowsIdentity.GetCurrent())
         {
-            using (var log = new StreamWriter(Path.Combine(state, "placement.log")))
+            using (var log = new StreamWriter(Path.Combine(state, recordName + ".log")))
             {
                 log.AutoFlush = true;
                 log.WriteLine("Launcher PID {0}, SID {1}, session {2}, directory {3}",
@@ -152,7 +153,7 @@ public static class MsixPlacement
                 }
                 catch (Exception failure) { log.WriteLine(failure); }
             }
-            string pending = Path.Combine(state, "placement.result.tmp");
+            string pending = Path.Combine(state, recordName + ".result.tmp");
             File.WriteAllLines(pending, new[] {
                 "launcherPid=" + self.Id,
                 "sid=" + identity.User.Value,
@@ -162,7 +163,7 @@ public static class MsixPlacement
                 "nodePackageFullName=" + nodePackage,
                 "exitCode=" + exitCode,
             });
-            File.Move(pending, Path.Combine(state, "placement.result"));
+            File.Move(pending, Path.Combine(state, recordName + ".result"));
         }
         return exitCode;
     }
