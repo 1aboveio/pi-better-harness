@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { connectRuntimeSocket as connect } from "./windows-native.ts";
 import { claimDaemonOwner, inspectDaemonOwner, ownerIdentityVerified, sameOwner, type DaemonOwnerIdentity } from "../daemon-owner.ts";
+import { managedNodeLaunch } from "./node-options.ts";
 import { socketPathFor } from "./socket.ts";
 
 function bindServer(serverDir: string, expected: DaemonOwnerIdentity, guardian: DaemonOwnerIdentity): Promise<boolean> {
@@ -58,8 +59,9 @@ export function maintainGuardian(serverDir: string, server: DaemonOwnerIdentity)
     const temporary = `${path}.${process.pid}`;
     writeFileSync(temporary, JSON.stringify(attempts), { mode: 0o600 }); renameSync(temporary, path);
     launching = true;
-    const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(new URL("../cli.ts", import.meta.url)), "--agent", "pi"], {
-      env: { ...process.env, PI_SERVER_GUARDED_CHILD: "", PI_SERVER_GUARDIAN_REBIND: JSON.stringify(server) },
+    const { env, execArgv } = managedNodeLaunch(process.env, process.execArgv);
+    const child = spawn(process.execPath, [...execArgv, fileURLToPath(new URL("../cli.ts", import.meta.url)), "--agent", "pi"], {
+      env: { ...env, PI_SERVER_GUARDED_CHILD: "", PI_SERVER_GUARDIAN_REBIND: JSON.stringify(server) },
       detached: true, windowsHide: true, stdio: ["ignore", "inherit", "inherit"],
     });
     child.once("error", () => { launching = false; }); child.once("exit", () => { launching = false; }); child.unref();
@@ -153,8 +155,9 @@ export async function runGuardian(serverDir: string, rebind?: DaemonOwnerIdentit
       const output = inheritedLog ? 2 : openSync(join(serverDir, "daemon.log"), "a", 0o600);
       let child: ReturnType<typeof spawn>;
       try {
-        child = spawn(process.execPath, [...process.execArgv, fileURLToPath(new URL("../cli.ts", import.meta.url)), "--agent", "pi"], {
-          windowsHide: true, env: { ...process.env, PI_SERVER_GUARDED_CHILD: "1", PI_SERVER_GUARDIAN_REBIND: "" }, stdio: ["ignore", output, output, "ipc"],
+        const { env, execArgv } = managedNodeLaunch(process.env, process.execArgv);
+        child = spawn(process.execPath, [...execArgv, fileURLToPath(new URL("../cli.ts", import.meta.url)), "--agent", "pi"], {
+          windowsHide: true, env: { ...env, PI_SERVER_GUARDED_CHILD: "1", PI_SERVER_GUARDIAN_REBIND: "" }, stdio: ["ignore", output, output, "ipc"],
         });
       } finally { if (!inheritedLog) closeSync(output); }
       child.on("message", message => {

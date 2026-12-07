@@ -11,6 +11,7 @@ import { readActiveRuntime, activateStagedRuntime, type ActivateOptions } from "
 import { readOwnBuild, readStagedRuntime } from "./artifact.ts";
 import { checkStartupAdmission } from "./admission.ts";
 import { PROTOCOL_VERSION, type HelloData } from "../protocol.ts";
+import { managedNodeLaunch } from "../runtime/node-options.ts";
 import { runtimeRoot } from "../runtime/root.ts";
 
 export interface Readiness {
@@ -104,11 +105,11 @@ export async function ensureDaemon(options: EnsureOptions): Promise<Readiness> {
     const fd = openSync(logPath, "a", 0o600);
     try {
       // No inherited SSH pipes or controlling terminal: the product daemon outlives this ensure client.
-      const childEnv = { ...process.env, PI_SERVER_DIR: serverDir, PI_CODING_AGENT_DIR: options.agentDir, PI_SERVER_AGENT: "pi" };
+      const childEnv: NodeJS.ProcessEnv = { ...managedNodeLaunch().env, PI_SERVER_DIR: serverDir, PI_CODING_AGENT_DIR: options.agentDir, PI_SERVER_AGENT: "pi" };
       // Normal restart of an active build is not a replay of a completed activation.
-      delete (childEnv as NodeJS.ProcessEnv).PI_SERVER_ACTIVATION_ID;
-      delete (childEnv as NodeJS.ProcessEnv).PI_SERVER_ROLLBACK_OPERATION_ID;
-      delete (childEnv as NodeJS.ProcessEnv).PI_SERVER_ROLLBACK_PERMIT;
+      delete childEnv.PI_SERVER_ACTIVATION_ID;
+      delete childEnv.PI_SERVER_ROLLBACK_OPERATION_ID;
+      delete childEnv.PI_SERVER_ROLLBACK_PERMIT;
       const child = spawn(selected?.node ?? process.execPath, [selected?.entrypoint ?? fileURLToPath(new URL("../cli.ts", import.meta.url)), "--agent", "pi"], {
         detached: true, windowsHide: true,
         cwd: serverDir,

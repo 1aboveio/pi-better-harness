@@ -13,6 +13,7 @@ import { RuntimeCacheUnavailable, stageLocalRuntime } from "../startup/stage-loc
 import { inspectDaemonOwner } from "../daemon-owner.ts";
 import { decodeServerArtifact, readPackagedServerArchive } from "../startup/artifact.ts";
 import type { RuntimePlatform, ServerArtifact } from "../startup/managed-types.ts";
+import { managedNodeLaunch } from "./node-options.ts";
 import { runtimeRoot } from "./root.ts";
 import { socketPathFor } from "./socket.ts";
 import { connectWorkClient } from "./work-client.mjs";
@@ -211,8 +212,8 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   if (process.platform === "win32" && lstatSync(logPath, { throwIfNoEntry: false })) checkWindowsFile(logPath);
   const fd = openSync(logPath, "a", 0o600);
   try {
-    const env = { ...process.env, PI_SERVER_DIR: root.serverDir, PI_CODING_AGENT_DIR: root.agentDir, PI_SERVER_AGENT: "pi" };
-    for (const key of ["NODE_OPTIONS", "PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT"]) delete (env as NodeJS.ProcessEnv)[key];
+    const env: NodeJS.ProcessEnv = { ...managedNodeLaunch().env, PI_SERVER_DIR: root.serverDir, PI_CODING_AGENT_DIR: root.agentDir, PI_SERVER_AGENT: "pi" };
+    for (const key of ["PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT"]) delete env[key];
     const child = spawn(runtime.node, [runtime.entrypoint, "--agent", "pi"], { cwd: root.serverDir, env, detached: true, windowsHide: true, stdio: ["ignore", fd, fd] });
     child.on("error", () => undefined); child.unref();
   } finally { closeSync(fd); }

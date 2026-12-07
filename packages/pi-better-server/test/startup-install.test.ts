@@ -4,11 +4,11 @@ import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, re
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { createServerArtifact, ownPackageDir, readStagedRuntime } from "../src/startup/artifact.ts";
-import { digest } from "../scripts/private-runtime/format.ts";
+import { digest, nodeDistribution, NODE_DISTRIBUTIONS } from "../scripts/private-runtime/format.ts";
 import { stageLocalRuntime } from "../src/startup/stage-local.ts";
-import { stageRuntime } from "../src/startup/install.ts";
+import { MAX_DOWNLOAD_BYTES, stageRuntime } from "../src/startup/install.ts";
 import type { RunRemote, RuntimePlatform } from "../src/startup/managed-types.ts";
 import { privateRuntimeNode } from "./private-runtime-node.ts";
 
@@ -38,17 +38,17 @@ function fixture(t: any) {
   const artifact = createServerArtifact({ platform: `${process.platform}-${process.arch}` as RuntimePlatform, packageDir: pkg });
   const root = join(home, "managed"); mkdirSync(root);
   const trace = join(home, "npm-installs");
-  function work(name: string, nodeVersion?: string) {
+  function work(name: string, options?: { wrapNode?: boolean; nodeVersion?: string }) {
     const privateNode = privateRuntimeNode();
     const path = join(root, name); mkdirSync(join(path, "node/bin"), { recursive: true });
+    const nodeVersion = options?.nodeVersion;
     let versionArgs = "";
     if (nodeVersion) {
-      // Only the mismatch rejection test overrides the real binary's version.
       const preload = join(path, "node", "fixture-version.mjs");
       writeFileSync(preload, `Object.defineProperty(process.versions, 'node', { value: ${JSON.stringify(nodeVersion)} });`);
       versionArgs = ` --import '${preload.replaceAll("'", `'"'"'`)}'`;
     }
-    if (nodeVersion) writeFileSync(join(path, "node/bin/node"), `#!/bin/sh\nexec '${privateNode.node.replaceAll("'", `'"'"'`)}'${versionArgs} "$@"\n`, { mode: 0o755 });
+    if (nodeVersion || options?.wrapNode) writeFileSync(join(path, "node/bin/node"), `#!/bin/sh\nexec '${privateNode.node.replaceAll("'", `'"'"'`)}'${versionArgs} "$@"\n`, { mode: 0o755 });
     else copyFileSync(privateNode.node, join(path, "node/bin/node"));
     const npm = join(path, "node/lib/node_modules/npm/bin"); mkdirSync(npm, { recursive: true });
     // npm is the external boundary here. The real pinned npm/SDK closure is exercised by the opt-in integration below.
@@ -426,6 +426,91 @@ test("local staging verifies the cached release without a shell or download", as
   await assert.rejects(stageLocalRuntime(options), /Node executable integrity mismatch/);
 });
 
+function localNodeArchiveFixture(t: TestContext) {
+  const setup = fixture(t);
+  const { platform } = setup.artifact.build;
+  const distribution = nodeDistribution(platform);
+  // Wrap the real test Node to keep the fixture archive small. npm uses the local fixture stub.
+  const source = setup.work("archive-source", { wrapNode: true });
+  const executableSha256 = digest(readFileSync(join(source, distribution.nodePath)));
+  renameSync(join(source, "node"), join(source, distribution.directory));
+  const archive = join(source, "fixture.tar.gz");
+  execFileSync("/usr/bin/tar", ["-czf", archive, "-C", source, distribution.directory]);
+  const bytes = readFileSync(archive);
+  const archiveSha256 = digest(bytes);
+  const pins = NODE_DISTRIBUTIONS[platform];
+  const originalPins = { ...pins };
+  Object.assign(pins, { archiveSha256, executableSha256 });
+  t.after(() => Object.assign(pins, originalPins));
+  const cache = join(setup.root, `${distribution.directory}-${archiveSha256}.tar.gz`);
+  return { ...setup, pins, distribution, bytes, cache, options: { artifact: setup.artifact, installRoot: setup.root } };
+}
+
+test("local staging uses a verified pinned Node archive before network", async t => {
+  const setup = localNodeArchiveFixture(t);
+  writeFileSync(setup.cache, setup.bytes);
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected Node download"); });
+  const phases: string[] = [];
+  const runtime = await stageLocalRuntime({ ...setup.options, onProgress: phase => phases.push(phase) });
+  assert.deepEqual(readStagedRuntime(runtime.manifestPath), runtime);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(phases.includes("node-download"), false);
+  assert.equal(readFileSync(setup.trace, "utf8"), "install\n");
+  assert.deepEqual(readFileSync(setup.cache), setup.bytes);
+});
+
+for (const state of ["corrupt", "oversized", "symlink"] as const) {
+  test(`local staging downloads the pin when its cached Node archive is ${state}`, async t => {
+    const setup = localNodeArchiveFixture(t);
+    const untrusted = Buffer.from("invalid archive");
+    if (state === "symlink") {
+      const target = join(setup.home, "linked-archive");
+      writeFileSync(target, setup.bytes);
+      symlinkSync(target, setup.cache);
+    } else {
+      writeFileSync(setup.cache, untrusted);
+      if (state === "oversized") truncateSync(setup.cache, MAX_DOWNLOAD_BYTES + 1);
+    }
+    const fetch = t.mock.method(globalThis, "fetch", async (url: string | URL | Request, options?: RequestInit) => {
+      assert.equal(url, setup.distribution.url);
+      assert.equal(options?.redirect, "error");
+      assert.ok(options?.signal instanceof AbortSignal);
+      const work = readdirSync(setup.root).find(name => name.startsWith(".stage-"));
+      assert.ok(work);
+      assert.equal(existsSync(join(setup.root, work, "node.archive")), false);
+      return new Response(setup.bytes);
+    });
+    const phases: string[] = [];
+    const runtime = await stageLocalRuntime({ ...setup.options, onProgress: phase => phases.push(phase) });
+    assert.deepEqual(readStagedRuntime(runtime.manifestPath), runtime);
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(phases.filter(phase => phase === "node-download").length, 1);
+    if (state === "corrupt") assert.deepEqual(readFileSync(setup.cache), untrusted);
+  });
+}
+
+test("local staging still refuses an unverified Node download after a corrupt cache hit", async t => {
+  const setup = localNodeArchiveFixture(t);
+  writeFileSync(setup.cache, "bad cache");
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("bad download"));
+  await assert.rejects(stageLocalRuntime(setup.options), /Runtime download: integrity mismatch/);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(existsSync(setup.trace), false);
+  assert.equal(readFileSync(setup.cache, "utf8"), "bad cache");
+  assert.deepEqual(readdirSync(setup.root).filter(name => name.startsWith(".stage-")), []);
+});
+
+test("local staging still verifies the Node executable from a pinned cached archive", async t => {
+  const setup = localNodeArchiveFixture(t);
+  writeFileSync(setup.cache, setup.bytes);
+  setup.pins.executableSha256 = setup.distribution.executableSha256;
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected Node download"); });
+  await assert.rejects(stageLocalRuntime(setup.options), /Node executable integrity mismatch/);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(existsSync(setup.trace), false);
+  assert.deepEqual(readdirSync(setup.root).filter(name => name.startsWith(".stage-")), []);
+});
+
 test("first install and same-build connectors publish once, isolate imports, and reject corrupted cache", async (t) => {
   const setup = fixture(t);
   mkdirSync(join(setup.home, ".pi/agent/packages"), { recursive: true });
@@ -452,7 +537,7 @@ test("first install and same-build connectors publish once, isolate imports, and
 
 test("installer rejects a runtime whose Node version differs from its artifact", async t => {
   const setup = fixture(t);
-  const result = await setup.install(setup.work("wrong-node", "22.0.0"));
+  const result = await setup.install(setup.work("wrong-node", { nodeVersion: "22.0.0" }));
   assert.notEqual(result.exitCode, 0);
   assert.match(result.stderr, /Node version mismatch/);
   assert.equal(existsSync(join(setup.root, "releases", setup.artifact.build.contentId)), false);

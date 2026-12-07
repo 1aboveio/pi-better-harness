@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { checkWindowsContents, checkWindowsExecuteAccess, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { windowsSystemRoot } from "../runtime/windows-native.ts";
 import { digest, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
 import { decodeServerArtifact } from "./artifact.ts";
-import { download, type StageRuntimeOptions } from "./install.ts";
+import { download, MAX_DOWNLOAD_BYTES, type StageRuntimeOptions } from "./install.ts";
 import type { StagedRuntime } from "./managed-types.ts";
 
 const execute = promisify(execFile);
@@ -126,6 +126,33 @@ export function prepareLocalRuntimeRoot(options: LocalRoot): string {
   throw new RuntimeCacheUnavailable("runtime-cache-root", `permission: no usable Windows runtime root. ${failures.map(error => error.message).join("\n")}\nSet PI_SERVER_RUNTIME_ROOT to an approved private directory before starting pi.`, { cause: failures });
 }
 
+function readCachedNodeArchive(root: string, distribution: ReturnType<typeof nodeDistribution>): Buffer | undefined {
+  const extension = basename(distribution.url).slice(distribution.directory.length);
+  const path = join(root, `${distribution.directory}-${distribution.archiveSha256}${extension}`);
+  try {
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (!entry?.isFile()) return;
+    const fd = openSync(path, constants.O_RDONLY | (windows ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.size > MAX_DOWNLOAD_BYTES) return;
+      // Bound reads even if the cache entry changes while open. Verify the exact bytes sent to tar.
+      const bytes = Buffer.allocUnsafe(stat.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const length = readSync(fd, bytes, offset, bytes.length - offset, null);
+        if (length === 0) return;
+        offset += length;
+      }
+      if (fstatSync(fd).size === bytes.length && digest(bytes) === distribution.archiveSha256) return bytes;
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    if (!["ENOENT", "EACCES", "EPERM", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+  }
+}
+
 export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot): Promise<StagedRuntime> {
   const { artifact, signal, onProgress } = options;
   signal?.throwIfAborted();
@@ -175,17 +202,20 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
       copyFileSync(cachedNode, node);
     } else {
       if (options.offline) throw new RuntimeCacheUnavailable("runtime-cache-miss", `Offline cache miss: connect once to install the pinned runtime at ${finalRoot}`);
-      onProgress?.("node-download");
       const archive = join(work, "node.archive");
-      const bytes = await download(distribution.url, `sha256-${distribution.archiveSha256}`, signal).catch(error => {
-        signal?.throwIfAborted();
-        // Fetch keeps the transport code on its cause. HTTP, TLS and integrity errors stay fatal.
-        const code = error?.cause?.code;
-        if (["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(code)) {
-          throw new RuntimeCacheUnavailable("runtime-node-download", `Pinned Node download failed (${code}): ${error.message}`, { cause: error });
-        }
-        throw error;
-      });
+      let bytes = readCachedNodeArchive(root, distribution);
+      if (!bytes) {
+        onProgress?.("node-download");
+        bytes = await download(distribution.url, `sha256-${distribution.archiveSha256}`, signal).catch(error => {
+          signal?.throwIfAborted();
+          // Fetch keeps the transport code on its cause. HTTP, TLS and integrity errors stay fatal.
+          const code = error?.cause?.code;
+          if (["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(code)) {
+            throw new RuntimeCacheUnavailable("runtime-node-download", `Pinned Node download failed (${code}): ${error.message}`, { cause: error });
+          }
+          throw error;
+        });
+      }
       writeFileSync(archive, bytes);
       // The entire official distribution is pinned before passing it to the system extractor.
       // Extract into an empty, private directory using tar's default path and link protections.
