@@ -15,7 +15,9 @@ export function hasSubagentManagement(root: string): boolean {
 
 /** Fixed bundled domain adapter. No client module paths reach this boundary. */
 export async function createSubagentLaunch(root: string, instance: string, catalog: unknown, verificationMs = 30000) {
-  if (Number(process.versions.node.split(".")[0]) < 24) throw new Error("Managed subagents require Node 24 or newer");
+  const versionPath = "./domain/subagents/managed-node-version.mjs";
+  const { assertManagedSubagentNode } = await import(versionPath);
+  assertManagedSubagentNode();
   const path = "./domain/subagents/managed-launch-host.domain.mjs";
   const { ManagedSubagentHost } = await import(path);
   const lease = acquireMutationStore(root);

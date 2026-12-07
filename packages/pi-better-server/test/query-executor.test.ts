@@ -851,6 +851,7 @@ test("metadata present before the held initial inventory is included in the firs
     const id = "sa_initial_source", path = join(f.root, "runs", id, "meta.json");
     mkdirSync(join(f.root, "runs", id));
     writeFileSync(path, JSON.stringify({ id, cwd: f.root, status: "completed", startedAt: 1, name: "present-before-inventory" }));
+    await f.bootstrapped;
     const client = await f.client();
     const initial = await client.subscribe({});
     assert.equal(initial.status, "rebuilding", "source readiness cannot precede the held first inventory");
