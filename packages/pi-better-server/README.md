@@ -332,7 +332,15 @@ Older releases without an archive still use a verified upload for compatibility.
 A present but corrupted release is an error, not permission to replace it. A new
 build still needs the normal first-install downloads and verification.
 
-Staging can proceed while sessions run. Activation waits for hosted session work
+A local npm installation replaces the running managed server as soon as the new
+build is staged and the installer verifies the previous owner. An unfinished
+hosted turn or dialog is interrupted. Reopen the persisted session to retry it.
+Independently supervised background commands retain their task IDs and continue
+through replacement. On macOS and Linux, the installer can also gracefully stop
+a verified older daemon that predates replacement notifications; its connected
+clients may need to reconnect manually.
+
+For remote upgrades, staging can proceed while sessions run. Activation waits for hosted session work
 to finish, including SDK preflight and settlement, queued messages, compaction,
 shell commands, dialogs and extension-provided activity. Native cache warming is
 also protected, including pending decision and provider requests. A managed
