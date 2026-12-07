@@ -287,7 +287,7 @@ jobs:
         run: |
           npm run build:doctor -w pi-better-server
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts packages/pi-better-server/test/runtime-doctor.test.ts packages/pi-better-harness/test/runtime-doctor-cli.test.ts
+          node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts packages/pi-better-server/test/runtime-doctor.test.ts packages/pi-better-harness/test/runtime-doctor-cli.test.ts packages/pi-better-server/test/node-options.test.ts
 
       - name: Refresh shared launch and policy sources
         if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}

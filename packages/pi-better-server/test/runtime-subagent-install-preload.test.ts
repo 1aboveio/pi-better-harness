@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
@@ -46,6 +46,9 @@ function seedRelease(packageDir: string, agentDir: string, executable: string): 
   inventory[nodePath] = `${0o100}:${digest(readFileSync(runtime.node))}`;
   writeFileSync(join(root, "integrity.json"), stable(inventory));
   stageDependencies(installRoot);
+  // Compatibility jobs install Server dependencies under the package and SDK peers at the prefix root.
+  const serverDependencies = join(ownPackageDir, "node_modules");
+  if (existsSync(serverDependencies)) symlinkSync(serverDependencies, join(dirname(root), "node_modules"), "dir");
   return runtime;
 }
 
@@ -162,6 +165,7 @@ test("managed workers and a later retry deliver to the original session after th
         assert.ok(timer.result.details.operationId, JSON.stringify(timer.result));
         const eventId = `background-terminal:${timer.result.details.operationId}`;
         const receipt = await waitFor("retry timer callback in the original session", () => {
+          if (!existsSync(sessionFile)) return;
           const lines = readFileSync(sessionFile, "utf8").split("\n");
           return lines.slice(0, -1).filter(line => line.includes(eventId)).map(line => JSON.parse(line)).find(entry =>
             entry.type === "custom_message" && entry.customType === "background-completion-batch"
