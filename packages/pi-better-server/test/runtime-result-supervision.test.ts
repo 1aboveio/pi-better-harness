@@ -61,6 +61,7 @@ test(`SDK frontend exits; server imports independent evidence with ${crash} serv
       const exited = once(frontend.child, "exit"); frontend.child.kill("SIGKILL"); await exited;
     }
     const executions = "start\n".repeat(frontends.length);
+    let recipientHandoff: WorkClient | undefined;
     if (crash === "none" || guarded) {
       const client = new WorkClient(server.ready.ready, root); clients.push(client); await client.ready;
       const scope = { background: true, cwd: root, sessionId: frontend.ready.sessionId };
@@ -87,7 +88,13 @@ test(`SDK frontend exits; server imports independent evidence with ${crash} serv
         server.child.send({ releaseStartup: true });
         assert.equal((await released)[0].startupReleased, true);
       }
-      client.close();
+      if (crash === "idle-guardian") {
+        // Keep the original daemon available between runner completion and the
+        // persisted recipient reconnecting. The idle assertion starts after that recipient exits.
+        recipientHandoff = client;
+      } else {
+        client.close();
+      }
     }
     const negative = crash.startsWith("missing-");
     if (crash === "before-terminal" || negative) {
@@ -165,11 +172,11 @@ test(`SDK frontend exits; server imports independent evidence with ${crash} serv
             from: "ready", to: "held", reason: "User decision required; no automatic continuation" });
           assert.equal(store.getWait({ waitId: wait.waitId })?.phase, "held");
         } else {
-        const handoff = new WorkClient(server.ready.ready, root); clients.push(handoff); await handoff.ready;
+        assert.ok(recipientHandoff);
         writeFileSync(join(root, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: root, serverDir: transport }));
         const recipient = await start("../scripts/measure-full-runtime/frontend.ts");
         assert.equal(recipient.ready.sessionId, operation.owner.sessionId, "reopen the real persisted recipient, not a replacement identity");
-        handoff.close();
+        recipientHandoff.close();
         let sequence = 0;
         const call = async (request: any) => {
           const response = once(recipient.child, "message");
