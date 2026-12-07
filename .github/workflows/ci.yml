@@ -226,35 +226,29 @@ jobs:
         if: matrix.group == 'launch'
         run: node --import tsx scripts/smoke-direct-subagents.mjs packages/pi-better-subagents/index.ts
 
-  windows-verify:
-    name: windows-verify
+  windows-native:
+    name: windows-native
     needs: changes
-    # Keep the required check reporting. Run the native checks if the selector has no result.
-    if: always() && !inputs.windows_corporate
+    if: needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     permissions:
       contents: read
-    env:
-      AFFECTED: ${{ needs.changes.outputs.windows || 'true' }}
     steps:
       - uses: actions/checkout@v4
-        if: env.AFFECTED == 'true'
 
       - uses: actions/setup-node@v4
-        if: env.AFFECTED == 'true'
         with:
           node-version: 22
           cache: npm
 
       - name: Install dependencies
-        if: env.AFFECTED == 'true'
         id: install
         run: npm ci
 
       # Existing SSH fixtures use /tmp; native Windows resolves it on this drive.
       - name: Prepare SSH fixtures and report native OpenSSH
-        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           New-Item -ItemType Directory -Force -Path /tmp | Out-Null
           & "$env:WINDIR\System32\OpenSSH\ssh.exe" -V
@@ -262,72 +256,128 @@ jobs:
 
       # Run the package tests that exercise native Windows contracts.
       - name: Typecheck the background-task package
-        if: env.AFFECTED == 'true'
         run: npm run typecheck -w pi-better-background-tasks
 
       - name: Typecheck SSH core and extension
-        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run typecheck -w ssh-core -w pi-better-ssh
 
       - name: SSH core Windows contracts
-        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm test -w ssh-core
 
       - name: SSH extension Windows integration and packaging
-        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm test -w pi-better-ssh
 
       - name: Windows process unit and integration checks
-        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npx vitest run src/process-windows.test.ts src/process-windows.integration.test.ts src/runtime-windows.test.ts src/windows-paths.test.ts
         working-directory: packages/pi-better-background-tasks
 
       - name: Managed runtime NTFS directory and state ACLs
-        if: env.AFFECTED == 'true'
         run: |
           npm run build:doctor -w pi-better-server
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts packages/pi-better-server/test/runtime-doctor.test.ts packages/pi-better-harness/test/runtime-doctor-cli.test.ts
 
       - name: Refresh shared launch and policy sources
-        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           node scripts/sync-operation-coordinator.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/sync-task-sandbox.mjs
 
       - name: Durable local background launch from a Windows workspace
-        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-background-tasks
         run: npx vitest run src/observed-waits.test.ts -t "routes spawn, status, log, wait and acknowledge through the durable host" --reporter=verbose
 
       - name: Windows foreground sandbox admission
-        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-sandbox
         run: node --import tsx --test --test-name-pattern="Windows Main sandbox admission" test/extension.test.ts
 
       - name: Subagent sandbox policy and Windows launch diagnostics
-        if: ${{ env.AFFECTED == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-subagents
         run: |
           node --import tsx --import ./tests/isolate-registry.mjs --test tests/permission-policy.test.mjs tests/direct-owner.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --import tsx --import ./tests/isolate-registry.mjs --test --test-name-pattern="required task confinement|launcher spawn errors|standalone client reports the missing runtime artifact" tests/task_runtime.test.mjs tests/child-runtime.test.mjs tests/native-bootstrap-installed.test.mjs
 
+  windows-installed:
+    name: windows-installed (${{ matrix.suite }})
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [harness, standalone]
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        if: env.AFFECTED == 'true'
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/setup-node@v4
         with:
           node-version: 24
 
-      - name: Installed startup profiles and synthetic cache ACL refusal under an ordinary Windows account
-        if: env.AFFECTED == 'true'
+      - name: Pack the candidate packages
         run: |
+          node scripts/sync-operation-coordinator.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/sync-task-sandbox.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory packs | Out-Null
           npm pack -w pi-better-server --pack-destination packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm pack -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness --pack-destination packs
+          npm pack -w pi-better-subagents -w pi-better-background-tasks --pack-destination packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly
+          if ($env:SUITE -eq 'harness') {
+            npm pack -w pi-better-harness --pack-destination packs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+        env:
+          SUITE: ${{ matrix.suite }}
+
+      - name: Verify installed startup profiles as an ordinary Windows user
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly -DirectSuite $env:SUITE
+
+  windows-verify:
+    name: windows-verify
+    needs: [changes, windows-native, windows-installed]
+    if: always() && !inputs.windows_corporate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the selected Windows jobs
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          AFFECTED: ${{ needs.changes.outputs.windows }}
+          NATIVE_RESULT: ${{ needs.windows-native.result }}
+          INSTALLED_RESULT: ${{ needs.windows-installed.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$CHANGES_RESULT" != success ]]; then
+            echo "::error::Windows lane selection did not succeed ($CHANGES_RESULT)"
+            exit 1
+          fi
+          case "$AFFECTED" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *) echo "::error::Invalid Windows lane selection: '$AFFECTED'"; exit 1 ;;
+          esac
+          if [[ "$NATIVE_RESULT" != "$expected" || "$INSTALLED_RESULT" != "$expected" ]]; then
+            echo "::error::Expected $expected for both Windows jobs, got native=$NATIVE_RESULT and installed=$INSTALLED_RESULT"
+            exit 1
+          fi
 
   # Not a required check: runs the pi-better-server suite against Pi 1.x, which the workspace's Pi 0.82 cannot exercise.
   pi-1x-compat:
@@ -838,8 +888,7 @@ jobs:
           check server-tests "$SERVER_RESULT" "$SERVER_AREA"
           exit "$fail"
 
-  # Share macOS runners across isolated functional suites so that resource
-  # measurements can start while the sandbox checks are running.
+  # Run functional proofs on isolated runners alongside resource measurements.
   macos-lifecycle:
     name: macos-sandbox (lifecycle)
     needs: changes
@@ -868,7 +917,7 @@ jobs:
             test/runtime-cancellation.test.ts test/runtime-result-supervision.test.ts
 
   macos-subagent:
-    name: macos-sandbox (subagent ${{ matrix.shard }}/2)
+    name: macos-sandbox (subagent ${{ matrix.suite }})
     needs: changes
     if: needs.changes.outputs.sandbox == 'true'
     runs-on: macos-latest
@@ -876,7 +925,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        suite: [continuation, launch-2, launch-1]
     env:
       # Turns "no backend, so skip" into a hard failure on a lane whose whole
       # point is that backend.
@@ -892,21 +941,26 @@ jobs:
       - name: Require the macOS Seatbelt backend
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
       - uses: actions/setup-node@v4
+        if: matrix.suite != 'launch-2'
         with:
           node-version: 24
       - name: Accept checkout recovery under macOS Seatbelt
-        if: matrix.shard == 1
+        if: matrix.suite == 'launch-1'
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/isolated-workspace.test.mjs
       - name: Accept tool loading and use permissions in a real SDK worker
-        if: matrix.shard == 2
+        if: matrix.suite == 'continuation'
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/continuation.test.mjs
       - name: Select pinned Node for managed launch tests
+        if: startsWith(matrix.suite, 'launch-')
         uses: actions/setup-node@v4
         with:
           node-version: 24.14.1
       - name: Prove subagent launch and bootstrap ownership on Node 24
+        if: startsWith(matrix.suite, 'launch-')
         working-directory: packages/pi-better-server
-        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-shard="${{ matrix.shard }}/2" test/runtime-subagent-*.test.ts
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-shard="${SUITE#launch-}/2" test/runtime-subagent-*.test.ts
 
   macos-confined-packages:
     name: macos-sandbox (confined packages)

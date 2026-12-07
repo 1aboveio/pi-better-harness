@@ -5,12 +5,14 @@ param(
     [Parameter(ParameterSetName='Provision')][switch] $CorporateProfile,
     [Parameter(ParameterSetName='Provision')][switch] $CorporateBaseline,
     [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
+    [Parameter(ParameterSetName='Provision')][ValidateSet('harness', 'standalone')][string] $DirectSuite,
     [Parameter(ParameterSetName='Provision')][switch] $SealedRuntimeProbe,
     [Parameter(Mandatory,ParameterSetName='Peer')][string] $ObservePipeIn
 )
 $ErrorActionPreference = 'Stop'
 if ($CorporateBaseline -and (!$Product -or !$CorporateProfile)) { throw 'CorporateBaseline requires Product and CorporateProfile.' }
 if ($SealedRuntimeProbe -and $Product) { throw 'SealedRuntimeProbe requires the packaged staging fixture.' }
+if ($DirectSuite -and (!$Product -or !$DirectOnly -or $CorporateProfile)) { throw 'DirectSuite requires Product and DirectOnly without CorporateProfile.' }
 
 function Test-ForeignPipe([string] $exchange) {
     $endpoint = [IO.File]::ReadAllText("$exchange/pipe.txt")
@@ -118,6 +120,7 @@ try {
         Copy-Item "$PSScriptRoot/fixtures/subagent-console.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/package.json" "$root/packages/pi-better-server"
         if ($DirectOnly) { $productArgs += '--direct-only' }
+        if ($DirectSuite) { $productArgs += "--direct-suite=$DirectSuite" }
         $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
             -ArgumentList $productArgs -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
         if ($CorporateProfile) {
