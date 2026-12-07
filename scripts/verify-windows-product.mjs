@@ -15,6 +15,11 @@ const registry = process.argv[2] === "--registry";
 const sandboxBaseline = process.argv.includes("--sandbox-baseline");
 const corporate = process.argv.includes("--corporate-profile");
 const baseline = process.argv.includes("--baseline");
+const directOnly = process.argv.includes("--direct-only");
+const directSuite = process.argv.find(arg => arg.startsWith("--direct-suite="))?.slice("--direct-suite=".length);
+if (directSuite !== undefined) {
+  assert.ok(directOnly && !registry && !corporate && ["harness", "standalone"].includes(directSuite), "Invalid installed Direct suite");
+}
 let candidates;
 if (registry) {
   assert.match(process.argv[3] ?? "", /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "Expected a published Harness version");
@@ -22,7 +27,7 @@ if (registry) {
 } else {
   const packs = resolve(process.argv[2]);
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-  assert.equal(candidates.length, 4);
+  assert.equal(candidates.length, directSuite === "standalone" ? 3 : 4);
   if (sandboxBaseline || corporate) {
     for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
   }
@@ -30,24 +35,46 @@ if (registry) {
 const ancestor = corporate ? join(homedir, "managed-policy-fixture") : homedir;
 const root = mkdtempSync(join(ancestor, "Windows managed tools "));
 const approvedCache = corporate ? readFileSync("corporate-cache.txt", "utf8") : undefined;
-const packages = approvedCache ? mkdtempSync(join(dirname(approvedCache), "packages-")) : root;
+let packages = root;
+if (approvedCache) packages = mkdtempSync(join(dirname(approvedCache), "packages-"));
+else if (directSuite) packages = mkdtempSync(resolve("exchange", "Windows packages "));
 const install = join(packages, "npm install");
-mkdirSync(install);
 const npm = join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js");
 const local = join(homedir, "AppData/Local"), temp = join(local, "Temp");
 const redirectedLocal = approvedCache && join(dirname(approvedCache), "LocalAppData");
 const defaultCache = redirectedLocal && join(redirectedLocal, "PiBetter", "managed-runtime");
 mkdirSync(temp, { recursive: true });
+const npmCache = process.argv.includes("--seeded-npm-cache") ? resolve("exchange", "npm-cache") : join(local, "npm-cache");
 const env = { ...process.env, USERPROFILE: homedir, LOCALAPPDATA: redirectedLocal || local, APPDATA: join(homedir, "AppData/Roaming"),
-  TEMP: temp, TMP: temp, npm_config_cache: join(local, "npm-cache") };
+  TEMP: temp, TMP: temp, npm_config_cache: npmCache };
 delete env.PI_SERVER_RUNTIME_ROOT;
 const sdk = ["@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"];
 function npmRun(directory, args) {
-  console.log("Running npm", args[0], "in", directory);
   const cachePolicy = registry ? "--prefer-online" : "--prefer-offline";
-  execFileSync(process.execPath, [npm, ...args, "--save-exact", cachePolicy, "--no-audit", "--no-fund"], {
-    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
-  });
+  const started = performance.now();
+  const logs = directSuite && join(root, "npm-timings");
+  try {
+    console.log("Running npm", args[0], "in", directory);
+    execFileSync(process.execPath, [npm, ...args, "--save-exact", cachePolicy, "--no-audit", "--no-fund",
+      ...(logs ? ["--prefix", directory, "--timing", `--logs-dir=${logs}`] : [])], {
+      cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
+    });
+  } finally {
+    console.log("npm", args[0], "elapsed seconds:", ((performance.now() - started) / 1000).toFixed(1));
+    if (logs && existsSync(logs)) {
+      const timing = readdirSync(logs).find(name => name.endsWith("-timing.json"));
+      if (timing) {
+        try {
+          const { timers } = JSON.parse(readFileSync(join(logs, timing), "utf8"));
+          console.log("npm install timings (ms):", Object.fromEntries(
+            Object.entries(timers ?? {}).filter(([name]) => /^(idealTree|reify)(:[A-Za-z]+)?$/.test(name)),
+          ));
+        } catch {
+          console.log("npm did not finish writing phase timings.");
+        }
+      }
+    }
+  }
 }
 // Run the detached bootstrap and its SDK CLI against the same npm installation.
 function verifyBootstrap(directory) {
@@ -200,16 +227,23 @@ function verifyStartupProfile(directory, entries, modes) {
   }
 }
 try {
-  npmRun(install, ["install", ...candidates, ...sdk]);
-  if (!registry && !baseline) verifyDoctor(install);
-  if (process.argv.includes("--direct-only")) {
-    verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts", "node_modules/pi-better-harness/extensions/background-tasks/index.ts");
-    verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), true);
-    const standalone = installStandalone(root);
-    verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts");
-    verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts", "node_modules/pi-better-subagents/index.ts"], true);
-    verifyStartupProfile(install, ["subagents", "background-tasks", "supervisor"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), ["direct", "auto", "mixed"]);
-    verifyStartupProfile(standalone, ["node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts"], ["auto"]);
+  if (directSuite !== "standalone") {
+    mkdirSync(install);
+    npmRun(install, ["install", ...candidates, ...sdk]);
+    if (!registry && !baseline) verifyDoctor(install);
+  }
+  if (directOnly) {
+    if (directSuite !== "standalone") {
+      verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts", "node_modules/pi-better-harness/extensions/background-tasks/index.ts");
+      verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), true);
+      verifyStartupProfile(install, ["subagents", "background-tasks", "supervisor"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), ["direct", "auto", "mixed"]);
+    }
+    if (directSuite !== "harness") {
+      const standalone = installStandalone(packages);
+      verifyDirect(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts");
+      verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts", "node_modules/pi-better-subagents/index.ts"], true);
+      verifyStartupProfile(standalone, ["node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts"], ["auto"]);
+    }
   } else {
     if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
     const manifest = join(install, "node_modules/pi-better-harness/package.json");
