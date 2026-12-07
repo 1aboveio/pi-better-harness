@@ -2,7 +2,8 @@
 param(
     [string] $ProbeSid,
     [string] $PackageName,
-    [string] $Thumbprint
+    [string] $Thumbprint,
+    [string] $ManagedPacks
 )
 $ErrorActionPreference = 'Stop'
 
@@ -125,7 +126,13 @@ if ($ProbeSid) {
         [IO.File]::WriteAllText($control, $marker)
         if ([IO.File]::ReadAllText($control) -ne $marker) { throw 'User state write control failed.' }
         Write-Observation 'user-state-write' @{ path = $control }
-        foreach ($path in @($metadata, $node, $entry, $installedLauncher)) {
+        $protectedFiles = @($metadata, $node, $entry, $installedLauncher)
+        if (Test-Path -LiteralPath (Join-Path $install 'runtime/manifest.json')) {
+            $protectedFiles += @('runtime/src/cli.ts', 'runtime/src/server.ts', 'runtime/node_modules/@earendil-works/pi-coding-agent/dist/index.js',
+                'runtime/node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node') |
+                ForEach-Object { Join-Path $install $_ }
+        }
+        foreach ($path in $protectedFiles) {
             Assert-WriteDenied 'open for write' $path {
                 param($target)
                 [IO.File]::Open($target, 'Open', 'Write', 'ReadWrite').Dispose()
@@ -319,14 +326,14 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'Run provisioning as the administrator of a disposable GitHub-hosted Windows runner.'
 }
 
-function Invoke-SdkTool([string] $tool, [string[]] $arguments) {
+function Invoke-SdkTool([string] $tool, [string[]] $arguments, [string] $log = $sdkLog) {
     # Windows PowerShell can wrap native stderr as an error record under redirection.
     $ErrorActionPreference = 'Continue'
-    & $tool @arguments > $sdkLog 2>&1
+    & $tool @arguments > $log 2>&1
     $code = $LASTEXITCODE
     if ($code -ne 0) {
-        Get-Content -LiteralPath $sdkLog -Tail 25
-        throw "$tool exited $code. See the SDK output above."
+        Get-Content -LiteralPath $log -Tail 25
+        throw "$tool exited $code. See $log and its output above."
     }
 }
 
@@ -346,6 +353,7 @@ $sdkLog = Join-Path $root 'sdk.log'
 $outLog = Join-Path $root 'probe.stdout.log'
 $errLog = Join-Path $root 'probe.stderr.log'
 $cleanupErrors = [Collections.Generic.List[object]]::new()
+$managedImages = @()
 $stage = 'locate x64 Windows SDK tools'
 try {
     $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
@@ -390,6 +398,38 @@ try {
     Assert-Hash $extractedNode $nodeSha256
     Copy-Item -LiteralPath $extractedNode, (Join-Path $PSScriptRoot 'msix-placement.mjs') -Destination $payload
     Set-Content -LiteralPath (Join-Path $payload 'package.json') -Encoding ASCII -Value '{"private":true,"type":"module","marker":"pi-msix-placement"}'
+
+    if ($ManagedPacks) {
+        $stage = 'install the local foreground packages for the MSIX Managed fixture'
+        . (Join-Path $PSScriptRoot '../fixtures/windows-runtime-acl.ps1')
+        . (Join-Path $PSScriptRoot 'msix-managed.ps1')
+        $packs = @(Get-ChildItem -LiteralPath $ManagedPacks -Filter '*.tgz' -File)
+        foreach ($name in @('pi-better-server', 'pi-better-subagents', 'pi-better-background-tasks', 'pi-better-harness')) {
+            if (@($packs | Where-Object Name -Match "^$name-[0-9].*\.tgz$").Count -ne 1) { throw "Expected one local $name tarball." }
+        }
+        if ($packs.Count -ne 4) { throw 'Expected exactly four local candidate tarballs.' }
+        $foreground = (New-Item -ItemType Directory -Path (Join-Path $root 'fg')).FullName
+        $model = Join-Path $PSScriptRoot '../../packages/pi-better-server/test/support/subagent-offline-model.ts'
+        Copy-Item -LiteralPath $model -Destination (Join-Path $foreground 'subagent-offline-model.mts')
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'msix-managed.mjs'), (Join-Path $PSScriptRoot 'managed-entry-probe.mjs') -Destination $foreground
+        $npm = Join-Path (Split-Path -Parent $extractedNode) 'node_modules/npm/bin/npm-cli.js'
+        $lock = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../packages/pi-better-server/scripts/private-runtime/package.json') | ConvertFrom-Json
+        $sdk = @('@earendil-works/pi-coding-agent', '@earendil-works/pi-ai', '@earendil-works/pi-tui') | ForEach-Object { "$_@$($lock.dependencies.$_)" }
+        Invoke-SdkTool $extractedNode (@($npm, 'install', '--prefix', $foreground, '--ignore-scripts', '--save-exact', '--no-audit', '--no-fund') + $packs.FullName + $sdk) (Join-Path $root 'foreground-npm.log')
+
+        $stage = 'prepare the pinned Managed Server on a strict disposable NTFS cache'
+        $image = Join-Path $root 'strict.vhdx'
+        $managedImages += $image
+        $strict = New-MsixFixtureVolume $image (Join-Path $root 'strict-diskpart.log')
+        Set-MsixFixtureAcl $strict $user.SID
+        $strictCache = Join-Path $strict 'stage'
+        $runtime = Join-Path $payload 'runtime'
+        $builder = Join-Path $PSScriptRoot 'c1-artifact.mjs'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'msix-managed-observe.mjs') -Destination $payload
+        $prepareArgs = "msix-managed.mjs prepare `"$strictCache`" `"$runtime`" `"$builder`""
+        Invoke-MsixManagedNode $extractedNode $foreground (Join-Path $root 'managed-prepare') $prepareArgs 420000
+        $managedManifestSha = (Get-FileHash -LiteralPath (Join-Path $runtime 'manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
 
     $stage = 'build the full-trust fixture launcher'
     $launcher = Join-Path $root 'placement.exe'
@@ -464,6 +504,52 @@ try {
     $null = $child.Handle
     if (!$child.WaitForExit(180000)) { throw 'Ordinary-user probe timed out after 180 seconds. See the probe logs.' }
     if ($child.ExitCode -ne 0) { throw "Ordinary-user probe exited $($child.ExitCode). See probe-failure and stderr for the first failing step." }
+
+    if ($ManagedPacks) {
+        $stage = 'locate the registered Managed test package and ordinary-user profile'
+        $registered = @(Get-AppxPackage -User $sid -Name $PackageName)
+        $profilePath = (Get-CimInstance Win32_UserProfile -Filter "SID = '$sid'").LocalPath
+        if ($registered.Count -ne 1 -or !$profilePath) { throw 'Expected one registration and an initialized ordinary-user profile.' }
+        $alias = Join-Path $profilePath "AppData\Local\Microsoft\WindowsApps\$PackageName.exe"
+        $installed = $registered[0].InstallLocation
+        $fullName = $registered[0].PackageFullName
+
+        $stage = 'run strict private-state Managed lifecycle through the AppExecutionAlias'
+        $strictState = (New-Item -ItemType Directory -Path (Join-Path $strict 'state')).FullName
+        Set-MsixFixtureAcl $strictState $user.SID
+        $strictLayout = @{ name = 'strict'; anchor = $strict; state = $strictState }
+        $strictFailure = $null
+        try { Invoke-MsixManagedCases $extractedNode $foreground $root $installed $alias $fullName $sid $managedManifestSha @($strictLayout) $credential }
+        catch { $strictFailure = $_; Write-Observation 'fixture-failure' @{ step = $stage; message = $_.Exception.Message } }
+
+        $stage = 'provision exact ACL controls on disposable state ancestors'
+        try {
+            $peerPassword = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + '-z9A!') -AsPlainText -Force
+            $peer = New-LocalUser -Name ('PiMsixPeer' + $id.Substring(0,10)) -Password $peerPassword
+            $image = Join-Path $root 'volume-0x4.vhdx'
+            $managedImages += $image
+            $volume = New-MsixFixtureVolume $image (Join-Path $root 'volume-diskpart.log')
+            Set-MsixFixtureAcl $volume $user.SID $peer.SID 0x4 'None'
+            $volumeState = (New-Item -ItemType Directory -Path (Join-Path $volume 'state')).FullName
+            Set-MsixFixtureAcl $volumeState $user.SID
+            $profile = (New-Item -ItemType Directory -Path (Join-Path $profilePath 'managed-msix-policy')).FullName
+            $unknownSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-5555')
+            Set-MsixFixtureAcl $profile $user.SID $unknownSid 0x1201bf 'ObjectInherit,ContainerInherit'
+            $profileState = (New-Item -ItemType Directory -Path (Join-Path $profile 'state')).FullName
+            Set-MsixFixtureAcl $profileState $user.SID
+
+            $stage = 'run Managed lifecycle with exact ACL controls'
+            $layouts = @(
+                @{ name = 'volume-0x4'; anchor = $volume; state = $volumeState; extraSid = $peer.SID; mask = 0x4; flags = 'None' },
+                @{ name = 'profile-0x1201bf'; anchor = $profile; state = $profileState; extraSid = $unknownSid; mask = 0x1201bf; flags = 'ObjectInherit,ContainerInherit' }
+            )
+            Invoke-MsixManagedCases $extractedNode $foreground $root $installed $alias $fullName $sid $managedManifestSha $layouts $credential
+        } catch {
+            if (!$strictFailure) { throw }
+            Write-Observation 'fixture-failure' @{ step = $stage; message = $_.Exception.Message }
+        }
+        if ($strictFailure) { $stage = 'run strict private-state Managed lifecycle through the AppExecutionAlias'; throw $strictFailure }
+    }
 } catch {
     $failure = $_
     Write-Observation 'fixture-failure' @{ step = $stage; message = $_.Exception.Message }
@@ -511,6 +597,16 @@ try {
             if (Get-CimInstance Win32_UserProfile -Filter "SID = '$sid'") { throw "Profile still exists for $sid." }
         }
         Invoke-FixtureCleanup 'remove the disposable account' { Remove-LocalUser -SID $user.SID }
+    }
+    if ($peer) { Invoke-FixtureCleanup 'remove the disposable ACL peer account' { Remove-LocalUser -SID $peer.SID } }
+    foreach ($image in $managedImages) {
+        Invoke-FixtureCleanup "detach and remove $image" {
+            if (Test-Path -LiteralPath $image) {
+                if ((Get-DiskImage -ImagePath $image).Attached) { Dismount-DiskImage -ImagePath $image }
+                Remove-Item -LiteralPath $image -Force
+                if (Test-Path -LiteralPath $image) { throw 'The disposable disk image still exists.' }
+            }
+        }
     }
     if ($rootCreated) { Invoke-FixtureCleanup 'remove the fixture directory' { Remove-Item -LiteralPath $root -Recurse -Force } }
     Write-Observation 'cleanup-result' @{ errors = $cleanupErrors.Count; elapsedMs = $cleanupClock.ElapsedMilliseconds }

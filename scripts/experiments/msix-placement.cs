@@ -33,6 +33,18 @@ public static class MsixPlacement
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int GetPackageFullName(IntPtr process, ref int length, StringBuilder name);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr attributes, IntPtr name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(IntPtr job, int kind, byte[] limits, int size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
     public static uint Activate(string appUserModelId)
     {
         const uint apartmentThreaded = 2;
@@ -75,9 +87,72 @@ public static class MsixPlacement
         return name.ToString();
     }
 
+    private static int RunManagedServer(string install)
+    {
+        // The fixture provides unique log paths in its private state directory.
+        string logs = Environment.GetEnvironmentVariable("PI_MSIX_MANAGED_LOG");
+        string serverDir = Environment.GetEnvironmentVariable("PI_SERVER_DIR");
+        if (String.IsNullOrEmpty(logs) || !Path.IsPathRooted(logs) ||
+            String.IsNullOrEmpty(serverDir) || !Directory.Exists(serverDir)) return 2;
+        using (var log = new StreamWriter(logs + ".launcher.log"))
+        using (var self = Process.GetCurrentProcess())
+        {
+            log.AutoFlush = true;
+            IntPtr job = CreateJobObject(IntPtr.Zero, IntPtr.Zero);
+            bool jobContainsSelf = false;
+            try
+            {
+                // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, x64 JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+                var limits = new byte[144];
+                BitConverter.GetBytes(0x2000).CopyTo(limits, 16);
+                if (job == IntPtr.Zero || !SetInformationJobObject(job, 9, limits, limits.Length) ||
+                    !AssignProcessToJobObject(job, self.Handle))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot contain the packaged Server tree");
+                jobContainsSelf = true;
+
+                string entry = Path.Combine(install, "runtime", "src", "cli.ts");
+                string observer = new Uri(Path.Combine(install, "msix-managed-observe.mjs")).AbsoluteUri;
+                var start = new ProcessStartInfo(Path.Combine(install, "node.exe"),
+                    "--no-global-search-paths --no-compilation-cache --import \"" + observer + "\" \"" + entry + "\" --agent pi");
+                start.UseShellExecute = false;
+                start.CreateNoWindow = true;
+                start.WorkingDirectory = serverDir;
+                start.RedirectStandardOutput = true;
+                start.RedirectStandardError = true;
+                foreach (string variable in new[] { "NODE_OPTIONS", "NODE_PATH", "NODE_COMPILE_CACHE", "NODE_V8_COVERAGE" })
+                    start.EnvironmentVariables.Remove(variable);
+
+                string package = PackageOf(self);
+                log.WriteLine("Launcher PID {0}, package {1}, Node {2}, entry {3}", self.Id, package, start.FileName, entry);
+                using (var node = Process.Start(start))
+                using (var stdout = File.Create(logs + ".stdout.log"))
+                using (var stderr = File.Create(logs + ".stderr.log"))
+                {
+                    var copyOut = node.StandardOutput.BaseStream.CopyToAsync(stdout);
+                    var copyErr = node.StandardError.BaseStream.CopyToAsync(stderr);
+                    string nodePackage = PackageOf(node);
+                    log.WriteLine("Guardian PID {0}, package {1}", node.Id, nodePackage);
+                    if (nodePackage != package) throw new InvalidOperationException("Guardian lost package identity");
+                    if (!node.WaitForExit(360000) || !Task.WaitAll(new Task[] { copyOut, copyErr }, 5000))
+                        throw new TimeoutException("Packaged Server or its log streams did not exit before the deadline");
+                    log.WriteLine("Guardian exit code: " + node.ExitCode);
+                    return node.ExitCode;
+                }
+            }
+            catch (Exception failure) { log.WriteLine(failure); return 1; }
+            finally {
+                // Closing the sole job handle also terminates this launcher. Let Windows
+                // close it at process exit so the launcher preserves its exit code.
+                if (job != IntPtr.Zero && !jobContainsSelf) CloseHandle(job);
+            }
+        }
+    }
+
     // Keep alias evidence separate from the argument-free AUMID activation.
     public static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--managed-server")
+            return RunManagedServer(AppDomain.CurrentDomain.BaseDirectory);
         string recordName = args.Length == 1 && args[0] == "--alias-probe" ? "placement-alias" : "placement";
         var family = new StringBuilder(256);
         int length = family.Capacity;

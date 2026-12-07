@@ -21,6 +21,10 @@ on:
         description: Test isolated per-user MSIX code placement without changing device policy
         type: boolean
         default: false
+      windows_msix_managed:
+        description: Exercise Managed tasks and recovery from the isolated MSIX package
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -33,12 +37,33 @@ jobs:
   windows-msix-placement:
     if: inputs.windows_corporate && inputs.windows_msix_placement
     runs-on: windows-latest
-    timeout-minutes: 18
+    timeout-minutes: ${{ inputs.windows_msix_managed && 45 || 18 }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: inputs.windows_msix_managed
+        with:
+          node-version: 22
+          cache: npm
+      - name: Pack the four Managed lifecycle inputs
+        if: inputs.windows_msix_managed
+        shell: powershell
+        run: |
+          npm.cmd ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path packs | Out-Null
+          npm.cmd pack --silent --pack-destination packs -w pi-better-server
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm.cmd pack --silent --pack-destination packs -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify pretrusted MSIX placement as an ordinary Windows user
+        if: ${{ !inputs.windows_msix_managed }}
         shell: powershell
         run: .\scripts\experiments\msix-placement.ps1
+      - name: Verify Managed lifecycle from the pretrusted MSIX package
+        if: inputs.windows_msix_managed
+        shell: powershell
+        run: .\scripts\experiments\msix-placement.ps1 -ManagedPacks .\packs
   windows-corporate:
     if: inputs.windows_corporate && !inputs.windows_msix_placement
     runs-on: windows-latest
