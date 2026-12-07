@@ -96,7 +96,7 @@ jobs:
       - name: Select the lanes this change needs
         id: areas
         run: node scripts/ci-changed-areas.mjs
-  # Measure on an idle VM before running other tests on that runner.
+  # Keep timing measurements on separate VMs from other tests.
   shared-read-resources:
     name: shared-read-resources (${{ matrix.os }}, ${{ matrix.group }})
     needs: changes
@@ -108,9 +108,6 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-latest]
         group: [runtime, standalone, reads]
-        exclude:
-          - os: macos-latest
-            group: standalone
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -129,11 +126,11 @@ jobs:
           PI_FULL_RUNTIME_REPORT: ${{ runner.temp }}/full-runtime-resources.json
         run: node --import tsx packages/pi-better-server/scripts/measure-full-runtime.mjs
       - name: Qualify packed standalone domains and cached offline restart
-        if: ${{ (matrix.group == 'standalone' || (matrix.os == 'macos-latest' && matrix.group == 'runtime')) && !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ matrix.group == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-server
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-standalone.test.ts
       - name: Runtime Doctor on POSIX
-        if: ${{ (matrix.group == 'standalone' || (matrix.os == 'macos-latest' && matrix.group == 'runtime')) && !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ matrix.group == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
         run: |
           npm run build:doctor -w pi-better-server
           node --import tsx --test packages/pi-better-server/test/runtime-doctor.test.ts packages/pi-better-harness/test/runtime-doctor-cli.test.ts
@@ -309,45 +306,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --import tsx --import ./tests/isolate-registry.mjs --test --test-name-pattern="required task confinement|launcher spawn errors|standalone client reports the missing runtime artifact" tests/task_runtime.test.mjs tests/child-runtime.test.mjs tests/native-bootstrap-installed.test.mjs
 
-  windows-install-inputs:
-    needs: changes
-    if: needs.changes.outputs.windows == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci --prefer-offline --no-audit --no-fund
-      - name: Pack candidate packages once on the release platform
-        run: |
-          set -euo pipefail
-          node scripts/sync-operation-coordinator.mjs
-          node scripts/sync-task-sandbox.mjs
-          mkdir -p "$RUNNER_TEMP/windows-inputs/packs"
-          npm pack --pack-destination "$RUNNER_TEMP/windows-inputs/packs" \
-            -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
-      - name: Download Windows fixture dependencies into an npm cache
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          npm install --prefix "$RUNNER_TEMP/windows-prefetch" --cache "$RUNNER_TEMP/windows-npm-cache" \
-            --os=win32 --cpu=x64 --ignore-scripts --no-audit --no-fund \
-            "$RUNNER_TEMP"/windows-inputs/packs/*.tgz \
-            @earendil-works/pi-coding-agent@1.7.0 @earendil-works/pi-ai@1.7.0 @earendil-works/pi-tui@1.7.0
-          tar -cf "$RUNNER_TEMP/windows-inputs/npm-cache.tar" -C "$RUNNER_TEMP/windows-npm-cache" _cacache
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-install-inputs
-          path: ${{ runner.temp }}/windows-inputs/
-          if-no-files-found: error
-          compression-level: 0
-
   windows-installed:
     name: windows-installed (${{ matrix.suite }})
-    needs: [changes, windows-install-inputs]
+    needs: changes
     if: needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
     timeout-minutes: 20
@@ -359,21 +320,39 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
-      - uses: actions/download-artifact@v4
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/setup-node@v4
         with:
-          name: windows-install-inputs
-          path: ${{ runner.temp }}/windows-inputs
+          node-version: 24
+
+      - name: Pack the candidate packages
+        run: |
+          node scripts/sync-operation-coordinator.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/sync-task-sandbox.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory packs | Out-Null
+          npm pack -w pi-better-server --pack-destination packs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm pack -w pi-better-subagents -w pi-better-background-tasks --pack-destination packs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:SUITE -eq 'harness') {
+            npm pack -w pi-better-harness --pack-destination packs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+        env:
+          SUITE: ${{ matrix.suite }}
+
       - name: Verify installed startup profiles as an ordinary Windows user
         env:
           SUITE: ${{ matrix.suite }}
-        run: |
-          $inputs = Join-Path $env:RUNNER_TEMP 'windows-inputs'
-          ./scripts/verify-windows-runtime-user.ps1 -Packs "$inputs/packs" -Product -DirectOnly -DirectSuite $env:SUITE -NpmCacheArchive "$inputs/npm-cache.tar"
+        run: ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly -DirectSuite $env:SUITE -SeedNpmCache
 
   windows-verify:
     name: windows-verify
-    needs: [changes, windows-native, windows-install-inputs, windows-installed]
+    needs: [changes, windows-native, windows-installed]
     if: always() && !inputs.windows_corporate
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -383,7 +362,6 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           AFFECTED: ${{ needs.changes.outputs.windows }}
           NATIVE_RESULT: ${{ needs.windows-native.result }}
-          INPUTS_RESULT: ${{ needs.windows-install-inputs.result }}
           INSTALLED_RESULT: ${{ needs.windows-installed.result }}
         run: |
           set -euo pipefail
@@ -396,8 +374,8 @@ jobs:
             false) expected=skipped ;;
             *) echo "::error::Invalid Windows lane selection: '$AFFECTED'"; exit 1 ;;
           esac
-          if [[ "$NATIVE_RESULT" != "$expected" || "$INPUTS_RESULT" != "$expected" || "$INSTALLED_RESULT" != "$expected" ]]; then
-            echo "::error::Expected $expected for Windows jobs, got native=$NATIVE_RESULT, inputs=$INPUTS_RESULT and installed=$INSTALLED_RESULT"
+          if [[ "$NATIVE_RESULT" != "$expected" || "$INSTALLED_RESULT" != "$expected" ]]; then
+            echo "::error::Expected $expected for both Windows jobs, got native=$NATIVE_RESULT and installed=$INSTALLED_RESULT"
             exit 1
           fi
 
@@ -910,8 +888,7 @@ jobs:
           check server-tests "$SERVER_RESULT" "$SERVER_AREA"
           exit "$fail"
 
-  # Run three functional macOS jobs alongside two measurement jobs so all five
-  # can start together on the hosted macOS runners.
+  # Run functional proofs on isolated runners alongside resource measurements.
   macos-lifecycle:
     name: macos-sandbox (lifecycle)
     needs: changes
@@ -931,7 +908,6 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Require the macOS Seatbelt backend
-        id: seatbelt
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
       - name: Prove lifecycle, cancellation and crash recovery
         working-directory: packages/pi-better-server
@@ -939,24 +915,17 @@ jobs:
           node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=3 \
             test/runtime-lifecycle.test.ts test/daemon-owner.test.ts \
             test/runtime-cancellation.test.ts test/runtime-result-supervision.test.ts
-      - name: Select pinned Node for the second managed launch shard
-        if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
-        id: launch-node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24.14.1
-      - name: Prove subagent launch and bootstrap ownership on Node 24 (2/2)
-        if: ${{ !cancelled() && steps.launch-node.outcome == 'success' }}
-        working-directory: packages/pi-better-server
-        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-shard=2/2 test/runtime-subagent-*.test.ts
 
   macos-subagent:
-    name: macos-sandbox (subagent)
+    name: macos-sandbox (subagent ${{ matrix.suite }})
     needs: changes
     if: needs.changes.outputs.sandbox == 'true'
     runs-on: macos-latest
     timeout-minutes: 10
-
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [continuation, launch-2, launch-1]
     env:
       # Turns "no backend, so skip" into a hard failure on a lane whose whole
       # point is that backend.
@@ -972,24 +941,26 @@ jobs:
       - name: Require the macOS Seatbelt backend
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
       - uses: actions/setup-node@v4
-        id: node24
+        if: matrix.suite != 'launch-2'
         with:
           node-version: 24
       - name: Accept checkout recovery under macOS Seatbelt
+        if: matrix.suite == 'launch-1'
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/isolated-workspace.test.mjs
       - name: Accept tool loading and use permissions in a real SDK worker
-        if: ${{ !cancelled() && steps.node24.outcome == 'success' }}
+        if: matrix.suite == 'continuation'
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/continuation.test.mjs
       - name: Select pinned Node for managed launch tests
-        if: ${{ !cancelled() && steps.node24.outcome == 'success' }}
-        id: launch-node
+        if: startsWith(matrix.suite, 'launch-')
         uses: actions/setup-node@v4
         with:
           node-version: 24.14.1
-      - name: Prove subagent launch and bootstrap ownership on Node 24 (1/2)
-        if: ${{ !cancelled() && steps.launch-node.outcome == 'success' }}
+      - name: Prove subagent launch and bootstrap ownership on Node 24
+        if: startsWith(matrix.suite, 'launch-')
         working-directory: packages/pi-better-server
-        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-shard=1/2 test/runtime-subagent-*.test.ts
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-shard="${SUITE#launch-}/2" test/runtime-subagent-*.test.ts
 
   macos-confined-packages:
     name: macos-sandbox (confined packages)
