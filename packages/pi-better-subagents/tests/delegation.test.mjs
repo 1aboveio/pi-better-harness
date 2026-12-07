@@ -30,6 +30,7 @@ const { default: extension, subagentsArgumentCompletions } = await import("../in
 const { setConfigForTests, setConfigPathForTests, loadConfig, writeSubagentSettings, normalizeConcurrencyCap } = await import("../config.ts");
 const { normalizeDelegationMode, delegationPrompt, DELEGATION_MODE_REQUEST } = await import("../delegation.ts");
 const { resolveRunTiming, TIMING_ENV } = await import("../timing.ts");
+const { getRegistryIoMetrics } = await import("../registry.ts");
 
 function harness(options = {}) {
     let startedContext;
@@ -72,6 +73,9 @@ test("effective settings replace stale context and share live reservations with 
     try {
         const h = harness();
         const inspect = () => h.tools.get("subagent_settings").execute();
+        const beforePrompt = getRegistryIoMetrics();
+        assert.match(h.systemPrompt(), /Concurrency limit: 4/);
+        assert.deepEqual(getRegistryIoMetrics(), beforePrompt, "building the first prompt must not read the run registry");
         const original = (await inspect()).structuredContent;
         assert.equal(original.maxConcurrent, 4);
         assert.equal(original.sources.maxConcurrent, "config");

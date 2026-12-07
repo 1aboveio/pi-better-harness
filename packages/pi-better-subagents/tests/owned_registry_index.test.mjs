@@ -10,6 +10,7 @@ import { parkedWaitForRun, parkedWaitsForResumedAttempt, reconcileParkedWaits, s
 
 const ROOT = mkdtempSync(join(tmpdir(), "subagent-owned-index-"));
 process.env.TMPDIR = ROOT;
+process.env.PI_SUBAGENT_DURABLE_DIR = join(ROOT, "durable");
 
 const {
   getRegistryIoMetrics,
@@ -223,6 +224,38 @@ describe("owned subagent registry indexes", () => {
     writeMeta({ ...active, status: "completed", endedAt: Date.now() });
     assert.deepEqual(listActiveMetasForParent(1003), []);
     assert.deepEqual(listMetasForParent(1003).map((run) => run.id), [active.id]);
+  });
+
+  it("rebuilds a missing active index from an initialized parent index without scanning unrelated runs", () => {
+    const pid = 91001;
+    const child = meta("sa_warm_parent", pid, "warm-parent");
+    writeMeta(child);
+    assert.deepEqual(listMetasForParent(pid).map(row => row.id), [child.id]);
+    resetRegistryIoMetrics();
+    assert.deepEqual(listActiveMetasForParent(pid).map(row => row.id), [child.id]);
+    assert.equal(getRegistryIoMetrics().fullDirectoryReads, 0);
+  });
+
+  it("recovers active children from unindexed runs without listing completed archives", () => {
+    const pid = 91002;
+    for (const [id, status, spawnPid] of [["sa_cold_live", "running", pid], ["sa_cold_orphan", "orphaned", pid],
+      ["sa_cold_done", "completed", pid], ["sa_cold_foreign", "running", pid + 1]]) {
+      mkdirSync(runDir(id), { recursive: true });
+      writeFileSync(join(runDir(id), "meta.json"), JSON.stringify({ ...meta(id, spawnPid, "session-cold"), status }));
+    }
+    const archives = join(process.env.PI_SUBAGENT_DURABLE_DIR, "attempts");
+    mkdirSync(archives, { recursive: true });
+    const original = fs.readdirSync;
+    let archiveLists = 0;
+    fs.readdirSync = function(path, ...rest) {
+      if (path === archives) archiveLists++;
+      return original.call(this, path, ...rest);
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.deepEqual(listActiveMetasForParent(pid).map(row => row.id).sort(), ["sa_cold_live", "sa_cold_orphan"]);
+      assert.equal(archiveLists, 0);
+    } finally { fs.readdirSync = original; syncBuiltinESMExports(); }
   });
 });
 
