@@ -5,8 +5,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { tsImport } from "tsx/esm/api";
 
-const { createServerArchiveParts, decodeServerArchive, readPackagedServerArchive } = await tsImport("../packages/pi-better-server/src/startup/artifact.ts", import.meta.url);
-const { NODE_DISTRIBUTIONS, digest } = await tsImport("../packages/pi-better-server/scripts/private-runtime/format.ts", import.meta.url);
+const { createServerArchiveParts, decodeServerArchive, readPackagedServerArchive, serverArchiveVariant } = await tsImport("../packages/pi-better-server/src/startup/artifact.ts", import.meta.url);
+const { NODE_DISTRIBUTIONS, PINNED_NODE_VERSION, BUNDLED_NODE_VERSIONS, digest } = await tsImport("../packages/pi-better-server/scripts/private-runtime/format.ts", import.meta.url);
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const localServer = join(root, "packages/pi-better-server");
@@ -18,10 +18,10 @@ async function buildWorkspaceArchives() {
   await import("./sync-runtime-domain.mjs");
   const archiveDir = join(localServer, "runtime-artifacts");
   mkdirSync(archiveDir, {recursive:true});
-  const { source, headers } = createServerArchiveParts(platforms);
+  const { source, headers } = createServerArchiveParts(platforms, localServer, BUNDLED_NODE_VERSIONS);
   writeFileSync(join(archiveDir, "source.gz"), source);
   for (const { build, bytes } of headers) {
-    writeFileSync(join(archiveDir, `${build.platform}.build.gz`), bytes);
+    writeFileSync(join(archiveDir, `${serverArchiveVariant(build.platform, build.nodeVersion)}.build.gz`), bytes);
   }
 }
 if (!selected || selected === "pi-better-server") await buildWorkspaceArchives();
@@ -34,16 +34,17 @@ for (const name of clients) {
   if (manifest.name !== "pi-better-server" || manifest.version !== pinned) throw Error(name + " requires pi-better-server@" + pinned);
   // A fresh workspace has no generated archives. A supplied published package must be complete.
   if (selected && !process.env.PI_RUNTIME_SERVER_PACKAGE_DIR && source === localServer &&
-      ["source.gz", ...platforms.map(platform => `${platform}.build.gz`)]
+      ["source.gz", ...platforms.flatMap(platform => BUNDLED_NODE_VERSIONS.map(version => `${serverArchiveVariant(platform, version)}.build.gz`))]
         .some(file => !existsSync(join(source, "runtime-artifacts", file)))) {
     await buildWorkspaceArchives();
   }
-  const artifacts = platforms.map(platform => {
-    const bytes = readPackagedServerArchive(source, platform);
+  const artifacts = platforms.flatMap(platform => BUNDLED_NODE_VERSIONS.flatMap(version => {
+    if (version !== PINNED_NODE_VERSION && !existsSync(join(source, "runtime-artifacts", `${serverArchiveVariant(platform, version)}.build.gz`))) return [];
+    const bytes = readPackagedServerArchive(source, platform, readFileSync, version);
     const {build} = decodeServerArchive(bytes);
-    if (build.platform !== platform || build.serverVersion !== pinned) throw Error("Unexpected pinned Server archive for " + platform);
-    return {build, sha256:digest(bytes)};
-  });
+    if (build.platform !== platform || build.serverVersion !== pinned || build.nodeVersion !== version) throw Error("Unexpected pinned Server archive for " + platform);
+    return [{build, sha256:digest(bytes)}];
+  }));
   const target = join(root, "packages", name, "runtime-client");
   rmSync(target, { recursive: true, force: true });
   const sources = ["src/runtime/client.ts", "src/runtime/root.ts", "src/runtime/windows-directory.ts", "src/runtime/socket.ts", "src/runtime/windows-native.ts", "src/runtime/status-cli.ts", "src/daemon-owner.ts",
@@ -62,6 +63,6 @@ for (const name of clients) {
   mkdirSync(join(target, "artifacts"), { recursive: true });
   writeFileSync(join(target, "src/runtime/work-client.mjs"), readFileSync(join(source, "src/runtime/work-client.mjs"), "utf8").replace("./windows-native.ts", "./windows-native.mjs"));
   for (const { build, sha256 } of artifacts) {
-    writeFileSync(join(target, "artifacts", `${build.platform}.json`), JSON.stringify({ build, sha256 }));
+    writeFileSync(join(target, "artifacts", `${serverArchiveVariant(build.platform, build.nodeVersion)}.json`), JSON.stringify({ build, sha256 }));
   }
 }

@@ -41,7 +41,7 @@ export async function stageRuntime(options: StageRuntimeOptions): Promise<Staged
   const probe = await probeRemoteRuntime(run, { signal, registration: false });
   if (probe.explicitCommand) throw new Error("Runtime staging: explicit PI_SERVER_COMMAND opts out of managed installation");
   if (probe.platform !== artifact.build.platform) throw new Error("Runtime staging: artifact platform does not match target");
-  const distribution = nodeDistribution(probe.platform);
+  const distribution = nodeDistribution(probe.platform, artifact.build.nodeVersion, artifact.build.nodeIntegrity);
   const root = posix.normalize(absolutePath(options.installRoot ?? `${probe.home}/.pi-better-server/managed`, "installRoot"));
   if (root === "/" || root.split("/").includes("node_modules")) throw new Error("Runtime staging: releases must be outside node_modules");
   const owner = randomUUID();

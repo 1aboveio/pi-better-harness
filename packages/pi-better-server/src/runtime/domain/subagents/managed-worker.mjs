@@ -4,8 +4,8 @@ import "./managed-launch-bootstrap.mjs";
 import preflight from "./child-preflight.mjs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-if (Number(process.versions.node.split(".")[0]) < 24)
-    throw new Error("Managed subagents require Node 24 or newer");
+import { assertManagedSubagentNode } from "./managed-node-version.mjs";
+assertManagedSubagentNode();
 if (!process.env.PI_MANAGED_SUBAGENT)
     throw new Error("Managed worker has no admitted launch intent");
 const sdk = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));

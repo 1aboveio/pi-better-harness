@@ -17,9 +17,9 @@ setInterval(() => {
   parentPort.postMessage({ type: "heartbeat" });
 }, 250).unref();
 
-// The fixed Node 24 artifact strips types natively and does not depend on tsx.
-// Development on Node 22 uses the workspace loader without inheriting test preloads.
-if (Number(process.versions.node.split(".")[0]) < 24) {
+// The private runtime strips types natively. Older workspace runtimes use
+// their own loader because this worker does not inherit the parent's preloads.
+if (!process.features.typescript) {
   const { register } = await import("tsx/esm/api");
   register();
 }

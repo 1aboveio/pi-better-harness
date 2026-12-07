@@ -1,20 +1,20 @@
-import { readFileSync, readdirSync, lstatSync } from "node:fs";
+import { readFileSync, readdirSync, lstatSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync, gunzipSync } from "node:zlib";
 import type { ServerArtifact, ServerBuild, RuntimePlatform, StagedRuntime } from "./managed-types.ts";
-import { PINNED_NODE_VERSION, digest, stable, validateBuild, validatePayload, validateStaged, type ArtifactPayload } from "../../scripts/private-runtime/format.ts";
+import { PINNED_NODE_VERSION, digest, nodeDistribution, stable, validateBuild, validatePayload, validateStaged, type ArtifactPayload } from "../../scripts/private-runtime/format.ts";
 
 export const ownPackageDir = fileURLToPath(new URL("../../", import.meta.url));
 
 /** Only shipped source and explicitly named runtime resources enter the build. */
-export function createServerArtifact(options: { platform: RuntimePlatform; packageDir?: string }): ServerArtifact {
-  const { source, headers: [header] } = createServerArchiveParts([options.platform], options.packageDir);
+export function createServerArtifact(options: { platform: RuntimePlatform; packageDir?: string; nodeVersion?: string; nodeIntegrity?: ServerBuild["nodeIntegrity"] }): ServerArtifact {
+  const { source, headers: [header] } = createServerArchiveParts([options.platform], options.packageDir, [options.nodeVersion ?? PINNED_NODE_VERSION], options.nodeIntegrity);
   const bytes = Buffer.concat([header!.bytes, source]);
   return { build: header!.build, bytes, sha256: digest(bytes) };
 }
 
-export function createServerArchiveParts(platforms: readonly RuntimePlatform[], root = ownPackageDir) {
+export function createServerArchiveParts(platforms: readonly RuntimePlatform[], root = ownPackageDir, nodeVersions: readonly string[] = [PINNED_NODE_VERSION], nodeIntegrity?: ServerBuild["nodeIntegrity"]) {
   for (const path of ["package.json", "scripts", "scripts/private-runtime", "scripts/private-runtime/package-lock.json"]) {
     if (lstatSync(join(root, path)).isSymbolicLink()) throw new Error(`Artifact: symlink is forbidden: ${path}`);
   }
@@ -42,15 +42,15 @@ export function createServerArchiveParts(platforms: readonly RuntimePlatform[], 
   files.sort((a, b) => a.path.localeCompare(b.path, "en"));
   const commonIdentity = {
     format: 1 as const, sourceDigest: digest(stable(files)), piSdkVersion: lock.packages[""].dependencies["@earendil-works/pi-coding-agent"],
-    nodeVersion: PINNED_NODE_VERSION, dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
+    dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
     backgroundResultRecovery: 1 as const,
   };
-  const headers = platforms.map(platform => {
-    const identity = { ...commonIdentity, platform };
+  const headers = platforms.flatMap(platform => nodeVersions.map(nodeVersion => {
+    const identity = { ...commonIdentity, platform, nodeVersion, ...(nodeIntegrity ? { nodeIntegrity } : {}) };
     const build: ServerBuild = { ...identity, contentId: digest(stable(identity)) };
     validatePayload({ format: 1, build, files });
     return { build, bytes: gzipMember(`{"build":${stable(build)}`) };
-  });
+  }));
   // Concatenated gzip members decode to the existing format-1 payload.
   const source = gzipMember(`,"files":${stable(files)},"format":1}`);
   return { source, headers };
@@ -63,12 +63,27 @@ function gzipMember(text: string): Buffer {
   return bytes;
 }
 
-export function readPackagedServerArchive(packageDir: string, platform: RuntimePlatform, read: (path: string) => Buffer = readFileSync): Buffer {
+export function retargetServerArtifact(artifact: ServerArtifact, nodeVersion: string, nodeIntegrity?: ServerBuild["nodeIntegrity"]): ServerArtifact {
+  const payload = decodeServerArtifact(artifact);
+  const { contentId: _id, nodeIntegrity: _previous, ...original } = payload.build;
+  const identity = { ...original, nodeVersion, ...(nodeIntegrity ? { nodeIntegrity } : {}) };
+  const build = validateBuild({ ...identity, contentId: digest(stable(identity)) });
+  const bytes = Buffer.concat([gzipMember(`{"build":${stable(build)}`), gzipMember(`,"files":${stable(payload.files)},"format":1}`)]);
+  return { build, bytes, sha256: digest(bytes) };
+}
+
+export function serverArchiveVariant(platform: RuntimePlatform, nodeVersion: string): string {
+  return nodeVersion === PINNED_NODE_VERSION ? platform : `${platform}-node-${nodeVersion}`;
+}
+
+export function readPackagedServerArchive(packageDir: string, platform: RuntimePlatform, read: (path: string) => Buffer = readFileSync, nodeVersion: string = PINNED_NODE_VERSION): Buffer {
+  nodeDistribution(platform, nodeVersion);
   const directory = join(packageDir, "runtime-artifacts");
   let header: Buffer;
-  try { header = read(join(directory, `${platform}.build.gz`)); }
+  const variant = serverArchiveVariant(platform, nodeVersion);
+  try { header = read(join(directory, `${variant}.build.gz`)); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (nodeVersion !== PINNED_NODE_VERSION || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     // Older pinned packages ship a complete archive for each platform.
     return read(join(directory, `${platform}.gz`));
   }
@@ -96,4 +111,17 @@ export function readStagedRuntime(manifestPath: string, readJson = (path: string
   const runtime = validateStaged(readJson(manifestPath));
   if (runtime.manifestPath !== manifestPath || dirname(manifestPath) !== runtime.root) throw new Error("Staging: manifest location mismatch");
   return runtime;
+}
+
+export const ACTIVE_RUNTIME_FILE = "active-runtime.json";
+
+export function readActiveRuntime(serverDir: string): StagedRuntime | undefined {
+  try {
+    const pointer = JSON.parse(readFileSync(join(serverDir, ACTIVE_RUNTIME_FILE), "utf8"));
+    if (pointer.version !== 1 || pointer.serverDir !== realpathSync(serverDir) || !pointer.runtime?.build?.contentId) throw new Error("Invalid active runtime pointer");
+    return pointer.runtime;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
 }

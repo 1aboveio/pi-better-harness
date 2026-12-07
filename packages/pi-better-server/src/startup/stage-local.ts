@@ -1,13 +1,14 @@
 import { execFile } from "node:child_process";
-import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { checkWindowsContents, checkWindowsExecuteAccess, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { windowsSystemRoot } from "../runtime/windows-native.ts";
-import { digest, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
+import { digest, isSupportedManagedNode, knownNodeIntegrity, managedNodeDownload, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
 import { decodeServerArtifact } from "./artifact.ts";
 import { download, MAX_DOWNLOAD_BYTES, type StageRuntimeOptions } from "./install.ts";
-import type { StagedRuntime } from "./managed-types.ts";
+import type { RuntimePlatform, ServerBuild, StagedRuntime } from "./managed-types.ts";
 
 const execute = promisify(execFile);
 const windows = process.platform === "win32";
@@ -126,9 +127,13 @@ export function prepareLocalRuntimeRoot(options: LocalRoot): string {
   throw new RuntimeCacheUnavailable("runtime-cache-root", `permission: no usable Windows runtime root. ${failures.map(error => error.message).join("\n")}\nSet PI_SERVER_RUNTIME_ROOT to an approved private directory before starting pi.`, { cause: failures });
 }
 
-function readCachedNodeArchive(root: string, distribution: ReturnType<typeof nodeDistribution>): Buffer | undefined {
+function nodeArchivePath(root: string, distribution: ReturnType<typeof nodeDistribution>): string {
   const extension = basename(distribution.url).slice(distribution.directory.length);
-  const path = join(root, `${distribution.directory}-${distribution.archiveSha256}${extension}`);
+  return join(root, `${distribution.directory}-${distribution.archiveSha256}${extension}`);
+}
+
+function readCachedNodeArchive(root: string, distribution: ReturnType<typeof nodeDistribution>): Buffer | undefined {
+  const path = nodeArchivePath(root, distribution);
   try {
     const entry = lstatSync(path, { throwIfNoEntry: false });
     if (!entry?.isFile()) return;
@@ -153,6 +158,59 @@ function readCachedNodeArchive(root: string, distribution: ReturnType<typeof nod
   }
 }
 
+export function selectLocalNodeVersion(platform: RuntimePlatform, versions: readonly string[], options: LocalRoot, activeVersion?: string, fallback = versions[0]!): string {
+  const requested = process.env.PI_SERVER_NODE_VERSION;
+  if (requested !== undefined && !isSupportedManagedNode(requested)) {
+    throw new Error(`Unsupported PI_SERVER_NODE_VERSION ${JSON.stringify(requested)} for ${platform}; use a stable Node 22.19.0 or newer.`);
+  }
+  if (requested) return requested;
+  if (isSupportedManagedNode(activeVersion)) return activeVersion;
+
+  const roots = options.installRoot ? [options.installRoot] : localRuntimeRootCandidates(options.agentDir!).map(candidate => candidate.path!);
+  const host = process.versions.node;
+  const preferred = versions.includes(host) ? [host, ...versions.filter(version => version !== host)] : versions;
+  for (const root of roots) {
+    for (const version of preferred) {
+      if (lstatSync(nodeArchivePath(root, nodeDistribution(platform, version)), { throwIfNoEntry: false })?.isFile()) return version;
+    }
+  }
+  return fallback;
+}
+
+/** Resolve an official archive once, before committing its hashes to a new build. */
+export async function resolveNodeIntegrity(platform: RuntimePlatform, version: string, options?: LocalRoot, signal?: AbortSignal): Promise<ServerBuild["nodeIntegrity"]> {
+  const paths = managedNodeDownload(platform, version);
+  if (knownNodeIntegrity(platform, version)) return undefined;
+  const filename = basename(paths.url);
+  const checksums = new URL("SHASUMS256.txt", paths.url);
+  const response = await fetch(checksums, { redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]) });
+  if (!response.ok) throw new Error(`Node ${version} checksums: HTTP ${response.status} from ${checksums}`);
+  const archiveSha256 = (await response.text()).split("\n").map(line => line.trim().split(/\s+/))
+    .find(([hash, file]) => file === filename && /^[a-f0-9]{64}$/.test(hash ?? ""))?.[0];
+  if (!archiveSha256) throw new Error(`Node ${version} checksums: no official digest for ${filename}`);
+  const root = options && prepareLocalRuntimeRoot(options);
+  const work = mkdtempSync(join(root ?? tmpdir(), ".node-download-"));
+  try {
+    const archive = join(work, "node.archive");
+    const cachePath = root && nodeArchivePath(root, { ...paths, archiveSha256, executableSha256: "" });
+    const cached = root && readCachedNodeArchive(root, { ...paths, archiveSha256, executableSha256: "" });
+    const bytes = cached || await download(paths.url, `sha256-${archiveSha256}`, signal);
+    writeFileSync(archive, bytes, { mode: 0o600 });
+    const tar = windows ? join(windowsSystemRoot(), "System32", "tar.exe") : "/usr/bin/tar";
+    const { stdout } = await execute(tar, ["-xOf", archive, paths.executable], { signal, encoding: "buffer", maxBuffer: MAX_DOWNLOAD_BYTES, timeout: 30_000, windowsHide: true });
+    if (!stdout.length) throw new Error(`Node ${version} archive has no executable for ${platform}`);
+    if (cachePath) cacheVerifiedArchive(archive, cachePath);
+    return { archiveSha256, executableSha256: digest(stdout) };
+  } finally { rmSync(work, { recursive: true, force: true, maxRetries: 3 }); }
+}
+
+function cacheVerifiedArchive(source: string, destination: string): void {
+  try { linkSync(source, destination); }
+  catch (error) {
+    if (!["EEXIST", "ENOTSUP", "EPERM", "EACCES", "EMLINK"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+  }
+}
+
 export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot): Promise<StagedRuntime> {
   const { artifact, signal, onProgress } = options;
   signal?.throwIfAborted();
@@ -162,7 +220,7 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
   if (artifact.build.platform !== `${process.platform}-${process.arch}`) throw new Error("Runtime staging: artifact platform does not match target");
   const root = prepareLocalRuntimeRoot(options);
   const systemRoot = windows ? windowsSystemRoot() : undefined;
-  const distribution = nodeDistribution(artifact.build.platform);
+  const distribution = nodeDistribution(artifact.build.platform, artifact.build.nodeVersion, artifact.build.nodeIntegrity);
   const finalRoot = join(root, "releases", artifact.build.contentId);
   const work = mkdtempSync(join(root, ".stage-"));
   const node = join(work, distribution.nodePath);
@@ -210,13 +268,13 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
           signal?.throwIfAborted();
           // Fetch keeps the transport code on its cause. HTTP, TLS and integrity errors stay fatal.
           const code = error?.cause?.code;
-          if (["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(code)) {
-            throw new RuntimeCacheUnavailable("runtime-node-download", `Pinned Node download failed (${code}): ${error.message}`, { cause: error });
+          if (error?.name === "TimeoutError" || ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(code)) {
+            throw new RuntimeCacheUnavailable("runtime-node-download", `Node ${artifact.build.nodeVersion} download failed (${code ?? error.name}) from ${distribution.url}: ${error.message}`, { cause: error });
           }
           throw error;
         });
       }
-      writeFileSync(archive, bytes);
+      writeFileSync(archive, bytes, { mode: 0o600 });
       // The entire official distribution is pinned before passing it to the system extractor.
       // Extract into an empty, private directory using tar's default path and link protections.
       const tar = systemRoot ? join(systemRoot, "System32", "tar.exe") : "/usr/bin/tar";
@@ -225,6 +283,10 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
       renameSync(join(work, distribution.directory), join(work, "node"));
     }
     if (!lstatSync(node).isFile() || digest(readFileSync(node)) !== distribution.executableSha256) throw new Error("Node executable integrity mismatch");
+    if (!reuse) {
+      // Publish only complete verified bytes. Other installers may have cached them already.
+      cacheVerifiedArchive(join(work, "node.archive"), nodeArchivePath(root, distribution));
+    }
     chmodSync(node, 0o700);
     signal?.throwIfAborted();
     if (!reuse) onProgress?.("dependencies");

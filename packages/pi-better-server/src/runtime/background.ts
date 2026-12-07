@@ -599,13 +599,14 @@ export class BackgroundObservation {
     if (!this.db) return;
     if (entry.recentRevision === undefined || !this.hasInputVersions && entry.recentRevision !== revision) {
       const operations = this.db.prepare(`SELECT * FROM operations o WHERE observer_kind='local-supervisor' AND (
-          (owner_kind='parent-session' AND owner_workspace IN (?1, ?5) AND owner_session_id=?2) OR
+          (owner_kind='parent-session' AND owner_workspace IN ($cwd, $workspace) AND owner_session_id=$session) OR
           ${this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_bindings'").get() ? `(owner_kind='worker-conversation' AND EXISTS (SELECT 1 FROM assignment_bindings b
             WHERE json_extract(b.owner_json,'$.sessionId')=o.owner_session_id
               AND json_extract(b.owner_json,'$.workspace')=o.owner_workspace
-              AND json_extract(b.recipient_json,'$.workspace') IN (?1, ?5) AND json_extract(b.recipient_json,'$.sessionId')=?2))` : '0'})
-        AND terminal_revision>0 AND terminal_at>=?3 ORDER BY terminal_at DESC,operation_id DESC LIMIT ?4`)
-        .all(entry.origin.cwd, entry.origin.sessionId ?? "", Date.now() - 30000, DISCOVERY_PAGE_SIZE, entry.durableWorkspace);
+              AND json_extract(b.recipient_json,'$.workspace') IN ($cwd, $workspace) AND json_extract(b.recipient_json,'$.sessionId')=$session))` : '0'})
+        AND terminal_revision>0 AND terminal_at >= $after ORDER BY terminal_at DESC,operation_id DESC LIMIT $limit`)
+        .all({ $cwd: entry.origin.cwd, $workspace: entry.durableWorkspace, $session: entry.origin.sessionId ?? "",
+          $after: Date.now() - 30000, $limit: DISCOVERY_PAGE_SIZE });
       entry.recent = this.project(operations).filter(row => this.belongsToDurableOrigin(row, entry.origin, entry.durableWorkspace));
       entry.recentRevision = revision;
     } else {

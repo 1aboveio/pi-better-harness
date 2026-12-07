@@ -10,6 +10,7 @@ export interface ServerBuild {
   sourceDigest: string;
   piSdkVersion: string;
   nodeVersion: string;
+  nodeIntegrity?: { archiveSha256: string; executableSha256: string };
   platform: RuntimePlatform;
   dependencyLockDigest: string;
   protocolVersion: number;
