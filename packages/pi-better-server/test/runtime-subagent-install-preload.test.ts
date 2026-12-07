@@ -88,9 +88,12 @@ test("managed workers and a later retry deliver to the original session after th
         for (const lock of ["daemon-owner", "guardian-owner", "activation-owner"]) {
           const state = inspectDaemonOwner(serverDir, lock);
           if (state.status !== "live") continue;
-          assert.ok(ownerIdentityVerified(state.owner), `verify fixture ${lock} before stopping it`);
-          try { process.kill(state.owner.pid, "SIGTERM"); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+          // The guardian may already be exiting after the daemon's clean stop.
+          // Signal only a verified owner, and require observed exit in either case.
+          if (ownerIdentityVerified(state.owner)) {
+            try { process.kill(state.owner.pid, "SIGTERM"); }
+            catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+          }
           await waitFor(`fixture ${lock} ${state.owner.pid} to exit`, () => !ownerIsAlive(state.owner), 8000);
         }
       } finally {
