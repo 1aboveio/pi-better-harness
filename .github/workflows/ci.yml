@@ -113,10 +113,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24.14.1
-          cache: npm
-      # Resource measurements need the locked dependency tree. Extra registry lookups
-      # can hold this step open after npm has printed the installation summary.
-      - run: npm ci --no-audit --no-fund --update-notifier=false
+      # A full npm cache restore can stall these jobs. Install the same locked
+      # dependencies directly from the registry before starting measurements.
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund --update-notifier=false
+        timeout-minutes: 3
         id: install
       - name: Export pinned private runtime Node
         run: node -e 'require("node:fs").appendFileSync(process.env.GITHUB_ENV, "PI_TEST_PRIVATE_RUNTIME_NODE=" + process.execPath + "\n")'
@@ -566,7 +567,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [scripts-1, scripts-2, scripts-3, scripts-4, workspaces-1, workspaces-2, workspaces-3, workspaces-4, workspaces-5, meta-1]
+        lane: [scripts-1, scripts-2, scripts-3, scripts-4, workspaces-1, workspaces-2, workspaces-3, workspaces-4, workspaces-5, workspaces-6, meta-1]
     steps:
       - uses: actions/checkout@v4
 
@@ -669,7 +670,7 @@ jobs:
         env:
           TEST_LANE: ${{ matrix.lane }}
           NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
-        run: node scripts/test-ci-workspaces.mjs --shard "${TEST_LANE#workspaces-}/5"
+        run: node scripts/test-ci-workspaces.mjs --shard "${TEST_LANE#workspaces-}/6"
 
       - name: Upload navigator golden-path evidence
         if: ${{ always() && startsWith(matrix.lane, 'scripts-') }}
