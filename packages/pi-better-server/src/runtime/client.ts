@@ -181,22 +181,23 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   const directory = fileURLToPath(new URL("../../artifacts/", import.meta.url));
   const manifestPath = (version: string) => join(directory, `${serverArchiveVariant(platform, version)}.json`);
   const versions = BUNDLED_NODE_VERSIONS.filter(version => version === PINNED_NODE_VERSION || existsSync(manifestPath(version)));
-  let serverDir: string;
-  let defaultManifest: Pick<ServerArtifact, "build" | "sha256">;
+  let base: ServerArtifact;
   const readArtifact = (version: string): ServerArtifact => {
-    const manifest = version === PINNED_NODE_VERSION ? defaultManifest : JSON.parse(readFileSync(manifestPath(version), "utf8"));
+    const manifest = JSON.parse(readFileSync(manifestPath(version), "utf8"));
+    const serverDir = dirname(createRequire(import.meta.url).resolve("pi-better-server/package.json"));
     const artifact = { ...manifest, bytes: readPackagedServerArchive(serverDir, platform, readFileSync, version) };
     decodeServerArtifact(artifact);
-    if (artifact.build.platform !== platform || artifact.build.nodeVersion !== version) throw new Error(`Artifact targets ${artifact.build.platform} with Node ${artifact.build.nodeVersion}, expected ${platform} with Node ${version}`);
+    if (artifact.build.platform !== platform) throw new Error(`Artifact targets ${artifact.build.platform}, expected ${platform}`);
+    if (artifact.build.nodeVersion !== version) throw new Error(`Artifact has Node ${artifact.build.nodeVersion}, expected ${version}`);
     return artifact;
   };
   let root: ReturnType<typeof runtimeRoot>;
   let artifact: ServerArtifact;
   let active: ReturnType<typeof readActiveRuntime>;
   try {
-    defaultManifest = JSON.parse(readFileSync(manifestPath(PINNED_NODE_VERSION), "utf8"));
-    // On Windows, resolving the runtime root can load the native addon in Server.
-    serverDir = dirname(createRequire(import.meta.url).resolve("pi-better-server/package.json"));
+    // Verify the installation before recording the root, including on Windows
+    // where resolving the root can load the native addon in Server.
+    base = readArtifact(PINNED_NODE_VERSION);
     root = runtimeRoot(options.agentDir, options.serverDir ?? join(options.agentDir, "server"));
     active = readActiveRuntime(root.serverDir);
     const activeVersion = active?.build.nodeVersion;
@@ -204,9 +205,9 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
     const installOptions = { agentDir: root.agentDir, installRoot: options.installRoot };
     const version = isSupportedManagedNode(activeVersion)
       ? activeVersion : selectLocalNodeVersion(platform, versions, installOptions);
-    if (versions.some(candidate => candidate === version)) artifact = readArtifact(version);
+    if (version === PINNED_NODE_VERSION) artifact = base;
+    else if (versions.some(candidate => candidate === version)) artifact = readArtifact(version);
     else {
-      const base = readArtifact(PINNED_NODE_VERSION);
       if (options.offline && !active) throw new RuntimeCacheUnavailable("runtime-cache-miss", `Offline cache miss: Node ${version} has no verified active build`);
       const integrity = active ? validateBuild(active.build).nodeIntegrity : await resolveNodeIntegrity(platform, version, installOptions, options.signal);
       artifact = retargetServerArtifact(base, version, integrity);
@@ -221,7 +222,7 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   }
   const socketPath = socketPathFor(root.serverDir);
   const alternateBuild = active || process.env.PI_SERVER_NODE_VERSION ? undefined : (version: string) =>
-    versions.some(candidate => candidate === version) ? readArtifact(version).build : undefined;
+    version === PINNED_NODE_VERSION ? base.build : versions.some(candidate => candidate === version) ? readArtifact(version).build : undefined;
   const query = () => runtimeStatus(socketPath, root.agentDir, artifact, Math.min(timeoutMs, 2000), alternateBuild);
   try { return await query(); }
   catch (error) {
