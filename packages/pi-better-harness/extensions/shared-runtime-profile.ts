@@ -204,9 +204,11 @@ export function verifyRuntimeOwner(expected: RuntimeOwner | undefined, serverDir
     if (expected.serverDir === serverDir && typeof instanceId === "string" && buildId) {
         try {
             const journal = readJson(join(serverDir, "activation.json"));
-            if (journal.version === 1 && journal.agentDir === expected.agentDir && journal.serverDir === serverDir
-                && ["adopted", "ready"].includes(journal.phase) && journal.candidateOwner?.token === instanceId
-                && journal.desiredBuild?.contentId === buildId && journal.runtime?.build?.contentId === buildId) {
+            const candidate = ["adopted", "ready"].includes(journal.phase) && journal.candidateOwner?.token === instanceId
+                && journal.desiredBuild?.contentId === buildId && journal.runtime?.build?.contentId === buildId;
+            const serving = ["staged", "prepared"].includes(journal.phase) && journal.previousOwner?.token === instanceId
+                && journal.previousBuild?.contentId === buildId;
+            if (journal.version === 1 && journal.agentDir === expected.agentDir && journal.serverDir === serverDir && (candidate || serving)) {
                 let token = previous;
                 const seen = new Set<string>();
                 while (token !== journal.previousOwner?.token && /^[0-9a-f-]{36}$/i.test(token) && !seen.has(token)) {

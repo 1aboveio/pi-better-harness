@@ -16,9 +16,15 @@ test("a dormant client follows recorded replacements and rejects unrelated or st
     assert.throws(() => verifyRuntimeOwner(owner, root, latest, build.contentId), /owner changed/);
     mkdirSync(join(root, 'owner-handoffs'));
     writeFileSync(join(root, 'owner-handoffs', owner.instanceId), JSON.stringify({ agentDir: root, serverDir: root, previous: owner.instanceId, successor: middle }));
+    const dormant = { ...owner };
     assert.throws(() => verifyRuntimeOwner(owner, root, latest, 'wrong-build'), /owner changed/);
     verifyRuntimeOwner(owner, root, latest, build.contentId);
     assert.throws(() => verifyRuntimeOwner(owner, root, owner.instanceId, build.contentId), /owner changed/);
+    writeFileSync(join(root, 'owner-handoffs', middle), JSON.stringify({ agentDir: root, serverDir: root, previous: middle, successor: latest }));
+    writeFileSync(join(root, 'activation.json'), JSON.stringify({ version: 1, phase: 'prepared', agentDir: root, serverDir: root,
+        previousOwner: { token: latest }, previousBuild: build, desiredBuild: { contentId: 'next-build' } }));
+    assert.throws(() => verifyRuntimeOwner(dormant, root, latest, 'next-build'), /owner changed/);
+    verifyRuntimeOwner(dormant, root, latest, build.contentId);
 });
 
 const unavailableClient = new URL("data:text/javascript," + encodeURIComponent(`
