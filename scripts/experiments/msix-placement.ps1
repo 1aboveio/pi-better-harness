@@ -414,14 +414,16 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'msix-managed.mjs'), (Join-Path $PSScriptRoot 'managed-entry-probe.mjs') -Destination $foreground
         $npm = Join-Path (Split-Path -Parent $extractedNode) 'node_modules/npm/bin/npm-cli.js'
         $lock = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../packages/pi-better-server/scripts/private-runtime/package.json') | ConvertFrom-Json
-        $sdk = @('@earendil-works/pi-coding-agent', '@earendil-works/pi-ai', '@earendil-works/pi-tui') | ForEach-Object { "$_@$($lock.dependencies.$_)" }
-        Invoke-SdkTool $extractedNode (@($npm, 'install', '--prefix', $foreground, '--ignore-scripts', '--save-exact', '--no-audit', '--no-fund') + $packs.FullName + $sdk) (Join-Path $root 'foreground-npm.log')
+        $sdkPackages = @('@earendil-works/pi-coding-agent', '@earendil-works/pi-ai', '@earendil-works/pi-tui') | ForEach-Object { "$_@$($lock.dependencies.$_)" }
+        Invoke-SdkTool $extractedNode (@($npm, 'install', '--prefix', $foreground, '--ignore-scripts', '--save-exact', '--no-audit', '--no-fund') + $packs.FullName + $sdkPackages) (Join-Path $root 'foreground-npm.log')
 
         $stage = 'prepare the pinned Managed Server on a strict disposable NTFS cache'
         $image = Join-Path $root 'strict.vhdx'
         $managedImages += $image
         $strict = New-MsixFixtureVolume $image (Join-Path $root 'strict-diskpart.log')
-        Set-MsixFixtureAcl $strict $user.SID
+        # Build and sign as the runner. Keep the other user's write grant out of the build ancestry.
+        $builderSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        Set-MsixFixtureAcl $strict $builderSid
         $strictCache = Join-Path $strict 'stage'
         $runtime = Join-Path $payload 'runtime'
         $builder = Join-Path $PSScriptRoot 'c1-artifact.mjs'
@@ -515,6 +517,7 @@ try {
         $fullName = $registered[0].PackageFullName
 
         $stage = 'run strict private-state Managed lifecycle through the AppExecutionAlias'
+        Set-MsixFixtureAcl $strict $user.SID
         $strictState = (New-Item -ItemType Directory -Path (Join-Path $strict 'state')).FullName
         Set-MsixFixtureAcl $strictState $user.SID
         $strictLayout = @{ name = 'strict'; anchor = $strict; state = $strictState }
