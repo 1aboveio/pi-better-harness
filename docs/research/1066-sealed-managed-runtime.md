@@ -158,6 +158,12 @@ Under the unmodified production code-cache check, the C1 tree in the strict NTFS
 
 The same installed Harness completed Managed Background Tasks, Managed Subagents, and fresh-process offline result recovery with private state below each of the two target ACLs. Both tests used the approved code cache on the separate strict-compatible volume and asserted Managed execution rather than Auto fallback. Both ACEs and the tested child ACLs remained unchanged. This supports existing split placement on computers with an approved code root and leaves computers without such a root unqualified.
 
+## System-protected placement with a signed MSIX
+
+The first [native MSIX experiment](https://github.com/1aboveio/pi-better-harness/actions/runs/47686072195/job/146197763525) ran at `58750639` on Windows Server build `10.0.26100`. The disposable runner administrator provisioned a temporary signing certificate. The ordinary user then registered the signed package without development mode and observed a healthy deployment under `Program Files\WindowsApps`. The installed Node `24.14.1` matched the pinned SHA-256. The account could read packaged metadata and write separate user state. Windows denied modification of all three checked package files and creation of both a file and a directory in the package. The fixture removed the registration, signing trust and test account without cleanup errors.
+
+Launching the packaged `node.exe` directly from the unpackaged PowerShell session failed with `Access is denied`. The installed package showed a conditional execute ACE bound to its package identity. This run establishes protected placement and per-user registration with preprovisioned signing trust. It does not establish deployability under enterprise device policies, execution with a package identity, or child-process and named-pipe operation. The next experiment uses a documented Windows package activation entry while keeping the direct launch refusal as a control.
+
 ## Reproduction
 
 From the checkout root on macOS arm64, run the footprint probe in Bash. It stages only released artifacts and the checked-in dependency lock into a fresh temporary directory. `curl`, `jq`, `rg`, `shasum`, `unzip` and BSD `tar` are required. To retry a single target after an interruption, use a fresh measurement directory and restrict the `for target` loop to that target. For Windows qualification, use the pinned Windows executable and native npm behavior.

@@ -10,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 $nodeVersion = '24.14.1'
 $archiveSha256 = '6e50ce5498c0cebc20fd39ab3ff5df836ed2f8a31aa093cecad8497cff126d70'
 $nodeSha256 = '58e74bf02fc5bbacc41dcb8bef089961cd5bddd37830b87784e4fc624d145d1f'
+$applicationId = 'Placement'
 
 function Write-Observation([string] $event, [hashtable] $data) {
     $data.event = $event
@@ -74,7 +75,8 @@ if ($ProbeSid) {
         $metadata = Join-Path $install 'package.json'
         $node = Join-Path $install 'node.exe'
         $entry = Join-Path $install 'msix-placement.mjs'
-        foreach ($path in @($windowsApps, $install, $metadata, $node, $entry)) {
+        $installedLauncher = Join-Path $install 'placement.exe'
+        foreach ($path in @($windowsApps, $install, $metadata, $node, $entry, $installedLauncher)) {
             try {
                 $acl = Get-Acl -LiteralPath $path
                 Write-Observation 'acl' @{ path = $path; sddl = $acl.Sddl }
@@ -97,7 +99,7 @@ if ($ProbeSid) {
         [IO.File]::WriteAllText($control, $marker)
         if ([IO.File]::ReadAllText($control) -ne $marker) { throw 'User state write control failed.' }
         Write-Observation 'user-state-write' @{ path = $control }
-        foreach ($path in @($metadata, $node, $entry)) {
+        foreach ($path in @($metadata, $node, $entry, $installedLauncher)) {
             Assert-WriteDenied 'open for write' $path {
                 param($target)
                 [IO.File]::Open($target, 'Open', 'Write', 'ReadWrite').Dispose()
@@ -112,14 +114,95 @@ if ($ProbeSid) {
             $null = [IO.Directory]::CreateDirectory($target)
         }
 
-        $stage = 'run the installed Node and exchange data with a Node child over a named pipe'
-        # Use a working directory in the ordinary user's profile and launch by the installed absolute path.
-        Remove-Item Env:NODE_OPTIONS, Env:NODE_PATH, Env:NODE_COMPILE_CACHE, Env:NODE_V8_COVERAGE -ErrorAction SilentlyContinue
-        Push-Location -LiteralPath $state
+        $stage = 'direct unpackaged launch control'
+        $directStep = $stage
+        $directFailure = $null
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $outcome = 'failed'
         try {
-            & $node --no-global-search-paths $entry
-            if ($LASTEXITCODE -ne 0) { throw "Installed Node fixture exited $LASTEXITCODE. See Node stderr." }
-        } finally { Pop-Location }
+            $start = [Diagnostics.ProcessStartInfo]::new($node, '--version')
+            $start.UseShellExecute = $false
+            $start.WorkingDirectory = $state
+            foreach ($variable in @('NODE_OPTIONS', 'NODE_PATH', 'NODE_COMPILE_CACHE', 'NODE_V8_COVERAGE')) {
+                $start.EnvironmentVariables.Remove($variable)
+            }
+            try { $direct = [Diagnostics.Process]::Start($start) }
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause -isnot [ComponentModel.Win32Exception] -or $cause.NativeErrorCode -ne 5) { throw }
+                $outcome = 'access-denied'
+                Write-Observation 'direct-refusal' @{ path = $node; win32Error = $cause.NativeErrorCode; message = $cause.Message }
+            }
+            if ($direct) {
+                try {
+                    if (!$direct.WaitForExit(5000)) { $direct.Kill() }
+                } finally { $direct.Dispose() }
+                throw 'Direct unpackaged CreateProcess unexpectedly launched the installed node.exe.'
+            }
+        } catch {
+            $directFailure = $_
+            Write-Observation 'direct-control-failure' @{ message = $_.Exception.Message }
+        } finally {
+            Write-Observation 'case-result' @{ case = 'direct'; outcome = $outcome; elapsedMs = $clock.ElapsedMilliseconds }
+        }
+
+        $stage = 'activate and verify the registered desktop application'
+        $clock.Restart()
+        $outcome = 'failed'
+        $phase = 'prepare'
+        $aumid = "$($package.PackageFamilyName)!$applicationId"
+        $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+        $appState = Join-Path (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Packages') "$($package.PackageFamilyName)\LocalState"
+        $resultPath = Join-Path $appState 'placement.result'
+        $activationLog = Join-Path $appState 'placement.log'
+        try {
+            # Reuse the fixture assembly's COM binding under the ordinary-user token.
+            $null = [Reflection.Assembly]::LoadFrom((Join-Path $PSScriptRoot 'placement.exe'))
+            Write-Observation 'activation-request' @{
+                aumid = $aumid; sid = $ProbeSid; sessionId = $sessionId; userInteractive = [Environment]::UserInteractive
+                desktop = $env:SESSIONNAME; log = $activationLog
+            }
+            $phase = 'activate'
+            $activatedPid = [MsixPlacement]::Activate($aumid)
+            if (!$activatedPid) { throw 'Activation returned no application PID.' }
+            Write-Observation 'activation-accepted' @{ aumid = $aumid; pid = $activatedPid; elapsedMs = $clock.ElapsedMilliseconds }
+
+            $phase = 'await packaged result'
+            $resultClock = [Diagnostics.Stopwatch]::StartNew()
+            while (![IO.File]::Exists($resultPath) -and $resultClock.ElapsedMilliseconds -lt 30000) {
+                Start-Sleep -Milliseconds 250
+            }
+            if (![IO.File]::Exists($resultPath)) { throw "Activation returned PID $activatedPid but no packaged result appeared within 30 seconds at $resultPath." }
+            $phase = 'verify packaged result'
+            $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-StringData
+            Write-Observation 'packaged-processes' $result
+            if ($result.launcherPid -ne "$activatedPid" -or $result.sid -ne $ProbeSid -or $result.sessionId -ne "$sessionId" -or
+                $result.packageFullName -ne $package.PackageFullName) {
+                throw 'Activated launcher PID, ordinary-user SID, session or package identity did not match the request.'
+            }
+            if ($result.exitCode -ne '0' -or $result.nodePackageFullName -ne $package.PackageFullName -or [int] $result.nodePid -le 0) {
+                throw "Packaged Node fixture failed (exit $($result.exitCode)). See placement.log for Node and launcher evidence."
+            }
+            $outcome = 'passed'
+        } catch {
+            $cause = $_.Exception.GetBaseException()
+            Write-Observation 'activation-failure' @{
+                aumid = $aumid; phase = $phase; message = $cause.Message; hresult = ('0x{0:X8}' -f $cause.HResult); log = $activationLog
+            }
+            if ($directFailure) { $stage = $directStep; throw $directFailure }
+            throw
+        } finally {
+            Write-Observation 'case-result' @{ case = 'activation'; outcome = $outcome; elapsedMs = $clock.ElapsedMilliseconds }
+            try {
+                if (Test-Path -LiteralPath $activationLog) {
+                    Write-Host '--- placement.log ---'
+                    Get-Content -LiteralPath $activationLog -Tail 30 | ForEach-Object { Write-Host $_ }
+                }
+            } catch {
+                Write-Observation 'activation-log-unavailable' @{ path = $activationLog; message = $_.Exception.Message }
+            }
+        }
+        if ($directFailure) { $stage = $directStep; throw $directFailure }
         Write-Observation 'result' @{ outcome = 'passed'; nodeVersion = $nodeVersion }
     } catch {
         Write-Observation 'probe-failure' @{
@@ -207,7 +290,12 @@ try {
     Copy-Item -LiteralPath $extractedNode, (Join-Path $PSScriptRoot 'msix-placement.mjs') -Destination $payload
     Set-Content -LiteralPath (Join-Path $payload 'package.json') -Encoding ASCII -Value '{"private":true,"type":"module","marker":"pi-msix-placement"}'
 
-    $stage = 'assemble and pack the inert MSIX'
+    $stage = 'build the full-trust fixture launcher'
+    $launcher = Join-Path $root 'placement.exe'
+    Add-Type -Path (Join-Path $PSScriptRoot 'msix-placement.cs') -OutputAssembly $launcher -OutputType WindowsApplication
+    Copy-Item -LiteralPath $launcher -Destination $payload
+
+    $stage = 'assemble and pack the full-trust MSIX'
     Add-Type -AssemblyName System.Drawing
     foreach ($size in @(44, 50, 150)) {
         $bitmap = [Drawing.Bitmap]::new($size, $size)
@@ -218,8 +306,9 @@ try {
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-         IgnorableNamespaces="uap rescap">
+         IgnorableNamespaces="uap uap10 rescap">
   <Identity Name="$PackageName" Publisher="$publisher" Version="1.0.0.0" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>Pi MSIX Placement Fixture</DisplayName>
@@ -227,11 +316,11 @@ try {
     <Logo>logo50.png</Logo>
   </Properties>
   <Dependencies>
-    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
   </Dependencies>
   <Resources><Resource Language="en-us" /></Resources>
   <Applications>
-    <Application Id="Placement" Executable="node.exe" EntryPoint="Windows.FullTrustApplication">
+    <Application Id="$applicationId" Executable="placement.exe" uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
       <uap:VisualElements DisplayName="Pi MSIX Placement Fixture" Description="Disposable test fixture"
                           BackgroundColor="transparent" Square150x150Logo="logo150.png" Square44x44Logo="logo44.png" />
     </Application>
@@ -260,7 +349,7 @@ try {
     $registrationAttempted = $true
     $child = Start-Process "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" `
         -Credential $credential -LoadUserProfile -WorkingDirectory $root -PassThru `
-        -ArgumentList "-NoLogo -NoProfile -NonInteractive -File `"$worker`" -ProbeSid $sid -PackageName $PackageName -Thumbprint $Thumbprint" `
+        -ArgumentList "-NoLogo -NoProfile -NonInteractive -STA -File `"$worker`" -ProbeSid $sid -PackageName $PackageName -Thumbprint $Thumbprint" `
         -RedirectStandardOutput $outLog -RedirectStandardError $errLog
     $null = $child.Handle
     if (!$child.WaitForExit(180000)) { throw 'Ordinary-user probe timed out after 180 seconds. See the probe logs.' }
@@ -269,6 +358,7 @@ try {
     $failure = $_
     Write-Observation 'fixture-failure' @{ step = $stage; message = $_.Exception.Message }
 } finally {
+    $cleanupClock = [Diagnostics.Stopwatch]::StartNew()
     if ($child) {
         Invoke-FixtureCleanup 'finish the ordinary-user worker' {
             try {
@@ -283,7 +373,7 @@ try {
         Invoke-FixtureCleanup "publish $log" {
             if (Test-Path -LiteralPath $log) {
                 Write-Host "--- $(Split-Path -Leaf $log) ---"
-                Get-Content -LiteralPath $log -Tail 60
+                Get-Content -LiteralPath $log -Tail 100
             }
         }
     }
@@ -313,7 +403,7 @@ try {
         Invoke-FixtureCleanup 'remove the disposable account' { Remove-LocalUser -SID $user.SID }
     }
     if ($rootCreated) { Invoke-FixtureCleanup 'remove the fixture directory' { Remove-Item -LiteralPath $root -Recurse -Force } }
-    Write-Observation 'cleanup-result' @{ errors = $cleanupErrors.Count }
+    Write-Observation 'cleanup-result' @{ errors = $cleanupErrors.Count; elapsedMs = $cleanupClock.ElapsedMilliseconds }
 }
 if ($failure) { throw $failure }
 if ($cleanupErrors.Count) { throw 'MSIX fixture cleanup failed. See cleanup-failure records.' }
