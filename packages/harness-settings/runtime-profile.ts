@@ -1,5 +1,5 @@
 import { readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { managedStartupFailure, readRuntimeModeSnapshot, resolveRuntimeMode, type RuntimeBackend, type RuntimeComponent, type RuntimeFailure, type RuntimeModeStatus, type RuntimeProfileStatus } from "./runtime-mode.ts";
 
 const components = ["subagents", "backgroundTasks"] as const;
@@ -192,8 +192,34 @@ export async function waitForProfile(profile: StartupProfile, signal?: AbortSign
     });
 }
 
-export function verifyRuntimeOwner(expected: RuntimeOwner | undefined, serverDir: string, instanceId: unknown) {
-    if (expected && (expected.serverDir !== serverDir || expected.instanceId !== instanceId))
-        throw Object.assign(new Error("Managed runtime owner changed. Start a new Pi process before accessing work through the new owner."),
-            { code: "RUNTIME_OWNER_CHANGED" });
+// All bundled clients share the last verified successor of a startup owner.
+const successorKey = Symbol.for("pi-better-harness.verified-successors.v1");
+const successors = (globalThis as typeof globalThis & { [successorKey]?: WeakMap<RuntimeOwner, string> })[successorKey] ??= new WeakMap();
+
+export function verifyRuntimeOwner(expected: RuntimeOwner | undefined, serverDir: string, instanceId: unknown, buildId?: string) {
+    if (!expected) return;
+    const previous = successors.get(expected) ?? expected.instanceId;
+    if (expected.serverDir === serverDir && previous === instanceId) return;
+    if (expected.serverDir === serverDir && typeof instanceId === "string" && buildId) {
+        try {
+            const journal = readJson(join(serverDir, "activation.json"));
+            if (journal.version === 1 && journal.agentDir === expected.agentDir && journal.serverDir === serverDir
+                && ["adopted", "ready"].includes(journal.phase) && journal.candidateOwner?.token === instanceId
+                && journal.desiredBuild?.contentId === buildId && journal.runtime?.build?.contentId === buildId) {
+                let token = previous;
+                const seen = new Set<string>();
+                while (token !== journal.previousOwner?.token && /^[0-9a-f-]{36}$/i.test(token) && !seen.has(token)) {
+                    seen.add(token);
+                    const receipt = readJson(join(serverDir, "owner-handoffs", token));
+                    if (receipt.agentDir !== expected.agentDir || receipt.serverDir !== serverDir || receipt.previous !== token) break;
+                    token = receipt.successor;
+                }
+                if (token === journal.previousOwner?.token && typeof token === "string") {
+                    successors.set(expected, instanceId);
+                    return;
+                }
+            }
+        } catch { /* Missing or incomplete handoff evidence cannot authorize a different owner. */ }
+    }
+    throw Object.assign(new Error("Managed runtime owner changed without a verified handoff to this connection."), { code: "RUNTIME_OWNER_CHANGED" });
 }

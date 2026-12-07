@@ -180,7 +180,8 @@ async function openTransport(agentDir, signal, owner, verifyExisting = false) {
         throw new Error("Invalid canonical runtime registration");
     const candidate = await connectWorkClient(socketPathFor(registration.serverDir), root, [], { signal, timeoutMs: 2500 });
     try {
-        verifyRuntimeOwner(owner ?? existingOwner, registration.serverDir, (await candidate.ready).instanceId);
+        const hello = await candidate.ready;
+        verifyRuntimeOwner(owner ?? existingOwner, registration.serverDir, hello.instanceId, hello.build?.contentId);
     }
     catch (error) {
         candidate.close();

@@ -432,6 +432,13 @@ for (const legacy of [false, true]) test(`local install replaces a ${legacy ? "l
   const old = await connected(t, env, (await activate(env, before, "initial")).readiness);
   assert.equal(old.server?.capabilities?.includes("installed-replacement-v1"), !legacy);
   const sessionId = await session(old, env);
+  const observation = await import('../../pi-better-subagents/work-observation.ts');
+  const originalOwner = { agentDir: env.agentDir, serverDir: env.serverDir, instanceId: old.server!.instanceId! };
+  writeFileSync(join(env.agentDir, 'server-registration-v1.json'), JSON.stringify({ version: 1, ...originalOwner }));
+  observation.configureWorkObservation(env.agentDir, { cwd: env.cwd, sessionId }, () => {}, originalOwner);
+  t.after(() => observation.stopWorkObservation());
+  const scope = { cwd: env.cwd, sessionId, limit: 1 };
+  assert.equal((await observation.observedList(scope)).instanceId, originalOwner.instanceId);
   const prompt = old.call({ type: "prompt", sessionId, message: "ask upgrade answer" }).catch(() => undefined);
   await waitFor("pending dialog", async () => (await old.call({ type: "get_state", sessionId })).data.needsInput[0]);
   // A previous installer exited before it scheduled the prepared build.
@@ -444,6 +451,7 @@ for (const legacy of [false, true]) test(`local install replaces a ${legacy ? "l
   assert.equal(result.status, "ready", JSON.stringify(result));
   const ready = await successor(t, env, after);
   assert.notEqual(ready.client.server?.instanceId, old.server?.instanceId);
+  assert.equal((await observation.observedList(scope)).instanceId, ready.client.server!.instanceId);
   const listed = await ready.client.call({ type: "list_sessions" });
   assert.ok(listed.data.sessions.some((item: { sessionId: string }) => item.sessionId === sessionId));
   await prompt;

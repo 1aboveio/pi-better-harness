@@ -51,7 +51,8 @@ export async function openSharedCatalog(cwd, userRoot = defaultUserRoot(), sessi
         await client.request("runtime_register_catalog", { cwd, sessionId: authority?.sessionId ?? sessionId, authority, projectAccess: projectAccess === false ? "deny" : undefined });
     };
     try {
-        verifyRuntimeOwner(managed?.owner, registration.serverDir, (await client.ready).instanceId);
+        const hello = await client.ready;
+        verifyRuntimeOwner(managed?.owner, registration.serverDir, hello.instanceId, hello.build?.contentId);
         await waitForCatalogSetup(register(signal), signal);
     }
     catch (error) {

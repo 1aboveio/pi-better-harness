@@ -809,6 +809,13 @@ async function finishReady(journal: ActivationJournal, readiness: Readiness, por
   journal.phase = "ready";
   journal.readiness = readiness;
   delete journal.reason;
+  if (journal.previousOwner && journal.previousOwner.token !== owner.owner.token) {
+    // A foreground client may sleep through multiple upgrades before its next tool call.
+    const directory = join(journal.serverDir, "owner-handoffs");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    atomicJson(join(directory, journal.previousOwner.token), { agentDir: journal.agentDir, serverDir: journal.serverDir,
+      previous: journal.previousOwner.token, successor: owner.owner.token });
+  }
   clearReservations(journal);
   save(journal);
   return result(journal);

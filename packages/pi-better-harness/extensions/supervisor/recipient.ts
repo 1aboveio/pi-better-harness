@@ -145,7 +145,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         signal.throwIfAborted();
         const instanceId = attached.server?.instanceId;
         if (!instanceId) throw new Error("Missing daemon instance for recipient attachment");
-        verifyRuntimeOwner(expected, serverDir, instanceId);
+        verifyRuntimeOwner(expected, serverDir, instanceId, attached.server?.build?.contentId);
         grant = prepareCatalogHostGrant(agentDir, instanceId, active, {}, true);
         await attached.call({ type: "runtime_bind_catalog_host", authority: grant.authority });
         attached.onEvent(({ event }) => {
