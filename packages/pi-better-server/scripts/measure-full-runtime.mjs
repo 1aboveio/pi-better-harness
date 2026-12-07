@@ -77,7 +77,12 @@ try {
   await until('legacy commands',()=>[0,1].every(index=>{try{return Number(readFileSync(join(cwd,`legacy-pid-${index}`),'utf8'))>0;}catch{return false;}}));
   await work.request('runtime_cancellation_status');
   for (const count of (process.env.PI_FULL_RUNTIME_MATRIX_ONLY?[1]:[1,5,10])) {
-    while(clients.length<count) { const child=start(new URL('./measure-full-runtime/frontend.ts',import.meta.url)); await message(child,m=>m.ready); clients.push(child); }
+    const pendingClients = Array.from({ length: count - clients.length }, () => {
+      const child = start(new URL('./measure-full-runtime/frontend.ts', import.meta.url));
+      clients.push(child);
+      return message(child, event => event.ready);
+    });
+    await Promise.all(pendingClients);
     await work.get({cwd,active:true});
     const warmup=[];
     (report.warmups??=[]).push({clients:count,observations:warmup});
