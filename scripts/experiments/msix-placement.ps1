@@ -3,9 +3,14 @@ param(
     [string] $ProbeSid,
     [string] $PackageName,
     [string] $Thumbprint,
-    [string] $ManagedPacks
+    [string] $ManagedPacks,
+    [switch] $ManagedUpgrade,
+    [ValidateSet('upgrade', 'rollback')][string] $PackageTransition,
+    [string] $ExpectedFamily
 )
 $ErrorActionPreference = 'Stop'
+if ($ManagedUpgrade -and (!$ManagedPacks -or $ProbeSid)) { throw '-ManagedUpgrade requires -ManagedPacks on the provisioning entry point.' }
+if ($PackageTransition -and (!$ProbeSid -or !$ExpectedFamily)) { throw 'Package transitions require the ordinary-user worker and the baseline package family.' }
 
 # These are the win32-x64 pins in packages/pi-better-server/scripts/private-runtime/format.ts.
 $nodeVersion = '24.14.1'
@@ -61,6 +66,28 @@ function Write-PackagedLog([string] $case, [string] $path) {
     }
 }
 
+function Assert-TransitionRegistration($packages, [version] $expectedVersion, [string] $family) {
+    if ($packages.Count -ne 1) { throw "Expected one registration for $PackageName, got $($packages.Count)." }
+    $package = $packages[0]
+    $fullName = '{0}_{1}_x64__{2}' -f $PackageName, $expectedVersion, $package.PublisherId
+    $install = Join-Path (Join-Path $env:ProgramFiles 'WindowsApps') $fullName
+    if ($package.Version -ne $expectedVersion -or $package.PackageFamilyName -ne $family -or
+        $package.PackageFullName -ne $fullName -or $package.Publisher -ne "CN=$PackageName" -or
+        $package.InstallLocation -ne $install -or $package.IsDevelopmentMode -or $package.Status -ne 'Ok') {
+        throw "Expected healthy $fullName in $family at $install, got $($package.PackageFullName) at $($package.InstallLocation) ($($package.Status))."
+    }
+    return $package
+}
+
+function Get-ManagedProtectedFiles([string] $install) {
+    foreach ($path in @('runtime/src/cli.ts', 'runtime/src/server.ts', 'runtime/node_modules/@earendil-works/pi-coding-agent/dist/index.js',
+        'runtime/node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node')) {
+        Join-Path $install $path
+    }
+    $versionModule = Join-Path $install 'msix-managed-version.mjs'
+    if (Test-Path -LiteralPath $versionModule) { $versionModule }
+}
+
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -ne 'Desktop') {
     throw 'MSIX placement requires native x64 Windows PowerShell on the hosted Windows runner.'
 }
@@ -81,6 +108,44 @@ if ($ProbeSid) {
             throw 'Expected the public leaf for this fixture in LocalMachine TrustedPeople.'
         }
         Write-Observation 'preprovisioned-trust' @{ subject = $trusted.Subject; thumbprint = $trusted.Thumbprint; store = 'LocalMachine\TrustedPeople' }
+
+        if ($PackageTransition) {
+            $stage = "verify registration before $PackageTransition"
+            $previousVersion, $nextVersion = if ($PackageTransition -eq 'upgrade') { '1.0.0.0', '2.0.0.0' } else { '2.0.0.0', '1.0.0.0' }
+            $previous = Assert-TransitionRegistration @(Get-AppxPackage -Name $PackageName) $previousVersion $ExpectedFamily
+            $stage = "install $nextVersion as the ordinary user"
+            if ($PackageTransition -eq 'upgrade') {
+                $route = 'Add-AppxPackage'
+                Add-AppxPackage -Path (Join-Path $PSScriptRoot 'placement-v2.msix')
+            } else {
+                $route = 'Add-AppxPackage -ForceUpdateFromAnyVersion'
+                Add-AppxPackage -Path (Join-Path $PSScriptRoot 'placement.msix') -ForceUpdateFromAnyVersion
+            }
+            $stage = "verify registration after $PackageTransition"
+            $next = Assert-TransitionRegistration @(Get-AppxPackage -Name $PackageName) $nextVersion $ExpectedFamily
+            Write-Observation 'package-transition' @{
+                phase = $PackageTransition; route = $route; from = $previous.PackageFullName; to = $next.PackageFullName
+                family = $next.PackageFamilyName; publisher = $next.Publisher; signatureKind = [string] $next.SignatureKind
+                install = $next.InstallLocation; sid = $ProbeSid
+            }
+
+            $stage = "verify alias and payload protection after $PackageTransition"
+            $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
+            $aliasItem = Get-Item -LiteralPath (Join-Path $localAppData "Microsoft\WindowsApps\$PackageName.exe") -Force
+            if ($aliasItem.PSIsContainer -or !($aliasItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Expected a Windows-provisioned AppExecutionAlias at $($aliasItem.FullName)."
+            }
+            Write-Observation 'alias-discovered' @{ phase = $PackageTransition; path = $aliasItem.FullName; attributes = [string] $aliasItem.Attributes }
+            $protectedFiles = @((Join-Path $next.InstallLocation 'node.exe'), (Join-Path $next.InstallLocation 'placement.exe'))
+            $protectedFiles += @(Get-ManagedProtectedFiles $next.InstallLocation)
+            foreach ($path in $protectedFiles) {
+                Assert-WriteDenied 'open for write' $path {
+                    param($target)
+                    [IO.File]::Open($target, 'Open', 'Write', 'ReadWrite').Dispose()
+                }
+            }
+            return
+        }
 
         $stage = 'register pretrusted MSIX for the ordinary user'
         Add-AppxPackage -Path (Join-Path $PSScriptRoot 'placement.msix')
@@ -128,9 +193,7 @@ if ($ProbeSid) {
         Write-Observation 'user-state-write' @{ path = $control }
         $protectedFiles = @($metadata, $node, $entry, $installedLauncher)
         if (Test-Path -LiteralPath (Join-Path $install 'runtime/manifest.json')) {
-            $protectedFiles += @('runtime/src/cli.ts', 'runtime/src/server.ts', 'runtime/node_modules/@earendil-works/pi-coding-agent/dist/index.js',
-                'runtime/node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node') |
-                ForEach-Object { Join-Path $install $_ }
+            $protectedFiles += @(Get-ManagedProtectedFiles $install)
         }
         foreach ($path in $protectedFiles) {
             Assert-WriteDenied 'open for write' $path {
@@ -445,7 +508,12 @@ try {
         try { $bitmap.Save((Join-Path $payload "logo$size.png"), [Drawing.Imaging.ImageFormat]::Png) }
         finally { $bitmap.Dispose() }
     }
-    @"
+    $msixVersions = [ordered]@{ '1.0.0.0' = Join-Path $root 'placement.msix' }
+    $versionPins = @{}
+    if ($ManagedUpgrade) { $msixVersions['2.0.0.0'] = Join-Path $root 'placement-v2.msix' }
+    foreach ($version in $msixVersions.Keys) {
+        $stage = "assemble and pack MSIX $version"
+        @"
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
@@ -454,7 +522,7 @@ try {
          xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
          IgnorableNamespaces="uap uap3 uap10 desktop rescap">
-  <Identity Name="$PackageName" Publisher="$publisher" Version="1.0.0.0" ProcessorArchitecture="x64" />
+  <Identity Name="$PackageName" Publisher="$publisher" Version="$version" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>Pi MSIX Placement Fixture</DisplayName>
     <PublisherDisplayName>Pi MSIX Placement Lab</PublisherDisplayName>
@@ -480,15 +548,31 @@ try {
   <Capabilities><rescap:Capability Name="runFullTrust" /></Capabilities>
 </Package>
 "@ | Set-Content -LiteralPath (Join-Path $payload 'AppxManifest.xml') -Encoding UTF8
-    $msix = Join-Path $root 'placement.msix'
-    Invoke-SdkTool (Join-Path $sdk.FullName 'x64\makeappx.exe') @('pack', '/h', 'SHA256', '/d', $payload, '/p', $msix)
+        if ($ManagedUpgrade) {
+            # Both packages carry the same pinned Server artifact. This module
+            # gives the running daemon a different signed code witness per version.
+            $versionModule = Join-Path $payload 'msix-managed-version.mjs'
+            Set-Content -LiteralPath $versionModule -Encoding ASCII -Value "export default '$version';"
+            $versionPins[$version] = (Get-FileHash -LiteralPath $versionModule -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+        Invoke-SdkTool (Join-Path $sdk.FullName 'x64\makeappx.exe') @('pack', '/h', 'SHA256', '/d', $payload, '/p', $msixVersions[$version]) `
+            (Join-Path $root "pack-$version.log")
+    }
 
     $stage = 'sign the MSIX with the disposable code-signing leaf'
     $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject $publisher -HashAlgorithm SHA256 `
         -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddHours(2)
     $Thumbprint = $certificate.Thumbprint
-    Invoke-SdkTool (Join-Path $sdk.FullName 'x64\signtool.exe') @('sign', '/fd', 'SHA256', '/s', 'My', '/sha1', $Thumbprint, $msix)
-    Write-Observation 'signed-msix' @{ sha256 = (Get-FileHash -LiteralPath $msix).Hash; thumbprint = $Thumbprint }
+    foreach ($version in $msixVersions.Keys) {
+        $stage = "sign MSIX $version with the disposable leaf"
+        $msix = $msixVersions[$version]
+        Invoke-SdkTool (Join-Path $sdk.FullName 'x64\signtool.exe') @('sign', '/fd', 'SHA256', '/s', 'My', '/sha1', $Thumbprint, $msix) `
+            (Join-Path $root "sign-$version.log")
+        Write-Observation 'signed-msix' @{
+            version = $version; sha256 = (Get-FileHash -LiteralPath $msix).Hash; thumbprint = $Thumbprint
+            versionModuleSha256 = $versionPins[$version]
+        }
+    }
 
     $stage = 'preprovision test-only signing trust'
     $publicCertificate = Join-Path $root 'signer.cer'
@@ -524,6 +608,7 @@ try {
         $strictFailure = $null
         try { Invoke-MsixManagedCases $extractedNode $foreground $root $installed $alias $fullName $sid $managedManifestSha @($strictLayout) $credential }
         catch { $strictFailure = $_; Write-Observation 'fixture-failure' @{ step = $stage; message = $_.Exception.Message } }
+        if ($strictFailure -and $ManagedUpgrade) { throw $strictFailure }
 
         $stage = 'provision exact ACL controls on disposable state ancestors'
         try {
@@ -546,7 +631,13 @@ try {
                 @{ name = 'volume-0x4'; anchor = $volume; state = $volumeState; extraSid = $peer.SID; mask = 0x4; flags = 'None' },
                 @{ name = 'profile-0x1201bf'; anchor = $profile; state = $profileState; extraSid = $unknownSid; mask = 0x1201bf; flags = 'ObjectInherit,ContainerInherit' }
             )
-            Invoke-MsixManagedCases $extractedNode $foreground $root $installed $alias $fullName $sid $managedManifestSha $layouts $credential
+            if ($ManagedUpgrade) {
+                $stage = 'run ordinary-user Managed upgrade and rollback with both exact ACLs'
+                Invoke-MsixManagedUpgrade $extractedNode $foreground $root $alias $sid $managedManifestSha $layouts $credential `
+                    $registered[0].PackageFamilyName $versionPins $worker $profilePath
+            } else {
+                Invoke-MsixManagedCases $extractedNode $foreground $root $installed $alias $fullName $sid $managedManifestSha $layouts $credential
+            }
         } catch {
             if (!$strictFailure) { throw }
             Write-Observation 'fixture-failure' @{ step = $stage; message = $_.Exception.Message }

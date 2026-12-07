@@ -11,6 +11,11 @@ if (process.env.PI_SERVER_GUARDED_CHILD === "1" && process.argv[1]?.toLowerCase(
   const expected = new Set(paths.map(path => new URL(`runtime/${path}`, import.meta.url).href.toLowerCase()));
   const record = fields => appendFileSync(`${process.env.PI_MSIX_MANAGED_LOG}.loads.log`, `${JSON.stringify({ pid: process.pid, ...fields })}\n`);
   const marker = process.env.PI_MSIX_ANCESTOR_MARKER;
+  if (process.env.PI_MSIX_MANAGED_VERSION_PROBE === "1") {
+    const module = new URL("msix-managed-version.mjs", import.meta.url);
+    const { default: packageVersion } = await import(module);
+    record({ packageVersion, versionModule: fileURLToPath(module) });
+  }
   const cwdResolution = createRequire(join(process.cwd(), "control.cjs")).resolve(marker);
   let codeResolution;
   try { codeResolution = createRequire(cli).resolve(marker); }

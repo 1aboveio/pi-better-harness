@@ -61,20 +61,23 @@ function Invoke-MsixManagedNode([string] $exe, [string] $workingDirectory, [stri
 }
 
 function Invoke-MsixManagedCases([string] $exe, [string] $foreground, [string] $root, [string] $install,
-    [string] $alias, [string] $fullName, [string] $sid, [string] $manifestSha256, $layouts, [pscredential] $credential) {
+    [string] $alias, [string] $fullName, [string] $sid, [string] $manifestSha256, $layouts, [pscredential] $credential,
+    [string] $phase, [string] $version, [string] $versionSha256) {
     $failure = $null
     foreach ($layout in $layouts) {
         $case = $layout.name
+        $logName = if ($phase) { "managed-$phase-$case" } else { "managed-$case" }
         $before = $null
         try {
             $before = Assert-MsixFixtureAcl $layout
             # Appending a dot avoids quoting a trailing backslash on a drive root.
             $anchor = $layout.anchor.TrimEnd('\') + '\.'
             $nodeArgs = "msix-managed.mjs run `"$($layout.state)`" `"$install`" $fullName `"$alias`" $case `"$anchor`" $sid $manifestSha256"
-            Invoke-MsixManagedNode $exe $foreground (Join-Path $root "managed-$case") $nodeArgs 360000 $credential
+            if ($phase) { $nodeArgs += " $phase $version $versionSha256" }
+            Invoke-MsixManagedNode $exe $foreground (Join-Path $root $logName) $nodeArgs 360000 $credential
         } catch {
             if (!$failure) { $failure = $_ }
-            Write-Observation 'managed-case-failure' @{ case = $case; message = $_.Exception.Message }
+            Write-Observation 'managed-case-failure' @{ case = $case; phase = $phase; message = $_.Exception.Message }
         } finally {
             if ($before) {
                 try {
@@ -82,10 +85,85 @@ function Invoke-MsixManagedCases([string] $exe, [string] $foreground, [string] $
                     if ($before[0] -ne $after[0] -or $before[1] -ne $after[1]) { throw "Fixture ACL changed for $case." }
                 } catch {
                     if (!$failure) { $failure = $_ }
-                    Write-Observation 'managed-acl-failure' @{ case = $case; message = $_.Exception.Message }
+                    Write-Observation 'managed-acl-failure' @{ case = $case; phase = $phase; message = $_.Exception.Message }
                 }
             }
         }
     }
     if ($failure) { throw $failure }
+}
+
+function Invoke-MsixPackageTransition([string] $phase, [string] $worker, [string] $root, [string] $sid,
+    [string] $family, [pscredential] $credential) {
+    $stdout = Join-Path $root "package-$phase.stdout.log"
+    $stderr = Join-Path $root "package-$phase.stderr.log"
+    $argsLine = "-NoLogo -NoProfile -NonInteractive -STA -File `"$worker`" -ProbeSid $sid -PackageName $PackageName -Thumbprint $Thumbprint -PackageTransition $phase -ExpectedFamily $family"
+    $process = Start-Process "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" `
+        -Credential $credential -LoadUserProfile -WorkingDirectory $root -PassThru -ArgumentList $argsLine `
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    try {
+        $null = $process.Handle
+        if (!$process.WaitForExit(180000)) { throw "Ordinary-user $phase timed out. See $stdout and $stderr." }
+        if ($process.ExitCode -ne 0) { throw "Ordinary-user $phase failed. See probe-failure and stderr in $stdout and $stderr." }
+    } finally {
+        Invoke-FixtureCleanup "finish the ordinary-user $phase worker" {
+            try {
+                if (!$process.HasExited) {
+                    $process.Kill()
+                    if (!$process.WaitForExit(10000)) { throw 'Package transition worker did not exit after termination.' }
+                }
+            } finally { $process.Dispose() }
+        }
+        Write-PackagedLog $phase $stdout
+        Write-PackagedLog $phase $stderr
+    }
+}
+
+function Assert-MsixTransitionAcls($layouts, $initialAcls, [string] $phase) {
+    foreach ($layout in $layouts) {
+        $after = Assert-MsixFixtureAcl $layout
+        $before = $initialAcls[$layout.name]
+        if ($after[0] -cne $before[0] -or $after[1] -cne $before[1]) {
+            throw "Fixture ACL changed for $($layout.name) during $phase. Anchor: $($after[0]). State: $($after[1])."
+        }
+        Write-Observation 'managed-transition-acl' @{ phase = $phase; case = $layout.name; anchorSddl = $after[0]; stateSddl = $after[1] }
+    }
+}
+
+function Invoke-MsixManagedUpgrade([string] $exe, [string] $foreground, [string] $root, [string] $alias,
+    [string] $sid, [string] $manifestSha256, $layouts, [pscredential] $credential,
+    [string] $family, [hashtable] $versionPins, [string] $worker, [string] $profilePath) {
+    $initialAcls = @{}
+    $packageData = Join-Path $profilePath 'AppData\Local\Packages'
+    foreach ($layout in $layouts) {
+        $state = [IO.Path]::GetFullPath($layout.state)
+        if ($state -eq $packageData -or $state.StartsWith("$packageData\", [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Expected private state outside package-managed storage, got $state."
+        }
+        $initialAcls[$layout.name] = Assert-MsixFixtureAcl $layout
+        Write-Observation 'retained-state-layout' @{ case = $layout.name; state = $state; anchor = $layout.anchor; packageData = $packageData }
+    }
+    $failure = $null
+    foreach ($phase in @('baseline', 'upgrade', 'rollback')) {
+        try {
+            if ($phase -ne 'baseline') {
+                Invoke-MsixPackageTransition $phase $worker $root $sid $family $credential
+                Assert-MsixTransitionAcls $layouts $initialAcls "$phase-registration"
+            }
+            $version = if ($phase -eq 'upgrade') { '2.0.0.0' } else { '1.0.0.0' }
+            $package = Assert-TransitionRegistration @(Get-AppxPackage -User $sid -Name $PackageName) $version $family
+            Invoke-MsixManagedCases $exe $foreground $root $package.InstallLocation $alias $package.PackageFullName `
+                $sid $manifestSha256 $layouts $credential $phase $version $versionPins[$version]
+        } catch {
+            $failure = $_
+            Write-Observation 'managed-transition-failure' @{ phase = $phase; message = $_.Exception.Message }
+        } finally {
+            try { Assert-MsixTransitionAcls $layouts $initialAcls $phase }
+            catch {
+                if (!$failure) { $failure = $_ }
+                Write-Observation 'managed-acl-failure' @{ phase = $phase; message = $_.Exception.Message }
+            }
+        }
+        if ($failure) { throw $failure }
+    }
 }

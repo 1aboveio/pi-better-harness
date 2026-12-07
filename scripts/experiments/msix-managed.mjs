@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -89,7 +89,9 @@ function windowsProcessEvidence(os, pid, expectedStart, inspectModules = false) 
   } finally { os.close(handle); }
 }
 
-async function run(root, install, packageFullName, alias, testCase, anchor, sid, manifestSha256) {
+async function run(root, install, packageFullName, alias, testCase, anchor, sid, manifestSha256,
+  phase = "single", packageVersion, versionSha256) {
+  const recovering = phase === "upgrade" || phase === "rollback";
   const state = canonical(root);
   const agentDir = join(state, "agent"), serverDir = join(state, "server"), workspace = join(state, "project"), temp = join(state, "temp");
   const cache = join(state, "cache-control");
@@ -111,13 +113,19 @@ async function run(root, install, packageFullName, alias, testCase, anchor, sid,
     assert.equal(sha256, manifest.entries[name], `Installed code pin for ${path}`);
     return [name, { path, sha256 }];
   }));
-  log("installed-code", { testCase, install, node, nodeSha256: manifest.node.executableSha256, manifestSha256, code });
+  const versionModule = packageVersion && join(install, "msix-managed-version.mjs");
+  if (versionModule) assert.equal(hash(readFileSync(versionModule)), versionSha256, "Installed version module differs from the signed input");
+  log("installed-code", { testCase, phase, packageVersion, packageFullName, install, node,
+    nodeSha256: manifest.node.executableSha256, manifestSha256, versionModule, versionSha256, code });
 
-  for (const path of [agentDir, serverDir, workspace, temp, cache]) mkdirSync(path);
+  for (const path of [agentDir, serverDir, workspace, temp, cache]) {
+    if (recovering) assert.ok(statSync(path).isDirectory() && canonical(path) === path, `Expected retained state directory ${path}`);
+    else mkdirSync(path);
+  }
   const { checkLocalRuntimeRoot } = await importFile(join(clients[0], "src/startup/stage-local.mjs"));
   const { observeCacheAdmission } = await import("./managed-entry-probe.mjs");
   const admission = observeCacheAdmission(cache, testCase, resolve(anchor), checkLocalRuntimeRoot);
-  log("cache-policy-control", { testCase, admission });
+  log("cache-policy-control", { testCase, phase, admission });
   assert.equal(admission.status, testCase === "strict" ? "admitted" : "refused", JSON.stringify(admission));
 
   // Writable state is an ancestor of the stock Server's cwd. A unique, inert
@@ -136,11 +144,12 @@ async function run(root, install, packageFullName, alias, testCase, anchor, sid,
   assert.equal(userSid(), sid);
   const foreground = windowsProcessEvidence(os, process.pid);
   assert.equal(foreground.packageFullName, null, "Runner must be an unpackaged foreground");
-  log("foreground", { testCase, sid, ...foreground });
+  log("foreground", { testCase, phase, sid, ...foreground });
 
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ piBetterHarness: { runtime: { executionMode: "managed" } } }));
   const { continuationModels, startContinuationModel } = await import("./subagent-offline-model.mts");
   const requests = [];
+  const foregroundPrompts = new Set();
   const model = await startContinuationModel(workspace, prompt => requests.push(prompt));
   const modelFile = join(agentDir, "models.json");
   const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_SERVER_DIR: serverDir,
@@ -152,8 +161,13 @@ async function run(root, install, packageFullName, alias, testCase, anchor, sid,
     cwd: workspace, env: launchEnv, windowsHide: true, timeout: 120_000, maxBuffer: 8 * 1024 * 1024,
   });
   const controlFile = (name, prompt) => join(workspace, `${name}-${hash(prompt)}`);
+  function requestFingerprint(prompt) {
+    const file = controlFile("request", prompt) + ".json";
+    return { sha256: hash(readFileSync(file)), modified: statSync(file, { bigint: true }).mtimeNs.toString() };
+  }
   async function tool(name, args) {
     const prompt = `${name} ${randomUUID()}`;
+    foregroundPrompts.add(prompt);
     writeFileSync(controlFile("tool-call", prompt) + ".json", JSON.stringify({ name, arguments: args }));
     const child = invoke([cli, "--no-extensions", "--no-skills", "--session", join(state, "foreground.jsonl"),
       ...["sandbox", "background-tasks", "subagents"].flatMap(extension => ["--extension", join(harnessDir, "extensions", extension, "index.ts")]),
@@ -185,9 +199,10 @@ async function run(root, install, packageFullName, alias, testCase, anchor, sid,
   let active, step;
   const snapshotOwner = kind => inspectDaemonOwner(serverDir, kind);
   async function launch(generation) {
-    const logs = join(state, `server-${generation}`);
+    const logs = join(state, phase === "single" ? `server-${generation}` : `server-${phase}-${generation}`);
     const child = spawn(alias, ["--managed-server"], { cwd: state,
-      env: { ...env, PI_MSIX_MANAGED_LOG: logs, PI_MSIX_ANCESTOR_MARKER: markerName }, windowsHide: true, stdio: "ignore" });
+      env: { ...env, PI_MSIX_MANAGED_LOG: logs, PI_MSIX_ANCESTOR_MARKER: markerName, PI_MSIX_MANAGED_VERSION_PROBE: versionModule ? "1" : "0" },
+      windowsHide: true, stdio: "ignore" });
     active = { child, logs, exited: false };
     const thisRun = active;
     thisRun.exit = new Promise(resolve => {
@@ -240,37 +255,51 @@ async function run(root, install, packageFullName, alias, testCase, anchor, sid,
     assert.match(tail(logs + ".launcher.log"), new RegExp(`Guardian PID ${guardianProcess.pid}, package `));
     const observedLoads = readFileSync(logs + ".loads.log", "utf8").trim().split(/\r?\n/).map(JSON.parse)
       .filter(entry => entry.pid === daemonProcess.pid);
+    if (versionModule) {
+      const witnesses = observedLoads.filter(entry => entry.versionModule);
+      assert.equal(witnesses.length, 1, "Expected one signed version witness from the verified daemon");
+      assert.equal(witnesses[0].packageVersion, packageVersion);
+      assert.equal(imagePath(witnesses[0].versionModule), imagePath(versionModule));
+    }
     const control = observedLoads.find(entry => entry.cwdResolution);
     assert.equal(control?.cwdResolution, markerPath);
     assert.deepEqual(control.codeResolution, { code: "MODULE_NOT_FOUND" });
     assert.deepEqual(readJson(control.cwdResolution), { fixture: "outside-data" });
     const loaded = observedLoads.flatMap(entry => entry.loaded ? [entry.loaded.toLowerCase()] : []);
     assert.deepEqual(loaded.sort(), ["src/cli.ts", "src/server.ts", sdkEntry].map(name => code[name].path.toLowerCase()).sort());
-    log("managed-identity", { testCase, generation, socket: socketPathFor(serverDir), identity, launcher, guardianProcess, daemonProcess, observedLoads });
+    log("managed-identity", { testCase, phase, generation, socket: socketPathFor(serverDir), identity, launcher, guardianProcess, daemonProcess, observedLoads });
     return daemon.owner;
   }
-  async function cleanStop(owner) {
-    const result = await Promise.race([active.exit, delay(70_000, null, { ref: false })]);
-    assert.equal(result?.code, 0, result?.error?.message ?? `Packaged launcher did not exit cleanly. See ${active.logs}.*.log`);
+
+  function assertCleanCheckpoint(owner) {
     const checkpoint = readJson(join(serverDir, "clean-stop.json"));
     assert.equal(checkpoint.reason, "clean-stop");
     assert.equal(checkpoint.pid, owner.pid);
     assert.equal(checkpoint.token, owner.token);
     for (const kind of [undefined, "guardian-owner"]) assert.equal(snapshotOwner(kind).status, "missing");
-    log("clean-stop", { testCase, pid: owner.pid, instanceId: owner.token });
+  }
+  async function cleanStop(owner) {
+    const result = await Promise.race([active.exit, delay(70_000, null, { ref: false })]);
+    assert.equal(result?.code, 0, result?.error?.message ?? `Packaged launcher did not exit cleanly. See ${active.logs}.*.log`);
+    assertCleanCheckpoint(owner);
+    log("clean-stop", { testCase, phase, pid: owner.pid, instanceId: owner.token });
   }
 
-  try {
-    writeFileSync(modelFile, JSON.stringify(continuationModels(model.baseUrl)));
-    step = "first package launch and installed Managed attach";
-    const first = await launch(1);
+  const receiptPath = name => join(state, `${name}-receipt.json`);
+  async function readResults(receipt, owner) {
+    await recover("bg_task_log", { id: receipt.taskId }, receipt.output);
+    await recover("subagent_result", { id: receipt.runId, all: true }, receipt.output);
+    assert.equal(snapshotOwner().owner?.token, owner.token, "Offline reads changed the verified Managed owner");
+  }
+
+  async function createResults(owner) {
     const token = randomUUID(), output = `Recovered ${token}`;
     step = "Managed background task";
     const bg = await tool("bg_task_spawn", { shell: false, callback: false, argv: [node, "-e", `console.log(${JSON.stringify(output)})`] });
     assert.equal(bg.details?.executionMode, "managed", bg.text);
     assert.ok(bg.details.id, bg.text);
     await recover("bg_task_log", { id: bg.details.id }, output);
-    log("background-result", { testCase, taskId: bg.details.id });
+    log("background-result", { testCase, phase, taskId: bg.details.id });
 
     step = "Managed subagent";
     const prompt = `Return ${token}`, evidence = "retained-result.txt";
@@ -284,26 +313,68 @@ async function run(root, install, packageFullName, alias, testCase, anchor, sid,
     writeFileSync(controlFile("release", prompt), "");
     await recover("subagent_result", { id: subagent.details.runId, all: true }, output);
     assert.ok(existsSync(controlFile("request", prompt) + ".json"), "Real worker did not reach the loopback model");
-    assert.equal(snapshotOwner().owner?.token, first.token, "Fresh tasks changed the verified Managed owner");
-    log("subagent-result", { testCase, runId: subagent.details.runId });
+    assert.equal(snapshotOwner().owner?.token, owner.token, "Fresh tasks changed the verified Managed owner");
+    log("subagent-result", { testCase, phase, runId: subagent.details.runId });
+    return { taskId: bg.details.id, runId: subagent.details.runId, output, prompt };
+  }
 
-    step = "first clean idle shutdown";
-    await cleanStop(first);
-    const workerRequests = requests.filter(message => message === prompt).length;
-    step = "second package launch and offline retained results";
-    const second = await launch(2);
-    assert.notEqual(first.token, second.token);
-    await recover("bg_task_log", { id: bg.details.id }, output);
-    await recover("subagent_result", { id: subagent.details.runId, all: true }, output);
-    assert.equal(requests.filter(message => message === prompt).length, workerRequests, "Offline reads ran the subagent again");
-    assert.equal(snapshotOwner().owner?.token, second.token, "Offline reads changed the verified Managed owner");
-    log("offline-recovery", { testCase, instanceId: second.token, taskId: bg.details.id, runId: subagent.details.runId });
-    step = "second clean idle shutdown";
-    await cleanStop(second);
+  try {
+    writeFileSync(modelFile, JSON.stringify(continuationModels(model.baseUrl)));
+    let baseline, previous;
+    if (recovering) {
+      step = "verify retained receipts and previous clean checkpoint";
+      baseline = readJson(receiptPath("baseline"));
+      previous = phase === "upgrade" ? baseline : readJson(receiptPath("upgrade"));
+      assert.equal(baseline.state, state);
+      assert.equal(previous.state, state);
+      assert.notEqual(previous.packageFullName, packageFullName);
+      if (phase === "rollback") assert.equal(packageFullName, baseline.packageFullName);
+      assertCleanCheckpoint(previous.owner);
+      assert.deepEqual(requestFingerprint(baseline.prompt), baseline.request);
+    }
+    step = "first package launch and installed Managed attach";
+    const first = await launch(1);
+    if (recovering) {
+      step = "recover baseline background task and subagent receipts";
+      assert.notEqual(first.token, baseline.owner.token);
+      assert.notEqual(first.token, previous.owner.token);
+      await readResults(baseline, first);
+      step = "clean idle shutdown after recovery";
+      await cleanStop(first);
+      step = "verify recovery caused no new worker requests";
+      const workerRequests = requests.filter(prompt => !foregroundPrompts.has(prompt)).length;
+      assert.equal(workerRequests, 0, "Retained-result reads triggered a worker model request");
+      assert.deepEqual(requestFingerprint(baseline.prompt), baseline.request, "Original worker request record changed");
+      log("offline-recovery", { testCase, phase, state, packageFullName, previousInstanceId: previous.owner.token, instanceId: first.token,
+        taskId: baseline.taskId, runId: baseline.runId, workerRequests });
+      if (phase === "upgrade") writeFileSync(receiptPath("upgrade"), JSON.stringify({ state, packageFullName, owner: first }), { flag: "wx" });
+    } else {
+      const receipt = await createResults(first);
+      step = "first clean idle shutdown";
+      await cleanStop(first);
+      const workerRequests = requests.filter(message => message === receipt.prompt).length;
+      if (phase === "baseline") {
+        step = "record baseline receipts";
+        assert.ok(workerRequests > 0, "Baseline worker did not reach the loopback model");
+        writeFileSync(receiptPath("baseline"), JSON.stringify({ ...receipt, state, packageFullName, owner: first,
+          request: requestFingerprint(receipt.prompt) }), { flag: "wx" });
+        log("baseline-receipts", { testCase, phase, state, packageFullName, instanceId: first.token,
+          taskId: receipt.taskId, runId: receipt.runId, workerRequests });
+      } else {
+        step = "second package launch and offline retained results";
+        const second = await launch(2);
+        assert.notEqual(first.token, second.token);
+        await readResults(receipt, second);
+        assert.equal(requests.filter(message => message === receipt.prompt).length, workerRequests, "Offline reads ran the subagent again");
+        log("offline-recovery", { testCase, instanceId: second.token, taskId: receipt.taskId, runId: receipt.runId });
+        step = "second clean idle shutdown";
+        await cleanStop(second);
+      }
+    }
     step = "confirm attach left the configured cache unused";
     assert.deepEqual(readdirSync(cache), [], `Unexpected cache contents at ${cache}`);
   } catch (error) {
-    log("failure", { testCase, step, message: error.message, stderr: error.stderr?.slice(-4096), logRoot: state });
+    log("failure", { testCase, phase, failedStep: step, message: error.message, stderr: error.stderr?.slice(-4096), logRoot: state });
     for (const path of [join(serverDir, "daemon.log"), ...["launcher", "stdout", "stderr", "loads"].map(kind => `${active?.logs}.${kind}.log`)]) {
       try { log("log-tail", { path, tail: tail(path) }); }
       catch (failure) { log("log-read-failure", { path, message: failure.message }); }
@@ -320,15 +391,24 @@ async function run(root, install, packageFullName, alias, testCase, anchor, sid,
     try { await model.close(); }
     catch (error) { log("cleanup-failure", { testCase, message: error.message }); }
   }
-  log("passed", { testCase });
+  log("passed", { testCase, phase });
 }
 
 try {
   assert.equal(`${process.platform}-${process.arch}`, platform);
   const [mode, ...args] = process.argv.slice(2);
   if (mode === "prepare" && args.length === 3) await prepare(...args.map(path => resolve(path)));
-  else if (mode === "run" && args.length === 8) await run(...args);
-  else throw new Error("Expected prepare <cache> <payload> <builder> or run <state> <install> <package> <alias> <case> <anchor> <sid> <manifest-sha256>");
+  else if (mode === "run" && [8, 11].includes(args.length)) {
+    if (args.length === 11) {
+      const [phase, version, versionSha256] = args.slice(8);
+      assert.ok(["baseline", "upgrade", "rollback"].includes(phase), `Unknown package phase: ${phase}`);
+      assert.equal(version, phase === "upgrade" ? "2.0.0.0" : "1.0.0.0", `Unexpected package version for ${phase}`);
+      assert.match(versionSha256, /^[a-f0-9]{64}$/, "Expected the signed version-module SHA-256 pin");
+    }
+    await run(...args);
+  } else {
+    throw new Error("Expected prepare <cache> <payload> <builder> or run <state> <install> <package> <alias> <case> <anchor> <sid> <manifest-sha256> [<baseline|upgrade|rollback> <version> <version-module-sha256>]");
+  }
 } catch (error) {
   log("error", { message: error.message, stack: error.stack, stderr: error.stderr?.slice(-4096) });
   process.exitCode = 1;
