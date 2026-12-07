@@ -56,7 +56,7 @@ function npmRun(directory, args) {
   try {
     console.log("Running npm", args[0], "in", directory);
     execFileSync(process.execPath, [npm, ...args, "--save-exact", cachePolicy, "--no-audit", "--no-fund",
-      ...(logs ? ["--timing", `--logs-dir=${logs}`] : [])], {
+      ...(logs ? ["--prefix", directory, "--timing", `--logs-dir=${logs}`] : [])], {
       cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
     });
   } finally {
