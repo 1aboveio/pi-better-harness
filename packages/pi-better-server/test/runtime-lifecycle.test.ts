@@ -345,12 +345,22 @@ test("100 runtime registration/shutdown races accept or reject for reconnect", {
 
 test("SIGKILL of server recovers under the same guardian and persists restart accounting", { timeout: 20_000 }, async t => {
   const env = makeEnv();
-  const child = spawn(process.execPath, ["--import", "tsx", fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "--agent", "pi"], {
-    env: { ...process.env, ...env.vars }, stdio: ["ignore", "pipe", "pipe"],
+  const installerHook = join(env.root, "installer hook.mjs");
+  writeFileSync(installerHook, 'import { unlinkSync } from "node:fs"; unlinkSync(new URL(import.meta.url));');
+  const userHook = join(env.root, "user hook.mjs");
+  writeFileSync(userHook, `
+    import { closeSync, openSync } from "node:fs";
+    if (!process.env.PI_SERVER_INSTALLER_PRELOAD) closeSync(openSync(${JSON.stringify(env.root + "/preloaded-")} + process.pid, "a"));
+  `);
+  const child = spawn(process.execPath, ["--import", "tsx", "--import", installerHook, fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "--agent", "pi"], {
+    env: { ...process.env, ...env.vars, PI_SERVER_INSTALLER_PRELOAD: installerHook, NODE_OPTIONS: `--import "${userHook}"` },
+    stdio: ["ignore", "pipe", "pipe"],
   });
   const exited = once(child, "exit");
   t.after(async () => { if (child.exitCode === null && child.signalCode === null) { child.kill("SIGTERM"); await exited; } });
   const original = await waitFor("first server", () => { const owner = inspectDaemonOwner(env.serverDir); return owner.status === "live" ? owner.owner : undefined; });
+  assert.equal(existsSync(installerHook), false);
+  assert.equal(existsSync(join(env.root, `preloaded-${original.pid}`)), true);
   // Ownership is acquired before socket readiness. Crash a ready service, not
   // a still-booting child whose startup failure follows a different contract.
   await waitFor("first server protocol readiness", async () => {
@@ -360,6 +370,7 @@ test("SIGKILL of server recovers under the same guardian and persists restart ac
   });
   process.kill(original.pid, "SIGKILL");
   const replacement = await waitFor("replacement server", () => { const owner = inspectDaemonOwner(env.serverDir); return owner.status === "live" && owner.owner.token !== original.token ? owner.owner : undefined; });
+  assert.equal(existsSync(join(env.root, `preloaded-${replacement.pid}`)), true);
   assert.notEqual(replacement.pid, original.pid);
   assert.equal(ownerIsAlive(original), false);
   const guardian = inspectDaemonOwner(env.serverDir, "guardian-owner");

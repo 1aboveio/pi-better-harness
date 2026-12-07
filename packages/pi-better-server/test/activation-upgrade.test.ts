@@ -88,6 +88,45 @@ test("real managed CLI activates an empty namespace and ensure reuses exact buil
   assert.equal(existsSync(join(env.root, ".pi", "remote-server.json")), false, "explicit nondefault state does not become the global default");
 });
 
+test("installed activation and ordinary restart keep user Node options after an installer preload disappears", { timeout: 30_000 }, async t => {
+  const env = fixture(t);
+  const runtime = staged(env, "temporary-installer-preload");
+  const scratch = join(env.root, ".tmp");
+  mkdirSync(scratch);
+  const userPreload = join(scratch, "user hook.mjs");
+  const loadedLog = join(env.root, "user-hook.log");
+  writeFileSync(userPreload, `
+    import { appendFileSync } from "node:fs";
+    if (process.env.PI_SERVER_INSTALLER_PRELOAD === undefined) {
+      appendFileSync(${JSON.stringify(loadedLog)}, String(process.pid) + "\\n");
+    }
+  `);
+  const installPreload = (path: string) => {
+    writeFileSync(path, 'import { unlinkSync } from "node:fs"; unlinkSync(new URL(import.meta.url));');
+    env.vars.NODE_OPTIONS = `--import=${pathToFileURL(path).href} --no-warnings --import "${userPreload}"`;
+  };
+  const reserved = join(scratch, "pi-update-use-cached-node-20261207.mjs");
+  installPreload(reserved);
+  const initial = await run(env, runtime, [...activationArgs(runtime, env.agentDir, env.serverDir, "local-install"), "--installed"]).result;
+  assert.equal(initial.status, "ready", existsSync(join(env.serverDir, "activation.log")) ? readFileSync(join(env.serverDir, "activation.log"), "utf8").slice(-2000) : "");
+  assert.equal(existsSync(reserved), false);
+  const owner = inspectDaemonOwner(env.serverDir);
+  assert.ok(owner.status === "live");
+  assert.ok(readFileSync(loadedLog, "utf8").split("\n").includes(String(owner.owner.pid)));
+  process.kill(owner.owner.pid, "SIGTERM");
+  await waitFor("installed guardian to release ownership", () => inspectDaemonOwner(env.serverDir, "guardian-owner").status === "missing");
+
+  const designated = join(env.root, "temporary restart.mjs");
+  installPreload(designated);
+  env.vars.PI_SERVER_INSTALLER_PRELOAD = pathToFileURL(designated).href;
+  const restarted = await run(env, runtime, ["ensure"]).result;
+  assert.equal(existsSync(designated), false);
+  assert.notEqual(restarted.hello.instanceId, initial.readiness.hello.instanceId);
+  const next = inspectDaemonOwner(env.serverDir);
+  assert.ok(next.status === "live");
+  assert.ok(readFileSync(loadedLog, "utf8").split("\n").includes(String(next.owner.pid)));
+});
+
 test("managed connect restarts its proven exited ready owner without losing session history", { timeout: 30_000 }, async t => {
   const env = fixture(t);
   const runtime = staged(env, "restart-ready");

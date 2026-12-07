@@ -344,6 +344,23 @@ older client code need one restart to load this behavior. On macOS and Linux,
 the installer can gracefully stop a verified older daemon; older remote session
 views that receive no restart notification may need to reconnect manually.
 
+For a temporary Node preload used by an installer, set
+`PI_SERVER_INSTALLER_PRELOAD` to the exact module specifier passed to Node's
+`--import`, `--require`, or `-r`, without the option or its quoting. The same
+command supplies `NODE_OPTIONS` and the designation.
+
+```sh
+PI_SERVER_INSTALLER_PRELOAD=/absolute/path/install-hook.mjs \
+  NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--import=/absolute/path/install-hook.mjs" \
+  pi update --extensions
+```
+
+The installer can use the preload. The managed runtime removes the designation
+and matching preload at the activation, startup, and guardian recovery process
+boundaries. Other Node options stay in order, including unrelated preloads.
+Absolute paths and file URLs ending in `.tmp/pi-update-use-cached-node-YYYYMMDD.mjs`
+are also reserved for installer preloads and are removed without a designation.
+
 For remote upgrades, staging can proceed while sessions run. Activation waits for hosted session work
 to finish, including SDK preflight and settlement, queued messages, compaction,
 shell commands, dialogs and extension-provided activity. Native cache warming is

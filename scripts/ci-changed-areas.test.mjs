@@ -69,6 +69,7 @@ test("Windows checks follow their packages, shared sources and generation script
     "packages/pi-better-server/src/startup/stage-local.ts",
     "packages/pi-better-server/src/startup/managed-types.ts",
     "packages/pi-better-server/test/windows-runtime-directory.test.ts",
+    "packages/pi-better-server/test/node-options.test.ts",
     "packages/harness-settings/runtime-mode.ts",
     "packages/harness-settings/runtime-mode-settings.ts",
     "packages/harness-settings/runtime-profile.ts",

@@ -14,6 +14,8 @@ export interface StageRuntimeOptions {
   offline?: boolean;
 }
 
+export const MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024;
+
 export async function download(url: string, integrity: string, signal?: AbortSignal): Promise<Buffer> {
   const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000), redirect: "error" });
   if (!response.ok || !response.body) throw new Error(`Runtime download: HTTP ${response.status} for ${url}`);
@@ -21,7 +23,7 @@ export async function download(url: string, integrity: string, signal?: AbortSig
   let size = 0;
   for await (const chunk of response.body) {
     size += chunk.length;
-    if (size > 128 * 1024 * 1024) throw new Error("Runtime download: archive size limit");
+    if (size > MAX_DOWNLOAD_BYTES) throw new Error("Runtime download: archive size limit");
     parts.push(Buffer.from(chunk));
   }
   const bytes = Buffer.concat(parts);

@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { DaemonClient } from "../client.ts";
 import { claimDaemonOwner, inspectDaemonOwner, ownerIsAlive, ownerIdentityVerified, validateDaemonOwnerIdentity, type DaemonOwnerIdentity } from "../daemon-owner.ts";
+import { managedNodeLaunch } from "../runtime/node-options.ts";
 import { socketPathFor } from "../runtime/socket.ts";
 import type { Readiness } from "./ensure.ts";
 import type { ActivationResult, IdleSessionsLease, ServerBuild, StagedRuntime, UpgradeRequest } from "./managed-types.ts";
@@ -331,7 +332,7 @@ export async function activateStagedRuntime(options: ActivateOptions): Promise<A
 function spawnDetached(node: string, args: string[], serverDir: string, env: NodeJS.ProcessEnv = process.env): ReturnType<typeof spawn> {
   const fd = openSync(join(serverDir, "activation.log"), "a", 0o600);
   try {
-    const child = spawn(node, args, { detached: true, windowsHide: true, cwd: serverDir, env, stdio: ["ignore", fd, fd] });
+    const child = spawn(node, args, { detached: true, windowsHide: true, cwd: serverDir, env: managedNodeLaunch(env).env, stdio: ["ignore", fd, fd] });
     child.on("error", () => {}); // Callers attach their own rejection handler; never emit an unhandled event.
     child.unref();
     return child;
