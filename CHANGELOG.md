@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.71.0] - 2026-12-07
+
+- Replace the local managed server during npm upgrades and reconnect compatible foreground Pi clients on their next tool call. Independent background commands continue. Clients already running older extension code need one restart. (#1096)
+- Export Runtime Doctor reports and inspect Supervisor decisions, reminders and PR progress in Harness Web. (#1090, #1091, #1095)
+
+## [pi-better-server@0.14.0] - 2026-12-07
+
+- Replace the verified local daemon without waiting for hosted turns. Persist ownership transfers so clients can reconnect after one or more upgrades. (#1096)
+
+## [pi-better-subagents@0.44.0] - 2026-12-07
+
+- Reconnect catalog, observation and launch clients after verified managed server replacements. (#1096)
+
+## [pi-better-background-tasks@0.23.0] - 2026-12-07
+
+- Reconnect to the verified replacement server for task observations and new commands. (#1096)
+
+## [pi-better-goal@0.18.11] - 2026-12-07
+
+- Update shared commands and settings for the Web Supervisor and Runtime Doctor. (#1091, #1095)
+
+## [pi-better-sandbox@0.15.9] - 2026-12-07
+
+- Update shared commands and settings for the Web Supervisor and Runtime Doctor. (#1091, #1095)
+
 ## [pi-better-harness@0.70.0] - 2026-12-07
 
 ### Added
