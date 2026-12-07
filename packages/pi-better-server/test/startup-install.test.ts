@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { test, type TestContext } from "node:test";
-import { createServerArtifact, ownPackageDir, readStagedRuntime } from "../src/startup/artifact.ts";
-import { digest, nodeDistribution, NODE_DISTRIBUTIONS } from "../scripts/private-runtime/format.ts";
-import { stageLocalRuntime } from "../src/startup/stage-local.ts";
+import { createServerArtifact, decodeServerArtifact, ownPackageDir, readStagedRuntime } from "../src/startup/artifact.ts";
+import { digest, nodeDistribution, NODE_DISTRIBUTIONS, stable, SUPPORTED_NODE_VERSIONS } from "../scripts/private-runtime/format.ts";
+import { selectLocalNodeVersion, stageLocalRuntime } from "../src/startup/stage-local.ts";
 import { MAX_DOWNLOAD_BYTES, stageRuntime } from "../src/startup/install.ts";
 import type { RunRemote, RuntimePlatform } from "../src/startup/managed-types.ts";
 import { privateRuntimeNode } from "./private-runtime-node.ts";
@@ -457,6 +457,42 @@ test("local staging uses a verified pinned Node archive before network", async t
   assert.equal(phases.includes("node-download"), false);
   assert.equal(readFileSync(setup.trace, "utf8"), "install\n");
   assert.deepEqual(readFileSync(setup.cache), setup.bytes);
+});
+
+test("local staging reuses a verified download for a different build", async t => {
+  const setup = localNodeArchiveFixture(t);
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(setup.bytes));
+  const first = await stageLocalRuntime(setup.options);
+  assert.deepEqual(readFileSync(setup.cache), setup.bytes);
+  const payload = decodeServerArtifact(setup.artifact);
+  const source = payload.files.find(file => file.path === "src/server.ts")!;
+  source.data = Buffer.concat([Buffer.from(source.data, "base64"), Buffer.from("\n// Second build\n")]).toString("base64");
+  const { contentId: _previous, ...identity } = { ...payload.build, sourceDigest: digest(stable(payload.files)) };
+  payload.build = { ...identity, contentId: digest(stable(identity)) };
+  const bytes = gzipSync(JSON.stringify(payload));
+  const second = await stageLocalRuntime({ ...setup.options, artifact: { build: payload.build, bytes, sha256: digest(bytes) } });
+  assert.notEqual(second.root, first.root);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("local Node selection keeps an active version or chooses a cached variant", t => {
+  const setup = fixture(t);
+  const options = { installRoot: setup.root };
+  const platform = "darwin-arm64";
+  const previous = process.env.PI_SERVER_NODE_VERSION;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_SERVER_NODE_VERSION;
+    else process.env.PI_SERVER_NODE_VERSION = previous;
+  });
+  delete process.env.PI_SERVER_NODE_VERSION;
+  assert.equal(selectLocalNodeVersion(platform, SUPPORTED_NODE_VERSIONS, options), "24.14.1");
+  const node22 = nodeDistribution(platform, "22.22.2");
+  writeFileSync(join(setup.root, `${node22.directory}-${node22.archiveSha256}.tar.gz`), "selection hint");
+  assert.equal(selectLocalNodeVersion(platform, SUPPORTED_NODE_VERSIONS, options), "22.22.2");
+  assert.equal(selectLocalNodeVersion(platform, SUPPORTED_NODE_VERSIONS, options, "24.14.1"), "24.14.1");
+  process.env.PI_SERVER_NODE_VERSION = "22.22.2";
+  assert.equal(selectLocalNodeVersion(platform, SUPPORTED_NODE_VERSIONS, options, "24.14.1"), "22.22.2");
+  assert.throws(() => selectLocalNodeVersion(platform, ["24.14.1"], options), /Unsupported PI_SERVER_NODE_VERSION/);
 });
 
 for (const state of ["corrupt", "oversized", "symlink"] as const) {

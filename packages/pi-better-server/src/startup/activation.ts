@@ -12,6 +12,8 @@ import type { Readiness } from "./ensure.ts";
 import type { ActivationResult, IdleSessionsLease, ServerBuild, StagedRuntime, UpgradeRequest } from "./managed-types.ts";
 import { homedir } from "node:os";
 import { absolutePath, registeredRuntime, shellQuote } from "./runtime.ts";
+import { ACTIVE_RUNTIME_FILE, readActiveRuntime } from "./artifact.ts";
+export { readActiveRuntime };
 
 export type ActivationPhase = "staged" | "prepared" | "stopping" | "starting" | "adopted" | "ready" | "recovery-required";
 export interface ActivationJournal extends UpgradeRequest {
@@ -72,7 +74,7 @@ export interface ActivateOptions extends UpgradeRequest {
 }
 
 const JOURNAL = "activation.json";
-const POINTER = "active-runtime.json";
+
 const LOCK = "activation-owner";
 const RESERVATIONS = "activation-reservations";
 const INSTALL_INTENT = "local-install.json";
@@ -195,14 +197,6 @@ function clearReservations(journal: ActivationJournal): void {
         && !(journal.rollbackPermit && reservation.rollbackToken === journal.rollbackPermit.token && reservation.operationId !== journal.operationId)) unlinkSync(path);
     } catch { /* observer already detached */ }
   }
-}
-
-export function readActiveRuntime(serverDir: string): StagedRuntime | undefined {
-  try {
-    const pointer = JSON.parse(readFileSync(join(serverDir, POINTER), "utf8"));
-    if (pointer.version !== 1 || pointer.serverDir !== realpathSync(serverDir) || !pointer.runtime?.build?.contentId) throw new Error("Invalid active runtime pointer");
-    return pointer.runtime;
-  } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 }
 
 function result(journal: ActivationJournal): ActivationResult {
@@ -805,7 +799,7 @@ async function finishReady(journal: ActivationJournal, readiness: Readiness, por
   if (owner.status !== "live" || readiness.hello.instanceId !== owner.owner.token) return recovery(journal, "Ready daemon ownership could not be verified");
   journal.candidateOwner = owner.owner;
   // Pointer only changes after a verified hello. Agent/auth/packages/session files are untouched.
-  atomicJson(join(journal.serverDir, POINTER), { version: 1, serverDir: journal.serverDir, agentDir: journal.agentDir, runtime: journal.runtime });
+  atomicJson(join(journal.serverDir, ACTIVE_RUNTIME_FILE), { version: 1, serverDir: journal.serverDir, agentDir: journal.agentDir, runtime: journal.runtime });
   await ports.ready?.(journal);
   journal.phase = "ready";
   journal.readiness = readiness;

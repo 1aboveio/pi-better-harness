@@ -4,7 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { createServerArtifact, decodeServerArtifact, ownPackageDir, readStagedRuntime } from "../src/startup/artifact.ts";
+import { createServerArtifact, createServerArchiveParts, decodeServerArtifact, ownPackageDir, readPackagedServerArchive, readStagedRuntime, serverArchiveVariant } from "../src/startup/artifact.ts";
 import { digest, stable } from "../scripts/private-runtime/format.ts";
 
 test("Pi supplies the extension's TypeBox while the private runtime installs its own", () => {
@@ -61,6 +61,21 @@ test("artifact identity tracks unpublished source and target, ignores formatting
   assert.notEqual(createServerArtifact(options).build.contentId, first.build.contentId);
   assert.equal(decodeServerArtifact(first).files.some((f) => f.path.includes("node_modules") || f.path.endsWith(".env") || f.path.endsWith("auth.json")), false);
 });
+test("packaged Node variants share source and bind the selected version into the build", t => {
+  const packageDir = fixture(t);
+  const platform = "linux-x64";
+  const { source, headers } = createServerArchiveParts([platform], packageDir, ["24.14.1", "22.22.2"]);
+  const files = new Map([["source.gz", source], ...headers.map(({ build, bytes }) => [`${serverArchiveVariant(platform, build.nodeVersion)}.build.gz`, bytes] as const)]);
+  const read = (path: string) => files.get(path.split("/").at(-1)!)!;
+  const node24 = createServerArtifact({ packageDir, platform });
+  const node22 = createServerArtifact({ packageDir, platform, nodeVersion: "22.22.2" });
+  assert.notEqual(node22.build.contentId, node24.build.contentId);
+  assert.equal(node22.build.sourceDigest, node24.build.sourceDigest);
+  assert.deepEqual(readPackagedServerArchive(packageDir, platform, read), node24.bytes);
+  assert.deepEqual(readPackagedServerArchive(packageDir, platform, read, "22.22.2"), node22.bytes);
+  assert.throws(() => createServerArtifact({ packageDir, platform, nodeVersion: "22.19.0" }), /unsupported platform/);
+});
+
 test("artifact rejects symlink source and corrupt compressed data", (t) => {
   const packageDir = fixture(t);
   const artifact = createServerArtifact({ platform: "linux-x64", packageDir });

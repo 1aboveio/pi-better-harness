@@ -218,7 +218,7 @@ export async function resolveTarget(options: TargetOptions): Promise<Target> {
       remoteDir = absolutePath(remoteDir ?? probe.runtime?.defaultServerDir ?? posix.join(agentDir, "server"), "--remote-dir");
       progress("server");
       upgradeProgress("artifact");
-      const artifact = createServerArtifact({ platform: probe.platform });
+      const artifact = createServerArtifact({ platform: probe.platform, nodeVersion: process.env.PI_SERVER_NODE_VERSION });
       desiredBuild = artifact.build;
       const staged = await stageRuntime({
         // stageRuntime checks cancellation before work, then uses this same port for scratch cleanup.

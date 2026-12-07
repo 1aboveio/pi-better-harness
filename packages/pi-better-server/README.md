@@ -314,8 +314,12 @@ dependency lock. Supported remote targets are Linux and macOS on x64 and arm64.
 
 The server runs from an immutable release under
 `~/.pi-better-server/managed/releases/<build-id>`, outside `node_modules`. Each
-release contains private Node **24.14.1** and SDK **1.7.0** dependencies installed
-on the target. Node checksums and locked dependency integrity are verified. If
+release contains private Node **24.14.1** or **22.22.2** and SDK **1.7.0** dependencies
+installed on the target. Set `PI_SERVER_NODE_VERSION=22.22.2` when installing
+or connecting remotely to select Node 22. The local installer keeps an active
+supported version when available, otherwise prefers a cached distribution before
+downloading the default Node 24.14.1. It keeps verified downloads for later builds.
+Node checksums and locked dependency integrity are verified. If
 target downloads fail, the client downloads and uploads verified archives instead.
 Automatic server setup targets Pi 1.7.0. Clients on another Pi minor version, including 1.2 and 1.4, can select a matching server through `PI_SERVER_COMMAND`.
 Concurrent connectors share the same release only after integrity validation.

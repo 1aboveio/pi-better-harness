@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { closeSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { checkWindowsContents, checkWindowsFile } from "./windows-directory.ts";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
@@ -9,10 +9,11 @@ import { connectRuntimeSocket as connect, windowsSystemRoot } from "./windows-na
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { RuntimeCacheUnavailable, stageLocalRuntime } from "../startup/stage-local.ts";
+import { RuntimeCacheUnavailable, selectLocalNodeVersion, stageLocalRuntime } from "../startup/stage-local.ts";
 import { inspectDaemonOwner } from "../daemon-owner.ts";
-import { decodeServerArtifact, readPackagedServerArchive } from "../startup/artifact.ts";
-import type { RuntimePlatform, ServerArtifact } from "../startup/managed-types.ts";
+import { decodeServerArtifact, readActiveRuntime, readPackagedServerArchive, serverArchiveVariant } from "../startup/artifact.ts";
+import { PINNED_NODE_VERSION, SUPPORTED_NODE_VERSIONS } from "../../scripts/private-runtime/format.ts";
+import type { RuntimePlatform, ServerArtifact, ServerBuild } from "../startup/managed-types.ts";
 import { managedNodeLaunch } from "./node-options.ts";
 import { runtimeRoot } from "./root.ts";
 import { socketPathFor } from "./socket.ts";
@@ -135,7 +136,8 @@ export async function ensureRuntimeInBackground({ agentDir, serverDir = process.
 }
 
 /** One bounded LF-JSON exchange; importing this module never loads the Pi SDK. */
-export async function runtimeStatus(socketPath: string, agentDir: string, artifact: Pick<ServerArtifact, "build">, timeoutMs = 2000): Promise<any> {
+export async function runtimeStatus(socketPath: string, agentDir: string, artifact: Pick<ServerArtifact, "build">, timeoutMs = 2000,
+  alternateBuild?: (version: string) => ServerBuild | undefined): Promise<any> {
   return new Promise((resolve, reject) => {
     const socket = connect(socketPath);
     const timer = setTimeout(() => { socket.destroy(); reject(new Error(`runtime-unhealthy: no response at ${socketPath}; inspect the live owner`)); }, timeoutMs);
@@ -155,8 +157,9 @@ export async function runtimeStatus(socketPath: string, agentDir: string, artifa
           if (!reply.success) throw new Error(reply.error ?? "runtime-unavailable");
           const data = reply.data;
           if (!greeted) {
+            const expected = data?.nodeVersion === artifact.build.nodeVersion ? artifact.build : alternateBuild?.(data?.nodeVersion);
             if (reply.id !== "hello" || data?.protocolVersion !== 1 || data.agentDir !== agentDir
-              || data.build?.contentId !== artifact.build.contentId || data.nodeVersion !== artifact.build.nodeVersion
+              || !expected || data.build?.contentId !== expected.contentId || data.nodeVersion !== expected.nodeVersion
               || !data.capabilities?.includes("runtime-status-v1") || !data.instanceId) throw new Error("capability-mismatch: root, pinned build, Node or runtime capability differs; update the installed packages together");
             greeted = true;
             socket.write(JSON.stringify({ id: "status", type: "runtime_get_status" }) + "\n");
@@ -176,13 +179,26 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) throw new Error("Runtime timeout must be from 1 to 120000 ms");
   const platform = supportedPlatform();
   const directory = fileURLToPath(new URL("../../artifacts/", import.meta.url));
-  let artifact: ServerArtifact;
-  try {
-    const manifest = JSON.parse(readFileSync(join(directory, `${platform}.json`), "utf8"));
+  const root = runtimeRoot(options.agentDir, options.serverDir ?? join(options.agentDir, "server"));
+  const manifestPath = (version: string) => join(directory, `${serverArchiveVariant(platform, version)}.json`);
+  const versions = SUPPORTED_NODE_VERSIONS.filter(version => version === PINNED_NODE_VERSION || existsSync(manifestPath(version)));
+  const readArtifact = (version: string): ServerArtifact => {
+    const manifest = JSON.parse(readFileSync(manifestPath(version), "utf8"));
     const serverDir = dirname(createRequire(import.meta.url).resolve("pi-better-server/package.json"));
-    artifact = { ...manifest, bytes: readPackagedServerArchive(serverDir, platform) };
+    const artifact = { ...manifest, bytes: readPackagedServerArchive(serverDir, platform, readFileSync, version) };
     decodeServerArtifact(artifact);
-    if (artifact.build.platform !== platform) throw new Error(`Artifact targets ${artifact.build.platform}, expected ${platform}`);
+    if (artifact.build.platform !== platform || artifact.build.nodeVersion !== version) throw new Error(`Artifact targets ${artifact.build.platform} with Node ${artifact.build.nodeVersion}, expected ${platform} with Node ${version}`);
+    return artifact;
+  };
+  let artifact: ServerArtifact;
+  let active: ReturnType<typeof readActiveRuntime>;
+  try {
+    active = readActiveRuntime(root.serverDir);
+    const activeVersion = active?.build.nodeVersion;
+    // Reconnect to the committed variant even when selection inputs have since changed.
+    const version = activeVersion && versions.some(candidate => candidate === activeVersion)
+      ? activeVersion : selectLocalNodeVersion(platform, versions, { agentDir: root.agentDir, installRoot: options.installRoot });
+    artifact = readArtifact(version);
   } catch (error) {
     const message = `runtime-unavailable: invalid managed runtime installation for ${platform}. Reinstall the task package and its pinned pi-better-server dependency together. ${String(error)}`;
     if (["ENOENT", "MODULE_NOT_FOUND"].includes((error as NodeJS.ErrnoException).code ?? "")) {
@@ -190,9 +206,10 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
     }
     throw new Error(message, { cause: error });
   }
-  const root = runtimeRoot(options.agentDir, options.serverDir ?? join(options.agentDir, "server"));
   const socketPath = socketPathFor(root.serverDir);
-  const query = () => runtimeStatus(socketPath, root.agentDir, artifact, Math.min(timeoutMs, 2000));
+  const alternateBuild = active || process.env.PI_SERVER_NODE_VERSION ? undefined : (version: string) =>
+    versions.some(candidate => candidate === version) ? readArtifact(version).build : undefined;
+  const query = () => runtimeStatus(socketPath, root.agentDir, artifact, Math.min(timeoutMs, 2000), alternateBuild);
   try { return await query(); }
   catch (error) {
     if (!["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;

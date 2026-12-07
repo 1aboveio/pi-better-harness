@@ -3,6 +3,7 @@ import { isAbsolute, posix, win32 } from "node:path";
 import type { RuntimePlatform, ServerBuild, StagedRuntime } from "../../src/startup/managed-types.ts";
 
 export const PINNED_NODE_VERSION = "24.14.1";
+export const SUPPORTED_NODE_VERSIONS = [PINNED_NODE_VERSION, "22.22.2"] as const;
 // Artifact targets include distributions whose managed installer is still in development.
 // Archive hashes come from nodejs.org/dist/v24.14.1/SHASUMS256.txt. Executable hashes
 // identify the node binary extracted from each verified archive.
@@ -29,14 +30,28 @@ export const NODE_DISTRIBUTIONS = {
   },
 };
 
-export function nodeDistribution(platform: RuntimePlatform) {
+// Verified against nodejs.org/dist/v22.22.2/SHASUMS256.txt, then hashed each extracted binary.
+const NODE_22_DISTRIBUTIONS = {
+  "darwin-arm64": { archiveSha256: "db4b275b83736df67533529a18cc55de2549a8329ace6c7bcc68f8d22d3c9000", executableSha256: "5c899797c4eb8f1db5563eea56538342ddb3e9276ee1b04a5a1f0f1023d2b011" },
+  "darwin-x64": { archiveSha256: "12a6abb9c2902cf48a21120da13f87fde1ed1b71a13330712949e8db818708ba", executableSha256: "c2e43022d8903698377cc7ae8bb71db2d227990d089cad2237f60a0f60756ff8" },
+  "linux-arm64": { archiveSha256: "b2f3a96f31486bfc365192ad65ced14833ad2a3c2e1bcefec4846902f264fa28", executableSha256: "3159f9115ab4be7d318b7c28e946837a4dceb7f2b3c43232aa2f2e3852550b90" },
+  "linux-x64": { archiveSha256: "978978a635eef872fa68beae09f0aad0bbbae6757e444da80b570964a97e62a3", executableSha256: "81925c0995b5c1427b5d538e6a90ca2fdc4daffb786b09af749beaf7369d4e90" },
+  "win32-x64": { archiveSha256: "7c93e9d92bf68c07182b471aa187e35ee6cd08ef0f24ab060dfff605fcc1c57c", executableSha256: "ae1a50511be58e987483fdbc12125407443926d2d394669ade2352776e920dd3" },
+} satisfies typeof NODE_DISTRIBUTIONS;
+
+const distributions = { [PINNED_NODE_VERSION]: NODE_DISTRIBUTIONS, "22.22.2": NODE_22_DISTRIBUTIONS };
+
+export function nodeDistribution(platform: RuntimePlatform, version: string = PINNED_NODE_VERSION) {
+  if (!Object.hasOwn(distributions, version) || !Object.hasOwn(NODE_DISTRIBUTIONS, platform)) {
+    throw new Error(`Unsupported managed Node ${version} for ${platform}`);
+  }
   const windows = platform === "win32-x64";
-  const directory = `node-v${PINNED_NODE_VERSION}-${windows ? "win-x64" : platform}`;
+  const directory = `node-v${version}-${windows ? "win-x64" : platform}`;
   const filename = directory + (windows ? ".zip" : ".tar.gz");
   return {
-    ...NODE_DISTRIBUTIONS[platform],
+    ...distributions[version as keyof typeof distributions][platform],
     directory,
-    url: `https://nodejs.org/dist/v${PINNED_NODE_VERSION}/${filename}`,
+    url: `https://nodejs.org/dist/v${version}/${filename}`,
     executable: `${directory}/${windows ? "node.exe" : "bin/node"}`,
     nodePath: windows ? "node/node.exe" : "node/bin/node",
     npmPath: windows ? "node/node_modules/npm/bin/npm-cli.js" : "node/lib/node_modules/npm/bin/npm-cli.js",
@@ -50,7 +65,8 @@ export function stable(value: any): string {
   return JSON.stringify(value);
 }
 export function validateBuild(value: any): ServerBuild {
-  if (!value || value.format !== 1 || !Object.hasOwn(NODE_DISTRIBUTIONS, value.platform) || value.nodeVersion !== PINNED_NODE_VERSION
+  if (!value || value.format !== 1 || !Object.hasOwn(NODE_DISTRIBUTIONS, value.platform)
+    || typeof value.nodeVersion !== "string" || !Object.hasOwn(distributions, value.nodeVersion)
     || !/^\d+\.\d+\.\d+$/.test(value.piSdkVersion) || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(value.serverVersion)
     || !Number.isSafeInteger(value.protocolVersion) || value.protocolVersion < 1
     || (value.backgroundResultRecovery !== undefined && value.backgroundResultRecovery !== 1)
@@ -103,7 +119,7 @@ export function validateStaged(value: any): StagedRuntime {
   }
   if (value.root !== paths.join(value.installRoot, "releases", value.build.contentId)
     || value.root.toLowerCase().split(paths.sep).includes("node_modules")
-    || value.node !== paths.join(value.root, nodeDistribution(value.build.platform).nodePath)
+    || value.node !== paths.join(value.root, nodeDistribution(value.build.platform, value.build.nodeVersion).nodePath)
     || value.entrypoint !== paths.join(value.root, "src/cli.ts") || value.manifestPath !== paths.join(value.root, "runtime.json")) throw new Error("Staging: runtime path identity mismatch");
   return value;
 }

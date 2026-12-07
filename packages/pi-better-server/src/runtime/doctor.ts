@@ -253,7 +253,7 @@ export async function collectDoctorReport(options: Options, operations: Operatio
         const staged = readStagedRuntime(manifest, readJson);
         const decoded = decodeServerArchive(bytes);
         if (staged.build.contentId !== build.contentId || decoded.build.contentId !== build.contentId) throw new Error("Release identity differs");
-        const distribution = nodeDistribution(build.platform);
+        const distribution = nodeDistribution(build.platform, build.nodeVersion);
         const node = join(releasePath, distribution.nodePath);
         if (windows) checkWindowsFile(node);
         if (!checkDirectory(dirname(node), false) || digest(readBytes(node, 128 * mib)) !== distribution.executableSha256) throw new Error("Node integrity differs");
