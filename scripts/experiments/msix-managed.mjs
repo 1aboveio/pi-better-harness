@@ -233,8 +233,9 @@ async function run(root, install, packageFullName, alias, testCase, anchor, sid,
     const daemonProcess = windowsProcessEvidence(os, daemon.owner.pid, daemon.owner.start, true);
     for (const process of [launcher, guardianProcess, daemonProcess]) assert.equal(process.packageFullName, packageFullName);
     const images = [node, code[koffi].path, ...["kernel32.dll", "advapi32.dll", "ntdll.dll"].map(name => join(process.env.SystemRoot, "System32", name))];
+    const imagePath = path => path.replace(/^\\\\\?\\(?=[a-z]:\\)/i, "").toLowerCase();
     for (const expected of images) {
-      assert.ok(daemonProcess.images.some(path => path.toLowerCase() === expected.toLowerCase()), `Missing ${expected} in PID ${daemonProcess.pid} images: ${daemonProcess.images.join(", ")}`);
+      assert.ok(daemonProcess.images.some(path => imagePath(path) === imagePath(expected)), `Missing ${expected} in PID ${daemonProcess.pid} images: ${daemonProcess.images.join(", ")}`);
     }
     assert.match(tail(logs + ".launcher.log"), new RegExp(`Guardian PID ${guardianProcess.pid}, package `));
     const observedLoads = readFileSync(logs + ".loads.log", "utf8").trim().split(/\r?\n/).map(JSON.parse)
