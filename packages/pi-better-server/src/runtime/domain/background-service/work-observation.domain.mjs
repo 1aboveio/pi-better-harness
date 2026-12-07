@@ -136,7 +136,8 @@ function observationClient(pi, scope) {
                         notify();
                 });
                 try {
-                    verifyRuntimeOwner(startup?.managed.status === "available" ? startup.managed.owner : undefined, registration.serverDir, (await client.ready).instanceId);
+                    const hello = await client.ready;
+                    verifyRuntimeOwner(startup?.managed.status === "available" ? startup.managed.owner : undefined, registration.serverDir, hello.instanceId, hello.build?.contentId);
                     checkOpen();
                     await client.subscribe(scope);
                     checkOpen();

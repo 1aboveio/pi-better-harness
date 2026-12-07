@@ -422,6 +422,41 @@ for (const publicationRace of [false, true]) {
   });
 }
 
+for (const legacy of [false, true]) test(`local install replaces a ${legacy ? "legacy" : "current"} daemon during a pending dialog`, { timeout: 45000, skip: legacy && process.platform === "win32" }, async t => {
+  const env = fixture(t);
+  const before = staged(env, "installed-dialog-before"), after = staged(env, "installed-dialog-after");
+  if (legacy) {
+    const handshake = join(before.root, "src", "handshake.ts");
+    writeFileSync(handshake, readFileSync(handshake, "utf8").replace('"installed-replacement-v1"', '"legacy-test-daemon"'));
+  }
+  const old = await connected(t, env, (await activate(env, before, "initial")).readiness);
+  assert.equal(old.server?.capabilities?.includes("installed-replacement-v1"), !legacy);
+  const sessionId = await session(old, env);
+  const observation = await import('../../pi-better-subagents/work-observation.ts');
+  const originalOwner = { agentDir: env.agentDir, serverDir: env.serverDir, instanceId: old.server!.instanceId! };
+  writeFileSync(join(env.agentDir, 'server-registration-v1.json'), JSON.stringify({ version: 1, ...originalOwner }));
+  observation.configureWorkObservation(env.agentDir, { cwd: env.cwd, sessionId }, () => {}, originalOwner);
+  t.after(() => observation.stopWorkObservation());
+  const scope = { cwd: env.cwd, sessionId, limit: 1 };
+  assert.equal((await observation.observedList(scope)).instanceId, originalOwner.instanceId);
+  const prompt = old.call({ type: "prompt", sessionId, message: "ask upgrade answer" }).catch(() => undefined);
+  await waitFor("pending dialog", async () => (await old.call({ type: "get_state", sessionId })).data.needsInput[0]);
+  // A previous installer exited before it scheduled the prepared build.
+  const prepared = readActivationJournal(env.serverDir)!;
+  writeFileSync(join(env.serverDir, "activation.json"), JSON.stringify({ version: 1, phase: "prepared", emptyNamespace: false,
+    agentDir: env.agentDir, serverDir: env.serverDir, reservationVersion: 2,
+    operationId: "previous-install", desiredBuild: after.build, runtime: after,
+    previousBuild: before.build, previousRuntime: before, previousOwner: prepared.candidateOwner }));
+  const result = await run(env, after, [...activationArgs(after, env.agentDir, env.serverDir, "replace-dialog"), "--installed"]).result;
+  assert.equal(result.status, "ready", JSON.stringify(result));
+  const ready = await successor(t, env, after);
+  assert.notEqual(ready.client.server?.instanceId, old.server?.instanceId);
+  assert.equal((await observation.observedList(scope)).instanceId, ready.client.server!.instanceId);
+  const listed = await ready.client.call({ type: "list_sessions" });
+  assert.ok(listed.data.sessions.some((item: { sessionId: string }) => item.sessionId === sessionId));
+  await prompt;
+});
+
 test("a terminal lost task defers activation until its queued cleanup is verified", { timeout: 45000 }, async t => {
   const env = fixture(t);
   const before = staged(env, "cleanup-before"), after = staged(env, "cleanup-after");

@@ -1,9 +1,31 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { foregroundProfile } from "./runtime-profile.ts";
+import { foregroundProfile, verifyRuntimeOwner } from "./runtime-profile.ts";
+
+test("a dormant client follows recorded replacements and rejects unrelated or stale sockets", t => {
+    const root = mkdtempSync(join(tmpdir(), "runtime-handoffs-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const owner = { agentDir: root, serverDir: root, instanceId: randomUUID() };
+    const middle = randomUUID(), latest = randomUUID(), build = { contentId: 'latest-build' };
+    writeFileSync(join(root, 'activation.json'), JSON.stringify({ version: 1, phase: 'ready', agentDir: root, serverDir: root,
+        previousOwner: { token: middle }, candidateOwner: { token: latest }, desiredBuild: build, runtime: { build } }));
+    assert.throws(() => verifyRuntimeOwner(owner, root, latest, build.contentId), /owner changed/);
+    mkdirSync(join(root, 'owner-handoffs'));
+    writeFileSync(join(root, 'owner-handoffs', owner.instanceId), JSON.stringify({ agentDir: root, serverDir: root, previous: owner.instanceId, successor: middle }));
+    const dormant = { ...owner };
+    assert.throws(() => verifyRuntimeOwner(owner, root, latest, 'wrong-build'), /owner changed/);
+    verifyRuntimeOwner(owner, root, latest, build.contentId);
+    assert.throws(() => verifyRuntimeOwner(owner, root, owner.instanceId, build.contentId), /owner changed/);
+    writeFileSync(join(root, 'owner-handoffs', middle), JSON.stringify({ agentDir: root, serverDir: root, previous: middle, successor: latest }));
+    writeFileSync(join(root, 'activation.json'), JSON.stringify({ version: 1, phase: 'prepared', agentDir: root, serverDir: root,
+        previousOwner: { token: latest }, previousBuild: build, desiredBuild: { contentId: 'next-build' } }));
+    assert.throws(() => verifyRuntimeOwner(dormant, root, latest, 'next-build'), /owner changed/);
+    verifyRuntimeOwner(dormant, root, latest, build.contentId);
+});
 
 const unavailableClient = new URL("data:text/javascript," + encodeURIComponent(`
     export async function ensureRuntimeInBackground() {

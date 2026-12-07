@@ -62,7 +62,7 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
     signal?.addEventListener('abort', abort, { once: true });
     try {
         const hello = await client.ready;
-        verifyRuntimeOwner(frozenOwner ?? existingOwner, registration.serverDir, hello.instanceId);
+        verifyRuntimeOwner(frozenOwner ?? existingOwner, registration.serverDir, hello.instanceId, hello.build?.contentId);
         const policy = currentForegroundSandboxPolicy(pi);
         const branch = ctx.sessionManager.getBranch();
         const branchIds = branch.map(entry => entry.id).filter((value) => typeof value === 'string');

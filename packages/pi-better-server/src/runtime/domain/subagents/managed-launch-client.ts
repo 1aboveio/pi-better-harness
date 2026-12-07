@@ -53,7 +53,7 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
     try {
         signal?.throwIfAborted();
         const hello = await client.ready;
-        verifyRuntimeOwner(expected, registration.serverDir, hello.instanceId);
+        verifyRuntimeOwner(expected, registration.serverDir, hello.instanceId, hello.build?.contentId);
         const catalogAuthority = await waitForCatalogSetup(catalogHostAuthority(root, ctx.cwd, socketPathFor(registration.serverDir)), signal);
         signal?.throwIfAborted();
         const owner = ownerBindingFromContext(ctx);

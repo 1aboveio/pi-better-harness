@@ -593,6 +593,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               || journal.previousOwner?.token !== instanceId || journal.phase !== "prepared") throw new Error("Upgrade request does not match this daemon's activation journal");
             if (!compatibleUpgrade(build, runtime.build)) throw new Error("Unsafe SDK downgrade or incompatible protocol");
             if (pendingUpgrade && pendingUpgrade.operationId !== command.operationId) throw new Error("activation-conflict: another upgrade is pending");
+            if (typeof command.installReservation === "string") {
+              setUpgradeFence(instanceId!);
+              try {
+                commitActivationStop(journal, command.installReservation, () => { draining = true; upgradeCommitted = true; });
+              } finally { if (!upgradeCommitted) setUpgradeFence(null); }
+              setImmediate(() => { void daemon.stop().catch(error => log(`installed replacement shutdown failed: ${String(error)}`)); });
+              for (const item of registry.list()) {
+                const hosted = item.live && registry.get(item.sessionId);
+                if (hosted) hosted.publishRuntimeEvent({ type: "runtime_upgrade", phase: "restarting", operationId: command.operationId, buildId: runtime.build.contentId });
+              }
+              return reply({ data: { status: "restarting", operationId: command.operationId } });
+            }
             pendingUpgrade = { runtime, operationId: command.operationId, serverDir, agentDir: command.agentDir as string };
             setImmediate(() => { void daemon.sweepIdle().catch(error => log(`upgrade maintenance failed: ${String(error)}`)); });
             return reply({ data: { status: "deferred", operationId: command.operationId, reason: "Waiting for accepted runtime work and idle sessions" } });

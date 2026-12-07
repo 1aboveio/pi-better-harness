@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { DaemonClient } from "../client.ts";
-import { claimDaemonOwner, inspectDaemonOwner, ownerIsAlive, validateDaemonOwnerIdentity, type DaemonOwnerIdentity } from "../daemon-owner.ts";
+import { claimDaemonOwner, inspectDaemonOwner, ownerIsAlive, ownerIdentityVerified, validateDaemonOwnerIdentity, type DaemonOwnerIdentity } from "../daemon-owner.ts";
 import { socketPathFor } from "../runtime/socket.ts";
 import type { Readiness } from "./ensure.ts";
 import type { ActivationResult, IdleSessionsLease, ServerBuild, StagedRuntime, UpgradeRequest } from "./managed-types.ts";
@@ -57,7 +57,7 @@ export type ActivationProbe =
 /** Process and transport boundaries. No session execution implementation lives here. */
 export interface ActivationPorts {
   probe(serverDir: string): Promise<ActivationProbe>;
-  schedule(request: UpgradeRequest, hello: Readiness["hello"]): Promise<void | "retry">;
+  schedule(request: UpgradeRequest, hello: Readiness["hello"], installReservation?: string): Promise<void | "retry">;
   launch(request: UpgradeRequest, options?: { adopt: boolean; rollbackPermitToken?: string }): Promise<{ exited(): boolean }>;
   pause(): Promise<void>;
   ready?(journal: ActivationJournal): Promise<void>;
@@ -307,7 +307,8 @@ export async function activateStagedRuntime(options: ActivateOptions): Promise<A
         } else if (journal.phase === "ready") {
           const probe = await defaultActivationPorts.probe(serverDir);
           if (matches(probe, journal) && installSlotFree()) { unreserve(); return result(journal); }
-        } else if (journal.phase === "recovery-required" || journal.reason) {
+        } else if (journal.phase === "recovery-required" || (journal.reason && !(installReservation
+          && journal.phase === "prepared" && currentInstall(request, installReservation) && worker.exitCode === null && worker.signalCode === null))) {
           if (journal.rollbackPermit !== undefined) unreserve();
           return result(journal);
         }
@@ -353,7 +354,22 @@ export async function probeActivationDaemon(serverDir: string): Promise<Activati
 
 export const defaultActivationPorts: ActivationPorts = {
   probe: probeActivationDaemon,
-  async schedule(request, hello) {
+  async schedule(request, hello, installReservation) {
+    if (installReservation && !hello.capabilities?.includes("installed-replacement-v1") && process.platform !== "win32") {
+      const journal = readActivationJournal(request.serverDir);
+      const owner = inspectDaemonOwner(request.serverDir);
+      if (!journal || journal.phase !== "prepared" || journal.operationId !== request.operationId
+        || journal.desiredBuild.contentId !== request.runtime.build.contentId || owner.status !== "live"
+        || !sameOwner(owner.owner, journal.previousOwner) || owner.owner.token !== hello.instanceId
+        || !ownerIdentityVerified(owner.owner) || !validInstall(request, installReservation)) return "retry";
+      // Older POSIX daemons already implement graceful shutdown and durable runner recovery.
+      process.kill(owner.owner.pid, "SIGTERM");
+      // The owner has been asked to stop. Losing the last observer now must not cancel startup.
+      journal.phase = "stopping";
+      delete journal.reason;
+      save(journal);
+      return;
+    }
     const legacy = !hello.capabilities?.includes("idle-upgrade-admission-v1");
     // An older daemon fences all new work for as long as it sees a v1 reservation.
     // Keep installer intent separate from the brief offer it can commit.
@@ -370,7 +386,8 @@ export const defaultActivationPorts: ActivationPorts = {
     try {
       if (client.server?.instanceId !== hello.instanceId) return "retry";
       if (legacy) atomicJson(offer, { legacyOffer: true, buildId: request.runtime.build.contentId });
-      await client.call({ type: "runtime_upgrade", ...request });
+      const reply = await client.call({ type: "runtime_upgrade", ...request, installReservation });
+      if (!reply.success) throw new Error(reply.error ?? "Runtime refused the upgrade");
       if (legacy) {
         const deadline = Date.now() + 2_000;
         while (Date.now() < deadline) {
@@ -557,6 +574,14 @@ export async function runActivationWorker(request: UpgradeRequest, ports: Activa
     save(journal);
     let scheduled = false;
     while (!committed(journal.phase)) {
+      if (!scheduled && installReservation && !currentInstall(request, installReservation)) {
+        const outcome = superseded();
+        if (!hasActivationReservations(journal)) {
+          journal.cancelledBeforeStop = true;
+          defer(journal, cancelledReason);
+        }
+        return outcome;
+      }
       if (!hasActivationReservations(journal)) {
         journal.cancelledBeforeStop = true;
         journal.reason = cancelledReason;
@@ -595,7 +620,7 @@ export async function runActivationWorker(request: UpgradeRequest, ports: Activa
         }
         // Once prepared, the daemon owns the stop transition. Re-publishing our
         // snapshot could overwrite its stopping commitment while this probe ran.
-        if (!scheduled) scheduled = await ports.schedule(journal, probe.readiness.hello) !== "retry";
+        if (!scheduled) scheduled = await ports.schedule(journal, probe.readiness.hello, installReservation) !== "retry";
         await ports.pause();
         journal = readActivationJournal(serverDir)!;
         continue;
@@ -784,6 +809,13 @@ async function finishReady(journal: ActivationJournal, readiness: Readiness, por
   journal.phase = "ready";
   journal.readiness = readiness;
   delete journal.reason;
+  if (journal.previousOwner && journal.previousOwner.token !== owner.owner.token) {
+    // A foreground client may sleep through multiple upgrades before its next tool call.
+    const directory = join(journal.serverDir, "owner-handoffs");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    atomicJson(join(directory, journal.previousOwner.token), { agentDir: journal.agentDir, serverDir: journal.serverDir,
+      previous: journal.previousOwner.token, successor: owner.owner.token });
+  }
   clearReservations(journal);
   save(journal);
   return result(journal);
@@ -824,19 +856,31 @@ export function adoptActivation(serverDir: string, operationId: string, build: S
   save(journal);
 }
 
+function validInstall(request: UpgradeRequest, reservation: string): boolean {
+  if (!/^[0-9a-f]{64}$/.test(reservation)) return false;
+  try {
+    const receipt = JSON.parse(readFileSync(join(request.serverDir, RESERVATIONS, reservation), "utf8"));
+    // A retry can join an older journal for the same target. Its reservation belongs to the new caller.
+    return typeof receipt.operationId === "string" && (receipt.targetBuildId ?? receipt.buildId) === request.runtime.build.contentId
+      && currentInstall({ ...request, operationId: receipt.operationId }, reservation);
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+}
+
 /** No await is allowed between the final lease check, stop fence, and draining commitment. */
-export function commitActivationStop(request: UpgradeRequest, lease: IdleSessionsLease, drain: () => void): void {
+export function commitActivationStop(request: UpgradeRequest, lease: IdleSessionsLease | string, drain: () => void): void {
   const journal = readActivationJournal(request.serverDir);
   const owner = inspectDaemonOwner(request.serverDir);
   const coordinator = inspectDaemonOwner(request.serverDir, LOCK);
   if (!journal || journal.rollbackPermit !== undefined || journal.operationId !== request.operationId || journal.phase !== "prepared" || !hasActivationReservations(journal)
     || owner.status !== "live" || owner.owner.token !== journal.previousOwner?.token
     || coordinator.status !== "live" || coordinator.owner.token !== journal.coordinator?.token) throw new Error("Activation reservation, coordinator or daemon ownership changed");
-  lease.assertIdle();
+  if (typeof lease === "string") {
+    if (!validInstall(request, lease)) throw new Error("Local install was superseded");
+  } else lease.assertIdle();
   // This durable intent precedes irreversible admission fencing. Recovery waits for owner release.
   journal.phase = "stopping";
   delete journal.reason;
   save(journal);
-  lease.commitStop();
+  if (typeof lease !== "string") lease.commitStop();
   drain();
 }
