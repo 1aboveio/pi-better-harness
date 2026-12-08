@@ -950,10 +950,10 @@ jobs:
         with:
           node-version: 24
       - name: Accept checkout recovery under macOS Seatbelt
-        if: matrix.suite == 'launch-1'
+        if: matrix.suite == 'launch-2'
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/isolated-workspace.test.mjs
       - name: Accept tool loading and use permissions in a real SDK worker
-        if: matrix.suite == 'launch-2'
+        if: ${{ !cancelled() && steps.host-node24.outcome == 'success' && matrix.suite == 'launch-2' }}
         run: >-
           node --import tsx --import ./scripts/isolate-registry.mjs --test
           --test-name-pattern='sandbox tool loading and use permissions'
