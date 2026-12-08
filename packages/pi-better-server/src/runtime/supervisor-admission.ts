@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { handoffScenario } from "./supervisor-scenarios.ts";
 
-export type ReviewScenario = "stall-diagnosis" | "scope-review" | "commitment-followup";
+export type ReviewScenario = "stall-diagnosis" | "scope-review" | "commitment-followup" | typeof handoffScenario;
 type SupervisorSettings = { revision: string; scenarios: readonly unknown[]; sessionIds?: ReadonlySet<string> };
 export function readSupervisorSettings(agentDir: string): SupervisorSettings | undefined {
   try {
@@ -38,7 +39,7 @@ export class SupervisorAdmission {
   }
   request(owner: Owner, command: Record<string, unknown>) {
     const scenario = command.scenario;
-    if (scenario !== "stall-diagnosis" && scenario !== "scope-review" && scenario !== "commitment-followup") throw new Error("Unsupported Supervisor scenario");
+    if (scenario !== "stall-diagnosis" && scenario !== "scope-review" && scenario !== "commitment-followup" && scenario !== handoffScenario) throw new Error("Unsupported Supervisor scenario");
     const lease = this.lease;
     const settings = this.settings();
     const revision = ownerRevision(settings, scenario, owner.sessionId);

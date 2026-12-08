@@ -23,6 +23,8 @@ export type SupervisorObservation = {
     evidence: string;
     timing: string;
     gate: SupervisorGate;
+    verificationPath?: string;
+    progress?: { entryId: string; at: number };
 };
 
 function event(row: Record<string, unknown>) {
@@ -122,9 +124,23 @@ export class SupervisorEvents {
         });
     }
 
+    recordProgress(row: SupervisorEvent, deliveryId: string, receiptEntryId: string, progress: NonNullable<SupervisorObservation["progress"]>) {
+        this.alive();
+        return this.ctx.transaction(() => {
+            const current = this.get(row, row.id);
+            if (current?.trigger !== "blocker-handoff" || !current.reviewId || current.progress) return current;
+            const delivery = new SupervisorReviews(this.ctx, this.alive).getById(current.reviewId)?.delivery;
+            if (!delivery?.receipt || delivery.deliveryId !== deliveryId || delivery.receipt.entryId !== receiptEntryId ||
+                progress.entryId === receiptEntryId || progress.at < delivery.receipt.deliveredAt) return current;
+            run(this.ctx, `UPDATE supervisor_events SET observation_json = json_set(observation_json, '$.progress', json(?)) WHERE seq = ?`,
+                JSON.stringify(progress), row.sequence);
+            return this.get(row, row.id);
+        });
+    }
+
     private source(row: SupervisorEvent) {
         const owner: SupervisorReviewOwner = { kind: "parent-session", workspace: row.workspace, sessionId: row.sessionId, branchId: row.branch };
-        return { owner, scenario: "stall-diagnosis", subject: row.id, outcomeRevision: row.outcome,
+        return { owner, scenario: row.trigger === "blocker-handoff" ? "unverified-handoff" : "stall-diagnosis", subject: row.id, outcomeRevision: row.outcome,
             evidence: { revision: row.evidenceRevision, capturedAt: row.at, summary: row.evidence, links: [] },
             reason: row.trigger === "repeated-read" ? "Repeated-read stall" : `${row.trigger.charAt(0).toUpperCase()}${row.trigger.slice(1).replaceAll("-", " ")}` };
     }

@@ -35,6 +35,7 @@ import { createDeliveryProgressControl, createDeliveryReviewVerifier, readOwnerB
 import { deliveryDriftEvent, deliveryDriftSessionFile } from "./runtime/delivery-drift-intake.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview } from "./runtime/supervisor-recipient.ts";
 import { supervisorEventRuntime } from "./runtime/supervisor-events.ts";
+import { isEventScenario } from "./runtime/supervisor-scenarios.ts";
 import { answerSupervisorDecision, pendingSupervisorDecisions } from "./runtime/supervisor-decisions.ts";
 import { createSupervisorRecovery } from "./runtime/supervisor-recovery.ts";
 
@@ -222,7 +223,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       allowed: review => !upgradeFenced && !registry.ownership.blockedReason(review.owner.sessionId),
     });
     const currentReview: CurrentSupervisorReview = review =>
-      review.scenario === "stall-diagnosis" ? events.current(review) : deliveryReview(review);
+      isEventScenario(review.scenario) ? events.current(review) : deliveryReview(review);
     const reviews = controlStore.store.supervisorReviews();
     const allowed = (id: string) => !upgradeFenced && !registry.ownership.blockedReason(id);
     const readSupervisorBranch = async (owner: { workspace: string; sessionId: string }, path: string) => {
