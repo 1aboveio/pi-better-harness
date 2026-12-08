@@ -210,18 +210,9 @@ async function successiveUpgrade(a, b, session, coordinatorPath) {
 
 async function navigator(coordinatorPath) {
   const label = "navigator-owned-task";
-  const origin = foreground("navigator-origin");
-  const started = await origin.tool("bg_task_spawn", { name: label, shell: false, callback: false, timeout_seconds: 75,
-    argv: [process.execPath, "-e", "console.log(String.fromCharCode(78,65,86,45,76,79,71));setInterval(()=>{},1000);"] });
-  assert.equal(started.isError, false, JSON.stringify(started));
-  const id = started.result.details.id;
-  const session = (await origin.rpc("get_state")).sessionFile;
-  await close(origin);
+  const release = join(root, "release-navigator-task"), ready = join(root, "navigator-command.pid");
   const socket = `pi-embedded-${randomUUID().slice(0, 8)}`;
-  const tmux = (...args) => execFileSync("tmux", ["-L", socket, ...args], { encoding: "utf8", cwd, env });
-  const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
-  const command = ["env", "-i", ...Object.entries(env).map(([key, value]) => `${key}=${value}`), "TERM=xterm-256color",
-    pi, "--provider", "fake", "--model", "fake-1", "-e", model, "--session", session].map(quote).join(" ");
+  const tmux = (...args) => execFileSync("tmux", ["-f", "/dev/null", "-L", socket, ...args], { encoding: "utf8", cwd, env });
   const key = name => tmux("send-keys", "-t", "proof", name);
   const pane = () => tmux("capture-pane", "-p", "-t", "proof");
   const screen = (label, matches) => until(`Navigator ${label}; see ${root}/navigator-screen.log`, () => {
@@ -231,8 +222,21 @@ async function navigator(coordinatorPath) {
     writeFileSync(join(root, `navigator-${label}.log`), text);
     return text;
   });
+  let terminal = false;
   try {
-    tmux("new-session", "-d", "-s", "proof", "-x", "130", "-y", "55", "-c", cwd, command);
+    const origin = foreground("navigator-origin");
+    const started = await origin.tool("bg_task_spawn", { name: label, shell: false, callback: false, timeout_seconds: 75,
+      argv: [process.execPath, "-e", "const fs=require('node:fs');console.log(String.fromCharCode(78,65,86,45,76,79,71));fs.writeFileSync(process.argv[2],String(process.pid));const timer=setInterval(()=>{if(fs.existsSync(process.argv[1]))clearInterval(timer)},25);", release, ready] });
+    assert.equal(started.isError, false, JSON.stringify(started));
+    const id = started.result.details.id;
+    await until("Navigator command did not start", () => existsSync(ready));
+    const session = (await origin.rpc("get_state")).sessionFile;
+    await close(origin);
+    const command = ["env", "-i", ...Object.entries(env).map(([key, value]) => `${key}=${value}`), "TERM=xterm-256color",
+      pi, "--offline", "--provider", "fake", "--model", "fake-1", "-e", model, "--session", session];
+    terminal = true;
+    tmux("new-session", "-d", "-s", "proof", "-x", "130", "-y", "55", "-c", cwd, ...command,
+      ";", "set-option", "-w", "-t", "proof", "remain-on-exit", "on");
     await screen("ready", text => /Navigator|fake-1/.test(text));
     await screen("list", text => text.split("\n").some(line => line.includes(label) && /process running/.test(line)));
     const detail = () => { key("Left"); key("Enter"); };
@@ -257,8 +261,19 @@ async function navigator(coordinatorPath) {
       await until("Navigator did not terminalize the owned operation", () => checked.prepare("SELECT terminal_outcome FROM operations WHERE task_id=?").get(id).terminal_outcome === "cancelled");
     } finally { checked.close(); }
     return { id, liveLog: "NAV-LOG", heldWriteRefused: true, terminal: "cancelled" };
+  } catch (error) {
+    if (terminal) {
+      try {
+        report.navigatorTerminal = tmux("display-message", "-p", "-t", "proof", "pid=#{pane_pid} dead=#{pane_dead} status=#{pane_dead_status} command=#{pane_current_command}").trim();
+      } catch (probeError) { report.navigatorTerminal = String(probeError); }
+    }
+    throw error;
   } finally {
-    try { tmux("kill-server"); } catch { /* The private terminal may already have exited. */ }
+    // This command belongs to the fixture even if the terminal failed to start.
+    writeFileSync(release, "release");
+    if (terminal) {
+      try { tmux("kill-server"); } catch { /* The private terminal may already have exited. */ }
+    }
   }
 }
 

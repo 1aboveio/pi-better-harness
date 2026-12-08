@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export function fixtureProcesses(root, foregroundPids = []) {
@@ -19,18 +19,36 @@ export function fixtureProcesses(root, foregroundPids = []) {
 }
 
 export function inspectEmbedded(root, foregroundPids, taskPids, report, worker) {
-  const processes = fixtureProcesses(root, foregroundPids);
-  report.processes = processes;
+  const observed = fixtureProcesses(root, foregroundPids);
+  report.processes = observed;
   const expected = [...foregroundPids, ...taskPids];
   if (worker) {
     const subagents = dirname(worker.extension);
-    const workerRuntime = processes.find(row => row.pid === worker.parent);
+    const workerRuntime = observed.find(row => row.pid === worker.parent);
     assert.ok(workerRuntime?.args.includes(`${join(subagents, "child-runtime.mjs")} --runtime-generation-lease `));
-    const supervisor = processes.find(row => row.pid === workerRuntime.parent);
+    const supervisor = observed.find(row => row.pid === workerRuntime.parent);
     assert.ok(supervisor?.args.includes(`${join(subagents, "direct-worker.mjs")} --runtime-generation-lease `));
     assert.equal(supervisor.parent, foregroundPids[0]);
     expected.push(worker.pid, workerRuntime.pid, supervisor.pid);
   }
+  // Linux can expose a synchronous task start-time lookup between ps and lsof.
+  // Only recognize that exact leaf command from a foreground we started.
+  const lookups = observed.filter(row => {
+    if (process.platform !== "linux" || !foregroundPids.includes(row.parent) || observed.some(child => child.parent === row.pid)) return false;
+    const match = /^(?:\/usr\/bin\/|\/bin\/)?ps -o lstart= -p ([1-9]\d*)$/.exec(row.args);
+    if (!match || !taskPids.includes(Number(match[1])) || expected.includes(row.pid)) return false;
+    const proc = `/proc/${row.pid}`;
+    try { return realpathSync(`${proc}/exe`) === realpathSync("/usr/bin/ps"); }
+    catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      try {
+        const stat = readFileSync(`${proc}/stat`, "utf8");
+        return stat[stat.lastIndexOf(")") + 2] === "Z";
+      } catch (statError) { if (statError.code === "ENOENT") return true; throw statError; }
+    }
+  });
+  report.processIdentityLookups = lookups;
+  const processes = observed.filter(row => !lookups.includes(row));
   assert.deepEqual(processes.map(row => row.pid).sort(), expected.sort(),
     `Expected only the Pi foregrounds and admitted task processes: ${JSON.stringify(processes)}`);
 
