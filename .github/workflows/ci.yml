@@ -847,6 +847,35 @@ jobs:
       - name: Synchronize Server test dependencies
         run: npm run pretest -w packages/pi-better-server
 
+      - name: Qualify installed Pi generation updates and rollback
+        if: matrix.shard == 1
+        id: installed-generations
+        run: |
+          set -euo pipefail
+          npm_cache=$(npm config get cache)
+          node_dir=$(dirname "$PI_TEST_PRIVATE_RUNTIME_NODE")
+          export PATH="$node_dir:$PATH"
+          evidence="$RUNNER_TEMP/installed-generations"
+          mkdir -p "$evidence"
+          if ! npm_config_cache="$npm_cache" node packages/pi-better-server/test/support/run-installed-generation-update.mjs "$evidence" > "$evidence/run.log" 2>&1; then
+            tail -n 60 "$evidence/run.log"
+            exit 1
+          fi
+          tail -n 12 "$evidence/run.log"
+
+      - name: Upload installed generation evidence
+        if: ${{ !cancelled() && matrix.shard == 1 && steps.installed-generations.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: installed-runtime-generations
+          path: |
+            ${{ runner.temp }}/installed-generations/run.log
+            ${{ runner.temp }}/installed-generations/wave0-update-*/installed-entry.json
+            ${{ runner.temp }}/installed-generations/wave0-update-*/artifacts.json
+            ${{ runner.temp }}/installed-generations/wave0-update-*/registry-requests.json
+            ${{ runner.temp }}/installed-generations/wave0-update-*/*.log
+          if-no-files-found: error
+
       - name: Server test shard
         working-directory: packages/pi-better-server
         env:
@@ -962,15 +991,21 @@ jobs:
         id: host-node24
         with:
           node-version: 24
-      - name: Accept checkout recovery under macOS Seatbelt
-        if: matrix.suite == 'launch-1'
-        run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/isolated-workspace.test.mjs
-      - name: Accept tool loading and use permissions in a real SDK worker
+      - name: Accept checkout recovery and SDK tool permissions under macOS Seatbelt
         if: matrix.suite == 'launch-2'
-        run: >-
-          node --import tsx --import ./scripts/isolate-registry.mjs --test
-          --test-name-pattern='sandbox tool loading and use permissions'
-          packages/pi-better-subagents/tests/continuation.test.mjs
+        run: |
+          # Both suites own their fixture directories and run in separate processes.
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            packages/pi-better-subagents/tests/isolated-workspace.test.mjs &
+          checkout=$!
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            --test-name-pattern='sandbox tool loading and use permissions' \
+            packages/pi-better-subagents/tests/continuation.test.mjs &
+          permissions=$!
+          status=0
+          wait "$checkout" || status=$?
+          wait "$permissions" || status=$?
+          exit "$status"
       - name: Prove completed-subagent continuation in a real SDK worker
         if: matrix.suite == 'continuation'
         run: |
@@ -1050,16 +1085,22 @@ jobs:
           name: sandbox-golden-macos
           path: ${{ runner.temp }}/sandbox-golden-macos
           if-no-files-found: error
-      # One step for the three package suites: same commands, same order, fewer
-      # npm wrappers to keep in sync.
       - name: Run sandbox package confinement suites
         run: |
           set -euo pipefail
           npm test -w packages/sandbox-core
           npm test -w packages/task-sandbox
           npm run sync:task-sandbox
-          node --import tsx --test packages/pi-better-subagents/tests/task_runtime.test.mjs
-          npm test -w packages/pi-better-sandbox
+          # Complete generated-file writes before either consumer starts.
+          npm run pretest -w packages/pi-better-sandbox
+          node --import tsx --test packages/pi-better-subagents/tests/task_runtime.test.mjs &
+          task_runtime=$!
+          npm --ignore-scripts test -w packages/pi-better-sandbox &
+          sandbox_extension=$!
+          status=0
+          wait "$task_runtime" || status=$?
+          wait "$sandbox_extension" || status=$?
+          exit "$status"
       - name: Run local background-task confinement checks
         run: npm run test:sandbox -w packages/pi-better-background-tasks
       # Keep running the harness checks if a package check fails, as the

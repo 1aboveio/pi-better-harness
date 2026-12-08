@@ -21,6 +21,7 @@ const scenario = "delivery-drift";
 
 export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: RuntimeOwner, events?: {
   verify(ctx: ExtensionContext, id: string): boolean;
+  settingsChanged?(ctx: ExtensionContext): void;
   requested(ctx: ExtensionContext, events: SupervisorEvent[]): Promise<void>;
 }) {
   let ctx: ExtensionContext | undefined;
@@ -39,7 +40,11 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   const waiting = new Set<(value?: Attachment) => void>();
   let eventWake = false;
   let readingEvents = false;
-  const available = () => !!(scenarioRevision(scenario) || scenarioRevision("commitment-followup") || events && scenarioRevision("stall-diagnosis"));
+  const available = () => {
+    const sessionId = ctx?.sessionManager.getSessionId();
+    return !!sessionId && !!(scenarioRevision(scenario, sessionId) || scenarioRevision("commitment-followup", sessionId) ||
+      events && scenarioRevision("stall-diagnosis", sessionId));
+  };
 
   async function eventRequest(action: string, fields: Record<string, unknown>) {
     if (!ctx || !available()) throw new Error("Supervisor observation coverage unavailable");
@@ -57,13 +62,14 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   }
 
   async function readRequests(active: ExtensionContext, attachment: Attachment) {
-    if (!events || !scenarioRevision("stall-diagnosis")) return;
+    const sessionId = active.sessionManager.getSessionId();
+    if (!events || !scenarioRevision("stall-diagnosis", sessionId)) return;
     readingEvents = true;
     eventWake = false;
     const current = () => ctx === active && connection === attachment;
     try {
       let after = 0;
-      while (current() && scenarioRevision("stall-diagnosis")) {
+      while (current() && scenarioRevision("stall-diagnosis", sessionId)) {
         if (!active.isIdle()) { eventWake = true; break; }
         const page = await eventRequest("event-requests", { after }) as { events: SupervisorEvent[] };
         if (!current() || !page.events.length) break;
@@ -90,8 +96,8 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       scheduled = false;
       const active = ctx;
       if (!active) return;
-      if (!available()) { connection?.client.close(); return; }
-      if (!connection && (active.isIdle() || events && scenarioRevision("stall-diagnosis"))) void attach(active);
+      if (!available()) { opening?.abort(); connection?.client.close(); return; }
+      if (!connection && (active.isIdle() || events && scenarioRevision("stall-diagnosis", active.sessionManager.getSessionId()))) void attach(active);
       else if (connection && active.isIdle()) {
         if (eventWake && !readingEvents) void readRequests(active, connection);
         if (full || wakes.size) void drain(active, connection);
@@ -201,14 +207,14 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     const process = async ({ scenario, delivery, eventId }: Dispatch & { eventId?: string }) => {
       const { id: reviewId, deliveryId, owner, outcomeRevision, approvedText, attempts } = delivery;
       if (!owner.branchId || !current()) return;
-      const revision = scenarioRevision(scenario);
+      const revision = scenarioRevision(scenario, owner.sessionId);
       const generation = boundaryGeneration;
       const binding = { reviewId, deliveryId };
       const stallFresh = () => scenario !== "stall-diagnosis" || !!eventId && events?.verify(active, eventId) === true;
       let claimId: string | undefined;
       const result = await reconcileSupervisorDelivery(pi, {
         currentContext: current,
-        allowsNoTurnAppend: () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario) === revision &&
+        allowsNoTurnAppend: () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario, owner.sessionId) === revision &&
           stallFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId),
         async claimPending() {
           if (!idle()) return false;
@@ -284,7 +290,12 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   const start = (active: ExtensionContext) => {
     ctx = active;
     stopSettingsWatch?.();
-    stopSettingsWatch = observeNames(getAgentDir(), ["settings.json", "server-registration-v1.json"], runtimeChanged);
+    const stopSettings = observeNames(getAgentDir(), ["settings.json"], () => {
+      if (ctx === active) events?.settingsChanged?.(active);
+      runtimeChanged();
+    });
+    const stopRegistration = observeNames(getAgentDir(), ["server-registration-v1.json"], runtimeChanged);
+    stopSettingsWatch = () => { stopSettings?.(); stopRegistration?.(); };
     boundary();
   };
   pi.on("session_start", (_event, active) => start(active));

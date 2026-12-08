@@ -9,7 +9,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { installSupervisor } from "../extensions/supervisor/index.ts";
 import { ENTRY as REVIEW_ENTRY } from "../extensions/supervisor/evidence.ts";
 import { updateHarnessSetting } from "../extensions/shared-harness-settings.ts";
-import { setSupervisorEnabled } from "../extensions/settings/supervisor.ts";
+import { setSupervisorEnabled, setSupervisorScope } from "../extensions/settings/supervisor.ts";
 import { OUTCOME_ENTRY } from "../extensions/task-context/outcome-state.ts";
 import { EXTENSION_NAME } from "../extensions/task-context/types.ts";
 
@@ -82,7 +82,7 @@ test("scope-only review steers the owner once against the current plan and suppr
   assert.equal(f.messages.length, 1);
 });
 
-for (const change of ["Supervisor mode toggles off and on", "the active Outcome changes"]) {
+for (const change of ["Supervisor mode toggles off and on", "the active Outcome changes", "the session is removed from the selection"]) {
   test(`a pending scope review discards its answer when ${change}`, { timeout: 5000 }, async t => {
     const finishing = Promise.withResolvers();
     const finishReply = Promise.withResolvers();
@@ -104,6 +104,7 @@ for (const change of ["Supervisor mode toggles off and on", "the active Outcome 
       version: 1, outcome: { objective, status: "active" },
     });
 
+    if (change === "the session is removed from the selection") setSupervisorScope("selected", [f.sessionManager.getSessionId()]);
     f.fire("agent_end", {});
     await finishing.promise;
     assert.match(JSON.stringify(f.requests[0].messages), /Restore CI/);
@@ -111,6 +112,8 @@ for (const change of ["Supervisor mode toggles off and on", "the active Outcome 
     if (change === "Supervisor mode toggles off and on") {
       setSupervisorEnabled(false);
       setSupervisorEnabled(true);
+    } else if (change === "the session is removed from the selection") {
+      setSupervisorScope("selected", []);
     } else {
       setOutcome(freshObjective);
     }
@@ -119,7 +122,8 @@ for (const change of ["Supervisor mode toggles off and on", "the active Outcome 
     assert.equal(receipts().length, 0, "stale advice must not enter the review history");
     assert.equal(f.messages.length, 0, "stale advice must not steer the owner");
 
-    if (change === "Supervisor mode toggles off and on") setOutcome(freshObjective);
+    if (change === "the session is removed from the selection") setSupervisorScope("selected", [f.sessionManager.getSessionId()]);
+    if (change !== "the active Outcome changes") setOutcome(freshObjective);
     f.fire("agent_end", {});
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(f.requests.length, 2);
@@ -128,6 +132,21 @@ for (const change of ["Supervisor mode toggles off and on", "the active Outcome 
     assert.equal(f.messages.length, 1);
   });
 }
+
+test("only the currently selected session can consult Supervisor in a shared agent directory", async t => {
+  const selected = fixture(t, "scope-review", {}, JSON.stringify, 0);
+  const peer = sessionFixture(selected.ctx.cwd, SessionManager.inMemory(), {}, JSON.stringify, 0);
+  const consult = session => session.tools.get("supervisor_review").execute(
+    "consult", { scenario: "scope-review" }, undefined, undefined, session.ctx,
+  );
+  setSupervisorScope("selected", [selected.sessionManager.getSessionId()]);
+  assert.match((await consult(peer)).content[0].text, /disabled for this session/);
+  assert.equal(peer.requests.length, 0);
+  assert.match((await consult(selected)).content[0].text, /Inspect the original acceptance criterion/);
+  setSupervisorScope("selected", [peer.sessionManager.getSessionId()]);
+  assert.match((await consult(selected)).content[0].text, /disabled for this session/);
+  assert.match((await consult(peer)).content[0].text, /Inspect the original acceptance criterion/);
+});
 
 test("changing reads and external status checks stay quiet, and an unjournaled stall cannot steer", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 100_000 });

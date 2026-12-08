@@ -14,7 +14,7 @@ type Observation = {
     run: CiRun;
     policy?: Plan;
     inspection: { taskDir: string; status: string; terminal: boolean; stopRequestedAt?: number };
-    operation: { operationId: string; terminalRevision: number; owner: { workspace: string } };
+    operation: { operationId: string; terminalRevision: number; owner: { workspace: string; sessionId: string } };
 };
 export type RunStage = { status: string; steps: string[] };
 export type RecoveryDependencies = {
@@ -73,11 +73,11 @@ type Job = { controller: AbortController; done: Promise<void> };
 export class CiRecovery {
     private readonly jobs = new Map<string, Job>();
     private readonly fresh = new Map<string, { checkedAt: number; authorization: string; stage?: RunStage }>();
-    private readonly settingRevision: () => string | undefined;
+    private readonly settingRevision: (sessionId: string) => string | undefined;
     private readonly deps: RecoveryDependencies;
     private readonly writeAtomic: (path: string, value: string) => void;
     private readonly timeoutMs: number;
-    constructor(settingRevision: () => string | undefined, deps: RecoveryDependencies, writeAtomic: (path: string, value: string) => void, timeoutMs = diagnosisTimeoutMs) {
+    constructor(settingRevision: (sessionId: string) => string | undefined, deps: RecoveryDependencies, writeAtomic: (path: string, value: string) => void, timeoutMs = diagnosisTimeoutMs) {
         this.settingRevision = settingRevision;
         this.deps = deps;
         this.writeAtomic = writeAtomic;
@@ -117,7 +117,7 @@ export class CiRecovery {
         }
         if (this.jobs.size >= 4) return { status: 'checking' } as const;
         const controller = new AbortController();
-        const current = () => !controller.signal.aborted && this.settingRevision() === input.settingRevision;
+        const current = () => !controller.signal.aborted && this.settingRevision(operation.owner.sessionId) === input.settingRevision;
         const save = (decision: Decision) => this.save(evidence, { decision, settingRevision: input.settingRevision });
         const done = Promise.resolve().then(async () => {
             let stage: RunStage | null | undefined;

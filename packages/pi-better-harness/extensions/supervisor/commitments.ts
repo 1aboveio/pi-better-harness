@@ -45,7 +45,7 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
 ) => void) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let generation = 0;
-  const enabled = () => enabledScenarios().includes("commitment-followup");
+  const enabled = (ctx: ExtensionContext) => enabledScenarios(ctx.sessionManager.getSessionId()).includes("commitment-followup");
   function clear() { clearTimeout(timer); timer = undefined; }
   function reviewFailure(ctx: ExtensionContext, c: Commitment, retry: boolean) {
     const owner = generation;
@@ -60,7 +60,7 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
   }
   function schedule(ctx: ExtensionContext) {
     clear();
-    if (!enabled()) return;
+    if (!enabled(ctx)) return;
     const items = records(ctx.sessionManager.getBranch());
     let deadline = Infinity;
     for (const c of items.values()) {
@@ -69,7 +69,7 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
     }
     if (!Number.isFinite(deadline)) return;
     timer = setTimeout(() => {
-      if (!enabled()) return;
+      if (!enabled(ctx)) return;
       const now = Date.now();
       for (const c of records(ctx.sessionManager.getBranch()).values()) {
         const remind = c.status !== "verified" && c.reminder !== undefined && c.reminder <= now;
@@ -101,7 +101,7 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
     }),
     async execute(_id, p, _signal, _update, ctx) {
       const reply = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
-      if (!enabled()) return reply("Commitment follow-up is disabled.");
+      if (!enabled(ctx)) return reply("Commitment follow-up is disabled for this session.");
       const branch = ctx.sessionManager.getBranch();
       const outcome = outcomeId(branch);
       if (!outcome) return reply("No active Goal.");

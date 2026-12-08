@@ -36,7 +36,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
     const recoveryHistory = new Map<string, number>();
     const recoveryWindowMs = 10 * 60_000;
     const interruptedStatuses = ['failed', 'timed_out', 'lost'];
-    const settingRevision = () => draining() ? undefined : ci.ciObservationRevision({ agentDir: () => root });
+    const settingRevision = (sessionId: string) => draining() ? undefined : ci.ciObservationRevision(sessionId, { agentDir: () => root });
     const recovery = new CiRecovery(settingRevision, {
         async read(run, signal, evidence, policy) {
             if (!evidence.policy) return;
@@ -280,16 +280,10 @@ export async function createBackgroundTools(root: string, instance: string, drai
                 const ciEvidence = (id: string) => outcome && service.ciObservation(origin, id, outcome.id, record.branchIds);
                 const recoveryInput = outcome && { outcome, policy, projectTrusted: record.projectTrusted === true,
                     authorization: authority.backgroundDigest([policy ?? null, record.projectTrusted === true, outcome]) };
-                const invalidateRecovery = () => {
-                    for (const [token, item] of deliveries) if (item.notification.event?.customType === ci.supervisorRecoveryType) deliveries.delete(token);
-                    recovery.cancelPending();
-                };
                 if (record.tool === ci.supervisorConsultTool) {
                     const reply = (status: string, text: string) => ({ content: [{ type: 'text', text }], details: { status } });
-                    if (!settingRevision()) {
-                        invalidateRecovery();
-                        return reply('disabled', 'CI observation recovery is disabled or the daemon is draining. In the Web Console sidebar, open Supervisor Settings and check Supervisor mode and CI observation recovery.');
-                    }
+                    if (!settingRevision(record.owner.sessionId))
+                        return reply('disabled', 'CI observation recovery is disabled for this session or the daemon is draining. In the Web Console sidebar, open Supervisor Settings and check Supervisor mode and CI observation recovery.');
                     const evidence = typeof record.params?.id === 'string' && ciEvidence(record.params.id);
                     if (!evidence || !recoveryInput) return reply('outside-scope', 'No supported watcher belongs to this active Outcome and branch.');
                     assertAdmission();
@@ -390,8 +384,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                     const outgoing = [];
                     let retryAfterMs = Number.isFinite(nextReviewAt) ? Math.max(1, nextReviewAt - Date.now()) : undefined;
                     if (liveAlerts.size && deliveries.size >= 256) retryAfterMs = Math.min(retryAfterMs ?? 1000, 1000);
-                    const supervisorRevision = recoveryInput && settingRevision();
-                    if (recoveryInput && !supervisorRevision && recoveryCandidates.size) invalidateRecovery();
+                    const supervisorRevision = recoveryInput && settingRevision(record.owner.sessionId);
                     if (recoveryInput && supervisorRevision) {
                         const capture = (task: any) => {
                             if (task.durable && task.terminal && interruptedStatuses.includes(task.status) && ciEvidence(task.id)?.callback)
@@ -409,7 +402,8 @@ export async function createBackgroundTools(root: string, instance: string, drai
                                 void observe({ background: true, backgroundHistory: true, ...origin,
                                     endedAfter: Date.now() - recoveryWindowMs, statuses: interruptedStatuses, limit: 32 }).then(history => {
                                     if (!recoveryHistory.has(historyKey)) return;
-                                    if (history.status === 'ready') for (const { meta } of history.rows) capture(meta);
+                                    if (history.status === 'ready' && settingRevision(record.owner.sessionId) === supervisorRevision)
+                                        for (const { meta } of history.rows) capture(meta);
                                     recoveryHistory.set(historyKey, history.status === 'ready' ? Infinity : Date.now() + 3000);
                                 }).catch(() => { if (recoveryHistory.has(historyKey)) recoveryHistory.set(historyKey, Date.now() + 3000); });
                             }

@@ -2419,7 +2419,7 @@ function discoveredSkillsFromContext(ctx) {
         return [];
     }
 }
-function installSubagents(pi, managed) {
+function installSubagents(pi, managed, generationFd) {
     managementPort = managed;
     const hosted = !managed && isHostedRuntime(pi.events);
     const profile = managed || hosted ? undefined : foregroundProfile(PiCodingAgent.getAgentDir(), "subagents", {
@@ -3518,7 +3518,7 @@ function installSubagents(pi, managed) {
             }
             const currentCommand = taskRuntime ? { file: taskRuntime.file, fileArgs: [...taskRuntime.fileArgs, ...args] }
                 : managed ? managed.workerCommand(args)
-                    : childRuntimeCommand(selfDir(), args, PiCodingAgent.getPackageDir);
+                    : childRuntimeCommand(selfDir(), args, PiCodingAgent.getPackageDir, generationFd !== undefined);
             const cmd = continuationRuntime?.command(currentCommand) ?? currentCommand;
             const sandboxDir = taskRuntime ? requestedSandboxDir : undefined;
             // Reservations prevent competing admissions, but do not grandfather
@@ -3703,7 +3703,7 @@ function installSubagents(pi, managed) {
                 throw new Error("Subagent permissions changed during launch. Retry under the current profile.");
             }
             direct?.authorizeSpawn();
-            spawned = releaseChild(dispatchGuard, () => spawnDetached({ foregroundOwned: Boolean(direct), file: cmd.file, fileArgs: cmd.fileArgs, cwd, logPath: logPathFor(id),
+            spawned = releaseChild(dispatchGuard, () => spawnDetached({ foregroundOwned: Boolean(direct), generationFd, file: cmd.file, fileArgs: cmd.fileArgs, cwd, logPath: logPathFor(id),
                 env: {
                     [STEER_FILE_ENV]: steerPathFor(id),
                     [PREFLIGHT_ENV]: preflightPath,

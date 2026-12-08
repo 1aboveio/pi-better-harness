@@ -25,13 +25,11 @@ test("real SQLite runner obligations exclude terminal history, unread waits and 
   const supervisor = createLocalSupervisor({ directory });
   const model = new WorkReadModel(root, "runner-instance", { supervisorDirectory: directory,
     baseDir: join(root, "subagents"), durableDir: join(root, "archives") });
-  const executor = new WorkQueryExecutor(root, "runner-executor", { modelOptions: {
-    supervisorDirectory: directory, baseDir: join(root, "subagents"), durableDir: join(root, "archives"),
-  } });
+  let executor: WorkQueryExecutor | undefined;
   let taskId: string | undefined;
   t.after(async () => {
     if (taskId && !supervisor.snapshot(taskId)?.terminal) await supervisor.stop(taskId);
-    await executor.close(); await model.close(); store.close(); rmSync(root, { recursive: true, force: true });
+    await executor?.close(); await model.close(); store.close(); rmSync(root, { recursive: true, force: true });
   });
   const started = await supervisor.start({ token: "755-real-runner", kind: "process", cwd: root,
     argv: [process.execPath, "-e", "const fs=require('fs'); const t=setInterval(()=>{if(fs.existsSync('finish')){clearInterval(t)}},20)"] });
@@ -51,9 +49,13 @@ test("real SQLite runner obligations exclude terminal history, unread waits and 
   mkdirSync(corrupt.dir, { recursive: true }); writeFileSync(corrupt.launch, "{");
   await model.reconcile();
   assert.deepEqual(model.livenessReasons().map(reason => reason.id), [taskId]);
-  // Both observers use the same SQLite files. If the worker's initial
-  // checkpoint acquisition is contended, its repair timer retries it.
-  await waitFor("runner executor to finish rebuilding observation", () => executor.observation().status !== "rebuilding");
+  // Give both observers the same seeded inventory without racing their first
+  // checkpoint writes. This test checks runner obligations after startup.
+  const reader = new WorkQueryExecutor(root, "runner-executor", { modelOptions: {
+    supervisorDirectory: directory, baseDir: join(root, "subagents"), durableDir: join(root, "archives"),
+  } });
+  executor = reader;
+  await waitFor("runner executor to finish rebuilding observation", () => reader.observation().status !== "rebuilding");
   assert.deepEqual((await executor.livenessReasons()).map(reason => reason.id), [taskId], "worker executor preserves valid runner retention alongside corrupt records");
   const claim = supervisor.snapshot(taskId)!.claim!;
   assert.equal(processMatchesStart(claim.pid, "Thu Jan  1 00:00:00 1970"), false, "a live PID with a different start identity cannot retain the runtime");

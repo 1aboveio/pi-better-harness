@@ -19,7 +19,7 @@ function holdDiagnosis() {
     return { promise, resolve };
 }
 
-for (const trigger of ['poll', 'consult'] as const) test(`CI ${trigger} requires a fresh diagnosis after the Web Off/On cycle`, { timeout: 15_000 }, async t => {
+for (const trigger of ['poll', 'consult'] as const) test(`CI ${trigger} requires a fresh diagnosis after ${trigger === 'poll' ? 'live reselection' : 'the Web Off/On cycle'}`, { timeout: 15_000 }, async t => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'bg-ci-recovery-')));
     const env = { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PATH: process.env.PATH };
     process.env.PI_CODING_AGENT_DIR = root;
@@ -64,6 +64,7 @@ console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress',
         },
     };
     let recordedInput: Parameters<RecoveryDependencies['diagnose']>[0] | undefined;
+    let diagnosisSignal: AbortSignal | undefined;
     const first = holdDiagnosis();
     const second = holdDiagnosis();
     let diagnoses = 0;
@@ -86,6 +87,7 @@ console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress',
         async diagnose(input, signal) {
             diagnoses++;
             recordedInput = input;
+            diagnosisSignal = signal;
             const answer = await diagnoseCiRecovery(model as any, catalog.load({ cwd: root, userRoot: root, projectTrusted: true }), input, signal);
             await (diagnoses === 1 ? first : second).promise;
             return answer;
@@ -116,6 +118,9 @@ console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress',
     const { supervisorSettingsAction } = await import(webSettingsModule);
     const settings = (change: object) => supervisorSettingsAction(root, { action: 'supervisor_settings', ...change });
     const enable = (enabled: boolean) => settings({ op: 'enabled', enabled });
+    const select = (...sessionIds: string[]) => writeFileSync(join(root, 'settings.json'), JSON.stringify({ piBetterHarness: {
+        supervisorMode: { enabled: true, scenarios: ['ci-observation'], scope: 'selected', sessionIds, revision: randomUUID() },
+    } }));
     try {
         host = await create();
         const { details: { id } } = await request('bg_task_spawn', { shell: false, callback: trigger === 'poll', argv: ['gh', 'run', 'watch', '123', '--repo', 'example/project'] });
@@ -127,13 +132,26 @@ console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress',
         assert.equal((await request('supervisor_consult', { id })).details.status, 'disabled');
         assert.equal(diagnoses, 0);
         await settings({ op: 'scenario', id: 'ci-observation', selected: true });
+        if (trigger === 'poll') select(owner.sessionId);
         if (trigger === 'consult') assert.equal((await request('supervisor_consult', { id })).details.status, 'queued');
         await until(poll, () => diagnoses === 1);
         assert.deepEqual(recordedInput?.run, { repo: 'example/project', runId: '123', attempt: 1, outcomeId: 'outcome-1' });
-        assert.equal((await request('supervisor_consult', { id }, { owner: { ...owner, sessionId: 'other' } })).details.status, 'outside-scope');
+        const peer = { owner: { ...owner, sessionId: 'other' } };
+        const peerConsultation = await request('supervisor_consult', { id }, peer);
+        assert.equal(peerConsultation.details.status, trigger === 'poll' ? 'disabled' : 'outside-scope');
         assert.equal((await request('supervisor_consult', { id }, { branchIds: ['outcome-1', 'other-branch'] })).details.status, 'outside-scope');
-        await enable(false);
-        await enable(true);
+        if (trigger === 'poll') {
+            assert.match(peerConsultation.content[0].text, /disabled for this session/);
+            assert.equal(recoveryFrom(await request('__background_poll', {}, peer)), undefined);
+            assert.equal(diagnosisSignal?.aborted, false, 'the excluded peer leaves the selected owner’s diagnosis running');
+            select();
+            assert.equal(recoveryFrom(await poll()), undefined);
+            assert.equal((await request('supervisor_consult', { id })).details.status, 'disabled');
+            select(owner.sessionId);
+        } else {
+            await enable(false);
+            await enable(true);
+        }
         writeFileSync(stage, 'Test');
         first.resolve();
         if (trigger === 'consult') assert.equal((await request('supervisor_consult', { id })).details.status, 'queued');
@@ -185,7 +203,7 @@ test('diagnosis timeout stays terminal across repeated observations and host rep
     const evidence = {
         run: { repo: 'example/project', runId: '123', attempt: 1 },
         inspection: { taskDir: dir, status: 'lost', terminal: true },
-        operation: { operationId: 'operation', terminalRevision: 1, owner: { workspace: dir } },
+        operation: { operationId: 'operation', terminalRevision: 1, owner: { workspace: dir, sessionId: 'native' } },
     };
     let calls = 0;
     const deps: RecoveryDependencies = {
