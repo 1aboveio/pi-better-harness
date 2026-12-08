@@ -459,7 +459,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
   const fields = new Map();
   for (const [key, label, choices] of [["workspace", "Workspace"], ["sessionId", "Session"],
     ["trigger", "Trigger", [["", "All triggers"], ["healthy-wait", "Healthy wait"], ["repeated-read", "Repeated read"],
-      ["commit-change", "Commit change"], ["tool-outcome", "Tool outcome"], ["no-progress", "No progress"]]],
+      ["commit-change", "Commit change"], ["tool-outcome", "Tool outcome"], ["no-progress", "No progress"], ["blocker-handoff", "Blocker handoff"]]],
     ["result", "Gate result", [["", "All results"], ["skip", "Skip"], ["review", "Review"], ["suppressed", "Suppressed"], ["failure", "Failure"]]]]) {
     const field = element("label", label), input = element(choices ? "select" : "input");
     if (choices) input.append(...choices.map(([value, text]) => new Option(text, value)));
@@ -514,6 +514,8 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     appendRecord(details, "Human disposition", state(row.disposition, "No decision recorded"));
     if (row.delivery) appendRecord(details, "Delivery", { Status: row.delivery.status === "pending" ? "Confirmed · awaiting recipient receipt" : state(row.delivery.status), ID: row.delivery.id,
       ...(row.delivery.receipt && { "Recipient receipt": row.delivery.receipt }) });
+    if (row.trigger === "blocker-handoff" && row.delivery?.receipt) appendRecord(details, "Recovery", row.progress ?
+      { Status: "Verified next step", "Tool result entry": row.progress.entryId } : "Awaiting observed progress");
     appendRecord(details, "Record IDs", { Event: row.id, Decision: row.decisionId, ...(row.reviewId && { Review: row.reviewId }) }, true);
     const controls = element("div", undefined, "actions");
     const selection = {workspace:row.workspace, sessionId:row.sessionId, eventId:row.id};
@@ -534,7 +536,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
       }
     };
     if (row.reviewId) controls.append(link("Open steering review", reviewHref(row.reviewId)));
-    else if (!row.requested) controls.append(button("Request review", invoke("event-review", "Scoped review requested.")));
+    else if (!row.requested && row.trigger !== "blocker-handoff") controls.append(button("Request review", invoke("event-review", "Scoped review requested.")));
     if (row.missedId) controls.append(link("View missed-trigger report", reviewHref(row.missedId)));
     else controls.append(button("Report missed trigger", invoke("event-missed", "Missed trigger recorded.")));
     details.append(controls);

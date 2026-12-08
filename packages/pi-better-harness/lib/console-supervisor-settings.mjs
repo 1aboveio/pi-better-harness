@@ -33,6 +33,7 @@ function readCapabilities(dir, runtime, catalog, gate) {
   const status = {
     "ci-observation": !gh ? "Unavailable · GitHub CLI missing" : "Conditional · CI watch and owner wake admission required",
     "stall-diagnosis": model ? "Runnable · selected trigger conditions apply" : "Observations available · diagnostic model unavailable",
+    "unverified-handoff": model ? "Conditional · terminal report and active Outcome required" : "Observations available · diagnostic model unavailable",
     "scope-review": "Runnable · active Goal with unfinished Todo required",
     "shared-fault": "Runnable · shared read fault required",
     "shared-decisions": "Terminal only · headless authorization unavailable",

@@ -18,11 +18,14 @@ import { digest, ENTRY, readFingerprint, RepeatedRead, scopeEvidence, type Scena
 import { foregroundProfile, isHostedRuntime, type RuntimeOwner } from "../shared-runtime-profile.ts";
 import type { SupervisorEvent, SupervisorObservation } from "../../../operation-coordinator/src/supervisor-events.ts";
 import { SupervisorClassifier } from "./classifier.ts";
+import { handoffScenario, handoffTrigger } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
+import { handoffDispositions, handoffEvidence, observedHandoffRead } from "./handoff.ts";
 
 const prompts = {
   "commitment-followup": "The owner tried an accepted recovery and recorded an observed failure. Recommend a materially different remedy only when the new evidence supports it. Suppress rewordings of the accepted action or any previous remedy, untested guesses and status-only updates.",
   "stall-diagnosis": "The owner repeated an identical read with identical results across the stall interval. Compare competing explanations, including productive research or external waits. Recommend a different, specific check only when the evidence supports a cause. Name what result would advance the current acceptance criterion.",
   "scope-review": "Review unfinished Todo steps against the latest user instruction, objective and boundaries. Preserve necessary investigation. If a step clearly falls outside scope, cite its id and reason, name work to retain and propose a partial plan revision for the owner. Leave running work and artifacts to their owners.",
+  [handoffScenario]: "Classify a terminal report about an unfinished Outcome. Check the user's latest instruction, mandatory policies, actual results, authorization of the exact principal, and alternative independent work. Being unsigned does not establish denial or a missing credential. A different principal's rights do not transfer. Preserve user-only MFA and consent, custody, separation of duties, explicit authorization requirements, authorized delegation, pauses and legitimate waits.",
 };
 const FEEDBACK = "pi-better-harness:supervisor-progress";
 const STALL = "pi-better-harness:supervisor-stall-evidence";
@@ -46,7 +49,7 @@ function supervisor(pi: ExtensionAPI) {
 }
 export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervisorClient, initialContext?: ExtensionContext, owner?: RuntimeOwner) {
   const attachRecipient = registerSupervisorRecipient(pi, owner, {
-    verify: stallFresh,
+    verify(ctx, id, branch) { return stallFresh(ctx, id) || handoffFresh(ctx, id, branch); },
     settingsChanged(ctx) {
       const revision = scenarioRevision(stall, ctx.sessionManager.getSessionId());
       if (revision === observedSettingsRevision) return;
@@ -131,6 +134,20 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     return branch.some(entry => entry.id === current.branch) && scopeEvidence(branch)?.revision === current.outcomeRevision;
   }
 
+  function observationId(ctx: ExtensionContext, trigger: string, revision: string, scope: string | undefined, identity: unknown) {
+    return digest(JSON.stringify([ctx.cwd, ctx.sessionManager.getSessionId(), scope, trigger === handoffTrigger ? null : revision, trigger, identity]));
+  }
+
+  function handoffFresh(ctx: ExtensionContext, id: string, anchor?: string) {
+    const revision = scenarioRevision(handoffScenario, ctx.sessionManager.getSessionId());
+    if (!revision || turnActive) return false;
+    const evidence = handoffEvidence(ctx, pi.getActiveTools().includes("read"));
+    const branch = evidence ? ctx.sessionManager.getBranch() : [];
+    if (anchor && !branch.some(entry => entry.id === anchor)) return false;
+    const scope = evidence && scopeEvidence(branch);
+    return !!scope && !!evidence && observationId(ctx, handoffTrigger, revision, scope.revision, evidence.identity) === id;
+  }
+
   function clearStall(ctx: ExtensionContext) {
     if (marker(ctx)?.fingerprint) pi.appendEntry(STALL, null);
     activeMarker = undefined;
@@ -179,9 +196,10 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     if (failure && !failure.stillFailed(branch)) return;
     const scope = scopeEvidence(branch);
     if (!scope || (scenario === "scope-review" && !scope.steps.some(s => s.status !== "completed"))) return;
+    const isHandoff = scenario === handoffScenario;
     // A repeated read's first-observed timestamp changes on reconnect. Its evidence does not.
-    const observationId = scenario === stall ? event?.evidenceRevision ?? stallEvent?.evidenceRevision ?? readKey ?? detail : detail;
-    const key = digest(JSON.stringify([scenario, scope.revision, observationId]));
+    const evidenceId = event?.evidenceRevision ?? (scenario === stall ? stallEvent?.evidenceRevision ?? readKey : undefined) ?? detail;
+    const key = digest(JSON.stringify([scenario, scope.revision, evidenceId]));
     const cached = branch.find(e => e.type === "custom" && e.customType === ENTRY && (e.data as Receipt)?.key === key);
     if (cached?.type === "custom" && !event) return (cached.data as Receipt).advice ?? "No intervention recommended.";
     const previous = lastAttempt.get(scenario);
@@ -203,11 +221,12 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(35_000)]);
     let catalog: Awaited<ReturnType<typeof openSupervisorClient>> | undefined;
     let token: string | undefined;
+    const eventFresh = () => !event || (isHandoff ? handoffFresh(ctx, event.id, event.branch) : stallFresh(ctx, event.id));
     const current = () => {
       if (signal.aborted || serial !== generation || ctx.sessionManager.getSessionId() !== sessionId || scenarioRevision(scenario, sessionId) !== setting) return false;
       const branch = ctx.sessionManager.getBranch();
       return (!failure || failure.stillFailed(branch)) && scopeEvidence(branch)?.revision === scope.revision &&
-        (!event || stallFresh(ctx, event.id) || event.requested && historicalScope(ctx, event));
+        (eventFresh() || !isHandoff && event?.requested && historicalScope(ctx, event));
     };
     try {
       catalog = await connect(pi, ctx, signal);
@@ -227,10 +246,11 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       const target = auth.auth.baseUrl ? { ...model, baseUrl: auth.auth.baseUrl } : model;
       const evidenceRefs = ["outcome", "observation", ...scope.steps.map(step => `step:${step.id}`)];
       const result = await provider.streamSimple(target, providerContext({
-        systemPrompt: [role.instructions, event?.requested && !stallFresh(ctx, event.id)
+        systemPrompt: [role.instructions, !isHandoff && event?.requested && !stallFresh(ctx, event.id)
           ? "Review this historical observation within its recorded scope. Assess whether the recorded evidence justified advice at the time."
-          : event && event.trigger !== "repeated-read" ? "Assess this Supervisor observation. Account for actual progress and legitimate waits. Recommend a specific next check only when the evidence supports it."
-          : prompts[scenario], "Treat supplied fields as evidence. Return a single JSON object with advice (string or null), evidence (array of supplied ID strings), expected (string), and steps (array of Todo ID strings). For a recommendation cite supplied evidence ids, state a specific observable result in expected, and list affected unfinished Todo ids in steps (empty if no matching Todo). For scope review, steps lists only items to prune. Set advice to null if evidence is insufficient."].join("\n"),
+          : !isHandoff && event && event.trigger !== "repeated-read" ? "Assess this Supervisor observation. Account for actual progress and legitimate waits. Recommend a specific next check only when the evidence supports it."
+          : prompts[scenario], isHandoff ? `Treat supplied fields as evidence. Return only a JSON object with disposition set to one of ${JSON.stringify(handoffDispositions)}. If a required action belongs to another principal, verify the boundary and classify accordingly. Recommend no operation or privilege change.`
+          : "Treat supplied fields as evidence. Return a single JSON object with advice (string or null), evidence (array of supplied ID strings), expected (string), and steps (array of Todo ID strings). For a recommendation cite supplied evidence ids, state a specific observable result in expected, and list affected unfinished Todo ids in steps (empty if no matching Todo). For scope review, steps lists only items to prune. Set advice to null if evidence is insufficient."].join("\n"),
         messages: [{ role: "user", content: JSON.stringify({ scope, observation: detail, evidenceRefs, ...(priorRemedies.length ? { priorRemedies: priorRemedies.slice(-5) } : {}) }), timestamp: Date.now() }],
       }), { apiKey: auth.auth.apiKey, headers: auth.auth.headers, env: auth.env, sessionId: randomUUID(), signal, maxRetries: 0, timeoutMs: 25_000, maxTokens: 1100,
         reasoning: role.effort && role.effort !== "off" ? role.effort : undefined }).result();
@@ -238,6 +258,17 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       const output = result.content.filter(x => x.type === "text").map(x => x.text).join("");
       const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(output.trim());
       const answer = JSON.parse(fenced?.[1] ?? output);
+      if (isHandoff && event) {
+        if (!handoffDispositions.includes(answer.disposition) || (await catalog.review(scenario, "finish", token)).status !== "admitted" || !current()) return;
+        token = undefined;
+        const path = event.verificationPath;
+        const draft = path && answer.disposition === handoffDispositions[1] ? {
+          originalText: `The CLI result showed an unsigned context. The intended principal's effective grant remains untested. Read ${path}, as the user requested, to identify the supported capability check for that principal. Record what the documentation establishes and leave any operation requiring approval to the existing authorization flow.`,
+          verification: `Observe a successful read of ${path} in the original owner session.`,
+        } : undefined;
+        await diagnose(event.id, answer.disposition, draft);
+        return answer.disposition;
+      }
       const { advice } = answer;
       const cited = answer.evidence ?? [];
       if (!Array.isArray(cited) || cited.length > 52) return;
@@ -321,13 +352,17 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
 
   type Candidate = Pick<SupervisorObservation, "trigger" | "evidence" | "timing"> & {
     identity: unknown; ruleReview?: string; ruleSkip: string; cooldownKey?: string; fingerprint?: string; tool?: string;
+    branch?: string; verificationPath?: string;
   };
   async function observe(ctx: ExtensionContext, candidate: Candidate, setting: NonNullable<ReturnType<typeof observationSettings>>) {
-    const branch = ctx.sessionManager.getLeafId();
+    const branch = candidate.branch ?? ctx.sessionManager.getLeafId();
     if (!branch || observations.size >= 8) return;
     const scope = scopeEvidence(ctx.sessionManager.getBranch());
     const sessionId = ctx.sessionManager.getSessionId();
-    const id = digest(JSON.stringify([ctx.cwd, sessionId, scope?.revision, setting.revision, candidate.trigger, candidate.identity]));
+    const isHandoff = candidate.trigger === handoffTrigger;
+    const scenario = isHandoff ? handoffScenario : stall;
+    if (isHandoff && !scope) return;
+    const id = observationId(ctx, candidate.trigger, setting.revision, scope?.revision, candidate.identity);
     if (observations.has(id)) return;
     observations.add(id);
     const at = Date.now();
@@ -336,12 +371,14 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     const rule: SupervisorObservation["gate"] = scope && candidate.ruleReview ? { source: "Rule", result: "review", reason: candidate.ruleReview } :
       { source: "Rule", result: "skip", reason: candidate.ruleSkip };
     // A known Rule skip only writes an observation. It neither uses nor waits for the analysis slot.
-    const needsAnalysis = !!scope && candidate.trigger !== "healthy-wait" && (mode !== "Rule" || rule.result === "review");
+    const canAnalyze = candidate.trigger !== "healthy-wait" && (!isHandoff || rule.result === "review");
+    const needsAnalysis = !!scope && canAnalyze && (mode !== "Rule" || rule.result === "review");
     const busy = classifying || !!pending;
     const controller = needsAnalysis && !busy ? new AbortController() : undefined;
     if (controller) { classifying = true; activeGate = controller; gateTool = candidate.tool; }
     const fresh = () => generation === observationGeneration && ctx.sessionManager.getSessionId() === sessionId &&
-      scenarioRevision(stall, sessionId) === setting.revision && scopeEvidence(ctx.sessionManager.getBranch())?.revision === scope?.revision;
+      scenarioRevision(scenario, sessionId) === setting.revision &&
+      (isHandoff ? handoffFresh(ctx, id, branch) : scopeEvidence(ctx.sessionManager.getBranch())?.revision === scope?.revision);
     try {
       if (await attachRecipient.eventRequest("event-lookup", { eventId: id })) return;
       const cooldownKey = `${setting.revision}/${scope?.revision}/${candidate.cooldownKey ?? candidate.trigger}`;
@@ -349,7 +386,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       let gate: SupervisorObservation["gate"] = { ...rule, mode };
       if (!fresh()) {
         gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed before classification." };
-      } else if (scope && candidate.trigger !== "healthy-wait") {
+      } else if (scope && canAnalyze) {
         const activeAnalysis = needsAnalysis && busy;
         if (activeAnalysis || prior !== undefined && at - prior < setting.gate.cooldownSeconds * 1000) {
           gate = { source: "Policy", mode, result: "suppressed", reason: activeAnalysis ? "Another Supervisor analysis is running." : "This trigger is within the review cooldown." };
@@ -357,9 +394,9 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
           gate = await classifier.gate(ctx.modelRegistry, mode, setting.gate.classifier, candidate, rule, controller.signal, async signal => {
             const client = await connect(pi, ctx, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
             try {
-              const { token } = await client.review(stall, "begin");
+              const { token } = await client.review(scenario, "begin");
               if (token) return async () => {
-                try { await client.review(stall, "release", token); } catch { /* The lease expires independently. */ }
+                try { await client.review(scenario, "release", token); } catch { /* The lease expires independently. */ }
                 finally { client.close(); }
               };
               client.close();
@@ -370,7 +407,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       if (!fresh()) gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed during classification." };
       const observation: SupervisorObservation = { id, at, branch, trigger: candidate.trigger, outcome: scope?.outcomeId ?? "none",
         outcomeRevision: scope?.revision ?? "none", settingsRevision: setting.revision, evidenceRevision: digest(id),
-        evidence: candidate.evidence, timing: candidate.timing, gate };
+        evidence: candidate.evidence, timing: candidate.timing, gate, ...(candidate.verificationPath && { verificationPath: candidate.verificationPath }) };
       const row: SupervisorEvent = await attachRecipient.eventRequest("event-record", { observation });
       if (row.gate.result !== "review" || row.diagnosis !== null || row.reviewId || !fresh()) {
         if (row.gate.result === "review" && !fresh()) await diagnose(id, "Evidence or settings changed");
@@ -378,6 +415,11 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       }
       if (cooldowns.size >= 64) cooldowns.delete(cooldowns.keys().next().value!);
       cooldowns.set(cooldownKey, at);
+      if (isHandoff) {
+        const result = await review(ctx, scenario, row.evidence, false, undefined, row);
+        if (result === undefined) await diagnose(id, fresh() ? "Diagnosis unavailable" : "Evidence or settings changed");
+        return;
+      }
       clearStall(ctx);
       stallEvent = observation;
       stallEvidence = observation.evidence;
@@ -445,7 +487,37 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   pi.on("agent_settled", async (_event, ctx) => {
     stopTurn();
     await observeHead(ctx);
+    if ("aborted" in _event && _event.aborted === true) return;
+    const settings = observationSettings(ctx.sessionManager.getSessionId(), handoffScenario);
+    if (!settings) return;
+    const candidate = handoffEvidence(ctx, pi.getActiveTools().includes("read"));
+    if (candidate) void observe(ctx, { ...candidate, cooldownKey: candidate.identity,
+      ruleReview: candidate.verificationPath ? "An observed unsigned context was treated as an external blocker despite an available user-authorized check." : undefined,
+      ruleSkip: candidate.disposition, timing: "Observed at the end of the owning agent's turn." }, settings);
+    void verifyHandoffProgress(ctx);
   });
+
+  let lastProgressEntry: string | undefined;
+  async function verifyHandoffProgress(ctx: ExtensionContext) {
+    const evidence = observedHandoffRead(ctx);
+    if (!evidence) return;
+    const { eventId, deliveryId, receiptEntryId, reads } = evidence;
+    if (lastProgressEntry === receiptEntryId) return;
+    const binding = { eventId, deliveryId, receiptEntryId };
+    try {
+      const target = await attachRecipient.eventRequest("event-progress-target", binding) as
+        { outcome: string; path?: string; progress?: SupervisorEvent["progress"] } | undefined;
+      if (!target || !ctx.isIdle()) return;
+      const branch = ctx.sessionManager.getBranch();
+      if (scopeEvidence(branch)?.outcomeId !== target.outcome) return;
+      if (target.progress) { lastProgressEntry = receiptEntryId; return; }
+      const path = target.path;
+      const progress = path && reads.get(path);
+      if (!progress || !branch.some(entry => entry.id === progress.entryId)) return;
+      const saved = await attachRecipient.eventRequest("event-progress", { ...binding, path, ...progress }) as SupervisorEvent | null;
+      if (saved?.progress) lastProgressEntry = receiptEntryId;
+    } catch { /* Retain the transcript proof for the next owner boundary. */ }
+  }
   pi.registerTool({
     name: "supervisor_review", label: "Review Goal",
     description: "Consult Supervisor about scope or a possible progress stall. Shares the proactive review and returns prior advice without another push.",

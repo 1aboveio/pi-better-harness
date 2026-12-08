@@ -23,6 +23,8 @@ export type SupervisorObservation = {
     evidence: string;
     timing: string;
     gate: SupervisorGate;
+    verificationPath?: string;
+    progress?: { entryId: string; at: number };
 };
 
 function event(row: Record<string, unknown>) {
@@ -38,6 +40,14 @@ function event(row: Record<string, unknown>) {
     };
 }
 export type SupervisorEvent = ReturnType<typeof event>;
+
+function approvedReadPath(draft: string | null, approved: string, proposed: string) {
+    if (draft === approved) return proposed;
+    // An edit can be verified only when it specifies one unambiguous local Markdown read.
+    const action = /^read[ \t]+(`?)([a-z0-9][\w./-]{0,156}\.md)\1(?:[ \t]+only)?\.?$/i.exec(approved.trim());
+    const path = action?.[2];
+    if (path && path.split("/").every(part => part && part !== "." && part !== "..")) return path;
+}
 
 export class SupervisorEvents {
     private readonly ctx: StoreContext;
@@ -122,9 +132,36 @@ export class SupervisorEvents {
         });
     }
 
+    private progressDelivery(row: SupervisorEvent | undefined, deliveryId: string, receiptEntryId: string) {
+        if (row?.trigger !== "blocker-handoff" || !row.reviewId || !row.verificationPath) return;
+        const review = new SupervisorReviews(this.ctx, this.alive).getById(row.reviewId);
+        if (!review) return;
+        const delivery = review.delivery;
+        if (!delivery?.receipt || delivery.deliveryId !== deliveryId || delivery.receipt.entryId !== receiptEntryId) return;
+        const path = approvedReadPath(review.originalText, delivery.approvedText, row.verificationPath);
+        if (path) return { path, deliveredAt: delivery.receipt.deliveredAt };
+    }
+
+    progressTarget(row: SupervisorEvent, deliveryId: string, receiptEntryId: string) {
+        return this.progressDelivery(row, deliveryId, receiptEntryId)?.path;
+    }
+
+    recordProgress(row: SupervisorEvent, deliveryId: string, receiptEntryId: string, path: string, progress: NonNullable<SupervisorObservation["progress"]>) {
+        this.alive();
+        return this.ctx.transaction(() => {
+            const current = this.get(row, row.id);
+            if (!current || current.progress) return current;
+            const approved = this.progressDelivery(current, deliveryId, receiptEntryId);
+            if (!approved || approved.path !== path || progress.entryId === receiptEntryId || progress.at < approved.deliveredAt) return current;
+            run(this.ctx, `UPDATE supervisor_events SET observation_json = json_set(observation_json, '$.progress', json(?)) WHERE seq = ?`,
+                JSON.stringify(progress), row.sequence);
+            return this.get(row, row.id);
+        });
+    }
+
     private source(row: SupervisorEvent) {
         const owner: SupervisorReviewOwner = { kind: "parent-session", workspace: row.workspace, sessionId: row.sessionId, branchId: row.branch };
-        return { owner, scenario: "stall-diagnosis", subject: row.id, outcomeRevision: row.outcome,
+        return { owner, scenario: row.trigger === "blocker-handoff" ? "unverified-handoff" : "stall-diagnosis", subject: row.id, outcomeRevision: row.outcome,
             evidence: { revision: row.evidenceRevision, capturedAt: row.at, summary: row.evidence, links: [] },
             reason: row.trigger === "repeated-read" ? "Repeated-read stall" : `${row.trigger.charAt(0).toUpperCase()}${row.trigger.slice(1).replaceAll("-", " ")}` };
     }
