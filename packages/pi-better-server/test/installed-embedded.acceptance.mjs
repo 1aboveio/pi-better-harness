@@ -110,7 +110,7 @@ async function close(host) {
   finally { clearTimeout(timer); }
 }
 
-const launch = (host, marker, hold) => host.tool("bg_task_spawn", { shell: false, callback: true, timeout_seconds: 30,
+const launch = (host, marker, hold, timeout = 30) => host.tool("bg_task_spawn", { shell: false, callback: true, timeout_seconds: timeout,
   argv: [process.execPath, "-e", `const fs=require('node:fs');fs.appendFileSync(process.argv[1], 'started\\n');fs.writeFileSync(process.argv[1]+'.pid',String(process.pid));console.log('embedded-proof');${hold ? "const timer=setInterval(()=>{if(fs.existsSync(process.argv[2]))clearInterval(timer)},25);" : ""}`, marker, cleanupGate] });
 const shared = join(agent, "embedded-shared-background-v1");
 const taskClaim = id => json(join(shared, "supervisor", "tasks", id, "claim.json"));
@@ -143,6 +143,69 @@ function installed(generation) {
     assert.equal(lock[`node_modules/${name}`].version, version);
     assert.equal(lock[`node_modules/${name}`].integrity, artifacts.integrity[`${name}@${version}`]);
   }
+}
+
+async function updateTo(generation, log) {
+  writeFileSync(join(root, "latest"), generation["pi-better-harness"]);
+  const args = ["update", "--extensions", "--no-approve"];
+  const update = spawn(pi, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+  const exit = opened(update);
+  for (const stream of [update.stdout, update.stderr]) stream.on("data", bytes => appendFileSync(log, bytes));
+  const timer = setTimeout(() => update.kill("SIGKILL"), 25000);
+  try { assert.deepEqual(await exit, { code: 0, signal: null }); }
+  finally { clearTimeout(timer); }
+  installed(generation);
+  return { args, generation, log };
+}
+
+async function successiveUpgrade(a, b, session, coordinatorPath) {
+  const commands = [];
+  for (const [host, label] of [[a, "A"], [b, "B"]]) {
+    const marker = join(root, `through-second-update-${label}.executions`);
+    const running = await launch(host, marker, true, 120);
+    assert.equal(running.isError, false, JSON.stringify(running));
+    assert.equal(running.result.details.executionMode, "embedded");
+    const pid = await until(`${label}: retained command did not start`, () => existsSync(`${marker}.pid`) && Number(readFileSync(`${marker}.pid`, "utf8")));
+    commands.push({ marker, pid, ...running.result.details });
+  }
+  const update = await updateTo(artifacts.third, join(root, "embedded-update-C.log"));
+  const c = foreground("embedded-C", session);
+  await c.rpc("get_state");
+  const activeProcesses = {};
+  inspectEmbedded(root, [a.child.pid, b.child.pid, c.child.pid], commands.flatMap(({ id, pid }) => [taskClaim(id).pid, pid]), activeProcesses);
+  const generations = [];
+  for (const [host, generation] of [[a, artifacts.candidate], [b, artifacts.next], [c, artifacts.third]]) {
+    const identity = await doctor(host, generation);
+    for (const { id } of commands) {
+      const observed = await host.tool("bg_task_status", { id, verbose: true });
+      assert.equal(observed.isError, false, JSON.stringify(observed));
+      assert.equal(JSON.parse(observed.result.content[0].text).status, "running");
+    }
+    const worker = await launchWorker(host, `Worker after second update on ${host.child.pid}`, generation);
+    generations.push({ doctor: identity, subagent: { ...worker, status: await readWorkerResult(host, worker) } });
+  }
+  for (const { id, pid } of commands) {
+    process.kill(pid, 0);
+    const stop = await c.tool("bg_task_stop", { id });
+    assert.equal(stop.isError, false, JSON.stringify(stop));
+    assert.match(stop.result.content[0].text, /stop|cancel/i);
+  }
+  const controlled = [];
+  const database = new DatabaseSync(coordinatorPath, { readOnly: true });
+  try {
+    const terminal = database.prepare("SELECT terminal_outcome, terminal_revision FROM operations WHERE operation_id=?");
+    for (const { id, operationId, pid, marker } of commands) {
+      const result = await until("C did not cancel the original operation", () => {
+        const row = terminal.get(operationId);
+        return row?.terminal_outcome === "cancelled" && row;
+      });
+      assert.equal(result.terminal_revision, 1);
+      assert.equal(readFileSync(marker, "utf8"), "started\n");
+      controlled.push({ id, operationId, pid, terminal: result });
+    }
+  } finally { database.close(); }
+  await close(c);
+  return { update, generations, activeProcesses, controlled };
 }
 
 async function navigator(coordinatorPath) {
@@ -306,14 +369,7 @@ try {
   const session = (await a.rpc("get_state")).sessionFile;
   assert.ok(session);
   report.stage = "update-with-active-A";
-  writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
-  const update = spawn(pi, ["update", "--extensions", "--no-approve"], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-  const updateExit = opened(update);
-  for (const stream of [update.stdout, update.stderr]) stream.on("data", bytes => appendFileSync(join(root, "embedded-update.log"), bytes));
-  const timer = setTimeout(() => update.kill("SIGKILL"), 25000);
-  try { assert.deepEqual(await updateExit, { code: 0, signal: null }); }
-  finally { clearTimeout(timer); }
-  installed(artifacts.next);
+  report.firstUpdate = await updateTo(artifacts.next, join(root, "embedded-update.log"));
   report.stage = "observe-and-stop-from-B";
   const b = foreground("embedded-B", session);
   await b.rpc("get_state");
@@ -403,6 +459,8 @@ try {
     const worker = await launchWorker(host, label, generation);
     report.subagents[label] = { ...worker, status: await readWorkerResult(host, worker) };
   }
+  report.stage = "second-update-with-active-A-and-B";
+  report.secondUpdate = await successiveUpgrade(a, b, session, coordinatorPath);
   assert.equal(existsSync(join(agent, "server-registration-v1.json")), false);
   report.stage = "last-foreground-exit";
   const effect = join(root, "last-foreground-task-result");

@@ -2,6 +2,7 @@ import { closeSync, lstatSync, opendirSync, openSync, realpathSync } from "node:
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { databaseSync } from "./sqlite.ts";
 import { StoreError } from "./errors.ts";
+import { checkWindowsSharedDirectory, checkWindowsSharedFile } from "./windows-shared-state.ts";
 
 /** Enrolled stores require a protected, canonical POSIX state directory. */
 export function prepareEnrolledPath(path: string): void {
@@ -27,9 +28,10 @@ export function assertSharedBackgroundSupervisorState(path: string, initializing
     const supervisor = join(dirname(path), "supervisor");
     const stat = lstatSync(supervisor, { throwIfNoEntry: false });
     if (!stat) return;
-    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) {
+    if (!stat.isDirectory() || (process.platform !== "win32" && (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0))) {
         throw new StoreError("coordination-compatibility", "Shared Background requires a private Supervisor directory. Records are left in place.");
     }
+    if (process.platform === "win32") checkWindowsSharedDirectory(supervisor);
     if (!initializing) return;
     const directory = opendirSync(supervisor);
     try {
@@ -41,12 +43,16 @@ export function assertSharedBackgroundSupervisorState(path: string, initializing
 export function prepareSharedBackgroundPath(path: string): void {
     const root = dirname(path);
     const uid = process.getuid?.();
-    const refuse = () => new StoreError("coordination-compatibility", "Shared Background requires its reserved database in a canonical private POSIX namespace. Records are left in place.");
-    if (uid === undefined || (process.platform !== "darwin" && process.platform !== "linux")
+    const windows = process.platform === "win32" && process.arch === "x64";
+    const posix = uid !== undefined && (process.platform === "darwin" || process.platform === "linux");
+    const refuse = () => new StoreError("coordination-compatibility", "Shared Background requires its reserved database in a canonical private namespace. Records are left in place.");
+    if ((!windows && !posix)
         || !isAbsolute(path) || basename(root) !== SHARED_BACKGROUND_DIRECTORY || path !== join(root, SHARED_BACKGROUND_DATABASE)) throw refuse();
     for (const directory of [dirname(root), root]) {
         const stat = lstatSync(directory, { throwIfNoEntry: false });
-        if (!stat?.isDirectory() || stat.uid !== uid || (stat.mode & (directory === root ? 0o077 : 0o022)) !== 0 || realpathSync(directory) !== directory) throw refuse();
+        if (!stat?.isDirectory()) throw refuse();
+        if (windows) checkWindowsSharedDirectory(directory);
+        else if (stat.uid !== uid || (stat.mode & (directory === root ? 0o077 : 0o022)) !== 0 || realpathSync(directory) !== directory) throw refuse();
     }
     if (!databaseSync()) throw new StoreError("sqlite-unavailable", "Shared Background requires node:sqlite.");
     if (lstatSync(join(root, "server-registration-v1.json"), { throwIfNoEntry: false })) throw refuse();
@@ -55,12 +61,15 @@ export function prepareSharedBackgroundPath(path: string): void {
         // Preserve data from the earlier pilot and any legacy state at its old filename.
         if (lstatSync(join(root, `operation-coordinator.sqlite${suffix}`), { throwIfNoEntry: false })) throw refuse();
         const stat = lstatSync(path + suffix, { throwIfNoEntry: false });
-        if (stat && (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1 || (stat.mode & 0o077) !== 0
-            || (suffix && !existing && !lstatSync(path, { throwIfNoEntry: false })))) throw refuse();
+        if (!stat) continue;
+        if (!stat.isFile() || stat.nlink !== 1 || (suffix && !existing && !lstatSync(path, { throwIfNoEntry: false }))) throw refuse();
+        if (windows) checkWindowsSharedFile(path + suffix);
+        else if (stat.uid !== uid || (stat.mode & 0o077) !== 0) throw refuse();
     }
     assertSharedBackgroundSupervisorState(path, !existing);
     if (!existing) {
         try { closeSync(openSync(path, "wx", 0o600)); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+        if (windows) checkWindowsSharedFile(path);
     }
 }

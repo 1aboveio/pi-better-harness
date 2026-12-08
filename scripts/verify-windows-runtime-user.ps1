@@ -130,6 +130,7 @@ try {
         $support = New-Item -ItemType Directory -Path "$root/packages/pi-better-server/test/support" -Force
         Copy-Item "$PSScriptRoot/fixtures/windows-public-tools.mjs","$PSScriptRoot/fixtures/direct-background-tools.mjs","$PSScriptRoot/fixtures/subagent-console.ps1" $fixtures.FullName
         Copy-Item "$PSScriptRoot/fixtures/windows-auto-subagents.mjs" $fixtures.FullName
+        if ($DirectSuite -eq 'harness') { Copy-Item "$PSScriptRoot/fixtures/windows-embedded-state.mjs" $fixtures.FullName }
         Copy-Item "$PSScriptRoot/fixtures/startup-runtime-profile.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/fixtures/windows-doctor-policy.mjs","$PSScriptRoot/fixtures/windows-doctor-policy.installed.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/test/support/subagent-offline-model.ts" $support.FullName

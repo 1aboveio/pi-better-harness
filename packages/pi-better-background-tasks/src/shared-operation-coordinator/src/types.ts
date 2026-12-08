@@ -701,7 +701,7 @@ export interface StoreOptions {
      */
     path: string;
     coordination?: import("./compatibility.ts").CoordinationAdmission;
-    /** Requires SHARED_BACKGROUND_DIRECTORY/SHARED_BACKGROUND_DATABASE under a private POSIX agent directory. */
+    /** Requires the reserved shared Background namespace under a verified private agent directory. */
     sharedBackground?: true;
     /** How long SQLite waits for a competing writer. Default 5000 ms. */
     busyTimeoutMs?: number;
