@@ -55,6 +55,134 @@ test("Supervisor route and module are served by the local console", async t => {
   assert.equal((await fetch(origin + "/api", {method:"POST", body:JSON.stringify({action:"supervisor_reviews", op:"list"})})).status, 403);
 });
 
+test("Supervisor session scope uses the authenticated agent directory inventory and settings", {timeout:60000}, async t => {
+  register();
+  const {makeEnv, spawnDaemon} = await import("../../pi-better-server/test/helpers.ts");
+  const {DaemonClient} = await import("../../pi-better-server/src/client.ts");
+  const env = makeEnv();
+  const {child, socketPath} = await spawnDaemon(env);
+  const exited = once(child, "exit");
+  t.after(async () => { child.kill(); await exited; });
+  const daemon = await DaemonClient.connect(socketPath, {hello:{runtimeRoot:env.agentDir}});
+  t.after(() => daemon.close());
+  const create = async name => (await daemon.call({type:"create_session", name, cwd:env.cwd, model:{provider:"fake", modelId:"fake-1"}})).data.sessionId;
+  const a = await create("Hosted session A"), b = await create("Hosted session B"), closed = await create("Closed session");
+  await daemon.call({type:"close_session", sessionId:closed});
+  const web = await consoleServer(t, env.agentDir);
+  const origin = new URL(web.url).origin;
+  const request = async (op, fields = {}, authorized = true) => {
+    const response = await fetch(origin + "/api", {method:"POST", headers:{origin, "content-type":"application/json",
+      ...(authorized && {authorization:`Bearer ${web.token}`})}, body:JSON.stringify({action:"supervisor_settings", op, ...fields})});
+    return {response, ...(response.status === 403 ? {} : await response.json())};
+  };
+  const api = async (op, fields) => {
+    const {response, result, error} = await request(op, fields);
+    assert.ok(response.ok, error);
+    return result;
+  };
+  const state = ({scope, sessionIds, enabled, scenarios}) => ({scope, sessionIds, enabled, scenarios});
+  const first = await api("read");
+  assert.equal(first.dir, env.agentDir);
+  assert.deepEqual(first.sessions, [{sessionId:a, name:"Hosted session A", cwd:env.cwd}, {sessionId:b, name:"Hosted session B", cwd:env.cwd}]);
+  assert.deepEqual(state(first.settings), {scope:"all", sessionIds:[], enabled:false, scenarios:[]});
+  assert.equal((await request("scope", {scope:"selected", sessionIds:[a]}, false)).response.status, 403);
+  const expected = {scope:"selected", sessionIds:[a], enabled:true, scenarios:["stall-diagnosis"]};
+  await api("scenario", {id:"stall-diagnosis", selected:true});
+  const enabled = await api("enabled", {enabled:true});
+  const selected = await api("scope", {scope:"selected", sessionIds:[a]});
+  assert.deepEqual(state(selected), expected);
+  assert.notEqual(selected.revision, enabled.revision);
+
+  const otherDir = join(env.root, "other-agent");
+  mkdirSync(otherDir);
+  writeFileSync(join(otherDir, "server-registration-v1.json"), JSON.stringify({version:1, agentDir:otherDir, serverDir:env.serverDir}));
+  const other = await startPromptWeb(otherDir);
+  t.after(() => other.close());
+  const otherOrigin = new URL(other.url).origin;
+  const isolated = await fetch(otherOrigin + "/api", {method:"POST", headers:{origin:otherOrigin, authorization:`Bearer ${other.token}`, "content-type":"application/json"},
+    body:JSON.stringify({action:"supervisor_settings", op:"read"})});
+  const otherState = (await isolated.json()).result;
+  assert.equal(isolated.status, 200);
+  assert.deepEqual(otherState.sessions, []);
+  assert.deepEqual(state(otherState.settings), state(first.settings));
+
+  const invalid = await request("scope", {scope:"all", sessionIds:null});
+  assert.equal(invalid.response.status, 400);
+  assert.match(invalid.error, /Invalid Supervisor session selection/);
+  assert.deepEqual((await api("read")).settings, selected);
+  const empty = await api("scope", {scope:"selected", sessionIds:[]});
+  assert.deepEqual(state(empty), {...expected, sessionIds:[]});
+  assert.notEqual(empty.revision, selected.revision);
+  await api("scope", {scope:"all", sessionIds:[]});
+
+  await t.test("browser selects live sessions and removes a saved disconnected session", {
+    skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:40000,
+  }, async t => {
+    const {registerLocalSessions} = await import("../lib/local-session-terminal.mjs");
+    const localId = "11111111-1111-4111-8111-111111111111";
+    const hooks = new Map();
+    registerLocalSessions({on:(name, callback) => hooks.set(name, callback)}, env.agentDir);
+    hooks.get("session_start")({}, {hasUI:true, mode:"tui", isIdle:() => true, cwd:env.cwd,
+      sessionManager:{getSessionId:() => localId, getSessionName:() => "Local session"}});
+    t.after(() => hooks.get("session_shutdown")());
+
+    const browser = consoleBrowser(t, "scope");
+    const scope = "#supervisor-scope";
+    const choice = id => `input[value="${id}"]`;
+    const changeScope = async value => {
+      await browser("select", scope, value);
+      await browser("wait", "--fn", `document.querySelector('${scope}').value === '${value}' && !document.querySelector('${scope}').matches(':disabled')`);
+    };
+    const check = async (id, selected) => {
+      await browser(selected ? "check" : "uncheck", choice(id));
+      await browser("wait", "--fn", `!document.querySelector('${scope}').matches(':disabled')`);
+    };
+    await browser("open", new URL("/supervisor/settings#" + web.token, web.url).href);
+    await browser("wait", scope);
+    assert.equal(await browser("get", "value", scope), "all");
+    assert.equal(await browser("is", "visible", choice(a)), "false");
+    await changeScope("selected");
+    await browser("wait", "--text", "No sessions selected.");
+    await browser("wait", choice(localId));
+    assert.equal(await browser("is", "visible", choice(b)), "true");
+    assert.equal(await browser("get", "count", choice(closed)), "0");
+
+    await browser("eval", `window.scopeFixture = {form:document.querySelector('.supervisor-trigger-form'),
+      neighbor:document.querySelector(${JSON.stringify(choice(b))}), settingsOps:[]};
+      const realFetch = window.fetch;
+      window.fetch = (url, init) => {
+        if (url === '/api' && JSON.parse(init.body).action === 'supervisor_settings') scopeFixture.settingsOps.push(JSON.parse(init.body).op);
+        return realFetch(url, init);
+      };`);
+    await check(a, true);
+    assert.deepEqual(state((await api("read")).settings), expected);
+    await changeScope("all");
+    assert.equal(await browser("is", "visible", choice(a)), "false");
+    await changeScope("selected");
+    assert.equal(await browser("is", "checked", choice(a)), "true");
+    assert.equal(await browser("is", "checked", choice(b)), "false");
+    await check(a, false);
+    await browser("wait", "--text", "No sessions selected.");
+    assert.deepEqual(state((await api("read")).settings), {...expected, sessionIds:[]});
+
+    await check(localId, true);
+    hooks.get("session_shutdown")();
+    await browser("wait", "--fn", `document.querySelector(${JSON.stringify(choice(localId))})?.closest('.supervisor-setting-row').textContent.includes('Unavailable')`);
+    assert.equal(await browser("is", "checked", choice(localId)), "true");
+    await check(localId, false);
+    await browser("wait", "--text", "No sessions selected.");
+    assert.equal(await browser("get", "count", choice(localId)), "0");
+    assert.deepEqual(JSON.parse(await browser("eval", `({sameForm:scopeFixture.form === document.querySelector('.supervisor-trigger-form'),
+      sameNeighbor:scopeFixture.neighbor === document.querySelector(${JSON.stringify(choice(b))}), ops:scopeFixture.settingsOps})`)),
+    {sameForm:true, sameNeighbor:true, ops:Array(6).fill("scope")});
+
+    await browser("set", "viewport", "390", "844");
+    assert.equal(await browser("eval", "document.documentElement.scrollWidth === innerWidth"), "true");
+    const captures = process.env.PI_SUPERVISOR_SCREENSHOTS;
+    if (captures) await browser("screenshot", join(captures, "1131-supervisor-session-scope.png"), "--full");
+  });
+});
+
 test("Supervisor reviews use authenticated requests and explicit decisions in the browser", {skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:90000}, async t => {
   const web = await consoleServer(t);
   const triggeredAt = "2026-12-04T10:32:01.000Z";
@@ -465,6 +593,11 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const sessionFile = manager.getSessionFile();
   assert.ok(sessionFile);
   const owner = await headless(ownerDir, manager, true);
+  const {registerLocalSessions} = await import("../lib/local-session-terminal.mjs");
+  const localHooks = new Map();
+  registerLocalSessions({on:(name, callback) => localHooks.set(name, callback)}, ownerDir);
+  localHooks.get("session_start")({}, {hasUI:true, mode:"tui", isIdle:() => true, cwd:root, sessionManager:manager});
+  t.after(() => localHooks.get("session_shutdown")());
   const peerManager = SessionManager.create(root, ownerDir);
   persist(peerManager);
   peerManager.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Check the same build", status:"active"}});
@@ -825,12 +958,12 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await browser("set", "viewport", "1280", "900");
 
   answerAdvice = true;
-  const draftFor = async path => {
+  const draftFor = async (path, priorReviewId) => {
     await matchReads(path);
     let row;
     await waitFor(`draft ready for ${path}`, async () => {
       row = (await api("events", scope)).events[0];
-      return row?.evidence.includes(path) && !!row.reviewId;
+      return row?.evidence.includes(path) && !!row.reviewId && row.reviewId !== priorReviewId;
     });
     return api("open", {id:row.reviewId});
   };
@@ -850,9 +983,48 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await waitFor("queued stall delivery is retired after the evidence changes", async () => (await api("open", {id:superseded.id})).delivery === "stale");
   assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
   assert.deepEqual(steering(peerManager), []);
+
+  await settingsLink();
+  const scopePicker = "#supervisor-scope";
+  const ownerCheckbox = `input[type="checkbox"][value=${JSON.stringify(manager.getSessionId())}]`;
+  const setScope = async value => {
+    await browser("select", scopePicker, value);
+    await waitFor(`saved ${value} Supervisor scope`, () => JSON.parse(readFileSync(join(ownerDir, "settings.json"), "utf8"))
+      .piBetterHarness.supervisorMode.scope === value);
+    await browser("wait", "--fn", `!document.querySelector('${scopePicker}').matches(':disabled')`);
+  };
+  const selectOwner = async selected => {
+    await browser("wait", ownerCheckbox);
+    await browser(selected ? "check" : "uncheck", ownerCheckbox);
+    await waitFor(`saved Supervisor selection for ${manager.getSessionId()}`, () => JSON.parse(readFileSync(join(ownerDir, "settings.json"), "utf8"))
+      .piBetterHarness.supervisorMode.sessionIds.includes(manager.getSessionId()) === selected);
+    await browser("wait", "--fn", `!document.querySelector('${scopePicker}').matches(':disabled')`);
+  };
+  await setScope("selected");
+  await selectOwner(true);
+  assert.match(await peer.review(), /disabled for this session/);
+  const peerScope = {...scope, sessionId:peerManager.getSessionId()};
+  for (const i of [1, 2, 3]) {
+    await peer.result("read", {path:"removed-scope"}, {toolCallId:`peer-read-${i}`, content:[{type:"text", text:"Same bounded fixture"}]});
+    if (i === 1) await delay(5);
+  }
+  const removed = await draftFor("removed-scope");
+  assert.equal((await api("events", {...peerScope, trigger:"repeated-read"})).events.length, 0);
+  process.env.PI_BETTER_GOAL_DISABLE_WAKE = "1";
+  assert.equal((await api("confirm", request(removed))).delivery, "pending");
+  await selectOwner(false);
+  assert.match(await owner.review(), /disabled for this session/);
+  delete process.env.PI_BETTER_GOAL_DISABLE_WAKE;
+  await owner.boundary();
+  await selectOwner(true);
+  await owner.boundary();
+  await waitFor("a suggestion queued before removal is retired even after reselecting the owner", async () =>
+    (await api("open", {id:removed.id})).delivery === "stale");
+  assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
+
   const callsBeforeDraft = diagnosisCalls;
-  const draft = await draftFor("build-state");
-  await read("build-state");
+  const draft = await draftFor("removed-scope", removed.id);
+  await read("removed-scope");
   await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
   await browser("wait", "--text", "Rule Review");
   await browser("click", ".supervisor-rows > li:first-child .supervisor-event-heading");
@@ -917,6 +1089,8 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.deepEqual((await api("events", {...scope, after:catchUp.cursor})).events, []);
   assert.deepEqual(steering(SessionManager.open(sessionFile)).map(entry => entry.content), [approved]);
   assert.deepEqual(steering(peerManager), []);
+  await settingsLink();
+  await setScope("all");
 
   const recoveryText = "Restart the build observer";
   const verifyText = "Check that the observer reports the current stage";

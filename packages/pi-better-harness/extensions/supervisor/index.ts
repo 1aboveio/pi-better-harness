@@ -47,6 +47,11 @@ function supervisor(pi: ExtensionAPI) {
 export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervisorClient, initialContext?: ExtensionContext, owner?: RuntimeOwner) {
   const attachRecipient = registerSupervisorRecipient(pi, owner, {
     verify: stallFresh,
+    settingsChanged(ctx) {
+      const revision = scenarioRevision(stall, ctx.sessionManager.getSessionId());
+      if (revision === observedSettingsRevision) return;
+      armDeadline(ctx);
+    },
     async requested(ctx, rows) {
       for (const row of rows) await runStall(ctx, row);
     },
@@ -54,7 +59,6 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   registerSharedFault(pi, connect);
   registerDecisionTool(pi, connect);
   const restoreCommitments = registerCommitments(pi, (ctx, evidence, failure) => { void review(ctx, "commitment-followup", evidence, true, failure); });
-  if (initialContext) { attachRecipient(initialContext); restoreCommitments(initialContext); }
   const repeats = new RepeatedRead();
   const classifier = new SupervisorClassifier();
   const observations = new Set<string>();
@@ -63,6 +67,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   let observationGeneration = 0;
   let activeGate: AbortController | undefined;
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  let observedSettingsRevision: string | undefined;
   let turnActive = false;
   let turnGeneration = 0;
   let head: string | undefined;
@@ -73,6 +78,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   let available: Promise<void> | undefined;
   let pendingScenario: Scenario | undefined;
   let readKey: string | undefined;
+  let readSettingsRevision: string | undefined;
   let reviewedShape: string | undefined;
   let stallEvidence: string | undefined;
   let stallEvent: SupervisorObservation | undefined;
@@ -82,15 +88,15 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   const lastAttempt = new Map<Scenario, { key: string; at: number }>();
   const diagnosing = new Set<string>();
   let serial = 0;
-  const reset = () => { repeats.reset(); readKey = undefined; repeatAnchor = undefined; stallEvidence = undefined; stallEvent = undefined; stallObserved = false; markerLoaded = false; activeMarker = undefined; serial++; pending?.abort(); pending = undefined; };
+  const reset = () => { repeats.reset(); readKey = undefined; readSettingsRevision = undefined; repeatAnchor = undefined; stallEvidence = undefined; stallEvent = undefined; stallObserved = false; markerLoaded = false; activeMarker = undefined; serial++; pending?.abort(); pending = undefined; };
   const stopTurn = () => { turnGeneration++; turnActive = false; clearTimeout(deadlineTimer); };
   const newBranch = () => { stopTurn(); supersede(); reset(); head = undefined; headProbe = undefined; reviewedShape = undefined; lastAttempt.clear(); cooldowns.clear(); };
   pi.on("session_start", newBranch);
   pi.on("session_tree", newBranch);
   pi.on("session_shutdown", newBranch);
   pi.on("input", (_event, ctx) => { stopTurn(); supersede(); clearStall(ctx); reset(); });
-  pi.on("before_agent_start", () => {
-    const selected = enabledScenarios();
+  pi.on("before_agent_start", (_event, ctx) => {
+    const selected = enabledScenarios(ctx.sessionManager.getSessionId());
     const hints = [];
     if (selected.includes("shared-decisions")) hints.push("For an exact action that several owners need the user to authorize, use supervisor_request_decision with the same proposal reference and exact effects.");
     if (selected.includes("commitment-followup")) hints.push("When committing to a recovery, record its action and verification condition with supervisor_followup. Record attempts and verification using observed tool result IDs. Use status for progress inquiries.");
@@ -120,7 +126,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
 
   function stallFresh(ctx: ExtensionContext, id: string) {
     const current = marker(ctx);
-    if (current?.id !== id || scenarioRevision(stall) !== current.settingsRevision) return false;
+    if (current?.id !== id || scenarioRevision(stall, ctx.sessionManager.getSessionId()) !== current.settingsRevision) return false;
     const branch = ctx.sessionManager.getBranch();
     return branch.some(entry => entry.id === current.branch) && scopeEvidence(branch)?.revision === current.outcomeRevision;
   }
@@ -159,13 +165,14 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   }
 
   async function review(ctx: ExtensionContext, scenario: Scenario, detail: string, publish = true, failure?: FailureReview, event?: SupervisorEvent) {
-    const setting = scenarioRevision(scenario);
+    const sessionId = ctx.sessionManager.getSessionId();
+    const setting = scenarioRevision(scenario, sessionId);
     if (!setting) return;
     // Several failures can mature at the same deadline. Serialize their reviews.
     while (pending && available && failure) {
       if (!failure.stillFailed(ctx.sessionManager.getBranch())) return;
       await available;
-      if (scenarioRevision(scenario) !== setting) return;
+      if (ctx.sessionManager.getSessionId() !== sessionId || scenarioRevision(scenario, sessionId) !== setting) return;
     }
     if (pending) return;
     const branch = ctx.sessionManager.getBranch();
@@ -188,7 +195,6 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     }) : [];
     lastAttempt.set(scenario, { key, at: Date.now() });
     const generation = serial;
-    const sessionId = ctx.sessionManager.getSessionId();
     const controller = new AbortController();
     let release!: () => void;
     available = new Promise<void>(resolve => { release = resolve; });
@@ -198,7 +204,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     let catalog: Awaited<ReturnType<typeof openSupervisorClient>> | undefined;
     let token: string | undefined;
     const current = () => {
-      if (signal.aborted || serial !== generation || ctx.sessionManager.getSessionId() !== sessionId || scenarioRevision(scenario) !== setting) return false;
+      if (signal.aborted || serial !== generation || ctx.sessionManager.getSessionId() !== sessionId || scenarioRevision(scenario, sessionId) !== setting) return false;
       const branch = ctx.sessionManager.getBranch();
       return (!failure || failure.stillFailed(branch)) && scopeEvidence(branch)?.revision === scope.revision &&
         (!event || stallFresh(ctx, event.id) || event.requested && historicalScope(ctx, event));
@@ -280,7 +286,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     }
   }
   function recordProgress(ctx: ExtensionContext) {
-    if (!enabledScenarios().length) return;
+    if (!enabledScenarios(ctx.sessionManager.getSessionId()).length) return;
     const branch = ctx.sessionManager.getBranch(), scope = scopeEvidence(branch);
     if (!scope?.planId) return;
     const prior = new Map<string, string>();
@@ -302,7 +308,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   }
   const scopeChange = "The owner revised the Goal or Todo.";
   function reviewPlan(ctx: ExtensionContext) {
-    if (enabledScenarios().includes("scope-review") && planShape(ctx) !== reviewedShape)
+    if (scenarioRevision("scope-review", ctx.sessionManager.getSessionId()) && planShape(ctx) !== reviewedShape)
       void review(ctx, "scope-review", scopeChange);
   }
   // User instructions can revise scope without updating Todo in the same turn.
@@ -321,7 +327,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     if (!branch || observations.size >= 8) return;
     const scope = scopeEvidence(ctx.sessionManager.getBranch());
     const sessionId = ctx.sessionManager.getSessionId();
-    const id = digest(JSON.stringify([ctx.cwd, sessionId, scope?.revision, candidate.trigger, candidate.identity]));
+    const id = digest(JSON.stringify([ctx.cwd, sessionId, scope?.revision, setting.revision, candidate.trigger, candidate.identity]));
     if (observations.has(id)) return;
     observations.add(id);
     const at = Date.now();
@@ -335,10 +341,10 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     const controller = needsAnalysis && !busy ? new AbortController() : undefined;
     if (controller) { classifying = true; activeGate = controller; gateTool = candidate.tool; }
     const fresh = () => generation === observationGeneration && ctx.sessionManager.getSessionId() === sessionId &&
-      scenarioRevision(stall) === setting.revision && scopeEvidence(ctx.sessionManager.getBranch())?.revision === scope?.revision;
+      scenarioRevision(stall, sessionId) === setting.revision && scopeEvidence(ctx.sessionManager.getBranch())?.revision === scope?.revision;
     try {
       if (await attachRecipient.eventRequest("event-lookup", { eventId: id })) return;
-      const cooldownKey = `${scope?.revision}/${candidate.cooldownKey ?? candidate.trigger}`;
+      const cooldownKey = `${setting.revision}/${scope?.revision}/${candidate.cooldownKey ?? candidate.trigger}`;
       const prior = cooldowns.get(cooldownKey);
       let gate: SupervisorObservation["gate"] = { ...rule, mode };
       if (!fresh()) {
@@ -387,12 +393,14 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
 
   function armDeadline(ctx: ExtensionContext) {
     clearTimeout(deadlineTimer);
-    const setting = observationSettings();
+    const sessionId = ctx.sessionManager.getSessionId();
+    const setting = observationSettings(sessionId);
+    observedSettingsRevision = setting?.revision;
     const branch = ctx.sessionManager.getLeafId();
     if (!turnActive || !setting?.gate.conditions.includes("no-progress") || !branch) return;
     const minimum = Math.min(goalStallThresholds().stallMs ?? DEFAULT_STALL_THRESHOLDS.stallMs, 2_147_483_647);
     deadlineTimer = setTimeout(() => {
-      if (scenarioRevision(stall) !== setting.revision) return;
+      if (scenarioRevision(stall, sessionId) !== setting.revision) return;
       void observe(ctx, { trigger: "no-progress", identity: branch, evidence: "No commit, successful edit or plan update was observed during the owner’s active turn.",
         timing: `Owner progress deadline reached after ${minimum} ms.`, ruleReview: "The owner crossed the no-progress deadline.",
         ruleSkip: "No active Outcome is available." }, setting);
@@ -401,7 +409,8 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   }
 
   function observeHead(ctx: ExtensionContext) {
-    const setting = observationSettings();
+    const sessionId = ctx.sessionManager.getSessionId();
+    const setting = observationSettings(sessionId);
     if (!setting?.gate.conditions.includes("commit-change")) { head = undefined; return; }
     if (headProbe || !ctx.sessionManager.getSessionFile()) return headProbe;
     const previous = head;
@@ -409,7 +418,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     const generation = turnGeneration;
     const probe = new Promise<void>(resolve => {
       execFile("git", ["rev-parse", "--verify", "HEAD"], { cwd: ctx.cwd, timeout: 1500, maxBuffer: 1024, windowsHide: true }, (error, output) => {
-        if (generation !== turnGeneration || scenarioRevision(stall) !== revision) return resolve();
+        if (generation !== turnGeneration || scenarioRevision(stall, sessionId) !== revision) return resolve();
         const next = output.trim();
         if (error || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(next)) { head = undefined; return resolve(); }
         head = next;
@@ -444,7 +453,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     async execute(_id, { scenario }, _signal, _update, ctx) {
       const reply = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
       if (scenario !== "scope-review" && scenario !== "stall-diagnosis") return reply("Unknown Supervisor scenario.");
-      if (!enabledScenarios().includes(scenario)) return reply("This Supervisor scenario is disabled.");
+      if (!scenarioRevision(scenario, ctx.sessionManager.getSessionId())) return reply("This Supervisor scenario is disabled for this session.");
       const detail = scenario === "scope-review" ? scopeChange : stallEvidence;
       if (!detail) return reply("No repeated-read stall has been observed.");
       return reply(await review(ctx, scenario, detail, false) ?? "No completed review available for the current evidence.");
@@ -460,7 +469,14 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       recordProgress(ctx);
       if (event.input.todo || event.input.goal || event.input.outcome) reviewPlan(ctx);
     }
-    const setting = observationSettings();
+    const setting = observationSettings(ctx.sessionManager.getSessionId());
+    if (readSettingsRevision !== setting?.revision) {
+      readSettingsRevision = setting?.revision;
+      repeats.reset();
+      readKey = undefined;
+      stallEvidence = undefined;
+      stallObserved = false;
+    }
     if (!setting) { if (activeMarker) clearStall(ctx); repeats.reset(); stallObserved = false; return; }
     const conditions = setting.gate.conditions;
     const value = conditions.includes("repeated-read") ? readFingerprint(event) : undefined;
@@ -516,6 +532,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
         ruleSkip: event.isError ? "A tool error alone does not establish a stall." : "The tool completed successfully." }, setting);
     }
   });
+  if (initialContext) { attachRecipient(initialContext); restoreCommitments(initialContext); }
 }
 
 export default withHarnessCommands(supervisor);

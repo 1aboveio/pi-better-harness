@@ -22,16 +22,16 @@ export function registerDecisionTool(pi: ExtensionAPI, connect: typeof openSuper
     }),
     async execute(_id, { verifyToolCallId, ...proposal }, abort, _update, ctx) {
       const reply = (status: string) => ({ content: [{ type: "text" as const, text: `Supervisor decision: ${status}` }], details: { status } });
-      const setting = scenarioRevision("shared-decisions");
-      if (!setting) return reply("disabled");
       const session = ctx.sessionManager.getSessionId();
+      const setting = scenarioRevision("shared-decisions", session);
+      if (!setting) return reply("disabled");
       const branch = ctx.sessionManager.getBranch();
       const scope = scopeEvidence(branch);
       const revision = scope?.revision;
       if (!scope || !revision || !ctx.isProjectTrusted()) return reply("requires an active Goal in a trusted workspace");
       const outcome = scope.outcomeId;
       const current = () => ctx.isProjectTrusted() && ctx.sessionManager.getSessionId() === session &&
-        scopeEvidence(ctx.sessionManager.getBranch())?.revision === revision && scenarioRevision("shared-decisions") === setting;
+        scopeEvidence(ctx.sessionManager.getBranch())?.revision === revision && scenarioRevision("shared-decisions", session) === setting;
       const key = digest(JSON.stringify([proposal.reference, proposal.operation, proposal.host, proposal.resource, proposal.effect]));
       function receiptIndex(entries: typeof branch) {
         for (let i = entries.length - 1; i >= 0; i--) {

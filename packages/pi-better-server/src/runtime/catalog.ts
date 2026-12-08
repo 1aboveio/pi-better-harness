@@ -9,7 +9,7 @@ import { watch, lstatSync, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { supervisorDecision } from "./supervisor-decisions.ts";
 import { SharedReadDiagnosis, type ReadHealth } from "./shared-read-diagnosis.ts";
-import { SupervisorAdmission, reviewRevision } from "./supervisor-admission.ts";
+import { SupervisorAdmission, readSupervisorSettings, reviewRevision } from "./supervisor-admission.ts";
 import { CatalogSources } from "./catalog-sources.ts";
 
 /** One server-owned filesystem catalog; registrations belong to the live socket. */
@@ -27,7 +27,7 @@ export class SharedCatalog {
   constructor(agentDir: string, instanceId: string, readHealth?: () => { state: ReadHealth; generation: number } | undefined) {
     this.readHealth = readHealth;
     this.agentDir = agentDir;
-    this.supervisor = new SupervisorAdmission(scenario => reviewRevision(agentDir, scenario));
+    this.supervisor = new SupervisorAdmission(() => readSupervisorSettings(agentDir));
     this.admission = new CatalogAdmission(agentDir, instanceId);
   }
 
@@ -102,7 +102,8 @@ export class SharedCatalog {
       if (!registration.authority) throw new Error("catalog-authority-refused: register through the Pi host adapter");
       const grant = this.admission.verify(registration.authority);
       if (grant && (grant.cwd !== registration.cwd || grant.sessionId !== registration.sessionId)) throw new Error("catalog-scope-refused");
-      return { cwd: registration.cwd, userRoot: this.agentDir, projectTrusted: registration.projectAccess && grant.projectTrusted === true };
+      return { cwd: registration.cwd, userRoot: this.agentDir, projectTrusted: registration.projectAccess && grant.projectTrusted === true,
+        sessionId: grant.sessionId };
     };
     return (command: Record<string, unknown>) => {
       if (command.type === "runtime_register_catalog") {
@@ -113,12 +114,11 @@ export class SharedCatalog {
       }
       const loc = location();
       if (command.type === "runtime_supervisor_review" && typeof command.action === "string" && command.action.startsWith("decision-")) {
-        const grant = this.admission.verify(registration!.authority);
-        return supervisorDecision(this.agentDir, { ...grant, projectTrusted: loc.projectTrusted }, command);
+        return supervisorDecision(this.agentDir, loc, command);
       }
       if (command.type === "runtime_supervisor_review" && command.action === "read-health") {
-        if (!reviewRevision(this.agentDir, "shared-fault")) return { status: "disabled" };
-        const owner = JSON.stringify([registration!.cwd, registration!.sessionId]);
+        if (!reviewRevision(this.agentDir, "shared-fault", loc.sessionId)) return { status: "disabled" };
+        const owner = JSON.stringify([loc.cwd, loc.sessionId]);
         if (command.verifiedIncident !== undefined)
           return { status: this.readDiagnosis.verified(owner, command.verifiedIncident) ? "verified" : "stale" };
         const health = this.readHealth?.();
@@ -126,8 +126,7 @@ export class SharedCatalog {
         return incident ? { status: "diagnosed", incident } : { status: "unconfirmed" };
       }
       if (command.type === "runtime_supervisor_review") {
-        const grant = this.admission.verify(registration!.authority);
-        return this.supervisor.request(JSON.stringify([grant.cwd, grant.sessionId]), command);
+        return this.supervisor.request({ cwd: loc.cwd, sessionId: loc.sessionId }, command);
       }
       if (command.type === "runtime_get_catalog_scope") {
         if (command.scope !== "user" && command.scope !== "project") throw new Error("Invalid catalog scope");

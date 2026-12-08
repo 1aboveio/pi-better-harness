@@ -185,7 +185,7 @@ export function captureDeliveryWatch(root: string, input: {
   outcome: { id: string; doneWhen: readonly string[] }; outcomeTimestamp: unknown; supervisorSessionFile?: string;
   backgroundPolicy: ForegroundSandboxPolicy | null;
 }, now = Date.now()): Capture | undefined {
-  const settings = reviewRevision(root, deliveryDriftScenario);
+  const settings = reviewRevision(root, deliveryDriftScenario, input.owner.sessionId);
   const target = deliveryWatchTarget(input.repo, input.pr);
   const outcomeAt = typeof input.outcomeTimestamp === "string" ? Date.parse(input.outcomeTimestamp) : NaN;
   const criterion = input.outcome.doneWhen.join(" / ");
@@ -217,7 +217,7 @@ export function consumeDeliveryWatchTerminal(root: string, reviews: Pick<Supervi
       || capture.owner.kind !== operation.owner.kind || capture.owner.workspace !== operation.owner.workspace
       || capture.owner.sessionId !== operation.owner.sessionId || inspection.token !== operation.launchToken
       || inspection.launch.operationId !== operation.operationId || !inspection.terminal
-      || reviewRevision(root, deliveryDriftScenario) !== capture.settings) return;
+      || reviewRevision(root, deliveryDriftScenario, operation.owner.sessionId) !== capture.settings) return;
   const path = scopePath(root, capture.owner, capture.target);
   const history = readHistory(path);
   if (!history || history.settled || history.launch.operationId !== capture.operationId) return;
@@ -312,7 +312,7 @@ function recordObservedDequeue(root: string, reviews: Pick<SupervisorReviews, "r
     }));
     enrich?.(record, review, history.launch.supervisorSessionFile, () => {
       const latest = readHistory(scopePath(root, owner, target));
-      return reviewRevision(root, deliveryDriftScenario) === settings && latest?.settled === true &&
+      return reviewRevision(root, deliveryDriftScenario, owner.sessionId) === settings && latest?.settled === true &&
         latest.current?.evidenceRevision === evidenceRevision;
     });
   }
@@ -352,7 +352,7 @@ function operatorProgressCapture(root: string, context: NativeProgressContext, t
   if (subjectOf(capture.target) !== subjectOf(target) || !sameOwner(capture.owner, { ...owner, branchId: capture.owner.branchId })
       || !context.branchIds.includes(capture.owner.branchId) || capture.outcome.revision !== context.outcome.id
       || capture.outcome.acceptanceCriterion !== context.outcome.doneWhen.join(" / ")
-      || capture.outcomeAt !== Date.parse(context.outcomeTimestamp ?? "") || capture.settings !== reviewRevision(root, deliveryDriftScenario)
+      || capture.outcomeAt !== Date.parse(context.outcomeTimestamp ?? "") || capture.settings !== reviewRevision(root, deliveryDriftScenario, owner.sessionId)
       || !capture.supervisorSessionFile || capture.supervisorSessionFile !== canonicalSupervisorSessionFile(context.sessionFile)) return;
   return capture;
 }
@@ -422,7 +422,7 @@ export function currentDeliveryDriftRevision(root: string, review: ReviewSource 
   let history;
   try { history = readHistory(scopePath(root, review.owner, check.target)); } catch { return; }
   if (!history || !sameOwner(history.launch.owner, review.owner) || history.launch.outcome.revision !== review.outcomeRevision
-      || reviewRevision(root, deliveryDriftScenario) !== history.launch.settings) return;
+      || reviewRevision(root, deliveryDriftScenario, review.owner.sessionId) !== history.launch.settings) return;
   const progress = readProgress(root, history.launch, check.head, now);
   if (progress && progress.verifiedAtMs >= review.evidence.capturedAt) return stale;
   if (check.state !== "open-unqueued" || !history.settled || !history.current) return;

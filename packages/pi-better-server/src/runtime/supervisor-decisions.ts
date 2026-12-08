@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { reviewRevision } from "./supervisor-admission.ts";
+import { readSupervisorSettings, reviewRevision } from "./supervisor-admission.ts";
 import { openSupervisorDatabase } from "./supervisor-database.ts";
 
 const fields = ["reference", "operation", "host", "resource", "effect"] as const;
@@ -45,7 +45,7 @@ function withDecisions<T>(root: string, run: (db: DatabaseSync) => T): T {
 export function supervisorDecision(root: string, owner: { cwd: string; sessionId: string; projectTrusted: boolean },
   command: Record<string, unknown>, now = Date.now()) {
   if (!owner.projectTrusted) throw new Error("Supervisor decisions require a trusted workspace");
-  const revision = reviewRevision(root, "shared-decisions");
+  const revision = reviewRevision(root, "shared-decisions", owner.sessionId);
   if (!revision) return { status: "disabled" };
   const scope = exactScope(command.scope);
   const key = createHash("sha256").update(JSON.stringify([owner.cwd, scope])).digest("hex");
@@ -72,33 +72,45 @@ export function supervisorDecision(root: string, owner: { cwd: string; sessionId
   });
 }
 
+function decisionSettings(root: string) {
+  const settings = readSupervisorSettings(root);
+  if (settings?.scenarios.includes("shared-decisions") && settings.sessionIds?.size !== 0) return settings;
+}
+
+const eligibleOwners = `EXISTS (SELECT 1 FROM web_owners WHERE web_owners.request=web_requests.request
+  AND session IN (SELECT value FROM json_each(?)))`;
+
 /** The daemon calls this only after consuming the authenticated Console request grant. */
 export function answerSupervisorDecision(root: string, command: Record<string, unknown>, now = Date.now()) {
-  const revision = reviewRevision(root, "shared-decisions");
-  if (!revision || typeof command.requestId !== "string" || !/^[0-9a-f-]{36}$/.test(command.requestId) ||
+  const settings = decisionSettings(root);
+  if (!settings?.revision || typeof command.requestId !== "string" || !/^[0-9a-f-]{36}$/.test(command.requestId) ||
       (command.answer !== "approved" && command.answer !== "denied")) throw new Error("Invalid operation authorization.");
   const { requestId, answer } = command;
+  const selected = settings.sessionIds && [JSON.stringify([...settings.sessionIds])];
   return withDecisions(root, db => {
     const expires = now + decisionDurationMs;
     const update = db.prepare(`UPDATE decisions SET state=?, expires=? WHERE state='pending' AND expires>?
-      AND id=(SELECT id FROM web_requests WHERE request=? AND revision=?)`).run(answer, expires, now, requestId, revision);
+      AND id=(SELECT id FROM web_requests WHERE request=? AND revision=?${selected ? ` AND ${eligibleOwners}` : ""})`)
+      .run(answer, expires, now, requestId, settings.revision, ...(selected ?? []));
     if (!update.changes) throw new Error("This authorization was already answered or expired. Refresh Pending.");
     return { status: answer, expires };
   });
 }
 
 export function pendingSupervisorDecisions(root: string, list: boolean, now = Date.now()) {
-  const revision = reviewRevision(root, "shared-decisions");
-  if (!revision) return { count: 0, authorizations: [] };
+  const settings = decisionSettings(root);
+  if (!settings?.revision) return { count: 0, authorizations: [] };
+  const selected = settings.sessionIds && [JSON.stringify([...settings.sessionIds])];
+  const pending = `FROM decisions JOIN web_requests USING(id) WHERE state='pending' AND expires>? AND revision=?
+    ${selected ? `AND ${eligibleOwners}` : ""}`;
+  const params = [now, settings.revision, ...(selected ?? [])];
   return withDecisions(root, db => {
-    const count = db.prepare(`SELECT count(*) AS count FROM decisions JOIN web_requests USING(id)
-      WHERE state='pending' AND expires>? AND revision=?`).get(now, revision)?.count as number;
+    const count = db.prepare(`SELECT count(*) AS count ${pending}`).get(...params)?.count as number;
     if (!list) return { count, authorizations: [] };
-    const rows = db.prepare(`SELECT request, workspace, scope, expires FROM decisions JOIN web_requests USING(id)
-      WHERE state='pending' AND expires>? AND revision=? ORDER BY expires, request LIMIT 32`).all(now, revision);
+    const rows = db.prepare(`SELECT request, workspace, scope, expires ${pending} ORDER BY expires, request LIMIT 32`).all(...params);
     const owners = db.prepare("SELECT session FROM web_owners WHERE request=? ORDER BY session");
     return { count, authorizations: rows.map(row => ({ id: row.request, workspace: row.workspace,
       scope: JSON.parse(row.scope as string) as Scope, expires: row.expires, durationMinutes: decisionDurationMs / 60_000,
-      owners: owners.all(row.request!).map(owner => owner.session) })) };
+      owners: owners.all(row.request!).map(owner => owner.session as string).filter(session => settings.sessionIds?.has(session) ?? true) })) };
   });
 }

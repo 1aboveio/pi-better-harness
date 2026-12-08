@@ -22,8 +22,8 @@ test("three affected owners get one shared read-plane diagnosis; a verified reco
 test("one answer survives reopen and is valid only for the exact proposal and trusted workspace", t => {
   const root = mkdtempSync(join(tmpdir(), "pi-decisions-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const settings = (revision: string) => writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: {
-    supervisorMode: { enabled: true, revision, scenarios: ["shared-decisions"] },
+  const settings = (revision: string, sessionIds?: string[]) => writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: {
+    supervisorMode: { enabled: true, revision, scenarios: ["shared-decisions"], ...(sessionIds && { scope: "selected", sessionIds }) },
   } }));
   settings("one");
   const scope = { reference: "deployment-123", operation: "stop observer", host: "r5", resource: "observer-12", effect: "interrupt local watcher" };
@@ -61,4 +61,15 @@ test("one answer survives reopen and is valid only for the exact proposal and tr
   assert.equal(pendingSupervisorDecisions(root, false, decisionDurationMs + 120_000).count, 0);
   const afterSettingsChange = ask("a", "decision-request", {}, decisionDurationMs + 120_000).token!;
   assert.equal(answer(afterSettingsChange, "denied", decisionDurationMs + 120_000).status, "denied");
+
+  settings("three", ["a"]);
+  const selectedToken = ask("a", "decision-request").token!;
+  assert.equal(ask("b", "decision-request").status, "disabled");
+  assert.deepEqual(pendingSupervisorDecisions(root, true, 0).authorizations.map(row => row.owners), [["a"]]);
+  assert.equal(answer(selectedToken, "approved").status, "approved");
+  assert.equal(ask("b", "decision-query", { token: selectedToken }).status, "disabled");
+  const expiringToken = ask("a", "decision-request", {}, decisionDurationMs + 1).token!;
+  settings("four", ["b"]);
+  assert.equal(pendingSupervisorDecisions(root, false, decisionDurationMs + 1).count, 0);
+  assert.throws(() => answer(expiringToken, "approved", decisionDurationMs + 1), /expired/);
 });
