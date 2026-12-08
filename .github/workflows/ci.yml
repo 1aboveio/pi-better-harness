@@ -1072,16 +1072,22 @@ jobs:
           name: sandbox-golden-macos
           path: ${{ runner.temp }}/sandbox-golden-macos
           if-no-files-found: error
-      # One step for the three package suites: same commands, same order, fewer
-      # npm wrappers to keep in sync.
       - name: Run sandbox package confinement suites
         run: |
           set -euo pipefail
           npm test -w packages/sandbox-core
           npm test -w packages/task-sandbox
           npm run sync:task-sandbox
-          node --import tsx --test packages/pi-better-subagents/tests/task_runtime.test.mjs
-          npm test -w packages/pi-better-sandbox
+          # Complete generated-file writes before either consumer starts.
+          npm run pretest -w packages/pi-better-sandbox
+          node --import tsx --test packages/pi-better-subagents/tests/task_runtime.test.mjs &
+          task_runtime=$!
+          npm --ignore-scripts test -w packages/pi-better-sandbox &
+          sandbox_extension=$!
+          status=0
+          wait "$task_runtime" || status=$?
+          wait "$sandbox_extension" || status=$?
+          exit "$status"
       - name: Run local background-task confinement checks
         run: npm run test:sandbox -w packages/pi-better-background-tasks
       # Keep running the harness checks if a package check fails, as the
