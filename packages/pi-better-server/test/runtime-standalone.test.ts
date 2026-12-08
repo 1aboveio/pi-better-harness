@@ -76,6 +76,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
   const packedServer = await execute("npm", ["pack", "--json", "--pack-destination", evidence], join(packWorkspace, "packages/pi-better-server"), env);
   assert.equal(packedServer.code, 0, packedServer.stderr);
   const serverArchive = join(evidence, JSON.parse(packedServer.stdout.slice(packedServer.stdout.indexOf("[")))[0].filename);
+  const packedConsumers: { name: string; archive: string }[] = [];
   for (const name of ["pi-better-subagents", "pi-better-background-tasks"]) {
     const packed = await execute("npm", ["pack", "--json", "--pack-destination", evidence], join(packWorkspace, "packages", name), {
       ...env, PI_RUNTIME_SERVER_PACKAGE_DIR: join(packWorkspace, "packages/pi-better-server"),
@@ -83,14 +84,22 @@ test("packed standalone packages use one pinned socket runtime, including cached
     writeFileSync(join(evidence, `${name}-pack.log`), packed.stderr);
     assert.equal(packed.code, 0, packed.stderr);
     const record = JSON.parse(packed.stdout.slice(packed.stdout.indexOf("[")))[0]; sizes[name] = record.size;
-    archives.push(join(evidence, record.filename));
+    const archive = join(evidence, record.filename);
+    archives.push(archive);
+    packedConsumers.push({ name, archive });
+  }
+  const installations = await Promise.allSettled(packedConsumers.map(async ({ name, archive }) => {
     const install = join(evidence, name); mkdirSync(install);
     writeFileSync(join(install, "package.json"), JSON.stringify({ private: true, type: "module" }));
-    const result = await execute("npm", ["install", "--prefix", install, "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", serverArchive, join(evidence, record.filename)], install, env);
+    const result = await execute("npm", ["install", "--prefix", install, "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", serverArchive, archive], install, env);
     writeFileSync(join(evidence, `${name}-install.log`), result.stdout + result.stderr);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(existsSync(join(install, "node_modules/@earendil-works/pi-coding-agent")), false, "query installation needs no SDK");
-    clients.push(join(install, "node_modules", name, "runtime-client/src/runtime/status-cli.mjs"));
+    return join(install, "node_modules", name, "runtime-client/src/runtime/status-cli.mjs");
+  }));
+  for (const installation of installations) {
+    if (installation.status === "rejected") throw installation.reason;
+    clients.push(installation.value);
   }
   writeFileSync(join(evidence, "package-sizes.json"), JSON.stringify(sizes, null, 2));
   const started = performance.now();
