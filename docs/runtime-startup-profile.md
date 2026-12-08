@@ -10,6 +10,8 @@ A successful attempt retains the verified Server instance with one connection fo
 
 When startup did not verify an owner, explicit task inspection and cancellation can still use an already running Server. Each request verifies the registration, transport, and recorded live owner before sending a task request. The existing task authorization still applies. This does not start Server or change the startup decision.
 
+For exact status, log and stop in Embedded, Pi checks the shared namespace by task ID before submitting the request. If the ID is absent there, Pi can send the exact request to an independently verified live daemon. A failed lookup or a refused or uncertain request does not trigger another submission. New launches and Navigator discovery stay in the selected namespace.
+
 Auto can select Direct after a classified infrastructure failure and a successful shared-state check by that component. Each Auto participant checks its own ability to verify shared state. Every Direct launch still checks its requested capabilities, stored state and current permission policy. Explicit Managed reports a startup failure as unavailable. Direct does not provide durable wait, worker continuation, or Supervisor capabilities unless a separate component selects Managed and supplies the verified Server capability required by the feature.
 
 ## Server consumers

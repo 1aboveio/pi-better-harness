@@ -872,6 +872,7 @@ jobs:
             ${{ runner.temp }}/installed-generations/run.log
             ${{ runner.temp }}/installed-generations/wave0-update-*/installed-entry.json
             ${{ runner.temp }}/installed-generations/wave0-update-*/embedded.json
+            ${{ runner.temp }}/installed-generations/wave0-update-*/embedded-lifecycle.jsonl
             ${{ runner.temp }}/installed-generations/wave0-update-*/artifacts.json
             ${{ runner.temp }}/installed-generations/wave0-update-*/registry-requests.json
             ${{ runner.temp }}/installed-generations/wave0-update-*/*.log

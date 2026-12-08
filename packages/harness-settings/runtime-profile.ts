@@ -1,6 +1,6 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { managedStartupFailure, readRuntimeModeSnapshot, resolveRuntimeMode, type RuntimeBackend, type RuntimeComponent, type RuntimeFailure, type RuntimeModeStatus, type RuntimeProfileStatus } from "./runtime-mode.ts";
+import { managedStartupFailure, readRuntimeModeSnapshot, resolveRuntimeMode, type EmbeddedCompatibilityRefusal, type RuntimeBackend, type RuntimeComponent, type RuntimeFailure, type RuntimeModeStatus, type RuntimeProfileStatus } from "./runtime-mode.ts";
 
 const components = ["subagents", "backgroundTasks"] as const;
 const startupTimeoutMs = 60_000;
@@ -13,6 +13,9 @@ type Decision = Readonly<{ managed: Managed; backends: Readonly<Partial<Record<R
 type Participant = { client: URL; verifyState(): Promise<void> };
 export type EmbeddedHost = {
     root: string; pid: number; instanceId: string; connect(onSupervisorWake?: (event: unknown) => void): EmbeddedConnection; stop(): Promise<void>;
+    hasBackgroundTask(taskId: string): boolean;
+    serverVersion?: string;
+    serverIdentity?: string;
     coordinationStatus?(): { protocol: number; minimumProtocol: number; storageSchema: number; operationRecordVersion: number; capabilities: readonly string[] };
     activeExecutionOwners?(): NonNullable<RuntimeProfileStatus["embedded"]>["owners"];
 };
@@ -52,6 +55,7 @@ class StartupProfile {
     private embeddedFactory?: { generation?: string; start(): Promise<EmbeddedHost> };
     private embeddedHost?: EmbeddedHost;
     private embeddedFailure?: RuntimeFailure;
+    private embeddedCompatibilityRefusal?: EmbeddedCompatibilityRefusal;
 
     constructor(agentDir: string) {
         this.agentDir = agentDir;
@@ -105,7 +109,9 @@ class StartupProfile {
                 backends.backgroundTasks = "embedded";
             } catch (error) {
                 const unsupported = (error as NodeJS.ErrnoException)?.code === "EMBEDDED_UNSUPPORTED";
-                this.embeddedFailure = failure("embedded-coordination", error, unsupported ? "infrastructure-unavailable" : "unsafe-trust-boundary");
+                const compatibility = (error as { sharedBackgroundRefusal?: EmbeddedCompatibilityRefusal })?.sharedBackgroundRefusal;
+                this.embeddedCompatibilityRefusal = compatibility;
+                this.embeddedFailure = failure("embedded-coordination", error, compatibility ? "unsupported-capability" : unsupported ? "infrastructure-unavailable" : "unsafe-trust-boundary");
                 if (!unsupported) refusals.backgroundTasks = this.embeddedFailure;
             }
             if (backends.backgroundTasks === "embedded" || refusals.backgroundTasks) {
@@ -174,6 +180,8 @@ class StartupProfile {
             ...(this.embeddedFactory && { embedded: { generation: this.embeddedFactory.generation,
                 pid: this.embeddedHost?.pid, instanceId: this.embeddedHost?.instanceId,
                 coordination: this.embeddedHost ? "shared" : "unavailable", refusal: this.embeddedFailure,
+                compatibilityRefusal: this.embeddedCompatibilityRefusal, serverVersion: this.embeddedHost?.serverVersion,
+                serverIdentity: this.embeddedHost?.serverIdentity,
                 contract: this.embeddedHost?.coordinationStatus?.(), owners: this.embeddedHost?.activeExecutionOwners?.() } as const }),
             enabled: capabilities.filter(([, enabled]) => enabled).map(([name]) => name),
             unavailable: capabilities.filter(([, enabled]) => !enabled).map(([name]) => name) };

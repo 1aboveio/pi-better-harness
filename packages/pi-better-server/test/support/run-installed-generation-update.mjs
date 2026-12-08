@@ -79,6 +79,7 @@ for (const [task, packageName] of [["build:installer", server], ["build:doctor",
 }
 
 const packages = [];
+const serverIdentities = {};
 function recordPackage(manifest, path) {
   const bytes = readFileSync(path);
   packages.push({ manifest, path, bytes, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}` });
@@ -99,6 +100,7 @@ for (const { [server]: version } of [candidate, next, interrupted]) {
     writeFileSync(serverSource, readFileSync(serverSource, "utf8").replace(JSON.stringify(manifest.version), JSON.stringify(version)));
     manifest.version = version;
   }
+  serverIdentities[version] = createHash("sha256").update(readFileSync(serverSource)).digest("hex");
   // npm may otherwise use the tarball by integrity without making a request.
   if (version === interrupted[server]) manifest.coexistenceFixture = randomUUID();
   await pack(stage, manifest);
@@ -169,7 +171,7 @@ try {
   writeFileSync(join(root, "latest"), candidate[name]);
   // Store expected artifact integrity alongside the acceptance evidence.
   const integrity = Object.fromEntries(packages.map(({ manifest, integrity }) => [`${manifest.name}@${manifest.version}`, integrity]));
-  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity }, null, 2));
+  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity, serverIdentities }, null, 2));
   if (mode !== "embedded") {
     const driver = fileURLToPath(new URL("../installed-coexistence.acceptance.mjs", import.meta.url));
     await run(process.execPath, [driver, pi, root, "installed-entry"], workspace, updatesEnv, 180_000);

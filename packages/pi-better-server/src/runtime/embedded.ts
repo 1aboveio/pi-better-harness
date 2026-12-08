@@ -1,6 +1,6 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { threadId } from "node:worker_threads";
@@ -17,6 +17,7 @@ import { executionOwnerStatus, openSharedBackground, type ExecutionOwner, type S
 import { CatalogAdmission } from "./catalog-admission.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview, type SupervisorWake } from "./supervisor-recipient.ts";
 import { supervisorEventRuntime } from "./supervisor-events.ts";
+import { SERVER_VERSION } from "../version.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -167,6 +168,15 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   };
   const client = connect();
   return { client, connect, root, instanceId: instance, pid: process.pid, threadId,
+    serverVersion: SERVER_VERSION,
+    serverIdentity: shared && generationLease !== undefined
+      ? createHash("sha256").update(readFileSync(new URL("../version.ts", import.meta.url))).digest("hex") : undefined,
+    hasBackgroundTask(taskId: string) {
+      if (!shared || stopping) throw new Error("Embedded Background namespace is unavailable");
+      shared.verify();
+      lease.store.coordinationStatus();
+      return lease.store.listOperations({ taskId }).length !== 0;
+    },
     coordinationStatus: () => coordination,
     activeExecutionOwners() {
       if (!shared || stopping) return;

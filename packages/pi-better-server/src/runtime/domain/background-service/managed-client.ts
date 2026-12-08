@@ -24,8 +24,8 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     const profile = isHostedRuntime(pi.events) ? undefined : observedProfile(agentDir);
     if (profile?.restartRequired('backgroundTasks')) throw profile.componentUnavailable('backgroundTasks');
     const startup = profile && await waitForProfile(profile, signal);
-    const embedded = startup?.backends.backgroundTasks === 'embedded' ? profile?.embedded() : undefined;
-    if (startup && !embedded && !existingTask && (startup.managed.status !== 'available' || startup.backends.backgroundTasks !== 'managed')) {
+    const selectedEmbedded = startup?.backends.backgroundTasks === 'embedded' ? profile?.embedded() : undefined;
+    if (startup && !selectedEmbedded && !existingTask && (startup.managed.status !== 'available' || startup.backends.backgroundTasks !== 'managed')) {
         throw startup.backends.backgroundTasks === 'direct' ? new Error('Background Tasks use Direct in this process.') : profile!.componentUnavailable('backgroundTasks');
     }
     if (!existingTask && list && backgroundListNeedsHistory(input)) {
@@ -39,7 +39,13 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     }
     signal?.throwIfAborted();
     const frozenOwner = startup?.managed.status === 'available' ? startup.managed.owner : undefined;
-    const existingOwner = existingTask && !embedded && !frozenOwner
+    const exactAction = ['bg_task', 'bg_status'].includes(tool) ? input.action : tool.replace(/^bg_task_/, '');
+    const exact = existingTask && typeof input.id === 'string' && input.id.length > 0 && ['status', 'log', 'stop'].includes(String(exactAction));
+    // Resolve an exact ID before writing a grant. An unavailable or denied
+    // request never selects another backend, and no request is replayed there.
+    const legacyExact = selectedEmbedded && exact && !selectedEmbedded.hasBackgroundTask(input.id as string);
+    const embedded = legacyExact ? undefined : selectedEmbedded;
+    const existingOwner = legacyExact || existingTask && !embedded && !frozenOwner
         ? await verifyExistingManagedOwner(agentDir, new URL('../runtime-client/src/runtime/', import.meta.url)) : undefined;
     signal?.throwIfAborted();
     const root = embedded?.root ?? existingOwner?.agentDir ?? realpathSync(agentDir);
@@ -61,7 +67,9 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     signal?.addEventListener('abort', abort, { once: true });
     try {
         const hello = await client.ready;
-        if (!embedded) verifyRuntimeOwner(frozenOwner ?? existingOwner, registration.serverDir, hello.instanceId, hello.build?.contentId);
+        if (legacyExact && hello.instanceId !== existingOwner?.instanceId)
+            throw new Error('Managed Background owner changed before submission');
+        if (!embedded) verifyRuntimeOwner(existingOwner ?? frozenOwner, registration.serverDir, hello.instanceId, hello.build?.contentId);
         else if (hello.instanceId !== embedded.instanceId || !hello.capabilities?.includes('runtime-shared-background-v1'))
             throw new Error('Unverified Embedded Background connection');
         const policy = currentForegroundSandboxPolicy(pi);
@@ -95,7 +103,8 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
             checking = false;
         } });
         signal?.throwIfAborted();
-        return await client.request('runtime_background_tool', { authority: { id, secret } }, { trackLaunchOutcome: spawning });
+        const result = await client.request('runtime_background_tool', { authority: { id, secret } }, { trackLaunchOutcome: spawning });
+        return legacyExact ? { ...result, details: { ...result.details, executionMode: 'managed' } } : result;
     }
     catch (error) {
         requestError = error;

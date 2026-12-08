@@ -34,6 +34,7 @@ class StartupProfile {
     embeddedFactory;
     embeddedHost;
     embeddedFailure;
+    embeddedCompatibilityRefusal;
     constructor(agentDir) {
         this.agentDir = agentDir;
         try {
@@ -92,7 +93,9 @@ class StartupProfile {
             }
             catch (error) {
                 const unsupported = error?.code === "EMBEDDED_UNSUPPORTED";
-                this.embeddedFailure = failure("embedded-coordination", error, unsupported ? "infrastructure-unavailable" : "unsafe-trust-boundary");
+                const compatibility = error?.sharedBackgroundRefusal;
+                this.embeddedCompatibilityRefusal = compatibility;
+                this.embeddedFailure = failure("embedded-coordination", error, compatibility ? "unsupported-capability" : unsupported ? "infrastructure-unavailable" : "unsafe-trust-boundary");
                 if (!unsupported)
                     refusals.backgroundTasks = this.embeddedFailure;
             }
@@ -166,6 +169,8 @@ class StartupProfile {
             ...(this.embeddedFactory && { embedded: { generation: this.embeddedFactory.generation,
                     pid: this.embeddedHost?.pid, instanceId: this.embeddedHost?.instanceId,
                     coordination: this.embeddedHost ? "shared" : "unavailable", refusal: this.embeddedFailure,
+                    compatibilityRefusal: this.embeddedCompatibilityRefusal, serverVersion: this.embeddedHost?.serverVersion,
+                    serverIdentity: this.embeddedHost?.serverIdentity,
                     contract: this.embeddedHost?.coordinationStatus?.(), owners: this.embeddedHost?.activeExecutionOwners?.() } }),
             enabled: capabilities.filter(([, enabled]) => enabled).map(([name]) => name),
             unavailable: capabilities.filter(([, enabled]) => !enabled).map(([name]) => name) };

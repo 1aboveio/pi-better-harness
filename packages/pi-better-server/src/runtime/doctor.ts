@@ -317,11 +317,20 @@ export async function collectDoctorReport(options: Options, operations: Operatio
   const embedded = processProfile?.embedded;
   if (embedded) {
     const contract = embedded.contract;
+    const refusal = embedded.compatibilityRefusal;
     add("execution.embedded", "embedded", embedded.coordination === "shared" ? "pass" : "warn",
-      embedded.coordination === "shared" ? "embedded-shared" : "embedded-unavailable", "Process-local Background host and coordination contract.", {
+      embedded.coordination === "shared" ? "embedded-shared" : "embedded-unavailable",
+      refusal?.cause === "unsupported-schema" ? "The shared Background database uses an unsupported storage schema. Its records were left in place."
+        : refusal?.cause === "incompatible-layout" ? "The database is outside the supported shared Background layout. Its records were left in place."
+        : "Process-local Background host and coordination contract.", {
         host: "embedded", coordination: embedded.coordination, pid: embedded.pid ?? null, instanceId: embedded.instanceId ?? null,
         retainedGeneration: embedded.generation ? basename(dirname(dirname(embedded.generation))) : null,
-        ...(contract && { ...contract, migration: "none" }), ...(embedded.refusal && launchEvidence(embedded.refusal)),
+        serverVersion: embedded.serverVersion ?? null,
+        serverIdentity: embedded.serverIdentity ?? null,
+        migration: contract ? "none" : refusal?.migration ?? "not-attempted",
+        ...(contract && { ...contract, observedSchema: contract.storageSchema, supportedSchema: contract.storageSchema }),
+        ...(refusal && { refusalCause: refusal.cause, observedSchema: refusal.observedSchema, supportedSchema: refusal.supportedSchema }),
+        ...(embedded.refusal && launchEvidence(embedded.refusal)),
       });
     if (embedded.coordination === "shared") {
       add("execution.embedded.owners", "embedded", embedded.owners ? "pass" : "unknown", embedded.owners ? "reservation-owners" : "owners-unavailable",

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
@@ -14,10 +14,13 @@ assert.ok(pi && root && process.env.COEXIST_REGISTRY);
 const agent = join(root, "agent"), cwd = join(root, "project");
 const settings = join(agent, "settings.json"), reportPath = join(root, "embedded.json");
 const model = fileURLToPath(new URL("./fixtures/agent/extensions/fake.ts", import.meta.url));
+const reloadProbe = fileURLToPath(new URL("./support/installed-embedded-reload.ts", import.meta.url));
+const lifecyclePath = join(root, "embedded-lifecycle.jsonl");
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const artifacts = json(join(root, "artifacts.json"));
 const env = { PATH: `${dirname(pi)}${delimiter}${process.env.PATH}`, HOME: join(root, "home"), LC_ALL: "C", TMPDIR: join(root, "tmp"),
   PI_CODING_AGENT_DIR: agent, PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
+  PI_TEST_EMBEDDED_LIFECYCLE: lifecyclePath,
   npm_config_cache: process.env.npm_config_cache, npm_config_registry: process.env.COEXIST_REGISTRY, npm_config_ignore_scripts: "true" };
 const hosts = [];
 const report = { stage: "startup", pi: artifacts.piVersion, node: process.version };
@@ -35,10 +38,10 @@ async function until(label, read, duration = 12000) {
   throw new Error(label);
 }
 
-function foreground(label, session) {
-  const args = ["--mode", "rpc", "--provider", "fake", "--model", "fake-1", "-e", model];
+function foreground(label, session, extraEnv = {}) {
+  const args = ["--mode", "rpc", "--provider", "fake", "--model", "fake-1", "-e", model, "-e", reloadProbe];
   if (session) args.push("--session", session);
-  const child = spawn(pi, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(pi, args, { cwd, env: { ...env, ...extraEnv }, stdio: ["pipe", "pipe", "pipe"] });
   const exit = opened(child), log = join(root, `${label}.log`), events = [];
   const start = performance.now();
   let sequence = 0;
@@ -48,14 +51,14 @@ function foreground(label, session) {
   });
   child.stderr.on("data", bytes => appendFileSync(log, bytes));
   child.stdin.on("error", () => { /* Exit is checked by the caller. */ });
-  const find = (predicate, after = 0) => until(`${label}: missing Pi event, see ${log}`, () => {
+  const find = (predicate, after = 0, duration) => until(`${label}: missing Pi event, see ${log}`, () => {
     if (child.exitCode !== null || child.signalCode !== null) throw new Error(`${label} exited early, see ${log}`);
     return events.slice(after).find(predicate);
-  });
+  }, duration);
   const rpc = async (type, fields = {}) => {
     const id = `${label}-${++sequence}`;
     child.stdin.write(JSON.stringify({ id, type, ...fields }) + "\n");
-    const reply = await find(event => event.id === id && event.type === "response");
+    const reply = await find(event => event.id === id && event.type === "response", 0, sequence === 1 ? 35000 : undefined);
     assert.equal(reply.success, true, JSON.stringify(reply));
     return reply.data;
   };
@@ -71,7 +74,7 @@ function foreground(label, session) {
   return host;
 }
 
-async function doctor(host, executionOwnerPid) {
+async function doctor(host, expectedPackage, executionOwnerPid) {
   const after = host.events.length;
   await host.rpc("prompt", { message: "/harness-doctor" });
   const result = await host.find(event => event.type === "extension_ui_request" && event.method === "notify" &&
@@ -81,6 +84,11 @@ async function doctor(host, executionOwnerPid) {
   assert.match(row, new RegExp(`pid=${host.child.pid}\\b`));
   assert.match(row, /\bprotocol=2\b/);
   assert.match(row, /\bstorageSchema=4\b/);
+  const expectedVersion = expectedPackage["pi-better-server"];
+  const expectedIdentity = artifacts.serverIdentities[expectedVersion];
+  assert.match(expectedIdentity, /^[a-f0-9]{64}$/);
+  assert.equal(row.match(/\bserverVersion=(\S+)/)?.[1], expectedVersion);
+  assert.equal(row.match(/\bserverIdentity=(\S+)/)?.[1], expectedIdentity);
   if (executionOwnerPid) {
     const owners = result.message.split("\n").find(line => line.includes("execution.embedded.owners"));
     assert.match(owners ?? "", new RegExp(`owners=${executionOwnerPid}/[a-f0-9-]{36}/verified`));
@@ -106,6 +114,133 @@ function installed(generation) {
   }
 }
 
+async function navigator(coordinatorPath) {
+  const label = "navigator-owned-task";
+  const origin = foreground("navigator-origin");
+  const started = await origin.tool("bg_task_spawn", { name: label, shell: false, callback: false, timeout_seconds: 75,
+    argv: [process.execPath, "-e", "console.log(String.fromCharCode(78,65,86,45,76,79,71));setInterval(()=>{},1000);"] });
+  assert.equal(started.isError, false, JSON.stringify(started));
+  const id = started.result.details.id;
+  const session = (await origin.rpc("get_state")).sessionFile;
+  await close(origin);
+  const socket = `pi-embedded-${randomUUID().slice(0, 8)}`;
+  const tmux = (...args) => execFileSync("tmux", ["-L", socket, ...args], { encoding: "utf8", cwd, env });
+  const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+  const command = ["env", "-i", ...Object.entries(env).map(([key, value]) => `${key}=${value}`), "TERM=xterm-256color",
+    pi, "--provider", "fake", "--model", "fake-1", "-e", model, "--session", session].map(quote).join(" ");
+  const key = name => tmux("send-keys", "-t", "proof", name);
+  const pane = () => tmux("capture-pane", "-p", "-t", "proof");
+  const screen = (label, matches) => until(`Navigator ${label}; see ${root}/navigator-screen.log`, () => {
+    const text = pane();
+    writeFileSync(join(root, "navigator-screen.log"), text);
+    if (!matches(text)) return;
+    writeFileSync(join(root, `navigator-${label}.log`), text);
+    return text;
+  });
+  try {
+    tmux("new-session", "-d", "-s", "proof", "-x", "130", "-y", "55", "-c", cwd, command);
+    await screen("ready", text => /Navigator|fake-1/.test(text));
+    await screen("list", text => text.split("\n").some(line => line.includes(label) && /process running/.test(line)));
+    const detail = () => { key("Left"); key("Enter"); };
+    detail();
+    await screen("log", text => /Background Tasks \(durable\)/.test(text) && /NAV-LOG/.test(text));
+    const held = new DatabaseSync(coordinatorPath);
+    try {
+      held.exec("BEGIN IMMEDIATE");
+      key("x");
+      await screen("armed", text => text.includes("x again to stop"));
+      key("x");
+      await screen("stop-refused", text => text.includes("Background stop failed") && /Another process is writing|store-busy/.test(text));
+      assert.equal(held.prepare("SELECT phase FROM operations WHERE task_id=?").get(id).phase, "running");
+    } finally { held.close(); }
+    if (!/Background Tasks \(durable\)/.test(pane())) detail();
+    key("x");
+    await screen("retry-armed", text => text.includes("x again to stop"));
+    key("x");
+    await screen("stopped", text => text.split("\n").some(line => line.includes(label) && /\bcancelled\b/.test(line)));
+    const checked = new DatabaseSync(coordinatorPath, { readOnly: true });
+    try {
+      await until("Navigator did not terminalize the owned operation", () => checked.prepare("SELECT terminal_outcome FROM operations WHERE task_id=?").get(id).terminal_outcome === "cancelled");
+    } finally { checked.close(); }
+    return { id, liveLog: "NAV-LOG", heldWriteRefused: true, terminal: "cancelled" };
+  } finally {
+    try { tmux("kill-server"); } catch { /* The private terminal may already have exited. */ }
+  }
+}
+
+async function legacyResume(config, coordinatorPath) {
+  const entry = fileURLToPath(new URL("./support/owned-daemon.ts", import.meta.url));
+  const pinned = json(join(agent, "npm/node_modules/pi-better-harness/node_modules/pi-better-background-tasks/runtime-client/artifacts",
+    `${process.platform}-${process.arch}.json`)).build.nodeVersion;
+  const daemonLog = join(root, "legacy-daemon.log");
+  const serverDir = join(root, "legacy-server");
+  const daemon = spawn(process.execPath, ["--import", "tsx", entry, "--installed-background-fixture"], {
+    cwd: dirname(entry), env: { ...env, PI_SERVER_DIR: serverDir }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exit = opened(daemon);
+  for (const stream of [daemon.stdout, daemon.stderr]) stream.on("data", bytes => appendFileSync(daemonLog, bytes));
+  async function stopDaemon() {
+    if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill("SIGTERM");
+    const timer = setTimeout(() => daemon.kill("SIGKILL"), 5000);
+    try { return await exit; }
+    finally { clearTimeout(timer); }
+  }
+  const ownerRecord = () => {
+    const directory = join(serverDir, "daemon-owner"), files = readdirSync(directory);
+    assert.equal(files.length, 1);
+    return json(join(directory, files[0]));
+  };
+  try {
+    await until(`Private daemon did not listen; see ${daemonLog}`, () => existsSync(join(serverDir, "pi-server.sock")));
+    const owner = ownerRecord();
+    assert.equal(owner.pid, daemon.pid);
+    config.piBetterHarness.runtime = { executionMode: "managed" };
+    writeFileSync(settings, JSON.stringify(config));
+    const original = foreground("legacy-managed", undefined, { PI_SERVER_NODE_VERSION: pinned });
+    const marker = join(root, "legacy.executions");
+    const started = await launch(original, marker, true);
+    assert.equal(started.result.details?.executionMode, "managed", JSON.stringify(started));
+    const id = started.result.details.id;
+    const session = (await original.rpc("get_state")).sessionFile;
+    await until("Legacy Background command did not start", () => existsSync(marker));
+    await close(original);
+    delete config.piBetterHarness.runtime;
+    writeFileSync(settings, JSON.stringify(config));
+    const resumed = foreground("legacy-resumed-auto", session);
+    const local = await launch(resumed, join(root, "legacy-resumed-embedded.executions"), false);
+    assert.equal(local.result.details?.executionMode, "embedded", JSON.stringify(local));
+    const status = await resumed.tool("bg_task_status", { id, verbose: true });
+    assert.equal(status.result.details.executionMode, "managed");
+    assert.equal(JSON.parse(status.result.content[0].text).status, "running");
+    const log = await resumed.tool("bg_task_log", { id });
+    assert.equal(log.result.details.executionMode, "managed");
+    assert.match(log.result.content[0].text, /embedded-proof/);
+    const foreign = foreground("legacy-foreign-auto");
+    const denied = await foreign.tool("bg_task_stop", { id });
+    assert.match(denied.result.content[0].text, /not_accepted: task belongs to another execution owner/);
+    await close(foreign);
+    const stopped = await resumed.tool("bg_task_stop", { id });
+    assert.equal(stopped.result.details.executionMode, "managed");
+    assert.match(stopped.result.content[0].text, /cancelled \(terminal\)/);
+    assert.deepEqual(ownerRecord(), owner);
+    assert.equal(readFileSync(marker, "utf8"), "started\n");
+    const shared = new DatabaseSync(coordinatorPath, { readOnly: true });
+    try { assert.equal(shared.prepare("SELECT count(*) AS count FROM operations WHERE task_id=?").get(id).count, 0); }
+    finally { shared.close(); }
+    assert.deepEqual(await stopDaemon(), { code: 0, signal: null });
+    const unavailable = await resumed.tool("bg_task_stop", { id });
+    assert.equal(unavailable.isError, true, JSON.stringify(unavailable));
+    assert.match(unavailable.result.content[0].text, /ENOENT|existing runtime owner/);
+    assert.equal(existsSync(join(serverDir, "pi-server.sock")), false);
+    assert.equal(readFileSync(marker, "utf8"), "started\n");
+    await close(resumed);
+    return { id, originalOwnerPid: owner.pid, sameDaemon: true, status: "running", log: "embedded-proof", terminal: "cancelled", foreignRefused: true, ownerAbsentRefused: true };
+  } finally {
+    const result = await stopDaemon();
+    if (result.code !== 0) report.daemonCleanup = result;
+  }
+}
+
 try {
   installed(artifacts.candidate);
   const config = json(settings);
@@ -123,7 +258,7 @@ try {
   const id = original.result.details.id;
   assert.ok(id, JSON.stringify(original));
   report.a.task = id;
-  report.a.doctor = await doctor(a);
+  report.a.doctor = await doctor(a, artifacts.candidate);
   const timings = [];
   for (let index = 0; index < 12; index++) {
     const at = performance.now();
@@ -147,8 +282,9 @@ try {
   const b = foreground("embedded-B", session);
   await b.rpc("get_state");
   report.b = { pid: b.child.pid, startupMs: performance.now() - b.start };
-  report.b.doctor = await doctor(b, a.child.pid);
-  assert.notEqual(report.a.doctor.match(/retainedGeneration=(\S+)/)?.[1], report.b.doctor.match(/retainedGeneration=(\S+)/)?.[1]);
+  report.b.doctor = await doctor(b, artifacts.next, a.child.pid);
+  assert.notEqual(artifacts.serverIdentities[artifacts.candidate["pi-better-server"]], artifacts.serverIdentities[artifacts.next["pi-better-server"]]);
+  assert.equal(await doctor(a, artifacts.candidate), report.a.doctor);
   const observed = await b.tool("bg_task_status", { id, verbose: true });
   assert.equal(observed.isError, false, JSON.stringify(observed));
   assert.match(observed.result.content[0].text, /running/);
@@ -183,17 +319,26 @@ try {
   assert.equal(callbacks().length, 1);
   report.backgroundCompletion = callbacks()[0].id;
   report.stage = "session-lifecycle";
-  await b.rpc("prompt", { message: "/reload" });
-  assert.equal(await doctor(b), report.b.doctor);
+  const currentLifecycle = () => entries(lifecyclePath).filter(entry => entry.pid === b.child.pid);
+  const beforeReload = currentLifecycle().at(-1);
+  const afterEvent = b.events.length;
+  await b.rpc("prompt", { message: "/fixture-reload" });
+  const reinitialized = await until("Pi reload did not reinitialize the extension", () => currentLifecycle().find(event => event.phase === "start" && event.reason === "reload"));
+  assert.notEqual(reinitialized.instance, beforeReload.instance);
+  assert.equal(reinitialized.sessionId, beforeReload.sessionId);
+  assert.ok(currentLifecycle().some(event => event.phase === "shutdown" && event.reason === "reload" && event.instance === beforeReload.instance));
+  assert.equal(b.events.slice(afterEvent).some(event => event.type === "agent_start"), false);
+  report.reload = { before: beforeReload, after: reinitialized };
+  assert.equal(await doctor(b, artifacts.next), report.b.doctor);
   assert.equal((await b.rpc("get_state")).sessionFile, session);
   const fork = await b.rpc("clone");
   assert.equal(fork.cancelled, false);
   assert.notEqual((await b.rpc("get_state")).sessionFile, session);
   const foreignStop = await b.tool("bg_task_stop", { id });
-  assert.match(foreignStop.result.content[0].text, /not_accepted: task belongs to another execution owner/);
+  assert.match(foreignStop.result.content[0].text, /not_accepted: task belongs to another (execution owner|branch)/);
   assert.equal((await b.rpc("new_session")).cancelled, false);
   assert.equal((await b.rpc("switch_session", { sessionPath: session })).cancelled, false);
-  assert.equal(await doctor(b), report.b.doctor);
+  assert.equal(await doctor(b, artifacts.next), report.b.doctor);
   assert.equal(callbacks().length, 1);
   report.lifecycle = ["reload", "fork", "new", "resume"];
   report.stage = "independent-work";
@@ -220,6 +365,8 @@ try {
   assert.match(status.result.content[0].text, /succeeded/);
   await close(recovered);
   report.lastForegroundExit = { task: running, detachedRunnerFinished: true, terminalResultObservedOnResume: true };
+  report.stage = "navigator-controls";
+  report.navigator = await navigator(coordinatorPath);
   report.stage = "supervisor-native-recipient";
   // Produce a confirmed review through the coordinator for a synthetic, inactive session.
   // Delivery, fresh scope verification, and transcript receipt all run in normal installed Pi.
@@ -301,11 +448,20 @@ try {
     event.message?.includes("execution.embedded (embedded-unavailable)"));
   assert.match(unavailable.message, /execution\.profile[^\n]+enabled=Subagent launches\b/);
   assert.match(unavailable.message, /execution\.embedded[^\n]+failureStage=embedded-coordination/);
+  const refusal = unavailable.message.split("\n").find(line => line.includes("execution.embedded (embedded-unavailable)"));
+  for (const field of ["observedSchema=99", "supportedSchema=4", "refusalCause=unsupported-schema", "migration=refused", "admission=not-submitted"]) {
+    assert.ok(refusal?.includes(field), refusal);
+  }
   assert.equal(existsSync(refusedMarker), false);
   assert.equal(existsSync(join(agent, "server-registration-v1.json")), false);
   await close(degraded);
   assert.equal(digest(), before);
-  report.degraded = { refused: refused.result.content[0].text, databaseUnchanged: true, isolatedSubagents: true };
+  report.degraded = { refused: refused.result.content[0].text, doctor: refusal, databaseUnchanged: true, isolatedSubagents: true };
+  const restore = new DatabaseSync(coordinatorPath);
+  try { restore.exec("UPDATE schema_meta SET value='4' WHERE key='schema_version'"); }
+  finally { restore.close(); }
+  report.stage = "legacy-exact-resume";
+  report.legacy = await legacyResume(config, coordinatorPath);
   report.stage = "done";
 } catch (error) {
   report.firstFailure = String(error.stack ?? error);
