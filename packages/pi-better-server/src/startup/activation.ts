@@ -405,10 +405,17 @@ export const defaultActivationPorts: ActivationPorts = {
     // Server owner release precedes its process exit and the guardian's release.
     // Preserve the old recovery owner until it observes that exact clean exit.
     const deadline = Date.now() + 5000;
-    while (inspectDaemonOwner(request.serverDir, "guardian-owner").status === "live") {
+    for (;;) {
+      const guardian = inspectDaemonOwner(request.serverDir, "guardian-owner");
+      if (guardian.status === "missing" || guardian.status === "dead") break;
+      // Release removes the owner file before the directory. An ambiguous read
+      // can be transient, but it does not permit starting another guardian.
       const owner = inspectDaemonOwner(request.serverDir);
       if (owner.status === "live" || owner.status === "ambiguous") throw new Error("runtime-unhealthy: existing server owner still prevents activation");
-      if (Date.now() >= deadline) throw new Error("runtime-unhealthy: previous guardian has not released ownership; no replacement launched");
+      if (Date.now() >= deadline) {
+        const reason = guardian.status === "ambiguous" ? "guardian ownership is ambiguous" : "previous guardian has not released ownership";
+        throw new Error(`runtime-unhealthy: ${reason}; no replacement launched`);
+      }
       await delay(25);
     }
     const env: NodeJS.ProcessEnv = { ...process.env, PI_SERVER_AGENT: "pi", PI_SERVER_DIR: request.serverDir, PI_CODING_AGENT_DIR: request.agentDir,

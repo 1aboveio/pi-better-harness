@@ -3,16 +3,21 @@
  * execute the selected launcher with its own interpreter and SDK.
  */
 import { spawn } from 'node:child_process';
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, constants, fstatSync, statSync } from 'node:fs';
 import { delimiter, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import './child-preflight.mjs';
 try {
     if (process.platform === "win32")
         (await import("./shared-windows-native.mjs")).ownWindowsWorkerTree();
-    const [binary, ...args] = process.argv.slice(2);
+    const retained = process.argv[2] === '--runtime-generation-lease';
+    const [binary, ...args] = process.argv.slice(retained ? 3 : 2);
+    if (retained && !fstatSync(4).isFIFO())
+        throw new Error('Missing retained runtime generation lease');
     const launcherArgs = ['--extension', fileURLToPath(new URL('./child-preflight.mjs', import.meta.url)), ...args];
-    if (process.platform !== 'win32' && typeof process.execve === 'function') {
+    // Node execve closes descriptors above stderr. The existing supervised
+    // spawn path keeps the lease in the Pi CLI even if this wrapper dies.
+    if (!retained && process.platform !== 'win32' && typeof process.execve === 'function') {
         // execve does not search PATH. Resolve only executable files; let spawn
         // report lookup errors below rather than invoking Node's fatal execve error.
         const candidates = binary.includes('/') ? [binary]
@@ -37,7 +42,7 @@ try {
     // Windows cannot execute npm's shell shims or a JS bin directly.
     const nodeCli = process.platform === 'win32' && /^\.[cm]?js$/i.test(extname(binary));
     const child = spawn(nodeCli ? process.execPath : binary, nodeCli ? [binary, ...launcherArgs] : launcherArgs, {
-        stdio: 'inherit', env: process.env, detached: false, windowsHide: true,
+        stdio: retained ? ['inherit', 'inherit', 'inherit', 'ignore', 4] : 'inherit', env: process.env, detached: false, windowsHide: true,
     });
     const forwards = new Map(['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'].map(signal => {
         const forward = () => child.kill(signal);

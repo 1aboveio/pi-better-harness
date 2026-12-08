@@ -28,7 +28,7 @@ export function windowsPiLauncher(getPackageDir) {
     return launcher;
 }
 /** The active SDK owns its Windows npm bin. POSIX launchers keep their own interpreter. */
-export function childRuntimeCommand(directory, args, getPackageDir) {
+export function childRuntimeCommand(directory, args, getPackageDir, retained = false) {
     let launcher;
     if (process.platform === "win32") {
         launcher = windowsPiLauncher(getPackageDir);
@@ -44,7 +44,7 @@ export function childRuntimeCommand(directory, args, getPackageDir) {
         }
         launcher = posixPi;
     }
-    return { file: process.execPath, fileArgs: [join(directory, "child-runtime.mjs"), launcher, ...args] };
+    return { file: process.execPath, fileArgs: [join(directory, "child-runtime.mjs"), ...(retained ? ["--runtime-generation-lease"] : []), launcher, ...args] };
 }
 /** Spawn `file fileArgs`, streaming stdout+stderr to `logPath`. Detached. */
 export function spawnDetached(args) {
@@ -53,8 +53,9 @@ export function spawnDetached(args) {
     let proc;
     try {
         const direct = args.foregroundOwned;
-        proc = spawn(direct ? process.execPath : args.file, direct ? [fileURLToPath(new URL("./direct-worker.mjs", import.meta.url)), args.file, ...args.fileArgs] : args.fileArgs, {
-            stdio: direct ? ["ignore", outFd, outFd, "ipc"] : ["ignore", outFd, outFd],
+        const lease = args.generationFd === undefined ? [] : [args.generationFd];
+        proc = spawn(direct ? process.execPath : args.file, direct ? [fileURLToPath(new URL("./direct-worker.mjs", import.meta.url)), ...(lease.length ? ["--runtime-generation-lease"] : []), args.file, ...args.fileArgs] : args.fileArgs, {
+            stdio: direct ? ["ignore", outFd, outFd, "ipc", ...lease] : ["ignore", outFd, outFd, ...(lease.length ? ["ignore", ...lease] : [])],
             cwd: args.cwd,
             detached: true,
             windowsHide: true,

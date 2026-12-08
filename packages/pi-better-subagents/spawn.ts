@@ -30,7 +30,7 @@ export function windowsPiLauncher(getPackageDir: () => string) {
 }
 
 /** The active SDK owns its Windows npm bin. POSIX launchers keep their own interpreter. */
-export function childRuntimeCommand(directory: string, args: string[], getPackageDir: () => string) {
+export function childRuntimeCommand(directory: string, args: string[], getPackageDir: () => string, retained = false) {
     let launcher: string;
     if (process.platform === "win32") {
         launcher = windowsPiLauncher(getPackageDir);
@@ -41,7 +41,7 @@ export function childRuntimeCommand(directory: string, args: string[], getPackag
         }
         launcher = posixPi;
     }
-    return { file: process.execPath, fileArgs: [join(directory, "child-runtime.mjs"), launcher, ...args] };
+    return { file: process.execPath, fileArgs: [join(directory, "child-runtime.mjs"), ...(retained ? ["--runtime-generation-lease"] : []), launcher, ...args] };
 }
 
 export interface SpawnResult {
@@ -60,6 +60,7 @@ export function spawnDetached(args: {
     /** Extra environment for the child, layered over this process's environment. */
     env?: Record<string, string>;
     foregroundOwned?: boolean;
+    generationFd?: number;
 }): SpawnResult {
     mkdirSync(dirname(args.logPath), { recursive: true });
     const outFd = openSync(args.logPath, "w");
@@ -67,9 +68,10 @@ export function spawnDetached(args: {
     let proc;
     try {
         const direct = args.foregroundOwned;
+        const lease = args.generationFd === undefined ? [] : [args.generationFd];
         proc = spawn(direct ? process.execPath : args.file,
-            direct ? [fileURLToPath(new URL("./direct-worker.mjs", import.meta.url)), args.file, ...args.fileArgs] : args.fileArgs, {
-            stdio: direct ? ["ignore", outFd, outFd, "ipc"] : ["ignore", outFd, outFd],
+            direct ? [fileURLToPath(new URL("./direct-worker.mjs", import.meta.url)), ...(lease.length ? ["--runtime-generation-lease"] : []), args.file, ...args.fileArgs] : args.fileArgs, {
+            stdio: direct ? ["ignore", outFd, outFd, "ipc", ...lease] : ["ignore", outFd, outFd, ...(lease.length ? ["ignore", ...lease] as const : [])],
             cwd: args.cwd,
             detached: true,
             windowsHide: true,

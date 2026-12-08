@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
-import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { closeSync, constants, cpSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 export function privateDirectory(path: string, sharedRead = false) {
   const stat = lstatSync(path);
@@ -20,58 +22,166 @@ function within(root: string, path: string) {
   return subpath !== ".." && !subpath.startsWith(`..${sep}`) && !isAbsolute(subpath);
 }
 
-/** Spot changes during copying, including a package directory replaced by npm. */
-function fingerprint(root: string) {
+type PackageEntry = { version?: string; optional?: boolean; os?: string[]; cpu?: string[]; link?: boolean };
+export type Generation = { root: string; leaseFd: number; bytes: number; reclaimed: string[] };
+
+function safeFile(path: string) {
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isFile() || stat.uid !== BigInt(process.getuid!()) || (stat.mode & 0o022n)) throw new Error(`Unsafe npm metadata ${path}`);
+  return stat;
+}
+
+function readLock(path: string) {
+  const stat = safeFile(path);
+  const content = readFileSync(path, "utf8");
+  const { lockfileVersion, packages } = JSON.parse(content);
+  if (lockfileVersion !== 3 || !packages || typeof packages !== "object" || Array.isArray(packages)) {
+    throw new Error(`Expected npm lockfile version 3 at ${path}`);
+  }
+  return { stat, content, packages: packages as Record<string, PackageEntry> };
+}
+
+function supports(values: string[] | undefined, value: string) {
+  if (!values?.length) return true;
+  if (values.includes(`!${value}`)) return false;
+  return values.every(item => item.startsWith("!")) || values.includes(value) || values.includes("any");
+}
+
+/** npm writes its hidden lock after reification. Reject a stable but unfinished tree too. */
+function installedTree(npm: string) {
+  const root = join(npm, "node_modules");
+  const publicLock = readLock(join(npm, "package-lock.json"));
+  const hiddenLock = readLock(join(root, ".package-lock.json"));
+  const packages = new Map(Object.entries(hiddenLock.packages));
+  if (!packages.has("node_modules/pi-better-harness")) throw new Error("Harness is missing from the npm installed lock");
   const hash = createHash("sha256");
-  function visit(path: string) {
+  let bytes = 0;
+  const stamp = (stat: typeof hiddenLock.stat) => [stat.dev, stat.ino, stat.ctimeNs, stat.size, stat.mode].map(String);
+  hash.update(JSON.stringify([stamp(publicLock.stat), stamp(hiddenLock.stat)]));
+  hash.update(publicLock.content).update(hiddenLock.content);
+  for (const [path, entry] of packages) {
+    if (!entry?.version || entry.link || !isDeepStrictEqual(entry, publicLock.packages[path])) {
+      throw new Error(`npm lockfiles disagree at ${path}`);
+    }
+  }
+  for (const [path, entry] of Object.entries(publicLock.packages)) {
+    if (!path || packages.has(path)) continue;
+    if (!entry.optional || (supports(entry.os, process.platform) && supports(entry.cpu, process.arch))) {
+      throw new Error(`npm installed lock is missing ${path}`);
+    }
+  }
+  function visit(path: string, layout: "modules" | "scope" | "package" | "files") {
     const stat = lstatSync(path, { bigint: true });
     if (stat.uid !== BigInt(process.getuid!()) || (!stat.isSymbolicLink() && (stat.mode & 0o022n))) throw new Error(`Unsafe installed runtime path ${path}`);
-    hash.update(JSON.stringify([relative(root, path), stat.ino.toString(), stat.size.toString(), stat.ctimeNs.toString()]));
+    // Rewriting the hidden lock can advance node_modules' ctime. All package
+    // entries, including files changed in place, must predate that commit.
+    if (path !== root && stat.ctimeNs > hiddenLock.stat.ctimeNs) throw new Error(`Installed path changed after npm committed ${path}`);
+    const key = relative(npm, path);
+    hash.update(JSON.stringify([key, stamp(stat)]));
+    if (layout === "package") {
+      const entry = packages.get(key);
+      const manifest = join(path, "package.json");
+      if (!stat.isDirectory() || !entry) throw new Error(`Uncommitted npm package directory ${path}`);
+      safeFile(manifest);
+      if (JSON.parse(readFileSync(manifest, "utf8")).version !== entry.version) throw new Error(`Installed package differs from the npm lock at ${path}`);
+      packages.delete(key);
+    }
     if (stat.isSymbolicLink()) {
       const target = readlinkSync(path);
       if (isAbsolute(target) || !within(root, resolve(dirname(path), target)) || !within(root, realpathSync(path))) {
         throw new Error(`Runtime dependency escapes the npm tree at ${path}`);
       }
+      if (layout !== "files") throw new Error(`Unsupported linked npm path ${path}`);
+      hash.update(target);
     } else if (stat.isDirectory()) {
-      for (const entry of readdirSync(path).sort()) visit(join(path, entry));
-    } else if (!stat.isFile()) throw new Error(`Unsupported runtime file ${path}`);
+      for (const name of readdirSync(path).sort()) {
+        let child: typeof layout = "files";
+        if (layout === "modules") {
+          if (name.startsWith(".") && name !== ".bin" && name !== ".package-lock.json") throw new Error(`Unexpected npm entry ${join(path, name)}`);
+          if (!name.startsWith(".")) child = name.startsWith("@") ? "scope" : "package";
+        } else if (layout === "scope") child = "package";
+        else if (name === "node_modules") child = "modules";
+        visit(join(path, name), child);
+      }
+    } else if (!stat.isFile() || layout !== "files") throw new Error(`Unsupported runtime file ${path}`);
+    else bytes += Number(stat.size);
   }
-  visit(root);
-  return hash.digest("hex");
+  visit(root, "modules");
+  if (packages.size) throw new Error(`Installed npm package is missing at ${packages.keys().next().value}`);
+  return { fingerprint: hash.digest("hex"), bytes };
 }
 
-const key = Symbol.for("pi-better-harness:wave-0-generation-v1");
-const selections: Map<string, string> = (globalThis as any)[key] ??= new Map();
+const key = Symbol.for("pi-better-harness:wave-0-generation-v2");
+const selections: Map<string, Generation> = (globalThis as any)[key] ??= new Map();
+
+/** A published directory is selected by one foreground only. Readers of its
+ * FIFO are inherited across spawn and give the kernel the last-reference check.
+ * No new reader can appear after all readers have closed their descriptors. */
+function reclaim(state: string, current: string) {
+  const reclaimed: string[] = [];
+  for (const name of readdirSync(state)) {
+    if (!/^(?:discard-)?(?:live|stage)-[1-9]\d*-[A-Za-z0-9]{6}$/.test(name)) continue;
+    const path = join(state, name);
+    if (path === current) continue;
+    try {
+      privateDirectory(path);
+      if (name.startsWith("live-")) {
+        const lease = join(path, "lease");
+        const stat = lstatSync(lease);
+        if (!stat.isFIFO() || stat.uid !== process.getuid!() || (stat.mode & 0o077)) continue;
+        try { closeSync(openSync(lease, constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)); continue; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENXIO") continue; }
+      } else if (name.startsWith("stage-")) {
+        // Stages cannot have workers. A reused PID conservatively delays cleanup.
+        try { process.kill(Number(name.split("-")[1]), 0); continue; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue; }
+      }
+      const discard = name.startsWith("discard-") ? path : join(state, `discard-${name}`);
+      if (discard !== path) renameSync(path, discard);
+      rmSync(discard, { recursive: true, force: true });
+      reclaimed.push(name.replace(/^discard-/, ""));
+    } catch (error) {
+      // Another startup may have won the cleanup race. Ambiguous evidence is kept.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.error(`Runtime generation cleanup: ${String(error)}`);
+    }
+  }
+  return reclaimed;
+}
 
 /** Explicit POSIX experiment. Select once and keep the copy for workers and session reloads. */
 export function retainInstalledGeneration(agentPath: string, packagePath: string) {
   if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("Runtime generation experiment supports POSIX installations only");
   privateDirectory(agentPath, true);
   const agent = realpathSync(agentPath);
-  const npm = join(agent, "npm");
-  privateDirectory(npm, true);
-  const installed = join(npm, "node_modules");
-  privateDirectory(installed, true);
-  if (packagePath !== join(installed, "pi-better-harness") || realpathSync(packagePath) !== packagePath) {
+  const npm = join(agent, "npm"), installed = join(npm, "node_modules");
+  if (packagePath !== join(installed, "pi-better-harness")) {
     throw new Error("Runtime generation requires the Harness package installed in this Pi agent's npm directory");
   }
   const previous = selections.get(agent);
   if (previous) return previous;
   const state = join(agent, "runtime-generations-wave0");
   ensurePrivateDirectory(state);
-  const lock = join(npm, "package-lock.json");
-  const beforeLock = readFileSync(lock);
-  const before = fingerprint(installed);
-  const retained = mkdtempSync(join(state, `${process.pid}-`));
+  let stage: string | undefined, leaseFd: number | undefined;
   try {
-    const snapshot = join(retained, "node_modules");
-    cpSync(installed, snapshot, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true });
-    if (!beforeLock.equals(readFileSync(lock)) || before !== fingerprint(installed)) throw new Error("Installed runtime changed during retention. Restart Pi after the package update settles.");
-    const root = join(snapshot, "pi-better-harness");
-    selections.set(agent, root);
-    return root;
+    privateDirectory(npm, true);
+    privateDirectory(installed, true);
+    const before = installedTree(npm);
+    stage = mkdtempSync(join(state, `stage-${process.pid}-`));
+    cpSync(installed, join(stage, "node_modules"), {
+      recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true, mode: constants.COPYFILE_FICLONE,
+    });
+    if (before.fingerprint !== installedTree(npm).fingerprint) throw new Error("Installed runtime changed during retention");
+    const lease = join(stage, "lease");
+    execFileSync("/usr/bin/mkfifo", ["-m", "600", lease], { stdio: "ignore" });
+    leaseFd = openSync(lease, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const published = join(state, stage.slice(state.length + 1).replace(/^stage-/, "live-"));
+    renameSync(stage, published);
+    const generation = { root: join(published, "node_modules", "pi-better-harness"), leaseFd, bytes: before.bytes, reclaimed: reclaim(state, published) };
+    selections.set(agent, generation);
+    return generation;
   } catch (error) {
-    rmSync(retained, { recursive: true, force: true });
-    throw error;
+    if (leaseFd !== undefined) closeSync(leaseFd);
+    if (stage) rmSync(stage, { recursive: true, force: true });
+    throw new Error(`Cannot select a committed Runtime generation. Complete or reinstall the Pi npm package and restart Pi. ${String(error)}`, { cause: error });
   }
 }
