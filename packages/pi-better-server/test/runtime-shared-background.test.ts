@@ -184,7 +184,26 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
       assert.equal(operation?.terminal_revision, 1);
       assert.equal(operation?.terminal_outcome, "succeeded");
       assert.equal(readFileSync(join(directory, "executions"), "utf8").trim().split("\n").length, 1);
-      signal("notify");
+      // Outlast the shared connection's 250 ms SQLite wait. The original
+      // claim request must resolve after the lock clears, without redelivery.
+      const notificationLock = new DatabaseSync(join(hosts[0].root, SHARED_BACKGROUND_DATABASE));
+      const callbackState = database.prepare("SELECT value FROM coordinator_state WHERE key=?");
+      const callbackKey = `shared-background-callback-v1:${operationId}`;
+      try {
+        notificationLock.exec("BEGIN IMMEDIATE");
+        signal("notify");
+        await until("both notification attempts", () => participants.every(name => existsSync(pathFor(name, "notification-started"))));
+        await delay(400);
+        assert.equal(callbackState.get(callbackKey), undefined);
+        notificationLock.exec("COMMIT");
+        await until("notification claim", () => participants.some(name => existsSync(pathFor(name, "notification-claimed"))));
+        notificationLock.exec("BEGIN IMMEDIATE");
+        signal("notify-receipt");
+        await until("notification receipt attempt", () => participants.some(name => existsSync(pathFor(name, "receipt-started"))));
+        await delay(400);
+        assert.equal(JSON.parse(String(callbackState.get(callbackKey)?.value)).state, "handoff-unknown");
+        notificationLock.exec("COMMIT");
+      } finally { notificationLock.close(); }
       await until("terminal notification claims", () => participants.every(name => existsSync(pathFor(name, "notification"))));
       const notifications = participants.map(name => read(pathFor(name, "notification")));
       const claimed = notifications.flatMap(item => item.delivery.deliveries);
@@ -192,6 +211,7 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
       assert.equal(claimed[0].receiptId, `background-terminal:${operationId}`);
       assert.equal(notifications.filter(item => item.ack?.receipted === true).length, 1);
       assert.ok(notifications.every(item => item.foreign.deliveries.length === 0 && item.repeated.deliveries.length === 0));
+      assert.equal(JSON.parse(String(callbackState.get(callbackKey)?.value)).state, "delivered");
       await until("both Supervisor recipient attachments", () => participants.every(name => existsSync(pathFor(name, "recipient"))));
       const store = openStore({ path: join(hosts[0].root, SHARED_BACKGROUND_DATABASE), sharedBackground: true });
       try {
