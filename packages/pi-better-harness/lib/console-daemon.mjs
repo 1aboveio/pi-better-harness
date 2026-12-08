@@ -61,7 +61,14 @@ export async function consoleDaemon(dir,args) {
   const timer = setTimeout(() => client.close(),timeout);
   const call = async (type,fields) => (await client.call({type,...fields})).data;
   try {
-    if (args.action === "supervisor_runtime_status") return {status:"Running", hello:client.server};
+    if (args.action === "supervisor_runtime_status") {
+      try {
+        const {sessions} = await call("list_sessions");
+        return {status:"Running", sessions:sessions.filter(row => row.live).map(({sessionId, name, cwd}) => ({sessionId, name, cwd}))};
+      } catch (error) {
+        return {status:"Running", sessionsError:error.message};
+      }
+    }
     if (args.action === "supervisor_reviews") {
       const {op, id:reviewId, cursor, after, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at, workspace, trigger, result,
         requestId, answer, commitmentId, commitmentEntry, minutes, head, binding, evidenceUrl} = args;

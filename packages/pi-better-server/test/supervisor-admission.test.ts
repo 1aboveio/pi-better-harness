@@ -5,9 +5,9 @@ import { SupervisorAdmission } from "../src/runtime/supervisor-admission.ts";
 test("only the admitting session may finish a live diagnostic and disabled scenarios revoke delivery", () => {
   let revision: string | undefined = "first";
   let clock = 0;
-  const service = new SupervisorAdmission(() => revision, () => clock);
+  const service = new SupervisorAdmission(() => revision === undefined ? undefined : { revision, scenarios: ["scope-review"] }, () => clock);
   const ask = (owner: string, action: string, token?: string) =>
-    service.request(owner, { scenario: "scope-review", action, token });
+    service.request({ cwd: "/workspace", sessionId: owner }, { scenario: "scope-review", action, token });
   const first = ask("owner", "begin");
   assert.ok(first.token);
   assert.equal(ask("other", "finish", first.token).status, "stale");

@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { DaemonClient } from "../src/client.ts";
 import { WorkClient } from "../src/runtime/work-client.mjs";
 import { prepareSupervisorConsoleGrant } from "../src/runtime/supervisor-console-admission.ts";
 
@@ -21,10 +22,10 @@ test("isolated daemon admits live owners, consolidates decisions and honors live
     rmSync(root, { recursive: true, force: true });
   });
   const [started] = await Promise.race([once(child, "message"), once(child, "exit").then(() => { throw new Error("Daemon startup failed"); })]);
-  const set = (enabled: boolean) => writeFileSync(join(agent, "settings.json"),
-    JSON.stringify({ piBetterHarness: { supervisorMode: { enabled, scenarios: ["scope-review", "shared-decisions", "shared-fault"] } } }));
+  const set = (enabled: boolean, settings: object = {}) => writeFileSync(join(agent, "settings.json"),
+    JSON.stringify({ piBetterHarness: { supervisorMode: { enabled, scenarios: ["scope-review", "shared-decisions", "shared-fault", "stall-diagnosis"], ...settings } } }));
   const path = new URL("../../pi-better-subagents/catalog-host-admission.ts", import.meta.url).href;
-  const { createCatalogHostAdapter } = await import(path);
+  const { createCatalogHostAdapter, prepareCatalogHostGrant } = await import(path);
   for (const sessionId of ["a", "b", "c"]) {
     const client = new WorkClient(started.ready, agent, ["runtime-catalog-v1"]); clients.push(client);
     const adapter = createCatalogHostAdapter(); adapters.push(adapter);
@@ -84,6 +85,93 @@ test("isolated daemon admits live owners, consolidates decisions and honors live
   } finally { grant.close(); }
   assert.equal((await rpc(1, "decision-query", { scope })).status, "approved");
   assert.equal((await rpc(2, "decision-query", { scope: { ...scope, host: "other" } })).status, "missing");
+
+  const select = (revision: string, ...sessionIds: string[]) => set(true, { scope: "selected", sessionIds, revision });
+  const consoleReview = async (op: string, fields: object = {}) => {
+    const payload = { op, ...fields };
+    const grant = prepareSupervisorConsoleGrant(agent, instanceId, payload);
+    try { return await clients[0]!.request("console_supervisor_reviews", { payload, authority: grant.authority }); }
+    finally { grant.close(); }
+  };
+  const recipientClients = await Promise.all(["a", "b"].map(async sessionId => {
+    const client = await DaemonClient.connect(started.ready);
+    t.after(() => client.close());
+    const { authority } = prepareCatalogHostGrant(agent, instanceId, {
+      cwd: root, isProjectTrusted: () => true, sessionManager: { getSessionId: () => sessionId },
+    });
+    await client.call({ type: "runtime_bind_catalog_host", authority });
+    await client.call({ type: "runtime_supervisor_recipient", action: "attach", authority, writerFence: true, events: true });
+    return client;
+  }));
+  const recipient = async (i: number, action: string, fields: object = {}) =>
+    (await recipientClients[i]!.call({ type: "runtime_supervisor_recipient", action, ...fields })).data;
+  const observation = (id: string, settingsRevision: string) => ({ id, settingsRevision, at: Date.now(), trigger: "repeated-read",
+    branch: "tip", outcome: "outcome", outcomeRevision: "outcome-revision", evidenceRevision: id,
+    evidence: "Same source read twice", timing: "No progress", gate: { source: "Rule", result: "review", reason: "Repeated read" } });
+  const stall = (i: number, action: string, token?: string) => rpc(i, action, { scenario: "stall-diagnosis", token });
+  const diagnose = (eventId: string) => recipient(0, "event-diagnose", { eventId, diagnosis: "Repeated read", originalText: "Check the output", verification: "Compare the two reads" });
+
+  select("first-scope", "a");
+  assert.equal((await rpc(1, "read-health")).status, "disabled");
+  assert.equal((await rpc(1, "decision-request", { scope, sessionId: "a" })).status, "disabled");
+  await assert.rejects(recipient(1, "event-record", { observation: observation("peer", "first-scope"), sessionId: "a" }), /settings changed/);
+  await recipient(0, "event-record", { observation: observation("in-progress", "first-scope") });
+  const firstStall = await stall(0, "begin");
+  assert.equal(firstStall.status, "admitted");
+  assert.equal((await stall(1, "begin")).status, "disabled");
+  assert.equal((await stall(0, "begin")).status, "busy", "the excluded peer leaves the selected owner's lease intact");
+
+  select("empty-scope");
+  assert.equal((await stall(0, "finish", firstStall.token)).status, "disabled");
+  assert.equal((await diagnose("in-progress")).reviewId, null);
+  assert.equal((await consoleReview("event-detail", { workspace: root, sessionId: "a", eventId: "in-progress" })).id, "in-progress");
+  await assert.rejects(consoleReview("event-review", { workspace: root, sessionId: "a", eventId: "in-progress" }), /off for this session/);
+  for (const invalid of [{}, { sessionIds: "a" }, { sessionIds: ["a", 42] }]) {
+    set(true, { scope: "selected", ...invalid });
+    assert.equal((await stall(0, "begin")).status, "disabled");
+  }
+
+  select("second-scope", "a");
+  const gate = await stall(0, "begin");
+  select("third-scope", "a", "unconnected");
+  assert.equal((await stall(0, "finish", gate.token)).status, "stale", "a scope edit rotates the fence even for retained owners");
+  const preparing = await stall(0, "begin");
+  await recipient(0, "event-record", { observation: observation("confirmed", "third-scope") });
+  assert.equal((await stall(0, "finish", preparing.token)).status, "admitted");
+  const { reviewId } = await diagnose("confirmed");
+  assert.ok(reviewId);
+  const pending = (await consoleReview("pending-list")).reviews.find((row: { id: string }) => row.id === reviewId);
+  assert.equal(pending.sessionId, "a");
+  assert.deepEqual((await recipient(0, "list", { reviewId })).reviews, []);
+
+  let beforeVerify: (() => void) | undefined;
+  let verificationCount = 0;
+  recipientClients[0]!.onEvent(({ event }) => {
+    const wake = event as { type: string; nonce?: string } | undefined;
+    if (wake?.type !== "runtime_supervisor_event_verify") return;
+    verificationCount++;
+    beforeVerify?.();
+    void recipient(0, "verify-event", { nonce: wake.nonce, fresh: true });
+  });
+  await consoleReview("confirm", { reviewId, expectedRevision: pending.revision, evidenceRevision: pending.evidenceRevision });
+  const [approved] = (await recipient(0, "list", { reviewId })).reviews;
+  const claim = { reviewId, deliveryId: approved.delivery.deliveryId };
+  assert.equal((await recipient(1, "claim", claim)).status, "unavailable");
+  assert.deepEqual((await recipient(1, "list", { reviewId })).reviews, []);
+  const accepted = await recipient(0, "claim", claim);
+  assert.equal(accepted.status, "claimed");
+  assert.equal((await recipient(0, "release-unsent", { ...claim, claimId: accepted.claimId })).status, "released");
+  beforeVerify = () => select("fourth-scope", "b");
+  assert.equal((await recipient(0, "claim", claim)).status, "unavailable");
+  assert.equal(verificationCount, 3, "confirmation and both owner claims each verify the owning session once");
+  assert.equal((await recipient(0, "claim", claim)).status, "unavailable");
+  assert.equal(verificationCount, 3, "an excluded session does not start another verification");
+  assert.equal((await consoleReview("open", { reviewId })).attempts.count, 0);
+  assert.equal((await consoleReview("rate", { reviewId, advice: "use_as_written" })).advice, "use_as_written");
+  set(true, { scope: "all", sessionIds: ["a"] });
+  const allLease = await stall(1, "begin");
+  assert.equal((await stall(1, "finish", allLease.token)).status, "admitted");
+
   const cpu = async () => { const result = once(child, "message"); child.send("cpu"); return (await result)[0]; };
   const snapshot = () => clients[0]!.request("runtime_get_snapshot", { scope: { cwd: root, limit: 1 } });
   await snapshot();

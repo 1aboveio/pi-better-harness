@@ -3,6 +3,7 @@ import { statSync } from "node:fs";
 import { harnessSettingsPath, readHarnessSettings, updateHarnessSetting, type HarnessSettingsSeams } from "../shared-harness-settings.ts";
 
 const key = "supervisorMode";
+type SupervisorScope = "all" | "selected";
 export const supervisorScenarios = new Map([
   ["ci-observation", "CI observation recovery"],
   ["stall-diagnosis", "Diagnose stalled Goals"],
@@ -30,38 +31,56 @@ function gateSettings(raw: unknown) {
   return { mode, classifier, cooldownSeconds, conditions: [...new Set(conditions)] };
 }
 
+function scopeSettings(scope: unknown, sessionIds: unknown): { scope: SupervisorScope; sessionIds: string[] } {
+  if (scope !== "all" && scope !== "selected") throw new Error("Choose All sessions or Selected sessions.");
+  if (!Array.isArray(sessionIds) || !sessionIds.every(id => typeof id === "string" && id.length > 0 && id.length <= 256 && id.trim() === id)) {
+    throw new Error("Invalid Supervisor session selection.");
+  }
+  return { scope, sessionIds: [...new Set<string>(sessionIds)].sort() };
+}
+
 function decode(raw: unknown) {
-  if (raw === undefined) return { enabled: false, scenarios: [] as string[], revision: undefined, gate: defaultGate };
+  if (raw === undefined) return { enabled: false, scenarios: [] as string[], revision: undefined, gate: defaultGate, ...scopeSettings("all", []) };
   if (typeof raw !== "object" || raw === null || !("enabled" in raw) ||
       typeof raw.enabled !== "boolean" || !("scenarios" in raw) || !Array.isArray(raw.scenarios) ||
       !raw.scenarios.every((id: unknown) => typeof id === "string")) {
     throw new Error("Invalid Supervisor mode settings.");
   }
+  const scope = "scope" in raw ? raw.scope : "all";
+  const selection = scopeSettings(scope, "sessionIds" in raw ? raw.sessionIds : scope === "all" ? [] : undefined);
   return { enabled: raw.enabled, scenarios: raw.scenarios as string[], revision: "revision" in raw && typeof raw.revision === "string" ? raw.revision : undefined,
-    gate: "gate" in raw ? gateSettings(raw.gate) : defaultGate };
+    gate: "gate" in raw ? gateSettings(raw.gate) : defaultGate, ...selection };
 }
 
 // Atomic settings writes replace the inode. Avoid locking and parsing on every observed tool.
-let cache: { stamp: string; scenarios: string[]; revision: string; gate: typeof defaultGate } | undefined;
-export function enabledScenarios(): string[] {
+let cache: { stamp: string; scenarios: string[]; revision: string; gate: typeof defaultGate; selected?: Set<string> } | undefined;
+function settingsForSession(sessionId: string) {
   try {
     const path = harnessSettingsPath();
     const file = statSync(path, { throwIfNoEntry: false });
-    if (!file) return [];
+    if (!file) return;
     const stamp = [path, file.dev, file.ino, file.ctimeMs, file.size].join("/");
-    if (cache?.stamp === stamp) return cache.scenarios;
-    const setting = readSupervisorSettings();
-    cache = { stamp, revision: setting.revision ?? "initial", scenarios: setting.enabled ? setting.scenarios : [], gate: setting.gate };
-    return cache.scenarios;
-  } catch { return []; }
+    if (cache?.stamp !== stamp) {
+      const setting = readSupervisorSettings();
+      cache = { stamp, revision: setting.revision ?? "initial", scenarios: setting.enabled ? setting.scenarios : [], gate: setting.gate,
+        selected: setting.scope === "selected" ? new Set(setting.sessionIds) : undefined };
+    }
+    if (!cache.selected || cache.selected.has(sessionId)) return cache;
+  } catch { /* Unreadable settings do not enable Supervisor. */ }
 }
 
-export function scenarioRevision(scenario: string) {
-  if (enabledScenarios().includes(scenario)) return cache?.revision;
+export function enabledScenarios(sessionId: string): string[] {
+  return settingsForSession(sessionId)?.scenarios ?? [];
 }
 
-export function observationSettings() {
-  return enabledScenarios().includes("stall-diagnosis") ? cache : undefined;
+export function scenarioRevision(scenario: string, sessionId: string) {
+  const settings = settingsForSession(sessionId);
+  if (settings?.scenarios.includes(scenario)) return settings.revision;
+}
+
+export function observationSettings(sessionId: string) {
+  const settings = settingsForSession(sessionId);
+  if (settings?.scenarios.includes("stall-diagnosis")) return settings;
 }
 
 export function setSupervisorGate(raw: unknown, seams?: HarnessSettingsSeams) {
@@ -80,6 +99,16 @@ export function setSupervisorEnabled(enabled: boolean, seams?: HarnessSettingsSe
   return updateHarnessSetting(key, raw => {
     const current = decode(raw);
     return current.enabled === enabled ? current : { ...current, enabled, revision: randomUUID() };
+  }, seams);
+}
+
+export function setSupervisorScope(scope: unknown, sessionIds: unknown, seams?: HarnessSettingsSeams) {
+  const selection = scopeSettings(scope, sessionIds);
+  return updateHarnessSetting(key, raw => {
+    const current = decode(raw);
+    if (current.scope === selection.scope && current.sessionIds.length === selection.sessionIds.length &&
+        current.sessionIds.every((id, index) => id === selection.sessionIds[index])) return current;
+    return { ...current, ...selection, revision: randomUUID() };
   }, seams);
 }
 

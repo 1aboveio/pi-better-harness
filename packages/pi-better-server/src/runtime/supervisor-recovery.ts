@@ -41,7 +41,7 @@ export function createSupervisorRecovery(root: string, sources: {
   current(owner: Owner, branch: string, outcome: string): Promise<boolean | undefined> | undefined;
   now?: () => number;
 }) {
-  const setting = () => reviewRevision(root, "commitment-followup");
+  const setting = (owner: Owner) => reviewRevision(root, "commitment-followup", owner.sessionId);
   const now = sources.now ?? Date.now;
   function withRecovery<T>(run: (db: DatabaseSync) => T): T {
     const db = openSupervisorDatabase(root, "recovery");
@@ -69,7 +69,7 @@ export function createSupervisorRecovery(root: string, sources: {
     async list(owner: Owner) {
       const view = await load(owner);
       if (!view) return { commitments: [], available: false };
-      const revision = setting();
+      const revision = setting(owner);
       return withRecovery(db => {
         const reminder = db.prepare("SELECT due FROM reminders WHERE workspace=? AND session=? AND outcome=? AND commitment=?");
         return { available: true, commitments: [...view.records.values()].reverse().slice(0, 32).map(history => {
@@ -83,7 +83,7 @@ export function createSupervisorRecovery(root: string, sources: {
     },
     async schedule(owner: Owner, command: Record<string, unknown>) {
       const stale = () => new Error("The recovery commitment changed or is unavailable. Refresh Events.");
-      const revision = setting();
+      const revision = setting(owner);
       const { commitmentId, commitmentEntry, minutes } = command;
       if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > 1440) throw new Error("Enter 1–1440 minutes.");
       if (!revision || typeof commitmentId !== "string" || commitmentId.length > 256) throw stale();
@@ -93,7 +93,7 @@ export function createSupervisorRecovery(root: string, sources: {
       const verified = sources.current(owner, item.entry, item.outcome);
       if (verified && !await verified) throw stale();
       const current = await load(owner);
-      if (current?.outcome !== item.outcome || current.records.get(item.id)?.at(-1)?.entry !== item.entry || setting() !== revision) throw stale();
+      if (current?.outcome !== item.outcome || current.records.get(item.id)?.at(-1)?.entry !== item.entry || setting(owner) !== revision) throw stale();
       return withRecovery(db => {
         const due = now() + minutes * 60_000;
         const result = db.prepare("INSERT OR IGNORE INTO reminders VALUES(?, ?, ?, ?, ?)").run(owner.workspace, owner.sessionId, item.outcome, item.id, due);

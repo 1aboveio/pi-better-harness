@@ -542,7 +542,9 @@ pi -e ./packages/pi-better-harness/extensions/settings/index.ts
 
 ### Agent Supervisor
 
-Open **Supervisor Settings** in the Web Console sidebar (`pi-better-harness web`). First use starts Off with an empty selection. You can select scenarios while Supervisor is off. Settings apply live to sessions sharing the Pi agent directory, including headless sessions. Turning the mode off preserves the selection and invalidates in-flight diagnosis.
+Open **Supervisor Settings** in the Web Console sidebar (`pi-better-harness web`). First use starts Off in **All sessions** with no scenarios enabled. To try Supervisor on a running session, choose **Selected sessions**, check the session in the list, choose the scenarios and switch **Supervisor mode** on. The list shows live hosted sessions and local Pi terminals connected to the console for the current agent directory. Use **Refresh** to update the hosted session list.
+
+Scope and scenario changes apply live. Uncheck a session to stop supervising it. An empty selection in **Selected sessions** enables no sessions. **All sessions** applies Supervisor directory-wide and keeps the saved session selection for when you switch back. Turning the mode off preserves the scope and scenario settings and invalidates in-flight diagnosis.
 
 The page shows availability and the personal Catalog values for the `role.supervisor` model, reasoning effort and instructions. Save an override, choose **Inherit** for an individual model or effort, or restore the bundled defaults. Project and saved session overrides can affect the preferences used for a specific owner. Goal wake admission and watcher evidence are checked for the actual owner and operation when they are needed.
 

@@ -1,5 +1,5 @@
 import { agentDirectory, icon, mountShell, observeSupervisorPending } from "/console-shell.mjs";
-import { sessionDetail } from "/local-session-ui.mjs";
+import { localInventorySessionId, sessionDetail } from "/local-session-ui.mjs";
 import { historyHref, mountSupervisor, mountSupervisorEvents, observeSupervisorSession, reviewHref } from "/supervisor-ui.mjs";
 import { themePreference } from "/session-theme.mjs";
 const el = id => document.getElementById(id);
@@ -194,8 +194,7 @@ function sessions() {
       counts();
     },
     updateLocal(row) {
-      // Earlier terminals reported the session UUID as their name when the session was unnamed.
-      const id = row.sessionId || (/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(row.name) ? row.name : "local-" + row.id);
+      const id = localInventorySessionId(row) || "local-" + row.id;
       if (peerIds.has(row.id) && peerIds.get(row.id) !== id) removeLocal(row.id);
       peerIds.set(row.id,id); record(id).terminals.set(row.id,row);
       render(id); counts();
@@ -273,6 +272,116 @@ function catalogDefaults(row, editor, refresh, supervisor = false) {
   return form;
 }
 
+function localScopeInventory() {
+  const idsByPeer = new Map(), sessions = new Map();
+  let onChange;
+  function removeLocal(peerId) {
+    const id = idsByPeer.get(peerId);
+    if (!id) return;
+    idsByPeer.delete(peerId);
+    const peers = sessions.get(id);
+    peers.delete(peerId);
+    if (!peers.size) sessions.delete(id);
+    onChange?.(id);
+  }
+  return {
+    get: id => sessions.get(id)?.values().next().value,
+    ids: () => sessions.keys(),
+    observe(fn) { onChange = fn; },
+    updateLocal(row) {
+      const id = localInventorySessionId(row);
+      if (idsByPeer.get(row.id) !== id) removeLocal(row.id);
+      if (!id) return;
+      let peers = sessions.get(id);
+      if (!peers) sessions.set(id, peers = new Map());
+      const previous = peers.get(row.id);
+      if (previous && previous.name === row.name && previous.cwd === row.cwd) return;
+      idsByPeer.set(row.id, id);
+      peers.set(row.id, {name:row.name, cwd:row.cwd});
+      onChange?.(id);
+    },
+    removeLocal,
+    clearLocal() { for (const id of idsByPeer.keys()) removeLocal(id); },
+  };
+}
+
+function supervisorScope(data, save) {
+  const scope = select([["all", "All sessions"], ["selected", "Selected sessions"]]);
+  scope.id = "supervisor-scope";
+  const control = field("Session scope", scope);
+  control.className = "supervisor-setting-row";
+  const fields = box("fieldset", "supervisor-scenario-controls");
+  const picker = node("div");
+  picker.setAttribute("role", "group");
+  picker.setAttribute("aria-label", "Sessions");
+  const empty = node("p", "No sessions selected.");
+  const unavailable = node("p", data.sessionsError ? `Could not load hosted sessions. ${data.sessionsError}` : "No active sessions available.");
+  const rows = new Map();
+  const hosted = new Map(data.sessions.map(row => [row.sessionId, row]));
+  let selected = new Set(data.settings.sessionIds);
+  const selection = node("div");
+  selection.append(empty, unavailable, picker);
+  fields.append(control, selection);
+
+  function showEmpty() {
+    empty.hidden = selected.size > 0;
+    unavailable.hidden = !data.sessionsError && rows.size > 0;
+  }
+
+  function drawSession(id) {
+    const local = supervisorLocalSessions.get(id), remote = hosted.get(id);
+    const checked = selected.has(id);
+    let view = rows.get(id);
+    if (!local && !remote && !checked) {
+      view?.row.remove();
+      rows.delete(id);
+      return;
+    }
+    if (!view) {
+      const input = node("input");
+      input.type = "checkbox";
+      input.value = id;
+      const name = node("span"), label = node("label");
+      label.append(input, name);
+      const detail = box("span", "supervisor-setting-state"), row = box("div", "supervisor-setting-row");
+      row.append(label, detail);
+      input.onchange = () => {
+        const next = new Set(selected);
+        if (input.checked) next.add(id);
+        else next.delete(id);
+        return save(input, {op:"scope", scope:scope.value, sessionIds:[...next]});
+      };
+      view = {row, input, name, detail};
+      rows.set(id, view);
+      picker.append(row);
+    }
+    const name = (local?.name !== id && local?.name) || remote?.name || id;
+    const cwd = local?.cwd || remote?.cwd;
+    const detail = [cwd, name !== id && id, !local && !remote && "Unavailable"].filter(Boolean).join(" · ");
+    if (view.name.textContent !== name) view.name.textContent = name;
+    if (view.detail.textContent !== detail) {
+      view.detail.textContent = detail;
+      view.input.setAttribute("aria-description", detail);
+    }
+    if (view.input.checked !== checked) view.input.checked = checked;
+  }
+
+  scope.onchange = () => save(scope, {op:"scope", scope:scope.value, sessionIds:[...selected]});
+  for (const id of new Set([...hosted.keys(), ...supervisorLocalSessions.ids(), ...selected])) drawSession(id);
+  supervisorLocalSessions.observe(id => { drawSession(id); showEmpty(); });
+
+  return {fields, scope, display(settings, input) {
+    scope.value = settings.scope;
+    selection.hidden = settings.scope !== "selected";
+    const next = new Set(settings.sessionIds), previous = selected;
+    selected = next;
+    for (const id of previous) if (!next.has(id)) drawSession(id);
+    for (const id of next) if (!previous.has(id)) drawSession(id);
+    if (input?.type === "checkbox" && previous.has(input.value) === next.has(input.value)) drawSession(input.value);
+    showEmpty();
+  }};
+}
+
 async function supervisorSettings() {
   const version = observation;
   el("notice").textContent = "Loading Supervisor settings…";
@@ -284,6 +393,8 @@ async function supervisorSettings() {
   const settings = box("section", "supervisor-settings-section");
   const status = node("p");
   status.setAttribute("role", "status");
+  const scopeEditor = supervisorScope(data, save);
+  const refreshButton = el("actions").querySelector("button");
   const controls = box("fieldset", "supervisor-scenario-controls");
   controls.append(node("legend", "Scenarios"));
   const switchInput = node("input");
@@ -346,8 +457,8 @@ async function supervisorSettings() {
     mode.textContent = current.enabled ? "On" : "Off";
     for (const [id, input] of inputs) input.checked = current.scenarios.includes(id);
   };
-  const save = async (input, change) => {
-    switchInput.disabled = controls.disabled = gateFields.disabled = true;
+  async function save(input, change) {
+    refreshButton.disabled = switchInput.disabled = controls.disabled = gateFields.disabled = scopeEditor.fields.disabled = true;
     status.textContent = "Saving…";
     try {
       current = await api("supervisor_settings", change);
@@ -359,10 +470,11 @@ async function supervisorSettings() {
     } catch (error) { status.textContent = error.message; }
     finally {
       display();
-      switchInput.disabled = controls.disabled = gateFields.disabled = false;
-      if (input.isConnected && document.activeElement === document.body) input.focus();
+      if (change.op === "scope") scopeEditor.display(current, input);
+      refreshButton.disabled = switchInput.disabled = controls.disabled = gateFields.disabled = scopeEditor.fields.disabled = false;
+      if (document.activeElement === document.body) (input.isConnected ? input : scopeEditor.scope).focus();
     }
-  };
+  }
   function displayGate() {
     gateMode.value = current.gate.mode;
     classifier.value = current.gate.classifier;
@@ -371,8 +483,9 @@ async function supervisorSettings() {
     for (const [id, input] of conditions) input.checked = current.gate.conditions.includes(id);
   }
   display();
+  scopeEditor.display(current);
   displayGate();
-  settings.append(master, controls, triggerForm, status);
+  settings.append(master, scopeEditor.fields, controls, triggerForm, status);
 
   const capability = box("section", "supervisor-settings-section");
   const facts = box("dl", "metadata");
@@ -564,6 +677,7 @@ function runtimeCards(data) {
   details.append(list); el("connection").replaceChildren(details);
 }
 const sessionList = !sessionId && ["sessions","server"].includes(page) ? sessions() : undefined;
+const supervisorLocalSessions = page === "supervisor-settings" ? localScopeInventory() : undefined;
 const inspect = ["catalog","mcp","skills","tools"].includes(page);
 const requestReview = (op, fields) => api("supervisor_reviews", {op,...fields});
 let refreshSupervisorEvent;
@@ -592,7 +706,7 @@ function observeSession(info) {
     observe(id, lastEvent);
   };
 }
-const {setSupervisorPending} = mountShell(sessionList, observeSession);
+const {setSupervisorPending} = mountShell(sessionList ?? supervisorLocalSessions, observeSession);
 if (token) observeSupervisorPending(() => {
   void refreshSupervisorEvent?.();
   return requestReview("pending");
@@ -619,6 +733,7 @@ let observation = 0;
 async function overview(action = "console_status") {
   const request = ++observation;
   if (sessionId?.startsWith("local-")) return;
+  supervisorLocalSessions?.observe(undefined);
   controls.replaceChildren(); if (!sessionList) content.replaceChildren(); el("notice").textContent = "";
   el("connection").replaceChildren();
   if (sessionId) return detail();

@@ -6,6 +6,9 @@ function element(tag, text) {
 
 const observedSessionId = row => row.sessionId || (/^[a-f0-9-]{36}$/i.test(row.name) ? row.name : undefined);
 
+// Earlier terminals reported the session UUID as their name when the session was unnamed.
+export const localInventorySessionId = row => row.sessionId || (/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(row.name) ? row.name : undefined);
+
 export function sessionDetail(interactive, observeSession) {
   const back = element("a","Back to sessions");
   const previous = JSON.parse(sessionStorage.getItem("console-back") || "null");
