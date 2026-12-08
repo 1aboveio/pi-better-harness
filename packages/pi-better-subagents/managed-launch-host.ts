@@ -1,7 +1,7 @@
 import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, watch, type FSWatcher } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, watch, type FSWatcher } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { verifyParkCheckpoint } from "./park-checkpoint.ts";
@@ -23,32 +23,14 @@ import { sharedSubagentOwnerKey } from "./shared-operation-coordinator/src/share
 import { loadLaunchSnapshot } from "./catalog-runtime.ts";
 import { stopRun } from "./stop.ts";
 import { sharedProcessStartToken } from "./process-identity.mjs";
+import { resolveSharedSdkMain } from "./shared-sdk-main.ts";
 
 type SharedLaunch = { journal: SharedSubagentLaunchJournal; owner: SharedSubagentOwner; path: string;
-    verify(): void; generationLease?: number };
+    verify(): void; generationLease?: number; sdkMain?: string };
 
 // Revocation only: the journal remains the authority. A new same-process
 // manager revokes a previous worker before advancing the journal epoch.
 const failureFoldRevocations = new Map<string, Int32Array>();
-
-function resolveSharedSdkMain(): string {
-    // The packaged CLI may supply bundled SDK modules to the extension loader.
-    // Resolving from a retained extension would miss that installation.
-    const entry = process.argv[1];
-    if (entry && existsSync(entry)) {
-        const cli = realpathSync(entry);
-        if (basename(cli) === "cli.js") {
-            const parent = dirname(cli);
-            const dist = basename(parent) === "bundle" ? dirname(parent) : parent;
-            const manifest = join(dirname(dist), "package.json");
-            if (basename(dist) === "dist" && existsSync(manifest)
-                && JSON.parse(readFileSync(manifest, "utf8")).name === "@earendil-works/pi-coding-agent") {
-                return realpathSync(join(dist, "main.js"));
-            }
-        }
-    }
-    return realpathSync(fileURLToPath(new URL("./main.js", import.meta.resolve("@earendil-works/pi-coding-agent"))));
-}
 
 /** One fixed SDK adapter per runtime, not a client-selected module or transcript writer. */
 export class ManagedSubagentHost {
@@ -195,7 +177,7 @@ export class ManagedSubagentHost {
         this.path = shared?.path ?? join(root, "operation-coordinator.sqlite");
         if (shared) {
             // The foreground SDK can live outside the retained extension tree.
-            this.sharedSdkMain = resolveSharedSdkMain();
+            this.sharedSdkMain = shared.sdkMain ?? resolveSharedSdkMain();
             const { journal, owner } = shared;
             this.epoch = 1;
             this.journal = {

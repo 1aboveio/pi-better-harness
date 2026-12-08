@@ -19,6 +19,7 @@ import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentS
 import { supervisorEventRuntime } from "./supervisor-events.ts";
 import { SERVER_VERSION } from "../version.ts";
 import { openSharedSubagentLaunch } from "./subagent-launch.ts";
+import { resolveSharedSdkMain } from "./domain/subagents/shared-sdk-main.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -51,6 +52,8 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
   generationLease?: number;
   sharedSubagents?: boolean;
 } = {}) {
+  // Capture the foreground SDK before startup or a later launch crosses an await.
+  const sharedSubagentSdkMain = options.sharedSubagents ? resolveSharedSdkMain() : undefined;
   const agentDir = realpathSync(getAgentDir());
   if (agentDirectory !== agentDir || lstatSync(getAgentDir()).isSymbolicLink()) throw new Error("Shared Embedded Background requires the actual Pi agent directory");
   const instance = randomUUID();
@@ -68,12 +71,12 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
     }
     try { shared.activate(); }
     catch (error) { lease.release(); throw error; }
-    return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease, options.sharedSubagents);
+    return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease, sharedSubagentSdkMain);
   }
 }
 
 function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground,
-  lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview, generationLease?: number, sharedSubagents = false) {
+  lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview, generationLease?: number, sharedSubagentSdkMain?: string) {
   const ports: Map<string, unknown> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
   if (ports.has(root)) {
     lease.release();
@@ -82,7 +85,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   let work: WorkQueryExecutor;
   let subagents: ReturnType<typeof openSharedSubagentLaunch> | undefined;
   try {
-    if (shared && sharedSubagents) subagents = openSharedSubagentLaunch(shared, lease.store, generationLease);
+    if (shared && sharedSubagentSdkMain) subagents = openSharedSubagentLaunch(shared, lease.store, generationLease, sharedSubagentSdkMain);
     work = new WorkQueryExecutor(root, instance, { logWatchdog: log, budgetBuffer: lease.budget.buffer,
       modelOptions: shared && { coordinatorPath: shared.database, processLocalIndexes: true, supervisorDirectory: shared.supervisorDirectory,
         baseDir: join(root, "subagents"), durableDir: join(root, "durable") } });

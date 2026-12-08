@@ -11,7 +11,7 @@ import { sharedProcessStartToken } from "./domain/subagents/process-identity.mjs
 import { sharedTaskWorkspaceRoot } from "./domain/session-store.mjs";
 
 /** One bounded control pass per cooperating host, independent of query clients. */
-export function openSharedSubagentLaunch(shared: SharedBackground, store: any, generationLease?: number) {
+export function openSharedSubagentLaunch(shared: SharedBackground, store: any, generationLease: number | undefined, sdkMain: string) {
   const owner = { ...shared.owner, start: sharedProcessStartToken(process.pid) };
   if (!owner.start) throw new Error("coordination-compatibility: shared Subagent host identity unavailable");
   const executionOwnerAbsent = (writer: typeof shared.owner) => {
@@ -80,7 +80,7 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
         const { sharedSubagentStorage } = await import(scopePath);
         const inScope = <T>(fn: () => T): T => sharedSubagentStorage.run(shared.root, fn);
         const host = inScope(() => new ManagedSubagentHost(shared.root, shared.owner.instance, undefined, store,
-          undefined, undefined, undefined, undefined, { journal, owner, path: shared.database, verify, generationLease }));
+          undefined, undefined, undefined, undefined, { journal, owner, path: shared.database, verify, generationLease, sdkMain }));
         return { host, inScope };
       })();
       const { host, inScope } = await adapter;

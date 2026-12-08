@@ -18,10 +18,12 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
 }, async t => {
   const installedRoot = process.env.SHARED_SUBAGENT_UPDATE_ROOT;
   const installedPi = process.env.SHARED_SUBAGENT_INSTALLED_PI;
+  const sdkHost = process.env.SHARED_SUBAGENT_SDK_HOST;
   const alternatePi = process.env.SHARED_SUBAGENT_ALTERNATE_PI;
   const foregroundSdkMain = realpathSync(installedPi
     ? join(dirname(installedPi), "../@earendil-works/pi-coding-agent/dist/main.js")
-    : fileURLToPath(new URL("./main.js", import.meta.resolve("@earendil-works/pi-coding-agent"))));
+    : sdkHost ? join(sdkHost, "dist/main.js")
+      : fileURLToPath(new URL("./main.js", import.meta.resolve("@earendil-works/pi-coding-agent"))));
   const reportPath = process.env.SHARED_SUBAGENT_REPORT;
   const report: Record<string, unknown> = { status: "started", platform: process.platform, arch: process.arch, node: process.version };
   const saveReport = (stage: string, fields: Record<string, unknown> = {}) => {
@@ -84,10 +86,12 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const file = (suffix: string) => join(directory, `${name}.${suffix}.json`);
     let sequence = 0;
     const args = ["--mode", "rpc", "--session", currentSession, "--no-extensions"];
-    const child = spawn(installedPi ?? process.execPath, installedPi ? [...args, "-e", probe] : ["--import", import.meta.resolve("tsx"), sourceCli, ...args], {
+    if (installedPi || sdkHost) args.push("-e", probe);
+    const child = spawn(installedPi ?? process.execPath, installedPi ? args : ["--import", import.meta.resolve("tsx"), sourceCli, ...args], {
       cwd: workspace, stdio: ["pipe", log, log], env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory,
         PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", SHARED_SUBAGENT_FIXTURE: directory, SHARED_SUBAGENT_HOST: name,
         ...(alternatePi && { PI_PACKAGE_DIR: alternatePi }),
+        ...(sdkHost && { SHARED_SUBAGENT_SDK_HOST: sdkHost }),
         ...(installedPi && { SHARED_SUBAGENT_INSTALLED: "1" }) },
     });
     closeSync(log);
