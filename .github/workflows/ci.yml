@@ -96,7 +96,8 @@ jobs:
       - name: Select the lanes this change needs
         id: areas
         run: node scripts/ci-changed-areas.mjs
-  # Keep timing measurements on separate VMs from other tests.
+  # Keep resource measurements isolated. On macOS the standalone tests reuse
+  # the runtime runner after sampling and publishing the runtime report.
   shared-read-resources:
     name: shared-read-resources (${{ matrix.os }}, ${{ matrix.group }})
     needs: changes
@@ -108,6 +109,9 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-latest]
         group: [runtime, standalone, reads]
+        exclude:
+          - os: macos-latest
+            group: standalone
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -126,32 +130,38 @@ jobs:
         env:
           PI_FULL_RUNTIME_REPORT: ${{ runner.temp }}/full-runtime-resources.json
         run: node --import tsx packages/pi-better-server/scripts/measure-full-runtime.mjs
-      - name: Qualify packed standalone domains and cached offline restart
-        if: ${{ matrix.group == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
-        working-directory: packages/pi-better-server
-        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-standalone.test.ts
-      - name: Runtime Doctor on POSIX
-        if: ${{ matrix.group == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
-        run: |
-          npm run build:doctor -w pi-better-server
-          node --import tsx --test packages/pi-better-server/test/runtime-doctor.test.ts packages/pi-better-harness/test/runtime-doctor-cli.test.ts
       - name: Prove real socket recipient backpressure recovery
         if: ${{ matrix.group == 'runtime' && !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-server
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-assignment-slow-socket.test.ts
+      - name: Upload full runtime measurements
+        if: ${{ always() && matrix.group == 'runtime' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-read-resources-${{ matrix.os }}-runtime
+          path: ${{ runner.temp }}/full-runtime-resources.json
+          if-no-files-found: warn
+      - name: Qualify packed standalone domains and cached offline restart
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && (matrix.group == 'standalone' || (matrix.os == 'macos-latest' && matrix.group == 'runtime')) }}
+        working-directory: packages/pi-better-server
+        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-standalone.test.ts
+      - name: Runtime Doctor on POSIX
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && (matrix.group == 'standalone' || (matrix.os == 'macos-latest' && matrix.group == 'runtime')) }}
+        run: |
+          npm run build:doctor -w pi-better-server
+          node --import tsx --test packages/pi-better-server/test/runtime-doctor.test.ts packages/pi-better-harness/test/runtime-doctor-cli.test.ts
       - name: Measure real Pi and Server shared reads
         if: ${{ matrix.group == 'reads' && !cancelled() && steps.install.outcome == 'success' }}
         env:
           PI_SHARED_READ_REPORT: ${{ runner.temp }}/shared-read-resources.json
         run: node packages/pi-better-server/scripts/measure-shared-reads.mjs
       - name: Upload resource measurements
-        if: always()
+        if: ${{ always() && (matrix.group != 'runtime' || matrix.os == 'macos-latest') }}
         uses: actions/upload-artifact@v4
         with:
-          name: shared-read-resources-${{ matrix.os }}-${{ matrix.group }}
+          name: shared-read-resources-${{ matrix.os }}-${{ matrix.group == 'runtime' && 'standalone' || matrix.group }}
           path: |
             ${{ runner.temp }}/shared-read-resources.json
-            ${{ runner.temp }}/full-runtime-resources.json
             .work/standalone-*/measurements.json
             .work/standalone-*/packaged-domain.log
             .work/standalone-*/recovery-timeline.jsonl
