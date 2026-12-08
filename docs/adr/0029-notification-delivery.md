@@ -9,6 +9,12 @@
 3. **Treat failed observation as unknown.** For example, `runtime_background_tool timed out` means the caller lacks a fresh answer. A subscription timeout, read-worker failure or disconnected socket supplies no evidence that a task list is empty, an assignment finished or a wait settled. Re-establish the subscription for its recorded scope and obtain an authoritative snapshot before advancing the view. After system sleep, allow a fresh health-check window before declaring a read worker unresponsive.
 4. **Recover work and delivery independently.** On replacement, check the recorded runner and writer identity, recover the task's evidence and eligible pending notifications, and recheck the recipient before handoff. Closing the frontend can delay delivery while a supervised local runner continues. The server may exit when no clients, retained hosted sessions or actionable supervision remain. Completed history alone does not keep it alive. Recovery is bounded and leaves durable state available for the next explicit connection.
 
+### Client reconnection after a server upgrade
+
+When an upgrade restarts the server, each previously connected client must automatically reconnect to the replacement in the same server directory. While the client remains open and the connection is wanted, retry with exponential backoff until the replacement completes the ownership and compatibility handshake. The retry count, total elapsed time and backoff interval have no fixed ceiling. An individual connection attempt may time out. Closing the client or explicitly disconnecting cancels pending retries.
+
+After the handshake, restore the original session and its scoped subscriptions and refresh their snapshots. Reconcile any request whose reply was lost by its original identity before taking further action. The bounded server-side recovery in rule 4 does not limit this client reconnect loop.
+
 ## Notification invariants
 
 1. **Record evidence before notifying.** A completion points to the durable result. A health alert or wait review identifies the observed condition and where to inspect it. Keep the notification bounded. The owner can retrieve the underlying evidence while delivery is delayed or when unsolicited task callbacks are disabled.
@@ -27,6 +33,7 @@ For a registered all-settled wait, the wait owns completion delivery. Individual
 
 ## Acceptance
 
+- Keep a subscribed client open during an upgrade. Delay the replacement beyond the previous reconnect deadline and across multiple failed attempts. Verify the retry intervals grow, then start the compatible replacement. The same client must receive a fresh snapshot and the next update for its original session without a manual reconnect or a duplicate execution. Repeat with an explicit disconnect during backoff and verify that retries stop.
 - Start a fresh local frontend with no runtime consumer, then request managed work. Verify it connects on demand. During a server drain, a new launch receives a refusal. If an earlier launch lost its reply, reconnect and reconcile it without executing the command twice.
 - Interrupt a scoped subscription while a task is running. Verify the client reports unavailable coverage until it refreshes the snapshot. Reattach after the runner finishes and verify the original result and any pending notification reach the eligible recipient. A read outage alone cannot finish the Goal.
 - Finish a subagent and a Background task while the parent is busy. Verify a compact batch reaches the eligible session at the configured boundary and both results can be retrieved independently. Repeat with task callbacks disabled and inspect the results on demand.

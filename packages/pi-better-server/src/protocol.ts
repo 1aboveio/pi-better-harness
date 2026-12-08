@@ -72,6 +72,8 @@ export interface HelloData {
   extensionVersions: Record<string, string>;
   capabilities?: string[];
   build?: ServerBuild;
+  /** Package identity for an unmanaged restart using the same guardian launcher. */
+  buildId?: string;
   /** Token of the exclusive owner, distinct for every daemon incarnation. */
   instanceId?: string;
 }
@@ -128,6 +130,7 @@ export type ClientCommand = HelloCommand | DaemonCommand | ControlCommand | Sess
   | { id?: string; type: "runtime_result_supervision" }
   | { id?: string; type: "runtime_cancel_task" | "runtime_query_cancellation"; credential: string }
   | ({ id?: string; type: "runtime_upgrade" } & UpgradeRequest)
+  | { id?: string; type: "runtime_restart"; instanceId: string }
   | { id?: string; type: "runtime_upgrade_status" }
   | { id?: string; type: "client_reload"; sessionId: string };
 
