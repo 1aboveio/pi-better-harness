@@ -23,10 +23,10 @@
  * older versions that point at the old temporary session directory are legacy:
  * they are read as recorded and never migrated or guessed at.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 /**
@@ -38,6 +38,11 @@ const DURABLE_ROOT_ENV = "PI_SUBAGENT_DURABLE_DIR";
 /** Binds a foreground launch, including its asynchronous finalizer, to its private registry. */
 export const directStorage = new AsyncLocalStorage();
 export const sharedSubagentStorage = new AsyncLocalStorage();
+/** Checkouts stay outside the agent directory, which remains sandbox-denied. */
+export function sharedTaskWorkspaceRoot(root) {
+    const namespace = createHash("sha256").update(root).digest("hex");
+    return join(realpathSync(tmpdir()), `pi-embedded-subagent-workspaces-${namespace}`);
+}
 const ARCHIVE_VERSION = 1;
 /**
  * Durable "the conversation's newest attempt did not complete" marker. It is

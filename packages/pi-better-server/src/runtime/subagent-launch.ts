@@ -7,6 +7,8 @@ import { type SharedBackground } from "./shared-background.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
 // @ts-expect-error Generated canonical Subagent process identity implementation.
 import { sharedProcessStartToken } from "./domain/subagents/process-identity.mjs";
+// @ts-expect-error Generated canonical Subagent storage paths.
+import { sharedTaskWorkspaceRoot } from "./domain/session-store.mjs";
 
 /** One bounded control pass per cooperating host, independent of query clients. */
 export function openSharedSubagentLaunch(shared: SharedBackground, store: any, generationLease?: number) {
@@ -18,7 +20,13 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
     const start = sharedProcessStartToken(writer.pid);
     return Boolean(writer.start && start && start !== writer.start);
   };
-  const paths = ["subagents", "durable"].map(name => join(shared.root, name));
+  // Check the fixed write roots as well as the namespace itself. A private
+  // parent alone does not make an existing alias into legacy state private.
+  const paths = ["subagents", "durable", "subagent-launch-admission",
+    ...["runs", "task-runtime", "by-parent", "by-parent-active", "by-origin", "labels", "retained"].map(name => join("subagents", name)),
+    ...["sessions", "attempts", "session-state", "results", "conversation-leases", "workspaces"].map(name => join("durable", name)),
+  ].map(name => join(shared.root, name));
+  paths.push(sharedTaskWorkspaceRoot(shared.root));
   const identity = (path: string) => {
     const stat = lstatSync(path);
     if (!stat.isDirectory() || realpathSync(path) !== path || !isPrivateRuntimePath(path, stat))

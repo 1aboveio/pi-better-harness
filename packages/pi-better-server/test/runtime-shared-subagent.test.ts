@@ -17,6 +17,13 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   skip: !["darwin", "linux"].includes(process.platform), timeout: 55000,
 }, async t => {
   const installedRoot = process.env.SHARED_SUBAGENT_UPDATE_ROOT;
+  const reportPath = process.env.SHARED_SUBAGENT_REPORT;
+  const report: Record<string, unknown> = { status: "started", platform: process.platform, arch: process.arch, node: process.version };
+  const saveReport = (stage: string, fields: Record<string, unknown> = {}) => {
+    Object.assign(report, fields, { stage });
+    if (reportPath) writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
+  };
+  saveReport("startup");
   const directory = realpathSync(mkdtempSync(join(installedRoot ?? tmpdir(), "pi-shared-subagent-")));
   const agent = join(installedRoot ?? directory, "agent"), workspace = join(directory, "workspace");
   if (!installedRoot) mkdirSync(agent, { mode: 0o700 });
@@ -100,6 +107,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(a.sessionId, session.getSessionId());
   assert.equal(a.sessionId, b.sessionId);
   assert.equal(a.branchId, b.branchId);
+  saveReport("foregrounds-ready", { foregrounds: [a, b] });
   const path = join(a.root, SHARED_BACKGROUND_DATABASE);
   const database = new DatabaseSync(path, { readOnly: true });
   t.after(() => database.close());
@@ -144,6 +152,8 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(count(), 2);
   const backgroundStatus = { tool: "background_status", params: { id: backgroundId } };
   assert.equal((await owner.call(backgroundStatus))?.status, "running");
+  saveReport("both-tasks-active", { subagent: { id, ownerPid: attempt.capacityOwner.pid, workerPid: attempt.writerPid },
+    background: { id: backgroundId, operationId, ownerPid: writer.pid } });
   const foreign = foreground("foreign", foreignFile);
   children.push(foreign);
   const foreignHello = await foreign.ready;
@@ -154,6 +164,20 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.deepEqual(await foreign.exit, { code: 0, signal: null });
   let updated: ReturnType<typeof foreground> | undefined;
   if (installedRoot) {
+    const artifacts = read(process.env.SHARED_SUBAGENT_ARTIFACTS!);
+    const verifyInstalled = (generation: Record<string, string>) => {
+      const lock = read(join(agent, "npm", "package-lock.json")).packages;
+      return Object.fromEntries(["pi-better-harness", "pi-better-server"].map(name => {
+        const pkg = lock[`node_modules/${name}`];
+        const integrity = artifacts.integrity[`${name}@${generation[name]}`];
+        assert.ok(integrity);
+        assert.equal(pkg.version, generation[name]);
+        assert.equal(pkg.integrity, integrity);
+        return [name, { version: pkg.version, integrity: pkg.integrity }];
+      }));
+    };
+    const before = verifyInstalled(artifacts.candidate);
+    assert.equal(a.identity, artifacts.serverIdentities[a.version]);
     const pi = process.env.SHARED_SUBAGENT_INSTALLED_PI!;
     await promisify(execFile)(pi, ["update", "--extensions", "--no-approve"], { cwd: workspace, timeout: 18000,
       env: { ...process.env, HOME: directory, PI_CODING_AGENT_DIR: agent } });
@@ -162,14 +186,18 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const newer = await updated.ready;
     assert.notEqual(newer.version, a.version);
     assert.notEqual(newer.identity, a.identity);
+    assert.equal(newer.identity, artifacts.serverIdentities[newer.version]);
+    const after = verifyInstalled(artifacts.next);
     assert.deepEqual(await updated.call(control("subagent_result", id)), { id, status: "running", outcome: null, verified: true });
     assert.equal((await updated.call(backgroundStatus))?.status, "running");
     t.diagnostic(JSON.stringify({ update: [a.version, newer.version], identities: [a.identity, newer.identity], active: id, backgroundId }));
+    saveReport("update-observed", { update: { piVersion: artifacts.piVersion, command: ["pi", "update", "--extensions", "--no-approve"], before, after, updatedForeground: newer } });
   }
   for (let index = 0; index < 30; index++) bg.accept("capacity", String(index), "fixture", writer, { capacity: 32 });
   assert.equal(count(), 32);
   assert.match(JSON.stringify(await owner.call(backgroundLaunch("over-background-capacity"))), /capacity reached/);
   assert.match(JSON.stringify(await observer.call(launch("over-aggregate"))), /capacity|Concurrent/i);
+  saveReport("aggregate-limit-verified", { capacity: { limit: 32, realTasks: 2, fillerReservations: 30, refused: ["Background", "Subagent"] } });
   assert.equal(requests.length, 1);
   for (let index = 0; index < 30; index++) bg.finish("capacity", String(index), { fixture: true }, writer);
   assert.equal(count(), 2);
@@ -187,6 +215,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   await until("real Background terminal receipt", () => database.prepare("SELECT terminal_outcome FROM operations WHERE operation_id=?").get(operationId)?.terminal_outcome === "succeeded" ? true : undefined);
   assert.equal(readFileSync(bgMarker, "utf8").trim().split("\n").length, 1);
   assert.equal(count(), 0);
+  saveReport("terminal-results", { outcomes: { subagent: "killed", background: "succeeded", backgroundExecutions: 1, remainingReservations: 0 } });
 
   const ownerExit = "owner-exit";
   const ownerExitDigest = createHash("sha256").update(ownerExit).digest("hex");
@@ -211,12 +240,14 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM shared_subagent_attempts_v1").get()?.count, 2);
   assert.equal(existsSync(join(agent, "operation-coordinator.sqlite")), false);
   const metrics = async (sessions: number) => observer.call({ tool: "metrics", sessions });
+  const maintenanceReads = [];
   for (const sessions of [1, 16]) {
     const before = await metrics(sessions);
     await delay(550);
     const after = await metrics(sessions);
     const reads = after.activeReads - before.activeReads;
     assert.ok(reads >= 1 && reads <= 2, JSON.stringify({ sessions, reads }));
+    maintenanceReads.push({ sessions, reads });
     t.diagnostic(JSON.stringify({ sessions, reads }));
   }
   observer.send({ tool: "quit" });
@@ -228,5 +259,6 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     assert.deepEqual(await updated.exit, { code: 0, signal: null });
   }
   t.diagnostic(JSON.stringify({ foregroundPids: [a.pid, b.pid], id, ownerExitAttempt: exitedId, attempts: 2, modelTurns: requests.length }));
+  saveReport("complete", { status: "passed", ownerExit: { id: exitedId, outcome: "outcome_unknown", executions: 1 }, maintenanceReads });
   passed = true;
 });

@@ -5,7 +5,7 @@ import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, rea
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { inspectGitWorkspace, isIgnoredGitSubdirectory, syncGitRemotes } from "./git-workspace.domain.mjs";
 import { restoreTree, snapshotTree, verifyTree } from "./workspace-files.domain.mjs";
-import { durableSubagentRoot } from "./session-store.domain.mjs";
+import { durableSubagentRoot, sharedSubagentStorage } from "./session-store.domain.mjs";
 import { taskWorkspaceDir } from "./registry.domain.mjs";
 // Every mutating git command uses an argv array. Restoring a checkout cannot run a post-checkout hook.
 function git(cwd, args, input) {
@@ -30,7 +30,7 @@ function paths(w) {
     if (!isAbsolute(root) ||
         root !== resolve(root) ||
         basename(root) !== w.owner ||
-        basename(dirname(root)) !== "pi-better-subagent-workspaces")
+        (basename(dirname(root)) !== "pi-better-subagent-workspaces" && (!sharedSubagentStorage.getStore() || root !== currentRoot)))
         throw new Error("Invalid owned workspace location");
     if (root !== currentRoot && readFileSync(join(record, "root"), "utf8") !== root)
         throw new Error("Recorded workspace location changed");

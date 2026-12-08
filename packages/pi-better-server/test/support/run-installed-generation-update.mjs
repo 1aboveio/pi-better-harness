@@ -159,23 +159,22 @@ const registry = createServer((req, res) => {
 await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
 try {
   const updatesEnv = { ...env, COEXIST_REGISTRY: `http://127.0.0.1:${registry.address().port}` };
-  const npm = join(agent, "npm");
-  mkdirSync(npm, { mode: 0o700 });
-  writeFileSync(join(npm, "package.json"), JSON.stringify({ private: true, overrides }));
-  const initial = ["embedded", "shared-subagent"].includes(mode) ? candidate : baseline;
-  console.log(`Install ${initial[name]} into the disposable Pi npm directory`);
-  writeFileSync(join(root, "latest"), initial[name]);
-  await run("npm", ["install", "--legacy-peer-deps", "--no-fund", "--no-audit", "--prefix", npm, `${name}@${initial[name]}`], cwd,
-    { ...provisionEnv, npm_config_registry: updatesEnv.COEXIST_REGISTRY }, 120_000);
-  writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: [`npm:${name}`] }));
-  writeFileSync(join(root, "latest"), candidate[name]);
+  async function install(directory, initial) {
+    const npm = join(directory, "npm");
+    mkdirSync(npm, { mode: 0o700 });
+    writeFileSync(join(npm, "package.json"), JSON.stringify({ private: true, overrides }));
+    console.log(`Install ${initial[name]} into the disposable Pi npm directory`);
+    writeFileSync(join(root, "latest"), initial[name]);
+    await run("npm", ["install", "--legacy-peer-deps", "--no-fund", "--no-audit", "--prefix", npm, `${name}@${initial[name]}`], cwd,
+      { ...provisionEnv, npm_config_registry: updatesEnv.COEXIST_REGISTRY }, 120_000);
+    writeFileSync(join(directory, "settings.json"), JSON.stringify({ packages: [`npm:${name}`] }));
+  }
   // Store expected artifact integrity alongside the acceptance evidence.
   const integrity = Object.fromEntries(packages.map(({ manifest, integrity }) => [`${manifest.name}@${manifest.version}`, integrity]));
   writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity, serverIdentities }, null, 2));
-  if (mode === "shared-subagent") {
-    writeFileSync(join(root, "latest"), next[name]);
-    await run(process.execPath, ["--import", "tsx", "--test", "packages/pi-better-server/test/runtime-shared-subagent.test.ts"], workspace,
-      { ...updatesEnv, SHARED_SUBAGENT_UPDATE_ROOT: root, SHARED_SUBAGENT_INSTALLED_PI: pi, npm_config_registry: updatesEnv.COEXIST_REGISTRY });
+  if (mode !== "shared-subagent") {
+    await install(agent, mode === "embedded" ? candidate : baseline);
+    writeFileSync(join(root, "latest"), candidate[name]);
   }
   if (mode === "installed-entry" || mode === "all") {
     const driver = fileURLToPath(new URL("../installed-coexistence.acceptance.mjs", import.meta.url));
@@ -185,6 +184,19 @@ try {
   if (mode === "embedded" || mode === "all") {
     const driver = fileURLToPath(new URL("../installed-embedded.acceptance.mjs", import.meta.url));
     await run(process.execPath, [driver, pi, root], workspace, updatesEnv, 180_000);
+  }
+  if (mode === "shared-subagent" || mode === "all") {
+    const sharedRoot = join(root, "shared-subagent");
+    const sharedAgent = join(sharedRoot, "agent");
+    mkdirSync(sharedRoot, { mode: 0o700 });
+    mkdirSync(sharedAgent, { mode: 0o700 });
+    await install(sharedAgent, candidate);
+    writeFileSync(join(root, "latest"), next[name]);
+    const report = join(root, "shared-subagent.json");
+    await run(process.execPath, ["--import", "tsx", "--test", "packages/pi-better-server/test/runtime-shared-subagent.test.ts"], workspace,
+      { ...updatesEnv, SHARED_SUBAGENT_UPDATE_ROOT: sharedRoot, SHARED_SUBAGENT_INSTALLED_PI: pi, SHARED_SUBAGENT_REPORT: report,
+        SHARED_SUBAGENT_ARTIFACTS: join(root, "artifacts.json"), npm_config_registry: updatesEnv.COEXIST_REGISTRY }, 75_000);
+    assert.equal(json(report).status, "passed");
   }
   assert.ok(fetched.includes(`/${name}`), "Pi must check the fixture registry");
 } finally {

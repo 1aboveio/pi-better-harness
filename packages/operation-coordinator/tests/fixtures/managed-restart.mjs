@@ -3,6 +3,7 @@ import { readFileSync, readSync, realpathSync, writeSync } from "node:fs";
 import { createRequire, registerHooks, syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createInterface } from "node:readline";
 
 const [source, dependencies, agent, transport] = process.argv.slice(2);
 const metadataWrites = [];
@@ -97,6 +98,13 @@ try {
     ]));
     console.log(JSON.stringify({ instanceId, pid: process.pid, refusal, subagentManagement, logs, modules, sdkPath: sdk, packages,
         node: process.version, metadataWrites }));
+    if (process.argv[6] === "observe") {
+        for await (const line of createInterface({ input: process.stdin })) {
+            const scope = JSON.parse(line);
+            const snapshot = await client.get(scope);
+            console.log(JSON.stringify({ instanceId, rows: snapshot.rows, status: snapshot.status }));
+        }
+    }
 } finally {
     client.close();
     await daemon.stop();

@@ -80,14 +80,19 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     throw new Error("An Embedded host already owns this namespace in this Pi process");
   }
   let work: WorkQueryExecutor;
-  try { work = new WorkQueryExecutor(root, instance, { logWatchdog: log, budgetBuffer: lease.budget.buffer,
-    modelOptions: shared && { coordinatorPath: shared.database, processLocalIndexes: true, supervisorDirectory: shared.supervisorDirectory,
-      baseDir: join(root, "subagents"), durableDir: join(root, "durable") } }); }
-  catch (error) { lease.release(); throw error; }
+  let subagents: ReturnType<typeof openSharedSubagentLaunch> | undefined;
+  try {
+    if (shared && sharedSubagents) subagents = openSharedSubagentLaunch(shared, lease.store, generationLease);
+    work = new WorkQueryExecutor(root, instance, { logWatchdog: log, budgetBuffer: lease.budget.buffer,
+      modelOptions: shared && { coordinatorPath: shared.database, processLocalIndexes: true, supervisorDirectory: shared.supervisorDirectory,
+        baseDir: join(root, "subagents"), durableDir: join(root, "durable") } });
+  } catch (error) {
+    void Promise.resolve(subagents?.close()).finally(lease.release);
+    throw error;
+  }
   let background: ReturnType<typeof createBackgroundTools> | undefined;
   let cancellation: RuntimeCancellation | undefined;
   let supervision: RuntimeResultSupervision | undefined;
-  let subagents: ReturnType<typeof openSharedSubagentLaunch> | undefined;
   let stopping: Promise<void> | undefined;
   const requests = new Set<Promise<unknown>>();
   let catalogAdmission: CatalogAdmission | undefined, recipient: SupervisorRecipientRuntime | undefined;
@@ -100,9 +105,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   if (shared) {
     try {
       supervision = new RuntimeResultSupervision(root, instance, undefined, shared);
-      if (sharedSubagents) subagents = openSharedSubagentLaunch(shared, lease.store, generationLease);
     }
-    catch (error) { void Promise.resolve(supervision?.close()).finally(() => work.close()).finally(lease.release); throw error; }
+    catch (error) { void Promise.resolve(subagents?.close()).finally(() => work.close()).finally(lease.release); throw error; }
   }
   ports.set(root, resultPort);
   const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1") : capabilities;
@@ -123,7 +127,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     const type = String(command.type);
     if (subagents && type === "runtime_subagent_metrics" && Object.keys(command).every(key => key === "id" || key === "type"))
       return Promise.resolve(subagents.metrics());
-    if (subagents && (type === "runtime_get_snapshot" || type === "runtime_subscribe")
+    if (shared && (type === "runtime_get_snapshot" || type === "runtime_subscribe")
         && (command.scope as { background?: unknown } | undefined)?.background !== true)
       return Promise.reject(new Error("permission-unavailable: shared Subagent inspection requires a native branch grant"));
     if (reads.has(type)) return;

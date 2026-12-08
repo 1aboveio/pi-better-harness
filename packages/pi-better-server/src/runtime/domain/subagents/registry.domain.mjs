@@ -24,7 +24,7 @@ import { createRequire } from "node:module";
 import { readFile, readdir } from "node:fs/promises";
 import { setImmediate as yieldToIO } from "node:timers/promises";
 import { tmpdir } from "node:os";
-import { directStorage, sharedSubagentStorage } from "./session-store.domain.mjs";
+import { directStorage, sharedSubagentStorage, sharedTaskWorkspaceRoot } from "./session-store.domain.mjs";
 import { basename, dirname, join } from "node:path";
 import { processExists } from "./spawn.domain.mjs";
 import { archiveCompletedAttempt, durableSessionsDir, listArchivedAttempts, readArchivedAttempt, recordArchiveStatusTombstone, retainedLogPath, } from "./session-store.domain.mjs";
@@ -64,6 +64,9 @@ export function sessionsDir() {
 export function taskWorkspaceDir(id) {
     if (!/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(id))
         throw new Error("Invalid task workspace run ID.");
+    const shared = sharedSubagentStorage.getStore();
+    if (shared)
+        return join(sharedTaskWorkspaceRoot(shared), id);
     return join(realpathSync(tmpdir()), "pi-better-subagent-workspaces", id);
 }
 export function runDir(id) {
