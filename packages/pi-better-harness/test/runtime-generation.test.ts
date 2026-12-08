@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import backgroundTasks from "../../pi-better-background-tasks/src/index.ts";
 import { nativeBackground } from "../../pi-better-background-tasks/src/test-support/native-background.ts";
 import { retainInstalledGeneration } from "../extensions/runtime-generation/generation.ts";
@@ -10,24 +13,85 @@ import { observeTaskRecord, taskRecordWriter } from "../extensions/runtime-gener
 
 const posix = process.platform === "darwin" || process.platform === "linux";
 
+function provision(agent: string) {
+  const npm = join(agent, "npm"), modules = join(npm, "node_modules");
+  const installed = join(modules, "pi-better-harness");
+  mkdirSync(installed, { recursive: true, mode: 0o700 });
+  const entry = { version: "1.0.0" };
+  const packages = { "node_modules/pi-better-harness": entry };
+  writeFileSync(join(installed, "package.json"), JSON.stringify(entry));
+  const commit = () => {
+    writeFileSync(join(npm, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: { "": {}, ...packages } }));
+    writeFileSync(join(modules, ".package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages }));
+  };
+  return { installed, commit };
+}
+
 test("retains the npm module closure once per process and excludes npm configuration", { skip: !posix }, t => {
   const agent = realpathSync(mkdtempSync(join(tmpdir(), "wave0-generation-")));
   t.after(() => rmSync(agent, { recursive: true, force: true }));
-  const installed = join(agent, "npm", "node_modules", "pi-better-harness");
-  mkdirSync(installed, { recursive: true, mode: 0o700 });
-  writeFileSync(join(agent, "npm", "package-lock.json"), "{}");
+  const { installed, commit } = provision(agent);
   writeFileSync(join(agent, "npm", ".npmrc"), "fixture only");
   const marker = join(installed, "lazy.js");
   writeFileSync(marker, "A");
   symlinkSync(marker, join(installed, "absolute-link"));
+  commit();
   assert.throws(() => retainInstalledGeneration(agent, installed), /escapes the npm tree/);
   rmSync(join(installed, "absolute-link"));
   symlinkSync("lazy.js", join(installed, "relative-link"));
+  commit();
   const retained = retainInstalledGeneration(agent, installed);
   writeFileSync(marker, "B");
   assert.equal(retainInstalledGeneration(agent, installed), retained);
-  assert.equal(readFileSync(join(retained, "relative-link"), "utf8"), "A");
-  assert.equal(existsSync(join(retained, "../../.npmrc")), false);
+  assert.equal(readFileSync(join(retained.root, "relative-link"), "utf8"), "A");
+  assert.equal(existsSync(join(retained.root, "../../.npmrc")), false);
+});
+
+test("refuses a stable unfinished npm tree without publishing a copy", { skip: !posix }, async t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "generation-interrupted-")));
+  t.after(() => rmSync(agent, { recursive: true, force: true }));
+  const { installed, commit } = provision(agent);
+  const file = join(installed, "late.ts");
+  writeFileSync(file, "old");
+  commit();
+  // Let filesystems with coarse ctime distinguish the interrupted write.
+  await new Promise(resolve => setTimeout(resolve, 25));
+  writeFileSync(file, "new");
+  assert.throws(() => retainInstalledGeneration(agent, installed), /changed after npm committed/);
+  assert.deepEqual(readdirSync(join(agent, "runtime-generations-wave0")), []);
+});
+
+test("reclaims only after an inherited reader exits, including after foreground death", { skip: !posix, timeout: 10_000 }, async t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "generation-lease-")));
+  t.after(() => rmSync(agent, { recursive: true, force: true }));
+  const { installed, commit } = provision(agent);
+  commit();
+  const source = pathToFileURL(join(import.meta.dirname, "../extensions/runtime-generation/generation.ts")).href;
+  const select = `import { retainInstalledGeneration } from ${JSON.stringify(source)};
+    const selection = retainInstalledGeneration(${JSON.stringify(agent)}, ${JSON.stringify(installed)});`;
+  const owner = spawn(process.execPath, ["--input-type=module", "-e", `${select}
+    const { spawn } = await import('node:child_process');
+    const worker = spawn(process.execPath, ['-e', "setInterval(()=>{}, 1000)"], {
+      detached: true, stdio: ['ignore', 'ignore', 'ignore', selection.leaseFd],
+    });
+    console.log(JSON.stringify({ root: selection.root, worker: worker.pid }));
+    setInterval(()=>{}, 1000);`], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => owner.kill());
+  const [data] = await once(owner.stdout, "data");
+  const { root, worker } = JSON.parse(String(data));
+  t.after(() => { try { process.kill(worker); } catch { /* worker exited */ } });
+  const exited = once(owner, "exit");
+  owner.kill("SIGKILL");
+  await exited;
+  function sweep() {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", select], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return existsSync(root);
+  }
+  assert.equal(sweep(), true);
+  process.kill(worker, "SIGKILL");
+  for (let attempt = 0; attempt < 10; attempt++) if (!sweep()) return;
+  assert.fail("generation remained after the inherited reader exited");
 });
 
 test("task observation is scoped, versioned and owned by a single producer", { skip: !posix }, t => {
