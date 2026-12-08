@@ -34,6 +34,9 @@ test("shared Subagent admission retains exact slots through contention and ambig
     finally { lock.exec("ROLLBACK"); }
     assert.equal(observed.read("branch", "key"), undefined);
     assert.equal(launch.accept("branch", "key", "content", owner).prior, false);
+    lock.exec("BEGIN IMMEDIATE");
+    try { assert.equal(observed.accept("branch", "key", "content", foreign).prior, true); }
+    finally { lock.exec("ROLLBACK"); }
     assert.equal(observed.accept("branch", "key", "content", foreign).prior, true);
     assert.throws(() => observed.accept("branch", "key", "other-content", foreign), /request-conflict/);
     assert.throws(() => observed.reserve("branch", "key", foreign, 1), /stale-execution-owner/);

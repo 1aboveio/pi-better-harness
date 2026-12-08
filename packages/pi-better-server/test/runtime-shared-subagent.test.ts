@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -47,8 +47,8 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     else t.diagnostic(`Fixture evidence retained in ${directory}`);
   });
   writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(model.baseUrl)), { mode: 0o600 });
-  const cli = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "cli.js");
   const probe = fileURLToPath(new URL("./support/shared-subagent-foreground.ts", import.meta.url));
+  const sourceCli = fileURLToPath(new URL("./support/shared-subagent-source-cli.mjs", import.meta.url));
   const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
   const session = SessionManager.create(workspace, directory);
   const firstEntry = session.appendMessage({ role: "user", content: "Fixture session", timestamp: Date.now() });
@@ -76,7 +76,8 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const file = (suffix: string) => join(directory, `${name}.${suffix}.json`);
     let sequence = 0;
     const installedPi = process.env.SHARED_SUBAGENT_INSTALLED_PI;
-    const child = spawn(installedPi ?? process.execPath, [...(installedPi ? [] : [cli]), "--mode", "rpc", "--session", currentSession, "--no-extensions", "-e", probe], {
+    const args = ["--mode", "rpc", "--session", currentSession, "--no-extensions"];
+    const child = spawn(installedPi ?? process.execPath, installedPi ? [...args, "-e", probe] : ["--import", import.meta.resolve("tsx"), sourceCli, ...args], {
       cwd: workspace, stdio: ["pipe", log, log], env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory,
         PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", SHARED_SUBAGENT_FIXTURE: directory, SHARED_SUBAGENT_HOST: name,
         ...(installedPi && { SHARED_SUBAGENT_INSTALLED: "1" }) },
@@ -93,6 +94,13 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const result = (suffix: string) => until(`${name} ${suffix}`, () => {
       if (existsSync(file("failure"))) throw new Error(readFileSync(file("failure"), "utf8"));
       if (existsSync(file(suffix))) return read(file(suffix));
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`${name} exited waiting for ${suffix} (${child.exitCode ?? child.signalCode})\n${readFileSync(join(directory, `${name}.log`), "utf8").slice(-4000)}`);
+      }
+    }).catch(error => {
+      const startup = file("startup");
+      const phase = existsSync(startup) ? readFileSync(startup, "utf8") : "session_start not reached";
+      throw new Error(`${error.message}\nLast startup phases: ${phase}\n${readFileSync(join(directory, `${name}.log`), "utf8").slice(-2000)}`, { cause: error });
     });
     return { process: child, exit, ready: result("ready"), send,
       async call(command: object) { return result(`reply-${send(command)}`); } };
@@ -107,6 +115,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(a.sessionId, session.getSessionId());
   assert.equal(a.sessionId, b.sessionId);
   assert.equal(a.branchId, b.branchId);
+  t.diagnostic(JSON.stringify({ startupMs: [a.startupMs, b.startupMs] }));
   saveReport("foregrounds-ready", { foregrounds: [a, b] });
   const path = join(a.root, SHARED_BACKGROUND_DATABASE);
   const database = new DatabaseSync(path, { readOnly: true });
@@ -129,7 +138,14 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const duplicate = raced.find(receipt => !receipt.details?.launched);
   if (duplicate) assert.equal(duplicate.details?.status, "outcome_unknown", JSON.stringify(duplicate));
   for (const host of [first, second]) assert.equal((await host.call(launch("race", held))).details?.runId, id);
-  await until("worker bootstrap and model call", () => requests.length === 1 ? true : undefined);
+  const workerLog = join(a.root, "subagents", "runs", id, "output.log");
+  await until("worker bootstrap and model call", () => requests.length === 1 ? true : undefined).catch(error => {
+    const row = operation(id);
+    const attempt = row?.data ? JSON.parse(String(row.data)) : undefined;
+    const status = { id, bootstrapped: attempt?.bootstrapped, writerPid: attempt?.writerPid, outcome: row?.outcome, modelCalls: requests.length };
+    const log = existsSync(workerLog) ? readFileSync(workerLog, "utf8").slice(-3000) : "Worker log not created";
+    throw new Error(`${error.message}\nWorker status: ${JSON.stringify(status)}\n${log}`, { cause: error });
+  });
   const attempt = JSON.parse(String(operation(id)?.data));
   assert.equal(attempt.bootstrapped, true);
   workerPids.add(attempt.writerPid);

@@ -56,6 +56,9 @@ for (const fixed of [false, true]) for (const missingAuthority of [false, true])
     dispatch: (value: any, run: () => Promise<"resumed" | "held" | "skipped">) => (managed as any).dispatchContinuation(value, run) });
   // Register after seeding so automatic outbox dispatch cannot precede the assertion.
   background.service.registerContinuationAdapter(orchestration.adapter);
+  // The admission bound is per second. CI scheduling must not open another
+  // window in the middle of this burst.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   assert.equal(background.advancingWaits().length, 2);
   assert.equal(await orchestration.resume(park), "held");
   assert.equal(store.getWait({ waitId: wait.waitId, generation: wait.generation })?.phase, "held");
@@ -80,5 +83,8 @@ for (const fixed of [false, true]) for (const missingAuthority of [false, true])
     });
   }
   assert.equal(managed.status().continuationUnavailable.length, 32, "admission still bounds distinct failed generations");
+  t.mock.timers.tick(1000);
+  await assert.rejects((managed as any).dispatchContinuation({ ...missing, waitId: "next-window" }, neverDispatch), /Captured continuation launch authority unavailable/);
+  assert.equal(managed.status().continuationUnavailable.length, 33, "the next window admits new work and retains the prior backoff records");
   assert.equal(managed.busy, false);
 });

@@ -876,6 +876,7 @@ jobs:
             ${{ runner.temp }}/installed-generations/wave0-update-*/embedded-lifecycle.jsonl
             ${{ runner.temp }}/installed-generations/wave0-update-*/shared-subagent.json
             ${{ runner.temp }}/installed-generations/wave0-update-*/shared-subagent/pi-shared-subagent-*/*.log
+            ${{ runner.temp }}/installed-generations/wave0-update-*/shared-subagent/agent/embedded-shared-background-v1/subagents/runs/*/output.log
             ${{ runner.temp }}/installed-generations/wave0-update-*/artifacts.json
             ${{ runner.temp }}/installed-generations/wave0-update-*/registry-requests.json
             ${{ runner.temp }}/installed-generations/wave0-update-*/*.log

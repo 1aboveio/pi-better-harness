@@ -18,8 +18,14 @@ export default function (pi: ExtensionAPI) {
       renameSync(`${path}.tmp`, path);
     };
     let host: Awaited<ReturnType<typeof startSharedEmbeddedBackground>> | undefined;
+    const phases: Record<string, number> = { sessionStart: Math.round(process.uptime() * 1000) };
+    const phase = (name: string) => {
+      phases[name] = Math.round(process.uptime() * 1000);
+      publish("startup", JSON.stringify(phases));
+    };
     const subscriptions: Array<ReturnType<NonNullable<typeof host>["connect"]>> = [];
     try {
+      phase("sessionStart");
       const harness = process.env.SHARED_SUBAGENT_INSTALLED === "1"
         ? join(getAgentDir(), "npm/node_modules/pi-better-harness") : undefined;
       let generation;
@@ -30,12 +36,13 @@ export default function (pi: ExtensionAPI) {
       const { startSharedEmbeddedBackground } = await import(generation
         ? pathToFileURL(join(generation.root, "../pi-better-server/src/runtime/embedded.ts")).href
         : "../../src/runtime/embedded.ts");
+      phase("embeddedModule");
       const launchClient = generation
         ? pathToFileURL(join(generation.root, "node_modules/pi-better-subagents/managed-launch-client.ts")).href
         : "../../../pi-better-subagents/managed-launch-client.ts";
-      const { submitManagedLaunch } = await import(launchClient);
       host = await startSharedEmbeddedBackground(getAgentDir(), { sharedSubagents: true, generationLease: generation?.leaseFd });
       const hello = await host!.client.ready;
+      phase("hello");
       const workspace = ctx.cwd, sessionId = ctx.sessionManager.getSessionId();
       const backgroundScope = { background: true, cwd: workspace, sessionId };
       const spawnBackground = async (key: string, params: unknown) => {
@@ -52,7 +59,7 @@ export default function (pi: ExtensionAPI) {
         finally { rmSync(path, { force: true }); }
       };
       publish("ready", JSON.stringify({ pid: host!.pid, root: host!.root, instance: host!.instanceId,
-        version: host!.serverVersion, identity: host!.serverIdentity, sessionId: ctx.sessionManager.getSessionId(), branchId: ctx.sessionManager.getLeafId() }));
+        version: host!.serverVersion, identity: host!.serverIdentity, sessionId: ctx.sessionManager.getSessionId(), branchId: ctx.sessionManager.getLeafId(), startupMs: phases }));
       for (let sequence = 1; ; sequence++) {
         const command = file(`request-${sequence}`);
         while (!existsSync(command)) await delay(10);
@@ -71,6 +78,7 @@ export default function (pi: ExtensionAPI) {
             const { rows } = await host!.client.get({ ...backgroundScope, id: request.params.id, detail: true });
             result = rows.find(row => row.meta.id === request.params.id)?.meta ?? null;
           } else {
+            const { submitManagedLaunch } = await import(launchClient);
             result = await submitManagedLaunch(pi, ctx, request.key, request.tool, request.params, undefined, undefined, host!);
           }
         } catch (error) { result = { error: String(error) }; }

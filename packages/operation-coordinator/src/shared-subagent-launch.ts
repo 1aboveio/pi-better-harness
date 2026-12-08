@@ -49,6 +49,11 @@ export class SharedSubagentLaunchJournal {
                 .map(attempt => JSON.parse(String(attempt.data)))) };
     }
     accept(owner: string, key: string, digest: string, writer: SharedSubagentOwner) {
+        const prior = this.read(owner, key);
+        if (prior) {
+            if (prior.digest !== digest) throw new Error("request-conflict: launch key has different content");
+            return { ...prior, prior: true };
+        }
         return this.transaction(() => {
             const prior = this.read(owner, key);
             if (prior) {
