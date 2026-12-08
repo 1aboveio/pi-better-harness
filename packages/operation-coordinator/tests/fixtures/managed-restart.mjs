@@ -1,10 +1,28 @@
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, readSync, realpathSync, writeSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const [source, dependencies, agent, transport] = process.argv.slice(2);
+if (process.argv[6] === "pause-after-epoch") {
+    const { DatabaseSync } = await import("node:sqlite");
+    const exec = DatabaseSync.prototype.exec;
+    DatabaseSync.prototype.exec = function (sql) {
+        const result = exec.call(this, sql);
+        if (sql === "COMMIT" && this.prepare("SELECT 1 FROM sqlite_master WHERE name='subagent_management'").get()) {
+            const owner = this.prepare("SELECT instance, epoch FROM subagent_management WHERE singleton=1").get();
+            if (owner?.epoch === 2) {
+                DatabaseSync.prototype.exec = exec;
+                writeSync(1, `${JSON.stringify({ paused: true, owner })}\n`);
+                // The test controls this owned process through stdin and can stop
+                // historical fixtures before any old recovery code reads the row.
+                if (readSync(0, Buffer.alloc(1), 0, 1, null) !== 1) process.exit(1);
+            }
+        }
+        return result;
+    };
+}
 const loaded = new Set();
 const inside = (root, path) => {
     const name = relative(root, path);

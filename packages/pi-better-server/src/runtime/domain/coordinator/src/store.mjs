@@ -21,7 +21,7 @@ import { recordAssignmentOutcome, getAssignmentOutcome, inspectAssignmentOutcome
 import { describeOwnerDiff, normalizeOwner, requireCounter, requireId, requirePath, } from "./validate.mjs";
 import { ensureSchema } from "./schema.mjs";
 import { randomUUID } from "node:crypto";
-import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, contractCoordination, installCoordination, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination } from "./compatibility.mjs";
+import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, contractCoordination, installCoordination, installManagedLaunchAuthority, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination } from "./compatibility.mjs";
 import { prepareEnrolledPath } from "./private-state.mjs";
 import { SupervisorEvents } from "./supervisor-events.mjs";
 import { ensureAssignmentChanges } from "./assignment-changes.mjs";
@@ -76,6 +76,7 @@ export function openStore(options) {
     };
     const db = openDatabase(path, { busyTimeoutMs: options.busyTimeoutMs ?? 5_000, validate });
     let admitted = false;
+    let managedLaunchOwnerVerified = false;
     const ctx = createContext(db, { now: options.now, admitMutation: () => {
             if (admitted)
                 verifyCoordination(ctx, protocol);
@@ -88,6 +89,8 @@ export function openStore(options) {
                 ensureAssignmentChanges(ctx);
             }
             installCoordination(ctx, schema, protocol);
+            if (schema === SCHEMA_VERSION)
+                installManagedLaunchAuthority(ctx, path);
             if (enrolled && consumerId)
                 run(ctx, "INSERT INTO coordination_consumers VALUES (?, ?, ?, ?, ?)", consumerId, process.pid, enrolled.role, enrolled.buildId, protocol);
         });
@@ -115,9 +118,15 @@ export function openStore(options) {
     const store = {
         overdueOperations() { alive(); return overdueOperations(ctx); },
         expireWaits() { alive(); return expireWaits(ctx); },
-        subagentLaunchJournal() {
+        subagentLaunchJournal(instance) {
             if (coordinationStatus().storageSchema !== SCHEMA_VERSION) {
                 throw new StoreError("coordination-compatibility", "Managed worker launches require the compatible schema-4 coordinator. Enrolled stores exclude the legacy worker bootstrap.");
+            }
+            if (instance || !managedLaunchOwnerVerified) {
+                if (!ctx.transaction(() => installManagedLaunchAuthority(ctx, path, { instance }))) {
+                    throw new StoreError("coordination-compatibility", "Managed launch admission deferred. Only the verified owner of the registered daemon can open its launch journal.");
+                }
+                managedLaunchOwnerVerified = instance !== undefined;
             }
             return new SubagentLaunchJournal(ctx, alive);
         },
@@ -128,7 +137,8 @@ export function openStore(options) {
         resultSupervision(id) { alive(); return resultSupervision(ctx, id); },
         hasSubagentManagement() {
             alive();
-            return !enrolled && Boolean(getRow(ctx, "SELECT 1 FROM subagent_management WHERE singleton=1"));
+            return !enrolled && Boolean(getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subagent_management'")
+                && getRow(ctx, "SELECT 1 FROM subagent_management WHERE singleton=1"));
         },
         serverAssignmentCleanupRevision() { alive(); return serverAssignmentCleanupRevision(ctx); },
         serverAssignmentCleanup(limit, after) { alive(); return serverAssignmentCleanup(ctx, limit, after); },

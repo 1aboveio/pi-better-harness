@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -64,20 +65,16 @@ test("pinned production daemon refuses unsafe restart before changing authority 
         writeFileSync(join(evidenceDir, "managed-restart.json"), JSON.stringify(evidence, null, 2));
     });
 
-    for (const scenario of ["empty", "compatible", "unsupported", "foreign"] as const) await t.test(scenario, async st => {
+    for (const scenario of ["empty", "compatible", "unsupported", "foreign", "epoch-first-empty", "epoch-first-compatible", "epoch-first-historical"] as const) await t.test(scenario, async st => {
         const root = join(scratch, scenario), agent = join(root, "agent"), temp = join(root, "tmp");
         const transport = join(root, "server"), registry = join(temp, "pi-better-subagents");
         mkdirSync(agent, { recursive: true, mode: 0o700 });
         mkdirSync(registry, { recursive: true, mode: 0o700 });
         const path = join(agent, "operation-coordinator.sqlite");
-        const run = (source: string) => {
-            const result = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), driver, source, dependencies, agent, transport], {
-                cwd: root, timeout: 10_000, encoding: "utf8",
-                env: { PATH: process.env.PATH, HOME: root, TMPDIR: temp, PI_CODING_AGENT_DIR: agent,
-                    TSX_DISABLE_CACHE: "1", NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE },
-            });
-            assert.equal(result.status, 0, `${result.error ?? ""}\n${result.stderr}\n${result.stdout}`);
-            const probe = JSON.parse(result.stdout.trim().split("\n").at(-1)!);
+        const args = (source: string) => ["--import", import.meta.resolve("tsx"), driver, source, dependencies, agent, transport];
+        const env = { PATH: process.env.PATH, HOME: root, TMPDIR: temp, PI_CODING_AGENT_DIR: agent,
+            TSX_DISABLE_CACHE: "1", NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE };
+        const verify = (source: string, probe: any) => {
             assert.equal(probe.sdkPath, join(dependencies, "@earendil-works/pi-coding-agent"));
             for (const [name, version] of Object.entries(probe.packages)) {
                 assert.equal(version, currentPackages[name]?.version, name);
@@ -92,6 +89,11 @@ test("pinned production daemon refuses unsafe restart before changing authority 
             }
             return probe;
         };
+        const run = (source: string) => {
+            const result = spawnSync(process.execPath, args(source), { cwd: root, timeout: 10_000, encoding: "utf8", env });
+            assert.equal(result.status, 0, `${result.error ?? ""}\n${result.stderr}\n${result.stdout}`);
+            return verify(source, JSON.parse(result.stdout.trim().split("\n").at(-1)!));
+        };
         const observed: Record<string, unknown> = evidence[scenario] = {};
         const original = observed.original = run(prior);
         assert.match(original.refusal, /launch-authority-refused/);
@@ -103,7 +105,8 @@ test("pinned production daemon refuses unsafe restart before changing authority 
             sessionId: `conversation-${id}`, management: { root: agent, instance: original.instanceId, epoch: 1 }, callback: false });
         const attempt = (id: string, state = "prepared") => ({ id, sessionId: frozen(id).sessionId, state,
             token: "offline-fixture-token", lease: "offline-fixture-lease", recoveryMeta: frozen(id) });
-        const attempts = scenario === "empty" ? [] : [attempt(id, scenario === "unsupported" ? "unsupported" : "prepared")];
+        const historical = scenario === "epoch-first-historical";
+        const attempts = scenario.endsWith("empty") ? [] : [attempt(id, historical || scenario === "unsupported" ? "unsupported" : "prepared")];
         let checkOwner: (() => Promise<void>) | undefined;
         if (scenario === "foreign") {
             attempts.push(attempt(foreignId));
@@ -128,6 +131,76 @@ test("pinned production daemon refuses unsafe restart before changing authority 
             db.prepare("INSERT INTO subagent_launch_intents VALUES (?, ?, ?, 1, 'accepted', ?, NULL)")
                 .run("original-owner", "original-request", "offline-fixture", JSON.stringify(attempts));
         } finally { db.close(); }
+
+        if (scenario.startsWith("epoch-first")) {
+            const child = spawn(process.execPath, [...args(prior), "pause-after-epoch"], { cwd: root, env, stdio: "pipe" });
+            const exit = once(child, "exit");
+            const lines = createInterface({ input: child.stdout });
+            let stderr = "";
+            child.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-4096); });
+            try {
+                const [line] = await once(lines, "line", { signal: AbortSignal.timeout(10_000) });
+                const paused = observed.paused = JSON.parse(line);
+                assert.equal(paused.paused, true);
+                assert.equal(paused.owner.epoch, 2);
+                assert.notEqual(paused.owner.instance, original.instanceId);
+                const before = observed.before = snapshot(path, agent, temp);
+                const live = openStore({ path });
+                try {
+                    assert.equal(live.coordinationStatus().storageSchema, 4);
+                    assert.throws(() => live.subagentLaunchJournal().accept("candidate", "new-request", "digest", 2), /Managed launch admission deferred/);
+                    assert.throws(() => live.subagentLaunchJournal(paused.owner.instance), /Managed launch admission deferred/);
+                } finally { live.close(); }
+                const deferred = observed.deferred = snapshot(path, agent, temp);
+                assert.deepEqual(deferred.files, before.files);
+                assert.deepEqual(deferred.database.subagent_launch_intents, before.database.subagent_launch_intents);
+                assert.deepEqual(deferred.database.subagent_management, before.database.subagent_management);
+                assert.equal(deferred.database.schema_meta.find(row => row.key === "coordination_authority_guards")?.value, "1");
+                assert.equal(deferred.database.subagent_recovery_admission, undefined);
+                if (historical) {
+                    // The old owner has authority over that historical row. Stop
+                    // it at the admission boundary while its task state is intact.
+                    child.kill("SIGKILL");
+                    assert.deepEqual(await exit, [null, "SIGKILL"]);
+                    const candidate = observed.replacement = run(repo);
+                    assert.match(candidate.refusal, /journal contains unsupported records/);
+                    assert.equal(candidate.subagentManagement, null);
+                    const after = observed.afterReplacement = snapshot(path, agent, temp);
+                    assert.deepEqual(after.files, before.files);
+                    assert.deepEqual(after.database.subagent_launch_intents, before.database.subagent_launch_intents);
+                    assert.deepEqual(after.database.subagent_management, before.database.subagent_management);
+                    assert.deepEqual(after.database.subagent_recovery_admission, []);
+                    assert.equal(after.database.schema_meta.find(row => row.key === "coordination_authority_guards")?.value, "5");
+                } else {
+                    const result = once(lines, "line", { signal: AbortSignal.timeout(10_000) });
+                    child.stdin.end("1");
+                    const [output] = await result;
+                    const pinned = observed.pinnedRestart = verify(prior, JSON.parse(output));
+                    assert.match(pinned.refusal, /launch-authority-refused/);
+                    assert.equal(pinned.subagentManagement.runtimeEpoch, 2);
+                    assert.deepEqual(await exit, [0, null], stderr);
+                    const after = observed.afterPinned = snapshot(path, agent, temp);
+                    assert.equal(after.database.subagent_launch_intents.length, 1);
+                    const [intent] = after.database.subagent_launch_intents;
+                    assert.equal(intent.state, "returned");
+                    assert.deepEqual(JSON.parse(String(intent.attempts)), attempts);
+                    if (scenario === "epoch-first-compatible") {
+                        assert.deepEqual(JSON.parse(String(intent.result)).details.runs, [{ runId: id, sessionId: frozen(id).sessionId, status: "lost" }]);
+                        const meta = JSON.parse(readFileSync(join(registry, "runs", id, "meta.json"), "utf8"));
+                        assert.equal(meta.pid, 0);
+                        assert.equal(meta.management.instance, pinned.instanceId);
+                        assert.ok(meta.endedAt);
+                    } else {
+                        assert.deepEqual(after.files, before.files);
+                    }
+                }
+            } finally {
+                if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+                await exit;
+                lines.close();
+            }
+            return;
+        }
 
         openStore({ path }).close(); // Install the candidate guard before starting the old daemon again.
         const before = observed.before = snapshot(path, agent, temp);

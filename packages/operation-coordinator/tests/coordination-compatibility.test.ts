@@ -234,7 +234,7 @@ test("production launch intent guards upgrade without overwriting unknown record
     cleanup.push(() => store.close());
     const journal = store.subagentLaunchJournal();
     assert.throws(() => journal.recoverEpoch("restart", () => assert.fail("unsupported records reached ownership checks")), /journal contains unsupported records/);
-    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key='coordination_authority_guards'").get()?.value, "4");
+    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key='coordination_authority_guards'").get()?.value, "5");
     for (const id of ["intent", "attempt", "malformed"]) {
         assert.throws(() => journal.finish("owner", id, 1, { status: "complete" }), { code: "coordination-compatibility" });
         const refused = await old.request("finish-journal", { id });

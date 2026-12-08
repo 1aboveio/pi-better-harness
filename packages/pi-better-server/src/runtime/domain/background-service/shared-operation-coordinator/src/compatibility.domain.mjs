@@ -1,5 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/compatibility.ts. Do not edit directly.
 // Generated from packages/operation-coordinator/src/compatibility.ts. Do not edit directly.
+import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { StoreError } from "./errors.domain.mjs";
 import { getRow, getRows, run } from "./sqlite.domain.mjs";
 import { SCHEMA_VERSION } from "./types.domain.mjs";
@@ -12,6 +14,7 @@ const LAYOUT = "coordination_layout";
 const PROTOCOL_FLOOR = "coordination_protocol_min";
 const RECORD_VERSION = "operation_record_version";
 const WORKER_EXCLUSION = "enrolled_worker_exclusion";
+const AUTHORITY_GUARDS = "coordination_authority_guards";
 const SCAN_CURSOR = "coordination_contraction_cursor";
 const INSPECTION_LIMIT = 256;
 export function requestedProtocol(requirements) {
@@ -133,9 +136,54 @@ function installManagedLaunchRecoveryGuard(ctx) {
                         OR json_extract(lease_json, '$.ownerId') GLOB 'subagents:*')))
         BEGIN SELECT RAISE(ABORT, 'coordination-compatibility: managed launch recovery requires a runtime that verifies execution ownership'); END`);
 }
-function installAuthorityGuards(ctx, schema) {
-    const marker = "coordination_authority_guards";
-    const version = getRow(ctx, "SELECT value FROM schema_meta WHERE key=?", marker)?.value;
+function managedLaunchOwnerAvailable(path, instance, journalAccess) {
+    if (path === ":memory:")
+        return true;
+    try {
+        const root = dirname(realpathSync(path));
+        const registrationPath = join(root, "server-registration-v1.json");
+        const registrationStat = lstatSync(registrationPath, { throwIfNoEntry: false });
+        if (!registrationStat)
+            return true;
+        if (!registrationStat.isFile())
+            return false;
+        const registration = JSON.parse(readFileSync(registrationPath, "utf8"));
+        const { serverDir } = registration;
+        if (registration.version !== 1 || registration.agentDir !== root || typeof serverDir !== "string"
+            || !isAbsolute(serverDir) || realpathSync(serverDir) !== serverDir)
+            return false;
+        const lock = join(serverDir, "daemon-owner");
+        const stat = lstatSync(lock, { throwIfNoEntry: false });
+        if (!instance)
+            return !journalAccess && !stat;
+        if (!stat?.isDirectory() || !/^[a-f0-9-]{36}$/.test(instance))
+            return false;
+        const [name, extra] = readdirSync(lock, { withFileTypes: true });
+        if (!name?.isFile() || extra || name.name !== `owner-${instance}.json`)
+            return false;
+        const owner = JSON.parse(readFileSync(join(lock, name.name), "utf8"));
+        return owner.pid === process.pid && owner.token === instance;
+    }
+    catch {
+        return false;
+    }
+}
+/** Called with the SQLite write lock. The registered daemon claims its transport
+ * before opening SQLite and holds it through recovery and shutdown. A daemon
+ * starting after this check will see the guard before acquiring its epoch. */
+export function installManagedLaunchAuthority(ctx, path, journal) {
+    const installed = getRow(ctx, "SELECT value FROM schema_meta WHERE key=?", AUTHORITY_GUARDS)?.value === "5";
+    if ((!installed || journal) && !managedLaunchOwnerAvailable(path, journal?.instance, journal !== undefined))
+        return false;
+    if (!installed) {
+        installManagedLaunchJournal(ctx);
+        installManagedLaunchRecoveryGuard(ctx);
+        run(ctx, "UPDATE schema_meta SET value='5' WHERE key=?", AUTHORITY_GUARDS);
+    }
+    return true;
+}
+function installAuthorityGuards(ctx) {
+    const version = getRow(ctx, "SELECT value FROM schema_meta WHERE key=?", AUTHORITY_GUARDS)?.value;
     if (version === undefined) {
         for (const table of ["coordinator_state", "discovery_claims", "task_cancellation_authorities", "task_cancellation_requests",
             "assignment_bindings", "assignment_attempts", "assignment_outcomes", "assignment_outcome_waits", "assignment_repairs",
@@ -143,21 +191,16 @@ function installAuthorityGuards(ctx, schema) {
             "supervisor_reviews", "supervisor_review_deliveries", "supervisor_review_attempts", "supervisor_delivery_claims", "supervisor_events"]) {
             guardTable(ctx, table);
         }
-        run(ctx, "INSERT INTO schema_meta VALUES (?, '1')", marker);
+        run(ctx, "INSERT INTO schema_meta VALUES (?, '1')", AUTHORITY_GUARDS);
     }
-    else if (version !== "1" && version !== "2" && version !== "3" && version !== "4") {
+    else if (!["1", "2", "3", "4", "5"].includes(String(version))) {
         throw new StoreError("coordination-compatibility", "Unknown coordinator authority guard version. Records are left in place.");
-    }
-    if (schema === SCHEMA_VERSION && version !== "4") {
-        installManagedLaunchJournal(ctx);
-        installManagedLaunchRecoveryGuard(ctx);
-        run(ctx, "UPDATE schema_meta SET value='4' WHERE key=?", marker);
     }
 }
 export function installCoordination(ctx, schema, protocol) {
     if (getRow(ctx, "SELECT 1 FROM schema_meta WHERE key IN (?, ?, ?)", LAYOUT, PROTOCOL_FLOOR, RECORD_VERSION)) {
         verifyCoordination(ctx, protocol);
-        installAuthorityGuards(ctx, schema);
+        installAuthorityGuards(ctx);
         return;
     }
     const table = revisionTable(schema);
@@ -194,7 +237,7 @@ export function installCoordination(ctx, schema, protocol) {
         run(ctx, "INSERT INTO schema_meta VALUES (?, '1')", WORKER_EXCLUSION);
     }
     run(ctx, "INSERT INTO schema_meta VALUES (?, '1'), (?, '1'), (?, ?)", LAYOUT, PROTOCOL_FLOOR, RECORD_VERSION, String(OPERATION_RECORD_VERSION));
-    installAuthorityGuards(ctx, schema);
+    installAuthorityGuards(ctx);
 }
 /** Only ESRCH proves absence. Live reused PIDs and uninspectable processes defer. */
 function processAbsent(pid) {

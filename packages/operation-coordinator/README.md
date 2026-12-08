@@ -55,9 +55,12 @@ file have their own contracts. The observation file grants read-only access.
   separate from its terminal revision. An already-open current handle checks
   compatibility inside its write transaction before acquiring or changing
   ownership. SQLite guards authority records for older connections. Schema-4
-  expansion also provisions the production launch journal and its guards in
-  that transaction, including when reopening a store with the previous guard
-  marker. An empty journal leaves current daemon recovery idle.
+  expansion provisions the production launch journal and its guards only when
+  the registered daemon owner is absent or the current daemon holds that owner
+  claim. A foreground coordinator can still open while Managed admission is
+  deferred. If a daemon claims the transport during installation, its epoch
+  transaction observes the installed guard. An empty journal leaves daemon
+  recovery idle.
 - A daemon restart with managed attempts or outstanding Subagent resume claims
   requires a manager that verifies recovery ownership. The older daemon can
   still reconcile receipts with zero attempts. The SQLite epoch guard preserves
@@ -67,6 +70,9 @@ file have their own contracts. The observation file grants read-only access.
   foreign-owned records require a compatible runtime or verified ownership
   evidence before retrying managed execution. Foreground Pi and the existing
   Direct startup policy remain independent of this refusal.
+  A prior daemon already recovering historical records must finish or stop
+  before Managed admission can proceed. Deferral preserves the existing
+  journal and cannot revoke work an older daemon already read.
 - `openStore({ path, coordination: { requires } })` admits protocols 1 and 2,
   operation record version 1, and the `operation-revisions-v1` capability.
   `store.coordinationStatus()` reports the selected protocol and on-disk versions.

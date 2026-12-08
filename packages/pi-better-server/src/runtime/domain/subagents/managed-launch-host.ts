@@ -165,7 +165,7 @@ export class ManagedSubagentHost {
         this.path = join(root, "operation-coordinator.sqlite");
         const active = listMetas({ includeArchived: false });
         assertSubagentHandoff(active, root);
-        const opened = openLaunchJournal(this.path, sharedStore);
+        const opened = openLaunchJournal(this.path, sharedStore, instance);
         this.journal = opened.journal;
         const unbind = sharedStore ? bindRuntimeOutcomeStore(root, sharedStore as Parameters<typeof bindRuntimeOutcomeStore>[1]) : () => {};
         this.closeJournal = () => { try { unbind(); } finally { opened.close(); } };
