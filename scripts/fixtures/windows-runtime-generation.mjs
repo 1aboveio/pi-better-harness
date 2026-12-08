@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -133,25 +133,75 @@ async function eventually(probe, message, timeout = 20000) {
   }
 }
 
+const npmOptions = ["--legacy-peer-deps", "--prefer-offline", "--fetch-retries=0", "--fetch-timeout=15000",
+  "--no-audit", "--no-fund", "--ignore-scripts", "--update-notifier=false"];
+
+function reify(npm, agent, env, stage, args) {
+  const cwd = join(agent, "npm"), logs = join(agent, "npm-timings", stage);
+  const started = performance.now();
+  let status = "exited", code;
+  try {
+    execFileSync(process.execPath, [npm, ...args, "--prefix", cwd, ...npmOptions, "--timing", "--loglevel=error", `--logs-dir=${logs}`], {
+      cwd, env, stdio: "inherit", windowsHide: true, timeout: 120000,
+    });
+  } catch (error) {
+    status = "failed";
+    code = error.code ?? error.status;
+    throw error;
+  } finally {
+    let timers;
+    // An interrupted npm may have written only its debug log. Print only the
+    // timing fields from that log, keeping paths and registry output out of it.
+    try {
+      const runs = readdirSync(logs);
+      const timing = runs.find(name => name.endsWith("-timing.json"));
+      if (timing) {
+        timers = Object.fromEntries(Object.entries(json(join(logs, timing)).timers)
+          .filter(([key]) => /^(?:idealTree|reify)(?::[a-zA-Z]+)?$/.test(key)));
+      } else {
+        const debug = runs.find(name => name.endsWith("-debug-0.log"));
+        if (debug) timers = Object.fromEntries([...readFileSync(join(logs, debug), "utf8")
+          .matchAll(/\btiming (idealTree|reify)(:[a-zA-Z]+)? Completed in (\d+)ms/g)]
+          .map(([, phase, subphase, ms]) => [phase + (subphase ?? ""), Number(ms)]));
+      }
+    } catch { /* The npm failure remains the primary error. */ }
+    console.log(JSON.stringify({ check: "Windows generation npm", stage, status, code,
+      elapsedMs: Math.round(performance.now() - started), timers }));
+  }
+}
+
+function installGenerationA(agent, npm, packs, env) {
+  const npmRoot = join(agent, "npm"), localPacks = join(agent, "packs");
+  // Pi uses the host SDK. Harness already bundles Subagents and Background.
+  // Only the two npm inputs for this closure need to be reified in the agent.
+  const local = ["pi-better-harness", "pi-better-server"].map(name => {
+    const candidates = packs.filter(pack => basename(pack).startsWith(name + "-") && pack.endsWith(".tgz"));
+    assert.equal(candidates.length, 1, `Expected one candidate tarball for ${name}`);
+    const source = candidates[0];
+    return { source, path: join(localPacks, basename(source)) };
+  });
+  mkdirSync(npmRoot, { recursive: true });
+  mkdirSync(localPacks);
+  for (const pack of local) copyFileSync(pack.source, pack.path);
+  writeFileSync(join(npmRoot, "package.json"), '{"private":true}', { flag: "wx" });
+  reify(npm, agent, env, "initial-reification", ["install", "--save-exact", ...local.map(pack => pack.path)]);
+  return local[0].path;
+}
+
 async function run(agent, npm, packs) {
   assert.equal(`${process.platform}-${process.arch}`, "win32-x64");
   const cwd = process.cwd(); // Existing SDK install and tsx loader.
   const npmRoot = join(agent, "npm");
   const installed = harnessAt(agent);
   const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", NODE_DISABLE_COMPILE_CACHE: "1" };
-  const npmArgs = ["--prefer-offline", "--no-audit", "--no-fund", "--ignore-scripts"];
   const invoke = (args, options = {}) => execFileSync(process.execPath, args, {
     cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "inherit"], encoding: "utf8", timeout: 120000, ...options,
   });
-  const install = paths => invoke([npm, "install", "--save-exact", ...npmArgs, "--prefix", npmRoot, ...paths]);
-  mkdirSync(npmRoot, { recursive: true });
+  mkdirSync(agent, { recursive: true });
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-4.1",
     piBetterHarness: { runtime: { executionMode: "direct" }, subagents: { providerExtensions: { openai: fixture } } } }));
   writeFileSync(join(agent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline-fixture" } }));
-  writeFileSync(join(npmRoot, "package.json"), '{"private":true}');
-  install([...packs, "@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"]);
-  const old = packs.find(path => basename(path).startsWith("pi-better-harness-"));
-  assert.ok(old);
+  const old = installGenerationA(agent, npm, packs, env);
   const aVersion = json(join(installed, "package.json")).version;
   const stage = join(agent, "pack-b"), bVersion = "999.0.0-generation-test";
   mkdirSync(stage);
@@ -189,7 +239,7 @@ async function run(agent, npm, packs) {
     const { stale, unrelated } = await message("stale");
     const uncertain = join(stateAt(agent), `live-${process.pid}-absent`);
     mkdirSync(uncertain);
-    install([next]);
+    reify(npm, agent, env, "update", ["install", "--save-exact", next]);
     const b = sweep();
     assert.equal(b.version, bVersion);
     assert.ok(b.reclaimed.includes(stale), "An unrelated live PID delayed reclamation");
@@ -224,17 +274,26 @@ fs.writeFile = async function (path, ...args) {
   }
   return write.call(this, path, ...args);
 };`);
-    interrupted = spawn(process.execPath, ["--require", preload, npm, "install", "--save-exact", ...npmArgs,
-      "--prefix", npmRoot, old], { cwd, env, stdio: "inherit", windowsHide: true });
+    interrupted = spawn(process.execPath, ["--require", preload, npm, "install", "--prefix", npmRoot, "--save-exact", ...npmOptions, old], {
+      cwd: npmRoot, env, stdio: "inherit", windowsHide: true,
+    });
     const interruptedExit = once(interrupted, "exit");
-    await eventually(() => existsSync(barrier), "npm did not reach the hidden-lock commit barrier", 45000);
+    // The exit promise is also awaited after the deliberate interruption. Race
+    // it here so an npm start or reification error is visible before the deadline.
+    await Promise.race([
+      eventually(() => existsSync(barrier) || interrupted.exitCode !== null || interrupted.signalCode !== null,
+        "npm did not reach the hidden-lock commit barrier", 45000),
+      interruptedExit.then(([code, signal]) => { throw new Error(`npm exited before the hidden-lock commit barrier (${code ?? signal})`); }),
+    ]);
+    assert.ok(existsSync(barrier) && interrupted.exitCode === null && interrupted.signalCode === null,
+      `npm exited before the hidden-lock commit barrier (${interrupted.exitCode ?? interrupted.signalCode})`);
     assert.equal(json(join(installed, "package.json")).version, aVersion, "Rollback had not reified before interruption");
     interrupted.kill("SIGKILL");
     await interruptedExit;
     assert.throws(() => execFileSync(process.execPath, selectArgs, { cwd, env, windowsHide: true, timeout: 60000 }),
       /Cannot select a committed Runtime generation/);
     assert.equal((await message("inspect")).version, aVersion);
-    install([old]);
+    reify(npm, agent, env, "rollback-repair", ["install", "--save-exact", old]);
     assert.equal(sweep().version, aVersion);
 
     owner.kill("SIGKILL");
@@ -279,4 +338,5 @@ fs.writeFile = async function (path, ...args) {
 }
 
 if (process.argv[2] === "--select") await select(resolve(process.argv[3]));
+if (process.argv[2] === "--install-generation-a") installGenerationA(resolve(process.argv[3]), process.argv[4], process.argv.slice(5), process.env);
 if (process.argv[2] === "--generation-test") await run(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
