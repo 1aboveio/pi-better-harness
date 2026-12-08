@@ -10,10 +10,12 @@ import { acquireMutationStore } from './mutation-store.ts';
 import { CatalogSources } from './catalog-sources.ts';
 import { CiRecovery, diagnoseCiRecovery, readCiStage, recoveryFreshMs, runViewArgs, type RecoveryDependencies } from './ci-recovery.ts';
 import { captureDeliveryWatch } from './delivery-drift-intake.ts';
+import type { WorkClient } from './work-client.mjs';
 /** Fixed canonical adapter. It never owns a native parent transcript. */
 export async function createBackgroundTools(root: string, instance: string, draining: () => boolean = () => false, observe?: (scope: Record<string, unknown>) => Promise<any>, verificationMs = 30000,
     trace?: (slot: number, phase: 'queued' | 'executing' | 'recovery' | 'read-pending' | 'read-returned' | 'tool-pending' | 'tool-returned' | 'settled') => void,
-    catalog = new CatalogSources(), recoveryDependencies?: Partial<RecoveryDependencies>) {
+    catalog = new CatalogSources(), recoveryDependencies?: Partial<RecoveryDependencies>,
+    openCancellationClient?: () => Pick<WorkClient, 'ready' | 'request' | 'close'>) {
     const load = (file: string) => import(`./domain/background-service/${file}.domain.mjs`);
     const [{ createObservedWaitHost }, { registerTools }, { createBackgroundTaskRuntime }, sandbox, authority, permissions, registry, navigator, failures, reviewSettings] = await Promise.all([
         load('observed-waits'), load('tools'), load('runtime'), load('sandbox'), load('managed-authority'),
@@ -156,7 +158,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                         });
                     service = createObservedWaitHost(pi, { sharedStore: lease.store, storePath: join(root, 'operation-coordinator.sqlite'), serverOwnedResults: true, pollMs: 0,
                         enterControl: () => lease.budget.enter('control'),
-                        notifyParent, assertAdmission,
+                        notifyParent, assertAdmission, openCancellationClient,
                         currentOutcomeId: () => current && currentOutcome(current.record)?.id,
                         captureDeliveryWatch: (operationId: string, owner: Parameters<typeof captureDeliveryWatch>[1]['owner']) => {
                             const record = current?.record;

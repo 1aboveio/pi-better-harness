@@ -85,9 +85,14 @@ test('a shared recovery deadline refuses a live owner without reporting caller c
  const release = claimDaemonOwner(root);
  const before = inspectDaemonOwner(root);
  assert.equal(before.status, 'live');
+ const now = performance.now.bind(performance);
+ let skippedTime = 0;
+ t.mock.method(performance, 'now', () => now() + skippedTime);
  let recoveries = 0;
  const recover = ({ signal }: { signal: AbortSignal }) => {
   recoveries++;
+  // The next retry may wake after the longer caller's deadline under load.
+  signal.addEventListener('abort', () => { skippedTime = 2500; }, { once: true });
   // Let the transport budget expire while the installer would still wait for the owner.
   return waitForRuntimeOwner(root, () => runtimeStatus(path, root, {} as any), 3000, signal);
  };
