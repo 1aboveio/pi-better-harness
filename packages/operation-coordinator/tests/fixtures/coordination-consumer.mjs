@@ -28,6 +28,8 @@ process.on("message", async ({ action, path, protocol, role, buildId, legacy, id
             const journal = store.subagentLaunchJournal();
             const epoch = journal.epoch("legacy-manager");
             result = { epoch, state: journal.accept("owner", id, "digest", epoch).state };
+        } else if (action === "finish-journal") {
+            store.subagentLaunchJournal().finish("owner", id, 1, { status: "complete" });
         } else if (action === "abandon-workers") {
             // Model an unclean process exit with actual enrollments from the public API.
             const { openStore } = await import(candidate);

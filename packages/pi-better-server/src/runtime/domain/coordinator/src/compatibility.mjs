@@ -58,6 +58,8 @@ export const RECORD_STATES = {
     claim: ["claimed", "published", "released", "invalidated"],
     outbox: ["pending", "claimed", "delivered", "acknowledged", "voided"],
     outboxType: ["dependency-ready", "assignment-outcome"],
+    launchIntent: ["accepted", "returned"],
+    launchAttempt: ["prepared", "spawned"],
 };
 function unknownStates(row, columns) {
     return Object.entries(columns).map(([column, values]) => `${row}.${column} NOT IN (${values.map(value => `'${value}'`).join(",")})`);
@@ -67,6 +69,16 @@ const unknownLayout = `NOT EXISTS (SELECT 1 FROM schema_meta layout, schema_meta
     AND record.key='${RECORD_VERSION}' AND record.value='${OPERATION_RECORD_VERSION}'
     AND ((layout.value='1' AND schema.value IN ('4','5') AND floor.value='1')
         OR (layout.value='2' AND schema.value='6' AND floor.value='2')))`;
+function unknownLaunchAttempts(row) {
+    const attempts = `${row}.attempts`;
+    const states = RECORD_STATES.launchAttempt.map(state => `'${state}'`).join(",");
+    return `CASE WHEN NOT json_valid(${attempts}) THEN 1
+        WHEN json_type(${attempts}) <> 'array' THEN 1
+        ELSE EXISTS (SELECT 1 FROM json_each(${attempts}) AS attempt WHERE CASE
+            WHEN attempt.type <> 'object' THEN 1
+            ELSE json_type(attempt.value, '$.id') IS NOT 'text' OR json_extract(attempt.value, '$.id') = ''
+                OR COALESCE(json_extract(attempt.value, '$.state') NOT IN (${states}), 1) END) END`;
+}
 function guardTable(ctx, table, columns = {}, managedLaunch = false) {
     for (const event of ["INSERT", "UPDATE", "DELETE"]) {
         const conditions = [unknownLayout];
@@ -76,7 +88,15 @@ function guardTable(ctx, table, columns = {}, managedLaunch = false) {
             conditions.push(...unknownStates("OLD", columns));
         if (event !== "DELETE")
             conditions.push(...unknownStates("NEW", columns));
-        ctx.db.exec(`CREATE TRIGGER IF NOT EXISTS coordination_${table}_${event.toLowerCase()} BEFORE ${event} ON ${table}
+        const name = `coordination_${table}_${event.toLowerCase()}`;
+        if (table === "subagent_launch_intents") {
+            if (event !== "INSERT")
+                conditions.push(unknownLaunchAttempts("OLD"));
+            if (event !== "DELETE")
+                conditions.push(unknownLaunchAttempts("NEW"));
+            ctx.db.exec(`DROP TRIGGER IF EXISTS ${name}`);
+        }
+        ctx.db.exec(`CREATE TRIGGER IF NOT EXISTS ${name} BEFORE ${event} ON ${table}
             WHEN ${conditions.join(" OR ")}
             BEGIN SELECT RAISE(ABORT, 'coordination-compatibility: unsupported layout or record state'); END`);
     }
@@ -90,7 +110,7 @@ function installManagedLaunchJournal(ctx) {
         CREATE TABLE IF NOT EXISTS subagent_management (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance TEXT NOT NULL, epoch INTEGER NOT NULL)`);
     guardTable(ctx, "subagent_management", {}, true);
-    guardTable(ctx, "subagent_launch_intents", {}, true);
+    guardTable(ctx, "subagent_launch_intents", { state: RECORD_STATES.launchIntent }, true);
 }
 function installAuthorityGuards(ctx, schema) {
     const marker = "coordination_authority_guards";
@@ -104,12 +124,12 @@ function installAuthorityGuards(ctx, schema) {
         }
         run(ctx, "INSERT INTO schema_meta VALUES (?, '1')", marker);
     }
-    else if (version !== "1" && version !== "2") {
+    else if (version !== "1" && version !== "2" && version !== "3") {
         throw new StoreError("coordination-compatibility", "Unknown coordinator authority guard version. Records are left in place.");
     }
-    if (schema === SCHEMA_VERSION && version !== "2") {
+    if (schema === SCHEMA_VERSION && version !== "3") {
         installManagedLaunchJournal(ctx);
-        run(ctx, "UPDATE schema_meta SET value='2' WHERE key=?", marker);
+        run(ctx, "UPDATE schema_meta SET value='3' WHERE key=?", marker);
     }
 }
 export function installCoordination(ctx, schema, protocol) {

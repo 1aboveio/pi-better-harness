@@ -99,7 +99,7 @@ test("upgrade obligations retain accepted intents until durable resolution", asy
     const { createAssignmentReader } = await import(new URL('../assignment-observation.mjs', import.meta.url).href);
     const db = new DatabaseSync(h.path);
     db.exec(`INSERT INTO subagent_launch_intents (owner,request_key,digest,epoch,state,attempts)
-      VALUES ('parent', 'request', 'digest', 1, 'accepted', '[{"id":"attempt"}]');`);
+      VALUES ('parent', 'request', 'digest', 1, 'accepted', '[{"id":"attempt","state":"prepared"}]');`);
     const reader = createAssignmentReader(h.path);
     try {
         assert.deepEqual(reader.upgradeObligations(), [{ kind: 'launch-intent', id: 'request', owner: 'parent', attempts: ['attempt'] }]);

@@ -205,6 +205,45 @@ test("unknown requirements, layout and record states refuse without overwriting 
     assert.equal(store.getOperation("guarded")?.health, "active");
 });
 
+test("production launch intent guards upgrade without overwriting unknown records", deadline, async t => {
+    const { path, cleanup } = scratch(t);
+    const old = consumer(cleanup);
+    assert.equal((await old.request("open", { path, legacy })).ok, true);
+    for (const id of ["intent", "attempt", "malformed", "valid-old", "valid-current"]) {
+        assert.equal((await old.request("journal", { id })).ok, true);
+    }
+    openStore({ path }).close();
+    const db = new DatabaseSync(path);
+    cleanup.push(() => db.close());
+    // Reproduce marker 2's layout-only update guard in the disposable database.
+    db.exec(`DROP TRIGGER coordination_subagent_launch_intents_update;
+        CREATE TRIGGER coordination_subagent_launch_intents_update BEFORE UPDATE ON subagent_launch_intents
+        WHEN (SELECT value FROM schema_meta WHERE key='coordination_layout') <> '1'
+        BEGIN SELECT RAISE(ABORT, 'coordination-compatibility'); END;
+        UPDATE schema_meta SET value='2' WHERE key='coordination_authority_guards';
+        UPDATE subagent_launch_intents SET state='unrecognized' WHERE request_key='intent';
+        UPDATE subagent_launch_intents SET attempts='[{"id":"attempt","state":"unrecognized"}]' WHERE request_key='attempt';
+        UPDATE subagent_launch_intents SET attempts='{' WHERE request_key='malformed';`);
+    const snapshot = () => db.prepare("SELECT * FROM subagent_launch_intents ORDER BY request_key").all();
+    const priorRows = snapshot();
+    const store = openStore({ path });
+    cleanup.push(() => store.close());
+    const journal = store.subagentLaunchJournal();
+    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key='coordination_authority_guards'").get()?.value, "3");
+    for (const id of ["intent", "attempt", "malformed"]) {
+        assert.throws(() => journal.accept("owner", id, "digest", 1), { code: "coordination-compatibility" });
+        assert.throws(() => journal.finish("owner", id, 1, { status: "complete" }), { code: "coordination-compatibility" });
+        const refused = await old.request("finish-journal", { id });
+        assert.equal(refused.ok, false);
+        assert.match(refused.message, /coordination-compatibility/);
+    }
+    assert.deepEqual(snapshot(), priorRows);
+    assert.equal((await old.request("finish-journal", { id: "valid-old" })).ok, true);
+    journal.finish("owner", "valid-current", 1, { status: "complete" });
+    assert.equal(journal.read("owner", "valid-old")?.state, "returned");
+    assert.equal(journal.read("owner", "valid-current")?.state, "returned");
+});
+
 test("the production raw worker bootstrap is excluded from enrolled stores", { ...deadline, skip: process.platform === "win32" }, t => {
     const { path, cleanup } = scratch(t);
     const compatible = openStore({ path });
@@ -236,6 +275,8 @@ test("the production raw worker bootstrap is excluded from enrolled stores", { .
     const legacyProof = attempt("legacy");
     const currentProof = attempt("current");
     const refusedProof = attempt("refused");
+    const unknownProof = attempt("unknown-intent");
+    const unknownAttemptProof = attempt("unknown-attempt");
     for (const [entry, proof] of [[previous, legacyProof], [current, currentProof]] as const) {
         const published = runWorker(entry, path, proof);
         assert.equal(published.status, 0, published.stderr);
@@ -244,6 +285,22 @@ test("the production raw worker bootstrap is excluded from enrolled stores", { .
     }
     const db = new DatabaseSync(path);
     cleanup.push(() => db.close());
+    db.exec(`DROP TRIGGER coordination_subagent_launch_intents_update;
+        UPDATE schema_meta SET value='2' WHERE key='coordination_authority_guards';
+        UPDATE subagent_launch_intents SET state='unrecognized' WHERE request_key='unknown-intent';
+        UPDATE subagent_launch_intents SET attempts=json_insert(attempts, '$[#]', json('{"id":"sibling","state":"unrecognized"}'))
+            WHERE request_key='unknown-attempt';`);
+    openStore({ path }).close();
+    for (const proof of [unknownProof, unknownAttemptProof]) {
+        const row = () => db.prepare("SELECT state,attempts FROM subagent_launch_intents WHERE request_key=?").get(proof.key);
+        const beforeRefusal = row();
+        for (const entry of [previous, current]) {
+            const refused = runWorker(entry, path, proof);
+            assert.equal(refused.status, 1);
+            assert.match(refused.stderr, /coordination-compatibility/);
+            assert.deepEqual(row(), beforeRefusal);
+        }
+    }
     db.exec("UPDATE schema_meta SET value='99' WHERE key='coordination_layout'");
     for (const entry of [current, previous]) {
         const refused = runWorker(entry, path, refusedProof);

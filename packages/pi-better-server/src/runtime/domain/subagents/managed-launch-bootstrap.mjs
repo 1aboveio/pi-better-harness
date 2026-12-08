@@ -22,9 +22,21 @@ export function verifyManagedBootstrap(env = process.env) {
         }
         const epoch = db.prepare("SELECT epoch FROM subagent_management WHERE singleton=1").get()?.epoch;
         const row = db.prepare("SELECT * FROM subagent_launch_intents WHERE owner=? AND request_key=?").get(proof.owner, proof.key);
-        const attempt = row && JSON.parse(row.attempts).find(value => value.id === proof.id);
-        if (epoch !== proof.epoch || row?.epoch !== epoch || !attempt || attempt.token !== proof.token
-            || !["prepared", "spawned"].includes(attempt.state))
+        if (!row || epoch !== proof.epoch || row.epoch !== epoch)
+            throw new Error("Managed launch epoch/token is no longer admitted");
+        if (row.state !== "accepted" && row.state !== "returned")
+            throw new Error("coordination-compatibility: unknown managed launch intent state");
+        let attempts;
+        try {
+            attempts = JSON.parse(row.attempts);
+        }
+        catch { /* Report the same durable-format refusal. */ }
+        if (!Array.isArray(attempts) || attempts.some(value => !value || typeof value.id !== "string" || !value.id
+            || (value.state !== "prepared" && value.state !== "spawned"))) {
+            throw new Error("coordination-compatibility: unknown managed launch attempt record");
+        }
+        const attempt = attempts.find(value => value.id === proof.id);
+        if (!attempt || attempt.token !== proof.token)
             throw new Error("Managed launch epoch/token is no longer admitted");
         const lease = JSON.parse(readFileSync(attempt.leasePath, "utf8"));
         if (lease.token !== attempt.lease || lease.sessionId !== attempt.sessionId || lease.attemptId !== attempt.id)
@@ -40,7 +52,6 @@ export function verifyManagedBootstrap(env = process.env) {
         attempt.writerStartTime = processStartToken(process.pid);
         if (!attempt.writerStartTime)
             throw new Error("Managed launch cannot prove writer process identity");
-        const attempts = JSON.parse(row.attempts).map(value => value.id === attempt.id ? attempt : value);
         db.prepare("UPDATE subagent_launch_intents SET attempts=? WHERE owner=? AND request_key=?").run(JSON.stringify(attempts), proof.owner, proof.key);
         db.exec("COMMIT");
     }

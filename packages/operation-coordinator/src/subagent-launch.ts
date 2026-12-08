@@ -1,5 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { StoreContext } from "./sqlite.ts";
+import { RECORD_STATES } from "./compatibility.ts";
+import { StoreError } from "./errors.ts";
 
 export interface LaunchAttempt {
     id: string;
@@ -28,6 +30,25 @@ export interface LaunchIntent {
     state: "accepted" | "returned"; attempts: string; result: string | null;
 }
 
+function decodeAttempts(raw: string): LaunchAttempt[] {
+    let attempts: unknown;
+    try { attempts = JSON.parse(raw); } catch { /* Report the same durable-format refusal. */ }
+    if (!Array.isArray(attempts) || attempts.some(attempt => !attempt || typeof attempt.id !== "string" || !attempt.id
+        || !RECORD_STATES.launchAttempt.includes(attempt.state))) {
+        throw new StoreError("coordination-compatibility", "Unknown managed launch attempt record. The intent is left in place.");
+    }
+    return attempts;
+}
+
+function checkedIntent(row: Record<string, unknown>): LaunchIntent {
+    const intent = row as unknown as LaunchIntent;
+    if (!RECORD_STATES.launchIntent.includes(intent.state)) {
+        throw new StoreError("coordination-compatibility", "Unknown managed launch intent state. The intent is left in place.");
+    }
+    decodeAttempts(intent.attempts);
+    return intent;
+}
+
 /** Fixed launch journal on the coordinator's existing connection and transaction. */
 export class SubagentLaunchJournal {
     private context: StoreContext;
@@ -50,16 +71,20 @@ export class SubagentLaunchJournal {
     current(epoch: number) {
         if (this.db.prepare("SELECT epoch FROM subagent_management WHERE singleton=1").get()?.epoch !== epoch) throw new Error("stale-runtime-epoch");
     }
-    read(owner: string, key: string): LaunchIntent | undefined { return this.db.prepare("SELECT * FROM subagent_launch_intents WHERE owner=? AND request_key=?").get(owner, key) as unknown as LaunchIntent | undefined; }
-    attempt(id: string): LaunchAttempt | undefined {
-        const row = this.db.prepare("SELECT j.value AS attempt FROM subagent_launch_intents, json_each(subagent_launch_intents.attempts) j WHERE json_extract(j.value, '$.id')=? LIMIT 1").get(id);
-        return row ? JSON.parse(String(row.attempt)) : undefined;
+    read(owner: string, key: string): LaunchIntent | undefined {
+        const row = this.db.prepare("SELECT * FROM subagent_launch_intents WHERE owner=? AND request_key=?").get(owner, key);
+        return row && checkedIntent(row);
     }
-    unresolvedAttempts() {
-        return this.db.prepare("SELECT j.value AS attempt FROM subagent_launch_intents, json_each(subagent_launch_intents.attempts) j WHERE subagent_launch_intents.state='accepted'").all().map(row => JSON.parse(String(row.attempt)));
+    attempt(id: string): LaunchAttempt | undefined {
+        const row = this.db.prepare(`SELECT intent.* FROM subagent_launch_intents intent,
+            json_each(intent.attempts) attempt WHERE attempt.type='object' AND json_extract(attempt.value, '$.id')=? LIMIT 1`).get(id);
+        return row && decodeAttempts(checkedIntent(row).attempts).find(attempt => attempt.id === id);
+    }
+    unresolvedAttempts(): LaunchAttempt[] {
+        return this.pendingIntents().flatMap(intent => decodeAttempts(intent.attempts));
     }
     pendingIntents(): LaunchIntent[] {
-        return this.db.prepare("SELECT * FROM subagent_launch_intents WHERE state='accepted'").all() as unknown as LaunchIntent[];
+        return this.db.prepare("SELECT * FROM subagent_launch_intents WHERE state='accepted'").all().map(checkedIntent);
     }
     private progressKey(owner: string, key: string) { return `launch-progress:${createHash('sha256').update(JSON.stringify([owner, key])).digest('hex')}`; }
     private progress(owner: string, key: string) {
@@ -84,6 +109,8 @@ export class SubagentLaunchJournal {
     finishRecovery(owner: string, key: string, epoch: number, result: unknown) {
         this.transaction(() => {
             this.current(epoch);
+            const intent = this.read(owner, key);
+            if (!intent || intent.state !== "accepted" || intent.epoch >= epoch) return;
             this.db.prepare("UPDATE subagent_launch_intents SET state='returned', result=? WHERE owner=? AND request_key=? AND state='accepted' AND epoch<?")
                 .run(JSON.stringify(result), owner, key, epoch);
         });
@@ -130,6 +157,8 @@ export class SubagentLaunchJournal {
     finish(owner: string, key: string, epoch: number, result: unknown) {
         this.transaction(() => {
             this.current(epoch);
+            const intent = this.read(owner, key);
+            if (!intent || intent.epoch !== epoch) return;
             this.db.prepare("UPDATE subagent_launch_intents SET state='returned', result=? WHERE owner=? AND request_key=? AND epoch=?").run(JSON.stringify(result), owner, key, epoch);
         });
     }
