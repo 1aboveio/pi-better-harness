@@ -6,7 +6,7 @@ const prefix = 'background-request-v1:';
 // records and makes corrupt request rows visible to recovery rather than hiding them.
 const pendingPredicate = "key GLOB 'background-request-v1:*' AND CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.state'), '') != 'returned' ELSE 1 END";
 export const BACKGROUND_PENDING_QUERY = `SELECT value FROM coordinator_state INDEXED BY background_requests_pending WHERE ${pendingPredicate} ORDER BY key LIMIT ?`;
-function storageKey(owner, key) { return prefix + createHash('sha256').update(JSON.stringify([owner, key])).digest('hex'); }
+export function backgroundRequestStorageKey(owner, key) { return prefix + createHash('sha256').update(JSON.stringify([owner, key])).digest('hex'); }
 const executionKey = (id) => `shared-background-operation-v1:${id}`;
 const sameWriter = (a, b) => !!a && !!b && a.instance === b.instance && a.pid === b.pid && a.start === b.start;
 export class BackgroundRequests {
@@ -20,11 +20,11 @@ export class BackgroundRequests {
     }
     read(owner, key) {
         this.alive();
-        const row = this.context.db.prepare('SELECT value FROM coordinator_state WHERE key=?').get(storageKey(owner, key));
+        const row = this.context.db.prepare('SELECT value FROM coordinator_state WHERE key=?').get(backgroundRequestStorageKey(owner, key));
         return row ? JSON.parse(String(row.value)) : undefined;
     }
     write(value) {
-        this.context.db.prepare('INSERT OR REPLACE INTO coordinator_state (key,value) VALUES (?,?)').run(storageKey(value.owner, value.key), JSON.stringify(value));
+        this.context.db.prepare('INSERT OR REPLACE INTO coordinator_state (key,value) VALUES (?,?)').run(backgroundRequestStorageKey(value.owner, value.key), JSON.stringify(value));
     }
     accept(owner, key, digest, writerFence, shared) {
         this.alive();
@@ -44,7 +44,7 @@ export class BackgroundRequests {
             }
             const record = { owner, key, digest, state: 'accepted', operations: [], acceptedAt: Date.now(), lastProgressAt: Date.now(), writerFence, sharedExecution };
             if (shared)
-                this.context.db.prepare('INSERT INTO shared_background_active(request_key) VALUES (?)').run(storageKey(owner, key));
+                this.context.db.prepare('INSERT INTO shared_background_active(request_key) VALUES (?)').run(backgroundRequestStorageKey(owner, key));
             this.write(record);
             return { prior: false, record };
         });
@@ -66,7 +66,7 @@ export class BackgroundRequests {
                 if (value.operations.length)
                     throw new Error('Shared Background request already has an operation');
                 this.context.db.prepare('INSERT INTO coordinator_state (key,value) VALUES (?,?)').run(executionKey(operation.operationId), JSON.stringify(value.writerFence));
-                if (this.context.db.prepare('UPDATE shared_background_active SET operation_id=? WHERE request_key=?').run(operation.operationId, storageKey(owner, key)).changes !== 1)
+                if (this.context.db.prepare('UPDATE shared_background_active SET operation_id=? WHERE request_key=?').run(operation.operationId, backgroundRequestStorageKey(owner, key)).changes !== 1)
                     throw new Error('stale-execution-owner: Shared Background reservation disappeared');
             }
             value.operations.push(operation);
@@ -85,7 +85,7 @@ export class BackgroundRequests {
         value.state = 'returned';
         if (value.sharedExecution)
             this.context.db.prepare(`DELETE FROM shared_background_active WHERE request_key=?
-            AND NOT EXISTS (SELECT 1 FROM operations WHERE operation_id=shared_background_active.operation_id AND phase='running')`).run(storageKey(value.owner, value.key));
+            AND NOT EXISTS (SELECT 1 FROM operations WHERE operation_id=shared_background_active.operation_id AND phase='running')`).run(backgroundRequestStorageKey(value.owner, value.key));
     }
     recoverShared(expected, result, absent) {
         this.alive();
@@ -132,7 +132,7 @@ export class BackgroundRequests {
         });
     }
     lifecycleReasons() {
-        return this.pending().map(record => ({ kind: 'task', id: storageKey(record.owner, record.key),
+        return this.pending().map(record => ({ kind: 'task', id: backgroundRequestStorageKey(record.owner, record.key),
             owner: record.owner, state: record.state, acceptedAt: record.acceptedAt ?? null,
             writerFence: record.writerFence ?? null,
             lastProgressAt: record.lastProgressAt ?? null, executionDeadline: null, nextDeadline: null,
