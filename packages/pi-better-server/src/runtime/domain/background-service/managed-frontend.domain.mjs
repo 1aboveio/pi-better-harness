@@ -20,7 +20,8 @@ export function createManagedBackgroundFrontend(pi, routing) {
         ?? { requestedMode: 'managed', effectiveMode: 'managed', source: 'default' };
     const directSelected = () => !profile?.restartRequired('backgroundTasks')
         && (selection().effectiveMode === 'direct' || profile?.snapshot().backends.backgroundTasks === 'direct');
-    const managedSelected = () => !profile || profile.snapshot().backends.backgroundTasks === 'managed';
+    const embeddedSelected = () => profile?.snapshot().backends.backgroundTasks === 'embedded';
+    const managedSelected = () => !profile || profile.snapshot().backends.backgroundTasks === 'managed' || embeddedSelected();
     const resetAvailability = () => { directAvailability = { status: 'untested' }; };
     const stopStatus = profile && pi.events?.on?.(RUNTIME_MODE_STATUS_REQUEST, (payload) => {
         const request = payload;
@@ -264,8 +265,9 @@ export function createManagedBackgroundFrontend(pi, routing) {
         activateManagedTools() {
             if (!managedSelected())
                 return;
-            for (const register of managedRegistrations.splice(0))
-                register();
+            if (!embeddedSelected())
+                for (const register of managedRegistrations.splice(0))
+                    register();
             if (requestedNavigatorObservation) {
                 requestedNavigatorObservation = false;
                 activate();
@@ -349,7 +351,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
         managedRegistrations.push(registerConsult);
     else
         registerConsult();
-    pi.events?.on?.('pi-better-background-tasks:managed-capability', (request) => { if (ctx && managedSelected() && typeof request?.accept === 'function')
+    pi.events?.on?.('pi-better-background-tasks:managed-capability', (request) => { if (ctx && managedSelected() && !embeddedSelected() && typeof request?.accept === 'function')
         request.accept({ version: 1, assignmentContinuation: 1 }); });
     onBackgroundObservation(pi, () => { details.clear(); logs.clear(); void reconcile().catch(() => undefined); });
     const proxy = new Proxy(pi, { get(target, key) {
@@ -452,8 +454,9 @@ export function createManagedBackgroundFrontend(pi, routing) {
                                 if (!routing)
                                     return result;
                                 const owner = result.details?.backgroundOwnership?.owner;
-                                return { ...result, details: { ...result.details, executionMode: 'managed', ...(owner && { owner }), ...(spawning && { runtimeMode }),
-                                        ...(result.details?.status !== 'outcome_unknown' && { capabilities: { callbacks: true, durableWaits: true, assignmentContinuation: true } }) } };
+                                const embedded = embeddedSelected();
+                                return { ...result, details: { ...result.details, executionMode: embedded ? 'embedded' : 'managed', ...(owner && { owner }), ...(spawning && { runtimeMode }),
+                                        ...(result.details?.status !== 'outcome_unknown' && { capabilities: { callbacks: true, durableWaits: !embedded, assignmentContinuation: !embedded } }) } };
                             };
                             const result = spawning ? await observeNavigatorLaunch(context, 'background-tasks', id, params?.name || 'Background task launch', launch) : await launch();
                             if (ctx === context && generation === capturedGeneration && adoptedScope === capturedScope)
@@ -496,5 +499,5 @@ export function createManagedBackgroundFrontend(pi, routing) {
         close(id) { if (cachedTask(id)?.readOnly)
             return { action: 'not-closable', providerId: 'background-tasks', id }; void request('__background_action', { id, action: rows.find(row => row.id === id)?.active || legacyRows.find(row => row.id === id)?.status === 'running' ? 'stop' : 'dismiss' }).then(() => reconcile()).catch(() => undefined); return { action: 'requested', providerId: 'background-tasks', id }; }
     };
-    return { host, proxy, ui, directSelected, managedSelected };
+    return { host, proxy, ui, directSelected, managedSelected, embeddedSelected };
 }

@@ -25,7 +25,8 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
     if (profile?.restartRequired('backgroundTasks'))
         throw profile.componentUnavailable('backgroundTasks');
     const startup = profile && await waitForProfile(profile, signal);
-    if (startup && !existingTask && (startup.managed.status !== 'available' || startup.backends.backgroundTasks !== 'managed')) {
+    const embedded = startup?.backends.backgroundTasks === 'embedded' ? profile?.embedded() : undefined;
+    if (startup && !embedded && !existingTask && (startup.managed.status !== 'available' || startup.backends.backgroundTasks !== 'managed')) {
         throw startup.backends.backgroundTasks === 'direct' ? new Error('Background Tasks use Direct in this process.') : profile.componentUnavailable('backgroundTasks');
     }
     if (!existingTask && list && backgroundListNeedsHistory(input)) {
@@ -40,12 +41,12 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
     }
     signal?.throwIfAborted();
     const frozenOwner = startup?.managed.status === 'available' ? startup.managed.owner : undefined;
-    const existingOwner = existingTask && !frozenOwner
+    const existingOwner = existingTask && !embedded && !frozenOwner
         ? await verifyExistingManagedOwner(agentDir, new URL('../runtime-client/src/runtime/', import.meta.url)) : undefined;
     signal?.throwIfAborted();
-    const root = existingOwner?.agentDir ?? realpathSync(agentDir);
-    const registration = existingOwner ?? JSON.parse(readFileSync(join(root, 'server-registration-v1.json'), 'utf8'));
-    if (!existingOwner && (registration.version !== 1 || registration.agentDir !== root))
+    const root = embedded?.root ?? existingOwner?.agentDir ?? realpathSync(agentDir);
+    const registration = embedded ? undefined : existingOwner ?? JSON.parse(readFileSync(join(root, 'server-registration-v1.json'), 'utf8'));
+    if (!embedded && !existingOwner && (registration.version !== 1 || registration.agentDir !== root))
         throw new Error('Invalid runtime registration');
     const module = new URL('./shared-work-client.mjs', import.meta.url).href;
     const { connectWorkClient } = await import(module);
@@ -54,7 +55,7 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || !isPrivateRuntimePath(directory, stat))
         throw new Error('Unsafe Background admission directory');
-    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ['runtime-background-execution-v1'], { signal, timeoutMs: 2500 });
+    const client = embedded?.connect() ?? await connectWorkClient(socketPathFor(registration.serverDir), root, ['runtime-background-execution-v1'], { signal, timeoutMs: 2500 });
     const id = randomUUID(), secret = randomBytes(32).toString('hex'), path = join(directory, `${id}.json`);
     let off;
     let requestError;
@@ -62,7 +63,10 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
     signal?.addEventListener('abort', abort, { once: true });
     try {
         const hello = await client.ready;
-        verifyRuntimeOwner(frozenOwner ?? existingOwner, registration.serverDir, hello.instanceId, hello.build?.contentId);
+        if (!embedded)
+            verifyRuntimeOwner(frozenOwner ?? existingOwner, registration.serverDir, hello.instanceId, hello.build?.contentId);
+        else if (hello.instanceId !== embedded.instanceId || !hello.capabilities?.includes('runtime-shared-background-v1'))
+            throw new Error('Unverified Embedded Background connection');
         const policy = currentForegroundSandboxPolicy(pi);
         const branch = ctx.sessionManager.getBranch();
         const branchIds = branch.map(entry => entry.id).filter((value) => typeof value === 'string');

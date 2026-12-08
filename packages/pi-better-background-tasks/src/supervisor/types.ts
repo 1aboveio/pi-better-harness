@@ -364,6 +364,7 @@ export interface SupervisorStopResult {
 }
 
 export interface LocalSupervisorOptions {
+  generationLease?: number;
   /** Durable record directory. Any writable directory; namespaced by this module. */
   directory: string;
   /** Runner entrypoint override, mainly for tests. */

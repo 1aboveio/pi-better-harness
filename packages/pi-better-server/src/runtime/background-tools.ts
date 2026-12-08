@@ -25,7 +25,7 @@ function missingBackgroundReceipt(request: BackgroundRequest, absent: boolean) {
 export async function createBackgroundTools(root: string, instance: string, draining: () => boolean = () => false, observe?: (scope: Record<string, unknown>) => Promise<any>, verificationMs = 30000,
     trace?: (slot: number, phase: 'queued' | 'executing' | 'recovery' | 'read-pending' | 'read-returned' | 'tool-pending' | 'tool-returned' | 'settled') => void,
     catalog = new CatalogSources(), recoveryDependencies?: Partial<RecoveryDependencies>,
-    openCancellationClient?: () => Pick<WorkClient, 'ready' | 'request' | 'close'>, shared?: SharedBackground) {
+    openCancellationClient?: () => Pick<WorkClient, 'ready' | 'request' | 'close'>, shared?: SharedBackground, generationLease?: number) {
     shared?.verify();
     const load = (file: string) => import(`./domain/background-service/${file}.domain.mjs`);
     const [{ createObservedWaitHost }, { registerTools }, { createBackgroundTaskRuntime }, sandbox, authority, permissions, registry, navigator, failures, reviewSettings] = await Promise.all([
@@ -34,6 +34,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
     ]);
     const identity = await load('process-identity');
     const [ci, processTools, runnerStore] = await Promise.all([load('ci-observation'), load('process'), load('supervisor/store')]);
+    const supervisor = shared && (await load('supervisor/supervisor')).createLocalSupervisor({ directory: shared.supervisorDirectory, generationLease });
     const lease = acquireMutationStore(root, shared && true);
     const unknownWriters = new Map<string, number>();
     let journal: ReturnType<typeof lease.store.backgroundRequests>;
@@ -174,7 +175,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                             return lease.budget.scheduleSource(`legacy-${kind}`, id, work, JSON.stringify([origin?.cwd ?? root, origin?.sessionId ?? null]), dueAt);
                         });
                     service = createObservedWaitHost(pi, { sharedStore: lease.store, storePath: lease.store.path, serverOwnedResults: true, pollMs: 0,
-                        supervisorDirectory: shared?.supervisorDirectory,
+                        supervisorDirectory: shared?.supervisorDirectory, supervisor,
                         enterControl: () => lease.budget.enter('control'),
                         notifyParent: shared ? undefined : notifyParent, assertAdmission, openCancellationClient,
                         currentOutcomeId: () => current && currentOutcome(current.record)?.id,
@@ -268,25 +269,29 @@ export async function createBackgroundTools(root: string, instance: string, drai
                 trace?.(slot, 'executing');
                 shared?.verify();
                 const record = authority.readBackgroundAuthority(root, instance, command.authority), key = ownerKey(record.owner);
-                const sharedStop = shared && (record.tool === 'bg_task_stop' || record.tool === 'bg_task' && record.params?.action === 'stop')
-                    && typeof record.params?.request_id === 'string' && record.params.all !== true;
+                const action = ['bg_task', 'bg_status'].includes(record.tool) ? record.params?.action : record.tool.replace(/^bg_task_/, '');
+                const sharedStop = shared && action === 'stop' && record.params?.all !== true;
+                const sharedRead = shared && ['list', 'status', 'log'].includes(action);
+                const sharedSpawn = action === 'spawn' && ['bg_task', 'bg_task_spawn'].includes(record.tool) && !record.params?.ssh;
                 const sharedNotification = shared && ['__background_poll', '__background_receipt'].includes(record.tool);
                 if (shared && (record.version !== 2 || record.owner.kind !== 'parent-session'
-                    || record.pid !== shared.owner.pid || record.start !== shared.owner.start || !sharedStop && !sharedNotification
-                    && (record.tool !== 'bg_task_spawn' || record.params?.ssh))) {
-                    throw new Error('not_accepted: shared Background requires local spawn, exact cancellation or notification');
+                    || record.pid !== shared.owner.pid || record.start !== shared.owner.start || !sharedStop && !sharedNotification && !sharedRead && !sharedSpawn)) {
+                    throw new Error('not_accepted: Embedded Background supports local spawn, list, status, log and exact cancellation. Choose Managed and restart Pi for other operations.');
                 }
                 if (sharedNotification) {
                     if (record.tool === '__background_receipt') {
                         return { receipted: record.params?.delivered === true && typeof record.params.token === 'string'
                             && lease.store.receiptSharedParentCallback(record.owner, record.params.token, instance) };
                     }
+                    const snapshot = await observe?.({ background: true, cwd: record.owner.workspace, sessionId: record.owner.sessionId });
+                    const tasks = snapshot?.rows.filter(({ meta }: any) => meta.durable && !meta.callbackPending &&
+                        (!meta.parentRecipient?.branchId || record.branchIds.includes(meta.parentRecipient.branchId))).map(({ meta }: any) => meta);
                     const operations = lease.store.claimSharedParentCallbacks(record.owner, record.branchIds, instance);
-                    return { deliveries: operations.map((operation: import('../../../operation-coordinator/src/types.ts').OperationRecord) => ({
+                    return { status: snapshot?.status, tasks, deliveries: operations.map((operation: import('../../../operation-coordinator/src/types.ts').OperationRecord) => ({
                         token: operation.operationId, receiptId: `background-terminal:${operation.operationId}`,
                         notification: { operationId: operation.operationId, taskId: operation.taskId, status: operation.terminalOutcome,
                             origin: { cwd: operation.owner.workspace, sessionId: operation.owner.sessionId }, branchId: operation.owner.branchId,
-                            outcome: operation.terminalOutcome, summary: `terminal revision ${operation.terminalRevision}` },
+                            outcome: operation.terminalOutcome, event: { summary: `Background task ${operation.taskId} ${operation.terminalOutcome}.` } },
                     })) };
                 }
                 if (sharedStop && !service.isDurableTask(record.params.id)) throw new Error('not_accepted: task is outside shared Background');
@@ -559,7 +564,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                     throw new Error('capability-mismatch: Background tool schema');
                 if (!Check(tool.parameters, record.params))
                     throw new Error('Invalid Background tool parameters');
-                const mutation = !sharedStop && !['bg_task_list', 'bg_task_status', 'bg_task_log', 'bg_task_wait_list', 'bg_status'].includes(record.tool);
+                const mutation = !sharedStop && !sharedRead && !['bg_task_list', 'bg_task_status', 'bg_task_log', 'bg_task_wait_list', 'bg_status'].includes(record.tool);
                 const admission = ['bg_task_spawn', 'bg_task_spawn_batch', 'bg_task_watch', 'bg_task', 'wait_for_operations'].includes(record.tool);
                 const prior = journal.read(key, record.key);
                 if (admission && draining() && !prior)
@@ -585,7 +590,8 @@ export async function createBackgroundTools(root: string, instance: string, drai
                 let result;
                 try {
                     trace?.(slot, 'tool-pending');
-                    result = await tool.execute(record.key, record.params, undefined, undefined, ctx);
+                    const params = sharedStop && !record.params.request_id ? { ...record.params, request_id: record.key } : record.params;
+                    result = await tool.execute(record.key, params, undefined, undefined, ctx);
                     trace?.(slot, 'tool-returned');
                 }
                 catch (error) {

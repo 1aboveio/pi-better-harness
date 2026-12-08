@@ -198,11 +198,13 @@ function launchSummary(record) {
 class Supervisor {
     directory;
     runnerPath;
+    generationLease;
     claimWaitMs;
     readToken;
     constructor(options) {
         this.directory = resolveSupervisorDirectory(options.directory);
         this.runnerPath = options.runnerPath;
+        this.generationLease = options.generationLease;
         this.claimWaitMs = options.claimWaitMs ?? DEFAULT_CLAIM_WAIT_MS;
         this.readToken = options.readStartToken ?? readStartToken;
     }
@@ -261,7 +263,7 @@ class Supervisor {
                 // Launch environment only: values are inherited, never written to a record.
                 env: { ...process.env, ...(options.env ?? {}) },
                 detached: true,
-                stdio: ["ignore", eventsFd, eventsFd],
+                stdio: ["ignore", eventsFd, eventsFd, ...(this.generationLease === undefined ? [] : [this.generationLease])],
                 windowsHide: process.platform === "win32",
             });
         }

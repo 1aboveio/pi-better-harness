@@ -45,9 +45,10 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
   log?: (message: string) => void;
   onStage?: (stage: SharedBackgroundStage) => void;
   currentSupervisorReview?: CurrentSupervisorReview;
+  generationLease?: number;
 } = {}) {
   const agentDir = realpathSync(getAgentDir());
-  if (agentDirectory !== agentDir) throw new Error("Shared Embedded Background requires the actual Pi agent directory");
+  if (agentDirectory !== agentDir || lstatSync(getAgentDir()).isSymbolicLink()) throw new Error("Shared Embedded Background requires the actual Pi agent directory");
   const instance = randomUUID();
   const shared = openSharedBackground(agentDir, instance, options.onStage);
   const deadline = performance.now() + 1000;
@@ -63,12 +64,12 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
     }
     try { shared.activate(); }
     catch (error) { lease.release(); throw error; }
-    return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview);
+    return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease);
   }
 }
 
 function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground,
-  lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview) {
+  lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview, generationLease?: number) {
   const ports: Map<string, unknown> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
   if (ports.has(root)) {
     lease.release();
@@ -85,7 +86,6 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   let stopping: Promise<void> | undefined;
   const requests = new Set<Promise<unknown>>();
   let catalogAdmission: CatalogAdmission | undefined, recipient: SupervisorRecipientRuntime | undefined;
-  const attachment = {};
   const resultPort = { status() {
     supervision ??= new RuntimeResultSupervision(root, instance, undefined, shared);
     supervision.reconcile();
@@ -97,15 +97,26 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   }
   ports.set(root, resultPort);
   const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1") : capabilities;
-  const client = createLocalWorkClient(work, root, { capabilities: currentSupervisorReview ? localCapabilities.concat("runtime-supervisor-review-recipient-v1") : localCapabilities, dispatch(command) {
+  const clients = new Set<ReturnType<typeof createLocalWorkClient>>();
+  const connect = () => {
+    if (stopping) throw new Error("Embedded runtime is stopping");
+    const attachment = {};
+    const client = createLocalWorkClient(work, root, {
+      capabilities: currentSupervisorReview ? localCapabilities.concat("runtime-supervisor-review-recipient-v1") : localCapabilities,
+      close() {
+        clients.delete(client);
+        recipient?.close(attachment);
+        catalogAdmission?.close(attachment);
+      },
+      dispatch(command) {
     const type = String(command.type);
     if (reads.has(type)) return;
     const request = Promise.resolve().then(async () => {
-      if (stopping) throw new Error("Embedded probe is stopping");
+      if (stopping) throw new Error("Embedded runtime is stopping");
       if (type === "runtime_background_tool") {
         background ??= createBackgroundTools(root, instance, () => Boolean(stopping), scope => work.snapshot(scope),
           undefined, undefined, undefined, undefined,
-          () => ({ ready: client.ready, request: client.request.bind(client), close() {} }), shared);
+          connect, shared, generationLease);
         return (await background).handle(command);
       }
       if (type === "runtime_result_supervision") {
@@ -137,19 +148,21 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
           return await cancellation.handle(command, undefined, release);
         } finally { release(); }
       }
-      throw new Error("Unsupported Embedded probe command");
+      throw new Error("Unsupported Embedded runtime command");
     });
     requests.add(request);
     const settled = () => { requests.delete(request); };
     void request.then(settled, settled);
     return request;
-  } });
-  return { client, root, pid: process.pid, threadId, mutationMetrics: () => mutationStoreMetrics(root), stop() {
+    } });
+    clients.add(client);
+    return client;
+  };
+  const client = connect();
+  return { client, connect, root, instanceId: instance, pid: process.pid, threadId, mutationMetrics: () => mutationStoreMetrics(root), stop() {
     return stopping ??= Promise.resolve().then(async () => {
-      client.close();
+      for (const current of clients) current.close();
       await Promise.allSettled(requests);
-      recipient?.close(attachment);
-      catalogAdmission?.close(attachment);
       try { await (await background?.catch(() => undefined))?.close(); }
       finally {
         try { await cancellation?.close(); }

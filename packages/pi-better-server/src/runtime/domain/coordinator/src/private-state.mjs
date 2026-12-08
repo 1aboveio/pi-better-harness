@@ -59,7 +59,7 @@ export function prepareSharedBackgroundPath(path) {
         throw refuse();
     for (const directory of [dirname(root), root]) {
         const stat = lstatSync(directory, { throwIfNoEntry: false });
-        if (!stat?.isDirectory() || stat.uid !== uid || (stat.mode & 0o077) !== 0 || realpathSync(directory) !== directory)
+        if (!stat?.isDirectory() || stat.uid !== uid || (stat.mode & (directory === root ? 0o077 : 0o022)) !== 0 || realpathSync(directory) !== directory)
             throw refuse();
     }
     if (!databaseSync())

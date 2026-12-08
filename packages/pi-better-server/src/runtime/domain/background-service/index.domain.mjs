@@ -23,7 +23,7 @@ export default function backgroundTasksExtension(pi, options) {
         client, verifyState: () => verifyManagedFallbackState(root, new URL("./", client)),
     });
     const direct = createDirectBackgroundFrontend(pi, options?.observeDirectTask);
-    const { host: observedWaits, proxy, ui, directSelected, managedSelected } = createManagedBackgroundFrontend(pi, { direct, profile });
+    const { host: observedWaits, proxy, ui, directSelected, managedSelected, embeddedSelected } = createManagedBackgroundFrontend(pi, { direct, profile });
     const navigator = createBackgroundTasksNavigator(undefined, ui, direct);
     initializeNavigatorPanels(pi);
     const intervalLabel = (minutes) => `${minutes} minute${minutes === 1 ? "" : "s"}`;
@@ -46,7 +46,7 @@ export default function backgroundTasksExtension(pi, options) {
     // would then carry a snapshot, so sections published after it never arrive.
     pi.on("before_agent_start", (event) => {
         if (managedSelected() || directSelected())
-            return deliverBackgroundTasksPrompt(event, directSelected());
+            return deliverBackgroundTasksPrompt(event, directSelected() || embeddedSelected());
     });
     const directGoalActivity = () => directSelected() ? [...direct.records()] : undefined;
     registerBackgroundTasksGoalProvider(pi, directGoalActivity);
@@ -84,7 +84,7 @@ export default function backgroundTasksExtension(pi, options) {
         void profile.start().then(startup => {
             if (startupSession !== session)
                 return;
-            if (startup.backends.backgroundTasks === "managed") {
+            if (startup.backends.backgroundTasks === "managed" || startup.backends.backgroundTasks === "embedded") {
                 observedWaits.activateManagedTools();
                 if (restore)
                     void observedWaits.reconcileNow().catch(() => undefined);

@@ -31,6 +31,9 @@ class StartupProfile {
     pending;
     current = { managed: { status: "pending" }, backends: {} };
     notified = false;
+    embeddedFactory;
+    embeddedHost;
+    embeddedFailure;
     constructor(agentDir) {
         this.agentDir = agentDir;
         try {
@@ -53,6 +56,12 @@ class StartupProfile {
         else
             this.participants.set(component, participant);
     }
+    offerEmbedded(factory) {
+        if (!this.pending && !this.embeddedFactory)
+            this.embeddedFactory = factory;
+    }
+    embedded() { return this.embeddedHost; }
+    async stopEmbedded() { await this.pending; await this.embeddedHost?.stop(); }
     start() {
         return this.pending ??= this.initialize().then(({ managed, backends, refusals }) => {
             if (managed.status === "unavailable")
@@ -67,7 +76,7 @@ class StartupProfile {
         const backends = {};
         if (this.settingsFailure)
             return { managed: { status: "unavailable", failure: this.settingsFailure }, backends };
-        const demand = components.filter(component => {
+        let demand = components.filter(component => {
             if (!this.participants.has(component))
                 return false;
             if (this.modes[component].effectiveMode !== "direct")
@@ -75,9 +84,36 @@ class StartupProfile {
             backends[component] = "direct";
             return false;
         });
+        const refusals = {};
+        if (this.embeddedFactory && demand.includes("backgroundTasks") && this.modes.backgroundTasks.effectiveMode === "auto") {
+            try {
+                this.embeddedHost = await this.embeddedFactory.start();
+                backends.backgroundTasks = "embedded";
+            }
+            catch (error) {
+                const unsupported = error?.code === "EMBEDDED_UNSUPPORTED";
+                this.embeddedFailure = failure("embedded-coordination", error, unsupported ? "infrastructure-unavailable" : "unsafe-trust-boundary");
+                if (!unsupported)
+                    refusals.backgroundTasks = this.embeddedFailure;
+            }
+            if (backends.backgroundTasks === "embedded" || refusals.backgroundTasks) {
+                demand = demand.filter(component => component !== "backgroundTasks");
+                if (demand.includes("subagents") && this.modes.subagents.effectiveMode === "auto") {
+                    // Embedded provides no shared Subagent launch or continuation authority.
+                    try {
+                        await this.participants.get("subagents").verifyState();
+                        backends.subagents = "direct";
+                    }
+                    catch (error) {
+                        refusals.subagents = failure("shared-runtime-state", error, "unsafe-trust-boundary");
+                    }
+                    demand = demand.filter(component => component !== "subagents");
+                }
+            }
+        }
         const first = demand[0] && this.participants.get(demand[0]);
         if (!first)
-            return { managed: { status: "not-requested" }, backends };
+            return { managed: { status: "not-requested" }, backends, refusals };
         const signal = AbortSignal.timeout(startupTimeoutMs);
         try {
             const { ensureRuntimeInBackground } = await import(first.client.href);
@@ -86,13 +122,12 @@ class StartupProfile {
                 throw new Error("The installed runtime client cannot verify its owner. Reinstall matching task and Server packages.");
             for (const component of demand)
                 backends[component] = "managed";
-            return { managed: { status: "available", owner: Object.freeze(owner) }, backends };
+            return { managed: { status: "available", owner: Object.freeze(owner) }, backends, refusals };
         }
         catch (error) {
             const unavailable = managedStartupFailure(error);
             const refusal = unavailable ?? failure("runtime-startup", signal.aborted
                 ? "Managed startup exceeded 60 seconds. Inspect the existing owner with Runtime Doctor before restarting Pi." : error);
-            const refusals = {};
             if (unavailable && !signal.aborted) {
                 await Promise.all(demand.filter(component => this.modes[component].effectiveMode === "auto").map(async (component) => {
                     try {
@@ -120,13 +155,16 @@ class StartupProfile {
     capabilityStatus() {
         const { managed, backends } = this.current;
         const capabilities = [
-            ["Supervisor", managed.status === "available"],
+            ["Supervisor", managed.status === "available" || backends.backgroundTasks === "embedded"],
             ["Subagent launches", !!backends.subagents],
             ["Workflow assignments and worker continuation", backends.subagents === "managed"],
             ["Background Tasks launches", !!backends.backgroundTasks],
             ["Durable waits and delivery watches", backends.backgroundTasks === "managed"],
         ];
         return { managed: managed.status, ...(managed.status === "unavailable" && { failure: managed.failure }),
+            ...(this.embeddedFactory && { embedded: { generation: this.embeddedFactory.generation,
+                    pid: this.embeddedHost?.pid, instanceId: this.embeddedHost?.instanceId,
+                    coordination: this.embeddedHost ? "shared" : "unavailable", refusal: this.embeddedFailure } }),
             enabled: capabilities.filter(([, enabled]) => enabled).map(([name]) => name),
             unavailable: capabilities.filter(([, enabled]) => !enabled).map(([name]) => name) };
     }
@@ -134,6 +172,11 @@ class StartupProfile {
         if (this.restartRequired(component) && !this.lateNotified.has(component)) {
             this.lateNotified.add(component);
             return this.componentUnavailable(component).message;
+        }
+        const refusal = this.current.refusals?.[component];
+        if (refusal && !this.lateNotified.has(component)) {
+            this.lateNotified.add(component);
+            return `${refusal.message} Run /harness-doctor for details.`;
         }
         if (this.notified || this.current.managed.status !== "unavailable")
             return;
@@ -152,6 +195,9 @@ class StartupProfile {
             ...(this.restartRequired(component) && { restartRequired: true }),
             backends: { managed: { supported: true, availability: managed.status === "available" ? { status: "available" }
                         : startupFailure ? { status: "unavailable", failure: startupFailure } : { status: "untested" } },
+                ...(component === "backgroundTasks" && this.embeddedFactory && { embedded: { supported: true,
+                        availability: backend === "embedded" ? { status: "available" } : this.embeddedFailure ?
+                            { status: "unavailable", failure: this.embeddedFailure } : { status: "untested" } } }),
                 direct: { supported: true, availability: refusal ? { status: "unavailable", failure: refusal } : { status: "untested" } } },
             ...(backend === "direct" && this.modes[component].effectiveMode === "auto" && startupFailure && { fallback: startupFailure }) };
     }

@@ -1,6 +1,5 @@
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { isPrivateRuntimePath } from "./windows-native.ts";
 // @ts-expect-error Generated canonical coordinator.
 import { SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } from "./domain/coordinator/index.mjs";
@@ -32,14 +31,16 @@ function createPrivateDirectory(path: string) {
   return requirePrivateDirectory(path);
 }
 
-/** Explicit, bounded Embedded capability. Legacy task discovery never traverses this namespace. */
+/** Legacy task discovery never traverses this namespace. */
 export function openSharedBackground(agentDir: string, instance: string, onStage?: (stage: SharedBackgroundStage) => void) {
-  if (!(["darwin", "linux"].includes(process.platform)) || process.env.PI_SUBAGENT_DURABLE_DIR
-      || dirname(agentDir) !== realpathSync(tmpdir())) {
-    throw new Error("coordination-compatibility: shared Background requires the isolated POSIX Embedded profile");
+  if (process.platform !== "darwin" && process.platform !== "linux") {
+    throw Object.assign(new Error("Shared Embedded Background requires macOS or Linux"), { code: "EMBEDDED_UNSUPPORTED" });
   }
-  requirePrivateDirectory(dirname(agentDir));
-  requirePrivateDirectory(agentDir);
+  if (process.env.PI_SUBAGENT_DURABLE_DIR) throw new Error("coordination-compatibility: shared Background cannot use a custom durable directory");
+  const agent = lstatSync(agentDir);
+  if (!agent.isDirectory() || agent.uid !== process.getuid?.() || (agent.mode & 0o022) || realpathSync(agentDir) !== agentDir) {
+    throw new Error("coordination-compatibility: shared Background requires a canonical agent directory protected from other writers");
+  }
   const start = readAdmissionStartToken(process.pid);
   if (!start) throw new Error("coordination-compatibility: cannot verify shared Background host identity");
   const root = join(agentDir, SHARED_BACKGROUND_DIRECTORY);

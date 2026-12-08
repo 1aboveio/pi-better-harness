@@ -5,7 +5,7 @@ export const EXECUTION_OVERRIDES = ["inherit", ...EXECUTION_MODES] as const;
 export type ExecutionMode = typeof EXECUTION_MODES[number];
 export type ExecutionOverride = typeof EXECUTION_OVERRIDES[number];
 export type RuntimeComponent = "subagents" | "backgroundTasks";
-export type RuntimeBackend = "managed" | "direct";
+export type RuntimeBackend = "managed" | "embedded" | "direct";
 
 export interface ResolvedRuntimeMode {
   requestedMode: ExecutionOverride;
@@ -83,7 +83,8 @@ export type RuntimeAvailability = { status: "untested" | "available" } | { statu
 export interface RuntimeModeStatus extends ResolvedRuntimeMode {
   version: 1;
   component: RuntimeComponent;
-  backends: Record<RuntimeBackend, { supported: boolean; availability: RuntimeAvailability }>;
+  backends: Record<"managed" | "direct", { supported: boolean; availability: RuntimeAvailability }> &
+    Partial<Record<"embedded", { supported: boolean; availability: RuntimeAvailability }>>;
   backend?: RuntimeBackend;
   restartRequired?: boolean;
   fallback?: RuntimeFailure;
@@ -96,6 +97,7 @@ export interface RuntimeModeStatusRequest {
 
 export interface RuntimeProfileStatus {
   managed: "pending" | "not-requested" | "available" | "unavailable";
+  embedded?: { generation?: string; pid?: number; instanceId?: string; coordination: "shared" | "unavailable"; refusal?: RuntimeFailure };
   failure?: RuntimeFailure;
   enabled: readonly string[];
   unavailable: readonly string[];
