@@ -986,7 +986,22 @@ jobs:
         working-directory: packages/pi-better-server
         env:
           SUITE: ${{ matrix.suite }}
-        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-shard="${SUITE#launch-}/2" test/runtime-subagent-*.test.ts
+        run: |
+          export LC_ALL=C
+          files=()
+          index=0
+          for file in test/runtime-subagent-*.test.ts; do
+            lane=$((index % 2 + 1))
+            index=$((index + 1))
+            # The first shard also runs the installed worker recovery cases.
+            if [[ "$file" == test/runtime-subagent-park-handoff.test.ts ]]; then
+              lane=2
+            fi
+            if [[ "$SUITE" == "launch-$lane" ]]; then
+              files+=("$file")
+            fi
+          done
+          node --import tsx --import ../../scripts/isolate-registry.mjs --test "${files[@]}"
 
   macos-confined-packages:
     name: macos-sandbox (confined packages)
