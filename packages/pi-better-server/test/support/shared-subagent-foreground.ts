@@ -1,0 +1,95 @@
+import { getAgentDir, getPackageDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+import type { startSharedEmbeddedBackground } from "../../src/runtime/embedded.ts";
+// @ts-expect-error Generated canonical Background admission identity implementation.
+import { readAdmissionStartToken } from "../../src/runtime/domain/background-service/process-identity.domain.mjs";
+
+export default function (pi: ExtensionAPI) {
+  pi.on("session_start", async (_event, ctx) => {
+    const { SHARED_SUBAGENT_FIXTURE: directory, SHARED_SUBAGENT_HOST: name } = process.env;
+    const file = (suffix: string) => join(directory!, `${name}.${suffix}.json`);
+    const publish = (suffix: string, contents: string) => {
+      const path = file(suffix);
+      writeFileSync(`${path}.tmp`, contents);
+      renameSync(`${path}.tmp`, path);
+    };
+    let host: Awaited<ReturnType<typeof startSharedEmbeddedBackground>> | undefined;
+    const phases: Record<string, number> = { sessionStart: Math.round(process.uptime() * 1000) };
+    const phase = (name: string) => {
+      phases[name] = Math.round(process.uptime() * 1000);
+      publish("startup", JSON.stringify(phases));
+    };
+    const subscriptions: Array<ReturnType<NonNullable<typeof host>["connect"]>> = [];
+    try {
+      phase("sessionStart");
+      const harness = process.env.SHARED_SUBAGENT_INSTALLED === "1"
+        ? join(getAgentDir(), "npm/node_modules/pi-better-harness") : undefined;
+      let generation;
+      if (harness) {
+        const { retainInstalledGeneration } = await import(pathToFileURL(join(harness, "extensions/runtime-generation/generation.ts")).href);
+        generation = retainInstalledGeneration(getAgentDir(), harness);
+      }
+      const { startSharedEmbeddedBackground } = await import(generation
+        ? pathToFileURL(join(generation.root, "../pi-better-server/src/runtime/embedded.ts")).href
+        : "../../src/runtime/embedded.ts");
+      phase("embeddedModule");
+      const launchClient = generation
+        ? pathToFileURL(join(generation.root, "node_modules/pi-better-subagents/managed-launch-client.ts")).href
+        : "../../../pi-better-subagents/managed-launch-client.ts";
+      host = await startSharedEmbeddedBackground(getAgentDir(), { sharedSubagents: true, generationLease: generation?.leaseFd });
+      const hello = await host!.client.ready;
+      phase("hello");
+      const workspace = ctx.cwd, sessionId = ctx.sessionManager.getSessionId();
+      const backgroundScope = { background: true, cwd: workspace, sessionId };
+      const spawnBackground = async (key: string, params: unknown) => {
+        const grants = join(host!.root, "background-tool-admission");
+        mkdirSync(grants, { recursive: true, mode: 0o700 });
+        const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(grants, `${id}.json`);
+        writeFileSync(path, JSON.stringify({ version: 2, id, secretHash: createHash("sha256").update(secret).digest("hex"),
+          instanceId: hello.instanceId, key, tool: "bg_task_spawn", params,
+          parametersDigest: "749d1a800ac365c2b920433e293545df74e81598323c4fcb31cc8c9681e168f8",
+          owner: { kind: "parent-session", workspace, sessionId }, branchIds: ctx.sessionManager.getBranch().map(entry => entry.id),
+          projectTrusted: ctx.isProjectTrusted(), pid: process.pid, start: readAdmissionStartToken(process.pid),
+        }), { mode: 0o600, flag: "wx" });
+        try { return await host!.client.request("runtime_background_tool", { authority: { id, secret } }); }
+        finally { rmSync(path, { force: true }); }
+      };
+      publish("ready", JSON.stringify({ pid: host!.pid, root: host!.root, instance: host!.instanceId,
+        piPackageDir: getPackageDir(),
+        version: host!.serverVersion, identity: host!.serverIdentity, sessionId: ctx.sessionManager.getSessionId(), branchId: ctx.sessionManager.getLeafId(), startupMs: phases }));
+      for (let sequence = 1; ; sequence++) {
+        const command = file(`request-${sequence}`);
+        while (!existsSync(command)) await delay(10);
+        const request = JSON.parse(readFileSync(command, "utf8"));
+        if (request.tool === "quit") break;
+        let result;
+        try {
+          if (request.tool === "metrics") {
+            for (let index = subscriptions.length; index < request.sessions; index++) {
+              const client = host!.connect(); subscriptions.push(client);
+              await client.subscribe({ background: true, cwd: ctx.cwd, sessionId: `unrelated-${index}` });
+            }
+            result = await host!.client.request("runtime_subagent_metrics");
+          } else if (request.tool === "bg_task_spawn") result = await spawnBackground(request.key, request.params);
+          else if (request.tool === "background_status") {
+            const { rows } = await host!.client.get({ ...backgroundScope, id: request.params.id, detail: true });
+            result = rows.find(row => row.meta.id === request.params.id)?.meta ?? null;
+          } else {
+            const { submitManagedLaunch } = await import(launchClient);
+            result = await submitManagedLaunch(pi, ctx, request.key, request.tool, request.params, undefined, undefined, host!);
+          }
+        } catch (error) { result = { error: String(error) }; }
+        publish(`reply-${sequence}`, JSON.stringify(result));
+      }
+    } catch (error) { publish("failure", String((error as Error).stack)); }
+    finally {
+      subscriptions.forEach(client => client.close());
+      await host?.stop();
+      ctx.shutdown();
+    }
+  });
+}

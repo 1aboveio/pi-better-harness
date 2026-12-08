@@ -9,6 +9,7 @@ import { processStartToken, readMeta } from "./registry.ts";
 import type { PermissionSnapshot } from "./permission-policy.ts";
 import { credentialFilePaths } from "./shared-sandbox-core.ts";
 import { assignmentReportOutcomeReason, readAssignmentReport } from "./assignment-report.ts";
+import { sharedSubagentStorage } from "./session-store.ts";
 
 export const ASSIGNMENT_OUTCOMES_VERSION = 1;
 const closedHosts = (globalThis as typeof globalThis & { __assignmentOutcomeClosedHosts?: Set<string> }).__assignmentOutcomeClosedHosts ??= new Set<string>();
@@ -44,6 +45,12 @@ export function coordinatorPath(): string {
     return join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"), "operation-coordinator.sqlite");
 }
 function withStore<T>(body: (store: ReturnType<typeof openStore>) => T): T {
+    const shared = sharedSubagentStorage.getStore();
+    if (shared) {
+        const borrowed = runtimeStores.get(shared);
+        if (!borrowed) throw new Error("Shared Subagent coordinator is unavailable");
+        return body(borrowed.store);
+    }
     const path = coordinatorPath();
     const borrowed = runtimeStores.get(canonicalRoot(dirname(path)));
     if (borrowed) return body(borrowed.store);

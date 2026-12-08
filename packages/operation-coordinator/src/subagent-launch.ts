@@ -10,6 +10,7 @@ export interface LaunchAttempt {
     leasePath: string;
     preflightPath: string;
     preflightDigest: string;
+    sdkMain?: string;
     policyPath?: string;
     policyDigest?: string;
     capacityOwner: { pid: number; start: string };
@@ -21,6 +22,8 @@ export interface LaunchAttempt {
     pid?: number;
     writerPid?: number;
     writerStartTime?: string;
+    sharedWriterStart?: string;
+    sharedSpawnStart?: string;
     pidStartTime?: string;
     recoveryMeta?: unknown;
     bootstrapped?: boolean;

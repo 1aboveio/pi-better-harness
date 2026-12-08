@@ -8,6 +8,7 @@ import { openStore, ownerDiff } from "./shared-operation-coordinator/index.domai
 import { processStartToken, readMeta } from "./registry.domain.mjs";
 import { credentialFilePaths } from "./shared-sandbox-core.domain.mjs";
 import { assignmentReportOutcomeReason, readAssignmentReport } from "./assignment-report.domain.mjs";
+import { sharedSubagentStorage } from "./session-store.domain.mjs";
 export const ASSIGNMENT_OUTCOMES_VERSION = 1;
 const closedHosts = globalThis.__assignmentOutcomeClosedHosts ??= new Set();
 export function createOutcomeHost() {
@@ -51,6 +52,13 @@ export function coordinatorPath() {
     return join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"), "operation-coordinator.sqlite");
 }
 function withStore(body) {
+    const shared = sharedSubagentStorage.getStore();
+    if (shared) {
+        const borrowed = runtimeStores.get(shared);
+        if (!borrowed)
+            throw new Error("Shared Subagent coordinator is unavailable");
+        return body(borrowed.store);
+    }
     const path = coordinatorPath();
     const borrowed = runtimeStores.get(canonicalRoot(dirname(path)));
     if (borrowed)

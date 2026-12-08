@@ -17,7 +17,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { inspectGitWorkspace, isIgnoredGitSubdirectory, syncGitRemotes } from "./git-workspace.ts";
 import { restoreTree, snapshotTree, verifyTree, type SavedEntry } from "./workspace-files.ts";
-import { durableSubagentRoot } from "./session-store.ts";
+import { durableSubagentRoot, sharedSubagentStorage } from "./session-store.ts";
 import { taskWorkspaceDir } from "./registry.ts";
 
 export type WorkspaceMode = "clone" | "worktree";
@@ -54,7 +54,7 @@ function paths(w: IsolatedWorkspace) {
         !isAbsolute(root) ||
         root !== resolve(root) ||
         basename(root) !== w.owner ||
-        basename(dirname(root)) !== "pi-better-subagent-workspaces"
+        (basename(dirname(root)) !== "pi-better-subagent-workspaces" && (!sharedSubagentStorage.getStore() || root !== currentRoot))
     )
         throw new Error("Invalid owned workspace location");
     if (root !== currentRoot && readFileSync(join(record, "root"), "utf8") !== root)
