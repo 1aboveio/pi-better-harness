@@ -26,6 +26,30 @@ type PackageEntry = { version?: string; optional?: boolean; os?: string[]; cpu?:
 export type Generation = { root: string; leaseFd: number; bytes: number; reclaimed: string[] };
 type CheckWindowsPath = (path: string, directory: boolean) => void;
 
+export function isInstalledForegroundGeneration(agent: string, installed: string) {
+  const windows = process.platform === "win32" && process.arch === "x64";
+  if (!windows && process.platform !== "darwin" && process.platform !== "linux") return false;
+  const expected = join(agent, "npm", "node_modules", "pi-better-harness");
+  // Match the lexical path first so a linked or otherwise unsafe agent path
+  // reaches native admission and is classified as a refusal on Windows.
+  if (windows && installed.toLowerCase() === expected.toLowerCase()) return true;
+  const canonical = join(realpathSync(agent), "npm", "node_modules", "pi-better-harness");
+  return windows ? installed.toLowerCase() === canonical.toLowerCase() : installed === canonical;
+}
+
+const windowsSelections = new Map<string, Promise<Generation>>();
+
+export function retainForegroundGeneration(agent: string, installed: string) {
+  if (process.platform !== "win32") return retainInstalledGeneration(agent, installed);
+  const key = agent.toLowerCase();
+  let pending = windowsSelections.get(key);
+  if (!pending) {
+    pending = retainWindowsInstalledGeneration(agent, installed);
+    windowsSelections.set(key, pending);
+  }
+  return pending;
+}
+
 function safeFile(path: string, checkWindowsPath?: CheckWindowsPath) {
   const stat = lstatSync(path, { bigint: true });
   if (!stat.isFile() || (checkWindowsPath ? stat.nlink !== 1n : stat.uid !== BigInt(process.getuid!()) || Boolean(stat.mode & 0o022n))) {

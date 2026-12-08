@@ -233,13 +233,23 @@ function verifyGeneration(directory) {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
   });
 }
+function verifyEmbedded(directory) {
+  for (const path of ["installed-embedded.acceptance.mjs", "support/subagent-offline-model.ts", "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"]) {
+    const dest = join(directory, "test", path);
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(fileURLToPath(new URL(`../packages/pi-better-server/test/${path}`, import.meta.url)), dest);
+  }
+  execFileSync(process.execPath, ["windows-runtime-generation.mjs", "--embedded-test", join(root, "embedded"), npm, ...candidates], {
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 360000,
+  });
+}
 try {
   if (directSuite !== "standalone") {
     mkdirSync(install);
     npmRun(install, ["install", ...candidates, ...sdk]);
     if (directSuite === "harness") {
       const failures = [];
-      for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration]]) {
+      for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration], ["runtime-embedded", verifyEmbedded]]) {
         console.log(JSON.stringify({ check, status: "started" }));
         try {
           verify(install);

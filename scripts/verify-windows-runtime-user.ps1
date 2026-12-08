@@ -131,7 +131,14 @@ try {
         Copy-Item "$PSScriptRoot/fixtures/windows-public-tools.mjs","$PSScriptRoot/fixtures/direct-background-tools.mjs","$PSScriptRoot/fixtures/subagent-console.ps1" $fixtures.FullName
         Copy-Item "$PSScriptRoot/fixtures/windows-auto-subagents.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/fixtures/startup-runtime-profile.mjs" $fixtures.FullName
-        if ($DirectSuite -eq 'harness') { Copy-Item "$PSScriptRoot/fixtures/windows-runtime-generation.mjs" $fixtures.FullName }
+        if ($DirectSuite -eq 'harness') {
+            Copy-Item "$PSScriptRoot/fixtures/windows-runtime-generation.mjs" $fixtures.FullName
+            $serverTests = "$PSScriptRoot/../packages/pi-better-server/test"
+            $targetTests = New-Item -ItemType Directory -Path "$root/packages/pi-better-server/test/fixtures/agent/extensions" -Force
+            Copy-Item "$serverTests/fixtures/agent/extensions/fake.ts" $targetTests.FullName
+            Copy-Item "$serverTests/installed-embedded.acceptance.mjs" "$root/packages/pi-better-server/test"
+            Copy-Item "$serverTests/support/installed-embedded-reload.ts" $support.FullName
+        }
         Copy-Item "$PSScriptRoot/fixtures/windows-doctor-policy.mjs","$PSScriptRoot/fixtures/windows-doctor-policy.installed.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/test/support/subagent-offline-model.ts" $support.FullName
         Copy-Item "$PSScriptRoot/smoke-subagent-bootstrap.mjs" $scripts.FullName
