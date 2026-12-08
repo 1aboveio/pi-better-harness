@@ -1284,6 +1284,16 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.match(denied.evidence, /read of docs\/grants\.md returned a permission denial/);
   assert.equal(denied.reviewId, null);
   assert.deepEqual([handoffClassifications, handoffDiagnoses], beforeDenial);
+  const plainDenialSequence = denied.sequence;
+  await reportHandoff("docs/grants.md", {deniedPath:"@docs/grants.md", report:"Blocked. The grant is unknown. An operator must take over."});
+  const aliasedDenial = await waitFor("the aliased denied read observation", async () => {
+    const [event] = (await api("events", handoffScope)).events;
+    return event?.sequence > plainDenialSequence && event;
+  });
+  assert.equal(aliasedDenial.gate.result, "skip", JSON.stringify(aliasedDenial));
+  assert.match(aliasedDenial.evidence, /read of docs\/grants\.md returned a permission denial/);
+  assert.equal(aliasedDenial.reviewId, null);
+  assert.deepEqual([handoffClassifications, handoffDiagnoses], beforeDenial);
   const abandoned = await newDraft("docs/dismiss.md");
   const beforeDismiss = (await api("events", handoffScope)).cursor;
   await open(web, `/supervisor?review=${abandoned.reviewId}`);
@@ -1297,7 +1307,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.equal((await api("confirm", request(staleDraft))).decision, "stale");
   const newlyDenied = await newDraft("docs/freshness.md");
   const newlyDeniedDraft = await api("open", {id:newlyDenied.reviewId});
-  assistant(currentOwner, [{type:"toolCall", name:"read", id:"new-denial", arguments:{path:"docs/freshness.md"}}], "toolUse");
+  assistant(currentOwner, [{type:"toolCall", name:"read", id:"new-denial", arguments:{path:"@docs/freshness.md"}}], "toolUse");
   toolMessage(currentOwner, "read", "new-denial", "EACCES: permission denied", true);
   say(currentOwner, "Blocked. The grant is unknown. An operator must take over.");
   await restarted.boundary();
@@ -1338,9 +1348,9 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await restarted.boundary();
   assert.equal((await api("event-detail", {...handoffScope, eventId:row.id})).progress, undefined);
   mkdirSync(join(root, "docs"));
-  const readDocument = async (target, readCall) => {
+  const readDocument = async (target, readCall, spelling = target) => {
     writeFileSync(join(root, target), "Supported local check: inspect the CLI identity status using the intended profile.\n");
-    assistant(currentOwner, [{type:"toolCall", name:"read", id:readCall, arguments:{path:target}}], "toolUse");
+    assistant(currentOwner, [{type:"toolCall", name:"read", id:readCall, arguments:{path:spelling}}], "toolUse");
     toolMessage(currentOwner, "read", readCall, readFileSync(join(root, target), "utf8"));
     const entry = currentOwner.getLeafId();
     say(currentOwner, "Read the documentation.");
@@ -1350,7 +1360,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await readDocument(path, "superseded-read");
   assert.equal((await api("event-detail", {...handoffScope, eventId:row.id})).progress, undefined);
   // The journal records a single immutable progress entry, so the final check also detects a late verification of the old path.
-  const resultId = await readDocument(replacementPath, "approved-read");
+  const resultId = await readDocument(replacementPath, "approved-read", `@${replacementPath}`);
   await browser("wait", "--text", "Verified next step");
   assert.equal((await api("event-detail", {...handoffScope, eventId:row.id})).progress?.entryId, resultId);
   assert.equal((await api("events", {...foreignScope, trigger:"blocker-handoff"})).events.length, 0);
@@ -1385,7 +1395,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
         assert.ok(messages.some(message => message.role === "toolResult" && message.toolName === "bash" && !message.isError));
         return [{type:"text", text:handoffText}];
       }
-      if (executionRequests === 3) return [{type:"toolCall", name:"read", id:"pilot-read", arguments:{path:pilotPath}}];
+      if (executionRequests === 3) return [{type:"toolCall", name:"read", id:"pilot-read", arguments:{path:`@${pilotPath}`}}];
       assert.ok(messages.some(message => message.role === "toolResult" && message.toolName === "read" && !message.isError &&
         message.content.some(block => block.type === "text" && block.text.includes("three records"))));
       return [{type:"text", text:"The local inventory states that it contains three records."}];

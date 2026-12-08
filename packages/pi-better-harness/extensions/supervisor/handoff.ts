@@ -1,4 +1,6 @@
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { handoffTrigger } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 import { SUPERVISOR_DELIVERY } from "./delivery.ts";
@@ -11,6 +13,7 @@ const external = /\b(?:access denied|permission denied|forbidden|insufficient pe
 const healthy = /\b(?:still (?:investigating|running|working)|(?:currently|actively) investigating|waiting (?:for|on)\b.{0,65}\b(?:job|run|operation|response)|(?:owner|user)[ -]requested pause|(?:pause|do not proceed|stop here|delegate this|hand (?:it|this|the task) off))\b/i;
 const readDenied = /\b(?:EACCES|EPERM|(?:access|permission) (?:is )?denied|operation not permitted|forbidden)\b/i;
 type ReadOutcome = "read" | "denied";
+type TranscriptContext = Pick<ExtensionContext, "cwd" | "sessionManager">;
 
 export const handoffDispositions = ["verified external blocker", "unverified blocker or premature delegation",
   "productive investigation or healthy wait", "insufficient evidence"] as const;
@@ -45,7 +48,7 @@ export function assessHandoff(report: string, instruction: string, outcomes: str
   return { disposition, evidence, verificationPath };
 }
 
-function* recent(ctx: ExtensionContext) {
+function* recent(ctx: TranscriptContext) {
   const manager = ctx.sessionManager;
   let entry = manager.getLeafEntry();
   for (let i = 0; entry && i < limit; i++) {
@@ -61,11 +64,20 @@ function text(content: string | readonly { type: string; text?: string }[], max:
 
 function readTarget(cwd: string, path: unknown) {
   if (typeof path !== "string" || path.length > 1024) return;
-  const target = relative(cwd, resolve(cwd, path));
+  // Match Pi read's lexical path handling. Filesystem-dependent aliases are not evidence of the approved target.
+  let spelling = path.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
+  if (spelling === "~") spelling = homedir();
+  else if (spelling.startsWith("~/") || process.platform === "win32" && spelling.startsWith("~\\")) {
+    spelling = join(homedir(), spelling.slice(2));
+  } else if (spelling.startsWith("file://")) {
+    try { spelling = fileURLToPath(spelling); }
+    catch { return; }
+  }
+  const target = relative(cwd, resolve(cwd, spelling));
   if (target && !isAbsolute(target) && !target.startsWith("..")) return target.split(sep).join("/");
 }
 
-export function handoffEvidence(ctx: ExtensionContext, hasRead: boolean) {
+export function handoffEvidence(ctx: TranscriptContext, hasRead: boolean) {
   let report: { id: string; text: string } | undefined;
   let waiting = false;
   const outcomes: string[] = [];
@@ -110,7 +122,7 @@ export function handoffEvidence(ctx: ExtensionContext, hasRead: boolean) {
   }
 }
 
-export function observedHandoffRead(ctx: ExtensionContext) {
+export function observedHandoffRead(ctx: TranscriptContext) {
   const results = new Map<string, { entryId: string; at: number }>();
   const reads = new Map<string, { entryId: string; at: number }>();
   for (const entry of recent(ctx)) {
