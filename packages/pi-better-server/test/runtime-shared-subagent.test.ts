@@ -17,6 +17,11 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   skip: !["darwin", "linux"].includes(process.platform), timeout: 55000,
 }, async t => {
   const installedRoot = process.env.SHARED_SUBAGENT_UPDATE_ROOT;
+  const installedPi = process.env.SHARED_SUBAGENT_INSTALLED_PI;
+  const alternatePi = process.env.SHARED_SUBAGENT_ALTERNATE_PI;
+  const foregroundSdkMain = realpathSync(installedPi
+    ? join(dirname(installedPi), "../@earendil-works/pi-coding-agent/dist/main.js")
+    : fileURLToPath(new URL("./main.js", import.meta.resolve("@earendil-works/pi-coding-agent"))));
   const reportPath = process.env.SHARED_SUBAGENT_REPORT;
   const report: Record<string, unknown> = { status: "started", platform: process.platform, arch: process.arch, node: process.version };
   const saveReport = (stage: string, fields: Record<string, unknown> = {}) => {
@@ -78,11 +83,11 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const log = openSync(join(directory, `${name}.log`), "w", 0o600);
     const file = (suffix: string) => join(directory, `${name}.${suffix}.json`);
     let sequence = 0;
-    const installedPi = process.env.SHARED_SUBAGENT_INSTALLED_PI;
     const args = ["--mode", "rpc", "--session", currentSession, "--no-extensions"];
     const child = spawn(installedPi ?? process.execPath, installedPi ? [...args, "-e", probe] : ["--import", import.meta.resolve("tsx"), sourceCli, ...args], {
       cwd: workspace, stdio: ["pipe", log, log], env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory,
         PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", SHARED_SUBAGENT_FIXTURE: directory, SHARED_SUBAGENT_HOST: name,
+        ...(alternatePi && { PI_PACKAGE_DIR: alternatePi }),
         ...(installedPi && { SHARED_SUBAGENT_INSTALLED: "1" }) },
     });
     closeSync(log);
@@ -118,6 +123,14 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(a.sessionId, session.getSessionId());
   assert.equal(a.sessionId, b.sessionId);
   assert.equal(a.branchId, b.branchId);
+  if (alternatePi) {
+    assert.equal(a.piPackageDir, alternatePi, "the SDK still honors its package-directory override");
+    const alternateMain = realpathSync(join(alternatePi, "dist/main.js"));
+    assert.notEqual(foregroundSdkMain, alternateMain, "the foreground and alternate installations must be separate");
+    const foregroundVersion = read(join(dirname(foregroundSdkMain), "../package.json")).version;
+    const alternateVersion = read(join(alternatePi, "package.json")).version;
+    saveReport("alternate-sdk-verified", { sdkOverride: { packageDirectory: alternatePi, alternateMain, foregroundSdkMain, foregroundVersion, alternateVersion } });
+  }
   t.diagnostic(JSON.stringify({ startupMs: [a.startupMs, b.startupMs] }));
   saveReport("foregrounds-ready", { foregrounds: [a, b] });
   const path = join(a.root, SHARED_BACKGROUND_DATABASE);
@@ -145,17 +158,15 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   await until("worker bootstrap and model call", () => requests.length === 1 ? true : undefined).catch(error => {
     const row = operation(id);
     const attempt = row?.data ? JSON.parse(String(row.data)) : undefined;
-    const status = { id, bootstrapped: attempt?.bootstrapped, writerPid: attempt?.writerPid, outcome: row?.outcome, modelCalls: requests.length };
+    const status = { id, bootstrapped: attempt?.bootstrapped, writerPid: attempt?.writerPid, sdkMain: attempt?.sdkMain,
+      foregroundSdkMain, outcome: row?.outcome, modelCalls: requests.length };
     const log = existsSync(workerLog) ? readFileSync(workerLog, "utf8").slice(-3000) : "Worker log not created";
     throw new Error(`${error.message}\nWorker status: ${JSON.stringify(status)}\n${log}`, { cause: error });
   });
   const attempt = JSON.parse(String(operation(id)?.data));
   assert.equal(attempt.bootstrapped, true);
   workerPids.add(attempt.writerPid);
-  if (installedRoot) {
-    const bin = dirname(process.env.SHARED_SUBAGENT_INSTALLED_PI!);
-    assert.equal(attempt.sdkMain, realpathSync(join(bin, "../@earendil-works/pi-coding-agent/dist/main.js")));
-  }
+  assert.equal(attempt.sdkMain, foregroundSdkMain, "the bootstrapped worker must use the loaded foreground SDK");
   for (const host of [first, second]) assert.deepEqual(await host.call(control("subagent_result", id)),
     { id, status: "running", outcome: null, verified: true });
   const observer = attempt.capacityOwner.pid === a.pid ? second : first;
@@ -223,6 +234,10 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     assert.notEqual(newer.version, a.version);
     assert.notEqual(newer.identity, a.identity);
     assert.equal(newer.identity, artifacts.serverIdentities[newer.version]);
+    if (alternatePi) assert.equal(newer.piPackageDir, alternatePi);
+    const retainedAttempt = JSON.parse(String(operation(id)?.data));
+    assert.equal(retainedAttempt.writerPid, attempt.writerPid);
+    assert.equal(retainedAttempt.sdkMain, foregroundSdkMain);
     const after = verifyInstalled(artifacts.next);
     assert.deepEqual(await updated.call(control("subagent_result", id)), { id, status: "running", outcome: null, verified: true });
     assert.equal((await updated.call(backgroundStatus))?.status, "running");

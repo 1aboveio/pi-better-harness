@@ -1,4 +1,4 @@
-import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, getPackageDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -59,6 +59,7 @@ export default function (pi: ExtensionAPI) {
         finally { rmSync(path, { force: true }); }
       };
       publish("ready", JSON.stringify({ pid: host!.pid, root: host!.root, instance: host!.instanceId,
+        piPackageDir: getPackageDir(),
         version: host!.serverVersion, identity: host!.serverIdentity, sessionId: ctx.sessionManager.getSessionId(), branchId: ctx.sessionManager.getLeafId(), startupMs: phases }));
       for (let sequence = 1; ; sequence++) {
         const command = file(`request-${sequence}`);

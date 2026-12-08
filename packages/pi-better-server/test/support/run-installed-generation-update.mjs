@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageHarnessDependencies } from "../../../../scripts/stage-harness-dependencies.mjs";
 
@@ -193,8 +193,12 @@ try {
     await install(sharedAgent, candidate);
     writeFileSync(join(root, "latest"), next[name]);
     const report = join(root, "shared-subagent.json");
+    // The workspace SDK comes from npm ci, independently of the packaged CLI.
+    const alternatePi = process.env.SHARED_SUBAGENT_ALTERNATE_PI
+      ?? dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))));
     await run(process.execPath, ["--import", "tsx", "--test", "packages/pi-better-server/test/runtime-shared-subagent.test.ts"], workspace,
       { ...updatesEnv, SHARED_SUBAGENT_UPDATE_ROOT: sharedRoot, SHARED_SUBAGENT_INSTALLED_PI: pi, SHARED_SUBAGENT_REPORT: report,
+        SHARED_SUBAGENT_ALTERNATE_PI: alternatePi,
         SHARED_SUBAGENT_ARTIFACTS: join(root, "artifacts.json"), npm_config_registry: updatesEnv.COEXIST_REGISTRY }, 75_000);
     assert.equal(json(report).status, "passed");
   }
