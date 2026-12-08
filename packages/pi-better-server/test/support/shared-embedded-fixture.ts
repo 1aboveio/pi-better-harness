@@ -19,9 +19,14 @@ export default function (pi: ExtensionAPI) {
         await delay(10);
       }
     };
-    let host: ReturnType<typeof startSharedEmbeddedBackground> | undefined;
+    let host: Awaited<ReturnType<typeof startSharedEmbeddedBackground>> | undefined;
     try {
-      host = startSharedEmbeddedBackground(getAgentDir(), message => console.error(message));
+      const fault = process.env.SHARED_BACKGROUND_FAULT;
+      host = await startSharedEmbeddedBackground(getAgentDir(), message => console.error(message), stage => {
+        if (stage !== fault) return;
+        write("fault", stage);
+        process.kill(process.pid, "SIGKILL");
+      });
       const hello = await host.client.ready;
       const owner = { kind: "parent-session", workspace: ctx.cwd, sessionId: "cooperating-session" };
       const scope = { background: true, cwd: ctx.cwd, sessionId: owner.sessionId };
@@ -29,21 +34,33 @@ export default function (pi: ExtensionAPI) {
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       const command = `const fs = require('node:fs'); fs.appendFileSync(process.argv[1], process.pid + '\\n');
         const timer = setInterval(() => { if (fs.existsSync(process.argv[2])) { clearInterval(timer); console.log('shared fixture complete'); } }, 10);`;
-      const params = { shell: false, argv: [process.execPath, "-e", command, join(files, "executions"), join(files, "finish")], callback: false, timeout_seconds: 15 };
-      const invoke = async () => {
+      const callbacks = process.env.SHARED_BACKGROUND_CALLBACKS === "1";
+      const params = { shell: false, argv: [process.execPath, "-e", command, join(files, "executions"), join(files, "finish")], callback: callbacks, timeout_seconds: 15 };
+      const request = async (key: string, tool: string, params: unknown, parametersDigest?: string, sessionId = owner.sessionId) => {
         const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(directory, `${id}.json`);
         writeFileSync(path, JSON.stringify({ version: 2, id, secretHash: createHash("sha256").update(secret).digest("hex"),
-          instanceId: hello.instanceId, key: "same-request", tool: "bg_task_spawn", params,
-          parametersDigest: "749d1a800ac365c2b920433e293545df74e81598323c4fcb31cc8c9681e168f8", owner,
+          instanceId: hello.instanceId, key, tool, params, parametersDigest, owner: { ...owner, sessionId },
           branchIds: [], projectTrusted: ctx.isProjectTrusted(), pid: process.pid, start: readAdmissionStartToken(process.pid) }), { flag: "wx", mode: 0o600 });
         try { return await host!.client.request("runtime_background_tool", { authority: { id, secret } }); }
         finally { rmSync(path, { force: true }); }
       };
+      const invoke = (stop?: string) => stop
+        ? request("same-stop", "bg_task", { id: stop, action: "stop", request_id: "embedded-cancel" }, "55d174475db6a833691f0e0d55de87970a760c167ceb5cc5b8be9ff9a5338e77")
+        : request("same-request", "bg_task_spawn", params, "749d1a800ac365c2b920433e293545df74e81598323c4fcb31cc8c9681e168f8");
       await host.client.get(scope);
-      write("ready", { pid: process.pid, hostPid: host.pid, instance: hello.instanceId, root: host.root, pi: VERSION, node: process.version });
-      await wait("race");
+      const unrelated = callbacks && name === "second" ? 16 : 0;
+      for (let index = 0; index < unrelated; index++) await host.client.get({ ...scope, sessionId: `unrelated-${index}` });
+      const initialMetrics = await host.client.request("runtime_get_metrics");
+      write("ready", { pid: process.pid, hostPid: host.pid, instance: hello.instanceId, root: host.root, pi: VERSION, node: process.version,
+        unrelated, initialQueries: initialMetrics.queryCount });
+      await wait(process.env.SHARED_BACKGROUND_RACE ?? "race");
       const started = performance.now();
-      write("admission", { result: await invoke(), ms: performance.now() - started });
+      const admission = await invoke();
+      write("admission", { result: admission, ms: performance.now() - started });
+      if (fault === "after-stop-file") {
+        await wait("stop");
+        write("stop", await invoke(admission.details!.id));
+      }
       await wait("inspect");
       const expected = await invoke();
       const id = expected.details?.id;
@@ -56,7 +73,16 @@ export default function (pi: ExtensionAPI) {
         await delay(50);
       }
       const metrics = await host.client.request("runtime_get_metrics");
-      write("result", { expected, terminal, queryCount: metrics.queryCount, sqlite: metrics.sqlite, indexConnections: metrics.indexConnections, mutations: host.mutationMetrics() });
+      const stop = terminal && process.env.SHARED_BACKGROUND_RECOVER_STOP ? await invoke(id) : undefined;
+      write("result", { expected, terminal, stop, queryCount: metrics.queryCount, sqlite: metrics.sqlite, indexConnections: metrics.indexConnections, mutations: host.mutationMetrics() });
+      if (callbacks) {
+        await wait("notify");
+        const foreign = await request("foreign-poll", "__background_poll", {}, undefined, "unrelated-0");
+        const delivery = await request("poll", "__background_poll", {});
+        const ack = delivery.deliveries[0] && await request("receipt", "__background_receipt", { token: delivery.deliveries[0].token, delivered: true });
+        const repeated = await request("repeat-poll", "__background_poll", {});
+        write("notification", { foreign, delivery, ack, repeated });
+      }
       await wait("exit");
     } catch (error) { write("failure", String((error as Error).stack ?? error)); }
     finally {

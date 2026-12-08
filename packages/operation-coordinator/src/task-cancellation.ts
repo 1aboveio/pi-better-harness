@@ -8,6 +8,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { getOperation, recordTerminalOutcome } from "./operations.ts";
 import { columnText, getRow, run, type StoreContext } from "./sqlite.ts";
 import type { OwnerIdentity, RecordTerminalOutcomeInput } from "./types.ts";
+import type { BackgroundRequest } from "./background-requests.ts";
 import { normalizeOwner, requireCounter, requireId, requireText, sameOwner } from "./validate.ts";
 
 export interface TaskCancellationRequest {
@@ -71,7 +72,16 @@ export function pendingTaskCancellations(ctx: StoreContext): CancellationAdmissi
         .map(row => ({ credentialHash: columnText(row, "credential_hash"), ...JSON.parse(columnText(row, "request_json")), directory: columnText(row, "directory") }));
 }
 
-export function acceptAuthorizedTaskCancellation(ctx: StoreContext, input: { credential: string; runtimeEpoch: number }): TaskCancellationIntent {
+const sharedStopKey = (operationId: string) => `shared-background-stop-v1:${operationId}`;
+
+export function sharedCancellationOwner(ctx: StoreContext, operationId: string): BackgroundRequest['writerFence'] {
+    const row = getRow(ctx, "SELECT value FROM coordinator_state WHERE key=?", sharedStopKey(requireId("operationId", operationId)));
+    return row ? JSON.parse(columnText(row, "value")) : undefined;
+}
+
+export function acceptAuthorizedTaskCancellation(ctx: StoreContext, input: {
+    credential: string; runtimeEpoch: number; sharedOwner?: NonNullable<BackgroundRequest['writerFence']>;
+}): TaskCancellationIntent & { sharedClaimed?: true } {
     return ctx.transaction(() => {
         const admission = authorizedTaskCancellation(ctx, input.credential);
         const previous = getTaskCancellation(ctx, admission.request);
@@ -80,9 +90,13 @@ export function acceptAuthorizedTaskCancellation(ctx: StoreContext, input: { cre
         const operation = getOperation(ctx, admission.request.operationId);
         const epoch = cancelEpoch(ctx, admission.request.operationId);
         if (epoch !== admission.cancelEpoch || revision(operation, epoch) !== admission.revision) throw new StoreError("operation-conflict", "not_accepted: stale-revision or cancellation epoch");
+        if (input.sharedOwner && run(ctx, "INSERT OR IGNORE INTO coordinator_state (key,value) VALUES (?,?)",
+            sharedStopKey(admission.request.operationId), JSON.stringify(input.sharedOwner)) !== 1) {
+            throw new StoreError("request-conflict", "not_accepted: shared Background already has a cancellation intent for this operation; query its original request");
+        }
         const intent = acceptTaskCancellation(ctx, admission.request);
         run(ctx, "INSERT INTO coordinator_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", `cancel:${intent.operationId}`, String(epoch + 1));
-        return intent;
+        return input.sharedOwner ? { ...intent, sharedClaimed: true } : intent;
     });
 }
 

@@ -26,9 +26,10 @@ export class BackgroundRequests {
     write(value) {
         this.context.db.prepare('INSERT OR REPLACE INTO coordinator_state (key,value) VALUES (?,?)').run(storageKey(value.owner, value.key), JSON.stringify(value));
     }
-    accept(owner, key, digest, writerFence, sharedExecution) {
+    accept(owner, key, digest, writerFence, shared) {
         this.alive();
         return this.context.transaction(() => {
+            const sharedExecution = shared && true;
             const prior = this.read(owner, key);
             if (prior) {
                 if (prior.digest !== digest || prior.sharedExecution !== sharedExecution)
@@ -37,7 +38,13 @@ export class BackgroundRequests {
             }
             if (sharedExecution && !writerFence)
                 throw new Error('Shared Background admission requires an execution owner');
+            if (shared && (!Number.isSafeInteger(shared.capacity) || shared.capacity < 1
+                || this.context.db.prepare('SELECT 1 FROM shared_background_active LIMIT 1 OFFSET ?').get(shared.capacity - 1))) {
+                throw new Error('not_accepted: shared Background execution capacity reached');
+            }
             const record = { owner, key, digest, state: 'accepted', operations: [], acceptedAt: Date.now(), lastProgressAt: Date.now(), writerFence, sharedExecution };
+            if (shared)
+                this.context.db.prepare('INSERT INTO shared_background_active(request_key) VALUES (?)').run(storageKey(owner, key));
             this.write(record);
             return { prior: false, record };
         });
@@ -59,6 +66,8 @@ export class BackgroundRequests {
                 if (value.operations.length)
                     throw new Error('Shared Background request already has an operation');
                 this.context.db.prepare('INSERT INTO coordinator_state (key,value) VALUES (?,?)').run(executionKey(operation.operationId), JSON.stringify(value.writerFence));
+                if (this.context.db.prepare('UPDATE shared_background_active SET operation_id=? WHERE request_key=?').run(operation.operationId, storageKey(owner, key)).changes !== 1)
+                    throw new Error('stale-execution-owner: Shared Background reservation disappeared');
             }
             value.operations.push(operation);
         });
@@ -69,7 +78,14 @@ export class BackgroundRequests {
         return row ? JSON.parse(String(row.value)) : undefined;
     }
     finish(owner, key, result, fence) {
-        this.update(owner, key, fence, value => { value.result = result; value.state = 'returned'; });
+        this.update(owner, key, fence, value => this.setReceipt(value, result));
+    }
+    setReceipt(value, result) {
+        value.result = result;
+        value.state = 'returned';
+        if (value.sharedExecution)
+            this.context.db.prepare(`DELETE FROM shared_background_active WHERE request_key=?
+            AND NOT EXISTS (SELECT 1 FROM operations WHERE operation_id=shared_background_active.operation_id AND phase='running')`).run(storageKey(value.owner, value.key));
     }
     recoverShared(expected, result, absent) {
         this.alive();
@@ -79,12 +95,20 @@ export class BackgroundRequests {
                 || current.state !== expected.state || JSON.stringify(current.operations) !== JSON.stringify(expected.operations)
                 || !absent(current.writerFence))
                 return current;
-            current.result = result;
-            current.state = 'returned';
+            this.setReceipt(current, result);
             current.lastProgressAt = Date.now();
             this.write(current);
             return current;
         });
+    }
+    sharedUnfinishedReservations(limit) {
+        this.alive();
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 128)
+            throw new Error('Shared Background recovery limit must be 1..128');
+        return this.context.db.prepare(`SELECT s.value FROM shared_background_active a
+            CROSS JOIN coordinator_state s ON s.key=a.request_key
+            WHERE NOT EXISTS (SELECT 1 FROM operations WHERE operation_id=a.operation_id)
+            ORDER BY a.request_key LIMIT ?`).all(limit).map(row => JSON.parse(String(row.value)));
     }
     update(owner, key, fence, change) {
         this.alive();

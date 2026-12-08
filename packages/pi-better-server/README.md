@@ -17,6 +17,12 @@ Start or restart Pi to load the commands.
 
 The installer returns `ready` after verifying the live socket, or `deferred` while the activation worker waits for work to finish. If another upgrade is already running, the local installer queues the installed build and lets npm finish. When that upgrade releases the daemon, the latest queued install proceeds automatically. An installed package version can therefore be newer than the serving version. The active build and upgrade phase are recorded in `server/active-runtime.json` and `server/activation.json` under the selected agent directory.
 
+### Shared Embedded Background execution
+
+`startSharedEmbeddedBackground` is an opt-in Server API for cooperating Pi processes on macOS and Linux. The hosts keep their own in-memory transport and use a common private Pi agent directory under a private temporary directory. The API supports authenticated local Background launch, exact cancellation, result observation, and terminal notification. Each shared launch reserves a slot in the coordinator until the operation settles. Direct and Daemon continue to use their own admission paths.
+
+The coordinator, Supervisor records, and admission grants live in `embedded-shared-background-v1` under the agent directory. Use this directory only through the shared API. Startup refuses legacy database history at that path before opening the Supervisor directory for execution. It can recover a durable receipt or observe the original worker after an owner exits. An ambiguous launch or notification handoff retains its evidence without automatic replay. The normal task result remains queryable by scope and task ID.
+
 ```sh
 node src/cli.ts        # Node >= 22.18 runs the .ts directly
 ```

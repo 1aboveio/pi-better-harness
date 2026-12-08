@@ -29,12 +29,13 @@ export function requestedProtocol(requirements) {
     }
     return protocol;
 }
-export function verifyCoordination(ctx, protocol) {
+export function verifyCoordination(ctx, protocol, sharedBackground) {
     const row = getRow(ctx, `SELECT value AS schema,
         (SELECT value FROM schema_meta WHERE key=?) AS layout,
         (SELECT value FROM schema_meta WHERE key=?) AS floor,
         (SELECT value FROM schema_meta WHERE key=?) AS record_version
-        FROM schema_meta WHERE key='schema_version'`, LAYOUT, PROTOCOL_FLOOR, RECORD_VERSION);
+        FROM schema_meta WHERE key='schema_version'${sharedBackground
+        ? " AND EXISTS (SELECT 1 FROM schema_meta WHERE key='shared_background_layout' AND value='1')" : ""}`, LAYOUT, PROTOCOL_FLOOR, RECORD_VERSION);
     const schema = Number(row?.schema);
     const floor = schema === CONTRACTED_SCHEMA ? 2 : 1;
     if (![SCHEMA_VERSION, ENROLLED_SCHEMA, CONTRACTED_SCHEMA].includes(schema) || row?.schema !== String(schema)

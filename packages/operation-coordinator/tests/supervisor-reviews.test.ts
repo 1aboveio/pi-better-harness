@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
-import { SCHEMA_VERSION, type SupervisorReviewDraft, type SupervisorReviewAction } from "../index.ts";
+import { openStore, SCHEMA_VERSION, type SupervisorReviewDraft, type SupervisorReviewAction } from "../index.ts";
 import { PENDING_SUPERVISOR_OWNER_FROM } from "../src/supervisor-reviews.ts";
 import type { SupervisorObservation } from "../src/supervisor-events.ts";
 import { cleanupHarnesses, createHarness, expectStoreError, registerOperation, workerOwner, otherWorkerOwner } from "./support.ts";
@@ -330,9 +330,13 @@ test("wrong owner or mismatched recipient evidence cannot mutate a review or mar
 });
 
 test("the production claim is never granted again after an unproven send", (t) => {
-    const { reviews, reopen } = setup(t);
+    const { h, reviews, reopen } = setup(t);
     const dispatch = reviews.decide(reviews.recordReview(draft).record, confirm).delivery!;
-    assert.equal(reviews.claimDelivery(dispatch, current, "original-writer").started, true);
+    const peer = openStore({ path: h.path });
+    try {
+        assert.equal(reviews.claimDelivery(dispatch, current, "original-writer").started, true);
+        assert.equal(peer.supervisorReviews().claimDelivery(dispatch, current, "live-peer").started, false);
+    } finally { peer.close(); }
 
     const restarted = reopen();
     assert.equal(restarted.claimDelivery(dispatch, current, "replacement-writer").started, false);

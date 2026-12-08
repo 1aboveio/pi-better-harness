@@ -7,8 +7,24 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { executionOwnerAbsent } from "../src/runtime/shared-background.ts";
+// @ts-expect-error Generated admission identity implementation.
+import { readAdmissionStartToken, readProcessStartTokenFresh } from "../src/runtime/domain/background-service/process-identity.domain.mjs";
 
-test("two Pi processes share one Background launch and verifiable terminal result", {
+test("shared ownership distinguishes a replaced PID from a live or ambiguous identity", {
+  skip: !["darwin", "linux"].includes(process.platform),
+}, () => {
+  const start = readAdmissionStartToken(process.pid);
+  assert.ok(start);
+  const current = { pid: process.pid, instance: "fixture", start };
+  assert.equal(executionOwnerAbsent(current), false);
+  assert.equal(executionOwnerAbsent({ ...current, start: "different-start-token" }), true);
+  assert.equal(executionOwnerAbsent({ ...current, start: "" }), false);
+  assert.equal(executionOwnerAbsent(undefined), false);
+});
+
+const faults = [undefined, "before-admission", "accepted", "during-execution", "before-result-commit", "after-stop-file"] as const;
+for (const fault of faults) test(fault ? `shared Background survives Pi exit at ${fault}` : "two Pi processes share one Background launch and verifiable terminal result", {
   skip: !["darwin", "linux"].includes(process.platform), timeout: 35000,
 }, async t => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "pi-shared-background-")));
@@ -17,7 +33,7 @@ test("two Pi processes share one Background launch and verifiable terminal resul
   const cli = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "cli.js");
   const extension = fileURLToPath(new URL("./support/shared-embedded-fixture.ts", import.meta.url));
   const participants = ["first", "second"];
-  const processes: { child: ChildProcess; exited: Promise<unknown> }[] = [];
+  const processes: { child: ChildProcess; exited: Promise<string | null> }[] = [];
   const pathFor = (name: string, stage: string) => join(directory, `${name}.${stage}.json`);
   const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
   const signal = (stage: string) => writeFileSync(join(directory, stage), "", { flag: "wx" });
@@ -37,9 +53,14 @@ test("two Pi processes share one Background launch and verifiable terminal resul
         const child = spawn(process.execPath, [cli, "--mode", "rpc", "--no-session", "--no-extensions", "-e", extension], {
           cwd: workspace, stdio: ["pipe", log, log], env: { PATH: process.env.PATH, HOME: directory,
             TMPDIR: directory, TMP: directory, TEMP: directory, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1",
-            SHARED_BACKGROUND_FIXTURE: directory, SHARED_BACKGROUND_PARTICIPANT: name },
+            SHARED_BACKGROUND_FIXTURE: directory, SHARED_BACKGROUND_PARTICIPANT: name,
+            ...(!fault ? { SHARED_BACKGROUND_CALLBACKS: "1" } : {}),
+            ...(fault ? { SHARED_BACKGROUND_RACE: `race-${name}` } : {}),
+            ...(fault && name === "first" ? { SHARED_BACKGROUND_FAULT: fault } : {}),
+            ...(fault === "after-stop-file" && name === "second" ? { SHARED_BACKGROUND_RECOVER_STOP: "1" } : {}),
+          },
         });
-        processes.push({ child, exited: new Promise((resolve, reject) => { child.once("exit", resolve); child.once("error", reject); }) });
+        processes.push({ child, exited: new Promise((resolve, reject) => { child.once("exit", (_code, signal) => resolve(signal)); child.once("error", reject); }) });
       } finally { closeSync(log); }
     }
     await until("both Pi hosts", () => participants.every(name => existsSync(pathFor(name, "ready"))));
@@ -47,6 +68,70 @@ test("two Pi processes share one Background launch and verifiable terminal resul
     hosts.forEach((host, index) => assert.equal(host.pid, processes[index]!.child.pid));
     assert.ok(hosts.every(host => host.pid === host.hostPid && host.root === hosts[0].root));
     assert.notEqual(hosts[0].instance, hosts[1].instance);
+    if (fault) {
+      signal("race-first");
+      if (["during-execution", "before-result-commit", "after-stop-file"].includes(fault)) {
+        await until("original worker command", () => existsSync(join(directory, "executions")) && existsSync(pathFor("first", "admission")));
+      }
+      if (fault === "during-execution") assert.equal(processes[0]!.child.kill("SIGKILL"), true);
+      else {
+        if (fault === "before-result-commit") signal("finish");
+        if (fault === "after-stop-file") signal("stop");
+        await until("fault marker", () => existsSync(pathFor("first", "fault")));
+        assert.equal(read(pathFor("first", "fault")), fault);
+      }
+      assert.equal(await processes[0]!.exited, "SIGKILL");
+      const database = new DatabaseSync(join(hosts[0].root, "operation-coordinator.sqlite"), { readOnly: true });
+      try {
+        const requestQuery = database.prepare("SELECT value FROM coordinator_state WHERE key GLOB 'background-request-v1:*'");
+        const operationQuery = database.prepare("SELECT operation_id, terminal_revision, terminal_outcome FROM operations");
+        const earlier = requestQuery.get();
+        const startOperation = operationQuery.get();
+        if (fault === "before-admission") assert.equal(earlier, undefined);
+        if (fault === "accepted") {
+          const accepted = JSON.parse(String(earlier?.value));
+          assert.equal(accepted.state, "accepted");
+          assert.equal(accepted.writerFence.pid, hosts[0].pid);
+          assert.equal(startOperation, undefined);
+        }
+        if (fault === "before-result-commit") assert.equal(startOperation?.terminal_revision, 0);
+        if (fault === "after-stop-file") {
+          const beforeStop = database.prepare("SELECT result_json FROM task_cancellation_requests").get();
+          assert.equal(beforeStop?.result_json, null);
+        }
+        signal("race-second");
+        await until("replacement admission", () => existsSync(pathFor("second", "admission")));
+        const { result } = read(pathFor("second", "admission"));
+        if (!existsSync(join(directory, "finish")) && fault !== "after-stop-file") signal("finish");
+        signal("inspect");
+        await until("replacement result", () => existsSync(pathFor("second", "result")));
+        const recovered = read(pathFor("second", "result"));
+        assert.deepEqual(recovered.expected, result);
+        assert.equal(requestQuery.all().length, 1);
+        if (fault === "accepted") {
+          assert.equal(result.details.status, "not_launched");
+          assert.equal(existsSync(join(directory, "executions")), false);
+          assert.equal(operationQuery.get(), undefined);
+        } else {
+          if (startOperation) assert.equal(result.details.operationId, startOperation.operation_id);
+          const outcome = fault === "after-stop-file" ? "cancelled" : "succeeded";
+          await until("reconciled terminal revision", () => operationQuery.get()?.terminal_revision === 1);
+          assert.equal(operationQuery.get()?.terminal_outcome, outcome);
+          assert.equal(recovered.terminal.status, outcome);
+          assert.equal(readFileSync(join(directory, "executions"), "utf8").trim().split("\n").length, 1);
+          if (fault === "after-stop-file") {
+            assert.match(JSON.stringify(recovered.stop), /cancelled/i);
+            const [stop] = database.prepare("SELECT result_json FROM task_cancellation_requests").all();
+            assert.deepEqual(JSON.parse(String(stop?.result_json)), { status: "cancelled", terminal: true });
+          }
+        }
+        t.diagnostic(JSON.stringify({ fault, previousPid: hosts[0].pid, replacementPid: hosts[1].pid, operation: operationQuery.get(), receipt: result.details?.status ?? result.details?.operationId }));
+      } finally { database.close(); }
+      signal("exit");
+      await until("replacement runtime to close", () => existsSync(pathFor("second", "closed")));
+      passed = true;
+      return;
+    }
     signal("race");
     await until("both admissions and the command", () => participants.every(name => existsSync(pathFor(name, "admission"))) && existsSync(join(directory, "executions")));
     const admissions = participants.map(name => read(pathFor(name, "admission")));
@@ -66,7 +151,7 @@ test("two Pi processes share one Background launch and verifiable terminal resul
       const claim = read(join(task, "claim.json"));
       assert.equal(claim.token, token);
       assert.ok(claim.pidStartTime);
-      process.kill(claim.pid, 0);
+      assert.equal(readProcessStartTokenFresh(claim.pid), claim.pidStartTime);
       assert.equal(readFileSync(join(directory, "executions"), "utf8").trim().split("\n").length, 1);
       signal("finish");
       signal("inspect");
@@ -83,6 +168,14 @@ test("two Pi processes share one Background launch and verifiable terminal resul
       assert.equal(operation?.terminal_revision, 1);
       assert.equal(operation?.terminal_outcome, "succeeded");
       assert.equal(readFileSync(join(directory, "executions"), "utf8").trim().split("\n").length, 1);
+      signal("notify");
+      await until("terminal notification claims", () => participants.every(name => existsSync(pathFor(name, "notification"))));
+      const notifications = participants.map(name => read(pathFor(name, "notification")));
+      const claimed = notifications.flatMap(item => item.delivery.deliveries);
+      assert.equal(claimed.length, 1);
+      assert.equal(claimed[0].receiptId, `background-terminal:${operationId}`);
+      assert.equal(notifications.filter(item => item.ack?.receipted === true).length, 1);
+      assert.ok(notifications.every(item => item.foreign.deliveries.length === 0 && item.repeated.deliveries.length === 0));
       t.diagnostic(JSON.stringify({ hosts, admissionsMs: admissions.map(item => item.ms), operationId, taskId: id, worker: claim.pid,
         command: Number(readFileSync(join(directory, "executions"), "utf8")), readMetrics: results.map(({ queryCount, sqlite, indexConnections, mutations }) => ({ queryCount, sqlite, indexConnections, mutations })) }));
     } finally { database.close(); }

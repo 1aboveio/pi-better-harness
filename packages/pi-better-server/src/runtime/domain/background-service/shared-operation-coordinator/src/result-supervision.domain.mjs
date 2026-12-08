@@ -124,6 +124,8 @@ export function recoverResultSupervision(ctx, input) {
 }
 export function publishSupervisedResult(ctx, input) {
     return ctx.transaction(() => {
+        if (input.recovery)
+            recoverResultSupervision(ctx, input.recovery);
         const grant = resultSupervision(ctx, input.operationId);
         const operation = getOperation(ctx, input.operationId);
         if (!grant || grant.epoch !== input.epoch || operation?.supervision?.hostId !== grant.hostId

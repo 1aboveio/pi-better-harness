@@ -53,14 +53,16 @@ export class RuntimeResultSupervision {
   private readonly root: string;
   private deliveryDriftAdvice?: DeliveryDriftAdvice;
   private readonly shared?: SharedBackground;
+  private readonly sharedJournal?: any;
   constructor(root: string, epoch: string, verificationMs = 30_000, shared?: SharedBackground) {
     this.root = root;
     this.shared = shared;
     this.verificationMs = verificationMs;
     this.epoch = epoch;
     this.hostId = `server:${epoch}`;
-    const lease = acquireMutationStore(root);
+    const lease = acquireMutationStore(root, shared && true);
     this.store = lease.store;
+    this.sharedJournal = shared && this.store.backgroundRequests();
     this.budget = lease.budget;
     this.releaseStore = lease.release;
     this.watcher = watch(root, (_event, file) => {
@@ -149,6 +151,7 @@ export class RuntimeResultSupervision {
         this.observationReason = String(error);
       }
       const now = Date.now();
+      const absentOwners = new Map<string, boolean>();
       for (const [id, entry] of this.active) if (entry.due <= now) this.dirty.add(id);
       for (const id of [...this.dirty].slice(0, ENTITY_BUDGET)) {
         this.dirty.delete(id);
@@ -187,10 +190,13 @@ export class RuntimeResultSupervision {
           continue;
         }
         if (this.shared && grant.epoch !== this.epoch) {
-          const owner = this.store.backgroundRequests().executionOwner(operation.operationId);
+          const owner = this.sharedJournal.executionOwner(operation.operationId);
           // The admitting host remains the execution owner. A peer only needs
           // publication authority once the exact runner has finished.
-          if (!owner || grant.epoch === owner.instance && !executionOwnerAbsent(owner)) continue;
+          if (!owner || grant.epoch !== owner.instance) continue;
+          const absent = absentOwners.get(owner.instance) ?? executionOwnerAbsent(owner);
+          absentOwners.set(owner.instance, absent);
+          if (!absent) continue;
         }
         this.metrics.inspections++;
         const inspection = createLocalSupervisor({ directory: grant.directory }).inspect(operation.taskId);
@@ -203,12 +209,8 @@ export class RuntimeResultSupervision {
           continue;
         }
         if (inspection.terminal) {
-          if (this.shared && grant.epoch !== this.epoch) {
-            const expectedEpoch = grant.epoch;
-            grant = { ...grant, hostId: this.hostId, epoch: this.epoch };
-            this.store.recoverResultSupervision({ ...grant, expectedEpoch });
-            entry.grant = grant;
-          }
+          const recovery = this.shared && grant.epoch !== this.epoch
+            ? { ...grant, hostId: this.hostId, epoch: this.epoch, expectedEpoch: grant.epoch } : undefined;
           const deliveryWatch = grant.capability.captured.deliveryWatch;
           if (deliveryWatch) {
             try {
@@ -221,8 +223,9 @@ export class RuntimeResultSupervision {
             }
             catch (error) { this.observationReason = `Delivery drift evidence unavailable: ${String(error)}`; }
           }
+          this.shared?.onStage?.('before-result-commit');
           this.store.publishSupervisedResult({ operationId: operation.operationId,
-            epoch: this.epoch, publication: supervisorTerminalPublication(operation, inspection) });
+            epoch: this.epoch, recovery, publication: supervisorTerminalPublication(operation, inspection) });
           this.metrics.publications++; this.forget(id);
         } else {
           entry.failure = undefined;

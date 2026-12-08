@@ -151,8 +151,10 @@ export function recoverResultSupervision(ctx: StoreContext, input: ResultSupervi
 
 export function publishSupervisedResult(ctx: StoreContext, input: {
     operationId: string; epoch: string; publication: RecordTerminalOutcomeInput;
+    recovery?: ResultSupervision & { expectedEpoch: string };
 }) {
     return ctx.transaction(() => {
+        if (input.recovery) recoverResultSupervision(ctx, input.recovery);
         const grant = resultSupervision(ctx, input.operationId);
         const operation = getOperation(ctx, input.operationId);
         if (!grant || grant.epoch !== input.epoch || operation?.supervision?.hostId !== grant.hostId

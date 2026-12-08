@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { threadId } from "node:worker_threads";
+import { setTimeout as delay } from "node:timers/promises";
 import { createBackgroundTools } from "./background-tools.ts";
 import { RuntimeCancellation } from "./cancellation.ts";
 import { createLocalWorkClient } from "./local-client.ts";
@@ -12,7 +13,7 @@ import { WorkQueryExecutor } from "./query-executor.ts";
 import { RuntimeResultSupervision } from "./result-supervision.ts";
 import { runtimeTemporaryNames } from "./root.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
-import { openSharedBackground, type SharedBackground } from "./shared-background.ts";
+import { openSharedBackground, type SharedBackground, type SharedBackgroundStage } from "./shared-background.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -38,17 +39,35 @@ export function startEmbeddedProbe(agentDirectory: string, log = (_message: stri
 }
 
 /** Opt-in shared local Background execution for cooperating process-local hosts. */
-export function startSharedEmbeddedBackground(agentDirectory: string, log = (_message: string) => {}) {
+export async function startSharedEmbeddedBackground(agentDirectory: string, log = (_message: string) => {}, onStage?: (stage: SharedBackgroundStage) => void) {
   const agentDir = realpathSync(getAgentDir());
   if (agentDirectory !== agentDir) throw new Error("Shared Embedded Background requires the actual Pi agent directory");
   const instance = randomUUID();
-  const shared = openSharedBackground(agentDir, instance);
-  shared.verify();
-  return startEmbedded(shared.root, instance, log, shared);
+  const shared = openSharedBackground(agentDir, instance, onStage);
+  const deadline = performance.now() + 1000;
+  for (;;) {
+    shared.verify();
+    let lease: ReturnType<typeof acquireMutationStore>;
+    try { lease = acquireMutationStore(shared.root, true); }
+    catch (error) {
+      const busy = (error as NodeJS.ErrnoException).code === "store-busy" || /database is locked/.test(String(error));
+      if (!busy || performance.now() >= deadline) throw error;
+      await delay(20);
+      continue;
+    }
+    try { shared.activate(); }
+    catch (error) { lease.release(); throw error; }
+    return startEmbedded(shared.root, instance, log, shared, lease);
+  }
 }
 
-function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground) {
-  const lease = acquireMutationStore(root);
+function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground,
+  lease = acquireMutationStore(root)) {
+  const ports: Map<string, unknown> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
+  if (ports.has(root)) {
+    lease.release();
+    throw new Error("An Embedded host already owns this namespace in this Pi process");
+  }
   let work: WorkQueryExecutor;
   try { work = new WorkQueryExecutor(root, instance, { logWatchdog: log, budgetBuffer: lease.budget.buffer,
     modelOptions: shared && { supervisorDirectory: shared.supervisorDirectory, baseDir: join(root, "subagents"), durableDir: join(root, "durable") } }); }
@@ -67,9 +86,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     try { supervision = new RuntimeResultSupervision(root, instance, undefined, shared); }
     catch (error) { void work.close().finally(lease.release); throw error; }
   }
-  const ports: Map<string, unknown> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
   ports.set(root, resultPort);
-  const client = createLocalWorkClient(work, root, { capabilities: shared ? capabilities.filter(value => value !== "runtime-cancellation-v1").concat("runtime-shared-background-v1") : capabilities, dispatch(command) {
+  const client = createLocalWorkClient(work, root, { capabilities: shared ? capabilities.concat("runtime-shared-background-v1") : capabilities, dispatch(command) {
     const type = String(command.type);
     if (reads.has(type)) return;
     const request = Promise.resolve().then(async () => {
@@ -85,11 +103,10 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         return resultPort.status();
       }
       if (cancellationCommands.has(type)) {
-        if (shared) throw new Error("Shared Background cancellation is unavailable");
         const release = lease.budget.enter("control");
         if (!release) throw new Error("runtime-overloaded: control source capacity");
         try {
-          cancellation ??= new RuntimeCancellation(root, instance);
+          cancellation ??= new RuntimeCancellation(root, instance, stage => { if (stage === "after-stop-file") shared?.onStage?.(stage); }, shared);
           return await cancellation.handle(command, undefined, release);
         } finally { release(); }
       }
