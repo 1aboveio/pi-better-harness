@@ -4,6 +4,7 @@
  * logs every request's message roles so tests can see exactly what each LLM
  * call was given. The session around it is a real Pi AgentSession.
  */
+import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
@@ -82,7 +83,7 @@ export default function (pi: ExtensionAPI) {
         stopReason = "toolUse";
       } else if (process.env.PI_FAKE_BACKGROUND_TOOLS === "1" && last?.role === "user" && text.startsWith("background fixture ")) {
         const { name, params } = JSON.parse(text.slice("background fixture ".length));
-        content = [{ type: "toolCall", id: `call-${messages.length}`, name, arguments: params }];
+        content = [{ type: "toolCall", id: `call-${randomUUID()}`, name, arguments: params }];
         stopReason = "toolUse";
       } else if (last?.role === "toolResult") {
         content = [{ type: "text", text: `tool-done:${text}` }];
