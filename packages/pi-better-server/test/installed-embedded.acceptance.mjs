@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { findPackageJSON } from "node:module";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, win32 } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -40,6 +40,14 @@ const workerParams = { model: "test/model", clean: true, tools: "read", skills: 
 const report = { stage: "startup", pi: artifacts.piVersion, node: process.version };
 const saveReport = () => writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
 
+function sdkPathIdentity(path) {
+  // Native realpath verifies the file. Compare one Windows namespace spelling
+  // because an already extended input can retain its prefix on resolution.
+  return process.platform === "win32"
+    ? win32.toNamespacedPath(realpathSync.native(path))
+    : realpathSync(path);
+}
+
 function installedPiSdk(launcher) {
   const packageName = "@earendil-works/pi-coding-agent";
   const cli = realpathSync(launcher);
@@ -49,7 +57,8 @@ function installedPiSdk(launcher) {
   const packageRoot = dirname(manifest);
   assert.equal(name, packageName);
   assert.equal(version, artifacts.piVersion);
-  assert.equal(realpathSync(join(packageRoot, typeof bin === "string" ? bin : bin.pi)), cli);
+  const declaredCli = join(packageRoot, typeof bin === "string" ? bin : bin.pi);
+  assert.equal(sdkPathIdentity(declaredCli), sdkPathIdentity(cli), "Launcher must match the installed Pi manifest bin");
   // The bundled CLI can live one level deeper than the public SDK and its worker entry.
   const rootExport = exports["."];
   const importTarget = typeof rootExport === "string" ? rootExport : rootExport.import;
@@ -410,7 +419,7 @@ try {
   const verifiedWorker = id => {
     const worker = attempt(id);
     assert.equal(worker.bootstrapped, true, `Worker ${id} did not complete admission`);
-    assert.equal(worker.sdkMain, sdk.workerEntry, `Worker ${id} must use the foreground SDK`);
+    assert.equal(sdkPathIdentity(worker.sdkMain), sdkPathIdentity(sdk.workerEntry), `Worker ${id} must use the foreground SDK`);
     return worker;
   };
   const notification = id => inspection.prepare("SELECT claimed,entry FROM shared_subagent_notifications_v1 WHERE id=?").get(id);
