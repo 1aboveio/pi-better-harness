@@ -22,7 +22,7 @@ export function verifyManagedFallbackState() {
     return verifyFallbackState(getAgentDir(), new URL("./runtime-client/src/runtime/", import.meta.url));
 }
 /** The fixed Pi host issues execution grants. Catalog registration grants no execution. */
-export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, expected, embedded) {
+export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, expected, embedded, ordinary = false) {
     signal?.throwIfAborted();
     ctx = captureLaunchContext(ctx);
     mkdirSync(getAgentDir(), { recursive: true });
@@ -62,7 +62,7 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, ex
     try {
         signal?.throwIfAborted();
         const hello = await client.ready;
-        if (embedded && !hello.capabilities?.includes("runtime-shared-subagent-v1"))
+        if (embedded && !hello.capabilities?.includes(ordinary ? "runtime-shared-subagent-tools-v1" : "runtime-shared-subagent-v1"))
             throw new Error("Shared Subagent authority is unavailable");
         if (!embedded)
             verifyRuntimeOwner(expected, serverDir, hello.instanceId, hello.build?.contentId);
@@ -78,7 +78,7 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, ex
             owner, pid: process.pid, start: processStartToken(process.pid), projectTrusted: ctx.isProjectTrusted(),
             background: { available: !embedded && (getWorkerOperationService(pi)?.assignmentContinuation === 1 || nativeBackgroundCapability(pi)), tools: [...resolveProductionSchemas(pi, DEFAULT_WORKER_BRIDGE_TOOLS).schemas.keys()] },
             activeProviders: activeChildProviders(pi), permissions: currentSandboxPermissions(pi) ?? {}, settings, model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
-            catalogAuthority, key, tool, params, ...(embedded && { branchIds: branch.map(entry => entry.id) }) };
+            catalogAuthority, key, tool, params, ...(embedded && { branchIds: branch.map(entry => entry.id), ...(ordinary && { ordinary }) }) };
         const staging = `${path}.tmp`;
         writeFileSync(staging, JSON.stringify(payload), { flag: "wx", mode: 0o600 });
         renameSync(staging, path);

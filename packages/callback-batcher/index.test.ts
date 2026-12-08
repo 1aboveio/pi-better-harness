@@ -1530,6 +1530,30 @@ test("a failed sendMessage receipts nobody and retries the same represented plus
   }
 });
 
+test("a claimed durable completion is never included in a retry after an uncertain handoff", async () => {
+  const batches: unknown[] = [];
+  let claimed = false;
+  const batcher = createCallbackBatcher({ sendMessage(message) {
+    const { details } = message;
+    const receiptIds = details && typeof details === "object" && "completionEventIds" in details
+      ? details.completionEventIds : undefined;
+    batches.push(Array.isArray(receiptIds) ? [...receiptIds] : receiptIds);
+    if (batches.length === 1) throw new Error("transcript outcome unknown");
+  } }, { windowMs: 10_000, retryMs: 10_000 });
+  try {
+    batcher.enqueue(event("sa_claimed", { receiptId: "claimed", claimDelivery: () => {
+      if (claimed) return false;
+      claimed = true;
+      return true;
+    } }));
+    batcher.enqueue(event("sa_ordinary", { receiptId: "ordinary" }));
+    assert.equal(await batcher.flush(), false);
+    assert.equal(await batcher.flush(), true);
+    assert.deepEqual(batches, [["claimed", "ordinary"], ["ordinary"]]);
+    assert.equal(batcher.pendingCount(), 0);
+  } finally { batcher.cancel(); }
+});
+
 test("origin isolation, callback:false, and pending overflow do not receipt omitted rows", async () => {
   const { host, messages } = recordingHost();
   const delivered: string[] = [];
