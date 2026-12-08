@@ -2,7 +2,7 @@ import { processMatchesStart } from "../daemon-owner.ts";
 import { createRequire } from "node:module";
 import { realpath } from "node:fs/promises";
 import { readFileSync, realpathSync, statSync, mkdirSync, watch, type FSWatcher } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 // @ts-expect-error Generated canonical passive runner observation.
 import { snapshot } from "./domain/background/snapshot.mjs";
@@ -70,7 +70,6 @@ export class BackgroundObservation {
   private changed: () => void;
   private rowSignatures = new Map<string, string>();
   private nextScopeVersion = 0;
-  private root: string;
   private directory: string;
   private enabled = false;
   private allRequested = false;
@@ -196,12 +195,16 @@ export class BackgroundObservation {
     if (grant.launchToken !== op.launch_token || typeof grant.directory !== "string") throw new Error("Captured runner execution identity differs");
     return grant.directory;
   }
-  constructor(root: string, directory = join(tmpdir(), process.env.VITEST_POOL_ID ? `pi-better-background-tasks-vitest-${process.env.VITEST_POOL_ID}` : "pi-better-background-tasks", "supervisor"), indexDb?: any, changed = () => {}, readConnection?: (refresh?: boolean) => any, options: { defer?: boolean } = {}) {
+  private readonly coordinatorPath: string;
+  private readonly inboxPath: string;
+  constructor(root: string, directory = join(tmpdir(), process.env.VITEST_POOL_ID ? `pi-better-background-tasks-vitest-${process.env.VITEST_POOL_ID}` : "pi-better-background-tasks", "supervisor"), indexDb?: any, changed = () => {}, readConnection?: (refresh?: boolean) => any, options: { defer?: boolean; coordinatorPath?: string; inboxPath?: string } = {}) {
     this.readConnection = readConnection;
     this.changed = changed;
-    this.root = root; this.directory = directory;
+    this.directory = directory;
+    this.coordinatorPath = options.coordinatorPath ?? join(root, "operation-coordinator.sqlite");
+    this.inboxPath = options.inboxPath ?? join(root, "runtime-read-repair", "background.sqlite");
     this.indexDb = indexDb;
-    mkdirSync(join(root, "runtime-read-repair"), { recursive: true });
+    if (this.inboxPath !== ":memory:") mkdirSync(dirname(this.inboxPath), { recursive: true });
     // Create the owner's in-memory history tables once, never per acquisition attempt.
     if (indexDb) this.history = new BackgroundHistory(indexDb, directory, () => {
       if (!this.ready) throw new Error("Background inbox coverage is unverified");
@@ -216,8 +219,8 @@ export class BackgroundObservation {
     if (this.indexDb?.isTransaction) throw new Error("Background initialization requires an unpinned owner");
     if (this.inbox) throw new Error("Background inbox cleanup is incomplete");
     const inbox = this.indexDb
-      ? new AssignmentInbox(join(this.root, "runtime-read-repair", "background.sqlite"), this.indexDb, { entityPrefix: "background:" })
-      : new AssignmentInbox(join(this.root, "runtime-read-repair", "background.sqlite"), { entityPrefix: "background:" });
+      ? new AssignmentInbox(this.inboxPath, this.indexDb, { entityPrefix: "background:" })
+      : new AssignmentInbox(this.inboxPath, { entityPrefix: "background:" });
     try {
       inbox.db.exec(`CREATE TABLE IF NOT EXISTS ${inbox.prefix}background_file_repair(singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT, after_id TEXT, complete INTEGER)`);
       const repair = inbox.db.prepare(`SELECT * FROM ${inbox.prefix}background_file_repair WHERE singleton=1`).get();
@@ -250,7 +253,7 @@ export class BackgroundObservation {
       dirtyOperations: new Set(this.dirtyOperations), changedOperations: new Map(this.changedOperations) };
     try {
       const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
-      const path = join(this.root, "operation-coordinator.sqlite");
+      const path = this.coordinatorPath;
       let identity;
       try { const info = statSync(path, { bigint: true }); identity = `${info.dev}:${info.ino}`; }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }

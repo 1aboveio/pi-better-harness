@@ -27,7 +27,7 @@ export { getObservedWaitHost, registerObservedWaitClient } from "./observed-wait
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, watch, type FSWatcher } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -929,8 +929,9 @@ export class ObservedWaitHost {
         } catch { /* Existing authority remains unchanged; the bounded feed repair retries. */ }
       });
     };
+    const database = basename(this.storePath);
     this.changeWatcher = watch(dirname(this.storePath), (_event, file) => {
-      if (!file || String(file).startsWith("operation-coordinator.sqlite")) schedule();
+      if (!file || String(file).startsWith(database)) schedule();
     });
     this.changeWatcher.on("error", () => { this.changeWatcher?.close(); this.changeWatcher = undefined; });
     const repair = () => {

@@ -2,19 +2,21 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { createWorkBudget } from "./work-budget.ts";
 // @ts-expect-error Generated canonical coordinator.
-import { COORDINATION_PROTOCOL, OPERATION_RECORD_VERSION, OPERATION_REVISIONS, openStore } from "./domain/coordinator/index.mjs";
+import { COORDINATION_PROTOCOL, OPERATION_RECORD_VERSION, OPERATION_REVISIONS, SHARED_BACKGROUND_DATABASE, openStore } from "./domain/coordinator/index.mjs";
 
 // Query workers own their read connection. All main-thread mutation services
 // share this connection, keeping mutations within the root's two-connection budget.
-const stores = new Map<string, { store: any; leases: number; budget: ReturnType<typeof createWorkBudget> }>();
+const stores = new Map<string, { store: any; leases: number; budget: ReturnType<typeof createWorkBudget>; sharedBackground?: true }>();
 
-export function acquireMutationStore(root: string): { store: any; budget: ReturnType<typeof createWorkBudget>; release(): void } {
+export function acquireMutationStore(root: string, sharedBackground?: true): { store: any; budget: ReturnType<typeof createWorkBudget>; release(): void } {
   const key = realpathSync(root);
   let entry = stores.get(key);
+  if (entry && entry.sharedBackground !== sharedBackground) throw new Error("coordination-compatibility: mutation store layout mismatch");
   if (!entry) {
-    entry = { store: openStore({ path: join(key, "operation-coordinator.sqlite"), coordination: { requires: {
+    const database = sharedBackground ? SHARED_BACKGROUND_DATABASE : "operation-coordinator.sqlite";
+    entry = { store: openStore({ path: join(key, database), sharedBackground, busyTimeoutMs: sharedBackground ? 250 : undefined, coordination: { requires: {
       protocol: COORDINATION_PROTOCOL, operationRecordVersion: OPERATION_RECORD_VERSION, capabilities: [OPERATION_REVISIONS],
-    } } }), leases: 0, budget: createWorkBudget() };
+    } } }), leases: 0, budget: createWorkBudget(), sharedBackground };
     stores.set(key, entry);
   }
   entry.leases++;

@@ -27,7 +27,7 @@ export { getObservedWaitHost, registerObservedWaitClient } from "./observed-wait
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, watch } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { describeSupervisedProgress, supervisedProgress } from "./supervised-progress.domain.mjs";
 import { formatProgressDuration } from "./stall.domain.mjs";
 import { validateCondition } from "./conditions.domain.mjs";
@@ -398,8 +398,9 @@ export class ObservedWaitHost {
                 catch { /* Existing authority remains unchanged; the bounded feed repair retries. */ }
             });
         };
+        const database = basename(this.storePath);
         this.changeWatcher = watch(dirname(this.storePath), (_event, file) => {
-            if (!file || String(file).startsWith("operation-coordinator.sqlite"))
+            if (!file || String(file).startsWith(database))
                 schedule();
         });
         this.changeWatcher.on("error", () => { this.changeWatcher?.close(); this.changeWatcher = undefined; });

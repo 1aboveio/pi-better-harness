@@ -1,0 +1,232 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { executionOwnerAbsent } from "../src/runtime/shared-background.ts";
+import { openStore, SHARED_BACKGROUND_DATABASE } from "../../operation-coordinator/index.ts";
+// @ts-expect-error Generated admission identity implementation.
+import { readAdmissionStartToken, readProcessStartTokenFresh } from "../src/runtime/domain/background-service/process-identity.domain.mjs";
+
+test("shared ownership distinguishes a replaced PID from a live or ambiguous identity", {
+  skip: !["darwin", "linux"].includes(process.platform),
+}, () => {
+  const start = readAdmissionStartToken(process.pid);
+  assert.ok(start);
+  const current = { pid: process.pid, instance: "fixture", start };
+  assert.equal(executionOwnerAbsent(current), false);
+  assert.equal(executionOwnerAbsent({ ...current, start: "different-start-token" }), true);
+  assert.equal(executionOwnerAbsent({ ...current, start: "" }), false);
+  assert.equal(executionOwnerAbsent(undefined), false);
+});
+
+const faults = [undefined, "before-admission", "accepted", "during-execution", "before-result-commit", "after-stop-file"] as const;
+for (const fault of faults) test(fault ? `shared Background survives Pi exit at ${fault}` : "two Pi processes share one Background launch and verifiable terminal result", {
+  skip: !["darwin", "linux"].includes(process.platform), timeout: 35000,
+}, async t => {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "pi-shared-background-")));
+  const agent = join(directory, "agent"), workspace = join(directory, "workspace");
+  for (const path of [agent, workspace]) mkdirSync(path, { mode: 0o700 });
+  if (!fault) writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: {
+    enabled: true, scenarios: ["delivery-drift"], scope: "all",
+  } } }), { mode: 0o600 });
+  const cli = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "cli.js");
+  const extension = fileURLToPath(new URL("./support/shared-embedded-fixture.ts", import.meta.url));
+  const participants = ["first", "second"];
+  const processes: { child: ChildProcess; exited: Promise<string | null> }[] = [];
+  const pathFor = (name: string, stage: string) => join(directory, `${name}.${stage}.json`);
+  const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+  const signal = (stage: string) => writeFileSync(join(directory, stage), "", { flag: "wx" });
+  const until = async (label: string, check: () => boolean) => {
+    const deadline = Date.now() + 12000;
+    while (!check()) {
+      for (const name of participants) if (existsSync(pathFor(name, "failure"))) {
+        const failure = read(pathFor(name, "failure"));
+        const log = readFileSync(join(directory, `${name}.log`), "utf8").slice(-4096);
+        throw new Error(`${name} while waiting for ${label}: ${JSON.stringify(failure)}\n${log}`);
+      }
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label} in ${directory}`);
+      await delay(20);
+    }
+  };
+  let passed = false;
+  try {
+    for (const name of participants) {
+      const log = openSync(join(directory, `${name}.log`), "w", 0o600);
+      try {
+        const child = spawn(process.execPath, [cli, "--mode", "rpc", "--no-session", "--no-extensions", "-e", extension], {
+          cwd: workspace, stdio: ["pipe", log, log], env: { PATH: process.env.PATH, HOME: directory,
+            TMPDIR: directory, TMP: directory, TEMP: directory, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1",
+            SHARED_BACKGROUND_FIXTURE: directory, SHARED_BACKGROUND_PARTICIPANT: name,
+            ...(!fault ? { SHARED_BACKGROUND_CALLBACKS: "1" } : {}),
+            ...(fault ? { SHARED_BACKGROUND_RACE: `race-${name}` } : {}),
+            ...(fault && name === "first" ? { SHARED_BACKGROUND_FAULT: fault } : {}),
+            ...(fault === "after-stop-file" && name === "second" ? { SHARED_BACKGROUND_RECOVER_STOP: "1" } : {}),
+          },
+        });
+        processes.push({ child, exited: new Promise((resolve, reject) => { child.once("exit", (_code, signal) => resolve(signal)); child.once("error", reject); }) });
+      } finally { closeSync(log); }
+    }
+    await until("both Pi hosts", () => participants.every(name => existsSync(pathFor(name, "ready"))));
+    const hosts = participants.map(name => read(pathFor(name, "ready")));
+    hosts.forEach((host, index) => assert.equal(host.pid, processes[index]!.child.pid));
+    assert.ok(hosts.every(host => host.pid === host.hostPid && host.root === hosts[0].root));
+    assert.notEqual(hosts[0].instance, hosts[1].instance);
+    if (fault) {
+      signal("race-first");
+      if (["during-execution", "before-result-commit", "after-stop-file"].includes(fault)) {
+        await until("original worker command", () => existsSync(join(directory, "executions")) && existsSync(pathFor("first", "admission")));
+      }
+      if (fault === "during-execution") assert.equal(processes[0]!.child.kill("SIGKILL"), true);
+      else {
+        if (fault === "before-result-commit") signal("finish");
+        if (fault === "after-stop-file") signal("stop");
+        await until("fault marker", () => existsSync(pathFor("first", "fault")));
+        assert.equal(read(pathFor("first", "fault")), fault);
+      }
+      assert.equal(await processes[0]!.exited, "SIGKILL");
+      const database = new DatabaseSync(join(hosts[0].root, SHARED_BACKGROUND_DATABASE), { readOnly: true });
+      try {
+        const requestQuery = database.prepare("SELECT value FROM coordinator_state WHERE key GLOB 'background-request-v1:*'");
+        const operationQuery = database.prepare("SELECT operation_id, terminal_revision, terminal_outcome FROM operations");
+        const earlier = requestQuery.get();
+        const startOperation = operationQuery.get();
+        if (fault === "before-admission") assert.equal(earlier, undefined);
+        if (fault === "accepted") {
+          const accepted = JSON.parse(String(earlier?.value));
+          assert.equal(accepted.state, "accepted");
+          assert.equal(accepted.writerFence.pid, hosts[0].pid);
+          assert.equal(startOperation, undefined);
+        }
+        if (fault === "before-result-commit") assert.equal(startOperation?.terminal_revision, 0);
+        if (fault === "after-stop-file") {
+          const beforeStop = database.prepare("SELECT result_json FROM task_cancellation_requests").get();
+          assert.equal(beforeStop?.result_json, null);
+        }
+        signal("race-second");
+        await until("replacement admission", () => existsSync(pathFor("second", "admission")));
+        const { result } = read(pathFor("second", "admission"));
+        if (!existsSync(join(directory, "finish")) && fault !== "after-stop-file") signal("finish");
+        signal("inspect");
+        await until("replacement result", () => existsSync(pathFor("second", "result")));
+        const recovered = read(pathFor("second", "result"));
+        assert.deepEqual(recovered.expected, result);
+        assert.equal(requestQuery.all().length, 1);
+        if (fault === "accepted") {
+          assert.equal(result.details.status, "not_launched");
+          assert.equal(existsSync(join(directory, "executions")), false);
+          assert.equal(operationQuery.get(), undefined);
+        } else {
+          if (startOperation) assert.equal(result.details.operationId, startOperation.operation_id);
+          const outcome = fault === "after-stop-file" ? "cancelled" : "succeeded";
+          await until("reconciled terminal revision", () => operationQuery.get()?.terminal_revision === 1);
+          assert.equal(operationQuery.get()?.terminal_outcome, outcome);
+          assert.equal(recovered.terminal.status, outcome);
+          assert.equal(readFileSync(join(directory, "executions"), "utf8").trim().split("\n").length, 1);
+          if (fault === "after-stop-file") {
+            assert.match(JSON.stringify(recovered.stop), /cancelled/i);
+            const [stop] = database.prepare("SELECT result_json FROM task_cancellation_requests").all();
+            assert.deepEqual(JSON.parse(String(stop?.result_json)), { status: "cancelled", terminal: true });
+          }
+        }
+        t.diagnostic(JSON.stringify({ fault, previousPid: hosts[0].pid, replacementPid: hosts[1].pid, operation: operationQuery.get(), receipt: result.details?.status ?? result.details?.operationId }));
+      } finally { database.close(); }
+      signal("exit");
+      await until("replacement runtime to close", () => existsSync(pathFor("second", "closed")));
+      passed = true;
+      return;
+    }
+    signal("race");
+    await until("both admissions and the command", () => participants.every(name => existsSync(pathFor(name, "admission"))) && existsSync(join(directory, "executions")));
+    const admissions = participants.map(name => read(pathFor(name, "admission")));
+    const expected = admissions.find(({ result }) => result.details?.operationId)?.result;
+    assert.ok(expected, JSON.stringify(admissions));
+    const { id, operationId } = expected.details;
+    const database = new DatabaseSync(join(hosts[0].root, SHARED_BACKGROUND_DATABASE), { readOnly: true });
+    try {
+      const [request] = database.prepare("SELECT value FROM coordinator_state WHERE key GLOB 'background-request-v1:*'").all().map(row => JSON.parse(String(row.value)));
+      assert.equal(database.prepare("SELECT count(*) AS count FROM operations").get()?.count, 1);
+      assert.equal(database.prepare("SELECT count(*) AS count FROM coordinator_state WHERE key GLOB 'background-request-v1:*'").get()?.count, 1);
+      assert.deepEqual(request.result, expected);
+      const { token } = request.operations[0];
+      assert.deepEqual(request.operations, [{ taskId: id, operationId, token }]);
+      assert.ok(hosts.some(host => host.pid === request.writerFence.pid && host.instance === request.writerFence.instance));
+      const task = join(hosts[0].root, "supervisor", "tasks", id);
+      const claim = read(join(task, "claim.json"));
+      assert.equal(claim.token, token);
+      assert.ok(claim.pidStartTime);
+      assert.equal(readProcessStartTokenFresh(claim.pid), claim.pidStartTime);
+      assert.equal(readFileSync(join(directory, "executions"), "utf8").trim().split("\n").length, 1);
+      // A peer can still hold a prior runtime's rebuildable inbox; exact
+      // reads must use this worker's index and the shared coordinator only.
+      const previousRepair = join(hosts[0].root, "runtime-read-repair");
+      mkdirSync(previousRepair, { recursive: true, mode: 0o700 });
+      const inboxLock = new DatabaseSync(join(previousRepair, "background.sqlite"));
+      try {
+        inboxLock.exec("BEGIN EXCLUSIVE");
+        signal("finish");
+        signal("inspect");
+        await until("both terminal views", () => participants.every(name => existsSync(pathFor(name, "result"))));
+      } finally { inboxLock.close(); }
+      const results = participants.map(name => read(pathFor(name, "result")));
+      for (const result of results) {
+        assert.deepEqual(result.expected, expected);
+        assert.equal(result.terminal?.status, "succeeded", JSON.stringify(result));
+        assert.equal(result.mutations.active, 1);
+      }
+      const terminalQuery = database.prepare("SELECT terminal_revision, terminal_outcome FROM operations WHERE operation_id=?");
+      await until("durable terminal revision", () => terminalQuery.get(operationId)?.terminal_revision === 1);
+      const operation = terminalQuery.get(operationId);
+      assert.equal(operation?.terminal_revision, 1);
+      assert.equal(operation?.terminal_outcome, "succeeded");
+      assert.equal(readFileSync(join(directory, "executions"), "utf8").trim().split("\n").length, 1);
+      signal("notify");
+      await until("terminal notification claims", () => participants.every(name => existsSync(pathFor(name, "notification"))));
+      const notifications = participants.map(name => read(pathFor(name, "notification")));
+      const claimed = notifications.flatMap(item => item.delivery.deliveries);
+      assert.equal(claimed.length, 1);
+      assert.equal(claimed[0].receiptId, `background-terminal:${operationId}`);
+      assert.equal(notifications.filter(item => item.ack?.receipted === true).length, 1);
+      assert.ok(notifications.every(item => item.foreign.deliveries.length === 0 && item.repeated.deliveries.length === 0));
+      await until("both Supervisor recipient attachments", () => participants.every(name => existsSync(pathFor(name, "recipient"))));
+      const store = openStore({ path: join(hosts[0].root, SHARED_BACKGROUND_DATABASE), sharedBackground: true });
+      try {
+        const reviews = store.supervisorReviews();
+        const current = { outcomeRevision: "fixture-outcome", evidenceRevision: "fixture-evidence" };
+        const { record: review } = reviews.recordReview({ owner: { kind: "parent-session", workspace, sessionId: "cooperating-session", branchId: "steering-branch" },
+          scenario: "delivery-drift", subject: "fixture/task", outcomeRevision: current.outcomeRevision,
+          evidence: { revision: current.evidenceRevision, capturedAt: Date.now(), summary: "Fixture evidence", links: [] },
+          reason: "Fixture review", originalText: "Inspect the fixture result.", verification: "Read terminal revision 1." });
+        reviews.decide(review, { action: "confirm", expectedReviewRevision: review.revision, expectedEvidenceRevision: current.evidenceRevision, current });
+        signal("steer");
+        await until("both steering responses", () => participants.every(name => existsSync(pathFor(name, "steering"))));
+        assert.equal(participants.filter(name => read(pathFor(name, "steering")).status === "claimed").length, 1);
+        const entry = read(join(directory, "steering-entry.json"));
+        const delivered = reviews.get(review)?.delivery;
+        assert.equal(delivered?.attempts, 1);
+        assert.equal(delivered?.approvedText, entry.text);
+        assert.equal(delivered?.receipt?.entryId, entry.entryId);
+      } finally { store.close(); }
+      t.diagnostic(JSON.stringify({ hosts, admissionsMs: admissions.map(item => item.ms), operationId, taskId: id, worker: claim.pid,
+        command: Number(readFileSync(join(directory, "executions"), "utf8")), readMetrics: results.map(({ queryCount, sqlite, indexConnections, mutations }) => ({ queryCount, sqlite, indexConnections, mutations })) }));
+    } finally { database.close(); }
+    signal("exit");
+    await until("both local runtimes to close", () => participants.every(name => existsSync(pathFor(name, "closed"))));
+    for (const name of participants) assert.equal(existsSync(pathFor(name, "cleanup")), false);
+    passed = true;
+  } finally {
+    if (!existsSync(join(directory, "finish"))) signal("finish");
+    if (!existsSync(join(directory, "exit"))) signal("exit");
+    for (const { child } of processes) {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      child.stdin?.destroy();
+    }
+    await Promise.allSettled(processes.map(process => process.exited));
+    if (passed) rmSync(directory, { recursive: true, force: true });
+    else t.diagnostic(`Retained owned fixture evidence in ${directory}`);
+  }
+});

@@ -4,11 +4,13 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { SupervisorReviewRecord, SupervisorReviewRevision, SupervisorReviews } from "../../../operation-coordinator/src/supervisor-reviews.ts";
 import type { CatalogAdmission } from "./catalog-admission.ts";
+import { isSqliteLockContention } from "./log-checkpoints.ts";
 import { reviewRevision } from "./supervisor-admission.ts";
 
 export const SUPERVISOR_RECIPIENT_COMMAND = "runtime_supervisor_recipient";
 export const SUPERVISOR_RECIPIENT_PAGE_SIZE = 16;
 export const SUPERVISOR_RECIPIENT_EVENT = "runtime_supervisor_recipient_ready";
+const WRITER_FENCE_BUSY_MS = 250;
 
 type RecipientScope = { workspace: string; sessionId: string };
 export type SupervisorWake = { type: typeof SUPERVISOR_RECIPIENT_EVENT; reviewId: string } |
@@ -24,13 +26,19 @@ function recipientKey({ workspace, sessionId }: RecipientScope) {
 }
 
 // One stable lock per session. The kernel releases it on process exit, with no lease expiry.
-function withWriterFence<T>(agentDir: string, scope: RecipientScope, run: (db: DatabaseSync) => T): T {
+function withWriterFence<T>(agentDir: string, scope: RecipientScope, run: (db: DatabaseSync) => T): T | undefined {
   const key = createHash("sha256").update(recipientKey(scope)).digest("hex");
   const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
   // Catalog admission already creates and validates this private directory.
   const db = new DatabaseSync(join(agentDir, "catalog-host-admission", `recipient-${key}.sqlite`));
   try {
-    db.exec("BEGIN IMMEDIATE");
+    db.exec(`PRAGMA busy_timeout = ${WRITER_FENCE_BUSY_MS}`);
+    try { db.exec("BEGIN IMMEDIATE"); }
+    catch (error) {
+      // No claim, attachment, or append ran if acquiring the fence failed.
+      if (isSqliteLockContention(error)) return undefined;
+      throw error;
+    }
     const result = run(db);
     db.exec("COMMIT");
     return result;
@@ -54,14 +62,16 @@ export class SupervisorRecipientRuntime {
   private readonly sockets = new Map<object, Attachment>();
   private readonly recipients = new Map<string, Attachment>();
   private readonly agentDir: string;
+  private readonly settingsRoot: string;
   private readonly admission: CatalogAdmission;
   private readonly reviews: () => Journal;
   private readonly current: CurrentSupervisorReview;
   private readonly attached?: (scope: RecipientScope, path: unknown) => void;
 
   constructor(agentDir: string, admission: CatalogAdmission, reviews: () => Journal, current: CurrentSupervisorReview,
-    attached?: (scope: RecipientScope, path: unknown) => void) {
+    attached?: (scope: RecipientScope, path: unknown) => void, settingsRoot = agentDir) {
     this.agentDir = agentDir;
+    this.settingsRoot = settingsRoot;
     this.admission = admission;
     this.reviews = reviews;
     this.current = current;
@@ -71,7 +81,7 @@ export class SupervisorRecipientRuntime {
   /** Invoke after confirmation commits. The wake contains an ID only. */
   notify(review: SupervisorReviewRecord) {
     if (review.delivery?.status !== "pending" || review.owner.kind !== "parent-session" || review.owner.assignmentId != null) return;
-    if (!reviewRevision(this.agentDir, review.scenario, review.owner.sessionId)) return;
+    if (!reviewRevision(this.settingsRoot, review.scenario, review.owner.sessionId)) return;
     this.recipients.get(recipientKey(review.owner))?.wake({ type: SUPERVISOR_RECIPIENT_EVENT, reviewId: review.id });
   }
 
@@ -132,10 +142,12 @@ export class SupervisorRecipientRuntime {
       if (command.writerFence !== true) throw new Error("Supervisor recipient requires writer fencing");
       const scope = { workspace: grant.cwd, sessionId: grant.sessionId };
       const attachment: Attachment = { authority, scope, wake, writerId: randomUUID(), events: command.events === true, checks: new Map() };
-      withWriterFence(this.agentDir, scope, db => {
+      const attached = withWriterFence(this.agentDir, scope, db => {
         db.exec("CREATE TABLE IF NOT EXISTS writer (id TEXT NOT NULL); DELETE FROM writer");
         db.prepare("INSERT INTO writer (id) VALUES (?)").run(attachment.writerId);
+        return true;
       });
+      if (!attached) throw new Error("runtime-overloaded: Supervisor recipient writer is busy");
       this.close(socket);
       // Earlier attachments may still report a durable receipt for a send they already made.
       this.sockets.set(socket, attachment);
@@ -180,7 +192,7 @@ export class SupervisorRecipientRuntime {
       reviews.recordDeliveryReceipt(delivery, { entryId, deliveredAt, deliveryId, recipient: delivery.owner, approvedText: delivery.approvedText });
       return { status: "recorded" };
     }
-    const setting = () => reviewRevision(this.agentDir, review.scenario, attachment.scope.sessionId);
+    const setting = () => reviewRevision(this.settingsRoot, review.scenario, attachment.scope.sessionId);
     const revision = setting();
     // A stall check may retire a stale draft even after its owner loses eligibility.
     if ((!revision && (action !== "check" || review.scenario !== "stall-diagnosis")) || delivery.status !== "pending" || delivery.attempts)

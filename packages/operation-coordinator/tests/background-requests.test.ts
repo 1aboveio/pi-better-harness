@@ -1,10 +1,98 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { openStore, SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } from '../index.ts';
 import { BACKGROUND_PENDING_QUERY } from '../src/background-requests.ts';
 import { test,afterEach } from 'node:test';
 import { cleanupHarnesses,createHarness } from './support.ts';
 afterEach(cleanupHarnesses);
+
+const posixOnly = { skip: process.platform !== 'darwin' && process.platform !== 'linux' };
+function makeSharedDirectory(path: string) {
+  const root = join(realpathSync(dirname(path)), SHARED_BACKGROUND_DIRECTORY);
+  mkdirSync(root, { mode: 0o700 });
+  return root;
+}
+
+test('shared Background refuses unexplained Supervisor state before initialization', posixOnly, async t => {
+  for (const database of ['absent', 'empty file', 'SQLite without schema']) await t.test(database, subtest => {
+    const root = makeSharedDirectory(createHarness().path);
+    const path = join(root, SHARED_BACKGROUND_DATABASE);
+    const supervisor = join(root, 'supervisor');
+    const marker = join(supervisor, 'fixture.txt');
+    mkdirSync(supervisor, { mode: 0o700 });
+    writeFileSync(marker, 'inert Supervisor fixture', { mode: 0o600 });
+    if (database !== 'absent') writeFileSync(path, '', { mode: 0o600 });
+    if (database === 'SQLite without schema') {
+      const db = new DatabaseSync(path);
+      try { db.exec('VACUUM'); }
+      finally { db.close(); }
+      assert.ok(readFileSync(path).length > 0);
+    }
+    const digest = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex');
+    const snapshot = () => {
+      const entries = readdirSync(root).sort();
+      return { entries, files: readdirSync(supervisor), marker: digest(marker),
+        database: entries.includes(SHARED_BACKGROUND_DATABASE) ? digest(path) : null };
+    };
+    const before = snapshot();
+    assert.throws(() => openStore({ path, sharedBackground: true }).close(), /unexplained shared Supervisor state/);
+    const after = snapshot();
+    assert.deepEqual(after, before);
+    subtest.diagnostic(JSON.stringify({ before, after }));
+  });
+});
+
+test('shared reservations are atomic across handles and an ambiguous writer retains its slot', posixOnly, t => {
+  const h = createHarness();
+  const path = join(makeSharedDirectory(h.path), SHARED_BACKGROUND_DATABASE);
+  const first = openStore({ path, sharedBackground: true, busyTimeoutMs: 25 });
+  const peer = openStore({ path, sharedBackground: true, busyTimeoutMs: 25 });
+  const lock = new DatabaseSync(path);
+  t.after(() => { lock.close(); peer.close(); first.close(); });
+  const journal = first.backgroundRequests(), receiver = peer.backgroundRequests();
+  const owner = { instance: 'host-a', pid: 100, start: 'a' }, other = { instance: 'host-b', pid: 101, start: 'b' };
+  const budget = { capacity: 1 }, session = { kind: 'parent-session' as const, workspace: '/work', sessionId: 'session-a' };
+  assert.equal(journal.accept('a', 'request', 'digest', owner, budget).prior, false);
+  assert.equal(receiver.accept('a', 'request', 'digest', other, budget).prior, true);
+  assert.throws(() => receiver.accept('unrelated', 'request', 'digest', other, budget), /execution capacity reached/);
+  assert.throws(() => receiver.dispatch('a', 'request', other), /stale-execution-owner/);
+  const expected = receiver.sharedUnfinishedReservations(1)[0]!;
+  assert.equal(receiver.recoverShared(expected, 'not-launched', () => false)?.state, 'accepted');
+  journal.dispatch('a', 'request', owner);
+  assert.equal(receiver.recoverShared(expected, 'not-launched', () => true)?.state, 'dispatching');
+  journal.operation('a', 'request', { operationId: 'operation', taskId: 'task', token: 'attempt' }, owner);
+  first.registerOperation({ operationId: 'operation', taskId: 'task', launchToken: 'attempt', owner: session,
+    observer: { kind: 'local-supervisor', version: '1' } });
+  journal.finish('a', 'request', 'receipt', owner);
+  assert.equal(receiver.executionOwner('operation')?.instance, 'host-a');
+  assert.throws(() => receiver.finish('a', 'request', 'changed', owner), /stale-execution-owner/);
+  assert.throws(() => receiver.accept('b', 'request', 'digest', other, budget), /capacity/);
+  first.recordTerminalOutcome({ operationId: 'operation', owner: session, eventId: 'terminal', outcome: 'succeeded', evidence: [], reason: 'Fixture completed' });
+  lock.exec('BEGIN IMMEDIATE');
+  const start = performance.now();
+  try { assert.throws(() => receiver.accept('b', 'request', 'digest', other, budget), /Another process is writing/); }
+  finally { lock.exec('ROLLBACK'); }
+  t.diagnostic(`25 ms SQLite busy timeout returned after ${(performance.now() - start).toFixed(1)} ms`);
+  assert.equal(receiver.read('b', 'request'), undefined);
+  assert.equal(receiver.accept('b', 'request', 'digest', other, budget).prior, false);
+});
+
+test('shared Background refuses a coordinator with legacy history before any mutation', posixOnly, () => {
+  const h = createHarness();
+  const journal = h.store.backgroundRequests();
+  journal.accept('legacy', 'request', 'digest');
+  const before = journal.read('legacy', 'request');
+  assert.throws(() => openStore({ path: h.path, sharedBackground: true }), /reserved database/);
+  assert.deepEqual(journal.read('legacy', 'request'), before);
+  const shared = openStore({ path: join(makeSharedDirectory(h.path), SHARED_BACKGROUND_DATABASE), sharedBackground: true });
+  try {
+    assert.throws(() => openStore({ path: shared.path }), /requires a fresh isolated namespace/);
+    assert.equal(shared.backgroundRequests().read('legacy', 'request'), undefined);
+  } finally { shared.close(); }
+});
 test('launch reasons use the accepted journal and writer identity but never bearer tokens',()=>{
   const h=createHarness(), journal=h.store.subagentLaunchJournal(), epoch=journal.epoch('instance');
   journal.accept('owner','key','secret-digest',epoch);

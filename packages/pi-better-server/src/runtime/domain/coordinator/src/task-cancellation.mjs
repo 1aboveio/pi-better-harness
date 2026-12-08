@@ -39,6 +39,11 @@ export function pendingTaskCancellations(ctx) {
     return ctx.db.prepare("SELECT a.* FROM task_cancellation_authorities a JOIN task_cancellation_requests r ON json_extract(a.request_json, '$.request.operationId') = r.operation_id AND json_extract(a.request_json, '$.request.idempotencyKey') = r.request_key WHERE r.result_json IS NULL").all()
         .map(row => ({ credentialHash: columnText(row, "credential_hash"), ...JSON.parse(columnText(row, "request_json")), directory: columnText(row, "directory") }));
 }
+const sharedStopKey = (operationId) => `shared-background-stop-v1:${operationId}`;
+export function sharedCancellationOwner(ctx, operationId) {
+    const row = getRow(ctx, "SELECT value FROM coordinator_state WHERE key=?", sharedStopKey(requireId("operationId", operationId)));
+    return row ? JSON.parse(columnText(row, "value")) : undefined;
+}
 export function acceptAuthorizedTaskCancellation(ctx, input) {
     return ctx.transaction(() => {
         const admission = authorizedTaskCancellation(ctx, input.credential);
@@ -51,9 +56,12 @@ export function acceptAuthorizedTaskCancellation(ctx, input) {
         const epoch = cancelEpoch(ctx, admission.request.operationId);
         if (epoch !== admission.cancelEpoch || revision(operation, epoch) !== admission.revision)
             throw new StoreError("operation-conflict", "not_accepted: stale-revision or cancellation epoch");
+        if (input.sharedOwner && run(ctx, "INSERT OR IGNORE INTO coordinator_state (key,value) VALUES (?,?)", sharedStopKey(admission.request.operationId), JSON.stringify(input.sharedOwner)) !== 1) {
+            throw new StoreError("request-conflict", "not_accepted: shared Background already has a cancellation intent for this operation; query its original request");
+        }
         const intent = acceptTaskCancellation(ctx, admission.request);
         run(ctx, "INSERT INTO coordinator_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", `cancel:${intent.operationId}`, String(epoch + 1));
-        return intent;
+        return input.sharedOwner ? { ...intent, sharedClaimed: true } : intent;
     });
 }
 export function cancellationCredential() {

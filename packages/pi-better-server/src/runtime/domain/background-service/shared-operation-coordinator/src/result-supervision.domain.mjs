@@ -107,7 +107,9 @@ export function handoffResultScope(ctx, input) {
 export function recoverResultSupervision(ctx, input) {
     ctx.transaction(() => {
         const previous = resultSupervision(ctx, input.operationId);
-        if (!previous || previous.launchToken !== input.launchToken || previous.directory !== input.directory
+        const { expectedEpoch, ...grant } = input;
+        if (!previous || expectedEpoch !== undefined && previous.epoch !== expectedEpoch
+            || previous.launchToken !== input.launchToken || previous.directory !== input.directory
             || previous.authorityRef !== input.authorityRef || JSON.stringify(previous.owner) !== JSON.stringify(input.owner)
             || JSON.stringify(previous.capability) !== JSON.stringify(input.capability)) {
             throw new Error("supervision-conflict: execution or captured authority changed");
@@ -117,11 +119,13 @@ export function recoverResultSupervision(ctx, input) {
             return;
         recordSupervision(ctx, { operationId: input.operationId, owner: operation.owner,
             expectedHostId: previous.hostId, supervision: { hostId: input.hostId }, health: "active" });
-        run(ctx, "UPDATE coordinator_state SET value = ? WHERE key = ?", JSON.stringify(input), PREFIX + input.operationId);
+        run(ctx, "UPDATE coordinator_state SET value = ? WHERE key = ?", JSON.stringify(grant), PREFIX + input.operationId);
     });
 }
 export function publishSupervisedResult(ctx, input) {
     return ctx.transaction(() => {
+        if (input.recovery)
+            recoverResultSupervision(ctx, input.recovery);
         const grant = resultSupervision(ctx, input.operationId);
         const operation = getOperation(ctx, input.operationId);
         if (!grant || grant.epoch !== input.epoch || operation?.supervision?.hostId !== grant.hostId

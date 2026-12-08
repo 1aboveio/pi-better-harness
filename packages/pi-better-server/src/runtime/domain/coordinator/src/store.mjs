@@ -9,20 +9,20 @@
  */
 import { expireWaits, overdueOperations } from "./expiry.mjs";
 import { setUpgradeFence } from "./upgrade.mjs";
-import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks } from './background-parent-callbacks.mjs';
+import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback } from './background-parent-callbacks.mjs';
 import { BackgroundRequests } from "./background-requests.mjs";
 import { StoreError } from "./errors.mjs";
 import { SubagentLaunchJournal } from "./subagent-launch.mjs";
 import { SupervisorReviews } from "./supervisor-reviews.mjs";
 import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.mjs";
-import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation } from "./task-cancellation.mjs";
+import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation, sharedCancellationOwner } from "./task-cancellation.mjs";
 import { repairFailedResume } from "./recovery.mjs";
 import { recordAssignmentOutcome, getAssignmentOutcome, inspectAssignmentOutcome, consumeAssignmentOutcome, registerAssignment, receiptAssignmentOutcome } from "./assignment-outcomes.mjs";
 import { describeOwnerDiff, normalizeOwner, requireCounter, requireId, requirePath, } from "./validate.mjs";
 import { ensureSchema } from "./schema.mjs";
 import { randomUUID } from "node:crypto";
 import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, contractCoordination, installCoordination, installManagedLaunchAuthority, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination } from "./compatibility.mjs";
-import { prepareEnrolledPath } from "./private-state.mjs";
+import { assertSharedBackgroundSupervisorState, prepareEnrolledPath, prepareSharedBackgroundPath } from "./private-state.mjs";
 import { SupervisorEvents } from "./supervisor-events.mjs";
 import { ensureAssignmentChanges } from "./assignment-changes.mjs";
 import { columnNumber, createContext, getRow, openDatabase, run } from "./sqlite.mjs";
@@ -45,6 +45,10 @@ export function openStore(options) {
     const path = requirePath("path", options.path);
     const protocol = requestedProtocol(options.coordination?.requires);
     const enrolled = options.coordination?.enrolled;
+    if (enrolled && options.sharedBackground)
+        throw new StoreError("coordination-compatibility", "Shared Background uses its own isolated layout.");
+    if (options.sharedBackground)
+        prepareSharedBackgroundPath(path);
     let consumerId;
     if (enrolled) {
         if (enrolled.role !== "owner" && enrolled.role !== "worker")
@@ -55,8 +59,15 @@ export function openStore(options) {
     }
     const validate = (db) => {
         const raw = recordedSchema(db);
-        if (raw === undefined)
+        if (raw === undefined) {
+            if (options.sharedBackground)
+                assertSharedBackgroundSupervisorState(path, true);
             return enrolled ? ENROLLED_SCHEMA : SCHEMA_VERSION;
+        }
+        const sharedLayout = db.prepare("SELECT value FROM schema_meta WHERE key='shared_background_layout'").get()?.value;
+        if (options.sharedBackground ? sharedLayout !== "1" || raw !== String(SCHEMA_VERSION) : sharedLayout !== undefined) {
+            throw new StoreError("coordination-compatibility", "Shared Background requires a fresh isolated namespace or its exact recorded layout. Records are left in place.");
+        }
         if (raw === String(ENROLLED_SCHEMA) || raw === String(CONTRACTED_SCHEMA)) {
             if (!enrolled)
                 throw new StoreError("schema-version", `Coordinator schema ${raw} requires enrolled consumers. Use the matching runtime and private state directory.`);
@@ -79,17 +90,24 @@ export function openStore(options) {
     let managedLaunchOwnerVerified = false;
     const ctx = createContext(db, { now: options.now, admitMutation: () => {
             if (admitted)
-                verifyCoordination(ctx, protocol);
+                verifyCoordination(ctx, protocol, options.sharedBackground);
         } });
     try {
         ctx.transaction(() => {
             const schema = validate(db);
-            if (schema === SCHEMA_VERSION || recordedSchema(db) === undefined) {
+            const fresh = recordedSchema(db) === undefined;
+            if (schema === SCHEMA_VERSION || fresh) {
                 ensureSchema(ctx, schema);
                 ensureAssignmentChanges(ctx);
             }
             installCoordination(ctx, schema, protocol);
-            if (schema === SCHEMA_VERSION)
+            if (options.sharedBackground && fresh) {
+                db.exec(`INSERT INTO schema_meta VALUES ('shared_background_layout', '1');
+                    CREATE TABLE shared_background_active (request_key TEXT PRIMARY KEY, operation_id TEXT UNIQUE) WITHOUT ROWID;
+                    CREATE TRIGGER shared_background_release AFTER UPDATE OF phase ON operations WHEN NEW.phase = 'terminal'
+                    BEGIN DELETE FROM shared_background_active WHERE operation_id=NEW.operation_id; END;`);
+            }
+            if (!options.sharedBackground && schema === SCHEMA_VERSION)
                 installManagedLaunchAuthority(ctx, path);
             if (enrolled && consumerId)
                 run(ctx, "INSERT INTO coordination_consumers VALUES (?, ?, ?, ?, ?)", consumerId, process.pid, enrolled.role, enrolled.buildId, protocol);
@@ -113,13 +131,13 @@ export function openStore(options) {
     };
     const coordinationStatus = () => {
         alive();
-        return verifyCoordination(ctx, protocol);
+        return verifyCoordination(ctx, protocol, options.sharedBackground);
     };
     const store = {
         overdueOperations() { alive(); return overdueOperations(ctx); },
         expireWaits() { alive(); return expireWaits(ctx); },
         subagentLaunchJournal(instance) {
-            if (coordinationStatus().storageSchema !== SCHEMA_VERSION) {
+            if (options.sharedBackground || coordinationStatus().storageSchema !== SCHEMA_VERSION) {
                 throw new StoreError("coordination-compatibility", "Managed worker launches require the compatible schema-4 coordinator. Enrolled stores exclude the legacy worker bootstrap.");
             }
             if (instance || !managedLaunchOwnerVerified) {
@@ -154,6 +172,7 @@ export function openStore(options) {
         finishTaskCancellationIntent(input) { alive(); return finishTaskCancellationIntent(ctx, input); },
         cancellationRuntimeEpoch(instanceId) { alive(); return cancellationRuntimeEpoch(ctx, instanceId); },
         acceptAuthorizedTaskCancellation(input) { alive(); return acceptAuthorizedTaskCancellation(ctx, input); },
+        sharedCancellationOwner(operationId) { alive(); return sharedCancellationOwner(ctx, operationId); },
         admitTaskCancellation(input) { alive(); admitTaskCancellation(ctx, input); },
         authorizedTaskCancellation(credential) { alive(); return authorizedTaskCancellation(ctx, credential); },
         finishTaskCancellation(input) { alive(); return finishTaskCancellation(ctx, input); },
@@ -188,6 +207,18 @@ export function openStore(options) {
         parentRecoveryRevision(scope) { alive(); return parentRecoveryRevision(ctx, scope); },
         setParentCallbackPending(taskId, pending) { alive(); return setParentCallbackPending(ctx, taskId, pending); },
         listPendingParentCallbacks(scope, options) { alive(); return listPendingParentCallbacks(ctx, scope, options); },
+        claimSharedParentCallbacks(scope, branchIds, instance) {
+            alive();
+            if (!options.sharedBackground)
+                throw new Error('Shared Background notification requires its private namespace');
+            return claimSharedParentCallbacks(ctx, scope, branchIds, instance);
+        },
+        receiptSharedParentCallback(scope, operationId, instance) {
+            alive();
+            if (!options.sharedBackground)
+                throw new Error('Shared Background notification requires its private namespace');
+            return receiptSharedParentCallback(ctx, scope, operationId, instance);
+        },
         listRecentBackgroundTerminals(options) { alive(); return listRecentBackgroundTerminals(ctx, options); },
         seedPendingParentCallbacks(options) { alive(); return seedPendingParentCallbacks(ctx, options); },
         backgroundRequests() { alive(); return new BackgroundRequests(ctx, alive); },

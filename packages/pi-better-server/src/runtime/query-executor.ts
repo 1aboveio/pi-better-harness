@@ -30,7 +30,7 @@ export interface QueryExecutorOptions {
   logWatchdog?: (line: string) => void;
   budgetBuffer?: SharedArrayBuffer;
   onTerminalLogsChanged?: (ids: string[]) => Promise<void>;
-  modelOptions?: { supervisorDirectory?: string; baseDir?: string; durableDir?: string; intervalMs?: number };
+  modelOptions?: { coordinatorPath?: string; processLocalIndexes?: boolean; supervisorDirectory?: string; baseDir?: string; durableDir?: string; intervalMs?: number };
 }
 
 /** One root, one read worker, one admitted operation at a time. No mutation RPC. */

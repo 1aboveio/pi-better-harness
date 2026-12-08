@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { existsSync, watch, type FSWatcher } from "node:fs";
 import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
@@ -6,6 +6,7 @@ import { acquireMutationStore } from "./mutation-store.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { DeliveryDriftAdvice } from "./delivery-drift-advice.ts";
 import { consumeDeliveryWatchTerminal } from "./delivery-drift-intake.ts";
+import { executionOwnerAbsent, type SharedBackground } from "./shared-background.ts";
 // @ts-expect-error Generated canonical supervisor.
 import { createLocalSupervisor } from "./domain/background/supervisor/supervisor.mjs";
 // @ts-expect-error Generated canonical durable stop records.
@@ -51,17 +52,22 @@ export class RuntimeResultSupervision {
   private verificationMs: number;
   private readonly root: string;
   private deliveryDriftAdvice?: DeliveryDriftAdvice;
-  constructor(root: string, epoch: string, verificationMs = 30_000) {
+  private readonly shared?: SharedBackground;
+  private readonly sharedJournal?: any;
+  constructor(root: string, epoch: string, verificationMs = 30_000, shared?: SharedBackground) {
     this.root = root;
+    this.shared = shared;
     this.verificationMs = verificationMs;
     this.epoch = epoch;
     this.hostId = `server:${epoch}`;
-    const lease = acquireMutationStore(root);
+    const lease = acquireMutationStore(root, shared && true);
     this.store = lease.store;
+    this.sharedJournal = shared && this.store.backgroundRequests();
     this.budget = lease.budget;
     this.releaseStore = lease.release;
+    const database = basename(this.store.path);
     this.watcher = watch(root, (_event, file) => {
-      if (!file || String(file).startsWith("operation-coordinator.sqlite")) this.schedule();
+      if (!file || String(file).startsWith(database)) this.schedule();
     });
     this.watcher.on("error", () => { this.watcher?.close(); this.watcher = undefined; });
     this.reconcile();
@@ -121,6 +127,7 @@ export class RuntimeResultSupervision {
     }
     this.metrics.passes++;
     try {
+      this.shared?.verify();
       this.observationReason = undefined;
       try {
       const page = this.store.resultSupervisionChanges(this.position);
@@ -145,6 +152,7 @@ export class RuntimeResultSupervision {
         this.observationReason = String(error);
       }
       const now = Date.now();
+      const absentOwners = new Map<string, boolean>();
       for (const [id, entry] of this.active) if (entry.due <= now) this.dirty.add(id);
       for (const id of [...this.dirty].slice(0, ENTITY_BUDGET)) {
         this.dirty.delete(id);
@@ -172,11 +180,24 @@ export class RuntimeResultSupervision {
           uncertain("permission-unavailable: captured Background adapter or permission source unavailable");
           continue;
         }
-        if (grant.epoch !== this.epoch) {
+        if (!this.shared && grant.epoch !== this.epoch) {
           // Daemon startup has already proved the preceding root owner exited.
           grant = { ...grant, hostId: this.hostId, epoch: this.epoch };
           this.store.recoverResultSupervision(grant);
           entry.grant = grant;
+        }
+        if (this.shared && grant.directory !== this.shared.supervisorDirectory) {
+          uncertain("coordination-compatibility: runner directory is outside shared Background");
+          continue;
+        }
+        if (this.shared && grant.epoch !== this.epoch) {
+          const owner = this.sharedJournal.executionOwner(operation.operationId);
+          // The admitting host remains the execution owner. A peer only needs
+          // publication authority once the exact runner has finished.
+          if (!owner || grant.epoch !== owner.instance) continue;
+          const absent = absentOwners.get(owner.instance) ?? executionOwnerAbsent(owner);
+          absentOwners.set(owner.instance, absent);
+          if (!absent) continue;
         }
         this.metrics.inspections++;
         const inspection = createLocalSupervisor({ directory: grant.directory }).inspect(operation.taskId);
@@ -189,6 +210,8 @@ export class RuntimeResultSupervision {
           continue;
         }
         if (inspection.terminal) {
+          const recovery = this.shared && grant.epoch !== this.epoch
+            ? { ...grant, hostId: this.hostId, epoch: this.epoch, expectedEpoch: grant.epoch } : undefined;
           const deliveryWatch = grant.capability.captured.deliveryWatch;
           if (deliveryWatch) {
             try {
@@ -201,8 +224,9 @@ export class RuntimeResultSupervision {
             }
             catch (error) { this.observationReason = `Delivery drift evidence unavailable: ${String(error)}`; }
           }
+          this.shared?.onStage?.('before-result-commit');
           this.store.publishSupervisedResult({ operationId: operation.operationId,
-            epoch: this.epoch, publication: supervisorTerminalPublication(operation, inspection) });
+            epoch: this.epoch, recovery, publication: supervisorTerminalPublication(operation, inspection) });
           this.metrics.publications++; this.forget(id);
         } else {
           entry.failure = undefined;
@@ -215,7 +239,7 @@ export class RuntimeResultSupervision {
         } catch (error) { uncertain(String(error)); }
       }
       this.observationReason ??= [...this.active.values()].find(entry => entry.failure)?.failure;
-      try { this.reconcileAssignmentCleanup(); }
+      try { if (!this.shared) this.reconcileAssignmentCleanup(); }
       catch (error) { this.assignmentCleanupReason = `Assignment cleanup: ${String(error)}`; }
     } catch (error) { this.observationReason = String(error); }
     finally {
