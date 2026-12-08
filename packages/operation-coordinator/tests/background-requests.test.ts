@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { openStore, SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } from '../index.ts';
 import { BACKGROUND_PENDING_QUERY } from '../src/background-requests.ts';
@@ -15,6 +15,35 @@ function makeSharedDirectory(path: string) {
   mkdirSync(root, { mode: 0o700 });
   return root;
 }
+
+test('shared Background refuses unexplained Supervisor state before initialization', posixOnly, async t => {
+  for (const database of ['absent', 'empty file', 'SQLite without schema']) await t.test(database, subtest => {
+    const root = makeSharedDirectory(createHarness().path);
+    const path = join(root, SHARED_BACKGROUND_DATABASE);
+    const supervisor = join(root, 'supervisor');
+    const marker = join(supervisor, 'fixture.txt');
+    mkdirSync(supervisor, { mode: 0o700 });
+    writeFileSync(marker, 'inert Supervisor fixture', { mode: 0o600 });
+    if (database !== 'absent') writeFileSync(path, '', { mode: 0o600 });
+    if (database === 'SQLite without schema') {
+      const db = new DatabaseSync(path);
+      try { db.exec('VACUUM'); }
+      finally { db.close(); }
+      assert.ok(readFileSync(path).length > 0);
+    }
+    const digest = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex');
+    const snapshot = () => {
+      const entries = readdirSync(root).sort();
+      return { entries, files: readdirSync(supervisor), marker: digest(marker),
+        database: entries.includes(SHARED_BACKGROUND_DATABASE) ? digest(path) : null };
+    };
+    const before = snapshot();
+    assert.throws(() => openStore({ path, sharedBackground: true }).close(), /unexplained shared Supervisor state/);
+    const after = snapshot();
+    assert.deepEqual(after, before);
+    subtest.diagnostic(JSON.stringify({ before, after }));
+  });
+});
 
 test('shared reservations are atomic across handles and an ambiguous writer retains its slot', posixOnly, t => {
   const h = createHarness();

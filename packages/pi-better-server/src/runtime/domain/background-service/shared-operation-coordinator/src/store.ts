@@ -30,7 +30,7 @@ import {
 import { ensureSchema } from "./schema.ts";
 import { randomUUID } from "node:crypto";
 import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, contractCoordination, installCoordination, installManagedLaunchAuthority, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination, type CoordinationStatus } from "./compatibility.ts";
-import { prepareEnrolledPath, prepareSharedBackgroundPath } from "./private-state.ts";
+import { assertSharedBackgroundSupervisorState, prepareEnrolledPath, prepareSharedBackgroundPath } from "./private-state.ts";
 import { SupervisorEvents } from "./supervisor-events.ts";
 import { ensureAssignmentChanges } from "./assignment-changes.ts";
 import { columnNumber, createContext, getRow, openDatabase, run, type DatabaseLike, type StoreContext } from "./sqlite.ts";
@@ -376,7 +376,10 @@ export function openStore(options: StoreOptions): Store {
     }
     const validate = (db: DatabaseLike): number => {
         const raw = recordedSchema(db);
-        if (raw === undefined) return enrolled ? ENROLLED_SCHEMA : SCHEMA_VERSION;
+        if (raw === undefined) {
+            if (options.sharedBackground) assertSharedBackgroundSupervisorState(path, true);
+            return enrolled ? ENROLLED_SCHEMA : SCHEMA_VERSION;
+        }
         const sharedLayout = db.prepare("SELECT value FROM schema_meta WHERE key='shared_background_layout'").get()?.value;
         if (options.sharedBackground ? sharedLayout !== "1" || raw !== String(SCHEMA_VERSION) : sharedLayout !== undefined) {
             throw new StoreError("coordination-compatibility", "Shared Background requires a fresh isolated namespace or its exact recorded layout. Records are left in place.");

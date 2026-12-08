@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { isPrivateRuntimePath } from "./windows-native.ts";
@@ -66,10 +66,6 @@ export function openSharedBackground(agentDir: string, instance: string, onStage
     }
   } };
   shared.verify();
-  const existingDatabase = lstatSync(database, { throwIfNoEntry: false });
-  if (!existingDatabase?.size && supervisorPresent && readdirSync(supervisorDirectory).length) {
-    throw new Error("coordination-compatibility: unexplained shared Supervisor state");
-  }
   return shared;
 }
 

@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { openStore } from "../../operation-coordinator/index.ts";
@@ -211,10 +212,20 @@ test("the recipient rechecks permissions after confirmation and preserves the pe
   assert.equal(f.getReview().delivery?.status, "pending");
   assert.equal(f.getReview().delivery?.attempts, 0);
   f.foreground({});
+  const recipientKey = createHash("sha256").update(JSON.stringify([owner.workspace, owner.sessionId])).digest("hex");
+  const writer = new DatabaseSync(join(directory, `recipient-${recipientKey}.sqlite`));
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    assert.deepEqual(await recipient.handle(socket, claim, wake), { status: "unavailable" });
+    assert.equal(f.getReview().delivery?.status, "pending");
+    assert.equal(f.getReview().delivery?.attempts, 0);
+  } finally { writer.close(); }
   const accepted = await recipient.handle(socket, claim, wake);
   assert.equal(accepted.status, "claimed");
   assert.ok("claimId" in accepted && accepted.claimId);
-  assert.equal(f.reads(), 2);
+  assert.equal(f.reads(), 3);
+  assert.deepEqual(await recipient.handle(socket, claim, wake), { status: "unavailable" });
+  assert.equal(f.getReview().delivery?.attempts, 1);
 });
 
 test("a refresh started with permission cannot authorize confirmation after an in-flight revocation", async t => {

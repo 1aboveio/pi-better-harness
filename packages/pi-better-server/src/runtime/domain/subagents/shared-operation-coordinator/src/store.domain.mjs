@@ -23,7 +23,7 @@ import { describeOwnerDiff, normalizeOwner, requireCounter, requireId, requirePa
 import { ensureSchema } from "./schema.domain.mjs";
 import { randomUUID } from "node:crypto";
 import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, contractCoordination, installCoordination, installManagedLaunchAuthority, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination } from "./compatibility.domain.mjs";
-import { prepareEnrolledPath, prepareSharedBackgroundPath } from "./private-state.domain.mjs";
+import { assertSharedBackgroundSupervisorState, prepareEnrolledPath, prepareSharedBackgroundPath } from "./private-state.domain.mjs";
 import { SupervisorEvents } from "./supervisor-events.domain.mjs";
 import { ensureAssignmentChanges } from "./assignment-changes.domain.mjs";
 import { columnNumber, createContext, getRow, openDatabase, run } from "./sqlite.domain.mjs";
@@ -60,8 +60,11 @@ export function openStore(options) {
     }
     const validate = (db) => {
         const raw = recordedSchema(db);
-        if (raw === undefined)
+        if (raw === undefined) {
+            if (options.sharedBackground)
+                assertSharedBackgroundSupervisorState(path, true);
             return enrolled ? ENROLLED_SCHEMA : SCHEMA_VERSION;
+        }
         const sharedLayout = db.prepare("SELECT value FROM schema_meta WHERE key='shared_background_layout'").get()?.value;
         if (options.sharedBackground ? sharedLayout !== "1" || raw !== String(SCHEMA_VERSION) : sharedLayout !== undefined) {
             throw new StoreError("coordination-compatibility", "Shared Background requires a fresh isolated namespace or its exact recorded layout. Records are left in place.");

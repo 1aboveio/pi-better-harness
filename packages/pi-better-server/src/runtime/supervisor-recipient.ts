@@ -4,11 +4,13 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { SupervisorReviewRecord, SupervisorReviewRevision, SupervisorReviews } from "../../../operation-coordinator/src/supervisor-reviews.ts";
 import type { CatalogAdmission } from "./catalog-admission.ts";
+import { isSqliteLockContention } from "./log-checkpoints.ts";
 import { reviewRevision } from "./supervisor-admission.ts";
 
 export const SUPERVISOR_RECIPIENT_COMMAND = "runtime_supervisor_recipient";
 export const SUPERVISOR_RECIPIENT_PAGE_SIZE = 16;
 export const SUPERVISOR_RECIPIENT_EVENT = "runtime_supervisor_recipient_ready";
+const WRITER_FENCE_BUSY_MS = 250;
 
 type RecipientScope = { workspace: string; sessionId: string };
 export type SupervisorWake = { type: typeof SUPERVISOR_RECIPIENT_EVENT; reviewId: string } |
@@ -24,13 +26,19 @@ function recipientKey({ workspace, sessionId }: RecipientScope) {
 }
 
 // One stable lock per session. The kernel releases it on process exit, with no lease expiry.
-function withWriterFence<T>(agentDir: string, scope: RecipientScope, run: (db: DatabaseSync) => T): T {
+function withWriterFence<T>(agentDir: string, scope: RecipientScope, run: (db: DatabaseSync) => T): T | undefined {
   const key = createHash("sha256").update(recipientKey(scope)).digest("hex");
   const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
   // Catalog admission already creates and validates this private directory.
   const db = new DatabaseSync(join(agentDir, "catalog-host-admission", `recipient-${key}.sqlite`));
   try {
-    db.exec("BEGIN IMMEDIATE");
+    db.exec(`PRAGMA busy_timeout = ${WRITER_FENCE_BUSY_MS}`);
+    try { db.exec("BEGIN IMMEDIATE"); }
+    catch (error) {
+      // No claim, attachment, or append ran if acquiring the fence failed.
+      if (isSqliteLockContention(error)) return undefined;
+      throw error;
+    }
     const result = run(db);
     db.exec("COMMIT");
     return result;
@@ -134,10 +142,12 @@ export class SupervisorRecipientRuntime {
       if (command.writerFence !== true) throw new Error("Supervisor recipient requires writer fencing");
       const scope = { workspace: grant.cwd, sessionId: grant.sessionId };
       const attachment: Attachment = { authority, scope, wake, writerId: randomUUID(), events: command.events === true, checks: new Map() };
-      withWriterFence(this.agentDir, scope, db => {
+      const attached = withWriterFence(this.agentDir, scope, db => {
         db.exec("CREATE TABLE IF NOT EXISTS writer (id TEXT NOT NULL); DELETE FROM writer");
         db.prepare("INSERT INTO writer (id) VALUES (?)").run(attachment.writerId);
+        return true;
       });
+      if (!attached) throw new Error("runtime-overloaded: Supervisor recipient writer is busy");
       this.close(socket);
       // Earlier attachments may still report a durable receipt for a send they already made.
       this.sockets.set(socket, attachment);

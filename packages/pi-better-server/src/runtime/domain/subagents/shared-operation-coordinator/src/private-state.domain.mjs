@@ -1,6 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/private-state.ts. Do not edit directly.
 // Generated from packages/operation-coordinator/src/private-state.ts. Do not edit directly.
-import { closeSync, lstatSync, openSync, realpathSync } from "node:fs";
+import { closeSync, lstatSync, opendirSync, openSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { databaseSync } from "./sqlite.domain.mjs";
 import { StoreError } from "./errors.domain.mjs";
@@ -31,6 +31,25 @@ export function prepareEnrolledPath(path) {
 }
 export const SHARED_BACKGROUND_DIRECTORY = "embedded-shared-background-v1";
 export const SHARED_BACKGROUND_DATABASE = "shared-background.sqlite";
+export function assertSharedBackgroundSupervisorState(path, initializing) {
+    const supervisor = join(dirname(path), "supervisor");
+    const stat = lstatSync(supervisor, { throwIfNoEntry: false });
+    if (!stat)
+        return;
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) {
+        throw new StoreError("coordination-compatibility", "Shared Background requires a private Supervisor directory. Records are left in place.");
+    }
+    if (!initializing)
+        return;
+    const directory = opendirSync(supervisor);
+    try {
+        if (directory.readSync())
+            throw new StoreError("coordination-compatibility", "Uninitialized coordinator has unexplained shared Supervisor state. Records are left in place.");
+    }
+    finally {
+        directory.closeSync();
+    }
+}
 /** The ordinary coordinator name must remain unavailable to shared execution. */
 export function prepareSharedBackgroundPath(path) {
     const root = dirname(path);
@@ -58,6 +77,7 @@ export function prepareSharedBackgroundPath(path) {
             || (suffix && !existing && !lstatSync(path, { throwIfNoEntry: false }))))
             throw refuse();
     }
+    assertSharedBackgroundSupervisorState(path, !existing);
     if (!existing) {
         try {
             closeSync(openSync(path, "wx", 0o600));
