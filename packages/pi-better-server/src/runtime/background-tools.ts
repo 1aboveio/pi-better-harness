@@ -13,6 +13,8 @@ import { captureDeliveryWatch } from './delivery-drift-intake.ts';
 import type { WorkClient } from './work-client.mjs';
 import { executionOwnerAbsent, type SharedBackground } from './shared-background.ts';
 import { ENTITY_BUDGET } from './work-budget.ts';
+// @ts-expect-error Generated canonical coordinator.
+import { SHARED_EXECUTION_CAPACITY } from './domain/coordinator/src/shared-subagent-launch.mjs';
 import type { BackgroundRequest } from '../../../operation-coordinator/src/background-requests.ts';
 
 function missingBackgroundReceipt(request: BackgroundRequest, absent: boolean) {
@@ -591,7 +593,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                     assertAdmission();
                     const accepted = journal.accept(key, record.key, authority.backgroundDigest({ tool: record.tool, params: record.params,
                         ...(shared ? { branch: record.branchIds.at(-1) ?? null } : {}) }),
-                        shared?.owner ?? { instance, pid: record.pid, start: record.start }, shared && { capacity: ENTITY_BUDGET });
+                        shared?.owner ?? { instance, pid: record.pid, start: record.start }, shared && { capacity: SHARED_EXECUTION_CAPACITY });
                     if (accepted.prior) {
                         if (shared && accepted.record.state !== 'returned' && executionOwnerAbsent(accepted.record.writerFence)) {
                             const receipt = journal.recoverShared(accepted.record, missingBackgroundReceipt(accepted.record, true), executionOwnerAbsent)?.result;
