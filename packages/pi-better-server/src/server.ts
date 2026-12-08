@@ -1,6 +1,7 @@
 import { createBackgroundTools } from "./runtime/background-tools.ts";
 import { createLocalWorkClient } from "./runtime/local-client.ts";
 import { listenPrivateWindowsPipe } from "./runtime/windows-native.ts";
+import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, realpathSync, unlinkSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { connect, createServer, type Server, type Socket } from "node:net";
@@ -8,7 +9,7 @@ import { getAgentDir, type RpcCommand } from "@earendil-works/pi-coding-agent";
 import { CompanionManager, type CompanionManagerOptions } from "./companion.ts";
 import { readGitBranch } from "./git.ts";
 import { ConnectionControl } from "./control.ts";
-import { checkHello } from "./handshake.ts";
+import { checkHello, SERVER_VERSION } from "./handshake.ts";
 import { defaultServerDir, ensureServerDir, socketPathFor } from "./paths.ts";
 import { MoveService } from "./move/service.ts";
 import { CONTROL_COMMANDS, DAEMON_COMMANDS, encodeLine, failure, LineDecoder, MOVE_COMMANDS, type MoveCommand, type ServerMessage } from "./protocol.ts";
@@ -17,7 +18,7 @@ import { NativeClientHost, NATIVE_HOST_COMMANDS } from "./remote-client/host.ts"
 import { claimDaemonOwner, inspectDaemonOwner, ownerIdentityVerified, sameOwner, validateDaemonOwnerIdentity } from "./daemon-owner.ts";
 import { readOwnBuild, readStagedRuntime } from "./startup/artifact.ts";
 import { canonicalStateDir, commitActivationStop, compatibleUpgrade, hasActivationReservations, readActivationJournal } from "./startup/activation.ts";
-import { admitDaemonStartup, startupIntentFromEnv } from "./startup/admission.ts";
+import { admitDaemonStartup, checkStartupAdmission, startupIntentFromEnv } from "./startup/admission.ts";
 import type { IdleSessionsLease, UpgradeRequest } from "./startup/managed-types.ts";
 import { HostedSession } from "./hosted-session.ts";
 import { readLifecycleConfig, type LifecycleConfig } from "./lifecycle-config.ts";
@@ -54,6 +55,8 @@ export interface DaemonOptions extends Partial<LifecycleConfig> {
   startupGraceMs?: number;
   /** CLI-owned process shutdown budget; never used to reclaim a different owner. */
   onDraining?: () => void;
+  /** Only the CLI runs a guardian that can replace a cleanly stopped child. */
+  guarded?: boolean;
   /** Trusted fault-injection seam; never exposed through the socket protocol. */
   cancellationFault?: (stage: import("./runtime/cancellation.ts").CancellationStage) => void;
   /** Private fixture hook; no protocol command, parameters or authority are passed. */
@@ -115,7 +118,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     const nodeVersion = build ? process.versions.node : options.fixtureRuntimeBuild?.nodeVersion ?? process.versions.node;
     const owner = inspectDaemonOwner(serverDir);
     const instanceId = owner.status === "live" ? owner.owner.token : undefined;
-    admitDaemonStartup({ canonicalServerDir: serverDir, agentDir: getAgentDir(), build, intent: startupIntentFromEnv(process.env) });
+    const agentDir = root.agentDir;
+    admitDaemonStartup({ canonicalServerDir: serverDir, agentDir, build, intent: startupIntentFromEnv(process.env) });
+    const restartBuildId = options.guarded && instanceId ? build?.contentId ?? `unmanaged-${SERVER_VERSION}` : undefined;
     let launches: Awaited<ReturnType<typeof createSubagentLaunch>> | undefined;
     let launchInitialization: ReturnType<typeof createSubagentLaunch> | undefined;
     let backgroundInitialization: ReturnType<typeof createBackgroundTools> | undefined;
@@ -251,6 +256,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     // Startup ownership has proved the preceding manager exited.
     setUpgradeFence(null);
     let upgradeCommitted = false;
+    let restartOperationId: string | undefined;
     let upgradeBlockers: unknown[] = [];
     async function observeUpgradeBlockers(request: UpgradeRequest, transferable: Map<string, string>) {
       const verifyBackgroundRunners = request.runtime.build.backgroundResultRecovery === 1 && resultSupervision !== undefined;
@@ -391,7 +397,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             return;
           }
           if (type === "hello") {
-            const verdict = checkHello(command, { build: advertisedBuild, nodeVersion, instanceId, safeUpgrade, runtimeLifecycle: true, agentDir: realpathSync(getAgentDir()) });
+            const verdict = checkHello(command, { build: advertisedBuild, nodeVersion, instanceId, safeUpgrade, restartBuildId, runtimeLifecycle: true, agentDir });
             if (verdict.ok) {
               reconnectControllers.set(control, Array.isArray(command.capabilities) && command.capabilities.includes("runtime-reconnect-v1"));
               if (!greeted && command.runtimeRoot === undefined) startupUntil = Math.max(startupUntil, now() + startupGraceMs);
@@ -559,6 +565,39 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           if (type === "runtime_upgrade_status") {
             const journal = readActivationJournal(serverDir);
             return reply({ data: journal ? { ...journal, blockers: upgradeBlockers } : null });
+          }
+          if (type === "runtime_restart") {
+            if (!greeted || !restartBuildId || !sessionMaintenance || owner.status !== "live" || command.instanceId !== instanceId) {
+              throw new Error("The restart request does not match this daemon instance");
+            }
+            await sessionMaintenance.withIdleSessions("upgrade", async (live, lease) => {
+              const current = inspectDaemonOwner(serverDir);
+              const guardian = inspectDaemonOwner(serverDir, "guardian-owner");
+              if (current.status !== "live" || !sameOwner(current.owner, owner.owner) || !ownerIdentityVerified(current.owner)
+                || guardian.status !== "live" || !ownerIdentityVerified(guardian.owner)
+                || (guardian.owner.pid !== process.ppid && !(guardianBinding && sameOwner(guardianBinding.identity, guardian.owner)))) {
+                throw new Error("Could not verify the server and its guardian. Restart was refused.");
+              }
+              const activation = inspectDaemonOwner(serverDir, "activation-owner");
+              if (pendingUpgrade || activation.status === "live" || activation.status === "ambiguous") {
+                throw new Error("A server upgrade is in progress. Retry after it finishes.");
+              }
+              if (draining || inFlight !== 1 || launches?.busy || backgroundTools?.busy || cancellations?.busy
+                || resultSupervision?.busy || cleanupBlocksShutdown() || hasQueuedCleanup()) {
+                throw new Error("The server is finishing work. Retry when it is idle.");
+              }
+              checkStartupAdmission({ canonicalServerDir: serverDir, agentDir, build, intent: { kind: "ordinary" } });
+              const operationId = randomUUID();
+              lease.commitStop();
+              restartOperationId = operationId;
+              draining = true;
+              setImmediate(() => { void daemon.stop().catch(error => log(`restart shutdown failed: ${String(error)}`)); });
+              reply({ data: { operationId } });
+              for (const hosted of live) hosted.publishRuntimeEvent({
+                type: "runtime_upgrade", phase: "restarting", kind: "restart", operationId, buildId: restartBuildId,
+              });
+            });
+            return;
           }
           if (["runtime_get_snapshot", "runtime_subscribe", "runtime_unsubscribe", "runtime_get_metrics"].includes(type)) {
             if (!greeted) throw new Error(`${type} requires hello`);
@@ -931,7 +970,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           stopTaskExpiry();
           if (timer) clearInterval(timer);
           await pendingMaintenance?.catch(error => log(`maintenance interrupted during shutdown: ${String(error)}`));
-          if (upgradeCommitted) {
+          if (upgradeCommitted || restartOperationId) {
             // Let queued restarting events reach both attached views before closing their transports.
             await Promise.all([...sockets].map(socket => new Promise<void>(resolve => {
               const timeout = setTimeout(resolve, 1_000);
@@ -952,7 +991,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           await Promise.allSettled([...dispatches]);
           if (process.platform !== "win32" && existsSync(socketPath)) unlinkSync(socketPath);
           const checkpoint = join(serverDir, `clean-stop-${instanceId}.tmp`);
-          writeFileSync(checkpoint, JSON.stringify({ pid: process.pid, token: instanceId, reason: "clean-stop", observation: observationUnavailable ? "unavailable" : "verified", idleEvidence }), { mode: 0o600 });
+          writeFileSync(checkpoint, JSON.stringify({ pid: process.pid, token: instanceId, reason: "clean-stop", restartOperationId,
+            observation: observationUnavailable ? "unavailable" : "verified", idleEvidence }), { mode: 0o600 });
           renameSync(checkpoint, join(serverDir, "clean-stop.json"));
           releaseOwner();
           finishClosed();

@@ -12,6 +12,7 @@ import { inspectDaemonOwner } from "../src/daemon-owner.ts";
 import { RemoteClientSession } from "../src/remote-client/session.ts";
 import { openUpgradeTransport } from "../src/remote-client/upgrade-transport.ts";
 import { resolveTarget } from "../src/remote/target.ts";
+import { restartLocalServer } from "../src/runtime/restart.ts";
 import { hasActivationReservations, readActivationJournal } from "../src/startup/activation.ts";
 import { activationArgs } from "../src/startup/commands.ts";
 import type { Readiness } from "../src/startup/ensure.ts";
@@ -150,6 +151,19 @@ test("managed connect restarts its proven exited ready owner without losing sess
   assert.equal(listed.length, 1);
   assert.equal(listed[0].sessionId, created.sessionId);
   assert.equal(listed[0].name, "retained after idle stop");
+});
+
+test("explicit restart of an activated server keeps its build and completes under ordinary startup admission", { timeout: 30_000 }, async t => {
+  const env = fixture(t);
+  const runtime = staged(env, "explicit-restart");
+  const initial = await activate(env, runtime, "initial");
+  assert.equal(initial.status, "ready", JSON.stringify(initial));
+  await restartLocalServer({ serverDir: env.serverDir, agentDir: env.agentDir });
+  const next = await DaemonClient.connect(initial.readiness.socketPath);
+  t.after(() => next.close());
+  assert.notEqual(next.server?.instanceId, initial.readiness.hello.instanceId);
+  assert.equal(next.server?.build?.contentId, runtime.build.contentId);
+  assert.equal(readActivationJournal(env.serverDir)?.phase, "ready");
 });
 
 test("managed CLI retires a stale legacy activation after owner exit and preserves sessions", { timeout: 30_000 }, async t => {
@@ -562,10 +576,10 @@ test("installed compatible upgrade reconnects a session while its durable backgr
   let replacement: DaemonClient | undefined;
   let disconnected = false;
   const remote = await RemoteClientSession.connect(old, sessionId, {
-    reconnectAfterUpgrade: (notice, signal) => {
+    reconnectAfterUpgrade: (notice, signal, previousInstanceId) => {
       assert.deepEqual(notice, { operationId: "upgrade-with-task", buildId: after.build.contentId });
       return openUpgradeTransport({ socket: initial.readiness.socketPath, agent: "pi", managedRuntime: true },
-        { resolveTarget, timeoutMs: 15_000 }, signal, notice.buildId);
+        { resolveTarget }, signal, notice.buildId, previousInstanceId);
     },
     onReconnected: client => { replacement = client; },
     onDisconnect: () => { disconnected = true; },
