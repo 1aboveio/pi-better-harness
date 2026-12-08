@@ -6,10 +6,46 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { ensureWindowsDirectory } from "../../pi-better-server/src/runtime/windows-directory.ts";
+import type { collectDoctorReport } from "../../pi-better-server/src/runtime/doctor.ts";
 
 const project = fileURLToPath(new URL("../../../", import.meta.url));
 const cli = fileURLToPath(new URL("../bin/pi-better-doctor.mjs", import.meta.url));
 const windows = process.platform === "win32";
+type DoctorReport = Awaited<ReturnType<typeof collectDoctorReport>>;
+
+function stableWindowsPassiveReport(report: DoctorReport) {
+  const channels = new Set(["policy.applocker", "policy.code-integrity"]);
+  const checks = report.checks.map(check => {
+    if (!channels.delete(check.id)) return check;
+    const { reason, status, confidence, ...stable } = check;
+    // Export collects a fresh report. A bounded live Windows event lookup can change between invocations.
+    if (reason === "policy-no-match" || reason === "policy-unavailable") {
+      assert.equal(status, "unknown", check.id);
+      assert.equal(confidence, "unavailable", check.id);
+    } else {
+      assert.ok(reason === "policy-audit" || reason === "policy-denial", `${check.id}: ${reason}`);
+      assert.equal(status, "warn", check.id);
+      assert.equal(confidence, "observed", check.id);
+    }
+    assert.equal(stable.stage, "execution-policy");
+    assert.equal(stable.severity, "warning");
+    assert.deepEqual(stable.evidence, { lookbackMinutes: 5, maximumEvents: 32 });
+    return stable;
+  });
+  assert.equal(channels.size, 0, "Both Windows policy channels must be reported");
+  return { ...report, checks };
+}
+
+test("passive export comparison allows independent Windows policy observations", () => {
+  function sample(reason: string): DoctorReport {
+    return { schemaVersion: 1, mode: "passive", redacted: true, primaryBlockers: [],
+      checks: ["policy.applocker", "policy.code-integrity"].map(id => ({ id, reason, stage: "execution-policy",
+        status: "unknown", confidence: "unavailable", severity: "warning", detail: "Checked recent events.",
+        evidence: { lookbackMinutes: 5, maximumEvents: 32 } })) };
+  }
+  assert.deepEqual(stableWindowsPassiveReport(sample("policy-no-match")), stableWindowsPassiveReport(sample("policy-unavailable")));
+  assert.throws(() => stableWindowsPassiveReport(sample("policy-denial")), /policy\.applocker/);
+});
 
 test("passive Doctor reports saved mode without migrating it, starting workers or sharing private data", () => {
   const parent = windows ? userInfo().homedir : realpathSync(tmpdir());
@@ -71,7 +107,14 @@ test("passive Doctor reports saved mode without migrating it, starting workers o
     const exported = readFileSync(path, "utf8");
     assert.equal(exported.includes(root), false);
     assert.equal(exported.includes(secret), false);
-    assert.deepEqual(JSON.parse(exported), modern);
+    const exportedReport = JSON.parse(exported);
+    if (windows) assert.deepEqual(stableWindowsPassiveReport(exportedReport), stableWindowsPassiveReport(modern));
+    else assert.deepEqual(exportedReport, modern);
+    assert.equal(readFileSync(settingsPath, "utf8"), settings);
+    assert.equal(readFileSync(legacy, "utf8"), config);
+    assert.deepEqual(readdirSync(agent).sort(), ["extensions", "settings.json"]);
+    assert.equal(existsSync(transport), false);
+    assert.equal(existsSync(join(root, secret)), false);
     if (!windows) {
       assert.equal(statSync(dirname(path)).mode & 0o777, 0o700);
       assert.equal(statSync(path).mode & 0o777, 0o600);
