@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { openStore } from "../src/runtime/domain/coordinator/index.mjs";
+import { fixtureProcesses, inspectEmbedded } from "./support/installed-embedded-processes.mjs";
+import { writeCoexistenceWorker } from "./support/installed-coexistence-worker.mjs";
 
 const [pi, root] = process.argv.slice(2);
 assert.ok(pi && root && process.env.COEXIST_REGISTRY);
@@ -16,14 +18,19 @@ const settings = join(agent, "settings.json"), reportPath = join(root, "embedded
 const model = fileURLToPath(new URL("./fixtures/agent/extensions/fake.ts", import.meta.url));
 const reloadProbe = fileURLToPath(new URL("./support/installed-embedded-reload.ts", import.meta.url));
 const lifecyclePath = join(root, "embedded-lifecycle.jsonl");
+const offline = join(root, "embedded-offline.ts"), workerPidFile = join(root, "embedded-worker-pids.jsonl"), releaseWorker = join(root, "release-embedded-worker");
+const cleanupGate = join(root, "release-fixture-background");
+const lastTaskGate = join(root, "release-last-foreground-task");
+const entries = file => readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const artifacts = json(join(root, "artifacts.json"));
 const env = { PATH: `${dirname(pi)}${delimiter}${process.env.PATH}`, HOME: join(root, "home"), LC_ALL: "C", TMPDIR: join(root, "tmp"),
   PI_CODING_AGENT_DIR: agent, PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
   PI_TEST_EMBEDDED_LIFECYCLE: lifecyclePath,
-  npm_config_cache: process.env.npm_config_cache, npm_config_registry: process.env.COEXIST_REGISTRY, npm_config_ignore_scripts: "true" };
+  npm_config_cache: process.env.npm_config_cache, npm_config_registry: process.env.COEXIST_REGISTRY, npm_config_ignore_scripts: "true",
+  npm_config_prefer_offline: "true", npm_config_fetch_retries: "0", npm_config_fetch_timeout: "8000" };
 const hosts = [];
-const report = { stage: "startup", pi: artifacts.piVersion, node: process.version };
+const report = { stage: "startup", pi: artifacts.piVersion, node: process.version, platform: process.platform, arch: process.arch, uid: process.getuid() };
 const opened = child => new Promise(resolve => {
   child.once("exit", (code, signal) => resolve({ code, signal }));
   child.once("error", error => resolve({ error: String(error) }));
@@ -104,7 +111,31 @@ async function close(host) {
 }
 
 const launch = (host, marker, hold) => host.tool("bg_task_spawn", { shell: false, callback: true, timeout_seconds: 30,
-  argv: [process.execPath, "-e", `const fs=require('node:fs');fs.appendFileSync(process.argv[1], 'started\\n');console.log('embedded-proof');${hold ? "setInterval(()=>{},1000);" : ""}`, marker] });
+  argv: [process.execPath, "-e", `const fs=require('node:fs');fs.appendFileSync(process.argv[1], 'started\\n');fs.writeFileSync(process.argv[1]+'.pid',String(process.pid));console.log('embedded-proof');${hold ? "const timer=setInterval(()=>{if(fs.existsSync(process.argv[2]))clearInterval(timer)},25);" : ""}`, marker, cleanupGate] });
+const shared = join(agent, "embedded-shared-background-v1");
+const taskClaim = id => json(join(shared, "supervisor", "tasks", id, "claim.json"));
+
+async function launchWorker(host, label, generation) {
+  const started = await host.tool("subagent_spawn", { prompt: label, model: "openai/gpt-4.1", callback: false, tools: "read", skills: [] });
+  assert.equal(started.isError, false, JSON.stringify(started));
+  assert.equal(started.result.details.executionMode, "direct");
+  const { runId } = started.result.details;
+  const call = await until(`No model call for ${runId}`, () => existsSync(workerPidFile) && entries(workerPidFile).find(entry => entry.runId === runId));
+  assert.equal(call.version, generation["pi-better-subagents"]);
+  assert.equal(call.retainedLease, true, JSON.stringify(call));
+  assert.equal(call.modelPrompt, join(dirname(call.extension), "../../extensions/codex-model-prompt/index.ts"));
+  return call;
+}
+
+async function readWorkerResult(host, worker) {
+  const result = await until(`No terminal Subagent result for ${worker.runId}`, async () => {
+    const reply = await host.tool("subagent_result", { id: worker.runId });
+    return reply.result.details?.status === "completed" && reply.result;
+  });
+  assert.match(JSON.stringify(result.content), /coexistence worker complete/);
+  assert.equal(entries(workerPidFile).filter(call => call.runId === worker.runId).length, 1);
+  return result.details.status;
+}
 function installed(generation) {
   const lock = json(join(agent, "npm/package-lock.json")).packages;
   for (const name of ["pi-better-harness", "pi-better-server"]) {
@@ -245,7 +276,9 @@ try {
   installed(artifacts.candidate);
   const config = json(settings);
   config.packages = ["npm:pi-better-harness"];
-  config.piBetterHarness = { supervisorMode: { enabled: true, scenarios: ["stall-diagnosis"], revision: "installed-embedded" } };
+  config.piBetterHarness = { supervisorMode: { enabled: true, scenarios: ["stall-diagnosis"], revision: "installed-embedded" },
+    subagents: { providerExtensions: { openai: offline }, defaultTools: "read" } };
+  writeCoexistenceWorker({ agent, offline, workerPidFile, releaseWorker });
   writeFileSync(settings, JSON.stringify(config));
   const a = foreground("embedded-A");
   const initial = await a.rpc("get_state");
@@ -266,7 +299,10 @@ try {
     timings.push(performance.now() - at);
   }
   report.activeRpcMs = { samples: timings.length, median: timings.sort((a, b) => a - b)[6], max: timings.at(-1), samplingIntervalMs: 30 };
-  await until("A command did not start", () => existsSync(marker));
+  const commandPid = await until("A command did not start", () => existsSync(`${marker}.pid`) && Number(readFileSync(`${marker}.pid`, "utf8")));
+  report.subagents = { original: await launchWorker(a, "Original-A-Subagent", artifacts.candidate) };
+  process.kill(report.subagents.original.pid, 0);
+  process.kill(commandPid, 0);
   const session = (await a.rpc("get_state")).sessionFile;
   assert.ok(session);
   report.stage = "update-with-active-A";
@@ -288,13 +324,32 @@ try {
   const observed = await b.tool("bg_task_status", { id, verbose: true });
   assert.equal(observed.isError, false, JSON.stringify(observed));
   assert.match(observed.result.content[0].text, /running/);
+  report.activeProcesses = {};
+  inspectEmbedded(root, [a.child.pid, b.child.pid], [taskClaim(id).pid, commandPid], report.activeProcesses, report.subagents.original);
+  const bMarker = join(root, "embedded-B-while-A.executions");
+  const independent = await launch(b, bMarker, false);
+  assert.equal(independent.isError, false, JSON.stringify(independent));
+  assert.equal(independent.result.details.executionMode, "embedded");
+  const independentId = independent.result.details.id;
+  await until("B did not finish independent Background work", async () => {
+    const status = await b.tool("bg_task_status", { id: independentId, verbose: true });
+    assert.equal(status.isError, false, JSON.stringify(status));
+    const text = status.result.content[0].text;
+    if (text.startsWith("Terminal runner evidence is awaiting authoritative server import")) return false;
+    return JSON.parse(text).status === "succeeded";
+  });
+  assert.equal(readFileSync(bMarker, "utf8"), "started\n");
+  process.kill(commandPid, 0);
+  report.b.independentTask = independentId;
+  writeFileSync(releaseWorker, "release");
+  report.subagents.original.status = await readWorkerResult(a, report.subagents.original);
   const stopped = await b.tool("bg_task_stop", { id });
   assert.equal(stopped.isError, false, JSON.stringify(stopped));
   assert.match(stopped.result.content[0].text, /stop|cancel/i);
   assert.equal(readFileSync(marker, "utf8"), "started\n");
   report.b.stopped = id;
   report.stage = "contention";
-  const coordinatorPath = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
+  const coordinatorPath = join(shared, "shared-background.sqlite");
   const lock = new DatabaseSync(coordinatorPath);
   const blockedMarker = join(root, "blocked-task.executions");
   try {
@@ -313,7 +368,6 @@ try {
     report.contention = { launchMs: performance.now() - at, inputMs, requestRefused: true, started: false };
   } finally { lock.close(); }
   const callbackId = `background-terminal:${original.result.details.operationId}`;
-  const entries = file => readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
   const callbacks = () => entries(session).filter(entry => entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(callbackId));
   await until("No native Background completion", () => callbacks().length);
   assert.equal(callbacks().length, 1);
@@ -342,21 +396,32 @@ try {
   assert.equal(callbacks().length, 1);
   report.lifecycle = ["reload", "fork", "new", "resume"];
   report.stage = "independent-work";
-  for (const [host, label] of [[a, "retained-A"], [b, "new-B"]]) {
+  for (const [host, label, generation] of [[a, "retained-A", artifacts.candidate], [b, "new-B", artifacts.next]]) {
     const next = await launch(host, join(root, `${label}.executions`), false);
     assert.equal(next.isError, false, JSON.stringify(next));
     assert.equal(next.result.details.executionMode, "embedded");
+    const worker = await launchWorker(host, label, generation);
+    report.subagents[label] = { ...worker, status: await readWorkerResult(host, worker) };
   }
   assert.equal(existsSync(join(agent, "server-registration-v1.json")), false);
   report.stage = "last-foreground-exit";
-  const gate = join(root, "release-last-foreground-task"), effect = join(root, "last-foreground-task-result");
+  const effect = join(root, "last-foreground-task-result");
+  const lastPid = join(root, "last-foreground-task.pid");
   const pending = await a.tool("bg_task_spawn", { shell: false, callback: false, timeout_seconds: 20,
-    argv: [process.execPath, "-e", "const fs=require('node:fs');const t=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(t);fs.appendFileSync(process.argv[2],'finished');}},25);", gate, effect] });
+    argv: [process.execPath, "-e", "const fs=require('node:fs');fs.writeFileSync(process.argv[3],String(process.pid));const t=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(t);fs.appendFileSync(process.argv[2],'finished');}},25);", lastTaskGate, effect, lastPid] });
   assert.equal(pending.isError, false, JSON.stringify(pending));
   const running = pending.result.details.id;
+  await until("The last foreground's command did not start", () => existsSync(lastPid));
+  const lastTaskPids = [taskClaim(running).pid, Number(readFileSync(lastPid, "utf8"))];
+  rmSync(releaseWorker);
+  const lastWorker = await launchWorker(a, "Original-A-Subagent at last foreground exit", artifacts.candidate);
+  process.kill(lastWorker.pid, 0);
   await close(b);
   await close(a);
-  writeFileSync(gate, "release");
+  await until("Direct Subagent survived foreground shutdown", () => !fixtureProcesses(root, [lastWorker.pid]).some(row => row.pid === lastWorker.pid));
+  report.lastForegroundExit = { task: running, directSubagentExited: lastWorker.runId, survivors: {} };
+  inspectEmbedded(root, [], lastTaskPids, report.lastForegroundExit.survivors);
+  writeFileSync(lastTaskGate, "release");
   await until("Detached runner did not finish its already-admitted command", () => existsSync(effect));
   assert.equal(readFileSync(effect, "utf8"), "finished");
   const recovered = foreground("embedded-recover", session);
@@ -364,7 +429,7 @@ try {
   assert.equal(status.isError, false, JSON.stringify(status));
   assert.match(status.result.content[0].text, /succeeded/);
   await close(recovered);
-  report.lastForegroundExit = { task: running, detachedRunnerFinished: true, terminalResultObservedOnResume: true };
+  Object.assign(report.lastForegroundExit, { detachedRunnerFinished: true, terminalResultObservedOnResume: true });
   report.stage = "navigator-controls";
   report.navigator = await navigator(coordinatorPath);
   report.stage = "supervisor-native-recipient";
@@ -468,12 +533,21 @@ try {
   console.error(`Installed Embedded failed at ${report.stage}: ${report.firstFailure}`);
   process.exitCode = 1;
 } finally {
+  if (!existsSync(releaseWorker)) writeFileSync(releaseWorker, "release");
+  writeFileSync(cleanupGate, "release");
+  if (!existsSync(lastTaskGate)) writeFileSync(lastTaskGate, "release");
   for (const host of hosts) host.child.stdin.end();
   const timer = setTimeout(() => { for (const host of hosts) host.child.kill("SIGKILL"); }, 5000);
   report.exits = await Promise.all(hosts.map(host => host.exit));
   clearTimeout(timer);
-  if (report.exits.some(exit => exit.code !== 0)) {
-    report.cleanupFailure = { stage: "foreground shutdown", exits: report.exits };
+  try {
+    assert.ok(report.exits.every(exit => exit.code === 0), JSON.stringify(report.exits));
+    await until("Fixture processes survived cleanup", () => {
+      report.remainingProcesses = fixtureProcesses(root);
+      return report.remainingProcesses.length === 0;
+    }, 5000);
+  } catch (error) {
+    report.cleanupFailure = String(error.stack ?? error);
     process.exitCode = 1;
   }
   writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");

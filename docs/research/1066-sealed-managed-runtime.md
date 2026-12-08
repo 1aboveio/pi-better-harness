@@ -1,5 +1,7 @@
 # #1066 evidence for a sealed Windows managed runtime
 
+The #1107 process-local host decision superseded this research direction for Embedded. The findings below record the original experiments. Managed (Daemon) still serves remote and unattended operation and retains its staging and admission checks. Installed Windows Embedded and migration parity remain tracked in #1116. [Process-local runtime hosts](../adr/0036-process-local-runtime-hosts.md) · [Qualification issue](https://github.com/1aboveio/pi-better-harness/issues/1116)
+
 **No-Go for changing code-ancestor ACL admission with A, B, C1 or C2 today. Go for a C1 proof of concept under the current strict policy.** B's minimal hook leaves two externally influenced resolution APIs observable on the pinned Node. C1 is the smaller recurring download when the verified Node pin is already cached and removes host-side npm from staging. C2 is worth qualifying if a single offline package has material deployment value. The C artifacts below measure preassembly, and neither has demonstrated a sealed runtime. Product Manager owns the delivery decision. [Issue #1066](https://github.com/1aboveio/pi-better-harness/issues/1066)
 
 ## Evidence boundaries and trust

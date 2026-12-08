@@ -114,6 +114,11 @@ function installedTree(npm: string) {
 const key = Symbol.for("pi-better-harness:wave-0-generation-v2");
 const selections: Map<string, Generation> = (globalThis as any)[key] ??= new Map();
 
+export function isEmbeddedInstallation(agent: string, installed: string) {
+  return ["darwin", "linux"].includes(process.platform) &&
+    installed === join(realpathSync(agent), "npm", "node_modules", "pi-better-harness");
+}
+
 /** A published directory is selected by one foreground only. Readers of its
  * FIFO are inherited across spawn and give the kernel the last-reference check.
  * No new reader can appear after all readers have closed their descriptors. */

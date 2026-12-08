@@ -3391,7 +3391,9 @@ function installSubagents(pi, managed, generationFd) {
                 ? ["--extension", join(selfDir(), "child-codemode.ts")] : [];
             // An isolated worker skips the foreground Harness package. Load just
             // its model prompt, preserving old continuations' frozen extension list.
-            const harnessRoot = resolution.mode !== "inherit" && workerResolvePath("npm:pi-better-harness");
+            const harnessRoot = resolution.mode !== "inherit" && (generationFd === undefined
+                ? workerResolvePath("npm:pi-better-harness")
+                : dirname(dirname(selfDir())));
             const modelPrompt = harnessRoot && join(harnessRoot, "extensions", "codex-model-prompt", "index.ts");
             const modelPromptArgs = modelPrompt && existsSync(modelPrompt) &&
                 (!resume?.recipe.extensionArgs || resume.recipe.extensionArgs.includes(modelPrompt))

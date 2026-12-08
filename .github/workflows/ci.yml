@@ -837,7 +837,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install --yes tmux bubblewrap
+          sudo apt-get install --yes tmux bubblewrap lsof
           if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
