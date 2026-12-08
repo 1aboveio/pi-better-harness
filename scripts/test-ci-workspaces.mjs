@@ -65,7 +65,7 @@ function parseShard(args) {
 
 // Keep longer suites apart while retaining the same workspace discovery.
 const sixWayAssignments = new Map([
-  ["packages/pi-better-background-tasks", 3],
+  ["packages/pi-better-background-tasks", 2],
   ["packages/pi-better-sandbox", 5],
   ["packages/sandbox-diagnostics", 6],
 ]);
