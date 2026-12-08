@@ -14,6 +14,8 @@ import { RuntimeResultSupervision } from "./result-supervision.ts";
 import { runtimeTemporaryNames } from "./root.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
 import { openSharedBackground, type SharedBackground, type SharedBackgroundStage } from "./shared-background.ts";
+import { CatalogAdmission } from "./catalog-admission.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview } from "./supervisor-recipient.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -39,11 +41,15 @@ export function startEmbeddedProbe(agentDirectory: string, log = (_message: stri
 }
 
 /** Opt-in shared local Background execution for cooperating process-local hosts. */
-export async function startSharedEmbeddedBackground(agentDirectory: string, log = (_message: string) => {}, onStage?: (stage: SharedBackgroundStage) => void) {
+export async function startSharedEmbeddedBackground(agentDirectory: string, options: {
+  log?: (message: string) => void;
+  onStage?: (stage: SharedBackgroundStage) => void;
+  currentSupervisorReview?: CurrentSupervisorReview;
+} = {}) {
   const agentDir = realpathSync(getAgentDir());
   if (agentDirectory !== agentDir) throw new Error("Shared Embedded Background requires the actual Pi agent directory");
   const instance = randomUUID();
-  const shared = openSharedBackground(agentDir, instance, onStage);
+  const shared = openSharedBackground(agentDir, instance, options.onStage);
   const deadline = performance.now() + 1000;
   for (;;) {
     shared.verify();
@@ -57,12 +63,12 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, log 
     }
     try { shared.activate(); }
     catch (error) { lease.release(); throw error; }
-    return startEmbedded(shared.root, instance, log, shared, lease);
+    return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview);
   }
 }
 
 function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground,
-  lease = acquireMutationStore(root)) {
+  lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview) {
   const ports: Map<string, unknown> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
   if (ports.has(root)) {
     lease.release();
@@ -77,6 +83,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   let supervision: RuntimeResultSupervision | undefined;
   let stopping: Promise<void> | undefined;
   const requests = new Set<Promise<unknown>>();
+  let catalogAdmission: CatalogAdmission | undefined, recipient: SupervisorRecipientRuntime | undefined;
+  const attachment = {};
   const resultPort = { status() {
     supervision ??= new RuntimeResultSupervision(root, instance, undefined, shared);
     supervision.reconcile();
@@ -87,7 +95,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     catch (error) { void work.close().finally(lease.release); throw error; }
   }
   ports.set(root, resultPort);
-  const client = createLocalWorkClient(work, root, { capabilities: shared ? capabilities.concat("runtime-shared-background-v1") : capabilities, dispatch(command) {
+  const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1") : capabilities;
+  const client = createLocalWorkClient(work, root, { capabilities: currentSupervisorReview ? localCapabilities.concat("runtime-supervisor-review-recipient-v1") : localCapabilities, dispatch(command) {
     const type = String(command.type);
     if (reads.has(type)) return;
     const request = Promise.resolve().then(async () => {
@@ -101,6 +110,23 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
       if (type === "runtime_result_supervision") {
         if (Object.keys(command).some(key => key !== "id" && key !== "type")) throw new Error("Unsupported supervision field");
         return resultPort.status();
+      }
+      if (shared && currentSupervisorReview && (type === "runtime_bind_catalog_host" || type === SUPERVISOR_RECIPIENT_COMMAND)) {
+        shared.verify();
+        const release = lease.budget.enter("control");
+        if (!release) throw new Error("runtime-overloaded: control source capacity");
+        try {
+          catalogAdmission ??= new CatalogAdmission(root, instance);
+          if (type === "runtime_bind_catalog_host") {
+            if (catalogAdmission.read(command.authority).pid !== process.pid) throw new Error("catalog-host-identity-refused");
+            catalogAdmission.bind(command.authority, attachment);
+            return { bound: true };
+          }
+          if (command.events === true) throw new Error("Shared Embedded recipients use explicit polling");
+          const reviews = lease.store.supervisorReviews();
+          recipient ??= new SupervisorRecipientRuntime(root, catalogAdmission, () => reviews, currentSupervisorReview, undefined, shared.agentDir);
+          return await recipient.handle(attachment, command, () => {});
+        } finally { release(); }
       }
       if (cancellationCommands.has(type)) {
         const release = lease.budget.enter("control");
@@ -121,6 +147,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     return stopping ??= Promise.resolve().then(async () => {
       client.close();
       await Promise.allSettled(requests);
+      recipient?.close(attachment);
+      catalogAdmission?.close(attachment);
       try { await (await background?.catch(() => undefined))?.close(); }
       finally {
         try { await cancellation?.close(); }

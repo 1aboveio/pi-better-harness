@@ -54,14 +54,16 @@ export class SupervisorRecipientRuntime {
   private readonly sockets = new Map<object, Attachment>();
   private readonly recipients = new Map<string, Attachment>();
   private readonly agentDir: string;
+  private readonly settingsRoot: string;
   private readonly admission: CatalogAdmission;
   private readonly reviews: () => Journal;
   private readonly current: CurrentSupervisorReview;
   private readonly attached?: (scope: RecipientScope, path: unknown) => void;
 
   constructor(agentDir: string, admission: CatalogAdmission, reviews: () => Journal, current: CurrentSupervisorReview,
-    attached?: (scope: RecipientScope, path: unknown) => void) {
+    attached?: (scope: RecipientScope, path: unknown) => void, settingsRoot = agentDir) {
     this.agentDir = agentDir;
+    this.settingsRoot = settingsRoot;
     this.admission = admission;
     this.reviews = reviews;
     this.current = current;
@@ -71,7 +73,7 @@ export class SupervisorRecipientRuntime {
   /** Invoke after confirmation commits. The wake contains an ID only. */
   notify(review: SupervisorReviewRecord) {
     if (review.delivery?.status !== "pending" || review.owner.kind !== "parent-session" || review.owner.assignmentId != null) return;
-    if (!reviewRevision(this.agentDir, review.scenario, review.owner.sessionId)) return;
+    if (!reviewRevision(this.settingsRoot, review.scenario, review.owner.sessionId)) return;
     this.recipients.get(recipientKey(review.owner))?.wake({ type: SUPERVISOR_RECIPIENT_EVENT, reviewId: review.id });
   }
 
@@ -180,7 +182,7 @@ export class SupervisorRecipientRuntime {
       reviews.recordDeliveryReceipt(delivery, { entryId, deliveredAt, deliveryId, recipient: delivery.owner, approvedText: delivery.approvedText });
       return { status: "recorded" };
     }
-    const setting = () => reviewRevision(this.agentDir, review.scenario, attachment.scope.sessionId);
+    const setting = () => reviewRevision(this.settingsRoot, review.scenario, attachment.scope.sessionId);
     const revision = setting();
     // A stall check may retire a stale draft even after its owner loses eligibility.
     if ((!revision && (action !== "check" || review.scenario !== "stall-diagnosis")) || delivery.status !== "pending" || delivery.attempts)

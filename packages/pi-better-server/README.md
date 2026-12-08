@@ -23,6 +23,8 @@ The installer returns `ready` after verifying the live socket, or `deferred` whi
 
 The coordinator, Supervisor records, and admission grants live in `embedded-shared-background-v1` under the agent directory. Use this directory only through the shared API. Startup refuses legacy database history at that path before opening the Supervisor directory for execution. It can recover a durable receipt or observe the original worker after an owner exits. An ambiguous launch or notification handoff retains its evidence without automatic replay. The normal task result remains queryable by scope and task ID.
 
+A host with an authoritative `currentSupervisorReview` verifier can attach a polling Supervisor recipient. The recipient uses the existing Catalog grant, writer fence, and steering receipt. The caller remains responsible for opening the correct native session and persisting the actual steering entry before acknowledging it.
+
 ```sh
 node src/cli.ts        # Node >= 22.18 runs the .ts directly
 ```

@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { executionOwnerAbsent } from "../src/runtime/shared-background.ts";
+import { openStore } from "../../operation-coordinator/src/store.ts";
 // @ts-expect-error Generated admission identity implementation.
 import { readAdmissionStartToken, readProcessStartTokenFresh } from "../src/runtime/domain/background-service/process-identity.domain.mjs";
 
@@ -30,6 +31,9 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "pi-shared-background-")));
   const agent = join(directory, "agent"), workspace = join(directory, "workspace");
   for (const path of [agent, workspace]) mkdirSync(path, { mode: 0o700 });
+  if (!fault) writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: {
+    enabled: true, scenarios: ["delivery-drift"], scope: "all",
+  } } }), { mode: 0o600 });
   const cli = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "cli.js");
   const extension = fileURLToPath(new URL("./support/shared-embedded-fixture.ts", import.meta.url));
   const participants = ["first", "second"];
@@ -176,6 +180,25 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
       assert.equal(claimed[0].receiptId, `background-terminal:${operationId}`);
       assert.equal(notifications.filter(item => item.ack?.receipted === true).length, 1);
       assert.ok(notifications.every(item => item.foreign.deliveries.length === 0 && item.repeated.deliveries.length === 0));
+      await until("both Supervisor recipient attachments", () => participants.every(name => existsSync(pathFor(name, "recipient"))));
+      const store = openStore({ path: join(hosts[0].root, "operation-coordinator.sqlite"), sharedBackground: true });
+      try {
+        const reviews = store.supervisorReviews();
+        const current = { outcomeRevision: "fixture-outcome", evidenceRevision: "fixture-evidence" };
+        const { record: review } = reviews.recordReview({ owner: { kind: "parent-session", workspace, sessionId: "cooperating-session", branchId: "steering-branch" },
+          scenario: "delivery-drift", subject: "fixture/task", outcomeRevision: current.outcomeRevision,
+          evidence: { revision: current.evidenceRevision, capturedAt: Date.now(), summary: "Fixture evidence", links: [] },
+          reason: "Fixture review", originalText: "Inspect the fixture result.", verification: "Read terminal revision 1." });
+        reviews.decide(review, { action: "confirm", expectedReviewRevision: review.revision, expectedEvidenceRevision: current.evidenceRevision, current });
+        signal("steer");
+        await until("both steering responses", () => participants.every(name => existsSync(pathFor(name, "steering"))));
+        assert.equal(participants.filter(name => read(pathFor(name, "steering")).status === "claimed").length, 1);
+        const entry = read(join(directory, "steering-entry.json"));
+        const delivered = reviews.get(review)?.delivery;
+        assert.equal(delivered?.attempts, 1);
+        assert.equal(delivered?.approvedText, entry.text);
+        assert.equal(delivered?.receipt?.entryId, entry.entryId);
+      } finally { store.close(); }
       t.diagnostic(JSON.stringify({ hosts, admissionsMs: admissions.map(item => item.ms), operationId, taskId: id, worker: claim.pid,
         command: Number(readFileSync(join(directory, "executions"), "utf8")), readMetrics: results.map(({ queryCount, sqlite, indexConnections, mutations }) => ({ queryCount, sqlite, indexConnections, mutations })) }));
     } finally { database.close(); }

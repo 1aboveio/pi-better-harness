@@ -4,8 +4,9 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { startSharedEmbeddedBackground } from "../../src/runtime/embedded.ts";
+import { withSupervisorRecipientWriter } from "../../src/runtime/supervisor-recipient.ts";
 // @ts-expect-error Generated admission identity implementation.
-import { readAdmissionStartToken } from "../../src/runtime/domain/background-service/process-identity.domain.mjs";
+import { readAdmissionStartToken, readProcessStartTokenFresh } from "../../src/runtime/domain/background-service/process-identity.domain.mjs";
 
 export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
@@ -22,11 +23,12 @@ export default function (pi: ExtensionAPI) {
     let host: Awaited<ReturnType<typeof startSharedEmbeddedBackground>> | undefined;
     try {
       const fault = process.env.SHARED_BACKGROUND_FAULT;
-      host = await startSharedEmbeddedBackground(getAgentDir(), message => console.error(message), stage => {
+      host = await startSharedEmbeddedBackground(getAgentDir(), { log: message => console.error(message), onStage: stage => {
         if (stage !== fault) return;
         write("fault", stage);
         process.kill(process.pid, "SIGKILL");
-      });
+      }, currentSupervisorReview: process.env.SHARED_BACKGROUND_CALLBACKS === "1"
+        ? () => ({ outcomeRevision: "fixture-outcome", evidenceRevision: "fixture-evidence" }) : undefined });
       const hello = await host.client.ready;
       const owner = { kind: "parent-session", workspace: ctx.cwd, sessionId: "cooperating-session" };
       const scope = { background: true, cwd: ctx.cwd, sessionId: owner.sessionId };
@@ -82,6 +84,31 @@ export default function (pi: ExtensionAPI) {
         const ack = delivery.deliveries[0] && await request("receipt", "__background_receipt", { token: delivery.deliveries[0].token, delivered: true });
         const repeated = await request("repeat-poll", "__background_poll", {});
         write("notification", { foreign, delivery, ack, repeated });
+        const dir = join(host.root, "catalog-host-admission");
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const id = randomUUID(), secret = randomBytes(32).toString("hex"), branchId = "steering-branch";
+        const authority = { id, secret, generation: "fixture", cwd: ctx.cwd, branchId, sessionId: owner.sessionId };
+        writeFileSync(join(dir, `${id}.json`), JSON.stringify({ ...authority, secret: undefined,
+          version: 1, serverInstance: hello.instanceId, secretHash: createHash("sha256").update(secret).digest("hex"),
+          pid: process.pid, pidStartTime: readProcessStartTokenFresh(process.pid), overlayDigest: "0".repeat(64), projectTrusted: true,
+        }), { mode: 0o600, flag: "wx" });
+        const recipient = (action: string, fields = {}) => host!.client.request("runtime_supervisor_recipient", { action, ...fields });
+        await host.client.request("runtime_bind_catalog_host", { authority });
+        const { writerId } = await recipient("attach", { authority, writerFence: true });
+        write("recipient", { writerId });
+        await wait("steer");
+        const { reviews: [{ delivery: approved }] } = await recipient("list");
+        const ref = { reviewId: approved.id, deliveryId: approved.deliveryId };
+        const claim = await recipient("claim", ref);
+        if (claim.status === "claimed") {
+          const entryId = withSupervisorRecipientWriter(host.root, owner, writerId, () => {
+            const entryId = randomUUID();
+            writeFileSync(join(files, "steering-entry.json"), JSON.stringify({ entryId, text: approved.approvedText }), { flag: "wx" });
+            return entryId;
+          });
+          if (entryId) await recipient("receipt", { ...ref, entryId, deliveredAt: Date.now() });
+        }
+        write("steering", claim);
       }
       await wait("exit");
     } catch (error) { write("failure", String((error as Error).stack ?? error)); }
