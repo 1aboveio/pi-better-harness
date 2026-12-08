@@ -74,8 +74,11 @@ test("the exported shared Background boundary isolates fresh requests in both pi
             assert.deepEqual(filesAndBytes(agent), before);
             observations.refusalBefore = before;
             observations.refusalAfter = filesAndBytes(agent);
-            assert.throws(() => openStore({ path, sharedBackground: true }), /private POSIX namespace/);
+            assert.throws(() => openStore({ path, sharedBackground: true }), {
+                code: "coordination-compatibility", message: /reserved database in a canonical private namespace/,
+            });
             assert.deepEqual(filesAndBytes(agent), before);
+            observations.missingNamespaceAfter = filesAndBytes(agent);
             mkdirSync(isolated, { mode: 0o700 });
             const emptyNamespace = filesAndBytes(agent);
             assert.throws(() => openStore({ path: join(isolated, "operation-coordinator.sqlite"), sharedBackground: true }), /reserved database/);

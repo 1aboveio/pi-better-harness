@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createHash } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isPermissionBlocker, permissionBlockerKey, type PermissionBlocker } from "./shared-permission-blocker.js";
@@ -12,6 +13,10 @@ import { EXTENSION_NAME } from "./types.js";
  */
 export const MAX_PERMISSION_BLOCKERS = 32;
 export const MAX_PERMISSION_RECORDS = 128;
+
+// Normalized source digest of the generation-aware Harness Subagent entry.
+// The installed producer test checks this against the actual packed wrapper.
+const RETAINED_SUBAGENT_WRAPPER = "b73e4f9b25170b62cd223020ef338b1e6036c8e0d7eac9f1ca8588e3db9ff1af";
 
 export type PermissionRecord =
   | { version: 1; kind: "permission-hold"; goalId: string; blocker: PermissionBlocker; at: number }
@@ -104,8 +109,10 @@ export function isParentBlockerProducer(pi: ExtensionAPI, toolName: string): boo
     if (!Array.isArray(manifest.pi?.extensions) || !manifest.pi.extensions.includes("extensions/subagents/index.ts") ||
         typeof manifest.dependencies?.["pi-better-subagents"] !== "string" ||
         !Array.isArray(manifest.bundledDependencies) || !manifest.bundledDependencies.includes("pi-better-subagents")) return false;
-    // The SDK attributes tools to the loaded wrapper. Admit only the shipped literal shim, not arbitrary imports.
-    if (readFileSync(path, "utf8").trim() !== 'export { default } from "../../node_modules/pi-better-subagents/index.ts";') return false;
+    // The SDK attributes tools to the loaded wrapper. Require a known shipped source.
+    const wrapper = readFileSync(path, "utf8").trim();
+    if (wrapper !== 'export { default } from "../../node_modules/pi-better-subagents/index.ts";' &&
+        createHash("sha256").update(wrapper.replaceAll("\r\n", "\n")).digest("hex") !== RETAINED_SUBAGENT_WRAPPER) return false;
     return isSubagentEntry(realpathSync(join(root, "node_modules/pi-better-subagents/index.ts")));
   } catch {
     return false;
