@@ -429,13 +429,21 @@ export function openStore(options: StoreOptions): Store {
     const store: Store = {
         overdueOperations() { alive(); return overdueOperations(ctx); },
         expireWaits() { alive(); return expireWaits(ctx); },
-        subagentLaunchJournal() { alive(); return new SubagentLaunchJournal(ctx, alive); },
+        subagentLaunchJournal() {
+            if (coordinationStatus().storageSchema !== SCHEMA_VERSION) {
+                throw new StoreError("coordination-compatibility", "Managed worker launches require the compatible schema-4 coordinator. Enrolled stores exclude the legacy worker bootstrap.");
+            }
+            return new SubagentLaunchJournal(ctx, alive);
+        },
         supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive); },
         supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },
         resultScopeManaged(scope) { alive(); return resultScopeManaged(ctx, scope); },
         handoffResultScope(input) { alive(); return handoffResultScope(ctx, input); },
         resultSupervision(id) { alive(); return resultSupervision(ctx, id); },
-        hasSubagentManagement() { alive(); return Boolean(ctx.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subagent_management'").get()); },
+        hasSubagentManagement() {
+            alive();
+            return !enrolled && Boolean(getRow(ctx, "SELECT 1 FROM subagent_management WHERE singleton=1"));
+        },
         serverAssignmentCleanupRevision() { alive(); return serverAssignmentCleanupRevision(ctx); },
         serverAssignmentCleanup(limit, after) { alive(); return serverAssignmentCleanup(ctx, limit, after); },
         resultSupervisionChanges(after) { alive(); return resultSupervisionChanges(ctx, after); },

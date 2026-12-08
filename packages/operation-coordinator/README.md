@@ -54,7 +54,10 @@ file have their own contracts. The observation file grants read-only access.
   revision of an untouched historical operation is `0`. This revision is
   separate from its terminal revision. An already-open current handle checks
   compatibility inside its write transaction before acquiring or changing
-  ownership. SQLite guards existing authority records for older connections.
+  ownership. SQLite guards authority records for older connections. Schema-4
+  expansion also provisions the production launch journal and its guards in
+  that transaction, including when reopening a store with the previous guard
+  marker. An empty journal leaves current daemon recovery idle.
 - `openStore({ path, coordination: { requires } })` admits protocols 1 and 2,
   operation record version 1, and the `operation-revisions-v1` capability.
   `store.coordinationStatus()` reports the selected protocol and on-disk versions.

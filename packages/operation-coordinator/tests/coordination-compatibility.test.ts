@@ -117,6 +117,56 @@ test("already-open and restarted legacy writers preserve operation revisions thr
     assert.throws(() => store.contractCoordination(), { code: "migration-deferred", message: /Legacy Direct, Daemon and worker absence/ });
 });
 
+for (const order of ["fresh", "legacy-open-first", "legacy-journal-first", "previous-marker-no-journal", "previous-marker-with-journal"]) {
+    test(`schema-4 expansion protects the production launch journal (${order})`, deadline, async t => {
+        const { path, cleanup } = scratch(t);
+        const previousMarker = order.startsWith("previous-marker-");
+        const journalExists = order === "legacy-journal-first" || order === "previous-marker-with-journal";
+        if (previousMarker) {
+            openStore({ path }).close();
+            const db = new DatabaseSync(path);
+            try {
+                // Recreate the previous release's completed expansion before a journal existed.
+                db.exec(`DROP TABLE IF EXISTS subagent_management;
+                    DROP TABLE IF EXISTS subagent_launch_intents;
+                    UPDATE schema_meta SET value='1' WHERE key='coordination_authority_guards'`);
+            } finally { db.close(); }
+        }
+
+        const old = consumer(cleanup);
+        if (order !== "fresh") {
+            assert.equal((await old.request("open", { path, legacy })).ok, true);
+            if (journalExists) assert.deepEqual(await old.request("journal", { id: "retained" }), { ok: true, result: { epoch: 1, state: "accepted" } });
+        }
+        const store = openStore({ path });
+        cleanup.push(() => store.close());
+        const db = new DatabaseSync(path, { readOnly: true });
+        cleanup.push(() => db.close());
+        const tables = ["subagent_launch_intents", "subagent_management"];
+        assert.deepEqual(db.prepare(`SELECT name FROM sqlite_master WHERE type='table'
+            AND name IN (?, ?) ORDER BY name`).all(...tables).map(row => row.name), tables,
+        "expanded schema must already contain both production journal tables");
+        for (const table of tables) {
+            const guards = db.prepare("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name=? ORDER BY name").all(table);
+            assert.deepEqual(guards.map(row => row.name), ["delete", "insert", "update"].map(event => `coordination_${table}_${event}`),
+                `expanded schema must guard all ownership writes to ${table}`);
+            assert.ok(guards.every(row => /coordination_layout/.test(String(row.sql)) && /RAISE\(ABORT/.test(String(row.sql))));
+        }
+        assert.equal(store.hasSubagentManagement(), journalExists, "empty provisioned tables must leave startup recovery idle");
+        if (journalExists) {
+            assert.equal(db.prepare("SELECT epoch FROM subagent_management WHERE singleton=1").get()?.epoch, 1);
+            assert.equal(db.prepare("SELECT state FROM subagent_launch_intents WHERE request_key='retained'").get()?.state, "accepted");
+        }
+        if (order === "fresh") assert.equal((await old.request("open", { path, legacy })).ok, true);
+        assert.deepEqual(await old.request("journal", { id: "compatible" }), { ok: true, result: { epoch: 1, state: "accepted" } });
+        assert.equal(store.hasSubagentManagement(), true);
+        const journal = store.subagentLaunchJournal();
+        assert.equal(journal.read("owner", "compatible")?.state, "accepted");
+        journal.finish("owner", "compatible", 1, { status: "complete" });
+        assert.equal(journal.read("owner", "compatible")?.state, "returned");
+    });
+}
+
 test("unknown requirements, layout and record states refuse without overwriting data", deadline, t => {
     const { path, cleanup } = scratch(t);
     for (const requires of [{ protocol: 3 }, { operationRecordVersion: 2 }, { capabilities: ["wave-0-observation-v1"] }]) {

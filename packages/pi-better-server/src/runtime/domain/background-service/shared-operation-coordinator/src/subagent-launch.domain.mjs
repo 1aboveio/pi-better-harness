@@ -1,9 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/subagent-launch.ts. Do not edit directly.
 // Generated from packages/operation-coordinator/src/subagent-launch.ts. Do not edit directly.
 import { createHash, randomBytes } from "node:crypto";
-import { guardManagedLaunchTables } from "./compatibility.domain.mjs";
-import { StoreError } from "./errors.domain.mjs";
-import { SCHEMA_VERSION } from "./types.domain.mjs";
 /** Fixed launch journal on the coordinator's existing connection and transaction. */
 export class SubagentLaunchJournal {
     context;
@@ -11,18 +8,6 @@ export class SubagentLaunchJournal {
     constructor(context, alive) {
         this.context = context;
         this.alive = alive;
-        this.transaction(() => {
-            const schema = this.db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value;
-            if (schema !== String(SCHEMA_VERSION)) {
-                throw new StoreError("coordination-compatibility", "Managed worker launches require the compatible schema-4 coordinator. Enrolled stores exclude the legacy worker bootstrap.");
-            }
-            this.db.exec(`CREATE TABLE IF NOT EXISTS subagent_launch_intents (
-                owner TEXT NOT NULL, request_key TEXT NOT NULL, digest TEXT NOT NULL,
-                epoch INTEGER NOT NULL, state TEXT NOT NULL, attempts TEXT NOT NULL, result TEXT,
-                PRIMARY KEY(owner, request_key));
-                CREATE TABLE IF NOT EXISTS subagent_management (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance TEXT NOT NULL, epoch INTEGER NOT NULL);`);
-            guardManagedLaunchTables(this.context);
-        });
     }
     get db() { this.alive(); return this.context.db; }
     transaction(run) { this.alive(); return this.context.transaction(run); }

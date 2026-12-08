@@ -24,6 +24,10 @@ process.on("message", async ({ action, path, protocol, role, buildId, legacy, id
             result = store.contractCoordination();
         } else if (action === "epoch") {
             result = store.cancellationRuntimeEpoch(id);
+        } else if (action === "journal") {
+            const journal = store.subagentLaunchJournal();
+            const epoch = journal.epoch("legacy-manager");
+            result = { epoch, state: journal.accept("owner", id, "digest", epoch).state };
         } else if (action === "abandon-workers") {
             // Model an unclean process exit with actual enrollments from the public API.
             const { openStore } = await import(candidate);

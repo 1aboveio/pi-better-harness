@@ -109,28 +109,42 @@ function guardTable(ctx: StoreContext, table: string, columns: Record<string, re
     }
 }
 
-export function guardManagedLaunchTables(ctx: StoreContext): void {
-    for (const table of ["subagent_management", "subagent_launch_intents"]) {
-        if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", table)) guardTable(ctx, table, {}, true);
-    }
+function installManagedLaunchJournal(ctx: StoreContext): void {
+    // The prior client can create these tables as soon as expansion commits.
+    ctx.db.exec(`CREATE TABLE IF NOT EXISTS subagent_launch_intents (
+        owner TEXT NOT NULL, request_key TEXT NOT NULL, digest TEXT NOT NULL,
+        epoch INTEGER NOT NULL, state TEXT NOT NULL, attempts TEXT NOT NULL, result TEXT,
+        PRIMARY KEY(owner, request_key));
+        CREATE TABLE IF NOT EXISTS subagent_management (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance TEXT NOT NULL, epoch INTEGER NOT NULL)`);
+    guardTable(ctx, "subagent_management", {}, true);
+    guardTable(ctx, "subagent_launch_intents", {}, true);
 }
 
-function installAuthorityGuards(ctx: StoreContext): void {
-    if (getRow(ctx, "SELECT 1 FROM schema_meta WHERE key='coordination_authority_guards'")) return;
-    for (const table of ["coordinator_state", "discovery_claims", "task_cancellation_authorities", "task_cancellation_requests",
-        "assignment_bindings", "assignment_attempts", "assignment_outcomes", "assignment_outcome_waits", "assignment_repairs",
-        "operation_evidence", "evidence_reads", "evidence_pins", "background_parent_callbacks", "assignment_cleanup_pending",
-        "supervisor_reviews", "supervisor_review_deliveries", "supervisor_review_attempts", "supervisor_delivery_claims", "supervisor_events"]) {
-        guardTable(ctx, table);
+function installAuthorityGuards(ctx: StoreContext, schema: number): void {
+    const marker = "coordination_authority_guards";
+    const version = getRow(ctx, "SELECT value FROM schema_meta WHERE key=?", marker)?.value;
+    if (version === undefined) {
+        for (const table of ["coordinator_state", "discovery_claims", "task_cancellation_authorities", "task_cancellation_requests",
+            "assignment_bindings", "assignment_attempts", "assignment_outcomes", "assignment_outcome_waits", "assignment_repairs",
+            "operation_evidence", "evidence_reads", "evidence_pins", "background_parent_callbacks", "assignment_cleanup_pending",
+            "supervisor_reviews", "supervisor_review_deliveries", "supervisor_review_attempts", "supervisor_delivery_claims", "supervisor_events"]) {
+            guardTable(ctx, table);
+        }
+        run(ctx, "INSERT INTO schema_meta VALUES (?, '1')", marker);
+    } else if (version !== "1" && version !== "2") {
+        throw new StoreError("coordination-compatibility", "Unknown coordinator authority guard version. Records are left in place.");
     }
-    guardManagedLaunchTables(ctx);
-    run(ctx, "INSERT INTO schema_meta VALUES ('coordination_authority_guards','1')");
+    if (schema === SCHEMA_VERSION && version !== "2") {
+        installManagedLaunchJournal(ctx);
+        run(ctx, "UPDATE schema_meta SET value='2' WHERE key=?", marker);
+    }
 }
 
 export function installCoordination(ctx: StoreContext, schema: number, protocol: number): void {
     if (getRow(ctx, "SELECT 1 FROM schema_meta WHERE key IN (?, ?, ?)", LAYOUT, PROTOCOL_FLOOR, RECORD_VERSION)) {
         verifyCoordination(ctx, protocol);
-        installAuthorityGuards(ctx);
+        installAuthorityGuards(ctx, schema);
         return;
     }
     const table = revisionTable(schema);
@@ -166,7 +180,7 @@ export function installCoordination(ctx: StoreContext, schema: number, protocol:
         run(ctx, "INSERT INTO schema_meta VALUES (?, '1')", WORKER_EXCLUSION);
     }
     run(ctx, "INSERT INTO schema_meta VALUES (?, '1'), (?, '1'), (?, ?)", LAYOUT, PROTOCOL_FLOOR, RECORD_VERSION, String(OPERATION_RECORD_VERSION));
-    installAuthorityGuards(ctx);
+    installAuthorityGuards(ctx, schema);
 }
 
 /** Only ESRCH proves absence. Live reused PIDs and uninspectable processes defer. */

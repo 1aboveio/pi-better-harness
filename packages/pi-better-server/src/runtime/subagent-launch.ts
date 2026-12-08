@@ -9,7 +9,10 @@ export function hasSubagentManagement(root: string): boolean {
   if (!existsSync(path)) return false;
   const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
   const db = new DatabaseSync(path, { readOnly: true });
-  try { return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subagent_management'").get(); }
+  try {
+    return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subagent_management'").get()
+      && !!db.prepare("SELECT 1 FROM subagent_management WHERE singleton=1").get();
+  }
   finally { db.close(); }
 }
 
