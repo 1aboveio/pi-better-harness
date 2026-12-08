@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { closeSync, constants, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { openStore, SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } from "../index.ts";
+import { continuationModels, startContinuationModel } from "../../pi-better-server/test/support/subagent-offline-model.ts";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 
 const base = "675852f9e740db1d3e0fa2dbd91b401baa27461a";
 const repo = realpathSync(fileURLToPath(new URL("../../../", import.meta.url)));
@@ -18,17 +21,17 @@ const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex")
 const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, maxBuffer: 16 * 1024 * 1024, timeout: 10_000 });
 const ownershipRequired = /coordination-compatibility: managed launch recovery requires a runtime that verifies execution ownership/;
 
-function files(root: string) {
+function files(root: string, include = (_name: string) => true) {
     return readdirSync(root, { recursive: true, withFileTypes: true })
         .map(entry => {
             const path = join(entry.parentPath, entry.name);
             const name = path.slice(root.length + 1);
-            if (/^operation-coordinator\.sqlite(?:-\w+)?$/.test(name)) return [];
+            if (!include(name) || /^operation-coordinator\.sqlite(?:-\w+)?$/.test(name)) return [];
             return [[name, entry.isDirectory() ? "directory" : digest(readFileSync(path))]];
         }).flat().sort(([left], [right]) => left.localeCompare(right));
 }
 
-function snapshot(path: string, agent: string, registry: string) {
+function snapshot(path: string, agent: string, registry: string, includeAgent?: (name: string) => boolean) {
     const db = new DatabaseSync(path, { readOnly: true });
     try {
         const tables = db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name").all();
@@ -36,7 +39,7 @@ function snapshot(path: string, agent: string, registry: string) {
             database: Object.fromEntries(tables.map(({ name }) => [String(name), db.prepare(
                 `SELECT * FROM "${String(name).replaceAll('"', '""')}"`).all()
                 .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))])),
-            files: { agent: files(agent), registry: files(registry) },
+            files: { agent: files(agent, includeAgent), registry: files(registry) },
         };
     } finally { db.close(); }
 }
@@ -113,7 +116,7 @@ test("the exported shared Background boundary isolates fresh requests in both pi
 });
 
 test("pinned production daemon refuses unsafe restart before changing authority or task files", {
-    timeout: 75_000, skip: process.platform === "win32",
+    timeout: 110_000, skip: process.platform === "win32",
 }, async t => {
     // Keep socket paths within the platform limit, including on hosted macOS.
     const scratch = realpathSync(mkdtempSync("/tmp/p1117-"));
@@ -342,5 +345,174 @@ test("pinned production daemon refuses unsafe restart before changing authority 
         }
         assert.deepEqual(afterCandidate.database.subagent_recovery_admission, [], "epoch admission cannot outlive its transaction");
         await checkOwner?.();
+    });
+
+    for (const order of ["legacy-first", "shared-first"]) await t.test(`live shared Subagent stays private in ${order} order`, { timeout: 25_000 }, async st => {
+        const root = join(scratch, order), agent = join(root, "agent"), temp = join(root, "tmp"), transport = join(root, "server");
+        const workspace = join(root, "project");
+        const legacyDb = join(agent, "operation-coordinator.sqlite");
+        const sharedRoot = join(agent, SHARED_BACKGROUND_DIRECTORY);
+        const sharedDb = join(sharedRoot, SHARED_BACKGROUND_DATABASE);
+        const registry = join(temp, "pi-better-subagents");
+        for (const directory of [agent, registry, workspace]) mkdirSync(directory, { recursive: true, mode: 0o700 });
+        execFileSync("git", ["init", "--quiet"], { cwd: workspace, timeout: 3_000 });
+        execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "Fixture"], { cwd: workspace, timeout: 3_000 });
+        const env = { PATH: process.env.PATH, HOME: root, TMPDIR: temp, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1" };
+        const observed: Record<string, unknown> = evidence[order] = { status: "started" };
+        const children: { child: ReturnType<typeof spawn>; exited: Promise<unknown> }[] = [];
+        let workerPid: number | undefined;
+        let modelRequests = 0;
+        const prompt = "Hold the isolated worker";
+        const model = await startContinuationModel(root, received => {
+            modelRequests++;
+            if (received.endsWith(prompt)) writeFileSync(join(root, `control-${digest(Buffer.from(received))}.json`), JSON.stringify({ holdForForegroundExit: true }));
+        });
+        st.after(async () => {
+            for (const { child } of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+            if (workerPid) try { process.kill(-workerPid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+            await Promise.all(children.map(({ exited }) => exited));
+            await model.close();
+        });
+        writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(model.baseUrl)), { mode: 0o600 });
+        const session = SessionManager.create(workspace, root);
+        session.appendMessage({ role: "user", content: "Shared Subagent isolation fixture", timestamp: Date.now() });
+        session.appendMessage({ role: "assistant", content: [{ type: "text", text: "Ready" }], api: "openai-completions", provider: "test", model: "model",
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() });
+        session.appendThinkingLevelChange("off");
+        const keep = (child: ReturnType<typeof spawn>) => {
+            const exited = once(child, "exit");
+            children.push({ child, exited });
+            return exited;
+        };
+        const until = async <T>(label: string, read: () => T | undefined) => {
+            const deadline = Date.now() + 8_000;
+            while (Date.now() < deadline) {
+                const result = read();
+                if (result !== undefined) return result;
+                await delay(20);
+            }
+            throw new Error(`Timed out: ${order} ${label}`);
+        };
+        function foreground(name: string) {
+            const log = openSync(join(root, `${name}.log`), "w", 0o600);
+            const fixture = fileURLToPath(new URL("../../pi-better-server/test/support/shared-subagent-foreground.ts", import.meta.url));
+            const cli = join(dependencies, "@earendil-works/pi-coding-agent/dist/cli.js");
+            const child = spawn(process.execPath, [cli, "--mode", "rpc", "--session", session.getSessionFile()!, "--no-extensions", "-e", fixture], {
+                cwd: workspace, env: { ...env, SHARED_SUBAGENT_FIXTURE: root, SHARED_SUBAGENT_HOST: name }, stdio: ["pipe", log, log],
+            });
+            closeSync(log);
+            const exited = keep(child);
+            let sequence = 0;
+            const read = (suffix: string) => until(`${name} ${suffix}`, () => {
+                const failed = join(root, `${name}.failure.json`);
+                if (existsSync(failed)) throw new Error(readFileSync(failed, "utf8"));
+                const file = join(root, `${name}.${suffix}.json`);
+                if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8"));
+                if (child.exitCode !== null || child.signalCode !== null) throw new Error(readFileSync(join(root, `${name}.log`), "utf8"));
+            });
+            const send = (request: object) => {
+                const file = join(root, `${name}.request-${++sequence}.json`);
+                writeFileSync(`${file}.tmp`, JSON.stringify(request));
+                renameSync(`${file}.tmp`, file);
+            };
+            return { ready: read("ready"), call(request: object) { send(request); return read(`reply-${sequence}`); }, async close() {
+                send({ tool: "quit" }); child.stdin!.end();
+                assert.deepEqual(await exited, [0, null]);
+            } };
+        }
+        const legacySnapshot = () => snapshot(legacyDb, agent, registry, name =>
+            name === "server-registration-v1.json" || /^(subagents|subagent-launch-admission)(\/|$)/.test(name));
+        const startPinned = async () => {
+            const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), driver, prior, dependencies, agent, transport, "observe"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
+            const exits = keep(child);
+            const lines = createInterface({ input: child.stdout! });
+            let stderr = "";
+            child.stderr!.on("data", chunk => { stderr = (stderr + chunk).slice(-4096); });
+            const next = async () => {
+                const [line] = await Promise.race([once(lines, "line", { signal: AbortSignal.timeout(8_000) }), exits.then(() => { throw new Error(stderr); })]);
+                return JSON.parse(line);
+            };
+            const state = await next();
+            for (const { name, sha256 } of state.modules) assert.equal(sha256, digest(git("show", `${base}:${name}`)), name);
+            for (const [name, version] of Object.entries(state.packages)) {
+                assert.equal(version, priorPackages[name]?.version, name);
+                assert.equal(currentPackages[name]?.integrity, priorPackages[name]?.integrity, name);
+            }
+            assert.equal(state.pid, child.pid);
+            assert.equal(state.subagentManagement.runtimeEpoch, 1);
+            assert.match(state.refusal, /launch-authority-refused/);
+            observed.pinned = state;
+            return { async inspect(id: string) {
+                const response = next();
+                child.stdin!.write(`${JSON.stringify({ id, detail: true })}\n`);
+                return response;
+            }, async close() { child.stdin!.end(); assert.deepEqual(await exits, [0, null], stderr); } };
+        };
+
+        let legacy = order === "legacy-first" ? await startPinned() : undefined;
+        const beforeLegacy = legacy && legacySnapshot();
+        if (legacy) {
+            const alias = join(sharedRoot, "subagents", "runs");
+            mkdirSync(join(sharedRoot, "subagents"), { mode: 0o700, recursive: true });
+            symlinkSync(registry, alias);
+            const refusal = foreground("aliased-shared-root");
+            await assert.rejects(refusal.ready, /shared Subagents require private state directories/);
+            const isolated = new DatabaseSync(sharedDb, { readOnly: true });
+            try { assert.equal(isolated.prepare("SELECT name FROM sqlite_master WHERE name='shared_subagent_intents_v1'").get(), undefined); }
+            finally { isolated.close(); }
+            assert.deepEqual(legacySnapshot(), beforeLegacy);
+            rmSync(alias);
+            observed.aliasRefusedBeforeSubagentJournal = true;
+        }
+        const owner = foreground("shared-owner");
+        const hello = await owner.ready;
+        assert.equal(hello.root, sharedRoot);
+        const params = { prompt, model: "test/model", clean: true, tools: "read", callback: false, git_clone_workspace: true, skills: [] };
+        const launch = { tool: "subagent_spawn", key: "legacy-isolation", params };
+        const receipt = await owner.call(launch);
+        const id = receipt.details?.runId;
+        assert.ok(id, JSON.stringify(receipt));
+        await until("worker reached offline model", () => modelRequests === 1 ? true : undefined);
+        const db = new DatabaseSync(sharedDb, { readOnly: true });
+        st.after(() => db.close());
+        const attempt = db.prepare("SELECT data,outcome FROM shared_subagent_attempts_v1 WHERE id=?");
+        const original = attempt.get(id)!;
+        const proof = JSON.parse(String(original.data));
+        workerPid = proof.writerPid;
+        assert.equal(proof.capacityOwner.pid, hello.pid);
+        assert.equal(proof.bootstrapped, true);
+        const meta = join(sharedRoot, "subagents", "runs", id, "meta.json");
+        const metaBytes = readFileSync(meta), metaDigest = digest(metaBytes);
+        const checkout = join(temp, `pi-embedded-subagent-workspaces-${digest(Buffer.from(sharedRoot))}`, id);
+        assert.equal(JSON.parse(metaBytes.toString()).cwd, checkout);
+        assert.equal(existsSync(join(checkout, ".git")), true);
+        assert.equal(existsSync(join(temp, "pi-better-subagent-workspaces", id)), false);
+        if (beforeLegacy) assert.deepEqual(legacySnapshot(), beforeLegacy);
+        else assert.equal(existsSync(legacyDb), false);
+        legacy ??= await startPinned();
+        const legacyWhileLive = legacySnapshot();
+        assert.deepEqual(legacyWhileLive.database.subagent_launch_intents, []);
+        assert.deepEqual(legacyWhileLive.files.registry.filter(([name]) => name.includes(id)), []);
+        const legacyView = await legacy.inspect(id);
+        assert.deepEqual(legacyView.rows, []);
+        assert.deepEqual(attempt.get(id), original);
+        assert.equal(digest(readFileSync(meta)), metaDigest);
+
+        const peer = foreground("shared-peer");
+        await peer.ready;
+        assert.equal((await peer.call(launch)).details.runId, id);
+        const inspect = { tool: "subagent_result", key: "inspect", params: { id } };
+        assert.deepEqual(await peer.call(inspect), { id, status: "running", outcome: null, verified: true });
+        assert.equal((await peer.call({ tool: "subagent_stop", key: "stop", params: { id } })).status, "requested");
+        await until("original owner's terminal receipt", () => attempt.get(id)?.outcome === "killed" ? true : undefined);
+        workerPid = undefined;
+        for (const client of [owner, peer]) assert.equal((await client.call(inspect)).outcome, "killed");
+        assert.deepEqual((await legacy.inspect(id)).rows, []);
+        assert.deepEqual(legacySnapshot(), legacyWhileLive);
+        assert.equal(modelRequests, 1);
+        observed.result = { id, owner: hello.instance, pid: proof.writerPid, checkout, legacyRows: 0, legacyStateUnchanged: true,
+            unchangedDuringLegacyStartup: metaDigest, terminalOutcome: "killed", executions: modelRequests };
+        await Promise.all([owner.close(), peer.close(), legacy.close()]);
+        observed.status = "passed";
     });
 });

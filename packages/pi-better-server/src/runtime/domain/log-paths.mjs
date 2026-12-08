@@ -1,4 +1,4 @@
-import { directStorage, retainedLogPath } from "./session-store.mjs";
+import { directStorage, sharedSubagentStorage, retainedLogPath } from "./session-store.mjs";
 import { existsSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,9 @@ export function baseDir() {
     const direct = directStorage.getStore();
     if (direct)
         return direct;
+    const shared = sharedSubagentStorage.getStore();
+    if (shared)
+        return join(shared, "subagents");
     return join(realpathSync(tmpdir()), "pi-better-subagents");
 }
 export function runDir(id) {

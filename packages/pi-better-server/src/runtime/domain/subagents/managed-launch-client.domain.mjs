@@ -22,23 +22,27 @@ export function verifyManagedFallbackState() {
     return verifyFallbackState(getAgentDir(), new URL("./runtime-client/src/runtime/", import.meta.url));
 }
 /** The fixed Pi host issues execution grants. Catalog registration grants no execution. */
-export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, expected) {
+export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, expected, embedded, ordinary = false) {
     signal?.throwIfAborted();
     ctx = captureLaunchContext(ctx);
     mkdirSync(getAgentDir(), { recursive: true });
-    const root = realpathSync(getAgentDir());
-    const catalog = await openSharedCatalog(ctx.cwd, root, undefined, undefined, signal);
-    catalog.close();
-    signal?.throwIfAborted();
-    const registration = JSON.parse(readFileSync(join(root, "server-registration-v1.json"), "utf8"));
-    if (registration.agentDir !== root || registration.version !== 1)
-        throw new Error("Invalid runtime registration");
+    const root = embedded?.root ?? realpathSync(getAgentDir());
+    let serverDir;
+    if (!embedded) {
+        const catalog = await openSharedCatalog(ctx.cwd, root, undefined, undefined, signal);
+        catalog.close();
+        signal?.throwIfAborted();
+        const registration = JSON.parse(readFileSync(join(root, "server-registration-v1.json"), "utf8"));
+        if (registration.agentDir !== root || registration.version !== 1)
+            throw new Error("Invalid runtime registration");
+        serverDir = registration.serverDir;
+    }
     const directory = join(root, "subagent-launch-admission");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || !isPrivateRuntimePath(directory, stat))
         throw new Error("Unsafe launch admission directory");
-    const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-subagent-launch-v1"], { signal, timeoutMs: 2500 })
+    const client = embedded?.connect() ?? await connectWorkClient(socketPathFor(serverDir), root, ["runtime-subagent-launch-v1"], { signal, timeoutMs: 2500 })
         .catch(error => classifyRuntimeConnectionError(error, "launch-connection"));
     const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(directory, `${id}.json`);
     let unsubscribe;
@@ -58,19 +62,23 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, ex
     try {
         signal?.throwIfAborted();
         const hello = await client.ready;
-        verifyRuntimeOwner(expected, registration.serverDir, hello.instanceId, hello.build?.contentId);
-        const catalogAuthority = await waitForCatalogSetup(catalogHostAuthority(root, ctx.cwd, socketPathFor(registration.serverDir)), signal);
+        if (embedded && !hello.capabilities?.includes(ordinary ? "runtime-shared-subagent-tools-v1" : "runtime-shared-subagent-v1"))
+            throw new Error("Shared Subagent authority is unavailable");
+        if (!embedded)
+            verifyRuntimeOwner(expected, serverDir, hello.instanceId, hello.build?.contentId);
+        const catalogAuthority = embedded ? undefined : await waitForCatalogSetup(catalogHostAuthority(root, ctx.cwd, socketPathFor(serverDir)), signal);
         signal?.throwIfAborted();
         const owner = ownerBindingFromContext(ctx);
         if (!owner.sessionId)
             throw new Error("Launch requires a registered parent session");
         // Only branch-local settings travel to the mechanical host, never the transcript.
-        const settings = ctx.sessionManager.getBranch().filter(entry => entry.type === "custom" && entry.customType.startsWith("pi-better-subagents-"));
+        const branch = ctx.sessionManager.getBranch();
+        const settings = branch.filter(entry => entry.type === "custom" && entry.customType.startsWith("pi-better-subagents-"));
         const payload = { version: 1, id, secretHash: createHash("sha256").update(secret).digest("hex"), instanceId: hello.instanceId,
             owner, pid: process.pid, start: processStartToken(process.pid), projectTrusted: ctx.isProjectTrusted(),
-            background: { available: getWorkerOperationService(pi)?.assignmentContinuation === 1 || nativeBackgroundCapability(pi), tools: [...resolveProductionSchemas(pi, DEFAULT_WORKER_BRIDGE_TOOLS).schemas.keys()] },
+            background: { available: !embedded && (getWorkerOperationService(pi)?.assignmentContinuation === 1 || nativeBackgroundCapability(pi)), tools: [...resolveProductionSchemas(pi, DEFAULT_WORKER_BRIDGE_TOOLS).schemas.keys()] },
             activeProviders: activeChildProviders(pi), permissions: currentSandboxPermissions(pi) ?? {}, settings, model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
-            catalogAuthority, key, tool, params };
+            catalogAuthority, key, tool, params, ...(embedded && { branchIds: branch.map(entry => entry.id), ...(ordinary && { ordinary }) }) };
         const staging = `${path}.tmp`;
         writeFileSync(staging, JSON.stringify(payload), { flag: "wx", mode: 0o600 });
         renameSync(staging, path);

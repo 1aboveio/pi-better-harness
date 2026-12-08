@@ -13,6 +13,7 @@ import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCall
 import { BackgroundRequests } from "./background-requests.ts";
 import { StoreError } from "./errors.ts";
 import { SubagentLaunchJournal } from "./subagent-launch.ts";
+import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.ts";
 import { SupervisorReviews } from "./supervisor-reviews.ts";
 import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.ts";
 import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation, sharedCancellationOwner } from "./task-cancellation.ts";
@@ -140,6 +141,7 @@ export interface Store {
     serverAssignmentCleanup(limit: number, after?: Parameters<typeof serverAssignmentCleanup>[2]): ReturnType<typeof serverAssignmentCleanup>;
     resultSupervisionChanges(after?: Parameters<typeof resultSupervisionChanges>[1]): ReturnType<typeof resultSupervisionChanges>;
     subagentLaunchJournal(instance?: string): SubagentLaunchJournal;
+    sharedSubagentLaunchJournal(): SharedSubagentLaunchJournal;
     supervisorReviews(): SupervisorReviews;
     supervisorEvents(): SupervisorEvents;
     resultScopeManaged(scope: string): boolean;
@@ -453,6 +455,7 @@ export function openStore(options: StoreOptions): Store {
         alive();
         return verifyCoordination(ctx, protocol, options.sharedBackground);
     };
+    let sharedSubagentJournal: SharedSubagentLaunchJournal | undefined;
 
     const store: Store = {
         overdueOperations() { alive(); return overdueOperations(ctx); },
@@ -468,6 +471,15 @@ export function openStore(options: StoreOptions): Store {
                 managedLaunchOwnerVerified = instance !== undefined;
             }
             return new SubagentLaunchJournal(ctx, alive);
+        },
+        sharedSubagentLaunchJournal() {
+            if (!options.sharedBackground) throw new StoreError("coordination-compatibility", "Shared Subagents require the private Embedded namespace.");
+            coordinationStatus();
+            if (!sharedSubagentJournal) {
+                installSharedSubagentJournal(ctx);
+                sharedSubagentJournal = new SharedSubagentLaunchJournal(ctx, alive);
+            }
+            return sharedSubagentJournal;
         },
         supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive); },
         supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },

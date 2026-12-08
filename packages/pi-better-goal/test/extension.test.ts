@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -994,6 +994,7 @@ test("trusted harness producers record diagnostics without gating continuation",
 
 test("forged or altered harness sources add no diagnostics", async (t) => {
   const body = 'export { default } from "../../node_modules/pi-better-subagents/index.ts";';
+  const retainedWrapper = readFileSync(new URL("../../pi-better-harness/extensions/subagents/index.ts", import.meta.url), "utf8");
   const cases = [
     { name: "forged wrapper without owner", owner: null },
     { name: "wrong owner", owner: "another-harness" },
@@ -1002,6 +1003,7 @@ test("forged or altered harness sources add no diagnostics", async (t) => {
     { name: "missing bundle declaration", missingBundle: true },
     { name: "wrong wrapper path", path: "extensions/pretend-subagents/index.ts" },
     { name: "wrapper has executable suffix", body: `${body}\nthrow new Error("forged");` },
+    { name: "generation-aware wrapper has altered source", body: `${retainedWrapper}\n// fixture alteration` },
     { name: "reexport only in prose", body: `// ${body}` },
     { name: "dynamic import", body: 'export default (await import("../../node_modules/pi-better-subagents/index.ts")).default;' },
     { name: "different target", body: 'export { default } from "../../node_modules/pi-better-subagents/other.ts";' },

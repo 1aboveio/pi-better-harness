@@ -3,12 +3,12 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageHarnessDependencies } from "../../../../scripts/stage-harness-dependencies.mjs";
 
 const [parent, mode = "installed-entry"] = process.argv.slice(2);
-assert.ok(parent && ["installed-entry", "embedded", "all"].includes(mode), "Supply an existing evidence directory and optional embedded or all mode");
+assert.ok(parent && ["installed-entry", "embedded", "ordinary-subagent", "shared-subagent", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
 const root = mkdtempSync(join(realpathSync(parent), "wave0-update-"));
 for (const name of ["agent", "home", "inputs", "pi", "project", "tmp"]) mkdirSync(join(root, name), { mode: 0o700 });
 console.log(root);
@@ -159,27 +159,49 @@ const registry = createServer((req, res) => {
 await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
 try {
   const updatesEnv = { ...env, COEXIST_REGISTRY: `http://127.0.0.1:${registry.address().port}` };
-  const npm = join(agent, "npm");
-  mkdirSync(npm, { mode: 0o700 });
-  writeFileSync(join(npm, "package.json"), JSON.stringify({ private: true, overrides }));
-  const initial = mode === "embedded" ? candidate : baseline;
-  console.log(`Install ${initial[name]} into the disposable Pi npm directory`);
-  writeFileSync(join(root, "latest"), initial[name]);
-  await run("npm", ["install", "--legacy-peer-deps", "--no-fund", "--no-audit", "--prefix", npm, `${name}@${initial[name]}`], cwd,
-    { ...provisionEnv, npm_config_registry: updatesEnv.COEXIST_REGISTRY }, 120_000);
-  writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: [`npm:${name}`] }));
-  writeFileSync(join(root, "latest"), candidate[name]);
+  async function install(directory, initial) {
+    const npm = join(directory, "npm");
+    mkdirSync(npm, { mode: 0o700 });
+    writeFileSync(join(npm, "package.json"), JSON.stringify({ private: true, overrides }));
+    console.log(`Install ${initial[name]} into the disposable Pi npm directory`);
+    writeFileSync(join(root, "latest"), initial[name]);
+    await run("npm", ["install", "--legacy-peer-deps", "--no-fund", "--no-audit", "--prefix", npm, `${name}@${initial[name]}`], cwd,
+      { ...provisionEnv, npm_config_registry: updatesEnv.COEXIST_REGISTRY }, 120_000);
+    writeFileSync(join(directory, "settings.json"), JSON.stringify({ packages: [`npm:${name}`] }));
+  }
   // Store expected artifact integrity alongside the acceptance evidence.
   const integrity = Object.fromEntries(packages.map(({ manifest, integrity }) => [`${manifest.name}@${manifest.version}`, integrity]));
   writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity, serverIdentities }, null, 2));
-  if (mode !== "embedded") {
+  if (mode !== "shared-subagent") {
+    await install(agent, mode === "embedded" || mode === "ordinary-subagent" ? candidate : baseline);
+    writeFileSync(join(root, "latest"), candidate[name]);
+  }
+  if (mode === "installed-entry" || mode === "all") {
     const driver = fileURLToPath(new URL("../installed-coexistence.acceptance.mjs", import.meta.url));
     await run(process.execPath, [driver, pi, root, "installed-entry"], workspace, updatesEnv, 180_000);
     assert.ok(fetched.includes(`/${server}/-/${server}-${interrupted[server]}.tgz`), "Pi must fetch the interrupted dependency");
   }
-  if (mode !== "installed-entry") {
+  if (mode === "embedded" || mode === "ordinary-subagent" || mode === "all") {
     const driver = fileURLToPath(new URL("../installed-embedded.acceptance.mjs", import.meta.url));
-    await run(process.execPath, [driver, pi, root], workspace, updatesEnv, 180_000);
+    await run(process.execPath, [driver, pi, root, mode], workspace, updatesEnv, 180_000);
+    assert.equal(json(join(root, "embedded.json")).stage, "done");
+  }
+  if (mode === "shared-subagent" || mode === "all") {
+    const sharedRoot = join(root, "shared-subagent");
+    const sharedAgent = join(sharedRoot, "agent");
+    mkdirSync(sharedRoot, { mode: 0o700 });
+    mkdirSync(sharedAgent, { mode: 0o700 });
+    await install(sharedAgent, candidate);
+    writeFileSync(join(root, "latest"), next[name]);
+    const report = join(root, "shared-subagent.json");
+    // The workspace SDK comes from npm ci, independently of the packaged CLI.
+    const alternatePi = process.env.SHARED_SUBAGENT_ALTERNATE_PI
+      ?? dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))));
+    await run(process.execPath, ["--import", "tsx", "--test", "packages/pi-better-server/test/runtime-shared-subagent.test.ts"], workspace,
+      { ...updatesEnv, SHARED_SUBAGENT_UPDATE_ROOT: sharedRoot, SHARED_SUBAGENT_INSTALLED_PI: pi, SHARED_SUBAGENT_REPORT: report,
+        SHARED_SUBAGENT_ALTERNATE_PI: alternatePi,
+        SHARED_SUBAGENT_ARTIFACTS: join(root, "artifacts.json"), npm_config_registry: updatesEnv.COEXIST_REGISTRY }, 75_000);
+    assert.equal(json(report).status, "passed");
   }
   assert.ok(fetched.includes(`/${name}`), "Pi must check the fixture registry");
 } finally {

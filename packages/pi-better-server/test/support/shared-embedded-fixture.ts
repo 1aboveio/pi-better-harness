@@ -1,6 +1,6 @@
 import { getAgentDir, VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { startSharedEmbeddedBackground } from "../../src/runtime/embedded.ts";
@@ -12,7 +12,11 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     const files = process.env.SHARED_BACKGROUND_FIXTURE!;
     const name = process.env.SHARED_BACKGROUND_PARTICIPANT!;
-    const write = (stage: string, value: unknown) => writeFileSync(join(files, `${name}.${stage}.json`), JSON.stringify(value));
+    const write = (stage: string, value: unknown) => {
+      const path = join(files, `${name}.${stage}.json`);
+      writeFileSync(`${path}.tmp`, JSON.stringify(value));
+      renameSync(`${path}.tmp`, path);
+    };
     const wait = async (file: string) => {
       const deadline = Date.now() + 12000;
       while (!existsSync(join(files, file))) {

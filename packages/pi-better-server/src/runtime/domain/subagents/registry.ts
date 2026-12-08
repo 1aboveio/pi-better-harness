@@ -26,7 +26,7 @@ import { createRequire } from "node:module";
 import { readFile, readdir } from "node:fs/promises";
 import { setImmediate as yieldToIO } from "node:timers/promises";
 import { tmpdir } from "node:os";
-import { directStorage } from "./session-store.ts";
+import { directStorage, sharedSubagentStorage, sharedTaskWorkspaceRoot } from "./session-store.ts";
 import { basename, dirname, join } from "node:path";
 import { processExists } from "./spawn.ts";
 import type { LifecycleClassification } from "./lifecycle.ts";
@@ -313,6 +313,8 @@ export interface RunMeta {
 export function baseDir(): string {
     const direct = directStorage.getStore();
     if (direct) return direct;
+    const shared = sharedSubagentStorage.getStore();
+    if (shared) return join(shared, "subagents");
     return join(realpathSync(tmpdir()), "pi-better-subagents");
 }
 /**
@@ -327,6 +329,8 @@ export function sessionsDir(): string {
 }
 export function taskWorkspaceDir(id: string): string {
     if (!/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(id)) throw new Error("Invalid task workspace run ID.");
+    const shared = sharedSubagentStorage.getStore();
+    if (shared) return join(sharedTaskWorkspaceRoot(shared), id);
     return join(realpathSync(tmpdir()), "pi-better-subagent-workspaces", id);
 }
 

@@ -13,6 +13,7 @@ import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCall
 import { BackgroundRequests } from "./background-requests.mjs";
 import { StoreError } from "./errors.mjs";
 import { SubagentLaunchJournal } from "./subagent-launch.mjs";
+import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.mjs";
 import { SupervisorReviews } from "./supervisor-reviews.mjs";
 import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.mjs";
 import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation, sharedCancellationOwner } from "./task-cancellation.mjs";
@@ -140,6 +141,7 @@ export function openStore(options) {
         alive();
         return verifyCoordination(ctx, protocol, options.sharedBackground);
     };
+    let sharedSubagentJournal;
     const store = {
         overdueOperations() { alive(); return overdueOperations(ctx); },
         expireWaits() { alive(); return expireWaits(ctx); },
@@ -154,6 +156,16 @@ export function openStore(options) {
                 managedLaunchOwnerVerified = instance !== undefined;
             }
             return new SubagentLaunchJournal(ctx, alive);
+        },
+        sharedSubagentLaunchJournal() {
+            if (!options.sharedBackground)
+                throw new StoreError("coordination-compatibility", "Shared Subagents require the private Embedded namespace.");
+            coordinationStatus();
+            if (!sharedSubagentJournal) {
+                installSharedSubagentJournal(ctx);
+                sharedSubagentJournal = new SharedSubagentLaunchJournal(ctx, alive);
+            }
+            return sharedSubagentJournal;
         },
         supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive); },
         supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },

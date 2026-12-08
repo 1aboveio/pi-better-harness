@@ -65,10 +65,12 @@ JSON v1 fields:
 }
 ```
 
-## Embedded Background
+## Embedded Execution
 
 On a qualified macOS or Linux Pi npm installation, Auto starts an Embedded Background host inside each foreground Pi. Doctor reports its PID, instance, retained generation, coordination contract, and the process identities recorded for active execution reservations. Compatible Embedded hosts share a private Background namespace. Tasks already owned by a daemon remain in its namespace.
 
 Embedded supports local process launches and completion callbacks, status, logs, and exact cancellation. Cancellation requires the task's authorized session and branch. The Navigator can read logs and stop owned active Embedded tasks. Use explicit Managed to launch daemon-hosted work, remote jobs, watches, durable waits, and assignment continuation. Explicit Direct keeps tasks scoped to the live foreground session. Doctor reports the observed and supported schema and the migration refusal when an incompatible database prevents Embedded startup.
+
+When Auto Subagents selects Embedded, the Subagent tools share task capacity with Background Tasks. The owning session and branches that descend from its launch point can list runs, read full results, request stop, and continue a saved Subagent conversation after a compatible update. Completion callbacks default to on. Set `callback:false` to collect the result on demand. Use the Subagent tools for shared Subagent inspection. Durable workflow assignments, worker waits and nested delegation require Managed.
 
 Reload, new, resume, and fork keep the same host and retained generation in a running Pi process. They replace the session attachment and its delivery scope. When Pi exits, its host closes. An already admitted detached local runner can still finish and write its result. A compatible foreground can reconcile the exact runner evidence after the original owner has gone. Delivery and control need an eligible foreground, and an ambiguous launch is never re-executed during recovery.

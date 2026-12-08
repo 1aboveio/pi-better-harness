@@ -81,8 +81,8 @@ export default function (pi: ExtensionAPI) {
         content = [{ type: "toolCall", id: `call-${Date.now()}`, name: "ask", arguments: { question: text.slice(4).trim() } }];
         stopReason = "toolUse";
       } else if (process.env.PI_FAKE_BACKGROUND_TOOLS === "1" && last?.role === "user" && text.startsWith("background fixture ")) {
-        const { name, params } = JSON.parse(text.slice("background fixture ".length));
-        content = [{ type: "toolCall", id: `call-${messages.length}`, name, arguments: params }];
+        const { name, params, key } = JSON.parse(text.slice("background fixture ".length));
+        content = [{ type: "toolCall", id: key ?? `call-${messages.length}`, name, arguments: params }];
         stopReason = "toolUse";
       } else if (last?.role === "toolResult") {
         content = [{ type: "text", text: `tool-done:${text}` }];

@@ -102,14 +102,10 @@ class StartupProfile {
             if (backends.backgroundTasks === "embedded" || refusals.backgroundTasks) {
                 demand = demand.filter(component => component !== "backgroundTasks");
                 if (demand.includes("subagents") && this.modes.subagents.effectiveMode === "auto") {
-                    // Embedded provides no shared Subagent launch or continuation authority.
-                    try {
-                        await this.participants.get("subagents").verifyState();
-                        backends.subagents = "direct";
-                    }
-                    catch (error) {
-                        refusals.subagents = failure("shared-runtime-state", error, "unsafe-trust-boundary");
-                    }
+                    if (this.embeddedHost?.attachSubagentRecipient)
+                        backends.subagents = "embedded";
+                    else
+                        refusals.subagents = this.embeddedFailure ?? failure("embedded-subagent-coordination", this.embeddedHost?.sharedSubagentRefusal ?? "Shared Subagent authority is unavailable. Use explicit Direct for live-session work.", "unsupported-capability");
                     demand = demand.filter(component => component !== "subagents");
                 }
             }
@@ -161,6 +157,7 @@ class StartupProfile {
             ["Supervisor", managed.status === "available"],
             ["Supervisor recipient", managed.status === "available" || backends.backgroundTasks === "embedded"],
             ["Subagent launches", !!backends.subagents],
+            ["Saved Subagent conversation continuation", backends.subagents === "managed" || backends.subagents === "embedded"],
             ["Workflow assignments and worker continuation", backends.subagents === "managed"],
             ["Background Tasks launches", !!backends.backgroundTasks],
             ["Durable waits and delivery watches", backends.backgroundTasks === "managed"],
@@ -202,10 +199,10 @@ class StartupProfile {
             ...(this.restartRequired(component) && { restartRequired: true }),
             backends: { managed: { supported: true, availability: managed.status === "available" ? { status: "available" }
                         : startupFailure ? { status: "unavailable", failure: startupFailure } : { status: "untested" } },
-                ...(component === "backgroundTasks" && this.embeddedFactory && { embedded: { supported: true,
-                        availability: backend === "embedded" ? { status: "available" } : this.embeddedFailure ?
-                            { status: "unavailable", failure: this.embeddedFailure } : { status: "untested" } } }),
-                direct: { supported: true, availability: refusal ? { status: "unavailable", failure: refusal } : { status: "untested" } } },
+                ...(this.embeddedFactory && { embedded: { supported: true,
+                        availability: backend === "embedded" ? { status: "available" } : refusal && this.modes[component].effectiveMode === "auto" ?
+                            { status: "unavailable", failure: refusal } : { status: "untested" } } }),
+                direct: { supported: true, availability: refusal?.stage === "shared-runtime-state" ? { status: "unavailable", failure: refusal } : { status: "untested" } } },
             ...(backend === "direct" && this.modes[component].effectiveMode === "auto" && startupFailure && { fallback: startupFailure }) };
     }
 }

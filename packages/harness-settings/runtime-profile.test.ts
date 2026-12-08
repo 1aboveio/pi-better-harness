@@ -67,7 +67,7 @@ test("a component added after startup reports restart required without reopening
     assert.equal(verifyState.mock.callCount(), 0);
 });
 
-test("an Embedded coordination refusal leaves only independently verified isolated capabilities", async t => {
+test("an Embedded coordination refusal stops automatic shared launches before admission", async t => {
     const root = mkdtempSync(join(tmpdir(), "runtime-profile-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const verifyState = t.mock.fn(async () => {});
@@ -75,11 +75,27 @@ test("an Embedded coordination refusal leaves only independently verified isolat
     foregroundProfile(root, "backgroundTasks", { client: unavailableClient, verifyState });
     profile.offerEmbedded({ async start() { throw new Error("Unsupported shared coordinator schema"); } });
     const decision = await profile.start();
-    assert.deepEqual(decision.backends, { subagents: "direct" });
+    assert.deepEqual(decision.backends, {});
     assert.equal(decision.managed.status, "not-requested");
-    assert.equal(verifyState.mock.callCount(), 1);
+    assert.equal(verifyState.mock.callCount(), 0);
+    assert.match(profile.componentUnavailable("subagents").message, /Unsupported shared coordinator schema/);
     assert.match(profile.componentUnavailable("backgroundTasks").message, /Unsupported shared coordinator schema/);
     assert.equal(profile.capabilityStatus().embedded?.refusal?.admission, "not-submitted");
+});
+
+test("Auto selects shared Subagent tools only when the Embedded host offers their recipient", async t => {
+    const root = mkdtempSync(join(tmpdir(), "runtime-profile-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const participant = { client: unavailableClient, verifyState: async () => {} };
+    const profile = foregroundProfile(root, "subagents", participant);
+    foregroundProfile(root, "backgroundTasks", participant);
+    profile.offerEmbedded({ async start() {
+        return { root, pid: process.pid, instanceId: randomUUID(), connect() { throw new Error("Unexpected connection"); },
+            async close() {}, attachSubagentRecipient: () => () => {} };
+    } });
+    assert.deepEqual((await profile.start()).backends, { backgroundTasks: "embedded", subagents: "embedded" });
+    assert.ok(profile.capabilityStatus().enabled.includes("Saved Subagent conversation continuation"));
+    assert.ok(profile.capabilityStatus().unavailable.includes("Workflow assignments and worker continuation"));
 });
 
 test("explicit Direct and Managed do not attempt Embedded or substitute another mode", async t => {
