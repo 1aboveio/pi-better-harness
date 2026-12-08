@@ -1,5 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/ci-observation.ts. Do not edit directly.
-import { readHarnessSetting } from "./shared-harness-settings.domain.mjs";
+import { readHarnessSettings } from "./shared-harness-settings.domain.mjs";
 export const supervisorConsultTool = 'supervisor_consult';
 export const supervisorRecoveryType = 'background-ci-observation-recovery';
 /** Ask the existing Goal gate, including workflow holds, before waking an idle owner. */
@@ -45,12 +45,19 @@ export function requestCiRecoveryWake(pi, ctx, branchId, validUntil) {
         }
     });
 }
-export function ciObservationRevision(seams) {
+export function ciObservationRevision(sessionId, seams) {
     try {
-        const setting = readHarnessSetting('supervisorMode', seams);
-        if (setting?.enabled === true && Array.isArray(setting.scenarios)
-            && setting.scenarios.every(id => typeof id === 'string') && setting.scenarios.includes('ci-observation'))
-            return typeof setting.revision === 'string' ? setting.revision : 'initial';
+        const setting = readHarnessSettings(seams).supervisorMode;
+        if (setting?.enabled !== true || !Array.isArray(setting.scenarios)
+            || !setting.scenarios.every(id => typeof id === 'string') || !setting.scenarios.includes('ci-observation'))
+            return;
+        if (setting.scope !== undefined && setting.scope !== 'all') {
+            if (setting.scope !== 'selected' || !Array.isArray(setting.sessionIds)
+                || !setting.sessionIds.every(id => typeof id === 'string' && id.length > 0 && id.length <= 256 && id.trim() === id)
+                || !setting.sessionIds.includes(sessionId))
+                return;
+        }
+        return typeof setting.revision === 'string' ? setting.revision : 'initial';
     }
     catch { /* An unreadable setting cannot enable a recovery. */ }
 }

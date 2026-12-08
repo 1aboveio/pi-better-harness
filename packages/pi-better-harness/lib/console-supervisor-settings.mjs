@@ -4,7 +4,7 @@ import { register } from "tsx/esm/api";
 import { consoleDaemon } from "./console-daemon.mjs";
 
 register();
-const { readSupervisorSettings, setSupervisorEnabled, setSupervisorGate, setSupervisorScenario, supervisorScenarios } = await import("../extensions/settings/supervisor.ts");
+const { readSupervisorSettings, setSupervisorEnabled, setSupervisorGate, setSupervisorScenario, setSupervisorScope, supervisorScenarios } = await import("../extensions/settings/supervisor.ts");
 const { resolveDeliveryWatcher } = await import("pi-better-background-tasks/src/delivery-observer.ts");
 
 function gitHubCliAvailable() {
@@ -61,6 +61,7 @@ export async function supervisorSettingsAction(dir, args) {
   }
   if (args.op === "enabled" && typeof args.enabled === "boolean") return setSupervisorEnabled(args.enabled, seams);
   if (args.op === "scenario" && typeof args.selected === "boolean") return setSupervisorScenario(args.id, args.selected, seams);
+  if (args.op === "scope") return setSupervisorScope(args.scope, args.sessionIds, seams);
   if (args.op === "gate") {
     const settings = setSupervisorGate(args.gate, seams);
     return { ...settings, classifierAvailability: classifierAvailability(settings.gate) };
@@ -73,5 +74,6 @@ export async function supervisorSettingsAction(dir, args) {
     try { catalog = await (await import("./console-catalog.mjs")).supervisorCatalog(dir); }
     catch (error) { catalogError = error.message; }
   } else catalogError = "Connect the local Managed runtime to view diagnostic preferences.";
-  return { dir, settings, catalog, catalogError, ...readCapabilities(dir, runtime, catalog, settings.gate) };
+  return { dir, settings, sessions:runtime.sessions ?? [], sessionsError:runtime.sessionsError,
+    catalog, catalogError, ...readCapabilities(dir, runtime, catalog, settings.gate) };
 }

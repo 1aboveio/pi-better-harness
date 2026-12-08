@@ -71,6 +71,7 @@ export class SupervisorRecipientRuntime {
   /** Invoke after confirmation commits. The wake contains an ID only. */
   notify(review: SupervisorReviewRecord) {
     if (review.delivery?.status !== "pending" || review.owner.kind !== "parent-session" || review.owner.assignmentId != null) return;
+    if (!reviewRevision(this.agentDir, review.scenario, review.owner.sessionId)) return;
     this.recipients.get(recipientKey(review.owner))?.wake({ type: SUPERVISOR_RECIPIENT_EVENT, reviewId: review.id });
   }
 
@@ -179,14 +180,17 @@ export class SupervisorRecipientRuntime {
       reviews.recordDeliveryReceipt(delivery, { entryId, deliveredAt, deliveryId, recipient: delivery.owner, approvedText: delivery.approvedText });
       return { status: "recorded" };
     }
-    const revision = reviewRevision(this.agentDir, review.scenario);
-    if ((!revision && review.scenario !== "stall-diagnosis") || delivery.status !== "pending" || delivery.attempts) return { status: "unavailable" };
+    const setting = () => reviewRevision(this.agentDir, review.scenario, attachment.scope.sessionId);
+    const revision = setting();
+    // A stall check may retire a stale draft even after its owner loses eligibility.
+    if ((!revision && (action !== "check" || review.scenario !== "stall-diagnosis")) || delivery.status !== "pending" || delivery.attempts)
+      return { status: "unavailable" };
     let current: SupervisorReviewRevision | undefined;
     try { current = await this.current(review); } catch { return { status: "unavailable" }; }
-    if (!current || this.recipients.get(key) !== attachment || reviewRevision(this.agentDir, review.scenario) !== revision)
-      return { status: "unavailable" };
+    if (!current || this.recipients.get(key) !== attachment) return { status: "unavailable" };
     this.admission.verify(attachment.authority, socket);
     return withSupervisorRecipientWriter(this.agentDir, attachment.scope, attachment.writerId, () => {
+      if (setting() !== revision) return { status: "unavailable" };
       if (action === "check") return { status: reviews.invalidate(delivery, current).delivery?.status };
       const claim = reviews.claimDelivery(delivery, current, attachment.writerId);
       return claim.started ? { status: "claimed", claimId: claim.claimId } : { status: "unavailable" };

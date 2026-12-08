@@ -3,29 +3,46 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export type ReviewScenario = "stall-diagnosis" | "scope-review" | "commitment-followup";
-export function reviewRevision(agentDir: string, scenario: string) {
+type SupervisorSettings = { revision: string; scenarios: readonly unknown[]; sessionIds?: ReadonlySet<string> };
+export function readSupervisorSettings(agentDir: string): SupervisorSettings | undefined {
   try {
     const raw = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")).piBetterHarness?.supervisorMode;
-    if (raw?.enabled === true && Array.isArray(raw.scenarios) && raw.scenarios.includes(scenario))
-      return typeof raw.revision === "string" ? raw.revision : "initial";
+    if (raw?.enabled !== true || !Array.isArray(raw.scenarios)) return;
+    const settings = { scenarios: raw.scenarios, revision: typeof raw.revision === "string" ? raw.revision : "initial" };
+    if (raw.scope === undefined || raw.scope === "all") return settings;
+    if (raw.scope === "selected" && Array.isArray(raw.sessionIds)
+      && raw.sessionIds.every((id: unknown) => typeof id === "string" && id.length > 0 && id.length <= 256 && id.trim() === id)) {
+      return { ...settings, sessionIds: new Set(raw.sessionIds) };
+    }
   } catch { /* Unreadable settings cannot authorize a review. */ }
 }
 
+function ownerRevision(settings: SupervisorSettings | undefined, scenario: string, sessionId: string) {
+  if (settings?.scenarios.includes(scenario) && (settings.sessionIds?.has(sessionId) ?? true)) return settings.revision;
+}
+
+export function reviewRevision(agentDir: string, scenario: string, sessionId: string) {
+  return ownerRevision(readSupervisorSettings(agentDir), scenario, sessionId);
+}
+
+type Owner = { cwd: string; sessionId: string };
+
 /** One model analysis per daemon. Leases are short and disappear on daemon replacement. */
 export class SupervisorAdmission {
-  private lease?: { token: string; owner: string; scenario: ReviewScenario; revision: string; expires: number };
-  private readonly revision: (scenario: ReviewScenario) => string | undefined;
+  private lease?: { token: string; owner: Owner; scenario: ReviewScenario; revision: string; expires: number };
+  private readonly settings: () => SupervisorSettings | undefined;
   private readonly now: () => number;
-  constructor(revision: (scenario: ReviewScenario) => string | undefined, now = Date.now) {
-    this.revision = revision;
+  constructor(settings: () => SupervisorSettings | undefined, now = Date.now) {
+    this.settings = settings;
     this.now = now;
   }
-  request(owner: string, command: Record<string, unknown>) {
+  request(owner: Owner, command: Record<string, unknown>) {
     const scenario = command.scenario;
     if (scenario !== "stall-diagnosis" && scenario !== "scope-review" && scenario !== "commitment-followup") throw new Error("Unsupported Supervisor scenario");
     const lease = this.lease;
-    const revision = this.revision(scenario);
-    if (lease && (lease.expires <= this.now() || lease.revision !== (lease.scenario === scenario ? revision : this.revision(lease.scenario)))) this.lease = undefined;
+    const settings = this.settings();
+    const revision = ownerRevision(settings, scenario, owner.sessionId);
+    if (lease && (lease.expires <= this.now() || lease.revision !== ownerRevision(settings, lease.scenario, lease.owner.sessionId))) this.lease = undefined;
     if (!revision) return { status: "disabled" };
     if (command.action === "begin") {
       if (this.lease) return { status: "busy" };
@@ -34,7 +51,8 @@ export class SupervisorAdmission {
       return { status: "admitted", token };
     }
     if (command.action !== "finish" && command.action !== "release") throw new Error("Unsupported Supervisor action");
-    if (!this.lease || this.lease.owner !== owner || this.lease.scenario !== scenario || this.lease.token !== command.token)
+    if (!this.lease || this.lease.owner.cwd !== owner.cwd || this.lease.owner.sessionId !== owner.sessionId
+      || this.lease.scenario !== scenario || this.lease.token !== command.token)
       return { status: "stale" };
     this.lease = undefined;
     return { status: command.action === "finish" ? "admitted" : "released" };

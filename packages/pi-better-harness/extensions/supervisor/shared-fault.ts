@@ -17,7 +17,7 @@ export function registerSharedFault(pi: ExtensionAPI, connect: typeof openSuperv
   pi.on("input", () => { cancel(); });
   async function observe(ctx: ExtensionContext, event: ToolResultEvent) {
     if (!readers.has(event.toolName)) return;
-    const setting = scenarioRevision("shared-fault");
+    const setting = scenarioRevision("shared-fault", ctx.sessionManager.getSessionId());
     if (!setting) return;
     const branch = ctx.sessionManager.getBranch();
     const scope = scopeEvidence(branch);
@@ -47,7 +47,7 @@ export function registerSharedFault(pi: ExtensionAPI, connect: typeof openSuperv
     try {
       client = await connect(pi, ctx, signal);
       const { incident } = await client.sharedReadDiagnosis();
-      if (!incident || signal.aborted || scenarioRevision("shared-fault") !== setting ||
+      if (!incident || signal.aborted || scenarioRevision("shared-fault", ctx.sessionManager.getSessionId()) !== setting ||
           ctx.sessionManager.getSessionId() !== session || scopeEvidence(ctx.sessionManager.getBranch())?.revision !== scope.revision ||
           row?.state === "open" && row.incident === incident.id) return;
       const text = `${event.toolName}: ${incident.recommendation}`;

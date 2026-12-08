@@ -125,7 +125,7 @@ export function createDeliveryProgressControl(root: string, sources: {
   candidate?: typeof readSupervisorCandidate;
 }) {
   async function load(owner: { workspace: string; sessionId: string }) {
-    if (!sources.allowed(owner.sessionId) || !reviewRevision(root, deliveryDriftScenario)) return;
+    if (!sources.allowed(owner.sessionId) || !reviewRevision(root, deliveryDriftScenario, owner.sessionId)) return;
     const candidate = deliveryProgressCandidate(root, owner);
     if (!candidate) return;
     const branch = await sources.branch(owner, candidate.sessionFile);
@@ -184,13 +184,13 @@ export function createDeliveryReviewVerifier(root: string, sources: {
 
   return async function current(review: SupervisorReviewRecord) {
     if (review.scenario !== deliveryDriftScenario || !sources.allowed(review)) return;
-    const setting = reviewRevision(root, deliveryDriftScenario);
+    const setting = reviewRevision(root, deliveryDriftScenario, review.owner.sessionId);
     const [repo, number] = review.subject.split("#");
     const target = deliveryWatchTarget(repo, Number(number));
     if (!setting || !target || `${target.repository}#${target.pullRequest}` !== review.subject) return;
     try {
       const before = await ownerBranch(review);
-      if (!before || !sources.allowed(review) || reviewRevision(root, deliveryDriftScenario) !== setting) return;
+      if (!before || !sources.allowed(review) || reviewRevision(root, deliveryDriftScenario, review.owner.sessionId) !== setting) return;
       const staleScope = (branch: SessionEntry[]) => {
         const outcome = supervisorOutcome(branch) as {id: string} | undefined;
         if (outcome?.id !== review.outcomeRevision || !branch.some(entry => entry.id === review.owner.branchId)) {
@@ -204,7 +204,7 @@ export function createDeliveryReviewVerifier(root: string, sources: {
       const candidate = await (sources.candidate ?? readSupervisorCandidate)(root, target, review.owner.workspace, authority);
       if (!candidate || Date.now() - candidate.observedAtMs > deliveryWatchMaxAgeMs) return;
       const branch = await ownerBranch(review);
-      if (!branch || !sources.allowed(review) || reviewRevision(root, deliveryDriftScenario) !== setting) return;
+      if (!branch || !sources.allowed(review) || reviewRevision(root, deliveryDriftScenario, review.owner.sessionId) !== setting) return;
       const staleAfterRefresh = staleScope(branch);
       if (staleAfterRefresh) return staleAfterRefresh;
       const currentAuthority = refreshAuthority(root, review, setting, branch);

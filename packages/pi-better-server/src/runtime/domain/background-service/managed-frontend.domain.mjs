@@ -210,7 +210,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
                             getSuppressionReason: () => {
                                 if (!active(n.origin, n.branchId))
                                     return 'The originating session or branch is no longer active';
-                                if (recovery && (typeof n.settingRevision !== 'string' || ciObservationRevision() !== n.settingRevision || supervisorOutcome(captured.sessionManager.getBranch())?.id !== n.outcomeId
+                                if (recovery && (typeof n.settingRevision !== 'string' || ciObservationRevision(captured.sessionManager.getSessionId()) !== n.settingRevision || supervisorOutcome(captured.sessionManager.getBranch())?.id !== n.outcomeId
                                     || !captured.isIdle() || Date.now() >= n.validUntil || !wake?.()))
                                     return 'CI recovery needs fresh settings, Outcome, or remote evidence';
                             },

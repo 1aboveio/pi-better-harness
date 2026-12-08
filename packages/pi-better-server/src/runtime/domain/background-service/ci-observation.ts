@@ -1,4 +1,4 @@
-import { readHarnessSetting, type HarnessSettingsSeams } from './shared-harness-settings.js';
+import { readHarnessSettings, type HarnessSettingsSeams } from './shared-harness-settings.js';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
 export const supervisorConsultTool = 'supervisor_consult';
@@ -40,12 +40,19 @@ export function requestCiRecoveryWake(pi: ExtensionAPI, ctx: ExtensionContext, b
     });
 }
 
-export function ciObservationRevision(seams?: HarnessSettingsSeams): string | undefined {
+export function ciObservationRevision(sessionId: string, seams?: HarnessSettingsSeams): string | undefined {
     try {
-        const setting = readHarnessSetting<{ enabled?: unknown; scenarios?: unknown; revision?: unknown }>('supervisorMode', seams);
-        if (setting?.enabled === true && Array.isArray(setting.scenarios)
-            && setting.scenarios.every(id => typeof id === 'string') && setting.scenarios.includes('ci-observation'))
-            return typeof setting.revision === 'string' ? setting.revision : 'initial';
+        const setting = readHarnessSettings(seams).supervisorMode as {
+            enabled?: unknown; scenarios?: unknown; revision?: unknown; scope?: unknown; sessionIds?: unknown;
+        } | undefined;
+        if (setting?.enabled !== true || !Array.isArray(setting.scenarios)
+            || !setting.scenarios.every(id => typeof id === 'string') || !setting.scenarios.includes('ci-observation')) return;
+        if (setting.scope !== undefined && setting.scope !== 'all') {
+            if (setting.scope !== 'selected' || !Array.isArray(setting.sessionIds)
+                || !setting.sessionIds.every(id => typeof id === 'string' && id.length > 0 && id.length <= 256 && id.trim() === id)
+                || !setting.sessionIds.includes(sessionId)) return;
+        }
+        return typeof setting.revision === 'string' ? setting.revision : 'initial';
     } catch { /* An unreadable setting cannot enable a recovery. */ }
 }
 
