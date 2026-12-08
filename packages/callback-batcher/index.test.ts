@@ -1531,10 +1531,13 @@ test("a failed sendMessage receipts nobody and retries the same represented plus
 });
 
 test("a claimed durable completion is never included in a retry after an uncertain handoff", async () => {
-  const batches: string[][] = [];
+  const batches: unknown[] = [];
   let claimed = false;
   const batcher = createCallbackBatcher({ sendMessage(message) {
-    batches.push([...(message.details?.completionEventIds ?? [])]);
+    const { details } = message;
+    const receiptIds = details && typeof details === "object" && "completionEventIds" in details
+      ? details.completionEventIds : undefined;
+    batches.push(Array.isArray(receiptIds) ? [...receiptIds] : receiptIds);
     if (batches.length === 1) throw new Error("transcript outcome unknown");
   } }, { windowMs: 10_000, retryMs: 10_000 });
   try {
