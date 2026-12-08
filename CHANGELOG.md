@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.72.0] - 2026-12-08
+
+### Added
+
+- Enable Supervisor for selected running Pi sessions from the Web Console. Removing a session stops new diagnoses and invalidates undelivered stall advice. (#1131)
+
+## [pi-better-server@0.15.0] - 2026-12-08
+
+### Added
+
+- Apply Supervisor session selection to diagnostics, on-demand reviews, and steering delivery. (#1131)
+
+## [pi-better-background-tasks@0.23.3] - 2026-12-08
+
+- Respect Supervisor session selection for CI observation recovery and use Server 0.15.0. (#1131)
+
+## [pi-better-subagents@0.44.3] - 2026-12-08
+
+- Use Server 0.15.0 so managed clients share the runtime that applies Supervisor session selection. (#1131)
+
 ## [pi-better-harness@0.71.2] - 2026-12-07
 
 - Update the managed Server and bundled task extensions to support stable Node 22.19+ in the Node 22 line and stable Node 24 or newer. (#1103)
