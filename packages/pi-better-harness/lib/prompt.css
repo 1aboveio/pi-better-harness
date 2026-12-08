@@ -64,14 +64,24 @@ input[type=checkbox] { accent-color: var(--green) }
 code,pre,textarea,dd { font: 13px/1.55 var(--mono); overflow-wrap: anywhere }
 pre { white-space: pre-wrap } textarea { width: 100%; resize: vertical }
 .icon { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none }
-.rail { grid-row: 1 / 3; position: sticky; top: 0; height: 100vh; min-width: 0; padding: 25px 17px; display: flex; flex-direction: column; gap: 27px; background: var(--rail); color: #e8efe8 }
+.rail { grid-row: 1 / 3; position: sticky; top: 0; height: 100vh; min-width: 0; overflow: auto; padding: 25px 17px; display: flex; flex-direction: column; gap: 27px; background: var(--rail); color: #e8efe8 }
 .brand { display: flex; gap: 8px; align-items: center; padding-inline: 4px }
 .brand img { flex: none; object-fit: contain }
 .brand b { font-size: 15px; line-height: 1.35; white-space: nowrap }
 .rail-foot { color: #becdc0; font-size: 12px }
 .rail nav { display: grid; gap: 4px }
-.rail nav a { display: flex; align-items: center; gap: 12px; color: inherit; padding: 10px 13px; font-weight: 550; border-radius: 7px; white-space: nowrap }
-.rail nav a:hover,.rail nav a[aria-current=page] { background: #344d39; text-decoration: none; color: #fff }
+.rail nav :is(a, .supervisor-nav-toggle) { display: flex; align-items: center; gap: 12px; color: inherit; padding: 10px 13px; font-weight: 550; border-radius: 7px; white-space: nowrap }
+.rail nav :is(a, .supervisor-nav-toggle):hover,.rail nav a[aria-current=page],.supervisor-nav:has(a[aria-current=page]) .supervisor-nav-toggle[aria-expanded=false] { background: #344d39; text-decoration: none; color: #fff }
+.supervisor-nav-toggle { width: 100%; justify-content: start; border: 0; background: transparent; font: inherit }
+.rail nav .supervisor-nav-toggle { gap: 8px }
+.supervisor-nav-label { flex: 1; text-align: start; margin-inline-start: 4px }
+.beta-badge { display: inline-block; padding: 1px 4px; border: 1px solid currentColor; border-radius: 4px; font: 600 10px/1.2 system-ui, sans-serif; vertical-align: middle }
+.supervisor-nav-toggle .icon:last-child { width: 14px; height: 14px }
+.supervisor-nav-toggle[aria-expanded=true] .icon:last-child { rotate: 90deg }
+.supervisor-nav :focus-visible { outline-color: #c7e9d6; outline-offset: -3px }
+.supervisor-nav ul { display: grid; gap: 2px; list-style: none; margin: 3px 0 0; padding: 0 0 0 16px }
+.rail .supervisor-nav li a { padding-block: 7px }
+.rail .supervisor-count { flex: none; font-variant-numeric: tabular-nums }
 .rail-foot { margin-top: auto; padding: 16px 7px 0; border-top: 1px solid #425345 }
 .rail-foot code { display: block; color: #fff; font-size: 11px; margin-top: 5px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
 .crumb { grid-column: 2; background: white; border-bottom: 1px solid var(--line); padding: 0 4%; display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px }
@@ -173,13 +183,19 @@ mark { background: #d3eecf; color: var(--ink) }
 @media(max-width: 1080px) {
   body { grid-template-columns: 185px minmax(0,1fr) } .rail { padding-inline: 12px }
   .brand { padding-inline: 0 } .brand img { width: 24px; height: 24px }
+  .rail nav .supervisor-nav-toggle { padding-inline: 6px; gap: 5px }
+  .supervisor-nav-label { margin-inline-start: 0 }
   main { padding: 25px 21px 38px } .workspace { grid-template-columns: minmax(140px,.6fr) minmax(0,1.4fr) }
   .preview { grid-column: 1/-1 } .revision-bar { gap: 10px }
 }
 @media(max-width: 760px) {
-  body { display: block } .rail { position: static; height: auto; padding: 10px 14px; gap: 8px }
+  body { display: block } .rail { position: static; height: auto; overflow: visible; padding: 10px 14px; gap: 8px }
   .brand { gap: 7px } .brand img { width: 27px; height: 27px }
-  .rail-foot { display: none } .rail nav { display: flex; overflow-x: auto; gap: 3px } .rail nav a { padding: 6px 8px; gap: 5px; font-size: 12px }
+  .rail-foot { display: none } .rail nav { display: flex; align-items: start; overflow-x: auto; gap: 3px } .rail nav :is(a, .supervisor-nav-toggle) { padding: 6px 8px; gap: 5px; font-size: 12px }
+  .rail nav .supervisor-nav-toggle { width: auto; min-height: 30px; padding-inline: 8px }
+  .supervisor-nav ul { display: flex; padding: 0 }
+  .rail .supervisor-nav li a { padding-block: 6px }
+  .supervisor-nav li .icon { display: none }
   .crumb { min-height: 40px; padding: 0 15px } main { padding: 21px 14px 34px } h1 { font-size: 30px }
   .runtime-cards { grid-template-columns: minmax(0,1fr); gap: 10px; margin-bottom: 15px }
   .page-head { margin-bottom: 15px } .runtime,.upgrade { padding: 16px } .runtime-state { margin: 12px 0 16px; font-size: 27px }
@@ -191,9 +207,12 @@ mark { background: #d3eecf; color: var(--ink) }
   .module-list h3 { grid-column: 1/-1 } .workspace > section { padding: 14px }
   .filters,.panel-head,.panel-foot { padding-inline: 12px } .panel-head h2 { font-size: 18px }
 }
+@media(max-width: 360px) {
+  .rail { padding-inline: 10px }
+  .rail nav :is(a, .supervisor-nav-toggle) { padding-inline: 3px; gap: 3px }
+}
 .prompt-toggle { display: flex; flex-direction: row; align-items: center; gap: .5rem; margin-block: 1rem; }
 .prompt-toggle input { width: auto; }
-.rail .supervisor-count { margin-left: auto; font-variant-numeric: tabular-nums }
 .sessions-panel .session-review-link { display: block; width: fit-content; margin-top: 4px; color: var(--green); font-size: 12px }
 .supervisor-rows { list-style: none; margin: 0; padding: 0 }
 .supervisor-rows > li { padding: 14px 20px; overflow-wrap: anywhere }

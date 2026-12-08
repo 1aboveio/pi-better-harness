@@ -1,6 +1,6 @@
 import type { SupervisorEvents, SupervisorEventFilters, SupervisorObservation } from "../../../operation-coordinator/src/supervisor-events.ts";
 import type { SupervisorReviewRecord } from "../../../operation-coordinator/src/supervisor-reviews.ts";
-import { readSupervisorSettings, reviewRevision } from "./supervisor-admission.ts";
+import { readSupervisorSettings, reviewOwnerRevision, reviewRevision, stallObservationSettings } from "./supervisor-admission.ts";
 import type { SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
 
 const scenario = "stall-diagnosis";
@@ -62,7 +62,11 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       if (command.action === "event-lookup") return journal.get(scope, text(command.eventId, "event ID")) ?? null;
       if (command.action === "event-record") {
         const row = observation(command.observation);
-        if (setting(scope.sessionId) !== row.settingsRevision) throw new Error("Supervisor settings changed before observation.");
+        const settings = stallObservationSettings(root, scope.sessionId);
+        if (settings?.revision !== row.settingsRevision) throw new Error("Supervisor settings changed before observation.");
+        if (!settings.enabled && row.gate.result === "review") {
+          row.gate = { source: "Policy", result: "suppressed", reason: "Supervisor mode is disabled." };
+        }
         const saved = journal.record(scope, row);
         if (!saved) throw new Error("Supervisor event unavailable for this owner.");
         return saved;
@@ -74,11 +78,14 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       if (command.action !== "event-diagnose") throw new Error("Unknown Supervisor event action.");
       const row = journal.get(scope, text(command.eventId, "event ID"));
       if (!row || row.gate.result !== "review" && !row.requested) throw new Error("Supervisor event is unavailable for diagnosis.");
+      const settings = readSupervisorSettings(root);
+      // An in-flight result arriving after Supervisor was disabled cannot change the event.
+      if (!settings) return row;
       const diagnosis = text(command.diagnosis, "diagnosis", 500);
       const draft = command.originalText === undefined ? undefined : {
         originalText: text(command.originalText, "draft", 8192), verification: text(command.verification, "verification", 2048),
       };
-      const revision = setting(scope.sessionId);
+      const revision = reviewOwnerRevision(settings, scenario, scope.sessionId);
       if (!allowed(row.sessionId) || !revision || revision !== row.settingsRevision && (draft || !row.requested))
         return journal.diagnose(row, "Evidence or settings changed");
       return journal.diagnose(row, diagnosis, draft);
@@ -91,11 +98,9 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       if (command.result !== undefined) filters.result = text(command.result, "gate result");
       if (command.op === "events") {
         const page = journal.page(filters, { before: cursor(command.cursor), after: cursor(command.after) });
-        const settings = readSupervisorSettings(root);
-        const enabled = settings?.scenarios.includes(scenario) && (settings.sessionIds === undefined ||
-          (filters.sessionId === undefined ? settings.sessionIds.size > 0 : settings.sessionIds.has(filters.sessionId)));
+        const collecting = stallObservationSettings(root, filters.sessionId) !== undefined;
         const covered = filters.workspace && filters.sessionId ? recipients.observing({ workspace: filters.workspace, sessionId: filters.sessionId }) : null;
-        return { ...page, events: page.events.map(publicEvent), coverage: !enabled ? "Supervisor observations are off." :
+        return { ...page, events: page.events.map(publicEvent), coverage: !collecting ? "Supervisor observations are off." :
           covered === null ? "Observation coverage depends on the owning Pi connection." : covered ? "Owning Pi connected." : "Owning Pi disconnected. Showing saved observations." };
       }
       if (!filters.workspace || !filters.sessionId) throw new Error("Select a workspace and session for this event.");
@@ -104,7 +109,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       if (command.op === "event-detail") return publicEvent(row);
       if (command.op === "event-missed") return publicEvent(journal.reportMissed(row));
       if (command.op !== "event-review") throw new Error("Unknown Supervisor event operation.");
-      if (!setting(row.sessionId) || !allowed(row.sessionId)) throw new Error("Supervisor observations are off for this session.");
+      if (!setting(row.sessionId) || !allowed(row.sessionId)) throw new Error("Supervisor diagnosis is off for this session.");
       journal.request(row);
       recipients.notifyEvent(row);
       return publicEvent(journal.get(row, row.id)!);

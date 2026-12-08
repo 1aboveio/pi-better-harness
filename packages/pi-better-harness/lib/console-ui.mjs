@@ -1,4 +1,4 @@
-import { agentDirectory, icon, mountShell, observeSupervisorPending } from "/console-shell.mjs";
+import { agentDirectory, betaBadge, icon, mountShell, observeSupervisorPending } from "/console-shell.mjs";
 import { localInventorySessionId, sessionDetail } from "/local-session-ui.mjs";
 import { historyHref, mountSupervisor, mountSupervisorEvents, observeSupervisorSession, reviewHref } from "/supervisor-ui.mjs";
 import { themePreference } from "/session-theme.mjs";
@@ -15,7 +15,7 @@ const pages = {
   supervisor: ["Supervisor", "Steering reviews"],
   "supervisor-events": ["Supervisor Events", "Observations and decisions"],
   "supervisor-pending": ["Supervisor Pending", "Steering reviews and operation authorizations"],
-  "supervisor-settings": ["Supervisor Settings", "Agent directory preferences"],
+  "supervisor-settings": ["Supervisor Policy", "Agent directory preferences"],
   catalog: ["Agent Catalog", "Roles and named agents"],
   mcp: ["MCP", "Servers configured on this host"],
   skills: ["Skills", "Skills installed on this host"],
@@ -397,14 +397,9 @@ async function supervisorSettings() {
   const refreshButton = el("actions").querySelector("button");
   const controls = box("fieldset", "supervisor-scenario-controls");
   controls.append(node("legend", "Scenarios"));
-  const switchInput = node("input");
-  switchInput.type = "checkbox";
-  switchInput.setAttribute("role", "switch");
-  const master = box("label", "supervisor-setting-row");
-  const mode = box("span", "supervisor-setting-state");
-  master.append(switchInput, node("span", "Supervisor mode"), mode);
   const inputs = new Map();
   for (const {id, label, availability} of data.scenarios) {
+    if (id === "stall-diagnosis") continue;
     const input = node("input");
     input.type = "checkbox";
     input.id = "supervisor-" + id;
@@ -419,7 +414,7 @@ async function supervisorSettings() {
     inputs.set(id, input);
     input.onchange = () => save(input, {op:"scenario", id, selected:input.checked});
   }
-  switchInput.onchange = () => save(switchInput, {op:"enabled", enabled:switchInput.checked});
+
   const triggerForm = box("form", "supervisor-trigger-form");
   const gateFields = box("fieldset", "catalog-defaults");
   gateFields.append(node("legend", "Event triggers"));
@@ -453,12 +448,11 @@ async function supervisorSettings() {
   gateMode.onchange = () => { classifier.disabled = gateMode.value === "Rule"; };
   let current = data.settings;
   const display = () => {
-    switchInput.checked = current.enabled;
-    mode.textContent = current.enabled ? "On" : "Off";
+
     for (const [id, input] of inputs) input.checked = current.scenarios.includes(id);
   };
   async function save(input, change) {
-    refreshButton.disabled = switchInput.disabled = controls.disabled = gateFields.disabled = scopeEditor.fields.disabled = true;
+    refreshButton.disabled = controls.disabled = gateFields.disabled = scopeEditor.fields.disabled = true;
     status.textContent = "Saving…";
     try {
       current = await api("supervisor_settings", change);
@@ -471,7 +465,7 @@ async function supervisorSettings() {
     finally {
       display();
       if (change.op === "scope") scopeEditor.display(current, input);
-      refreshButton.disabled = switchInput.disabled = controls.disabled = gateFields.disabled = scopeEditor.fields.disabled = false;
+      refreshButton.disabled = controls.disabled = gateFields.disabled = scopeEditor.fields.disabled = false;
       if (document.activeElement === document.body) (input.isConnected ? input : scopeEditor.scope).focus();
     }
   }
@@ -485,7 +479,7 @@ async function supervisorSettings() {
   display();
   scopeEditor.display(current);
   displayGate();
-  settings.append(master, scopeEditor.fields, controls, triggerForm, status);
+  settings.append(link("Manage Supervisor and event collection", "/settings"), scopeEditor.fields, controls, triggerForm, status);
 
   const capability = box("section", "supervisor-settings-section");
   const facts = box("dl", "metadata");
@@ -757,10 +751,49 @@ if (page === "settings") {
   row.append(label, mount);
   appearance.append(heading, row, status);
   content.append(appearance);
+  const supervisor = box("section", "settings-supervisor");
+  const supervisorTitle = node("h2", "Supervisor ");
+  supervisorTitle.append(betaBadge());
+  supervisor.append(supervisorTitle);
+  const state = node("p");
+  state.setAttribute("role", "status");
+  const switches = new Map();
+  for (const [id, title] of [["supervisor-mode", "Supervisor enabled"], ["record-events", "Collect events"]]) {
+    const input = node("input");
+    input.id = id;
+    input.type = "checkbox";
+    input.setAttribute("role", "switch");
+    const row = box("div", "settings-switch-row"), caption = node("span", title);
+    caption.id = id + "-title";
+    input.setAttribute("aria-labelledby", caption.id);
+    row.append(caption, input);
+    supervisor.append(row);
+    switches.set(id, input);
+  }
+  supervisor.append(state);
+  content.append(supervisor);
+  const master = switches.get("supervisor-mode"), events = switches.get("record-events");
+  let saved;
+  async function update(change) {
+    master.disabled = events.disabled = true;
+    try {
+      saved = await api("supervisor_settings", change);
+      state.textContent = "";
+    } catch (error) { state.textContent = error.message; }
+    if (saved) {
+      master.checked = saved.enabled;
+      events.checked = saved.scenarios.includes("stall-diagnosis");
+      master.disabled = events.disabled = false;
+    }
+  }
+  master.onchange = () => update({op:"enabled", enabled:master.checked});
+  events.onchange = () => update({op:"scenario", id:"stall-diagnosis", selected:events.checked});
+  void update({op:"preferences"});
   import("/session-chat.mjs").then(({ mountThemeMenu }) => mountThemeMenu(mount, themePreference))
     .catch(() => { status.textContent = "Could not load theme settings. Reload the page to try again."; });
 } else if (page === "supervisor-events") {
   mountSupervisorEvents({request:requestReview,content,actions:el("actions"),status:el("notice")});
+  el("actions").append(link("Collection settings", "/settings"));
 } else if (page === "supervisor" || page === "supervisor-pending") {
   mountSupervisor({request:requestReview,loadList:loadReviews,content,actions:el("actions"),status:el("notice")});
 } else {

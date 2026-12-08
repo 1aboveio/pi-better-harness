@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { openStore } from "../../operation-coordinator/index.ts";
 import { DaemonClient } from "../src/client.ts";
 import { WorkClient } from "../src/runtime/work-client.mjs";
 import { prepareSupervisorConsoleGrant } from "../src/runtime/supervisor-console-admission.ts";
@@ -12,14 +13,21 @@ test("isolated daemon admits live owners, consolidates decisions and honors live
   const root = realpathSync(mkdtempSync("/tmp/pisv-"));
   const agent = join(root, "agent"), server = join(root, "server");
   mkdirSync(agent);
+  const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: server, TMPDIR: root };
+  for (const key of ["PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT"]) delete env[key];
   const child = fork(new URL("./support/work-daemon.ts", import.meta.url), [], {
-    execArgv: ["--import", "tsx"], env: { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: server, TMPDIR: root }, stdio: ["ignore", "ignore", "inherit", "ipc"],
+    execArgv: ["--import", "tsx"], env, stdio: ["ignore", "ignore", "inherit", "ipc"],
   });
   const adapters: { closeCatalogHost(): void }[] = [], clients: WorkClient[] = [];
+  const stop = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, "exit");
+    child.send("stop");
+    assert.deepEqual(await exited, [0, null]);
+  };
   t.after(async () => {
     adapters.forEach(a => a.closeCatalogHost()); clients.forEach(c => c.close());
-    if (child.exitCode === null && child.signalCode === null) { const exited = once(child, "exit"); child.send("stop"); await exited; }
-    rmSync(root, { recursive: true, force: true });
+    try { await stop(); } finally { rmSync(root, { recursive: true, force: true }); }
   });
   const [started] = await Promise.race([once(child, "message"), once(child, "exit").then(() => { throw new Error("Daemon startup failed"); })]);
   const set = (enabled: boolean, settings: object = {}) => writeFileSync(join(agent, "settings.json"),
@@ -172,6 +180,52 @@ test("isolated daemon admits live owners, consolidates decisions and honors live
   const allLease = await stall(1, "begin");
   assert.equal((await stall(1, "finish", allLease.token)).status, "admitted");
 
+  select("before-passive", "a", "c");
+  const finishing = await stall(0, "begin");
+  assert.equal(finishing.status, "admitted");
+  const owner = { workspace: root, sessionId: "a" };
+  const inFlight = await recipient(0, "event-record", { observation: observation("in-flight", "before-passive") });
+  const manual = { ...owner, eventId: inFlight.id };
+  assert.equal((await consoleReview("event-review", manual)).requested, true);
+
+  set(false, { scope: "selected", sessionIds: ["a", "c"], revision: "passive" });
+  assert.equal((await stall(0, "finish", finishing.token)).status, "disabled");
+  assert.equal((await stall(0, "begin")).status, "disabled");
+  assert.deepEqual(await recipient(0, "event-requests"), { events: [] });
+  const { cursor: beforePassive } = await consoleReview("events", owner);
+  const afterDisable = await diagnose(inFlight.id);
+  assert.equal(afterDisable.diagnosis, null);
+  assert.equal(afterDisable.reviewId, null);
+  assert.equal(afterDisable.requested, true);
+
+  const wait = { ...observation("passive-wait", "passive"), trigger: "healthy-wait", evidence: "Waiting for an owned operation",
+    gate: { source: "Rule", result: "skip", reason: "Registered wait" } };
+  const savedWait = await recipient(0, "event-record", { observation: wait });
+  assert.deepEqual(savedWait.gate, wait.gate);
+  assert.deepEqual(await recipient(0, "event-record", { observation: wait }), savedWait);
+  const passive = await recipient(0, "event-record", { observation: observation("passive-stall", "passive") });
+  assert.deepEqual(passive.gate, { source: "Policy", result: "suppressed", reason: "Supervisor mode is disabled." });
+  assert.equal(passive.diagnosis, null);
+  assert.equal(passive.reviewId, null);
+  assert.equal(passive.requested, false);
+  await assert.rejects(diagnose(passive.id), /unavailable for diagnosis/);
+  await assert.rejects(consoleReview("event-review", { ...owner, eventId: passive.id }), /diagnosis is off for this session/);
+  assert.deepEqual(await recipient(0, "event-requests"), { events: [] });
+  assert.equal((await consoleReview("pending-list")).pendingCount, 0);
+
+  await assert.rejects(recipient(0, "event-record", { observation: observation("stale-revision", "before-passive") }), /settings changed/);
+  await assert.rejects(recipient(1, "event-record", { observation: observation("peer-passive", "passive"), sessionId: "a" }), /settings changed/);
+  assert.equal(await recipient(1, "event-lookup", { eventId: passive.id }), null);
+  const catchUp = await consoleReview("events", { ...owner, after: beforePassive });
+  assert.deepEqual(catchUp.events.map((row: { id: string }) => row.id), [wait.id, passive.id]);
+  assert.equal(catchUp.coverage, "Owning Pi connected.");
+  assert.equal((await consoleReview("events", { ...owner, sessionId: "c" })).coverage, "Owning Pi disconnected. Showing saved observations.");
+  assert.equal((await consoleReview("events", { ...owner, sessionId: "b" })).coverage, "Supervisor observations are off.");
+  set(false, { scenarios: [], revision: "collection-off" });
+  await assert.rejects(recipient(0, "event-record", { observation: observation("collection-off", "collection-off") }), /settings changed/);
+  assert.equal((await consoleReview("events", owner)).coverage, "Supervisor observations are off.");
+  assert.equal((await consoleReview("event-detail", { ...owner, eventId: passive.id })).id, passive.id);
+
   const cpu = async () => { const result = once(child, "message"); child.send("cpu"); return (await result)[0]; };
   const snapshot = () => clients[0]!.request("runtime_get_snapshot", { scope: { cwd: root, limit: 1 } });
   await snapshot();
@@ -186,4 +240,10 @@ test("isolated daemon admits live owners, consolidates decisions and honors live
     ms.sort((a, b) => a - b);
     t.diagnostic(JSON.stringify({ enabled, snapshots: ms.length, p95Ms: ms[37], daemonCpuMs: (after.user + after.system - before.user - before.system) / 1000 }));
   }
+  await stop();
+  const reopened = openStore({ path: join(agent, "operation-coordinator.sqlite") });
+  try {
+    assert.deepEqual(reopened.supervisorEvents().get(owner, savedWait.id), savedWait);
+    assert.deepEqual(reopened.supervisorEvents().get(owner, passive.id), passive);
+  } finally { reopened.close(); }
 });

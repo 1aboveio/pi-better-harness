@@ -189,6 +189,7 @@ export function withHarnessCommands<Args extends unknown[], Result>(install: (pi
     let host: MenuHost | undefined;
     const api: ExtensionAPI = Object.create(pi);
     api.registerCommand = (name, command) => {
+      if (name === "harness-web") return pi.registerCommand(name, command);
       host ??= harnessMenu(pi);
       if (host.commands.has(name)) return;
       if (name === "goal" || name === "subagents") pi.registerCommand(name, command);

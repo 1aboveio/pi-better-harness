@@ -324,7 +324,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                 if (record.tool === ci.supervisorConsultTool) {
                     const reply = (status: string, text: string) => ({ content: [{ type: 'text', text }], details: { status } });
                     if (!settingRevision(record.owner.sessionId))
-                        return reply('disabled', 'CI observation recovery is disabled for this session or the daemon is draining. In the Web Console sidebar, open Supervisor Settings and check Supervisor mode and CI observation recovery.');
+                        return reply('disabled', 'CI observation recovery is disabled for this session or the daemon is draining. In the Web Console, check Supervisor enabled in Settings and CI observation recovery in Supervisor > Policy.');
                     const evidence = typeof record.params?.id === 'string' && ciEvidence(record.params.id);
                     if (!evidence || !recoveryInput) return reply('outside-scope', 'No supported watcher belongs to this active Outcome and branch.');
                     assertAdmission();

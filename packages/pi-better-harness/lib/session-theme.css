@@ -138,8 +138,18 @@
   background: var(--session-hover);
 }
 
-.settings-appearance { max-width: 640px }
-.settings-theme-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 68px; margin-top: 10px; border-block: 1px solid var(--chat-border); font-weight: 600 }
+.settings-appearance, .settings-supervisor { max-width: 640px }
+.settings-supervisor { margin-block-start: 24px }
+.settings-theme-row, .settings-switch-row { box-sizing: border-box; display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 56px; border-bottom: 1px solid var(--chat-border); font-weight: 600 }
+.settings-theme-row, .settings-supervisor h2 + .settings-switch-row { margin-top: 10px; border-top: 1px solid var(--chat-border) }
+.settings-switch-row input[role=switch] { appearance: none; box-sizing: border-box; flex: none; width: 40px; height: 24px; margin: 0; padding: 2px; border: 1px solid var(--chat-muted); border-radius: 12px; background: var(--chat-surface); color: var(--chat-muted); cursor: pointer }
+.settings-switch-row input::before { content: ""; display: block; width: 18px; height: 18px; border-radius: 50%; background: currentColor }
+.settings-switch-row input[role=switch]:checked { background: var(--chat-accent); border-color: var(--chat-accent); color: var(--chat-accent-foreground) }
+.settings-switch-row input:checked::before { margin-inline-start: auto }
+.settings-switch-row input:disabled { opacity: .55 }
+.settings-supervisor p:empty { display: none }
+@media (forced-colors: active) { .settings-switch-row input[role=switch] { appearance: auto } .settings-switch-row input::before { display: none } }
+
 .settings-theme-row .settings-theme-trigger { width: 40px; min-height: 40px; padding: 0; color: var(--chat-foreground); background: var(--chat-surface); border-color: var(--chat-border) }
 .settings-theme-row .settings-theme-trigger:hover, .settings-theme-row .settings-theme-trigger[data-popup-open] { background: var(--session-hover) }
 .settings-theme-trigger svg, .settings-theme-option svg { width: 16px; height: 16px; flex: none; stroke-width: 1.7 }

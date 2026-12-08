@@ -3,13 +3,21 @@ import { initializeTheme } from "/session-theme.mjs";
 
 const sections = [
   ["server", "Server", "server"], ["sessions", "Sessions", "panels-top-left"],
-  ["supervisor/pending", "Supervisor Pending", "bell"],
-  ["supervisor/events", "Supervisor Events", "list"],
-  ["supervisor/settings", "Supervisor Settings", "sliders-horizontal"],
+  ["supervisor", "Supervisor", "bell"],
   ["prompts/edit", "Prompts", "sliders-horizontal"], ["catalog", "Agent Catalog", "layout-grid"],
   ["mcp", "MCP", "network"], ["skills", "Skills", "list"], ["tools", "Tools", "square-terminal"],
   ["settings", "Settings", "sliders-horizontal"]
 ];
+const supervisorPages = [
+  ["pending", "Pending", "bell"], ["events", "Events", "list"], ["settings", "Policy", "sliders-horizontal"],
+];
+
+export function betaBadge() {
+  const badge = document.createElement("small");
+  badge.className = "beta-badge";
+  badge.textContent = "Beta";
+  return badge;
+}
 
 export function icon(name) {
   const ns = "http://www.w3.org/2000/svg";
@@ -25,34 +33,74 @@ export function icon(name) {
 export function mountShell(sessionList, observeSession) {
   initializeTheme();
   const root = document.querySelector(".rail nav");
-  const section = location.pathname.split("/")[1] || "prompts";
+  const crumb = document.querySelector(".crumb");
+  const [, section = "", supervisorPage] = location.pathname.split("/");
   const pending = document.createElement("span");
   pending.className = "count supervisor-count";
   pending.setAttribute("aria-hidden", "true");
   pending.hidden = true;
-  for (const [path, label, glyph] of sections) {
+
+  function navLink(path, label, glyph, current, pageLabel = label) {
     const a = document.createElement("a");
     a.href = "/" + path;
     a.append(icon(glyph), label);
-    if (path === "supervisor/pending") a.append(pending);
-    if (path.startsWith("supervisor") ? location.pathname === a.pathname || path === "supervisor/pending" && location.pathname === "/supervisor" : section === path.split("/")[0]) {
+    if (current) {
       a.setAttribute("aria-current", "page");
-      document.querySelector(".crumb strong").textContent = label;
-      document.title = label + " · Pi Better Harness";
+      crumb.querySelector("strong").textContent = pageLabel;
+      document.title = pageLabel + " · Pi Better Harness";
     }
-    root.append(a);
+    return a;
   }
-  document.querySelector(".crumb").prepend(icon("monitor"));
+
+  const toggle = document.createElement("button");
+  for (const [path, label, glyph] of sections) {
+    if (path !== "supervisor") {
+      root.append(navLink(path, label, glyph, (section || "prompts") === path.split("/")[0]));
+      continue;
+    }
+
+    const group = document.createElement("div");
+    group.className = "supervisor-nav";
+    const links = document.createElement("ul");
+    links.id = "supervisor-nav-links";
+    for (const [page, name, pageGlyph] of supervisorPages) {
+      const item = document.createElement("li");
+      // Review and history deep links use the original /supervisor route.
+      const current = section === path && (supervisorPage ?? "pending") === page;
+      const link = navLink(`${path}/${page}`, name, pageGlyph, current, `${label} ${name}`);
+      if (page === "pending") link.append(pending);
+      item.append(link);
+      links.append(item);
+    }
+    const text = document.createElement("span");
+    text.className = "supervisor-nav-label";
+    text.textContent = label;
+    text.append(" ", betaBadge());
+    toggle.type = "button";
+    toggle.className = "supervisor-nav-toggle";
+    toggle.setAttribute("aria-controls", links.id);
+    toggle.append(icon(glyph), text, icon("chevron-right"));
+    function setExpanded(expanded) {
+      toggle.setAttribute("aria-expanded", String(expanded));
+      links.hidden = !expanded;
+    }
+    setExpanded(section === path);
+    toggle.addEventListener("click", () => setExpanded(links.hidden));
+    group.append(toggle, links);
+    root.append(group);
+  }
+  crumb.prepend(icon("monitor"));
   mountLocalSessions(sessionList, observeSession);
   return {
     setSupervisorPending(count) {
-      pending.hidden = !Number.isInteger(count) || count < 0;
+      pending.hidden = !Number.isInteger(count) || count < 1;
       if (pending.hidden) {
+        pending.textContent = "";
         pending.parentElement.removeAttribute("aria-label");
         return;
       }
       pending.textContent = String(count);
-      pending.parentElement.setAttribute("aria-label", `Supervisor Pending, ${count} ${count === 1 ? "decision" : "decisions"}`);
+      pending.parentElement.setAttribute("aria-label", `Pending, ${count} ${count === 1 ? "decision" : "decisions"}`);
     }
   };
 }

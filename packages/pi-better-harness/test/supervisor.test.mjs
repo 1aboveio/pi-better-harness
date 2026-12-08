@@ -1,20 +1,23 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as piAI from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { DaemonClient } from "pi-better-server/src/client.ts";
 import { setTimeout as wait } from "node:timers/promises";
+import { openStore } from "../../operation-coordinator/src/store.ts";
 import { installSupervisor } from "../extensions/supervisor/index.ts";
 import { ENTRY as REVIEW_ENTRY } from "../extensions/supervisor/evidence.ts";
 import { updateHarnessSetting } from "../extensions/shared-harness-settings.ts";
-import { setSupervisorEnabled, setSupervisorScope } from "../extensions/settings/supervisor.ts";
+import { setSupervisorEnabled, setSupervisorGate, setSupervisorScenario, setSupervisorScope } from "../extensions/settings/supervisor.ts";
 import { OUTCOME_ENTRY } from "../extensions/task-context/outcome-state.ts";
 import { EXTENSION_NAME } from "../extensions/task-context/types.ts";
 
 function fixture(t, scenario, client = {}, render = JSON.stringify, modelDelay = 20, persist = false) {
-  const dir = mkdtempSync(join(tmpdir(), "pi-supervisor-extension-"));
+  const tempRoot = persist && process.platform !== "win32" ? "/tmp" : tmpdir();
+  const dir = mkdtempSync(join(tempRoot, "pi-supervisor-extension-"));
   const prev = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
   t.after(() => {
@@ -49,13 +52,194 @@ function sessionFixture(dir, sessionManager, client = {}, render = JSON.stringif
     role: async () => ({ instructions: "Diagnose", model: "test/model", revision: "r1" }),
     ...client,
   }));
-  const fire = (name, event) => handlers.get(name)?.forEach(fn => fn(event, ctx));
+  const fire = (name, event) => handlers.get(name)?.map(fn => fn(event, ctx)) ?? [];
   if (sessionManager.getBranch().length === 0) {
     sessionManager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, outcome: { objective: "Restore CI", status: "active" } });
     sessionManager.appendCustomEntry(EXTENSION_NAME, { kind: "set", plan: { planId: "plan", steps: [{ id: "one", step: "Refactor unrelated feature", status: "pending" }] } });
   }
   return { messages, requests, sessionManager, fire, ctx, tools };
 }
+
+function observationJournal(t, f, beforeLookup = () => {}) {
+  const dir = realpathSync(f.ctx.cwd);
+  const scope = { workspace: dir, sessionId: f.sessionManager.getSessionId() };
+  const store = openStore({ path: join(dir, "events.sqlite") });
+  const journal = store.supervisorEvents();
+  const actions = [];
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  f.sessionManager.appendMessage({ role: "assistant", content: [], timestamp: Date.now() });
+  writeFileSync(join(dir, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: dir, serverDir: dir }));
+  t.mock.method(DaemonClient, "connect", async () => {
+    let closed;
+    return {
+      server: { instanceId: "supervisor-test" },
+      onClose(fn) { closed = fn; },
+      onEvent() {},
+      close() { closed?.(); closed = undefined; },
+      async call(command) {
+        if (command.type === "runtime_bind_catalog_host") return { data: {} };
+        actions.push(command.action);
+        switch (command.action) {
+          case "attach": return { data: { status: "attached", writerId: "fixture" } };
+          case "list": return { data: { reviews: [] } };
+          case "event-requests": return { data: { events: [] } };
+          case "event-lookup":
+            await beforeLookup();
+            return { data: journal.get(scope, command.eventId) };
+          case "event-record": return { data: journal.record(scope, command.observation) };
+          case "event-diagnose": return { data: journal.diagnose(journal.get(scope, command.eventId), command.diagnosis,
+            command.originalText ? { originalText: command.originalText, verification: command.verification } : undefined) };
+          default: throw new Error(`Unexpected recipient action ${command.action}`);
+        }
+      },
+    };
+  });
+  t.after(() => { f.fire("session_shutdown", {}); store.close(); });
+  f.ctx.isIdle = () => false;
+  f.fire("session_start", {});
+  return { actions, flush, events: () => journal.page(scope, {}).events };
+}
+
+const failedRead = { toolName: "read", toolCallId: "read-one", input: { path: "source" }, isError: true, content: [] };
+
+for (const enabled of [false, true]) {
+  for (const collection of [false, true]) {
+    test(`owner observation journal with Supervisor ${enabled ? "on" : "off"} and collection ${collection ? "on" : "off"}`, async t => {
+      const admissions = [];
+      const f = fixture(t, "scope-review", {
+        review: async (scenario, action) => {
+          admissions.push([scenario, action]);
+          return { status: "admitted", token: "one" };
+        },
+      }, JSON.stringify, 0, true);
+      setSupervisorEnabled(enabled);
+      setSupervisorScenario("stall-diagnosis", collection);
+      setSupervisorScope("selected", [f.sessionManager.getSessionId()]);
+      const settings = setSupervisorGate({ mode: "Decision", classifier: "test/gate", cooldownSeconds: 0, conditions: ["tool-error"] });
+      const classify = t.mock.fn(async () => ({ stopReason: "stop", answers: { gate: { type: "choice", choice: "review" } } }));
+      Object.assign(f.ctx.modelRegistry, { classify, findOfType: () => ({}) });
+      const journal = observationJournal(t, f);
+
+      f.fire("tool_result", failedRead);
+      await journal.flush();
+      await journal.flush();
+      assert.equal(journal.events().length, collection ? 1 : 0);
+      assert.equal(journal.actions.filter(action => action === "event-record").length, collection ? 1 : 0);
+      assert.equal(classify.mock.callCount(), enabled && collection ? 1 : 0);
+      assert.equal(f.requests.length, enabled && collection ? 1 : 0);
+      assert.equal(f.messages.length, 0);
+      if (collection) {
+        const [event] = journal.events();
+        assert.equal(event.sessionId, f.sessionManager.getSessionId());
+        assert.equal(event.trigger, "tool-outcome");
+        assert.equal(event.evidence, "read reported an error.");
+        assert.equal(event.settingsRevision, settings.revision);
+        if (enabled) {
+          assert.equal(event.gate.result, "review");
+          assert.equal(event.diagnosis, "Draft ready");
+          assert.ok(event.reviewId);
+          assert.deepEqual(admissions, [["stall-diagnosis", "begin"], ["stall-diagnosis", "release"],
+            ["stall-diagnosis", "begin"], ["stall-diagnosis", "finish"]]);
+        } else {
+          assert.deepEqual(event.gate, { source: "Rule", mode: "Rule", result: "skip", reason: "Supervisor is off." });
+          assert.equal(event.diagnosis, null);
+          assert.equal(event.reviewId, null);
+        }
+      }
+      if (!enabled || !collection) assert.deepEqual(admissions, []);
+      if (!enabled && collection) {
+        f.ctx.isIdle = () => true;
+        await Promise.all(f.fire("agent_settled", {}));
+        await journal.flush();
+        assert.deepEqual(journal.actions, ["attach", "event-lookup", "event-record"]);
+      }
+      if (enabled && !collection) {
+        const result = await f.tools.get("supervisor_review").execute("id", { scenario: "scope-review" }, undefined, undefined, f.ctx);
+        assert.match(result.content[0].text, /Inspect the original acceptance criterion/);
+        assert.deepEqual(journal.events(), []);
+      }
+    });
+  }
+}
+
+test("turning collection off during event lookup prevents the owner from writing the observation", { timeout: 5000 }, async t => {
+  const f = fixture(t, "stall-diagnosis", {}, JSON.stringify, 0, true);
+  setSupervisorScenario("commitment-followup", true);
+  const lookup = Promise.withResolvers(), reply = Promise.withResolvers();
+  t.after(reply.resolve);
+  const journal = observationJournal(t, f, () => { lookup.resolve(); return reply.promise; });
+  f.fire("tool_result", failedRead);
+  await lookup.promise;
+  setSupervisorScenario("stall-diagnosis", false);
+  reply.resolve();
+  await journal.flush();
+  assert.ok(!journal.actions.includes("event-record"));
+  assert.deepEqual(journal.events(), []);
+  assert.deepEqual(f.requests, []);
+});
+
+test("disabling Supervisor while classifier admission is pending leaves collection running", { timeout: 5000 }, async t => {
+  const admitting = Promise.withResolvers(), reply = Promise.withResolvers();
+  const releases = [];
+  const f = fixture(t, "stall-diagnosis", {
+    async review(_scenario, action, token) {
+      if (action === "begin") {
+        admitting.resolve();
+        await reply.promise;
+        return { token: "gate-lease" };
+      }
+      releases.push([action, token]);
+      return { status: "released" };
+    },
+  }, JSON.stringify, 0, true);
+  t.after(reply.resolve);
+  const classify = t.mock.fn();
+  Object.assign(f.ctx.modelRegistry, { classify, findOfType: () => ({}) });
+  setSupervisorGate({ mode: "Decision", classifier: "test/gate", cooldownSeconds: 0, conditions: ["tool-error"] });
+  const journal = observationJournal(t, f);
+  f.fire("tool_result", failedRead);
+  await admitting.promise;
+  const settings = setSupervisorEnabled(false);
+  reply.resolve();
+  await journal.flush();
+  assert.deepEqual(releases, [["release", "gate-lease"]]);
+  assert.deepEqual(journal.events(), []);
+
+  f.fire("tool_result", { ...failedRead, toolCallId: "read-two" });
+  await journal.flush();
+  assert.equal(journal.events().length, 1);
+  assert.equal(journal.events()[0].settingsRevision, settings.revision);
+  assert.equal(journal.events()[0].gate.result, "skip");
+  assert.equal(classify.mock.callCount(), 0);
+  assert.deepEqual(f.requests, []);
+});
+
+test("a deadline armed under a stale collection revision cannot write an observation", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+  t.mock.property(process, "env", { ...process.env, PI_BETTER_STALL_MS: "1000" });
+  const f = fixture(t, "stall-diagnosis", {}, JSON.stringify, 0, true);
+  setSupervisorEnabled(false);
+  setSupervisorGate({ mode: "Decision", classifier: "test/gate", cooldownSeconds: 0, conditions: ["no-progress"] });
+  const journal = observationJournal(t, f);
+  await Promise.all(f.fire("agent_start", {}));
+  setSupervisorScenario("stall-diagnosis", false);
+  const settings = setSupervisorScenario("stall-diagnosis", true);
+  // Run the old timer before the settings watcher has a chance to rearm it.
+  t.mock.timers.tick(1000);
+  await journal.flush();
+  assert.deepEqual(journal.events(), []);
+  assert.ok(!journal.actions.includes("event-lookup"));
+  await Promise.all(f.fire("agent_start", {}));
+  t.mock.timers.tick(1000);
+  await journal.flush();
+  await journal.flush();
+  const [event] = journal.events();
+  assert.equal(event?.trigger, "no-progress");
+  assert.equal(event.settingsRevision, settings.revision);
+  assert.equal(event.gate.result, "skip");
+  assert.equal(event.gate.source, "Rule");
+  assert.deepEqual(f.requests, []);
+});
 
 test("scope-only review steers the owner once against the current plan and suppresses queued advice on disable", async t => {
   const f = fixture(t, "scope-review");

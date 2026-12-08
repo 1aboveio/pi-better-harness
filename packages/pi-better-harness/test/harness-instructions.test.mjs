@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, createEventBus, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { activatePrompt, currentInstructions, manageInstructions, promptSource } from "../lib/instructions.mjs";
 import { activeRevision, bundledRevision, createCandidate, history, readRevision, recordEvaluation, selectRevision } from "../lib/prompt-revisions.mjs";
 import { fileURLToPath } from "node:url";
@@ -152,6 +152,74 @@ test("Pi gives trusted project and explicit append sources precedence over modul
     await loader.reload();
     assert.deepEqual(loader.getAppendSystemPrompt(), appendSystemPrompt ?? ["Project appendix"]);
   }
+});
+
+test("/harness-web opens the opt-in, session-owned Server page", async t => {
+  t.mock.property(process, "env", { ...process.env, PI_HARNESS_WEB_UI: "0", BROWSER: "none" });
+  const { root, agentDir } = await fixture(t);
+  assert.equal(promptSource(agentDir), "off");
+  const settingsManager = SettingsManager.inMemory({});
+  const eventBus = createEventBus();
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: root, agentDir, settingsManager, eventBus, noExtensions: true,
+    additionalExtensionPaths: [fileURLToPath(new URL("../extensions/harness-instructions/index.ts", import.meta.url))],
+    noSkills: true, noPromptTemplates: true, noThemes: true,
+  });
+  await resourceLoader.reload();
+  const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), refreshOnCreate: false,
+    modelsPath: join(agentDir, "models.json"), modelsStorePath: join(agentDir, "models-store.json") });
+  const { session } = await createAgentSession({ cwd: root, agentDir, resourceLoader, settingsManager, modelRuntime,
+    sessionManager: SessionManager.inMemory(root) });
+  const shutdown = () => session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  t.after(async () => { await shutdown(); session.dispose(); });
+  const notifications = [];
+  await session.bindExtensions({ mode: "tui", uiContext: { notify: (message, level) => notifications.push({ message, level }) },
+    onError: ({ error }) => assert.fail(error.message) });
+
+  await session.prompt("/harness-web");
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].level, "warning");
+  assert.match(notifications[0].message, /Set PI_HARNESS_WEB_UI=1/);
+
+  process.env.PI_HARNESS_WEB_UI = "1";
+  await Promise.all([session.prompt("/harness-web"), session.prompt("/harness-web")]);
+  const firstOpen = notifications[1];
+  assert.equal(firstOpen.level, "info");
+  assert.deepEqual(notifications[2], firstOpen);
+  const url = new URL(firstOpen.message);
+  assert.equal(url.hostname, "127.0.0.1");
+  assert.equal(url.pathname, "/server");
+  assert.match(url.hash, /^#[a-f0-9]{64}$/);
+  const response = await fetch(url);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /<title>Pi Better Harness<\/title>/);
+
+  const action = async payload => {
+    const result = await fetch(new URL("/api", url), { method: "POST",
+      headers: { origin: url.origin, authorization: `Bearer ${url.hash.slice(1)}`, "content-type": "application/json" },
+      body: JSON.stringify(payload) });
+    assert.equal(result.status, 200);
+    return (await result.json()).result;
+  };
+  assert.deepEqual((await action({ action: "codex_template_catalog" })).connection, { connected: false });
+  assert.deepEqual(await action({ action: "set_prompt_connection", enabled: true }), { connected: true });
+  assert.deepEqual(await action({ action: "set_prompt_connection", enabled: false }), { connected: false });
+
+  const links = new Map();
+  const stop = eventBus.on("harness-settings:register", link => links.set(link.id, link));
+  eventBus.emit("harness-settings:request");
+  stop();
+  await links.get("prompts-web").open(session.extensionRunner.createContext());
+  const prompts = new URL(notifications.at(-1).message);
+  assert.equal(prompts.pathname, "/prompts/edit");
+  assert.equal(prompts.origin, url.origin);
+  assert.equal(prompts.hash, url.hash);
+
+  process.env.PI_HARNESS_WEB_UI = "0";
+  await session.prompt("/harness-web");
+  assert.deepEqual(notifications.at(-1), notifications[0]);
+  await shutdown();
+  await assert.rejects(fetch(url));
 });
 
 test("Pi replays a captured writing request, promotes the edit on reload and rolls it back", async t => {

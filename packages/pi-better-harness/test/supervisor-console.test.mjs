@@ -42,6 +42,13 @@ function consoleBrowser(t, name) {
   return browser;
 }
 
+const supervisorToggle = ".supervisor-nav-toggle";
+const supervisorLink = page => `.supervisor-nav a[href="/supervisor/${page}"]`;
+const consoleSettingsLink = '.rail a[href="/settings"]';
+const supervisorMode = "#supervisor-mode";
+const recordEvents = "#record-events";
+const waitForSwitch = (browser, control, checked) => browser("wait", control + (checked ? ":enabled:checked" : ":enabled:not(:checked)"));
+
 test("Supervisor route and module are served by the local console", async t => {
   const web = await consoleServer(t);
   const origin = new URL(web.url).origin;
@@ -53,6 +60,108 @@ test("Supervisor route and module are served by the local console", async t => {
     await response.arrayBuffer();
   }
   assert.equal((await fetch(origin + "/api", {method:"POST", body:JSON.stringify({action:"supervisor_reviews", op:"list"})})).status, 403);
+});
+
+test("Supervisor sidebar discloses its three links and opens for deep links", {
+  skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:30000,
+}, async t => {
+  const web = await consoleServer(t);
+  const browser = consoleBrowser(t, "nav");
+  const open = path => browser("open", new URL(path, web.url).href);
+  const narrow = 390;
+  await browser("set", "viewport", String(narrow), "844");
+  await open("/server");
+  await browser("wait", supervisorToggle);
+  assert.equal(await browser("get", "attr", supervisorToggle, "aria-expanded"), "false");
+  assert.equal(await browser("is", "visible", supervisorLink("pending")), "false");
+  await browser("focus", supervisorToggle);
+  await browser("press", "Tab");
+  assert.equal(await browser("eval", "document.activeElement.pathname"), '"/prompts/edit"');
+  await browser("press", "Shift+Tab");
+  await browser("press", "Space");
+  assert.equal(await browser("get", "attr", supervisorToggle, "aria-expanded"), "true");
+  assert.equal(await browser("eval", `(() => {
+    const toggle = document.querySelector('${supervisorToggle}');
+    const links = document.getElementById(toggle.getAttribute('aria-controls'));
+    const rail = links.closest('nav').getBoundingClientRect();
+    return document.documentElement.scrollWidth === ${narrow} && [...links.querySelectorAll('a')].every(link => {
+      const box = link.getBoundingClientRect();
+      return box.width > 0 && box.left >= rail.left && box.right <= rail.right;
+    });
+  })()`), "true");
+  await browser("press", "Tab");
+  assert.equal(await browser("eval", "document.activeElement.pathname"), '"/supervisor/pending"');
+  await browser("press", "Tab");
+  assert.equal(await browser("eval", "document.activeElement.pathname"), '"/supervisor/events"');
+  await browser("press", "Enter");
+  const assertCurrent = async (page, label) => {
+    await browser("wait", `${supervisorLink(page)}[aria-current=page]`);
+    assert.equal(await browser("get", "attr", supervisorToggle, "aria-expanded"), "true");
+    assert.equal(await browser("get", "count", ".rail nav [aria-current=page]"), "1");
+    assert.equal(await browser("get", "text", ".crumb strong"), `Supervisor ${label}`);
+  };
+  await assertCurrent("events", "Events");
+  await browser("click", supervisorLink("settings"));
+  await assertCurrent("settings", "Policy");
+  await browser("click", supervisorLink("pending"));
+  await assertCurrent("pending", "Pending");
+  await open("/supervisor?review=example");
+  await assertCurrent("pending", "Pending");
+  assert.equal(await browser("eval", "location.search"), '"?review=example"');
+  await open("/supervisor/events?sessionId=example");
+  await assertCurrent("events", "Events");
+  assert.equal(await browser("eval", "location.search"), '"?sessionId=example"');
+  await open("/supervisor/settings");
+  await assertCurrent("settings", "Policy");
+});
+
+test("Console Settings saves Supervisor and event collection independently", {
+  skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:30000,
+}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "pbh-supervisor-preferences-"));
+  t.after(() => rmSync(dir, {force:true, recursive:true}));
+  const web = await consoleServer(t, dir);
+  const browser = consoleBrowser(t, "record");
+  const open = path => browser("open", new URL(path + "#" + web.token, web.url).href);
+  const assertSwitches = async (enabled, recording) => {
+    await waitForSwitch(browser, supervisorMode, enabled);
+    await waitForSwitch(browser, recordEvents, recording);
+  };
+  const assertSaved = (enabled, scenarios) => {
+    const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")).piBetterHarness.supervisorMode;
+    assert.deepEqual({enabled:settings.enabled, scenarios:settings.scenarios}, {enabled, scenarios});
+  };
+
+  await open("/server");
+  await browser("click", consoleSettingsLink);
+  await assertSwitches(false, false);
+  for (const [control, name] of [[supervisorMode, "Supervisor enabled"], [recordEvents, "Collect events"]]) {
+    assert.equal(await browser("get", "text", control + "-title"), name);
+    await browser("click", control + "-title");
+    await assertSwitches(false, false);
+    await browser("click", `.settings-switch-row:has(${control})`);
+    await assertSwitches(false, false);
+  }
+  await browser("click", recordEvents);
+  await assertSwitches(false, true);
+  assertSaved(false, ["stall-diagnosis"]);
+  await browser("reload");
+  await assertSwitches(false, true);
+  await browser("click", supervisorMode);
+  await assertSwitches(true, true);
+  assertSaved(true, ["stall-diagnosis"]);
+  await browser("click", recordEvents);
+  await assertSwitches(true, false);
+  assertSaved(true, []);
+  await browser("reload");
+  await assertSwitches(true, false);
+
+  await open("/supervisor/events");
+  await browser("wait", ".supervisor-filters");
+  assert.equal(await browser("get", "count", '[role="switch"], #record-events'), "0");
+  await browser("click", supervisorLink("settings"));
+  await browser("wait", ".supervisor-trigger-form");
+  assert.equal(await browser("get", "count", '[role="switch"], #supervisor-mode, #record-events, #supervisor-stall-diagnosis'), "0");
 });
 
 test("Supervisor session scope uses the authenticated agent directory inventory and settings", {timeout:60000}, async t => {
@@ -279,14 +388,32 @@ test("Supervisor reviews use authenticated requests and explicit decisions in th
   const wait = text => browser("wait", "--text", text);
   const open = path => browser("open", origin + path);
   const operations = () => requests.filter(body => !["list", "open", "pending", "event"].includes(body.op));
-  const badge = '.rail a[href="/supervisor/pending"] .supervisor-count';
+  const badge = `${supervisorLink("pending")} .supervisor-count`;
   const confirm = '.supervisor-confirmation button.primary';
   const captures = process.env.PI_SUPERVISOR_SCREENSHOTS;
 
   await open("/supervisor#" + token);
   await wait("Review original");
   assert.equal(await browser("get", "text", badge), "3");
-  assert.equal(await browser("eval", `document.querySelector('${badge}').parentNode.previousElementSibling.pathname`), '"/sessions"');
+  assert.equal(await browser("eval", "document.querySelector('.supervisor-nav').previousElementSibling.pathname"), '"/sessions"');
+  await browser("set", "viewport", "390", "844");
+  const toggleSupervisor = () => browser("find", "role", "button", "click", "--name", "Supervisor Beta", "--exact");
+  await toggleSupervisor();
+  assert.equal(await browser("get", "attr", supervisorToggle, "aria-expanded"), "false");
+  assert.equal(await browser("is", "visible", supervisorLink("pending")), "false");
+  assert.equal(await browser("is", "visible", badge), "false");
+  await browser("set", "viewport", "320", "844");
+  const {toggleRight, railRight} = JSON.parse(await browser("eval", `(() => {
+    const toggle = document.querySelector('${supervisorToggle}');
+    return {toggleRight:toggle.getBoundingClientRect().right, railRight:toggle.closest('nav').getBoundingClientRect().right};
+  })()`));
+  assert.ok(toggleRight <= railRight, `Supervisor toggle ends at ${toggleRight}px in a rail ending at ${railRight}px`);
+  await browser("set", "viewport", "390", "844");
+  if (captures) await browser("screenshot", join(captures, "supervisor-nav-mobile-collapsed.png"));
+  await toggleSupervisor();
+  assert.equal(await browser("is", "visible", supervisorLink("pending")), "true");
+  if (captures) await browser("screenshot", join(captures, "supervisor-nav-mobile-expanded.png"));
+  await browser("set", "viewport", "1280", "900");
   assert.deepEqual(operations(), []);
   assert.equal(requests.filter(body => body.op === "open").length, 0);
   if (captures) await browser("screenshot", join(captures, "1046-supervisor-list.png"));
@@ -359,7 +486,7 @@ test("Supervisor reviews use authenticated requests and explicit decisions in th
   await click("Dismiss");
   await click("Dismiss review");
   await wait("Review dismissed.");
-  assert.equal(await browser("get", "text", badge), "0");
+  assert.equal(await browser("is", "visible", badge), "false");
   assert.equal(deliveries.length, 2);
 
   await open("/sessions");
@@ -616,18 +743,17 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const browser = consoleBrowser(t, "s");
   const open = (web, path) => browser("open", new URL(path + "#" + web.token, web.url).href);
   const checked = selector => browser("is", "checked", selector);
-  const mode = '[role="switch"]';
-  const enabled = async value => browser("wait", "--fn", `document.querySelector('[role="switch"]')?.checked === ${value} && !document.querySelector('[role="switch"]').disabled`);
+  const enabled = value => waitForSwitch(browser, supervisorMode, value);
+  const recording = value => waitForSwitch(browser, recordEvents, value);
   const saved = id => browser("wait", "--fn", `document.getElementById(${JSON.stringify(id)}).checked && !document.querySelector('fieldset.supervisor-scenario-controls').disabled`);
   const gateForm = ".supervisor-trigger-form";
-  const navigate = async (path, ready) => {
-    const link = `a[href="${path}"]`;
-    await browser("wait", link);
-    await browser("click", link);
+  const navigateSupervisor = async (page, ready) => {
+    if (await browser("get", "attr", supervisorToggle, "aria-expanded") === "false") await browser("click", supervisorToggle);
+    await browser("click", supervisorLink(page));
     await browser("wait", ready);
   };
-  const settingsLink = () => navigate("/supervisor/settings", gateForm);
-  const eventsLink = () => navigate("/supervisor/events", ".supervisor-filters");
+  const settingsLink = () => navigateSupervisor("settings", gateForm);
+  const eventsLink = () => navigateSupervisor("events", ".supervisor-filters");
   const gatePill = async label => {
     const predicate = `[...document.querySelectorAll('.supervisor-event-heading .pill')].some(node => node.textContent === ${JSON.stringify(label)})`;
     await browser("wait", "--fn", predicate, "--timeout", "8000").catch(async error => {
@@ -644,21 +770,26 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     await browser("wait", "--text", "Trigger settings saved.");
   };
 
-  await open(web, "/server");
-  await browser("find", "role", "link", "click", "--name", "Supervisor Settings", "--exact");
+  await open(web, "/settings");
   await enabled(false);
+  await recording(false);
+  await browser("click", recordEvents);
+  await recording(true);
   assert.match(await peer.review(), /scenario is disabled/);
+  await settingsLink();
   await browser("wait", "--text", "Connected");
   await browser("wait", "--text", "No classifier model configured");
   assert.equal(await browser("get", "value", `${gateForm} select`), "Auto");
-  const scenarioInputs = ["ci-observation", "stall-diagnosis", "scope-review", "shared-fault", "shared-decisions", "commitment-followup", "delivery-drift"];
+  const scenarioInputs = ["ci-observation", "scope-review", "shared-fault", "shared-decisions", "commitment-followup", "delivery-drift"];
   for (const scenario of scenarioInputs) {
     const id = "supervisor-" + scenario;
     assert.equal(await checked("#" + id), "false");
     await browser("check", "#" + id);
     await saved(id);
   }
-  await browser("click", mode);
+  await open(web, "/settings");
+  await enabled(false);
+  await browser("click", supervisorMode);
   await enabled(true);
   assert.match(await owner.review(), /No completed review/);
   assert.match(await peer.review(), /No completed review/);
@@ -673,7 +804,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     const {authorizations} = await api("pending-list");
     return authorizations.length === 1 && authorizations[0].owners.length === 2;
   });
-  await browser("find", "role", "link", "click", "--name", "Supervisor Pending");
+  await navigateSupervisor("pending", `${supervisorLink("pending")}[aria-current="page"]`);
   const showAuthorization = async () => {
     await browser("wait", "--text", "Authorize an operation · Restart observer");
     await browser("find", "text", "Authorize an operation · Restart observer", "click", "--exact");
@@ -724,7 +855,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   }
   assert.equal(observed.events[0]?.gate.result, "skip", JSON.stringify(observed));
   const steering = session => session.getEntries().filter(entry => entry.customType === "pi-better-harness:supervisor-delivery");
-  await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
+  await eventsLink();
   await browser("wait", "--text", "Rule Skip").catch(async error => {
     t.diagnostic(await browser("snapshot"));
     t.diagnostic(await browser("errors"));
@@ -787,8 +918,6 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.equal(classifierCalls, 2);
   await eventsLink();
   await gatePill("Rule Skip");
-  await settingsLink();
-  await enabled(true);
 
   const changeTriggers = async gate => {
     const origin = new URL(web.url).origin;
@@ -867,17 +996,20 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     t.diagnostic(`${count} unrelated attached owners: 3 owner branch reads, 0 unrelated branch reads, 1 scoped cursor row, 0 classifier requests`);
   }
   await changeTriggers(ruleSettings);
+  await open(web, "/settings");
   await enabled(true);
 
   const admission = await ownerClient.review("scope-review", "begin");
   assert.ok(admission.token);
   assert.equal((await peerClient.review("scope-review", "finish", admission.token)).status, "stale");
-  await browser("click", mode);
+  await browser("click", supervisorMode);
   await enabled(false);
-  await browser("click", mode);
+  await recording(true);
+  await browser("click", supervisorMode);
   await enabled(true);
   assert.equal((await ownerClient.review("scope-review", "finish", admission.token)).status, "stale");
 
+  await settingsLink();
   const bundled = await ownerClient.role();
   await browser("wait", "--text", bundled.model);
   await browser("click", ".supervisor-record summary");
@@ -1025,12 +1157,12 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const callsBeforeDraft = diagnosisCalls;
   const draft = await draftFor("removed-scope", removed.id);
   await read("removed-scope");
-  await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
+  await eventsLink();
   await browser("wait", "--text", "Rule Review");
   await browser("click", ".supervisor-rows > li:first-child .supervisor-event-heading");
   await browser("wait", "--text", "Draft ready");
   assert.equal(diagnosisCalls, callsBeforeDraft + 1);
-  await browser("find", "role", "link", "click", "--name", "Supervisor Settings", "--exact");
+  await settingsLink();
   await browser("wait", "--text", "Available in the personal model registry");
   await browser("select", 'select[name="effort"]', "inherit");
   await catalogClick("Save personal defaults", effective("effort", "Inherited · unset in catalog"));
@@ -1048,8 +1180,10 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await catalogClick("Restore bundled instructions", instructionsAre(bundled.instructions.trim()));
   assert.equal((await peerClient.role()).instructions, bundled.instructions);
 
-  await open(other, "/supervisor/settings");
+  await open(other, "/settings");
   await enabled(false);
+  await recording(false);
+  await settingsLink();
   assert.equal(await checked("#supervisor-scope-review"), "false");
   process.env.PI_CODING_AGENT_DIR = otherDir;
   const foreign = await headless(otherDir);
@@ -1194,8 +1328,10 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.equal((await api("event-detail", {...foreignScope, eventId:"peer-queued"})).requested, true);
   assert.deepEqual(steering(SessionManager.open(sessionFile)).map(entry => entry.content), [approved]);
   const restartedWeb = await consoleServer(t, ownerDir);
-  await open(restartedWeb, "/supervisor/settings");
+  await open(restartedWeb, "/settings");
   await enabled(true);
+  await recording(true);
+  await settingsLink();
   for (const scenario of scenarioInputs) assert.equal(await checked("#supervisor-" + scenario), "true");
   if (captures) await browser("screenshot", join(captures, "1083-supervisor-settings.png"), "--full");
   await browser("set", "viewport", "390", "844");

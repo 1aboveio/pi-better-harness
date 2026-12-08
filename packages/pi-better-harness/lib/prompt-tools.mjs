@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Type } from "@sinclair/typebox";
 import { loadedBlock } from "./prompt-manager.mjs";
-import { webUiEnabled } from "./web-ui-flag.mjs";
+import { webUiDisabledMessage, webUiEnabled } from "./web-ui-flag.mjs";
 import { readFile, writeFile } from "node:fs/promises";
 import { relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -79,8 +79,8 @@ export default function registerPromptTools(pi) {
   let consoleWeb;
   let catalogContext;
   async function openWeb(ctx, path) {
-    if (path.startsWith("/prompts/")) promptContext = ctx;
-    if (path === "/catalog") catalogContext = ctx;
+    if (path === "/server" || path.startsWith("/prompts/")) promptContext = ctx;
+    if (path === "/server" || path === "/catalog") catalogContext = ctx;
     const module = import("./prompt-web.mjs");
     const opening = consoleWeb ??= module.then(({startPromptWeb}) => startPromptWeb(dir, () => catalogContext, promptConnection));
     try {
@@ -193,6 +193,16 @@ export default function registerPromptTools(pi) {
   ];
   pi.events?.on("harness-settings:request", () => {
     if (webUiEnabled()) for (const link of browserLinks) pi.events.emit("harness-settings:register", link);
+  });
+  pi.registerCommand("harness-web", {
+    description: "Open the Harness Web Console",
+    async handler(_args, ctx) {
+      if (!webUiEnabled()) {
+        ctx.ui.notify(webUiDisabledMessage, "warning");
+        return;
+      }
+      await openWeb(ctx, "/server");
+    },
   });
   let capture;
   let run;

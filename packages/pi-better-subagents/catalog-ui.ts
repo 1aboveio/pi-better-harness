@@ -402,7 +402,7 @@ export function createCatalogComponent(
                 ...(["model", "effort"] as const).flatMap(key => settingLines(key === "model" ? "Model" : "Effort", entry.fields?.[key].value ?? "(unset)", entry.fields?.[key].inherited || entry.fields?.[key].source === "role-default" ? "inherited" : "catalog", Math.max(1, width - 4), "  ", theme)),
                 ...skillsSettingLines(entry, Math.max(1, width - 4), "  ", theme),
             ]),
-            "", theme.fg("dim", webManaged(entry) ? "Edit this role in Supervisor Settings in the Web Console." : "Model and effort are session edits. Skills save to the definition."), "",
+            "", theme.fg("dim", webManaged(entry) ? "Edit this role under Supervisor > Policy in the Web Console." : "Model and effort are session edits. Skills save to the definition."), "",
             `ID       ${entry.id}`, `Scope    ${entry.identity.scope ?? "unknown"}`,
             ...(entry.role?.id && entry.identity.kind === "agent" ? [`Role     ${entry.role.id}`] : []),
             `Tier     ${entry.fields?.tier.value ?? "(unset)"}`,
