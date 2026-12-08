@@ -667,7 +667,7 @@ jobs:
         if: startsWith(matrix.lane, 'workspaces-')
         run: node scripts/stage-harness-dependencies.mjs
 
-      - name: Fetch pinned production coordinator for compatibility tests
+      - name: Fetch pinned production runtime for compatibility tests
         if: matrix.lane == 'workspaces-6'
         run: git fetch --no-tags --depth=1 origin 675852f9e740db1d3e0fa2dbd91b401baa27461a
 
@@ -676,7 +676,16 @@ jobs:
         env:
           TEST_LANE: ${{ matrix.lane }}
           NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
+          PI_MANAGED_RESTART_EVIDENCE: ${{ runner.temp }}/managed-restart-evidence
         run: node scripts/test-ci-workspaces.mjs --shard "${TEST_LANE#workspaces-}/6"
+
+      - name: Upload pinned production restart evidence
+        if: ${{ always() && matrix.lane == 'workspaces-6' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: managed-restart-evidence
+          path: ${{ runner.temp }}/managed-restart-evidence
+          if-no-files-found: warn
 
       - name: Upload navigator golden-path evidence
         if: ${{ always() && startsWith(matrix.lane, 'scripts-') }}

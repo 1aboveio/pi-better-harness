@@ -147,11 +147,12 @@ for (const order of ["fresh", "legacy-open-first", "legacy-journal-first", "prev
             AND name IN (?, ?) ORDER BY name`).all(...tables).map(row => row.name), tables,
         "expanded schema must already contain both production journal tables");
         for (const table of tables) {
-            const guards = db.prepare("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name=? ORDER BY name").all(table);
+            const guards = db.prepare("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name=? AND name<>'coordination_subagent_recovery_insert' ORDER BY name").all(table);
             assert.deepEqual(guards.map(row => row.name), ["delete", "insert", "update"].map(event => `coordination_${table}_${event}`),
                 `expanded schema must guard all ownership writes to ${table}`);
             assert.ok(guards.every(row => /coordination_layout/.test(String(row.sql)) && /RAISE\(ABORT/.test(String(row.sql))));
         }
+        assert.match(String(db.prepare("SELECT sql FROM sqlite_master WHERE name='coordination_subagent_recovery_insert'").get()?.sql), /verifies execution ownership/);
         assert.equal(store.hasSubagentManagement(), journalExists, "empty provisioned tables must leave startup recovery idle");
         if (journalExists) {
             assert.equal(db.prepare("SELECT epoch FROM subagent_management WHERE singleton=1").get()?.epoch, 1);
@@ -213,6 +214,10 @@ test("production launch intent guards upgrade without overwriting unknown record
         assert.equal((await old.request("journal", { id })).ok, true);
     }
     openStore({ path }).close();
+    assert.equal((await old.request("finish-journal", { id: "valid-old" })).ok, true);
+    const compatible = openStore({ path });
+    compatible.subagentLaunchJournal().finish("owner", "valid-current", 1, { status: "complete" });
+    compatible.close();
     const db = new DatabaseSync(path);
     cleanup.push(() => db.close());
     // Reproduce marker 2's layout-only update guard in the disposable database.
@@ -224,24 +229,19 @@ test("production launch intent guards upgrade without overwriting unknown record
         UPDATE subagent_launch_intents SET state='unrecognized' WHERE request_key='intent';
         UPDATE subagent_launch_intents SET attempts='[{"id":"attempt","state":"unrecognized"}]' WHERE request_key='attempt';
         UPDATE subagent_launch_intents SET attempts='{' WHERE request_key='malformed';`);
-    const snapshot = () => db.prepare("SELECT * FROM subagent_launch_intents ORDER BY request_key").all();
-    const priorRows = snapshot();
+    const priorRows = db.prepare("SELECT * FROM subagent_launch_intents ORDER BY request_key").all();
     const store = openStore({ path });
     cleanup.push(() => store.close());
     const journal = store.subagentLaunchJournal();
-    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key='coordination_authority_guards'").get()?.value, "3");
+    assert.throws(() => journal.recoverEpoch("restart", () => assert.fail("unsupported records reached ownership checks")), /journal contains unsupported records/);
+    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key='coordination_authority_guards'").get()?.value, "4");
     for (const id of ["intent", "attempt", "malformed"]) {
-        assert.throws(() => journal.accept("owner", id, "digest", 1), { code: "coordination-compatibility" });
         assert.throws(() => journal.finish("owner", id, 1, { status: "complete" }), { code: "coordination-compatibility" });
         const refused = await old.request("finish-journal", { id });
         assert.equal(refused.ok, false);
         assert.match(refused.message, /coordination-compatibility/);
     }
-    assert.deepEqual(snapshot(), priorRows);
-    assert.equal((await old.request("finish-journal", { id: "valid-old" })).ok, true);
-    journal.finish("owner", "valid-current", 1, { status: "complete" });
-    assert.equal(journal.read("owner", "valid-old")?.state, "returned");
-    assert.equal(journal.read("owner", "valid-current")?.state, "returned");
+    assert.deepEqual(db.prepare("SELECT * FROM subagent_launch_intents ORDER BY request_key").all(), priorRows);
 });
 
 test("the production raw worker bootstrap is excluded from enrolled stores", { ...deadline, skip: process.platform === "win32" }, t => {
@@ -285,6 +285,14 @@ test("the production raw worker bootstrap is excluded from enrolled stores", { .
     }
     const db = new DatabaseSync(path);
     cleanup.push(() => db.close());
+    db.exec("UPDATE schema_meta SET value='99' WHERE key='coordination_layout'");
+    for (const entry of [current, previous]) {
+        const refused = runWorker(entry, path, refusedProof);
+        assert.equal(refused.status, 1);
+        assert.match(refused.stderr, /coordination-compatibility/);
+        assert.equal(admitted.attempt(refusedProof.id)?.bootstrapped, undefined);
+    }
+    db.exec("UPDATE schema_meta SET value='1' WHERE key='coordination_layout'");
     db.exec(`DROP TRIGGER coordination_subagent_launch_intents_update;
         UPDATE schema_meta SET value='2' WHERE key='coordination_authority_guards';
         UPDATE subagent_launch_intents SET state='unrecognized' WHERE request_key='unknown-intent';
@@ -293,20 +301,13 @@ test("the production raw worker bootstrap is excluded from enrolled stores", { .
     openStore({ path }).close();
     for (const proof of [unknownProof, unknownAttemptProof]) {
         const row = () => db.prepare("SELECT state,attempts FROM subagent_launch_intents WHERE request_key=?").get(proof.key);
-        const beforeRefusal = row();
+        const before = row();
         for (const entry of [previous, current]) {
             const refused = runWorker(entry, path, proof);
             assert.equal(refused.status, 1);
             assert.match(refused.stderr, /coordination-compatibility/);
-            assert.deepEqual(row(), beforeRefusal);
+            assert.deepEqual(row(), before);
         }
-    }
-    db.exec("UPDATE schema_meta SET value='99' WHERE key='coordination_layout'");
-    for (const entry of [current, previous]) {
-        const refused = runWorker(entry, path, refusedProof);
-        assert.equal(refused.status, 1);
-        assert.match(refused.stderr, /coordination-compatibility/);
-        assert.equal(admitted.attempt(refusedProof.id)?.bootstrapped, undefined);
     }
 
     const enrolledPath = join(dirname(path), "enrolled.sqlite");

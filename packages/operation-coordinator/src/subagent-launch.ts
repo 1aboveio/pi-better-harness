@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { StoreContext } from "./sqlite.ts";
-import { RECORD_STATES } from "./compatibility.ts";
+import { assertManagedLaunchRecoveryRecords, RECORD_STATES } from "./compatibility.ts";
 import { StoreError } from "./errors.ts";
 
 export interface LaunchAttempt {
@@ -29,6 +29,7 @@ export interface LaunchIntent {
     owner: string; request_key: string; digest: string; epoch: number;
     state: "accepted" | "returned"; attempts: string; result: string | null;
 }
+interface ManagementIdentity { instance: string; epoch: number }
 
 function decodeAttempts(raw: string): LaunchAttempt[] {
     let attempts: unknown;
@@ -66,6 +67,20 @@ export class SubagentLaunchJournal {
             const epoch = (Number(previous?.epoch ?? 0)) + 1;
             this.db.prepare("INSERT OR REPLACE INTO subagent_management VALUES (1, ?, ?)").run(instance, epoch);
             return epoch;
+        });
+    }
+    recoverEpoch<T>(instance: string, verify: (previous: ManagementIdentity | undefined, epoch: number, intents: LaunchIntent[]) => T) {
+        return this.transaction(() => {
+            assertManagedLaunchRecoveryRecords(this.context);
+            const previous = this.db.prepare("SELECT instance, epoch FROM subagent_management WHERE singleton=1").get() as ManagementIdentity | undefined;
+            const epoch = previous?.instance === instance ? previous.epoch : (previous?.epoch ?? 0) + 1;
+            const verified = verify(previous, epoch, this.pendingIntents());
+            if (previous?.instance !== instance) {
+                this.db.prepare("INSERT INTO subagent_recovery_admission VALUES (?, ?)").run(epoch, instance);
+                this.db.prepare("INSERT OR REPLACE INTO subagent_management VALUES (1, ?, ?)").run(instance, epoch);
+                this.db.prepare("DELETE FROM subagent_recovery_admission WHERE epoch=?").run(epoch);
+            }
+            return { epoch, verified };
         });
     }
     current(epoch: number) {

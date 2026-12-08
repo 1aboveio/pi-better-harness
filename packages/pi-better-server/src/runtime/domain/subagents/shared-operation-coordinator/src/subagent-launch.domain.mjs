@@ -1,7 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/subagent-launch.ts. Do not edit directly.
 // Generated from packages/operation-coordinator/src/subagent-launch.ts. Do not edit directly.
 import { createHash, randomBytes } from "node:crypto";
-import { RECORD_STATES } from "./compatibility.domain.mjs";
+import { assertManagedLaunchRecoveryRecords, RECORD_STATES } from "./compatibility.domain.mjs";
 import { StoreError } from "./errors.domain.mjs";
 function decodeAttempts(raw) {
     let attempts;
@@ -41,6 +41,20 @@ export class SubagentLaunchJournal {
             const epoch = (Number(previous?.epoch ?? 0)) + 1;
             this.db.prepare("INSERT OR REPLACE INTO subagent_management VALUES (1, ?, ?)").run(instance, epoch);
             return epoch;
+        });
+    }
+    recoverEpoch(instance, verify) {
+        return this.transaction(() => {
+            assertManagedLaunchRecoveryRecords(this.context);
+            const previous = this.db.prepare("SELECT instance, epoch FROM subagent_management WHERE singleton=1").get();
+            const epoch = previous?.instance === instance ? previous.epoch : (previous?.epoch ?? 0) + 1;
+            const verified = verify(previous, epoch, this.pendingIntents());
+            if (previous?.instance !== instance) {
+                this.db.prepare("INSERT INTO subagent_recovery_admission VALUES (?, ?)").run(epoch, instance);
+                this.db.prepare("INSERT OR REPLACE INTO subagent_management VALUES (1, ?, ?)").run(instance, epoch);
+                this.db.prepare("DELETE FROM subagent_recovery_admission WHERE epoch=?").run(epoch);
+            }
+            return { epoch, verified };
         });
     }
     current(epoch) {

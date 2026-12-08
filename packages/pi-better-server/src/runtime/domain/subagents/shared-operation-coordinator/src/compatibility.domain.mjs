@@ -113,6 +113,26 @@ function installManagedLaunchJournal(ctx) {
     guardTable(ctx, "subagent_management", {}, true);
     guardTable(ctx, "subagent_launch_intents", { state: RECORD_STATES.launchIntent }, true);
 }
+const launchIntentStates = RECORD_STATES.launchIntent.map(state => `'${state}'`).join(",");
+export function assertManagedLaunchRecoveryRecords(ctx) {
+    if (getRow(ctx, `SELECT 1 FROM subagent_launch_intents intent
+        WHERE intent.state NOT IN (${launchIntentStates}) OR ${unknownLaunchAttempts("intent")} LIMIT 1`)) {
+        throw new StoreError("coordination-compatibility", "Managed launch journal contains unsupported records. Run metadata and journal records were left in place.");
+    }
+}
+function installManagedLaunchRecoveryGuard(ctx) {
+    // The pinned manager must advance the epoch before touching task files or
+    // claims. It can recover an empty admission, but cannot prove task ownership.
+    // The current manager admits its exact epoch inside the ownership transaction.
+    ctx.db.exec(`CREATE TABLE IF NOT EXISTS subagent_recovery_admission (epoch INTEGER PRIMARY KEY, instance TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS coordination_subagent_recovery_insert BEFORE INSERT ON subagent_management
+        WHEN NOT EXISTS (SELECT 1 FROM subagent_recovery_admission WHERE epoch=NEW.epoch AND instance=NEW.instance)
+            AND (EXISTS (SELECT 1 FROM subagent_launch_intents WHERE state NOT IN (${launchIntentStates}) OR attempts <> '[]')
+                OR EXISTS (SELECT 1 FROM resume_claims WHERE state IN ('claimed','published')
+                    AND (json_extract(lease_json, '$.ownerId') GLOB 'managed-subagents:*'
+                        OR json_extract(lease_json, '$.ownerId') GLOB 'subagents:*')))
+        BEGIN SELECT RAISE(ABORT, 'coordination-compatibility: managed launch recovery requires a runtime that verifies execution ownership'); END`);
+}
 function installAuthorityGuards(ctx, schema) {
     const marker = "coordination_authority_guards";
     const version = getRow(ctx, "SELECT value FROM schema_meta WHERE key=?", marker)?.value;
@@ -125,12 +145,13 @@ function installAuthorityGuards(ctx, schema) {
         }
         run(ctx, "INSERT INTO schema_meta VALUES (?, '1')", marker);
     }
-    else if (version !== "1" && version !== "2" && version !== "3") {
+    else if (version !== "1" && version !== "2" && version !== "3" && version !== "4") {
         throw new StoreError("coordination-compatibility", "Unknown coordinator authority guard version. Records are left in place.");
     }
-    if (schema === SCHEMA_VERSION && version !== "3") {
+    if (schema === SCHEMA_VERSION && version !== "4") {
         installManagedLaunchJournal(ctx);
-        run(ctx, "UPDATE schema_meta SET value='3' WHERE key=?", marker);
+        installManagedLaunchRecoveryGuard(ctx);
+        run(ctx, "UPDATE schema_meta SET value='4' WHERE key=?", marker);
     }
 }
 export function installCoordination(ctx, schema, protocol) {

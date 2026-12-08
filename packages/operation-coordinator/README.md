@@ -58,6 +58,15 @@ file have their own contracts. The observation file grants read-only access.
   expansion also provisions the production launch journal and its guards in
   that transaction, including when reopening a store with the previous guard
   marker. An empty journal leaves current daemon recovery idle.
+- A daemon restart with managed attempts or outstanding Subagent resume claims
+  requires a manager that verifies recovery ownership. The older daemon can
+  still reconcile receipts with zero attempts. The SQLite epoch guard preserves
+  the previous owner and all task records when an older daemon cannot establish
+  authority. The current daemon checks the launch records, prior epoch, frozen
+  identity and existing run ownership before advancing the epoch. Unsupported or
+  foreign-owned records require a compatible runtime or verified ownership
+  evidence before retrying managed execution. Foreground Pi and the existing
+  Direct startup policy remain independent of this refusal.
 - `openStore({ path, coordination: { requires } })` admits protocols 1 and 2,
   operation record version 1, and the `operation-revisions-v1` capability.
   `store.coordinationStatus()` reports the selected protocol and on-disk versions.
