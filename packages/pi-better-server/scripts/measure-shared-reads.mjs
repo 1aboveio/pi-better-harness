@@ -197,10 +197,14 @@ try {
         sqlite: after.sqlite, rebuild };
       report.scenarios.push(entry);
       phase('event-publication', history, count);
+      clientLag.reset();
       entry.eventPublication = await measureEventPublication({ socketPath: ready.socket, agentDir: agent,
         scope: { cwd: root, sessionId, active: true }, metaPath: join(runs, 'sa_resource_active_0', 'meta.json'),
         taskId: 'sa_resource_active_0', subscribers: count, phase: { history, clients: count },
-        diagnostics: () => control.request('runtime_get_metrics') });
+        diagnostics: async () => {
+          const recipientEventLoop = { samples: clientLag.count, maxMs: clientLag.max / 1e6 };
+          return { ...await control.request('runtime_get_metrics'), recipientEventLoop };
+        } });
       assert.ok(entry.eventPublication.ms.max <= 1000, `Committed changes must reach healthy subscribers within 1s: ${JSON.stringify(entry.eventPublication.ms)}`);
       assert.ok(entry.eventPublication.ms.p50 >= 0, 'Event visibility must follow the source commit');
       console.log(JSON.stringify(entry));
