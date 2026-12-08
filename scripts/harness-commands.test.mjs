@@ -56,7 +56,7 @@ test("real Pi registers only the requested Harness entries, with every enabled a
     ...["task-context", "minimal-output", "recap", "supervisor", "harness-instructions", "settings"].map(name => join(harness, name, "index.ts")),
     join(harness, "server/remote.ts"), join(harness, "server/detach.ts"), external];
   const { commands, skills } = await load(dir, paths);
-  assert.deepEqual([...commands.keys()].sort(), ["better-harness-settings", "goal", "harness-settings", "subagents", "unrelated"]);
+  assert.deepEqual([...commands.keys()].sort(), ["better-harness-settings", "goal", "harness-settings", "harness-web", "subagents", "unrelated"]);
   assert.ok(skills.some(skill => skill.name === "fixture-skill"));
   for (const name of ["harness-settings", "better-harness-settings"]) {
     const entry = commands.get(name);
