@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { findPackageJSON } from "node:module";
 import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
@@ -28,7 +29,6 @@ const env = { ...(windows ? process.env : { HOME: join(root, "home"), LC_ALL: "C
   npm_config_prefer_offline: process.env.npm_config_prefer_offline ?? "true",
   npm_config_fetch_retries: process.env.npm_config_fetch_retries ?? "0",
   npm_config_fetch_timeout: process.env.npm_config_fetch_timeout ?? "8000" };
-const sdkDist = windows ? dirname(pi) : join(dirname(pi), "../@earendil-works/pi-coding-agent/dist");
 const startPi = (args, options) => windows
   ? spawn(process.execPath, [pi, ...args], { ...options, windowsHide: true })
   : spawn(pi, args, options);
@@ -39,6 +39,25 @@ writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(offl
 const workerParams = { model: "test/model", clean: true, tools: "read", skills: [], isolation: false };
 const report = { stage: "startup", pi: artifacts.piVersion, node: process.version };
 const saveReport = () => writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
+
+function installedPiSdk(launcher) {
+  const packageName = "@earendil-works/pi-coding-agent";
+  const cli = realpathSync(launcher);
+  const manifest = findPackageJSON(packageName, pathToFileURL(cli));
+  assert.ok(manifest, `Missing Pi SDK manifest for ${cli}`);
+  const { name, version, bin, exports } = json(manifest);
+  const packageRoot = dirname(manifest);
+  assert.equal(name, packageName);
+  assert.equal(version, artifacts.piVersion);
+  assert.equal(realpathSync(join(packageRoot, typeof bin === "string" ? bin : bin.pi)), cli);
+  // The bundled CLI can live one level deeper than the public SDK and its worker entry.
+  const rootExport = exports["."];
+  const importTarget = typeof rootExport === "string" ? rootExport : rootExport.import;
+  assert.ok(importTarget?.startsWith("./"), `Missing Pi SDK import export in ${manifest}`);
+  const sdkEntry = realpathSync(join(packageRoot, importTarget));
+  const workerEntry = realpathSync(join(dirname(sdkEntry), "main.js"));
+  return { version, cli, sdkEntry, workerEntry };
+}
 const opened = child => new Promise(resolve => {
   child.once("exit", (code, signal) => resolve({ code, signal }));
   child.once("error", error => resolve({ error: String(error) }));
@@ -344,6 +363,8 @@ async function legacyResume(config, coordinatorPath) {
 }
 
 try {
+  const sdk = installedPiSdk(pi);
+  report.sdk = sdk;
   installed(artifacts.candidate);
   const config = json(settings);
   config.packages = ["npm:pi-better-harness"];
@@ -388,10 +409,15 @@ try {
   const coordinatorPath = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
   const inspection = new DatabaseSync(coordinatorPath, { readOnly: true });
   const attempt = id => JSON.parse(inspection.prepare("SELECT data FROM shared_subagent_attempts_v1 WHERE id=?").get(id).data);
+  const verifiedWorker = id => {
+    const worker = attempt(id);
+    assert.equal(worker.bootstrapped, true, `Worker ${id} did not complete admission`);
+    assert.equal(worker.sdkMain, sdk.workerEntry, `Worker ${id} must use the foreground SDK`);
+    return worker;
+  };
   const notification = id => inspection.prepare("SELECT claimed,entry FROM shared_subagent_notifications_v1 WHERE id=?").get(id);
-  const originalWorker = attempt(subagentId);
-  assert.equal(originalWorker.sdkMain, realpathSync(join(sdkDist, "main.js")));
-  const { SessionManager } = await import(pathToFileURL(join(sdkDist, "index.js")).href);
+  const originalWorker = verifiedWorker(subagentId);
+  const { SessionManager } = await import(pathToFileURL(sdk.sdkEntry).href);
   const siblingFile = join(root, "subagent-sibling.jsonl");
   const ownerSnapshot = readFileSync(session);
   writeFileSync(siblingFile, ownerSnapshot);
@@ -495,7 +521,7 @@ try {
       assert.equal(live.result.details?.executionMode, "embedded", JSON.stringify(live));
       const id = live.result.details.runId;
       await until("A's post-update worker did not reach the model", () => modelRequests.includes(stopPrompt));
-      const pid = attempt(id).writerPid;
+      const { writerPid: pid } = verifiedWorker(id);
       const worker = windowsInventory([pid]).owned.find(proc => proc.ProcessId === pid);
       assert.ok(worker?.CommandLine?.includes(generationA), JSON.stringify(worker));
       await b.rpc("new_session");
@@ -524,13 +550,14 @@ try {
     const continuedId = continued.result.details.runId;
     if (windows) {
       await until("Continued worker did not reach the offline model", () => modelRequests.includes(followup));
-      const pid = attempt(continuedId).writerPid;
+      const { writerPid: pid, sdkMain } = verifiedWorker(continuedId);
       const worker = windowsInventory([pid]).owned.find(proc => proc.ProcessId === pid);
       assert.ok(worker?.CommandLine?.includes(generationB), JSON.stringify(worker));
-      report.windowsContinuation = { runId: continuedId, pid, generation: generationB, sdkMain: attempt(continuedId).sdkMain };
+      report.windowsContinuation = { runId: continuedId, pid, generation: generationB, sdkMain };
       writeFileSync(join(root, `release-${followupGate}`), "");
     }
     await until("Continued worker did not settle", () => inspection.prepare("SELECT outcome FROM shared_subagent_attempts_v1 WHERE id=?").get(continuedId)?.outcome === "completed");
+    const continuedWorker = verifiedWorker(continuedId);
     const secondAnswer = await b.tool("subagent_result", { id: continuedId });
     assert.match(secondAnswer.result.content[0].text, new RegExp(`FOLLOWUP:${followup}`));
     assert.equal(notification(continuedId), undefined);
@@ -547,7 +574,8 @@ try {
     assert.equal(modelRequests.filter(request => request === followup).length, 1);
     assert.deepEqual(transcriptCallbacks().map(entry => entry.id), [receipt]);
     report.ordinarySubagents = { subagentId, continuationId: continuedId, conversation, ownerPid: a.child.pid,
-      workerPid: originalWorker.writerPid, sdkMain: originalWorker.sdkMain, receipt, fullAnswer: true, listAndOutput: true,
+      workerPid: originalWorker.writerPid, sdkMain: originalWorker.sdkMain, continuationSdkMain: continuedWorker.sdkMain,
+      receipt, fullAnswer: true, listAndOutput: true,
       callbackFalse: true, siblingRefused: true, staleOwnerRefused: true, replayedReceipt: true, replayedContinuation: true, rawAnswer: true };
     saveReport();
     await a.rpc("switch_session", { sessionPath: session });
