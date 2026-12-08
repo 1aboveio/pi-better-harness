@@ -11,6 +11,7 @@ export interface LaunchAttempt {
     leasePath: string;
     preflightPath: string;
     preflightDigest: string;
+    sdkMain?: string;
     policyPath?: string;
     policyDigest?: string;
     capacityOwner: { pid: number; start: string };

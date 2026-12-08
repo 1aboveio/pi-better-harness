@@ -2,7 +2,7 @@ import { fstatSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { processStartToken, sharedProcessStartToken } from "./process-identity.mjs";
 import { launchDigest } from "./launch-digest.mjs";
-import { basename } from "node:path";
+import { basename, isAbsolute } from "node:path";
 
 /** Runs before the Pi CLI or any worker extension can execute task code. */
 export function verifyManagedBootstrap(env = process.env) {
@@ -33,12 +33,15 @@ export function verifyManagedBootstrap(env = process.env) {
             if (!writer.start || sharedProcessStartToken(writer.pid) !== writer.start || attempt.token !== proof.token) {
                 throw new Error("Shared Subagent owner or launch token changed");
             }
+            if (attempt.sdkMain !== undefined && (typeof attempt.sdkMain !== "string" || !isAbsolute(attempt.sdkMain))) {
+                throw new Error("Invalid admitted Pi SDK entry");
+            }
             validateWriter(attempt);
             attempt.sharedWriterStart = sharedProcessStartToken(process.pid);
             if (!attempt.sharedWriterStart) throw new Error("Shared Subagent worker identity is unavailable");
             db.prepare("UPDATE shared_subagent_attempts_v1 SET data=? WHERE id=?").run(JSON.stringify(attempt), proof.id);
             db.exec("COMMIT");
-            return;
+            return attempt.sdkMain;
         }
         const epoch = db.prepare("SELECT epoch FROM subagent_management WHERE singleton=1").get()?.epoch;
         const row = db.prepare("SELECT * FROM subagent_launch_intents WHERE owner=? AND request_key=?").get(proof.owner, proof.key);
@@ -70,4 +73,4 @@ function validateWriter(attempt) {
         attempt.writerStartTime = processStartToken(process.pid);
         if (!attempt.writerStartTime) throw new Error("Managed launch cannot prove writer process identity");
 }
-verifyManagedBootstrap();
+export const admittedSdkMain = verifyManagedBootstrap();

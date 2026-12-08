@@ -60,7 +60,7 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
       };
       for (const { owner, key, writer, id } of active) {
         if (writer.instance === shared.owner.instance && id && adapter) {
-          void adapter.then(({ host, inScope }) => inScope(() => host.stopShared(id))).catch(() => {});
+          void adapter.then(({ host, inScope }) => inScope(() => host.maintainShared(id))).catch(() => {});
         } else if (absent(writer)) journal.recover(owner, key, id, executionOwnerAbsent);
       }
     } catch { /* The next pass retries read contention without repeating a claimed stop. */ }

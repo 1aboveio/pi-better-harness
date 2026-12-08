@@ -4,7 +4,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, watch } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, getPackageDir, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { verifyParkCheckpoint } from "./park-checkpoint.domain.mjs";
 import { intersectContinuationPermissions } from "./continuation-authority.domain.mjs";
 import extension from "./index.domain.mjs";
@@ -57,6 +57,9 @@ export class ManagedSubagentHost {
     continuationFailures = new Map();
     workerHost;
     path;
+    sharedSdkMain;
+    sharedExits = new Set();
+    sharedClosed = false;
     known = new Map();
     healthClose;
     healthChanged;
@@ -222,6 +225,8 @@ export class ManagedSubagentHost {
         this.current = { pid: process.pid, start: processStartToken(process.pid), owner: { workspace: root, sessionId: "runtime-recovery" } };
         this.path = shared?.path ?? join(root, "operation-coordinator.sqlite");
         if (shared) {
+            // The foreground SDK can live outside the retained extension tree.
+            this.sharedSdkMain = realpathSync(join(getPackageDir(), "dist", "main.js"));
             const { journal, owner } = shared;
             this.epoch = 1;
             this.journal = {
@@ -505,6 +510,7 @@ export class ManagedSubagentHost {
                     const preflightDigest = launchDigest(JSON.parse(readFileSync(input.preflightPath, "utf8")));
                     const policyDigest = input.policyPath ? launchDigest(JSON.parse(readFileSync(input.policyPath, "utf8"))) : undefined;
                     const attempt = host.journal.prepare(host.current.ownerKey, host.current.key, host.epoch, { ...input, preflightDigest, policyDigest,
+                        ...(host.shared && { sdkMain: host.sharedSdkMain }),
                         capacityOwner: { pid: host.current.pid, start: host.current.start },
                         launchAuthority: host.current.launchAuthority ?? { owner: host.current.owner, pid: host.current.pid, start: host.current.start, settings: host.current.settings, model: host.current.model, projectTrusted: host.current.projectTrusted, background: host.current.background, activeProviders: host.current.activeProviders, permissions: host.current.permissions } });
                     return { PI_MANAGED_SUBAGENT: JSON.stringify({ path: host.path, owner: host.current.ownerKey,
@@ -513,7 +519,14 @@ export class ManagedSubagentHost {
                 },
                 spawned: (id, pid) => { host.journal.spawned(host.current.ownerKey, host.current.key, host.epoch, id, pid, processStartToken(pid)); setImmediate(() => host.healthChanged?.(id)); },
                 ...(host.shared && { observeExit(id, exit) {
-                        void exit.then(() => host.settleShared(id)).catch(error => console.error("Shared Subagent terminal publication failed", error));
+                        // Exit completion can reject after a terminal run file is
+                        // written, for example if assignment publication is busy.
+                        void exit.catch(error => console.error("Shared Subagent finalization failed", error)).then(() => {
+                            if (host.sharedClosed)
+                                return;
+                            host.sharedExits.add(id);
+                            host.publishSharedExit(id, true);
+                        });
                     } }),
             };
             const cwd = this.root;
@@ -671,18 +684,18 @@ export class ManagedSubagentHost {
         return result;
     }
     sharedControl(record) {
-        const owner = sharedSubagentOwnerKey(record.owner);
         const id = record.params?.id;
         const journal = this.shared.journal;
+        const ancestry = new Set(Array.isArray(record.branchIds) ? record.branchIds.filter((id) => typeof id === "string") : []);
         if (record.tool === "subagent_list")
-            return journal.list(owner);
+            return journal.list([...ancestry].map(branchId => sharedSubagentOwnerKey({ ...record.owner, branchId })));
         if (typeof id !== "string" || !/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(id))
             throw new Error("Exact Subagent run ID required");
         const row = journal.lookup(id);
         const original = row?.attempt.launchAuthority?.owner;
         if (!row || !original || sharedSubagentOwnerKey(original) !== row.owner
             || record.owner.workspace !== original.workspace || record.owner.sessionId !== original.sessionId
-            || !Array.isArray(record.branchIds) || !record.branchIds.includes(original.branchId)) {
+            || !ancestry.has(original.branchId)) {
             throw new Error("permission-unavailable: exact Subagent owner required");
         }
         if (record.tool === "subagent_stop")
@@ -697,16 +710,33 @@ export class ManagedSubagentHost {
             && sharedProcessStartToken(meta.pid) === row.attempt.sharedWriterStart);
         return { id, status: verified ? "running" : "unverified", outcome: null, verified };
     }
-    settleShared(id) {
-        const shared = this.shared;
-        shared.verify();
-        const meta = readMeta(id);
-        const attempt = shared.journal.lookup(id)?.attempt;
-        if (meta && attempt && meta.sessionId === attempt.sessionId && meta.management?.instance === shared.owner.instance
-            && ["completed", "failed", "killed", "lost"].includes(meta.status))
-            shared.journal.settle(id, shared.owner, meta.status);
+    publishSharedExit(id, first = false) {
+        try {
+            const shared = this.shared;
+            shared.verify();
+            const meta = readMeta(id);
+            const attempt = shared.journal.lookup(id)?.attempt;
+            if (meta && attempt && meta.sessionId === attempt.sessionId && meta.management?.instance === shared.owner.instance
+                && ["completed", "failed", "killed", "lost"].includes(meta.status))
+                shared.journal.settle(id, shared.owner, meta.status);
+        }
+        catch (error) {
+            if (error.code === "store-busy") {
+                if (first)
+                    console.error(`Shared Subagent ${id}: terminal publication deferred while coordinator is busy`);
+                return;
+            }
+            console.error("Shared Subagent terminal publication failed", error);
+        }
+        this.sharedExits.delete(id);
     }
-    stopShared(id) {
+    maintainShared(id) {
+        if (this.sharedClosed)
+            return;
+        if (this.sharedExits.has(id)) {
+            this.publishSharedExit(id);
+            return;
+        }
         const shared = this.shared;
         shared.verify();
         const row = shared.journal.lookup(id);
@@ -801,6 +831,7 @@ export class ManagedSubagentHost {
         return result;
     }
     async close() {
+        this.sharedClosed = true;
         this.healthClose?.();
         Atomics.store(this.foldRevocation, 0, 1);
         await this.tail.catch(() => undefined);

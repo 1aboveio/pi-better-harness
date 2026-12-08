@@ -109,8 +109,9 @@ export class SharedSubagentLaunchJournal {
         if (row) return { ...row, writer: JSON.parse(this.intent(row.owner, row.key)!.writer) as SharedSubagentOwner,
             attempt: JSON.parse(row.data) as LaunchAttempt };
     }
-    list(owner: string) {
-        return this.db.prepare(`SELECT id,outcome FROM shared_subagent_attempts_v1 WHERE owner=? ORDER BY id DESC LIMIT 100`).all(owner);
+    list(owners: readonly string[]) {
+        return this.db.prepare(`SELECT id,outcome FROM shared_subagent_attempts_v1
+            WHERE owner IN (SELECT value FROM json_each(?)) ORDER BY id DESC LIMIT 100`).all(JSON.stringify(owners));
     }
     spawned(owner: string, key: string, writer: SharedSubagentOwner, id: string, pid: number, sharedSpawnStart?: string) {
         this.transaction(() => {

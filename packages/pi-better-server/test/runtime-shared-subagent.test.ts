@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -62,6 +62,9 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const foreignBranch = SessionManager.open(foreignFile);
   foreignBranch.branch(firstEntry);
   foreignBranch.appendCustomEntry("fixture-sibling-branch", {});
+  const advancedFile = join(directory, "advanced.jsonl");
+  copyFileSync(sessionFile, advancedFile);
+  SessionManager.open(advancedFile).appendMessage({ role: "user", content: "Continue on the same branch", timestamp: Date.now() });
   async function until<T>(label: string, lookup: () => T | undefined): Promise<T> {
     const deadline = Date.now() + 8500;
     while (Date.now() < deadline) {
@@ -149,6 +152,10 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const attempt = JSON.parse(String(operation(id)?.data));
   assert.equal(attempt.bootstrapped, true);
   workerPids.add(attempt.writerPid);
+  if (installedRoot) {
+    const bin = dirname(process.env.SHARED_SUBAGENT_INSTALLED_PI!);
+    assert.equal(attempt.sdkMain, realpathSync(join(bin, "../@earendil-works/pi-coding-agent/dist/main.js")));
+  }
   for (const host of [first, second]) assert.deepEqual(await host.call(control("subagent_result", id)),
     { id, status: "running", outcome: null, verified: true });
   const observer = attempt.capacityOwner.pid === a.pid ? second : first;
@@ -168,16 +175,29 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(count(), 2);
   const backgroundStatus = { tool: "background_status", params: { id: backgroundId } };
   assert.equal((await owner.call(backgroundStatus))?.status, "running");
-  saveReport("both-tasks-active", { subagent: { id, ownerPid: attempt.capacityOwner.pid, workerPid: attempt.writerPid },
+  saveReport("both-tasks-active", { subagent: { id, ownerPid: attempt.capacityOwner.pid, workerPid: attempt.writerPid, sdkMain: attempt.sdkMain },
     background: { id: backgroundId, operationId, ownerPid: writer.pid } });
+  const advanced = foreground("advanced", advancedFile);
+  children.push(advanced);
+  const advancedHello = await advanced.ready;
+  assert.equal(advancedHello.sessionId, a.sessionId);
+  assert.notEqual(advancedHello.branchId, a.branchId);
+  const list = { tool: "subagent_list", key: "list", params: {} };
+  assert.deepEqual(await advanced.call(list), [{ id, outcome: null }]);
+  assert.equal((await advanced.call(control("subagent_result", id))).verified, true);
+  advanced.send({ tool: "quit" }); advanced.process.stdin!.end();
+  assert.deepEqual(await advanced.exit, { code: 0, signal: null });
   const foreign = foreground("foreign", foreignFile);
   children.push(foreign);
   const foreignHello = await foreign.ready;
   assert.equal(foreignHello.sessionId, a.sessionId);
   assert.notEqual(foreignHello.branchId, a.branchId);
+  assert.deepEqual(await foreign.call(list), []);
+  assert.match((await foreign.call(control("subagent_result", id))).error, /exact Subagent owner/);
   assert.match((await foreign.call(control("subagent_stop", id))).error, /exact Subagent owner/);
   foreign.send({ tool: "quit" }); foreign.process.stdin!.end();
   assert.deepEqual(await foreign.exit, { code: 0, signal: null });
+  saveReport("branch-ancestry-verified", { ancestry: { id, launchAnchor: a.branchId, descendant: advancedHello.branchId, sibling: foreignHello.branchId } });
   let updated: ReturnType<typeof foreground> | undefined;
   if (installedRoot) {
     const artifacts = read(process.env.SHARED_SUBAGENT_ARTIFACTS!);
@@ -233,12 +253,44 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(count(), 0);
   saveReport("terminal-results", { outcomes: { subagent: "killed", background: "succeeded", backgroundExecutions: 1, remainingReservations: 0 } });
 
+  const contended = "terminal-under-contention";
+  const contendedDigest = createHash("sha256").update(contended).digest("hex");
+  writeFileSync(join(directory, `control-${contendedDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
+  const contendedId = (await owner.call(launch(contended))).details?.runId;
+  assert.ok(contendedId);
+  await until("contention worker reached model", () => requests.includes(contended) ? true : undefined);
+  const contendedAttempt = JSON.parse(String(operation(contendedId)?.data));
+  workerPids.add(contendedAttempt.writerPid);
+  if (installedRoot) assert.equal(contendedAttempt.sdkMain, attempt.sdkMain);
+  const slotForAttempt = database.prepare("SELECT slot FROM shared_subagent_slots_v1 WHERE id=?");
+  const contendedSlot = slotForAttempt.get(contendedId)?.slot;
+  assert.ok(contendedSlot);
+  const ownerLog = join(directory, owner === first ? "first.log" : "second.log");
+  const lock = new DatabaseSync(path);
+  try {
+    lock.exec("BEGIN IMMEDIATE");
+    writeFileSync(join(directory, `release-${contendedDigest}`), "");
+    await until("terminal publication refused by held write lock", () =>
+      readFileSync(ownerLog, "utf8").includes(`Shared Subagent ${contendedId}: terminal publication deferred`) ? true : undefined);
+    assert.equal(operation(contendedId)?.outcome, null);
+    assert.equal(slotForAttempt.get(contendedId)?.slot, contendedSlot);
+    assert.equal(count(), 1);
+    assert.equal(owner.process.exitCode, null);
+  } finally { lock.close(); }
+  await until("original owner published after unlock", () => operation(contendedId)?.outcome === "completed" ? true : undefined);
+  workerPids.delete(contendedAttempt.writerPid);
+  assert.equal(slotForAttempt.get(contendedId), undefined);
+  assert.deepEqual(await observer.call(control("subagent_result", contendedId)), { id: contendedId, status: "completed", outcome: "completed", verified: true });
+  assert.equal((await observer.call(launch(contended))).details.runId, contendedId);
+  assert.equal(count(), 0);
+  saveReport("contended-terminal-verified", { contendedTerminal: { id: contendedId, ownerPid: contendedAttempt.capacityOwner.pid, outcome: "completed", remainingReservations: 0 } });
+
   const ownerExit = "owner-exit";
   const ownerExitDigest = createHash("sha256").update(ownerExit).digest("hex");
   writeFileSync(join(directory, `control-${ownerExitDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
   const exitedId = (await owner.call(launch(ownerExit))).details?.runId;
   assert.ok(exitedId);
-  await until("owner-exit worker bootstrapped", () => requests.length === 2 ? true : undefined);
+  await until("owner-exit worker bootstrapped", () => requests.includes(ownerExit) ? true : undefined);
   const orphan = JSON.parse(String(operation(exitedId)?.data));
   workerPids.add(orphan.writerPid);
   owner.process.kill("SIGKILL");
@@ -253,7 +305,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     { id: exitedId, status: "outcome_unknown", outcome: "outcome_unknown", verified: false });
   assert.equal(requests.filter(prompt => prompt === held).length, 1);
   assert.equal(requests.filter(prompt => prompt === ownerExit).length, 1);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM shared_subagent_attempts_v1").get()?.count, 2);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM shared_subagent_attempts_v1").get()?.count, 3);
   assert.equal(existsSync(join(agent, "operation-coordinator.sqlite")), false);
   const metrics = async (sessions: number) => observer.call({ tool: "metrics", sessions });
   const maintenanceReads = [];
@@ -274,7 +326,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     updated.process.stdin!.end();
     assert.deepEqual(await updated.exit, { code: 0, signal: null });
   }
-  t.diagnostic(JSON.stringify({ foregroundPids: [a.pid, b.pid], id, ownerExitAttempt: exitedId, attempts: 2, modelTurns: requests.length }));
+  t.diagnostic(JSON.stringify({ foregroundPids: [a.pid, b.pid], id, ownerExitAttempt: exitedId, attempts: 3, modelTurns: requests.length }));
   saveReport("complete", { status: "passed", ownerExit: { id: exitedId, outcome: "outcome_unknown", executions: 1 }, maintenanceReads });
   passed = true;
 });
