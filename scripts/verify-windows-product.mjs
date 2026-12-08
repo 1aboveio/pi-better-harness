@@ -226,24 +226,37 @@ function verifyStartupProfile(directory, entries, modes) {
     });
   }
 }
+function verifyGeneration(directory) {
+  const fixture = "windows-runtime-generation.mjs";
+  copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), join(directory, fixture));
+  execFileSync(process.execPath, [fixture, "--generation-test", join(root, "generation"), npm, ...candidates], {
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
+  });
+}
 try {
   if (directSuite !== "standalone") {
     mkdirSync(install);
     npmRun(install, ["install", ...candidates, ...sdk]);
-    if (!registry && !baseline) verifyDoctor(install);
+    if (directSuite === "harness") {
+      const failures = [];
+      for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration]]) {
+        console.log(JSON.stringify({ check, status: "started" }));
+        try {
+          verify(install);
+          console.log(JSON.stringify({ check, status: "passed" }));
+        } catch (error) {
+          failures.push(error);
+          console.error(JSON.stringify({ check, status: "failed", message: error.message }), error);
+        }
+      }
+      if (failures.length) throw failures[0];
+    } else if (!registry && !baseline) verifyDoctor(install);
   }
   if (directOnly) {
     if (directSuite !== "standalone") {
       verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts", "node_modules/pi-better-harness/extensions/background-tasks/index.ts");
       verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), true);
       verifyStartupProfile(install, ["subagents", "background-tasks", "supervisor"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), ["direct", "auto", "mixed"]);
-      if (directSuite === "harness") {
-        const fixture = "windows-runtime-generation.mjs";
-        copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), join(install, fixture));
-        execFileSync(process.execPath, [fixture, "--generation-test", join(root, "generation"), npm, ...candidates], {
-          cwd: install, env, stdio: "inherit", windowsHide: true, timeout: 420000,
-        });
-      }
     }
     if (directSuite !== "harness") {
       const standalone = installStandalone(packages);

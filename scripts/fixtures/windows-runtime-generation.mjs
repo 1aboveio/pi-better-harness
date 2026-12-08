@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { closeSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -13,16 +14,54 @@ const harnessAt = agent => join(agent, "npm", "node_modules", "pi-better-harness
 const stateAt = agent => join(agent, "runtime-generations-windows-v1");
 const version = async root => (await import(pathToFileURL(join(root, "package.json")).href, { with: { type: "json" } })).default.version;
 
-// Loaded by the real host Node/Pi CLI, alongside the installed retained Direct entry.
-export default function probe(pi) {
+// The configured offline provider runs inside the real Direct Pi worker, after
+// both launch wrappers. Read fd 4 here so dropping the flag and fd also fails.
+async function workerProvider(pi) {
+  const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
+  pi.registerProvider("openai", {
+    baseUrl: "https://example.invalid", apiKey: "offline-fixture", api: "openai-completions",
+    models: [{ id: "gpt-4.1", name: "Generation fixture", input: ["text"], reasoning: false,
+      contextWindow: 16000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+    streamSimple(model) {
+      const extension = realpathSync(process.argv.find(arg => basename(arg) === "child-ownership.ts"));
+      const root = join(dirname(extension), "../..");
+      const path = join(root, "../..", "lease-v1");
+      const lease = fstatSync(4, { bigint: true }), expected = lstatSync(path, { bigint: true });
+      assert.ok(lease.isFile() && lease.ino === expected.ino && lease.dev === expected.dev, "The public Direct worker lacks its generation handle");
+      const evidence = join(process.cwd(), "direct-worker.json");
+      writeFileSync(evidence + ".tmp", JSON.stringify({ pid: process.pid, node: process.execPath, root, extension }));
+      renameSync(evidence + ".tmp", evidence);
+      const stream = createAssistantMessageEventStream();
+      const answer = { role: "assistant", content: [{ type: "text", text: "generation-worker-complete" }], api: model.api,
+        provider: model.provider, model: model.id, stopReason: "stop", timestamp: Date.now(),
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      queueMicrotask(() => {
+        stream.push({ type: "start", partial: answer });
+        stream.push({ type: "done", reason: "stop", message: answer });
+        stream.end();
+      });
+      return stream;
+    },
+  });
+}
+
+// Loaded by the real host Node/Pi CLI. Capture the public definitions as the
+// installed entry registers them with Pi, as in the POSIX coexistence fixture.
+export default async function probe(pi) {
+  if (process.env.PI_SUBAGENT_PREFLIGHT) return workerProvider(pi);
+  const agent = process.env.PI_CODING_AGENT_DIR;
+  const tools = new Map();
+  const api = new Proxy(pi, { get(target, name) {
+    if (name === "registerTool") return tool => { tools.set(tool.name, tool); target.registerTool(tool); };
+    return Reflect.get(target, name);
+  } });
+  await (await load(join(harnessAt(agent), "extensions/runtime-generation/index.ts"))).default(api);
   pi.on("session_start", async (_event, ctx) => {
     let paths;
     pi.events.emit("pi-better-harness:runtime-generation-path-v1", { reply(value) { paths = value; } });
     assert.ok(paths, "The retained Direct entry did not activate");
-    const agent = process.env.PI_CODING_AGENT_DIR;
-    const { retainInstalledGeneration } = await load(join(paths.root, "extensions/runtime-generation/generation.ts"));
-    const generation = retainInstalledGeneration(agent, harnessAt(agent));
-    assert.equal(generation.root, paths.root);
+    const call = (name, params) => tools.get(name).execute(randomUUID(), params, undefined, undefined, ctx);
+    let directRunId;
     process.on("message", async action => {
       try {
         if (action === "inspect") {
@@ -38,7 +77,21 @@ export default function probe(pi) {
           await once(unrelated, "spawn");
           unrelated.unref();
           process.send({ stale: basename(stale), unrelated: unrelated.pid });
-        } else if (action === "start") {
+        } else if (action === "direct-start") {
+          const result = await call("subagent_spawn", { model: "openai/gpt-4.1", thinking: "off", tools: "read", skills: [],
+            isolation: false, callback: false, prompt: "Return the generation fixture answer." });
+          assert.equal(result.details?.executionMode, "direct", JSON.stringify(result));
+          directRunId = result.details.runId;
+          assert.ok(directRunId, JSON.stringify(result));
+          process.send({ directRunId });
+        } else if (action === "direct-result") {
+          const result = await call("subagent_result", { id: directRunId });
+          process.send({ status: result.details?.status, text: result.content[0]?.text });
+        } else if (action === "background-supervisor-control") {
+          // Separate lifetime control for a runner allowed to outlive Pi.
+          const { retainWindowsInstalledGeneration } = await load(join(paths.root, "extensions/runtime-generation/generation.ts"));
+          const generation = await retainWindowsInstalledGeneration(agent, harnessAt(agent));
+          assert.equal(generation.root, paths.root);
           const { createLocalSupervisor } = await load(join(paths.root, "node_modules/pi-better-background-tasks/src/supervisor/supervisor.ts"));
           const supervisor = createLocalSupervisor({ directory: join(ctx.cwd, "supervisor"), generationLease: generation.leaseFd });
           const result = await supervisor.start({ token: "generation-retention", cwd: ctx.cwd, timeoutSeconds: 150,
@@ -67,14 +120,14 @@ const timer = setInterval(() => {
 
 async function select(agent) {
   const installed = harnessAt(agent);
-  const { retainInstalledGeneration } = await load(join(installed, "extensions/runtime-generation/generation.ts"));
-  const selection = retainInstalledGeneration(agent, installed);
+  const { retainWindowsInstalledGeneration } = await load(join(installed, "extensions/runtime-generation/generation.ts"));
+  const selection = await retainWindowsInstalledGeneration(agent, installed);
   console.log(JSON.stringify({ root: selection.root, reclaimed: selection.reclaimed, version: await version(selection.root) }));
 }
 
 async function eventually(probe, message, timeout = 20000) {
   const deadline = Date.now() + timeout;
-  while (!probe()) {
+  while (!await probe()) {
     assert.ok(Date.now() < deadline, message);
     await delay(50);
   }
@@ -92,7 +145,9 @@ async function run(agent, npm, packs) {
   });
   const install = paths => invoke([npm, "install", "--save-exact", ...npmArgs, "--prefix", npmRoot, ...paths]);
   mkdirSync(npmRoot, { recursive: true });
-  writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { runtime: { executionMode: "direct" } } }));
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-4.1",
+    piBetterHarness: { runtime: { executionMode: "direct" }, subagents: { providerExtensions: { openai: fixture } } } }));
+  writeFileSync(join(agent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline-fixture" } }));
   writeFileSync(join(npmRoot, "package.json"), '{"private":true}');
   install([...packs, "@earendil-works/pi-coding-agent@1.7.0", "@earendil-works/pi-ai@1.7.0", "@earendil-works/pi-tui@1.7.0"]);
   const old = packs.find(path => basename(path).startsWith("pi-better-harness-"));
@@ -109,9 +164,9 @@ async function run(agent, npm, packs) {
 
   const pi = join(cwd, "node_modules", "@earendil-works", "pi-coding-agent");
   const bin = json(join(pi, "package.json")).bin;
-  const entry = join(installed, "extensions/runtime-generation/index.ts");
+  delete env.PI_SUBAGENT_PREFLIGHT;
   const owner = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), join(pi, typeof bin === "string" ? bin : bin.pi),
-    "--mode", "rpc", "--no-extensions", "--extension", entry, "--extension", fixture], {
+    "--mode", "rpc", "--no-extensions", "--extension", fixture], {
     cwd: agent, env, windowsHide: true, stdio: ["pipe", "inherit", "inherit", "ipc"],
   });
   const ownerExit = once(owner, "exit");
@@ -141,7 +196,21 @@ async function run(agent, npm, packs) {
     assert.ok(existsSync(uncertain), "A missing lease was interpreted as released");
     assert.ok(existsSync(a.root), "The live foreground's copy disappeared during update");
     assert.equal((await message("inspect")).version, aVersion);
-    const { taskDir, runner } = await message("start");
+    const { directRunId } = await message("direct-start");
+    const directEvidence = join(agent, "direct-worker.json");
+    await eventually(() => existsSync(directEvidence), `Public Direct worker ${directRunId} did not prove its inherited handle`);
+    const direct = json(directEvidence);
+    assert.equal(direct.root.toLowerCase(), a.root.toLowerCase());
+    assert.equal(direct.node, process.execPath);
+    assert.notEqual(direct.pid, owner.pid);
+    let directResult;
+    await eventually(async () => {
+      directResult = await message("direct-result");
+      return directResult.status === "completed";
+    }, "Public Direct worker did not complete");
+    assert.match(directResult.text, /generation-worker-complete/);
+    console.log(JSON.stringify({ check: "Windows public Direct worker lease", status: "passed", directRunId, ...direct }));
+    const { taskDir, runner } = await message("background-supervisor-control");
 
     // Stop real npm after reification replaced the package, before it can commit
     // the hidden installed lock. The preload is confined to this one fixture npm.

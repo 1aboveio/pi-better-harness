@@ -3,10 +3,6 @@ import { execFileSync } from "node:child_process";
 import { closeSync, constants, cpSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import * as windowsDirectory from "pi-better-server/src/runtime/windows-directory.ts";
-import { createWindowsGenerationLease, reclaimWindowsGenerations } from "./windows-lease.ts";
-
-const windows = process.platform === "win32";
 
 export function privateDirectory(path: string, sharedRead = false) {
   const stat = lstatSync(path);
@@ -28,18 +24,19 @@ function within(root: string, path: string) {
 
 type PackageEntry = { version?: string; optional?: boolean; os?: string[]; cpu?: string[]; link?: boolean };
 export type Generation = { root: string; leaseFd: number; bytes: number; reclaimed: string[] };
+type CheckWindowsPath = (path: string, directory: boolean) => void;
 
-function safeFile(path: string) {
+function safeFile(path: string, checkWindowsPath?: CheckWindowsPath) {
   const stat = lstatSync(path, { bigint: true });
-  if (!stat.isFile() || (windows ? stat.nlink !== 1n : stat.uid !== BigInt(process.getuid!()) || Boolean(stat.mode & 0o022n))) {
+  if (!stat.isFile() || (checkWindowsPath ? stat.nlink !== 1n : stat.uid !== BigInt(process.getuid!()) || Boolean(stat.mode & 0o022n))) {
     throw new Error(`Unsafe npm metadata ${path}`);
   }
-  if (windows) windowsDirectory.checkWindowsPrivateChild(path, false);
+  checkWindowsPath?.(path, false);
   return stat;
 }
 
-function readLock(path: string) {
-  const stat = safeFile(path);
+function readLock(path: string, checkWindowsPath?: CheckWindowsPath) {
+  const stat = safeFile(path, checkWindowsPath);
   const content = readFileSync(path, "utf8");
   const { lockfileVersion, packages } = JSON.parse(content);
   if (lockfileVersion !== 3 || !packages || typeof packages !== "object" || Array.isArray(packages)) {
@@ -55,14 +52,14 @@ function supports(values: string[] | undefined, value: string) {
 }
 
 /** npm writes its hidden lock after reification. Reject a stable but unfinished tree too. */
-function installedTree(npm: string, copy?: string) {
+function installedTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: string) {
   const root = join(copy ?? npm, "node_modules");
-  const publicLock = readLock(join(npm, "package-lock.json"));
-  const hiddenLock = readLock(join(root, ".package-lock.json"));
+  const publicLock = readLock(join(npm, "package-lock.json"), checkWindowsPath);
+  const hiddenLock = readLock(join(root, ".package-lock.json"), checkWindowsPath);
   const packages = new Map(Object.entries(hiddenLock.packages));
   if (!packages.has("node_modules/pi-better-harness")) throw new Error("Harness is missing from the npm installed lock");
   const hash = createHash("sha256");
-  const contentHash = windows ? createHash("sha256") : undefined;
+  const contentHash = checkWindowsPath ? createHash("sha256") : undefined;
   let bytes = 0;
   const stamp = (stat: typeof hiddenLock.stat) => [stat.dev, stat.ino, stat.ctimeNs, stat.size, stat.mode].map(String);
   hash.update(JSON.stringify([stamp(publicLock.stat), stamp(hiddenLock.stat)]));
@@ -80,9 +77,9 @@ function installedTree(npm: string, copy?: string) {
   }
   function visit(path: string, layout: "modules" | "scope" | "package" | "files") {
     const stat = lstatSync(path, { bigint: true });
-    if (windows) {
+    if (checkWindowsPath) {
       if (stat.isSymbolicLink() || (stat.isFile() && stat.nlink !== 1n)) throw new Error(`Linked installed runtime path ${path}`);
-      windowsDirectory.checkWindowsPrivateChild(path, stat.isDirectory());
+      checkWindowsPath(path, stat.isDirectory());
     } else if (stat.uid !== BigInt(process.getuid!()) || (!stat.isSymbolicLink() && (stat.mode & 0o022n))) {
       throw new Error(`Unsafe installed runtime path ${path}`);
     }
@@ -96,7 +93,7 @@ function installedTree(npm: string, copy?: string) {
       const entry = packages.get(key);
       const manifest = join(path, "package.json");
       if (!stat.isDirectory() || !entry) throw new Error(`Uncommitted npm package directory ${path}`);
-      safeFile(manifest);
+      safeFile(manifest, checkWindowsPath);
       if (JSON.parse(readFileSync(manifest, "utf8")).version !== entry.version) throw new Error(`Installed package differs from the npm lock at ${path}`);
       packages.delete(key);
     }
@@ -130,6 +127,20 @@ function installedTree(npm: string, copy?: string) {
 
 const key = Symbol.for("pi-better-harness:wave-0-generation-v2");
 const selections: Map<string, Generation> = (globalThis as any)[key] ??= new Map();
+
+function installedLocation(agentPath: string, packagePath: string, windows = false) {
+  const agent = realpathSync(agentPath);
+  const npm = join(agent, "npm"), installed = join(npm, "node_modules");
+  const expected = join(installed, "pi-better-harness");
+  if (windows ? packagePath.toLowerCase() !== expected.toLowerCase() : packagePath !== expected) {
+    throw new Error("Runtime generation requires the Harness package installed in this Pi agent's npm directory");
+  }
+  return { agent, npm, installed };
+}
+
+function selectionError(cause: unknown) {
+  return new Error(`Cannot select a committed Runtime generation. Complete or reinstall the Pi npm package and restart Pi. ${String(cause)}`, { cause });
+}
 
 /** A published directory is selected by one foreground only. Readers of its
  * FIFO are inherited across spawn and give the kernel the last-reference check.
@@ -167,46 +178,13 @@ function reclaim(state: string, current: string) {
 
 /** Select once and keep the copy for workers and session reloads. */
 export function retainInstalledGeneration(agentPath: string, packagePath: string) {
-  if (windows ? process.arch !== "x64" : process.platform !== "darwin" && process.platform !== "linux") {
+  if (process.platform !== "darwin" && process.platform !== "linux") {
     throw new Error("Runtime generation retention supports macOS, Linux and Windows x64 installations");
   }
-  if (windows) windowsDirectory.ensureWindowsCodeDirectory(agentPath, false);
-  else privateDirectory(agentPath, true);
-  const agent = realpathSync(agentPath);
-  const npm = join(agent, "npm"), installed = join(npm, "node_modules");
-  const expected = join(installed, "pi-better-harness");
-  if (windows ? packagePath.toLowerCase() !== expected.toLowerCase() : packagePath !== expected) {
-    throw new Error("Runtime generation requires the Harness package installed in this Pi agent's npm directory");
-  }
+  privateDirectory(agentPath, true);
+  const { agent, npm, installed } = installedLocation(agentPath, packagePath);
   const previous = selections.get(agent);
   if (previous) return previous;
-  if (windows) {
-    const state = join(agent, "runtime-generations-windows-v1");
-    let leaseFd: number | undefined;
-    try {
-      windowsDirectory.ensureWindowsCodeDirectory(state);
-      windowsDirectory.ensureWindowsCodeDirectory(npm, false);
-      windowsDirectory.ensureWindowsCodeDirectory(installed, false);
-      const before = installedTree(npm);
-      const published = mkdtempSync(join(state, `live-${process.pid}-`));
-      windowsDirectory.checkWindowsPrivateChild(published, true);
-      // Hold the lease throughout construction. A Windows directory with an
-      // open child handle may not be renameable. Only this owner can select it.
-      leaseFd = createWindowsGenerationLease(published);
-      cpSync(installed, join(published, "node_modules"), { recursive: true, force: false, errorOnExist: true });
-      const snapshot = installedTree(npm, published), after = installedTree(npm);
-      if (before.fingerprint !== after.fingerprint || before.contents !== after.contents || before.contents !== snapshot.contents) {
-        throw new Error("Installed runtime changed during retention");
-      }
-      const generation = { root: join(published, "node_modules", "pi-better-harness"), leaseFd, bytes: before.bytes,
-        reclaimed: reclaimWindowsGenerations(state, published) };
-      selections.set(agent, generation);
-      return generation;
-    } catch (error) {
-      if (leaseFd !== undefined) closeSync(leaseFd);
-      throw new Error(`Cannot select a committed Runtime generation. Complete or reinstall the Pi npm package and restart Pi. ${String(error)}`, { cause: error });
-    }
-  }
   const state = join(agent, "runtime-generations-wave0");
   ensurePrivateDirectory(state);
   let stage: string | undefined, leaseFd: number | undefined;
@@ -230,6 +208,44 @@ export function retainInstalledGeneration(agentPath: string, packagePath: string
   } catch (error) {
     if (leaseFd !== undefined) closeSync(leaseFd);
     if (stage) rmSync(stage, { recursive: true, force: true });
-    throw new Error(`Cannot select a committed Runtime generation. Complete or reinstall the Pi npm package and restart Pi. ${String(error)}`, { cause: error });
+    throw selectionError(error);
+  }
+}
+
+export async function retainWindowsInstalledGeneration(agentPath: string, packagePath: string): Promise<Generation> {
+  if (process.platform !== "win32" || process.arch !== "x64") throw new Error("Runtime generation retention requires Windows x64");
+  let leaseFd: number | undefined;
+  try {
+    // These helpers live in the npm tree being replaced. POSIX must be able
+    // to classify an unfinished install without resolving either module.
+    const { ensureWindowsCodeDirectory, checkWindowsPrivateChild } = await import("pi-better-server/src/runtime/windows-directory.ts");
+    const { createWindowsGenerationLease, reclaimWindowsGenerations } = await import("./windows-lease.ts");
+    ensureWindowsCodeDirectory(agentPath, false);
+    const { agent, npm, installed } = installedLocation(agentPath, packagePath, true);
+    const previous = selections.get(agent);
+    if (previous) return previous;
+    const state = join(agent, "runtime-generations-windows-v1");
+    ensureWindowsCodeDirectory(state);
+    ensureWindowsCodeDirectory(npm, false);
+    ensureWindowsCodeDirectory(installed, false);
+    const before = installedTree(npm, checkWindowsPrivateChild);
+    const published = mkdtempSync(join(state, `live-${process.pid}-`));
+    checkWindowsPrivateChild(published, true);
+    // A Windows directory with an open child handle may not be renameable.
+    // Create the lease before copying. Only this owner can select the copy.
+    leaseFd = createWindowsGenerationLease(published);
+    cpSync(installed, join(published, "node_modules"), { recursive: true, force: false, errorOnExist: true });
+    const snapshot = installedTree(npm, checkWindowsPrivateChild, published);
+    const after = installedTree(npm, checkWindowsPrivateChild);
+    if (before.fingerprint !== after.fingerprint || before.contents !== after.contents || before.contents !== snapshot.contents) {
+      throw new Error("Installed runtime changed during retention");
+    }
+    const generation = { root: join(published, "node_modules", "pi-better-harness"), leaseFd, bytes: before.bytes,
+      reclaimed: reclaimWindowsGenerations(state, published) };
+    selections.set(agent, generation);
+    return generation;
+  } catch (error) {
+    if (leaseFd !== undefined) closeSync(leaseFd);
+    throw selectionError(error);
   }
 }
