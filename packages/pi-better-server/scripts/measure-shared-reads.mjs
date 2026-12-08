@@ -123,7 +123,7 @@ try {
     assert.equal((await control.get({ cwd: root, active: false, limit: 1 })).totalMatching, history);
     for (const count of [1, 5, 10]) {
       phase('start-pi-clients', history, count);
-      while (pis.length < count) {
+      const pendingClients = Array.from({ length: count - pis.length }, () => {
         const pi = track(fork(sdkCli, ['--mode','rpc','--offline','--session',sessionPath,'--no-extensions',
           '--extension',join(workspace,'packages/pi-better-subagents/index.ts'),
           '--no-skills','--no-prompt-templates','--no-themes'], {
@@ -141,8 +141,10 @@ try {
           function cleanup() { clearTimeout(timer); pi.stdout.off('data', read); }
           pi.stdout.on('data', read); pi.stdin.write(JSON.stringify({ id, type }) + '\n');
         });
-        await pi.rpc(); pis.push(pi);
-      }
+        pis.push(pi);
+        return pi.rpc();
+      });
+      await Promise.all(pendingClients);
       phase('warmup', history, count);
       await delay(1200);
       const providerDeadline = performance.now() + 15000;
