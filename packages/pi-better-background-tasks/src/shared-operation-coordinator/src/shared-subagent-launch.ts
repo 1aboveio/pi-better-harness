@@ -9,6 +9,8 @@ export const SHARED_EXECUTION_CAPACITY = 32;
 type Intent = { owner: string; key: string; digest: string; writer: string; result: string | null };
 type Attempt = { id: string; slot: string; owner: string; key: string; data: string; outcome: string | null; stop: string | null };
 const sameWriter = (a: SharedSubagentOwner, b: SharedSubagentOwner) => a.instance === b.instance && a.pid === b.pid && a.start === b.start;
+// The base-36 timestamp has variable width. The suffix has fixed width.
+const attemptOrder = "printf('%04d', length(id)) || id";
 
 export function installSharedSubagentJournal(context: StoreContext) {
     context.transaction(() => context.db.exec(`
@@ -19,6 +21,8 @@ export function installSharedSubagentJournal(context: StoreContext) {
             id TEXT PRIMARY KEY, slot TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, key TEXT NOT NULL,
             data TEXT NOT NULL, outcome TEXT, stop TEXT) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS shared_subagent_attempt_intent_v1 ON shared_subagent_attempts_v1(owner,key);
+        CREATE INDEX IF NOT EXISTS shared_subagent_attempt_page_v1
+            ON shared_subagent_attempts_v1(owner,outcome,(${attemptOrder}));
         CREATE INDEX IF NOT EXISTS shared_subagent_unresolved_conversation_v1
             ON shared_subagent_attempts_v1(json_extract(data, '$.sessionId'))
             WHERE outcome IS NULL OR outcome='outcome_unknown';
@@ -126,6 +130,22 @@ export class SharedSubagentLaunchJournal {
     list(owners: readonly string[]) {
         return this.db.prepare(`SELECT id,outcome FROM shared_subagent_attempts_v1
             WHERE owner IN (SELECT value FROM json_each(?)) ORDER BY id DESC LIMIT 100`).all(JSON.stringify(owners));
+    }
+    listPage(owners: readonly string[], outcomes: readonly (string | null)[], before: string | undefined, limit: number) {
+        const anchor = before === undefined ? "\uffff" : `${String(before.length).padStart(4, "0")}${before}`;
+        const count = Math.max(1, Math.min(101, limit));
+        // Merge only bounded range seeks. Sorting all rows for the union of
+        // ancestor owners would make each request grow with retained history.
+        const rows = this.db.prepare(`SELECT json_extract(row.value,'$[0]') AS id, json_extract(row.value,'$[1]') AS outcome,
+                json_extract(row.value,'$[2]') AS page_key
+            FROM json_each(?) AS owners CROSS JOIN json_each(?) AS outcomes, json_each((
+                SELECT json_group_array(json_array(page.id,page.outcome,page.page_key)) FROM (
+                    SELECT id,outcome,(${attemptOrder}) AS page_key FROM shared_subagent_attempts_v1
+                    WHERE owner=owners.value AND outcome IS outcomes.value AND (${attemptOrder}) < ?
+                    ORDER BY page_key DESC LIMIT ?
+                ) AS page
+            )) AS row ORDER BY page_key DESC LIMIT ?`).all(JSON.stringify(owners), JSON.stringify(outcomes), anchor, count, count);
+        return rows as { id: string; outcome: string | null }[];
     }
     hasUnresolvedConversationAttempt(sessionId: string) {
         return Boolean(this.db.prepare(`SELECT 1 FROM shared_subagent_attempts_v1

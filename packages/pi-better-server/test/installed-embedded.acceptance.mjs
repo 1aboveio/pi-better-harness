@@ -114,6 +114,57 @@ async function close(host) {
   finally { clearTimeout(timer); }
 }
 
+function seedNewerSubagents(coordinatorPath, cwd, liveId) {
+  const database = new DatabaseSync(coordinatorPath);
+  const ids = [];
+  try {
+    const original = database.prepare("SELECT owner FROM shared_subagent_attempts_v1 WHERE id=? AND outcome IS NULL").get(liveId);
+    const started = parseInt(liveId.split("_")[1], 36);
+    assert.ok(original && Number.isSafeInteger(started));
+    const insert = database.prepare("INSERT INTO shared_subagent_attempts_v1 VALUES(?,?,?,?,?,'completed',NULL)");
+    database.exec("BEGIN IMMEDIATE");
+    for (let index = 1; index <= 100; index++) {
+      const startedAt = started + index;
+      const id = `sa_${startedAt.toString(36)}_${index.toString(16).padStart(24, "0")}`;
+      const directory = join(dirname(coordinatorPath), "subagents", "runs", id);
+      mkdirSync(directory, { mode: 0o700 });
+      writeFileSync(join(directory, "meta.json"), JSON.stringify({ id, sessionId: id, cwd, status: "completed", startedAt, endedAt: startedAt + 1 }));
+      insert.run(id, `fixture:${id}`, original.owner, `fixture:${id}`, JSON.stringify({ id, sessionId: id }));
+      ids.unshift(id);
+    }
+    database.exec("COMMIT");
+    return ids;
+  } finally { database.close(); }
+}
+
+async function listNewerSubagents(host, liveId, completed) {
+  const idsIn = text => [...text.matchAll(/^• (?:[^\n]* )?(sa_[a-z0-9]+_[a-z0-9]+) {2}\[/gm)].map(match => match[1]);
+  const live = await host.tool("subagent_list", { status: ["running"] });
+  assert.equal(live.isError, false, JSON.stringify(live));
+  assert.deepEqual(idsIn(live.result.content[0].text), [liveId]);
+  const expected = [...completed, liveId];
+  const shown = [];
+  const cursors = new Set();
+  let cursor;
+  do {
+    const page = await host.tool("subagent_list", { all: true, limit: 100, max_bytes: 4096, cursor });
+    assert.equal(page.isError, false, JSON.stringify(page));
+    const text = page.result.content[0].text;
+    const rows = idsIn(text);
+    assert.ok(rows.length, JSON.stringify(page));
+    shown.push(...rows);
+    cursor = text.match(/^nextCursor=(\S+)$/m)?.[1];
+    if (cursor) {
+      assert.equal(cursors.has(cursor), false, "list cursor failed to advance");
+      cursors.add(cursor);
+    }
+    assert.ok(shown.length <= expected.length);
+  } while (cursor);
+  assert.deepEqual(shown, expected);
+  assert.ok(cursors.size > 1);
+  return { count: shown.length, pages: cursors.size + 1, firstCursor: cursors.values().next().value };
+}
+
 const launch = (host, marker, hold) => host.tool("bg_task_spawn", { shell: false, callback: true, timeout_seconds: hold ? 90 : 30,
   argv: [process.execPath, "-e", `const fs=require('node:fs');fs.appendFileSync(process.argv[1], 'started\\n');console.log('embedded-proof');${hold ? "setInterval(()=>{},1000);" : ""}`, marker] });
 function installed(generation) {
@@ -347,6 +398,15 @@ try {
     }
     const siblingList = await sibling.tool("subagent_list", { all: true });
     assert.match(siblingList.result.content[0].text, /No subagent runs match filters/);
+    report.stage = "ordinary-subagent-list-pagination";
+    const newer = seedNewerSubagents(coordinatorPath, cwd, subagentId);
+    const pageProof = await listNewerSubagents(b, subagentId, newer);
+    const foreignCursor = await sibling.tool("subagent_list", { all: true, cursor: pageProof.firstCursor });
+    assert.equal(foreignCursor.isError, true, JSON.stringify(foreignCursor));
+    assert.match(foreignCursor.result.content[0].text, /Invalid or stale Subagent list cursor/);
+    assert.match((await sibling.tool("subagent_list", { all: true })).result.content[0].text, /No subagent runs match filters/);
+    report.ordinaryListPagination = { authorizedRows: pageProof.count, pages: pageProof.pages, runningFilter: subagentId, siblingCursorRefused: true };
+    report.stage = "ordinary-subagent-cross-generation";
     await a.rpc("new_session");
     writeFileSync(join(root, `release-${gateKey}`), "");
     const receipt = await until("Ordinary owner completion was not persisted and receipted", () => notification(subagentId)?.entry);
@@ -357,6 +417,9 @@ try {
     const completed = await b.tool("subagent_result", { id: subagentId, max_bytes: 8192 });
     assert.equal(completed.isError, false, JSON.stringify(completed));
     assert.ok(completed.result.content[0].text.includes(answer), JSON.stringify(completed));
+    const raw = await b.tool("subagent_output", { id: subagentId, mode: "raw", tail: true, max_bytes: 16384 });
+    assert.equal(raw.isError, false, JSON.stringify(raw));
+    assert.ok(raw.result.content[0].text.includes(JSON.stringify(answer).slice(1, -1)), JSON.stringify(raw));
     const followup = "Ordinary installed conversation continuation";
     const continuationParams = { session_id: conversation, prompt: followup, callback: false };
     const continued = await b.tool("subagent_spawn", continuationParams, "fixture-continuation");
@@ -382,7 +445,7 @@ try {
     assert.deepEqual(transcriptCallbacks().map(entry => entry.id), [receipt]);
     report.ordinarySubagents = { subagentId, continuationId: continuedId, conversation, ownerPid: a.child.pid,
       workerPid: originalWorker.writerPid, sdkMain: originalWorker.sdkMain, receipt, fullAnswer: true, listAndOutput: true,
-      callbackFalse: true, siblingRefused: true, staleOwnerRefused: true, replayedReceipt: true, replayedContinuation: true };
+      callbackFalse: true, siblingRefused: true, staleOwnerRefused: true, replayedReceipt: true, replayedContinuation: true, rawAnswer: true };
     saveReport();
     await a.rpc("switch_session", { sessionPath: session });
   } finally { inspection.close(); }

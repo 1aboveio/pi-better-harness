@@ -4,6 +4,9 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, watch, type
 import { join } from "node:path";
 import { Type } from "typebox";
 import { subagentListTool, subagentOutputTool, subagentResultTool, text } from "./tools.ts";
+import type { SubagentListQuery } from "./output-payload.ts";
+import { projectAssignment } from "./assignment-projection.mjs";
+import { discoveryWorkspace, isWithinWorkspace } from "./workspace-scope.ts";
 import { fileURLToPath } from "node:url";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { verifyParkCheckpoint } from "./park-checkpoint.ts";
@@ -603,17 +606,57 @@ export class ManagedSubagentHost {
         }
         return row;
     }
+    private sharedListPage(record: any, scope: SubagentListQuery) {
+        const { workspace, sessionId, branchId } = record.owner;
+        const statuses = scope.statuses && new Set(scope.statuses);
+        const scopeKey = launchDigest([workspace, sessionId, scope.cwd, scope.statuses?.sort()]);
+        const cursorAt = (id: string) => `shared-subagent-list:${Buffer.from(JSON.stringify([scopeKey, branchId, id])).toString("base64url")}`;
+        let before: string | undefined;
+        if (scope.cursor) {
+            const prefix = "shared-subagent-list:";
+            let cursor: unknown;
+            if (scope.cursor.startsWith(prefix) && scope.cursor.length <= 512) {
+                try { cursor = JSON.parse(Buffer.from(scope.cursor.slice(prefix.length), "base64url").toString()); }
+                catch { /* Refuse malformed cursors with the same diagnostic. */ }
+            }
+            if (!Array.isArray(cursor) || cursor.length !== 3 || cursor[0] !== scopeKey || !record.branchIds.includes(cursor[1])
+                || typeof cursor[2] !== "string" || !/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(cursor[2])) {
+                throw new Error("Invalid or stale Subagent list cursor. Start a new page with the current branch and filters.");
+            }
+            before = cursor[2];
+        }
+        const terminalStatuses = {
+            completed: ["completed", "waiting"], failed: ["failed"], killed: ["killed", "cancelled"], lost: ["lost", "waiting"],
+        };
+        const outcomes = Object.entries(terminalStatuses).filter(([, names]) => !statuses || names.some(name => statuses.has(name)))
+            .map(([outcome]) => outcome);
+        // Active metadata can change before the terminal outcome is published.
+        const candidates = statuses?.size === 0 ? [] : this.shared!.journal.listPage(this.sharedOwnerKeys(record), [null, ...outcomes], before, scope.limit + 1);
+        const scanned = candidates.slice(0, scope.limit);
+        const rows = scanned.flatMap(({ id, outcome }) => {
+            const meta = readMeta(id);
+            if (!meta || (scope.cwd && !isWithinWorkspace(discoveryWorkspace(meta), scope.cwd))) return [];
+            const processStatus = outcome ?? effectiveStatus(meta);
+            const assignment = projectAssignment(meta, processStatus);
+            const status = !statuses || statuses.has(assignment.state) ? assignment.state : processStatus;
+            return !statuses || statuses.has(status) ? [{ meta, assignment, status, cursor: cursorAt(id) }] : [];
+        });
+        const last = scanned.at(-1);
+        const hasMore = last && candidates.length > scanned.length;
+        return {
+            rows,
+            status: "ready",
+            scopeRevision: launchDigest([scopeKey, rows.map(row => [row.meta.id, row.assignment.revision, row.status]), !!hasMore]),
+            ...(hasMore && { nextCursor: cursorAt(last.id) }),
+        };
+    }
     private sharedControl(record: any) {
         const journal = this.shared!.journal;
         const use = (tool: ReturnType<typeof subagentResultTool>, params = record.params) =>
             tool.execute(record.key, params, undefined, undefined, { cwd: record.owner.workspace } as never);
         if (record.tool === "subagent_list") {
-            const rows = journal.list(this.sharedOwnerKeys(record));
-            if (!record.ordinary) return rows;
-            return use(subagentListTool(Type, { listRuns: () => rows.flatMap(row => {
-                const meta = readMeta(String(row.id));
-                return meta && row.outcome !== "outcome_unknown" ? [meta] : [];
-            }) }));
+            if (!record.ordinary) return journal.list(this.sharedOwnerKeys(record));
+            return use(subagentListTool(Type, { observeList: async scope => this.sharedListPage(record, scope) }));
         }
         const row = this.authorizedAttempt(record, record.params?.id);
         const id = row.id;

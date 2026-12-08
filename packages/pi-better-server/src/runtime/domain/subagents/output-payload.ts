@@ -101,10 +101,11 @@ export type LoadedRun =
     | { kind: "missing" }
     | { kind: "unreadable"; detail: string };
 
+export type SubagentListQuery = { cwd?: string; statuses?: string[]; limit: number; cursor?: string };
+
 export type SubagentToolSession = {
-    listRuns?: () => RunMeta[];
     observeAssignment?: (id: string) => Promise<{ assignment: ReturnType<typeof assignmentFor> | undefined; snapshot: unknown }>;
-    observeList?: (scope: object) => Promise<any>;
+    observeList?: (scope: SubagentListQuery) => Promise<any>;
     inspectOutcome?: (meta: RunMeta, params: Record<string, unknown>, ctx?: unknown) => unknown;
     /** Current session origin; `ctx` is the tool call's host context when available. */
     getActiveOrigin?: (ctx?: unknown) => RunCallbackOrigin | undefined;
