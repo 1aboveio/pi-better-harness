@@ -152,21 +152,24 @@ export class WorkReadModel {
   readonly markers: string;
   readonly agentDir: string;
   private readonly coordinatorPath: string;
+  private readonly processLocalIndexes: boolean;
   readonly instanceId: string;
   private readonly inventoryPhase?: (phase: InventoryPhase) => void;
 
   private watch: SourceWatch;
-  constructor(agentDir: string, instanceId: string, options: { coordinatorPath?: string; supervisorDirectory?: string; baseDir?: string; durableDir?: string; intervalMs?: number; watch?: SourceWatch; budgetBuffer?: SharedArrayBuffer; inventoryPhase?: (phase: InventoryPhase) => void } = {}) {
+  constructor(agentDir: string, instanceId: string, options: { coordinatorPath?: string; processLocalIndexes?: boolean; supervisorDirectory?: string; baseDir?: string; durableDir?: string; intervalMs?: number; watch?: SourceWatch; budgetBuffer?: SharedArrayBuffer; inventoryPhase?: (phase: InventoryPhase) => void } = {}) {
     this.budget = createWorkBudget(options.budgetBuffer);
     this.watch = options.watch ?? watchSource;
     this.agentDir = agentDir; this.instanceId = instanceId;
     this.coordinatorPath = options.coordinatorPath ?? join(agentDir, "operation-coordinator.sqlite");
+    this.processLocalIndexes = options.processLocalIndexes === true;
     this.inventoryPhase = options.inventoryPhase;
     const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
     this.db = new DatabaseSync(":memory:");
-    this.checkpoints = new LogCheckpoints(join(agentDir, "runtime-log-checkpoints.sqlite"), this.db, { defer: true });
-    mkdirSync(join(agentDir, "runtime-read-repair"), { recursive: true });
-    this.background = new BackgroundObservation(agentDir, options.supervisorDirectory, this.db, () => this.publish(true), refresh => this.reader?.connection(refresh), { defer: true, coordinatorPath: this.coordinatorPath });
+    this.checkpoints = new LogCheckpoints(this.processLocalIndexes ? ":memory:" : join(agentDir, "runtime-log-checkpoints.sqlite"), this.db, { defer: true });
+    this.background = new BackgroundObservation(agentDir, options.supervisorDirectory, this.db, () => this.publish(true), refresh => this.reader?.connection(refresh), {
+      defer: true, coordinatorPath: this.coordinatorPath, inboxPath: this.processLocalIndexes ? ":memory:" : undefined,
+    });
     this.db.exec(`CREATE TABLE rows (id TEXT PRIMARY KEY, cwd TEXT, origin_cwd TEXT, origin_session TEXT,
       started REAL, state TEXT, active INTEGER, ended REAL, recipient_pending INTEGER, payload TEXT);
       CREATE INDEX work_folder ON rows(cwd, started DESC, id DESC);
@@ -293,6 +296,7 @@ export class WorkReadModel {
   }
 
   private async persistRepair() {
+    if (this.processLocalIndexes) return; // This worker rebuilds its derived index on restart.
     const directory = join(this.agentDir, "runtime-read-repair");
     await mkdir(directory, { recursive: true });
     const path = join(directory, "subagents.json");
@@ -642,7 +646,7 @@ export class WorkReadModel {
           if (this.db.isTransaction) throw new Error("Derived observation initialization requires an unpinned owner");
           initialized = this.checkpoints.initialize();
           if (initialized) this.reader ??= createAssignmentReader(this.coordinatorPath,
-            join(this.agentDir, "runtime-read-repair", "assignments.sqlite"), this.db, { composed: true });
+            this.processLocalIndexes ? ":memory:" : join(this.agentDir, "runtime-read-repair", "assignments.sqlite"), this.db, { composed: true });
           if (initialized) this.background.initialize();
         } catch (error) {
           if (isSqliteLockContention(error)) initialized = false;

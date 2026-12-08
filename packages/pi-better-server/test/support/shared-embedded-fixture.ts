@@ -21,6 +21,9 @@ export default function (pi: ExtensionAPI) {
       }
     };
     let host: Awaited<ReturnType<typeof startSharedEmbeddedBackground>> | undefined;
+    let phase = "startup";
+    let operation: { taskId: string; operationId: string } | undefined;
+    let receipt: { taskId: string; operationId: string } | undefined;
     try {
       const fault = process.env.SHARED_BACKGROUND_FAULT;
       host = await startSharedEmbeddedBackground(getAgentDir(), { log: message => console.error(message), onStage: stage => {
@@ -56,6 +59,7 @@ export default function (pi: ExtensionAPI) {
       write("ready", { pid: process.pid, hostPid: host.pid, instance: hello.instanceId, root: host.root, pi: VERSION, node: process.version,
         unrelated, initialQueries: initialMetrics.queryCount });
       await wait(process.env.SHARED_BACKGROUND_RACE ?? "race");
+      phase = "admission";
       const started = performance.now();
       const admission = await invoke();
       write("admission", { result: admission, ms: performance.now() - started });
@@ -64,8 +68,12 @@ export default function (pi: ExtensionAPI) {
         write("stop", await invoke(admission.details!.id));
       }
       await wait("inspect");
+      phase = "terminal-receipt";
+      if (admission.details?.operationId) operation = { taskId: admission.details.id, operationId: admission.details.operationId };
       const expected = await invoke();
       const id = expected.details?.id;
+      if (expected.details?.operationId) receipt = { taskId: id, operationId: expected.details.operationId };
+      phase = "terminal-snapshot";
       let terminal;
       const deadline = Date.now() + 10000;
       while (id && Date.now() < deadline) {
@@ -74,16 +82,19 @@ export default function (pi: ExtensionAPI) {
         if (terminal) break;
         await delay(50);
       }
+      phase = "terminal-metrics";
       const metrics = await host.client.request("runtime_get_metrics");
       const stop = terminal && process.env.SHARED_BACKGROUND_RECOVER_STOP ? await invoke(id) : undefined;
       write("result", { expected, terminal, stop, queryCount: metrics.queryCount, sqlite: metrics.sqlite, indexConnections: metrics.indexConnections, mutations: host.mutationMetrics() });
       if (callbacks) {
+        phase = "terminal-notification";
         await wait("notify");
         const foreign = await request("foreign-poll", "__background_poll", {}, undefined, "unrelated-0");
         const delivery = await request("poll", "__background_poll", {});
         const ack = delivery.deliveries[0] && await request("receipt", "__background_receipt", { token: delivery.deliveries[0].token, delivered: true });
         const repeated = await request("repeat-poll", "__background_poll", {});
         write("notification", { foreign, delivery, ack, repeated });
+        phase = "steering";
         const dir = join(host.root, "catalog-host-admission");
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         const id = randomUUID(), secret = randomBytes(32).toString("hex"), branchId = "steering-branch";
@@ -111,7 +122,7 @@ export default function (pi: ExtensionAPI) {
         write("steering", claim);
       }
       await wait("exit");
-    } catch (error) { write("failure", String((error as Error).stack ?? error)); }
+    } catch (error) { write("failure", { phase, operation, receipt, error: String((error as Error).stack ?? error).slice(0, 2048) }); }
     finally {
       try { await host?.stop(); write("closed", true); }
       catch (error) { write("cleanup", String(error)); }

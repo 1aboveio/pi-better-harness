@@ -44,7 +44,11 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
   const until = async (label: string, check: () => boolean) => {
     const deadline = Date.now() + 12000;
     while (!check()) {
-      for (const name of participants) if (existsSync(pathFor(name, "failure"))) throw new Error(read(pathFor(name, "failure")));
+      for (const name of participants) if (existsSync(pathFor(name, "failure"))) {
+        const failure = read(pathFor(name, "failure"));
+        const log = readFileSync(join(directory, `${name}.log`), "utf8").slice(-4096);
+        throw new Error(`${name} while waiting for ${label}: ${JSON.stringify(failure)}\n${log}`);
+      }
       if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label} in ${directory}`);
       await delay(20);
     }
@@ -157,9 +161,17 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
       assert.ok(claim.pidStartTime);
       assert.equal(readProcessStartTokenFresh(claim.pid), claim.pidStartTime);
       assert.equal(readFileSync(join(directory, "executions"), "utf8").trim().split("\n").length, 1);
-      signal("finish");
-      signal("inspect");
-      await until("both terminal views", () => participants.every(name => existsSync(pathFor(name, "result"))));
+      // A peer can still hold a prior runtime's rebuildable inbox; exact
+      // reads must use this worker's index and the shared coordinator only.
+      const previousRepair = join(hosts[0].root, "runtime-read-repair");
+      mkdirSync(previousRepair, { recursive: true, mode: 0o700 });
+      const inboxLock = new DatabaseSync(join(previousRepair, "background.sqlite"));
+      try {
+        inboxLock.exec("BEGIN EXCLUSIVE");
+        signal("finish");
+        signal("inspect");
+        await until("both terminal views", () => participants.every(name => existsSync(pathFor(name, "result"))));
+      } finally { inboxLock.close(); }
       const results = participants.map(name => read(pathFor(name, "result")));
       for (const result of results) {
         assert.deepEqual(result.expected, expected);

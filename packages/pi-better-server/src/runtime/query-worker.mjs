@@ -88,6 +88,7 @@ const sendTerminalLogs = () => {
 model.onTerminalLogsChanged = sendTerminalLogs;
 const sessions = new Map();
 const requests = new Map();
+let lockDiagnostics = 0;
 const cache = new Map();
 const encoded = new WeakMap();
 let cacheBytes = 0, cacheHits = 0, queryCount = 0, serializationCount = 0;
@@ -236,6 +237,10 @@ parentPort.on("message", async message => {
     });
   } catch (error) {
     if (request.cancelled) return;
+    if (probe && lockDiagnostics < 4 && typeof error?.errcode === "number" && [5, 6].includes(error.errcode & 255)) {
+      lockDiagnostics++;
+      console.error(`[runtime-read-contention] owner=${workerData.instanceId} operation=${message.command.type} sqlite=${error.errcode}\n${String(error.stack ?? error).split("\n").slice(0, 10).join("\n").slice(0, 2048)}`);
+    }
     parentPort.postMessage({ type: "reply", id: message.id, error: String(error).slice(0, 512), metrics: metrics() });
   } finally { release?.(); requests.delete(message.id); }
 });

@@ -142,9 +142,9 @@ test("source startup timeout and worker failure remain distinct from caller read
   assert.deepEqual(worker.eventNames(), []);
 });
 
-test("held real inventory settles separately before the first uncached subscription", { timeout: 10000 }, async () => {
+test("held real inventory settles separately before the first uncached subscription", { timeout: 10000 }, async t => {
   const f = await fixture({ timeoutMs: 400, watchdogMs: 2000,
-    workerUrl: new URL("./support/blocked-inventory-worker.mjs", import.meta.url) });
+    workerUrl: new URL("./support/blocked-inventory-worker.mjs", import.meta.url), logWatchdog: line => t.diagnostic(line) });
   try {
     const id = "sa_source_ready";
     mkdirSync(join(f.root, "runs", id));

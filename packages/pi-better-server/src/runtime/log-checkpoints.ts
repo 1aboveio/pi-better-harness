@@ -24,7 +24,7 @@ export class LogCheckpoints {
   private path: string;
   readonly metrics = { restores: 0, misses: 0, commits: 0, oversized: 0, acquisitionAttempts: 0, contentions: 0 };
   constructor(path: string, connection?: any, options: { defer?: boolean } = {}) {
-    mkdirSync(dirname(path), { recursive: true });
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
     this.shared = Boolean(connection);
     this.db = connection ?? new DatabaseSync(path);
