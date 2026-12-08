@@ -834,6 +834,35 @@ jobs:
       - name: Synchronize Server test dependencies
         run: npm run pretest -w packages/pi-better-server
 
+      - name: Qualify installed Pi generation updates and rollback
+        if: matrix.shard == 1
+        id: installed-generations
+        run: |
+          set -euo pipefail
+          npm_cache=$(npm config get cache)
+          node_dir=$(dirname "$PI_TEST_PRIVATE_RUNTIME_NODE")
+          export PATH="$node_dir:$PATH"
+          evidence="$RUNNER_TEMP/installed-generations"
+          mkdir -p "$evidence"
+          if ! npm_config_cache="$npm_cache" node packages/pi-better-server/test/support/run-installed-generation-update.mjs "$evidence" > "$evidence/run.log" 2>&1; then
+            tail -n 60 "$evidence/run.log"
+            exit 1
+          fi
+          tail -n 12 "$evidence/run.log"
+
+      - name: Upload installed generation evidence
+        if: ${{ !cancelled() && matrix.shard == 1 && steps.installed-generations.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: installed-runtime-generations
+          path: |
+            ${{ runner.temp }}/installed-generations/run.log
+            ${{ runner.temp }}/installed-generations/wave0-update-*/installed-entry.json
+            ${{ runner.temp }}/installed-generations/wave0-update-*/artifacts.json
+            ${{ runner.temp }}/installed-generations/wave0-update-*/registry-requests.json
+            ${{ runner.temp }}/installed-generations/wave0-update-*/*.log
+          if-no-files-found: error
+
       - name: Server test shard
         working-directory: packages/pi-better-server
         env:

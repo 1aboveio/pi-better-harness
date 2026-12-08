@@ -36,14 +36,24 @@ test("a sandbox edit exercises sandbox and installed Windows policy checks", () 
   ]);
 });
 
-test("a background-task edit adds sandbox, windows and extensions", () => {
+test("a background-task edit adds sandbox, windows, extensions and installed generation checks", () => {
   assert.deepEqual(selected(["packages/pi-better-background-tasks/src/task.ts"]).sort(), [
     "extensions",
     "resources",
     "sandbox",
+    "server",
     "windows",
     "workspace",
   ]);
+});
+
+test("installed generation checks follow the selector and package staging inputs", () => {
+  for (const path of [
+    "packages/pi-better-harness/extensions/runtime-generation/generation.ts",
+    "packages/pi-better-server/test/support/run-installed-generation-update.mjs",
+    "scripts/stage-harness-dependencies.mjs",
+    "scripts/sync-runtime-client.mjs",
+  ]) assert.equal(selectAreas([path]).server, true, path);
 });
 
 test("Windows checks follow their packages, shared sources and generation scripts", () => {

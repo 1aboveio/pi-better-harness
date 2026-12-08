@@ -3,26 +3,40 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { basename, join, resolve } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageHarnessDependencies } from "../../../../scripts/stage-harness-dependencies.mjs";
 
-const [pi, parent, oldBackground, currentModules] = process.argv.slice(2);
-assert.ok(pi && parent && oldBackground && currentModules, "Supply installed Pi, an evidence directory, installed Background Tasks 0.23.1 and installed Harness B npm modules");
+const [parent] = process.argv.slice(2);
+assert.equal(process.argv.length, 3, "Supply an existing evidence directory");
 const root = mkdtempSync(join(realpathSync(parent), "wave0-update-"));
-for (const name of ["agent", "home", "project", "tmp"]) mkdirSync(join(root, name), { mode: 0o700 });
+for (const name of ["agent", "home", "inputs", "pi", "project", "tmp"]) mkdirSync(join(root, name), { mode: 0o700 });
 console.log(root);
 const agent = join(root, "agent"), cwd = join(root, "project");
 const env = { PATH: process.env.PATH, HOME: join(root, "home"), LC_ALL: "C", PI_CODING_AGENT_DIR: agent,
-  TMPDIR: join(root, "tmp"), npm_config_cache: join(root, "../npm"), npm_config_ignore_scripts: "true",
+  TMPDIR: join(root, "tmp"), npm_config_cache: process.env.npm_config_cache ?? join(root, "../npm"), npm_config_ignore_scripts: "true",
   npm_config_prefer_offline: "true", npm_config_fetch_retries: "0", npm_config_fetch_timeout: "8000" };
 process.env.npm_config_cache = env.npm_config_cache;
 process.env.TMPDIR = env.TMPDIR;
-const source = fileURLToPath(new URL("../../../pi-better-harness/", import.meta.url));
+const workspace = fileURLToPath(new URL("../../../../", import.meta.url));
+const packageDir = name => join(workspace, "packages", name);
 const name = "pi-better-harness";
-const versions = ["0.71.2000", "0.71.2001", "0.71.2002", "0.71.2003"];
-const server = "pi-better-server", interruptedServer = "0.14.2003";
+const server = "pi-better-server", background = "pi-better-background-tasks", subagents = "pi-better-subagents";
 const json = path => JSON.parse(readFileSync(path, "utf8"));
+const manifestOf = directory => json(join(directory, "package.json"));
+const related = [background, subagents, server];
+const baseline = { [name]: "0.0.0-coexistence-a", [background]: "0.23.1", [subagents]: "0.44.1", [server]: "0.14.1" };
+const candidate = Object.fromEntries([name, ...related].map(name => [name, manifestOf(packageDir(name)).version]));
+function successor(generation) {
+  return Object.fromEntries(Object.entries(candidate).map(([name, version]) => {
+    const [major, minor, patch] = version.split("-")[0].split(".");
+    return [name, `${major}.${minor}.${Number(patch) + 1}-coexistence.${generation}`];
+  }));
+}
+const next = successor(2), interrupted = successor(3);
+const piVersion = "1.7.0";
+const workspaceLock = json(join(workspace, "package-lock.json")).packages;
+const overrides = Object.fromEntries(["tsx", "esbuild"].map(name => [name, workspaceLock[`node_modules/${name}`].version]));
 function run(command, args, cwd, env, ms = 40_000) {
   return new Promise((complete, reject) => {
     const child = spawn(command, args, { cwd, env, stdio: ["ignore", "inherit", "inherit"] });
@@ -35,51 +49,85 @@ function run(command, args, cwd, env, ms = 40_000) {
     });
   });
 }
+
+const provisionEnv = { ...env, npm_config_fetch_retries: "2", npm_config_fetch_timeout: "15000" };
+const piPrefix = join(root, "pi"), pi = join(piPrefix, "node_modules/.bin/pi");
+const piPackage = "@earendil-works/pi-coding-agent";
+writeFileSync(join(piPrefix, "package.json"), JSON.stringify({ private: true, dependencies: { [piPackage]: piVersion },
+  overrides: Object.fromEntries(["ai", "agent-core", "tui", "schema", "mcp", "codemode", "telemetry"].map(name => [`@earendil-works/pi-${name}`, piVersion])) }));
+console.log(`Install Pi ${piVersion} and pinned baseline fixtures`);
+await run("npm", ["install", "--no-audit", "--no-fund"], piPrefix, provisionEnv, 120_000);
+const piLock = json(join(piPrefix, "package-lock.json")).packages;
+assert.equal(piLock[`node_modules/${piPackage}`].version, piVersion);
+for (const [path, entry] of Object.entries(piLock)) {
+  if (/(?:^|\/)node_modules\/@earendil-works\/pi-[^/]+$/.test(path)) assert.equal(entry.version, piVersion, path);
+}
+
+const inputs = join(root, "inputs");
+for (const name of [background, server]) {
+  await run("npm", ["pack", "--quiet", "--pack-destination", inputs, `${name}@${baseline[name]}`], cwd, provisionEnv, 75_000);
+  const directory = join(inputs, name);
+  mkdirSync(directory);
+  await run("tar", ["-xzf", join(inputs, `${name}-${baseline[name]}.tgz`), "--strip-components=1", "-C", directory], cwd, env);
+  assert.equal(manifestOf(directory).version, baseline[name]);
+}
+
+console.log("Build the checkout's runtime archives and clients");
+await run(process.execPath, ["scripts/sync-runtime-client.mjs"], workspace, env);
+for (const [task, packageName] of [["build:installer", server], ["build:doctor", server], ["build:web", name]]) {
+  await run("npm", ["run", task, "-w", packageName], workspace, env);
+}
+
 const packages = [];
+function recordPackage(manifest, path) {
+  const bytes = readFileSync(path);
+  packages.push({ manifest, path, bytes, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}` });
+}
 async function pack(stage, manifest) {
   writeFileSync(join(stage, "package.json"), JSON.stringify(manifest));
   // npm pack caches the tarball, even for a freshly built local directory.
   await run("npm", ["pack", "--quiet", "--ignore-scripts", "--pack-destination", root], stage, { ...env, npm_config_cache: join(root, "pack-cache") });
-  const path = join(root, `${manifest.name}-${manifest.version}.tgz`);
-  const bytes = readFileSync(path);
-  packages.push({ manifest, path, bytes, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}` });
+  recordPackage(manifest, join(root, `${manifest.name}-${manifest.version}.tgz`));
 }
-for (const version of ["0.14.2", "0.14.2002", interruptedServer]) {
+recordPackage(manifestOf(join(inputs, server)), join(inputs, `${server}-${baseline[server]}.tgz`));
+for (const { [server]: version } of [candidate, next, interrupted]) {
   const stage = join(root, `pack-server-${version}`);
-  cpSync(join(currentModules, server), stage, { recursive: true });
+  cpSync(packageDir(server), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
+  const manifest = manifestOf(stage);
   const serverSource = join(stage, "src/version.ts");
-  writeFileSync(serverSource, readFileSync(serverSource, "utf8").replace('"0.14.2"', JSON.stringify(version)));
-  const manifest = { ...json(join(stage, "package.json")), version };
+  if (version !== manifest.version) {
+    writeFileSync(serverSource, readFileSync(serverSource, "utf8").replace(JSON.stringify(manifest.version), JSON.stringify(version)));
+    manifest.version = version;
+  }
   // npm may otherwise use the tarball by integrity without making a request.
-  if (version === interruptedServer) manifest.coexistenceFixture = randomUUID();
+  if (version === interrupted[server]) manifest.coexistenceFixture = randomUUID();
   await pack(stage, manifest);
 }
-for (const [index, version] of versions.entries()) {
+const candidateStage = join(root, `pack-${candidate[name]}`);
+cpSync(packageDir(name), candidateStage, { recursive: true, filter: path => basename(path) !== "node_modules" });
+stageHarnessDependencies({ harnessRoot: candidateStage, ignoreScripts: true });
+for (const plan of [candidate, baseline, next, interrupted]) {
+  const version = plan[name];
   const stage = join(root, `pack-${version}`);
-  cpSync(source, stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
-  stageHarnessDependencies({ harnessRoot: stage, ignoreScripts: true });
-  const manifestPath = join(stage, "package.json"), manifest = json(manifestPath);
-  const background = "pi-better-background-tasks", subagents = "pi-better-subagents";
+  if (plan !== candidate) cpSync(candidateStage, stage, { recursive: true });
+  const manifest = manifestOf(stage);
   manifest.version = version;
-  if (index !== 1) {
-    manifest.dependencies[background] = index === 0 ? "0.23.1" : `0.23.${2000 + index}`;
-    manifest.dependencies[subagents] = index === 0 ? "0.44.1" : `0.44.${2000 + index}`;
-    manifest.dependencies[server] = index === 0 ? "0.14.1" : `0.14.${2000 + index}`;
+  if (plan !== candidate) {
+    for (const name of related) manifest.dependencies[name] = plan[name];
     for (const packageName of [background, subagents]) {
       const path = join(stage, "node_modules", packageName, "package.json");
       const inner = json(path);
-      inner.version = manifest.dependencies[packageName];
-      inner.dependencies[server] = manifest.dependencies[server];
+      inner.version = plan[packageName];
+      inner.dependencies[server] = plan[server];
       writeFileSync(path, JSON.stringify(inner));
     }
   }
-  const artifacts = join(stage, "node_modules", background, "runtime-client/artifacts");
-  cpSync(join(index === 0 ? oldBackground : join(currentModules, name, "node_modules", background), "runtime-client/artifacts"), artifacts, { recursive: true });
+  if (plan === baseline) {
+    const artifacts = join(stage, "node_modules", background, "runtime-client/artifacts");
+    cpSync(join(inputs, background, "runtime-client/artifacts"), artifacts, { recursive: true });
+  }
   await pack(stage, manifest);
 }
-const seed = packages.find(({ manifest }) => manifest.name === name && manifest.version === versions[0]);
-await run("npm", ["install", "--legacy-peer-deps", "--no-fund", "--no-audit", "--prefix", join(agent, "npm"), seed.path], cwd, env);
-writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: [`npm:${name}`] }));
 const fetched = [];
 const registry = createServer((req, res) => {
   const path = req.url;
@@ -89,7 +137,7 @@ const registry = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     res.setHeader("cache-control", "no-store");
     const packageName = path.slice(1);
-    const latest = packageName === server ? interruptedServer : readFileSync(join(root, "latest"), "utf8");
+    const latest = packageName === server ? candidate[server] : readFileSync(join(root, "latest"), "utf8");
     res.end(JSON.stringify({ name: packageName, "dist-tags": { latest }, versions: Object.fromEntries(packages.filter(({ manifest }) => manifest.name === packageName).map(({ manifest, integrity }) => [manifest.version,
       { ...manifest, dist: { integrity, tarball: `${base}/${packageName}/-/${packageName}-${manifest.version}.tgz` } }])) }));
     return;
@@ -97,7 +145,7 @@ const registry = createServer((req, res) => {
   const item = packages.find(({ manifest, path: file }) => path === `/${manifest.name}/-/${basename(file)}`);
   if (item) {
     fetched.push(path);
-    if (item.manifest.version === interruptedServer && existsSync(join(root, "hold-update-tarball"))) {
+    if (item.manifest.name === server && item.manifest.version === interrupted[server] && existsSync(join(root, "hold-update-tarball"))) {
       res.writeHead(200, { "content-length": item.bytes.length });
       res.write(item.bytes.subarray(0, 8192));
       writeFileSync(join(root, "update-tarball-in-flight"), "open");
@@ -108,14 +156,23 @@ const registry = createServer((req, res) => {
 });
 await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
 try {
-  writeFileSync(join(root, "latest"), versions[1]);
+  const updatesEnv = { ...env, COEXIST_REGISTRY: `http://127.0.0.1:${registry.address().port}` };
+  const npm = join(agent, "npm");
+  mkdirSync(npm, { mode: 0o700 });
+  writeFileSync(join(npm, "package.json"), JSON.stringify({ private: true, overrides }));
+  console.log("Install baseline A into the disposable Pi npm directory");
+  writeFileSync(join(root, "latest"), baseline[name]);
+  await run("npm", ["install", "--legacy-peer-deps", "--no-fund", "--no-audit", "--prefix", npm, `${name}@${baseline[name]}`], cwd,
+    { ...provisionEnv, npm_config_registry: updatesEnv.COEXIST_REGISTRY }, 120_000);
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: [`npm:${name}`] }));
+  writeFileSync(join(root, "latest"), candidate[name]);
   // Store expected artifact integrity alongside the acceptance evidence.
-  writeFileSync(join(root, "artifacts.json"), JSON.stringify(Object.fromEntries(packages.map(({ manifest, integrity }) => [manifest.version, integrity]))));
+  const integrity = Object.fromEntries(packages.map(({ manifest, integrity }) => [`${manifest.name}@${manifest.version}`, integrity]));
+  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity }, null, 2));
   const driver = fileURLToPath(new URL("../installed-coexistence.acceptance.mjs", import.meta.url));
-  await run(process.execPath, [driver, pi, root, "installed-entry"], resolve(source, "../.."),
-    { ...env, COEXIST_REGISTRY: `http://127.0.0.1:${registry.address().port}` }, 110_000);
+  await run(process.execPath, [driver, pi, root, "installed-entry"], workspace, updatesEnv, 180_000);
   assert.ok(fetched.includes(`/${name}`), "Pi must check the fixture registry");
-  assert.ok(fetched.includes(`/${server}/-/${server}-${interruptedServer}.tgz`), "Pi must fetch the interrupted dependency");
+  assert.ok(fetched.includes(`/${server}/-/${server}-${interrupted[server]}.tgz`), "Pi must fetch the interrupted dependency");
 } finally {
   writeFileSync(join(root, "registry-requests.json"), JSON.stringify(fetched));
   registry.closeAllConnections();

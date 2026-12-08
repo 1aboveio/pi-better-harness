@@ -116,6 +116,10 @@ const AREA_PATTERNS = {
   ],
   server: [
     "packages/pi-better-server/**",
+    "packages/pi-better-harness/extensions/runtime-generation/**",
+    "packages/pi-better-background-tasks/**",
+    "scripts/stage-harness-dependencies.mjs",
+    "scripts/sync-runtime-client.mjs",
     "packages/pi-better-subagents/**",
     "packages/operation-coordinator/**",
     "packages/stall-detector/**",

@@ -1,6 +1,5 @@
-// Manual macOS experiment. Seed a private fixture with home, tmp, project and agent
-// directories, and Pi-install Background Tasks 0.23.1 and Subagents 0.44.1 into agent.
-// Run each mode in its own copy of the seeded fixture. Both modes update that copy.
+// For the installed-entry campaign, run support/run-installed-generation-update.mjs.
+// The manual baseline and retained modes use their own seeded fixture directories.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -25,14 +24,16 @@ const json = path => JSON.parse(readFileSync(path, "utf8"));
 const names = ["pi-better-background-tasks", "pi-better-subagents"];
 const harness = "pi-better-harness";
 const components = directory => installed ? join(directory, harness, "node_modules") : directory;
-const fullVersion = directory => Object.fromEntries([...names, "pi-better-server"].map(name => [name,
+const server = "pi-better-server";
+const fullVersion = directory => Object.fromEntries([...names, server].map(name => [name,
   json(join(names.includes(name) ? components(directory) : directory, name, "package.json")).version]));
-const versionsA = ["0.23.1", "0.44.1", "0.14.1"];
-const versionsB = ["0.23.2", "0.44.2", "0.14.2"];
-const versionsC = ["0.23.2002", "0.44.2002", "0.14.2002"];
+const artifacts = installed ? json(join(root, "artifacts.json")) : undefined;
+const componentVersions = generation => [...names, server].map(name => generation[name]);
+const versionsA = installed ? componentVersions(artifacts.baseline) : ["0.23.1", "0.44.1", "0.14.1"];
+const versionsB = installed ? componentVersions(artifacts.candidate) : ["0.23.2", "0.44.2", "0.14.2"];
 const env = { PATH: [dirname(pi), process.env.PATH].join(delimiter), HOME: join(root, "home"),
   PI_CODING_AGENT_DIR: agent, TMPDIR: join(root, "tmp"), PI_SUBAGENT_DURABLE_DIR: join(root, "durable"),
-  PI_SANDBOX_RECOVERY_SNAPSHOT: "off", LC_ALL: "C", npm_config_cache: join(root, "../npm"), npm_config_ignore_scripts: "true",
+  PI_SANDBOX_RECOVERY_SNAPSHOT: "off", LC_ALL: "C", npm_config_cache: process.env.npm_config_cache ?? join(root, "../npm"), npm_config_ignore_scripts: "true",
   npm_config_prefer_offline: "true", npm_config_fetch_retries: "0", npm_config_fetch_timeout: "8000" };
 if (installed) env.npm_config_registry = process.env.COEXIST_REGISTRY;
 const probe = fileURLToPath(new URL("./support/installed-coexistence-probe.ts", import.meta.url));
@@ -77,8 +78,9 @@ async function launch(label, directory, expectRefusal = false) {
   const run = start(label, ["--mode", "rpc", "--no-session", "--no-extensions", "-e", probe],
     { COEXIST_MODULES: directory, COEXIST_MAILBOX: mailbox, PI_OFFLINE: "1",
       ...(installed && { COEXIST_INSTALLED_ENTRY: join(modules, harness, "extensions/runtime-generation/index.ts") }) });
-  const ready = await until(`${label} startup; see ${run.log}`, () => existsSync(join(mailbox, "ready")) && json(join(mailbox, "ready")), 18_000);
+  const ready = await until(`${label} startup; see ${run.log}`, () => existsSync(join(mailbox, "ready")) && json(join(mailbox, "ready")), 35_000);
   assert.equal(ready.pid, run.child.pid);
+  if (installed) assert.equal(ready.pi, artifacts.piVersion);
   let sequence = 0;
   const request = async (value, wait = true) => {
     const id = ++sequence, path = join(mailbox, `request-${id}`), reply = join(mailbox, `reply-${id}`);
@@ -104,27 +106,29 @@ async function close(host) {
 function packageCommand(label, args = ["update", "--extensions", "--no-approve"]) {
   return start(label, args, {}, true);
 }
-async function finishUpdate(run, expectedHarness, expectedServer) {
+function verifyInstalledArtifacts(generation) {
+  const lock = json(join(npm, "package-lock.json")).packages;
+  for (const name of [harness, server]) {
+    const version = generation[name];
+    const entry = lock[`node_modules/${name}`];
+    assert.equal(entry.version, version, name);
+    assert.equal(entry.integrity, artifacts.integrity[`${name}@${version}`], name);
+    assert.ok(entry.resolved.startsWith(env.npm_config_registry + "/"), entry.resolved);
+  }
+}
+async function finishUpdate(run, generation) {
   const timer = setTimeout(() => stop(run), 20_000);
   try {
     const update = { command: [pi, ...run.args], pid: run.child.pid, ...await run.exited, log: run.log,
       elapsedMs: Math.round(performance.now() - run.started) };
     report.updates.push(update);
     assert.equal(update.code, 0, JSON.stringify(update));
-    if (installed) {
-      const lock = json(join(npm, "package-lock.json")).packages;
-      const artifacts = json(join(root, "artifacts.json"));
-      const entry = lock[`node_modules/${harness}`];
-      assert.equal(entry.version, expectedHarness);
-      assert.equal(entry.integrity, artifacts[expectedHarness]);
-      assert.ok(entry.resolved.startsWith(env.npm_config_registry + "/"));
-      if (expectedServer) assert.equal(lock["node_modules/pi-better-server"].integrity, artifacts[expectedServer]);
-    }
+    if (installed) verifyInstalledArtifacts(generation);
     return update;
   } finally { clearTimeout(timer); }
 }
 const bg = (host, tool, params) => host.request({ tool, params });
-const command = (file, wait) => ({ shell: false, callback: false, timeout_seconds: 120, argv: [process.execPath, "-e",
+const command = (file, wait) => ({ shell: false, callback: false, timeout_seconds: 160, argv: [process.execPath, "-e",
   `const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(file)},String(process.pid));${wait ? `const end=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(end);console.log('original-A-complete')}},50)` : "console.log('B-work-complete')"}`] });
 const worker = (host, label) => bg(host, "subagent_spawn", { prompt: label, model: "openai/gpt-4.1", callback: false, tools: "read", skills: [] });
 const marker = path => createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -150,6 +154,8 @@ const workerEvidence = async (host, result) => {
 };
 let a, b, originalWorker;
 try {
+  report.stage = "verify-seed";
+  if (installed) verifyInstalledArtifacts(artifacts.baseline);
   report.before = fullVersion(modules);
   assert.deepEqual(Object.values(report.before), versionsA);
   report.beforeMarkers = markers(modules);
@@ -210,7 +216,7 @@ return stream; } });`);
     process.kill(report.originalWorker.pid, 0);
   }
   report.stage = "pi-update";
-  report.update = await finishUpdate(packageCommand("pi-update"), "0.71.2001", versionsB[2]);
+  report.update = await finishUpdate(packageCommand("pi-update"), artifacts?.candidate);
   report.after = fullVersion(modules);
   assert.deepEqual(Object.values(report.after), versionsB);
   report.afterMarkers = markers(modules);
@@ -248,8 +254,9 @@ return stream; } });`);
   report.stages.workerEvidenceB = await workerEvidence(b, report.stages.workerB);
   if (installed) {
     report.stage = "update-and-start-C";
-    writeFileSync(join(root, "latest"), "0.71.2002");
-    await finishUpdate(packageCommand("pi-update-C"), "0.71.2002", versionsC[2]);
+    const versionsC = componentVersions(artifacts.next);
+    writeFileSync(join(root, "latest"), artifacts.next[harness]);
+    await finishUpdate(packageCommand("pi-update-C"), artifacts.next);
     assert.deepEqual(Object.values(fullVersion(modules)), versionsC);
     const candidates = await Promise.all([launch("foreground-C", modules), launch("foreground-C2", modules)]);
     report.c = await Promise.all(candidates.map(async host => ({ ...host.ready, lazy: await host.request({ action: "lazy" }) })));
@@ -264,13 +271,13 @@ return stream; } });`);
     report.stage = "interrupted-update";
     const state = join(agent, "runtime-generations-wave0");
     const beforeInterrupted = readdirSync(state).sort();
-    writeFileSync(join(root, "latest"), "0.71.2003");
+    writeFileSync(join(root, "latest"), artifacts.interrupted[harness]);
     writeFileSync(join(root, "hold-update-tarball"), "hold");
     const interrupted = packageCommand("pi-update-interrupted");
     const installedHarness = join(modules, harness, "package.json");
     await until(`D dependency was not held; see ${interrupted.log}`, () => existsSync(join(root, "update-tarball-in-flight")));
     await until("Harness D did not unpack while dependency was held", () => {
-      try { return json(installedHarness).version === "0.71.2003"; }
+      try { return json(installedHarness).version === artifacts.interrupted[harness]; }
       catch { return false; }
     });
     const probes = await Promise.all([launch("update-in-flight-1", modules, true), launch("update-in-flight-2", modules, true)]);
@@ -285,10 +292,12 @@ return stream; } });`);
     report.interrupted = { pid: interrupted.child.pid, ...killed, log: interrupted.log,
       installedVersion: json(installedHarness).version, lockVersion: json(join(npm, "package-lock.json")).packages[`node_modules/${harness}`].version,
       probes: [...probes, afterKill].map(host => host.ready) };
+    assert.equal(report.interrupted.installedVersion, artifacts.interrupted[harness]);
+    assert.equal(report.interrupted.lockVersion, artifacts.next[harness]);
     rmSync(join(root, "hold-update-tarball"));
 
     report.stage = "rollback";
-    await finishUpdate(packageCommand("pi-install-rollback", ["install", `npm:${harness}@0.71.2001`, "--no-approve"]), "0.71.2001", versionsB[2]);
+    await finishUpdate(packageCommand("pi-install-rollback", ["install", `npm:${harness}@${artifacts.candidate[harness]}`, "--no-approve"]), artifacts.candidate);
     const rollback = await launch("foreground-rollback", modules);
     report.rollback = { ...rollback.ready, lazy: await rollback.request({ action: "lazy" }) };
     assert.equal(report.rollback.lazy.serverVersion, versionsB[2]);
@@ -364,6 +373,7 @@ return stream; } });`);
   report.stage = "done";
 } catch (error) {
   report.firstFailure = { stage: report.stage, error: String(error.stack ?? error) };
+  console.error(`Installed coexistence failed at ${report.stage}: ${report.firstFailure.error}`);
   process.exitCode = 1;
 } finally {
   if (!existsSync(release)) writeFileSync(release, "release");
