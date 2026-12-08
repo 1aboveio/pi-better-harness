@@ -340,7 +340,12 @@ export class HostedSession {
     this.log.flush();
     this.listeners.clear();
     this.runtimeReleased = true;
-    this.session.dispose();
+    try {
+      // AgentSession.dispose invalidates the context without running shutdown hooks.
+      await this.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    } finally {
+      this.session.dispose();
+    }
   }
 
   private async queueForStartingTurn(id: string | undefined, command: string, message: string, options: { images?: RpcCommandImages; streamingBehavior?: "steer" | "followUp" }): Promise<RpcResponse> {

@@ -77,7 +77,7 @@ export default function (pi) {
     const messages = (await client.request({ type: "get_messages", sessionId })).data.messages;
     assert.equal((await client.request({ type: "close_session", sessionId })).success, true);
     const lifecycle = readFileSync(lifecycleFile, "utf8");
-    assert.match(lifecycle, /loaded\nstarted\n/);
+    assert.equal(lifecycle, "loaded\nstarted\nstopped\n");
     const history = SessionManager.open(sessionFile).getEntries();
     const calls = llmCalls(env).length;
     assert.equal(calls, 1);
