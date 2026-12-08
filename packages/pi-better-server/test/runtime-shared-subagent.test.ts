@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -22,11 +22,13 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   if (!installedRoot) mkdirSync(agent, { mode: 0o700 });
   mkdirSync(workspace, { mode: 0o700 });
   const requests: string[] = [];
+  const bgRelease = join(directory, "release-background");
   const model = await startContinuationModel(directory, prompt => requests.push(prompt));
   const children: ReturnType<typeof foreground>[] = [];
   const workerPids = new Set<number>();
   let passed = false;
   t.after(async () => {
+    writeFileSync(bgRelease, "");
     const kill = (pid: number, group = false) => {
       try { process.kill(group ? -pid : pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
     };
@@ -76,7 +78,9 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const exit = new Promise(resolve => child.once("exit", (code, signal) => resolve({ code, signal })));
     const send = (command: object) => {
       const number = ++sequence;
-      writeFileSync(file(`request-${number}`), JSON.stringify(command));
+      const path = file(`request-${number}`);
+      writeFileSync(`${path}.tmp`, JSON.stringify(command));
+      renameSync(`${path}.tmp`, path);
       return number;
     };
     const result = (suffix: string) => until(`${name} ${suffix}`, () => {
@@ -102,7 +106,6 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const coordinator = openStore({ path, sharedBackground: true });
   t.after(() => coordinator.close());
   const bg = coordinator.backgroundRequests();
-  const writer = { instance: a.instance, pid: a.pid, start: "fixture-capacity-only" };
   const operation = (id: string) => database.prepare("SELECT data,outcome FROM shared_subagent_attempts_v1 WHERE id=?").get(id);
   const count = () => database.prepare("SELECT COUNT(*) AS count FROM shared_background_active").get()!.count;
   const launch = (key: string, prompt = key) => ({ key, tool: "subagent_spawn",
@@ -126,6 +129,21 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     { id, status: "running", outcome: null, verified: true });
   const observer = attempt.capacityOwner.pid === a.pid ? second : first;
   const owner = observer === second ? first : second;
+  const bgMarker = join(directory, "background-pids");
+  const backgroundLaunch = (key: string) => ({ key, tool: "bg_task_spawn", params: {
+    shell: false, callback: false, timeout_seconds: 40, argv: [process.execPath, "-e", `const fs=require('node:fs');
+      fs.appendFileSync(process.argv[1],process.pid+'\\n');
+      const timer=setInterval(()=>{if(fs.existsSync(process.argv[2])){clearInterval(timer);console.log('shared background complete')}},25)`, bgMarker, bgRelease],
+  } });
+  const liveBackground = await observer.call(backgroundLaunch("shared-background"));
+  const backgroundId = liveBackground.details?.id, operationId = liveBackground.details?.operationId;
+  assert.ok(backgroundId && operationId, JSON.stringify(liveBackground));
+  const writer = bg.executionOwner(operationId)!;
+  assert.equal(writer.pid, observer.process.pid);
+  await until("real Background command started", () => existsSync(bgMarker) ? true : undefined);
+  assert.equal(count(), 2);
+  const backgroundStatus = { tool: "background_status", params: { id: backgroundId } };
+  assert.equal((await owner.call(backgroundStatus))?.status, "running");
   const foreign = foreground("foreign", foreignFile);
   children.push(foreign);
   const foreignHello = await foreign.ready;
@@ -145,15 +163,16 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     assert.notEqual(newer.version, a.version);
     assert.notEqual(newer.identity, a.identity);
     assert.deepEqual(await updated.call(control("subagent_result", id)), { id, status: "running", outcome: null, verified: true });
-    t.diagnostic(JSON.stringify({ update: [a.version, newer.version], identities: [a.identity, newer.identity], active: id }));
+    assert.equal((await updated.call(backgroundStatus))?.status, "running");
+    t.diagnostic(JSON.stringify({ update: [a.version, newer.version], identities: [a.identity, newer.identity], active: id, backgroundId }));
   }
-  for (let index = 0; index < 31; index++) bg.accept("capacity", String(index), "fixture", writer, { capacity: 32 });
+  for (let index = 0; index < 30; index++) bg.accept("capacity", String(index), "fixture", writer, { capacity: 32 });
   assert.equal(count(), 32);
-  assert.throws(() => bg.accept("capacity", "overflow", "fixture", writer, { capacity: 32 }), /capacity reached/);
+  assert.match(JSON.stringify(await owner.call(backgroundLaunch("over-background-capacity"))), /capacity reached/);
   assert.match(JSON.stringify(await observer.call(launch("over-aggregate"))), /capacity|Concurrent/i);
   assert.equal(requests.length, 1);
-  for (let index = 0; index < 31; index++) bg.finish("capacity", String(index), { fixture: true }, writer);
-  assert.equal(count(), 1);
+  for (let index = 0; index < 30; index++) bg.finish("capacity", String(index), { fixture: true }, writer);
+  assert.equal(count(), 2);
   const controller = updated ?? observer;
   assert.equal((await controller.call(control("subagent_stop", id))).status, "requested");
   await until("coordinator terminal stop", () => operation(id)?.outcome === "killed" ? true : undefined);
@@ -163,6 +182,10 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   }
   assert.equal((await controller.call(control("subagent_stop", id))).status, "terminal");
   assert.equal((await observer.call(launch("race", held))).details.runId, id);
+  assert.equal(count(), 1);
+  writeFileSync(bgRelease, "");
+  await until("real Background terminal receipt", () => database.prepare("SELECT terminal_outcome FROM operations WHERE operation_id=?").get(operationId)?.terminal_outcome === "succeeded" ? true : undefined);
+  assert.equal(readFileSync(bgMarker, "utf8").trim().split("\n").length, 1);
   assert.equal(count(), 0);
 
   const ownerExit = "owner-exit";

@@ -1,14 +1,22 @@
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { startSharedEmbeddedBackground } from "../../src/runtime/embedded.ts";
+// @ts-expect-error Generated canonical Background admission identity implementation.
+import { readAdmissionStartToken } from "../../src/runtime/domain/background-service/process-identity.domain.mjs";
 
 export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     const { SHARED_SUBAGENT_FIXTURE: directory, SHARED_SUBAGENT_HOST: name } = process.env;
     const file = (suffix: string) => join(directory!, `${name}.${suffix}.json`);
+    const publish = (suffix: string, contents: string) => {
+      const path = file(suffix);
+      writeFileSync(`${path}.tmp`, contents);
+      renameSync(`${path}.tmp`, path);
+    };
     let host: Awaited<ReturnType<typeof startSharedEmbeddedBackground>> | undefined;
     const subscriptions: Array<ReturnType<NonNullable<typeof host>["connect"]>> = [];
     try {
@@ -27,8 +35,23 @@ export default function (pi: ExtensionAPI) {
         : "../../../pi-better-subagents/managed-launch-client.ts";
       const { submitManagedLaunch } = await import(launchClient);
       host = await startSharedEmbeddedBackground(getAgentDir(), { sharedSubagents: true, generationLease: generation?.leaseFd });
-      await host!.client.ready;
-      writeFileSync(file("ready"), JSON.stringify({ pid: host!.pid, root: host!.root, instance: host!.instanceId,
+      const hello = await host!.client.ready;
+      const workspace = ctx.cwd, sessionId = ctx.sessionManager.getSessionId();
+      const backgroundScope = { background: true, cwd: workspace, sessionId };
+      const spawnBackground = async (key: string, params: unknown) => {
+        const grants = join(host!.root, "background-tool-admission");
+        mkdirSync(grants, { recursive: true, mode: 0o700 });
+        const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(grants, `${id}.json`);
+        writeFileSync(path, JSON.stringify({ version: 2, id, secretHash: createHash("sha256").update(secret).digest("hex"),
+          instanceId: hello.instanceId, key, tool: "bg_task_spawn", params,
+          parametersDigest: "749d1a800ac365c2b920433e293545df74e81598323c4fcb31cc8c9681e168f8",
+          owner: { kind: "parent-session", workspace, sessionId }, branchIds: ctx.sessionManager.getBranch().map(entry => entry.id),
+          projectTrusted: ctx.isProjectTrusted(), pid: process.pid, start: readAdmissionStartToken(process.pid),
+        }), { mode: 0o600, flag: "wx" });
+        try { return await host!.client.request("runtime_background_tool", { authority: { id, secret } }); }
+        finally { rmSync(path, { force: true }); }
+      };
+      publish("ready", JSON.stringify({ pid: host!.pid, root: host!.root, instance: host!.instanceId,
         version: host!.serverVersion, identity: host!.serverIdentity, sessionId: ctx.sessionManager.getSessionId(), branchId: ctx.sessionManager.getLeafId() }));
       for (let sequence = 1; ; sequence++) {
         const command = file(`request-${sequence}`);
@@ -43,13 +66,17 @@ export default function (pi: ExtensionAPI) {
               await client.subscribe({ background: true, cwd: ctx.cwd, sessionId: `unrelated-${index}` });
             }
             result = await host!.client.request("runtime_subagent_metrics");
+          } else if (request.tool === "bg_task_spawn") result = await spawnBackground(request.key, request.params);
+          else if (request.tool === "background_status") {
+            const { rows } = await host!.client.get({ ...backgroundScope, id: request.params.id, detail: true });
+            result = rows.find(row => row.meta.id === request.params.id)?.meta ?? null;
           } else {
             result = await submitManagedLaunch(pi, ctx, request.key, request.tool, request.params, undefined, undefined, host!);
           }
         } catch (error) { result = { error: String(error) }; }
-        writeFileSync(file(`reply-${sequence}`), JSON.stringify(result));
+        publish(`reply-${sequence}`, JSON.stringify(result));
       }
-    } catch (error) { writeFileSync(file("failure"), String((error as Error).stack)); }
+    } catch (error) { publish("failure", String((error as Error).stack)); }
     finally {
       subscriptions.forEach(client => client.close());
       await host?.stop();
