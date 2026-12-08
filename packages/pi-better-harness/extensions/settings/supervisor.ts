@@ -53,7 +53,7 @@ function decode(raw: unknown) {
 }
 
 // Atomic settings writes replace the inode. Avoid locking and parsing on every observed tool.
-let cache: { stamp: string; scenarios: string[]; revision: string; gate: typeof defaultGate; selected?: Set<string> } | undefined;
+let cache: { stamp: string; enabled: boolean; scenarios: string[]; revision: string; gate: typeof defaultGate; selected?: Set<string> } | undefined;
 function settingsForSession(sessionId: string) {
   try {
     const path = harnessSettingsPath();
@@ -62,7 +62,7 @@ function settingsForSession(sessionId: string) {
     const stamp = [path, file.dev, file.ino, file.ctimeMs, file.size].join("/");
     if (cache?.stamp !== stamp) {
       const setting = readSupervisorSettings();
-      cache = { stamp, revision: setting.revision ?? "initial", scenarios: setting.enabled ? setting.scenarios : [], gate: setting.gate,
+      cache = { stamp, enabled: setting.enabled, revision: setting.revision ?? "initial", scenarios: setting.scenarios, gate: setting.gate,
         selected: setting.scope === "selected" ? new Set(setting.sessionIds) : undefined };
     }
     if (!cache.selected || cache.selected.has(sessionId)) return cache;
@@ -70,12 +70,13 @@ function settingsForSession(sessionId: string) {
 }
 
 export function enabledScenarios(sessionId: string): string[] {
-  return settingsForSession(sessionId)?.scenarios ?? [];
+  const settings = settingsForSession(sessionId);
+  return settings?.enabled ? settings.scenarios : [];
 }
 
 export function scenarioRevision(scenario: string, sessionId: string) {
   const settings = settingsForSession(sessionId);
-  if (settings?.scenarios.includes(scenario)) return settings.revision;
+  if (settings?.enabled && settings.scenarios.includes(scenario)) return settings.revision;
 }
 
 export function observationSettings(sessionId: string) {

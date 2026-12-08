@@ -542,7 +542,7 @@ pi -e ./packages/pi-better-harness/extensions/settings/index.ts
 
 ### Agent Supervisor
 
-Open **Supervisor Settings** in the Web Console sidebar (`pi-better-harness web`). First use starts Off in **All sessions** with no scenarios enabled. To try Supervisor on a running session, choose **Selected sessions**, check the session in the list, choose the scenarios and switch **Supervisor mode** on. The list shows live hosted sessions and local Pi terminals connected to the console for the current agent directory. Use **Refresh** to update the hosted session list.
+With the Web UI enabled (`PI_HARNESS_WEB_UI=1`), enter `/harness-web` in Pi or run `pi-better-harness web` from a terminal. Open **Settings** in the Web Console sidebar to manage **Supervisor enabled** and **Collect events**. Both switches default to off. Event collection can run while Supervisor is off. Configure session scope, scenarios and event triggers under **Supervisor → Policy**. To target a running session, choose **Selected sessions** and check the session in the list. The list shows live hosted sessions and local Pi terminals connected to the console for the current agent directory. Use **Refresh** to update the hosted session list.
 
 Scope and scenario changes apply live. Uncheck a session to stop supervising it. An empty selection in **Selected sessions** enables no sessions. **All sessions** applies Supervisor directory-wide and keeps the saved session selection for when you switch back. Turning the mode off preserves the scope and scenario settings and invalidates in-flight diagnosis.
 
@@ -558,7 +558,7 @@ The page shows availability and the personal Catalog values for the `role.superv
 | Follow up on recovery commitments | Use `supervisor_followup` to record the action, expected verification and actual tool results. Open the owner's **Supervisor Events** in the Web Console to inspect progress and schedule a one-time reminder. |
 | Review repeated merge-queue failures | Review drafts from qualifying `watch_delivery` evidence appear in **Supervisor Pending**. Use **Record verified PR progress** in the owner's **Supervisor Events** to attest evidence for the bound PR, full head SHA and Outcome criterion. |
 
-Use **Event triggers** in Supervisor Settings to select the conditions and set the review cooldown. Commit changes are sampled at owner turn boundaries. The no-progress deadline uses the Goal stall interval while the owner is running. A registered healthy wait is always recorded as a Rule skip.
+With **Collect events** enabled, use **Event triggers** in Supervisor Policy to select the conditions and set the review cooldown. Events appear as the owning Pi session observes those conditions. Enabling observation does not backfill earlier activity. Commit changes are sampled at owner turn boundaries. The no-progress deadline uses the Goal stall interval while the owner is running. A registered healthy wait is always recorded as a Rule skip.
 
 **Auto** uses a Pi classifier configured as `provider/model` and falls back to Rule checks when the classifier is unavailable or fails. **Decision** records classification failures. **Rule** makes no classifier requests. Pi resolves the model and its credentials from the owning session’s registry. Availability can differ across owners. The selected classifier receives the bounded trigger description and timing. A classifier Skip completes the gate without opening a diagnosis or steering review.
 

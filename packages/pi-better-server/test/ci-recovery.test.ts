@@ -126,7 +126,7 @@ console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress',
         const { details: { id } } = await request('bg_task_spawn', { shell: false, callback: trigger === 'poll', argv: ['gh', 'run', 'watch', '123', '--repo', 'example/project'] });
         const disabled = await request('supervisor_consult', { id });
         assert.equal(disabled.details.status, 'disabled');
-        assert.match(disabled.content[0].text, /Web Console sidebar, open Supervisor Settings/);
+        assert.match(disabled.content[0].text, /Web Console, check Supervisor enabled in Settings and CI observation recovery in Supervisor > Policy/);
         await until(poll, result => result.tasks.some((task: any) => task.id === id && task.terminal));
         await enable(true);
         assert.equal((await request('supervisor_consult', { id })).details.status, 'disabled');

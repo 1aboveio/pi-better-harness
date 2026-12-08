@@ -60,6 +60,7 @@ export async function supervisorSettingsAction(dir, args) {
     return true;
   }
   if (args.op === "enabled" && typeof args.enabled === "boolean") return setSupervisorEnabled(args.enabled, seams);
+  if (args.op === "preferences") return readSupervisorSettings(seams);
   if (args.op === "scenario" && typeof args.selected === "boolean") return setSupervisorScenario(args.id, args.selected, seams);
   if (args.op === "scope") return setSupervisorScope(args.scope, args.sessionIds, seams);
   if (args.op === "gate") {

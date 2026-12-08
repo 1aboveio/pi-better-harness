@@ -48,8 +48,10 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   const attachRecipient = registerSupervisorRecipient(pi, owner, {
     verify: stallFresh,
     settingsChanged(ctx) {
-      const revision = scenarioRevision(stall, ctx.sessionManager.getSessionId());
+      const revision = observationSettings(ctx.sessionManager.getSessionId())?.revision;
       if (revision === observedSettingsRevision) return;
+      // A tool event may already have read this revision before the file watcher fires.
+      if (activeGate && activeGate.revision !== revision) activeGate.controller.abort();
       armDeadline(ctx);
     },
     async requested(ctx, rows) {
@@ -65,7 +67,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   const cooldowns = new Map<string, number>();
   let classifying = false;
   let observationGeneration = 0;
-  let activeGate: AbortController | undefined;
+  let activeGate: { controller: AbortController; revision: string } | undefined;
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   let observedSettingsRevision: string | undefined;
   let turnActive = false;
@@ -141,10 +143,12 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     attachRecipient.eventRequest("event-diagnose", { eventId, diagnosis, ...draft });
 
   async function runStall(ctx: ExtensionContext, row: SupervisorEvent) {
-    if (diagnosing.has(row.id)) return;
+    const revision = scenarioRevision(stall, row.sessionId);
+    if (!revision || diagnosing.has(row.id)) return;
     diagnosing.add(row.id);
     try {
       while (row.requested && pending && available) await available;
+      if (ctx.sessionManager.getSessionId() !== row.sessionId || scenarioRevision(stall, row.sessionId) !== revision) return;
       if (!stallFresh(ctx, row.id) && (!row.requested || !historicalScope(ctx, row))) {
         await diagnose(row.id, "Historical evidence is outside the current stall scope");
         return;
@@ -316,7 +320,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
 
   function supersede() {
     observationGeneration++;
-    activeGate?.abort();
+    activeGate?.controller.abort();
   }
 
   type Candidate = Pick<SupervisorObservation, "trigger" | "evidence" | "timing"> & {
@@ -331,25 +335,27 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     if (observations.has(id)) return;
     observations.add(id);
     const at = Date.now();
-    const mode = setting.gate.mode;
+    const mode = setting.enabled ? setting.gate.mode : "Rule";
     const generation = observationGeneration;
-    const rule: SupervisorObservation["gate"] = scope && candidate.ruleReview ? { source: "Rule", result: "review", reason: candidate.ruleReview } :
-      { source: "Rule", result: "skip", reason: candidate.ruleSkip };
+    const rule: SupervisorObservation["gate"] = setting.enabled && scope && candidate.ruleReview ?
+      { source: "Rule", result: "review", reason: candidate.ruleReview } :
+      { source: "Rule", result: "skip", reason: setting.enabled ? candidate.ruleSkip : "Supervisor is off." };
     // A known Rule skip only writes an observation. It neither uses nor waits for the analysis slot.
-    const needsAnalysis = !!scope && candidate.trigger !== "healthy-wait" && (mode !== "Rule" || rule.result === "review");
+    const mayReview = setting.enabled && !!scope && candidate.trigger !== "healthy-wait";
+    const needsAnalysis = mayReview && (mode !== "Rule" || rule.result === "review");
     const busy = classifying || !!pending;
     const controller = needsAnalysis && !busy ? new AbortController() : undefined;
-    if (controller) { classifying = true; activeGate = controller; gateTool = candidate.tool; }
+    if (controller) { classifying = true; activeGate = { controller, revision: setting.revision }; gateTool = candidate.tool; }
     const fresh = () => generation === observationGeneration && ctx.sessionManager.getSessionId() === sessionId &&
       scenarioRevision(stall, sessionId) === setting.revision && scopeEvidence(ctx.sessionManager.getBranch())?.revision === scope?.revision;
     try {
-      if (await attachRecipient.eventRequest("event-lookup", { eventId: id })) return;
+      if (await attachRecipient.eventRequest("event-lookup", { eventId: id }, setting.revision)) return;
       const cooldownKey = `${setting.revision}/${scope?.revision}/${candidate.cooldownKey ?? candidate.trigger}`;
       const prior = cooldowns.get(cooldownKey);
       let gate: SupervisorObservation["gate"] = { ...rule, mode };
-      if (!fresh()) {
+      if (setting.enabled && !fresh()) {
         gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed before classification." };
-      } else if (scope && candidate.trigger !== "healthy-wait") {
+      } else if (mayReview) {
         const activeAnalysis = needsAnalysis && busy;
         if (activeAnalysis || prior !== undefined && at - prior < setting.gate.cooldownSeconds * 1000) {
           gate = { source: "Policy", mode, result: "suppressed", reason: activeAnalysis ? "Another Supervisor analysis is running." : "This trigger is within the review cooldown." };
@@ -357,7 +363,9 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
           gate = await classifier.gate(ctx.modelRegistry, mode, setting.gate.classifier, candidate, rule, controller.signal, async signal => {
             const client = await connect(pi, ctx, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
             try {
+              if (!fresh()) { client.close(); return; }
               const { token } = await client.review(stall, "begin");
+              if (!fresh()) controller.abort();
               if (token) return async () => {
                 try { await client.review(stall, "release", token); } catch { /* The lease expires independently. */ }
                 finally { client.close(); }
@@ -367,11 +375,12 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
           }).catch((): SupervisorObservation["gate"] => ({ source: "Policy", mode, result: "suppressed", reason: "Evidence or classifier admission is unavailable." }));
         }
       }
-      if (!fresh()) gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed during classification." };
+      if (setting.enabled && !fresh()) gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed during classification." };
       const observation: SupervisorObservation = { id, at, branch, trigger: candidate.trigger, outcome: scope?.outcomeId ?? "none",
         outcomeRevision: scope?.revision ?? "none", settingsRevision: setting.revision, evidenceRevision: digest(id),
         evidence: candidate.evidence, timing: candidate.timing, gate };
-      const row: SupervisorEvent = await attachRecipient.eventRequest("event-record", { observation });
+      const row: SupervisorEvent = await attachRecipient.eventRequest("event-record", { observation }, setting.revision);
+      if (!setting.enabled) return;
       if (row.gate.result !== "review" || row.diagnosis !== null || row.reviewId || !fresh()) {
         if (row.gate.result === "review" && !fresh()) await diagnose(id, "Evidence or settings changed");
         return;
@@ -387,7 +396,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     } catch { /* A disconnected owner cannot create a steering review. */ }
     finally {
       observations.delete(id);
-      if (controller && activeGate === controller) { activeGate = undefined; classifying = false; gateTool = undefined; }
+      if (controller && activeGate?.controller === controller) { activeGate = undefined; classifying = false; gateTool = undefined; }
     }
   }
 
@@ -400,7 +409,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     if (!turnActive || !setting?.gate.conditions.includes("no-progress") || !branch) return;
     const minimum = Math.min(goalStallThresholds().stallMs ?? DEFAULT_STALL_THRESHOLDS.stallMs, 2_147_483_647);
     deadlineTimer = setTimeout(() => {
-      if (scenarioRevision(stall, sessionId) !== setting.revision) return;
+      if (!turnActive || ctx.sessionManager.getSessionId() !== sessionId || observationSettings(sessionId)?.revision !== setting.revision) return;
       void observe(ctx, { trigger: "no-progress", identity: branch, evidence: "No commit, successful edit or plan update was observed during the owner’s active turn.",
         timing: `Owner progress deadline reached after ${minimum} ms.`, ruleReview: "The owner crossed the no-progress deadline.",
         ruleSkip: "No active Outcome is available." }, setting);
@@ -418,7 +427,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     const generation = turnGeneration;
     const probe = new Promise<void>(resolve => {
       execFile("git", ["rev-parse", "--verify", "HEAD"], { cwd: ctx.cwd, timeout: 1500, maxBuffer: 1024, windowsHide: true }, (error, output) => {
-        if (generation !== turnGeneration || scenarioRevision(stall, sessionId) !== revision) return resolve();
+        if (generation !== turnGeneration || ctx.sessionManager.getSessionId() !== sessionId || observationSettings(sessionId)?.revision !== revision) return resolve();
         const next = output.trim();
         if (error || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(next)) { head = undefined; return resolve(); }
         head = next;

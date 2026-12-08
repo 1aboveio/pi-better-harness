@@ -137,7 +137,7 @@ describe("manager-domain SDK integration and native server acceptance", () => {
     const startup = await observedProfile(process.env.PI_CODING_AGENT_DIR!)?.start();
     expect(startup?.backends.backgroundTasks).toBe("managed");
     expect(await harness.execute("supervisor_consult", { id: "bgs_0123456789abcdef0123" }))
-      .toContain("In the Web Console sidebar, open Supervisor Settings and check Supervisor mode and CI observation recovery.");
+      .toContain("In the Web Console, check Supervisor enabled in Settings and CI observation recovery in Supervisor > Policy.");
   });
 
   it("documents compact default payloads in the tool registry", async () => {
