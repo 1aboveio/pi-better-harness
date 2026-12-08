@@ -22,6 +22,8 @@ export interface LaunchAttempt {
     pid?: number;
     writerPid?: number;
     writerStartTime?: string;
+    sharedWriterStart?: string;
+    sharedSpawnStart?: string;
     pidStartTime?: string;
     recoveryMeta?: unknown;
     bootstrapped?: boolean;

@@ -1,0 +1,209 @@
+import assert from "node:assert/strict";
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createHash } from "node:crypto";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { openStore, SHARED_BACKGROUND_DATABASE } from "../../operation-coordinator/index.ts";
+import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+
+test("real Embedded foregrounds share an exact Subagent attempt, control and aggregate capacity", {
+  skip: !["darwin", "linux"].includes(process.platform), timeout: 55000,
+}, async t => {
+  const installedRoot = process.env.SHARED_SUBAGENT_UPDATE_ROOT;
+  const directory = realpathSync(mkdtempSync(join(installedRoot ?? tmpdir(), "pi-shared-subagent-")));
+  const agent = join(installedRoot ?? directory, "agent"), workspace = join(directory, "workspace");
+  if (!installedRoot) mkdirSync(agent, { mode: 0o700 });
+  mkdirSync(workspace, { mode: 0o700 });
+  const requests: string[] = [];
+  const model = await startContinuationModel(directory, prompt => requests.push(prompt));
+  const children: ReturnType<typeof foreground>[] = [];
+  const workerPids = new Set<number>();
+  let passed = false;
+  t.after(async () => {
+    const kill = (pid: number, group = false) => {
+      try { process.kill(group ? -pid : pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+    };
+    for (const child of children) if (child.process.exitCode === null && child.process.signalCode === null) child.process.kill("SIGKILL");
+    for (const pid of workerPids) kill(pid, true);
+    await Promise.all(children.map(child => child.exit));
+    await model.close();
+    if (passed && !installedRoot) rmSync(directory, { recursive: true, force: true });
+    else t.diagnostic(`Fixture evidence retained in ${directory}`);
+  });
+  writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(model.baseUrl)), { mode: 0o600 });
+  const cli = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "cli.js");
+  const probe = fileURLToPath(new URL("./support/shared-subagent-foreground.ts", import.meta.url));
+  const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
+  const session = SessionManager.create(workspace, directory);
+  const firstEntry = session.appendMessage({ role: "user", content: "Fixture session", timestamp: Date.now() });
+  session.appendMessage({ role: "assistant", content: [{ type: "text", text: "Ready" }], api: "openai-completions",
+    provider: "test", model: "model", stopReason: "stop", timestamp: Date.now(),
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+  session.appendThinkingLevelChange("off");
+  const sessionFile = session.getSessionFile()!;
+  const foreignFile = join(directory, "sibling.jsonl");
+  copyFileSync(sessionFile, foreignFile);
+  const foreignBranch = SessionManager.open(foreignFile);
+  foreignBranch.branch(firstEntry);
+  foreignBranch.appendCustomEntry("fixture-sibling-branch", {});
+  async function until<T>(label: string, lookup: () => T | undefined): Promise<T> {
+    const deadline = Date.now() + 8500;
+    while (Date.now() < deadline) {
+      const value = lookup();
+      if (value !== undefined) return value;
+      await delay(25);
+    }
+    throw new Error(`${label}. See ${directory}`);
+  }
+  function foreground(name: string, currentSession = sessionFile) {
+    const log = openSync(join(directory, `${name}.log`), "w", 0o600);
+    const file = (suffix: string) => join(directory, `${name}.${suffix}.json`);
+    let sequence = 0;
+    const installedPi = process.env.SHARED_SUBAGENT_INSTALLED_PI;
+    const child = spawn(installedPi ?? process.execPath, [...(installedPi ? [] : [cli]), "--mode", "rpc", "--session", currentSession, "--no-extensions", "-e", probe], {
+      cwd: workspace, stdio: ["pipe", log, log], env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory,
+        PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", SHARED_SUBAGENT_FIXTURE: directory, SHARED_SUBAGENT_HOST: name,
+        ...(installedPi && { SHARED_SUBAGENT_INSTALLED: "1" }) },
+    });
+    closeSync(log);
+    const exit = new Promise(resolve => child.once("exit", (code, signal) => resolve({ code, signal })));
+    const send = (command: object) => {
+      const number = ++sequence;
+      writeFileSync(file(`request-${number}`), JSON.stringify(command));
+      return number;
+    };
+    const result = (suffix: string) => until(`${name} ${suffix}`, () => {
+      if (existsSync(file("failure"))) throw new Error(readFileSync(file("failure"), "utf8"));
+      if (existsSync(file(suffix))) return read(file(suffix));
+    });
+    return { process: child, exit, ready: result("ready"), send,
+      async call(command: object) { return result(`reply-${send(command)}`); } };
+  }
+  const first = foreground("first"), second = foreground("second");
+  children.push(first, second);
+  const [a, b] = await Promise.all([first.ready, second.ready]);
+  assert.equal(a.pid, first.process.pid);
+  assert.equal(b.pid, second.process.pid);
+  assert.notEqual(a.instance, b.instance);
+  assert.equal(a.root, b.root);
+  assert.equal(a.sessionId, session.getSessionId());
+  assert.equal(a.sessionId, b.sessionId);
+  assert.equal(a.branchId, b.branchId);
+  const path = join(a.root, SHARED_BACKGROUND_DATABASE);
+  const database = new DatabaseSync(path, { readOnly: true });
+  t.after(() => database.close());
+  const coordinator = openStore({ path, sharedBackground: true });
+  t.after(() => coordinator.close());
+  const bg = coordinator.backgroundRequests();
+  const writer = { instance: a.instance, pid: a.pid, start: "fixture-capacity-only" };
+  const operation = (id: string) => database.prepare("SELECT data,outcome FROM shared_subagent_attempts_v1 WHERE id=?").get(id);
+  const count = () => database.prepare("SELECT COUNT(*) AS count FROM shared_background_active").get()!.count;
+  const launch = (key: string, prompt = key) => ({ key, tool: "subagent_spawn",
+    params: { prompt, model: "test/model", clean: true, callback: false, tools: "read", skills: [], isolation: false } });
+  const control = (tool: string, id: string) => ({ tool, key: tool, params: { id } });
+
+  const held = "held-shared-worker";
+  const digest = createHash("sha256").update(held).digest("hex");
+  writeFileSync(join(directory, `control-${digest}.json`), JSON.stringify({ holdForForegroundExit: true }));
+  const raced = await Promise.all([first.call(launch("race", held)), second.call(launch("race", held))]);
+  const id = raced.find(receipt => receipt.details?.launched)?.details.runId;
+  assert.ok(id, JSON.stringify(raced));
+  const duplicate = raced.find(receipt => !receipt.details?.launched);
+  if (duplicate) assert.equal(duplicate.details?.status, "outcome_unknown", JSON.stringify(duplicate));
+  for (const host of [first, second]) assert.equal((await host.call(launch("race", held))).details?.runId, id);
+  await until("worker bootstrap and model call", () => requests.length === 1 ? true : undefined);
+  const attempt = JSON.parse(String(operation(id)?.data));
+  assert.equal(attempt.bootstrapped, true);
+  workerPids.add(attempt.writerPid);
+  for (const host of [first, second]) assert.deepEqual(await host.call(control("subagent_result", id)),
+    { id, status: "running", outcome: null, verified: true });
+  const observer = attempt.capacityOwner.pid === a.pid ? second : first;
+  const owner = observer === second ? first : second;
+  const foreign = foreground("foreign", foreignFile);
+  children.push(foreign);
+  const foreignHello = await foreign.ready;
+  assert.equal(foreignHello.sessionId, a.sessionId);
+  assert.notEqual(foreignHello.branchId, a.branchId);
+  assert.match((await foreign.call(control("subagent_stop", id))).error, /exact Subagent owner/);
+  foreign.send({ tool: "quit" }); foreign.process.stdin!.end();
+  assert.deepEqual(await foreign.exit, { code: 0, signal: null });
+  let updated: ReturnType<typeof foreground> | undefined;
+  if (installedRoot) {
+    const pi = process.env.SHARED_SUBAGENT_INSTALLED_PI!;
+    await promisify(execFile)(pi, ["update", "--extensions", "--no-approve"], { cwd: workspace, timeout: 18000,
+      env: { ...process.env, HOME: directory, PI_CODING_AGENT_DIR: agent } });
+    updated = foreground("updated");
+    children.push(updated);
+    const newer = await updated.ready;
+    assert.notEqual(newer.version, a.version);
+    assert.notEqual(newer.identity, a.identity);
+    assert.deepEqual(await updated.call(control("subagent_result", id)), { id, status: "running", outcome: null, verified: true });
+    t.diagnostic(JSON.stringify({ update: [a.version, newer.version], identities: [a.identity, newer.identity], active: id }));
+  }
+  for (let index = 0; index < 31; index++) bg.accept("capacity", String(index), "fixture", writer, { capacity: 32 });
+  assert.equal(count(), 32);
+  assert.throws(() => bg.accept("capacity", "overflow", "fixture", writer, { capacity: 32 }), /capacity reached/);
+  assert.match(JSON.stringify(await observer.call(launch("over-aggregate"))), /capacity|Concurrent/i);
+  assert.equal(requests.length, 1);
+  for (let index = 0; index < 31; index++) bg.finish("capacity", String(index), { fixture: true }, writer);
+  assert.equal(count(), 1);
+  const controller = updated ?? observer;
+  assert.equal((await controller.call(control("subagent_stop", id))).status, "requested");
+  await until("coordinator terminal stop", () => operation(id)?.outcome === "killed" ? true : undefined);
+  workerPids.delete(attempt.writerPid);
+  for (const host of [first, second, ...(updated ? [updated] : [])]) {
+    assert.equal((await host.call(control("subagent_result", id))).outcome, "killed");
+  }
+  assert.equal((await controller.call(control("subagent_stop", id))).status, "terminal");
+  assert.equal((await observer.call(launch("race", held))).details.runId, id);
+  assert.equal(count(), 0);
+
+  const ownerExit = "owner-exit";
+  const ownerExitDigest = createHash("sha256").update(ownerExit).digest("hex");
+  writeFileSync(join(directory, `control-${ownerExitDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
+  const exitedId = (await owner.call(launch(ownerExit))).details?.runId;
+  assert.ok(exitedId);
+  await until("owner-exit worker bootstrapped", () => requests.length === 2 ? true : undefined);
+  const orphan = JSON.parse(String(operation(exitedId)?.data));
+  workerPids.add(orphan.writerPid);
+  owner.process.kill("SIGKILL");
+  assert.deepEqual(await owner.exit, { code: null, signal: "SIGKILL" });
+  assert.equal(count(), 1);
+  writeFileSync(join(directory, `release-${ownerExitDigest}`), "");
+  await until("dead owner work settled without replay", () => operation(exitedId)?.outcome === "outcome_unknown" ? true : undefined);
+  workerPids.delete(orphan.writerPid);
+  assert.equal(count(), 0);
+  assert.equal((await observer.call(launch(ownerExit))).details.runId, exitedId);
+  assert.deepEqual(await observer.call(control("subagent_result", exitedId)),
+    { id: exitedId, status: "outcome_unknown", outcome: "outcome_unknown", verified: false });
+  assert.equal(requests.filter(prompt => prompt === held).length, 1);
+  assert.equal(requests.filter(prompt => prompt === ownerExit).length, 1);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM shared_subagent_attempts_v1").get()?.count, 2);
+  assert.equal(existsSync(join(agent, "operation-coordinator.sqlite")), false);
+  const metrics = async (sessions: number) => observer.call({ tool: "metrics", sessions });
+  for (const sessions of [1, 16]) {
+    const before = await metrics(sessions);
+    await delay(550);
+    const after = await metrics(sessions);
+    const reads = after.activeReads - before.activeReads;
+    assert.ok(reads >= 1 && reads <= 2, JSON.stringify({ sessions, reads }));
+    t.diagnostic(JSON.stringify({ sessions, reads }));
+  }
+  observer.send({ tool: "quit" });
+  observer.process.stdin!.end();
+  assert.deepEqual(await observer.exit, { code: 0, signal: null });
+  if (updated) {
+    updated.send({ tool: "quit" });
+    updated.process.stdin!.end();
+    assert.deepEqual(await updated.exit, { code: 0, signal: null });
+  }
+  t.diagnostic(JSON.stringify({ foregroundPids: [a.pid, b.pid], id, ownerExitAttempt: exitedId, attempts: 2, modelTurns: requests.length }));
+  passed = true;
+});

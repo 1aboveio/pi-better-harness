@@ -37,6 +37,7 @@ import { isDeepStrictEqual } from "node:util";
 const DURABLE_ROOT_ENV = "PI_SUBAGENT_DURABLE_DIR";
 /** Binds a foreground launch, including its asynchronous finalizer, to its private registry. */
 export const directStorage = new AsyncLocalStorage();
+export const sharedSubagentStorage = new AsyncLocalStorage();
 const ARCHIVE_VERSION = 1;
 /**
  * Durable "the conversation's newest attempt did not complete" marker. It is
@@ -69,6 +70,9 @@ export function durableSubagentRoot(env = process.env, home = homedir()) {
     const direct = directStorage.getStore();
     if (direct)
         return join(direct, "state");
+    const shared = sharedSubagentStorage.getStore();
+    if (shared)
+        return join(shared, "durable");
     const override = env[DURABLE_ROOT_ENV]?.trim();
     if (override) {
         if (!isAbsolute(override))

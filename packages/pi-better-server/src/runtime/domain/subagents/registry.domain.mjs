@@ -24,7 +24,7 @@ import { createRequire } from "node:module";
 import { readFile, readdir } from "node:fs/promises";
 import { setImmediate as yieldToIO } from "node:timers/promises";
 import { tmpdir } from "node:os";
-import { directStorage } from "./session-store.domain.mjs";
+import { directStorage, sharedSubagentStorage } from "./session-store.domain.mjs";
 import { basename, dirname, join } from "node:path";
 import { processExists } from "./spawn.domain.mjs";
 import { archiveCompletedAttempt, durableSessionsDir, listArchivedAttempts, readArchivedAttempt, recordArchiveStatusTombstone, retainedLogPath, } from "./session-store.domain.mjs";
@@ -46,6 +46,9 @@ export function baseDir() {
     const direct = directStorage.getStore();
     if (direct)
         return direct;
+    const shared = sharedSubagentStorage.getStore();
+    if (shared)
+        return join(shared, "subagents");
     return join(realpathSync(tmpdir()), "pi-better-subagents");
 }
 /**

@@ -29,3 +29,14 @@ export function processStartToken(pid) {
         return undefined;
     }
 }
+
+/** Cross-host tokens cannot depend on the foreground's timezone. */
+export function sharedProcessStartToken(pid) {
+    if (process.platform === "linux") return processStartToken(pid);
+    try {
+        return execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+            encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"],
+            env: { LC_ALL: "C", TZ: "UTC0", PATH: "/usr/bin:/bin" },
+        }).trim().replace(/\s+/g, " ") || undefined;
+    } catch { return undefined; }
+}

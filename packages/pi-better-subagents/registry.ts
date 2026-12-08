@@ -26,7 +26,7 @@ import { createRequire } from "node:module";
 import { readFile, readdir } from "node:fs/promises";
 import { setImmediate as yieldToIO } from "node:timers/promises";
 import { tmpdir } from "node:os";
-import { directStorage } from "./session-store.ts";
+import { directStorage, sharedSubagentStorage } from "./session-store.ts";
 import { basename, dirname, join } from "node:path";
 import { processExists } from "./spawn.ts";
 import type { LifecycleClassification } from "./lifecycle.ts";
@@ -313,6 +313,8 @@ export interface RunMeta {
 export function baseDir(): string {
     const direct = directStorage.getStore();
     if (direct) return direct;
+    const shared = sharedSubagentStorage.getStore();
+    if (shared) return join(shared, "subagents");
     return join(realpathSync(tmpdir()), "pi-better-subagents");
 }
 /**

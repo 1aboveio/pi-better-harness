@@ -40,6 +40,7 @@ const DURABLE_ROOT_ENV = "PI_SUBAGENT_DURABLE_DIR";
 
 /** Binds a foreground launch, including its asynchronous finalizer, to its private registry. */
 export const directStorage = new AsyncLocalStorage<string>();
+export const sharedSubagentStorage = new AsyncLocalStorage<string>();
 
 const ARCHIVE_VERSION = 1;
 /**
@@ -80,6 +81,8 @@ function isSafeRunId(id: unknown): id is string {
 export function durableSubagentRoot(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
     const direct = directStorage.getStore();
     if (direct) return join(direct, "state");
+    const shared = sharedSubagentStorage.getStore();
+    if (shared) return join(shared, "durable");
     const override = env[DURABLE_ROOT_ENV]?.trim();
     if (override) {
         if (!isAbsolute(override)) throw new Error(`${DURABLE_ROOT_ENV} must be an absolute path.`);
