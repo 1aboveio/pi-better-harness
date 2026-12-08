@@ -323,6 +323,12 @@ export async function collectDoctorReport(options: Options, operations: Operatio
         retainedGeneration: embedded.generation ? basename(dirname(dirname(embedded.generation))) : null,
         ...(contract && { ...contract, migration: "none" }), ...(embedded.refusal && launchEvidence(embedded.refusal)),
       });
+    if (embedded.coordination === "shared") {
+      add("execution.embedded.owners", "embedded", embedded.owners ? "pass" : "unknown", embedded.owners ? "reservation-owners" : "owners-unavailable",
+        "Execution owners recorded by the active Background reservations.", {
+          owners: embedded.owners?.map(({ instanceId, pid, status }) => `${pid}/${instanceId}/${status}`) ?? null,
+        });
+    }
   }
   for (const [component, label, suffix] of [["subagents", "Subagents", ""], ["backgroundTasks", "Background Tasks", ".background-tasks"]] as const) {
     const selection = modes?.[component];

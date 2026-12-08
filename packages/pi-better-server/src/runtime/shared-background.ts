@@ -10,11 +10,16 @@ export type ExecutionOwner = { instance: string; pid: number; start: string };
 export type SharedBackgroundStage = "before-admission" | "accepted" | "before-result-commit" | "after-stop-file";
 
 export function executionOwnerAbsent(owner: ExecutionOwner | undefined): boolean {
-  if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || !owner.start) return false;
+  return executionOwnerStatus(owner) === "absent";
+}
+
+export function executionOwnerStatus(owner: ExecutionOwner | undefined): "verified" | "absent" | "unverified" {
+  if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || !owner.start) return "unverified";
   try { process.kill(owner.pid, 0); }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? "absent" : "unverified"; }
   const current = readAdmissionStartToken(owner.pid);
-  return Boolean(current && current !== owner.start);
+  if (!current) return "unverified";
+  return current === owner.start ? "verified" : "absent";
 }
 
 function requirePrivateDirectory(path: string) {

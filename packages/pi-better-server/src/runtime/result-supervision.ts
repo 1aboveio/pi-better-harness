@@ -49,6 +49,7 @@ export class RuntimeResultSupervision {
   private idleCleanupCursor?: { hostId: string; operationId: string; revision: number };
   private assignmentCleanupReason?: string;
   get reason() { return this.assignmentCleanupReason ?? this.observationReason; }
+  sharedExecutionOwners() { return this.sharedJournal?.sharedExecutionOwners(ENTITY_BUDGET); }
   private verificationMs: number;
   private readonly root: string;
   private deliveryDriftAdvice?: DeliveryDriftAdvice;

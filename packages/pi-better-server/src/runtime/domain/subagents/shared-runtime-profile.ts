@@ -15,6 +15,7 @@ type Participant = { client: URL; verifyState(): Promise<void> };
 export type EmbeddedHost = {
     root: string; pid: number; instanceId: string; connect(onSupervisorWake?: (event: unknown) => void): EmbeddedConnection; stop(): Promise<void>;
     coordinationStatus?(): { protocol: number; minimumProtocol: number; storageSchema: number; operationRecordVersion: number; capabilities: readonly string[] };
+    activeExecutionOwners?(): NonNullable<RuntimeProfileStatus["embedded"]>["owners"];
 };
 export interface EmbeddedConnection {
     ready: Promise<{ instanceId: string; capabilities?: string[]; build?: { contentId?: string } }>;
@@ -174,7 +175,7 @@ class StartupProfile {
             ...(this.embeddedFactory && { embedded: { generation: this.embeddedFactory.generation,
                 pid: this.embeddedHost?.pid, instanceId: this.embeddedHost?.instanceId,
                 coordination: this.embeddedHost ? "shared" : "unavailable", refusal: this.embeddedFailure,
-                contract: this.embeddedHost?.coordinationStatus?.() } as const }),
+                contract: this.embeddedHost?.coordinationStatus?.(), owners: this.embeddedHost?.activeExecutionOwners?.() } as const }),
             enabled: capabilities.filter(([, enabled]) => enabled).map(([name]) => name),
             unavailable: capabilities.filter(([, enabled]) => !enabled).map(([name]) => name) };
     }

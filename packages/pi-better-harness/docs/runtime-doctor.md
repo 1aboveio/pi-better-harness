@@ -67,7 +67,7 @@ JSON v1 fields:
 
 ## Embedded Background
 
-On a qualified macOS or Linux Pi npm installation, Auto starts an Embedded Background host inside each foreground Pi. Doctor reports its PID, instance, retained generation, and coordination contract. Compatible Embedded hosts share a private Background namespace. Tasks already owned by a daemon remain in its namespace.
+On a qualified macOS or Linux Pi npm installation, Auto starts an Embedded Background host inside each foreground Pi. Doctor reports its PID, instance, retained generation, coordination contract, and the process identities recorded for active execution reservations. Compatible Embedded hosts share a private Background namespace. Tasks already owned by a daemon remain in its namespace.
 
 Embedded supports local process launches and completion callbacks, status, logs, and exact cancellation. Cancellation requires the task's authorized session and branch. Use explicit Managed for daemon-hosted work, remote jobs, watches, durable waits, and assignment continuation. Explicit Direct keeps tasks scoped to the live foreground session. An unsafe Embedded coordination boundary can leave Background unavailable. Doctor reports the startup refusal and isolated capabilities that remain available.
 

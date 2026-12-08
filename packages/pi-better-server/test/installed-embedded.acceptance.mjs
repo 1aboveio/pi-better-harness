@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -70,7 +71,7 @@ function foreground(label, session) {
   return host;
 }
 
-async function doctor(host) {
+async function doctor(host, executionOwnerPid) {
   const after = host.events.length;
   await host.rpc("prompt", { message: "/harness-doctor" });
   const result = await host.find(event => event.type === "extension_ui_request" && event.method === "notify" &&
@@ -80,6 +81,10 @@ async function doctor(host) {
   assert.match(row, new RegExp(`pid=${host.child.pid}\\b`));
   assert.match(row, /\bprotocol=2\b/);
   assert.match(row, /\bstorageSchema=4\b/);
+  if (executionOwnerPid) {
+    const owners = result.message.split("\n").find(line => line.includes("execution.embedded.owners"));
+    assert.match(owners ?? "", new RegExp(`owners=${executionOwnerPid}/[a-f0-9-]{36}/verified`));
+  }
   return row;
 }
 
@@ -142,7 +147,7 @@ try {
   const b = foreground("embedded-B", session);
   await b.rpc("get_state");
   report.b = { pid: b.child.pid, startupMs: performance.now() - b.start };
-  report.b.doctor = await doctor(b);
+  report.b.doctor = await doctor(b, a.child.pid);
   assert.notEqual(report.a.doctor.match(/retainedGeneration=(\S+)/)?.[1], report.b.doctor.match(/retainedGeneration=(\S+)/)?.[1]);
   const observed = await b.tool("bg_task_status", { id, verbose: true });
   assert.equal(observed.isError, false, JSON.stringify(observed));
@@ -278,6 +283,29 @@ try {
   assert.equal(existsSync(deniedMarker), false);
   report.policy = { denied: denied.result.content[0].text, directDurableWaits: false };
   await close(restricted);
+  report.stage = "coordination-refusal";
+  delete config.piBetterHarness.sandboxPermissions;
+  writeFileSync(settings, JSON.stringify(config));
+  const unsupported = new DatabaseSync(coordinatorPath);
+  try { unsupported.exec("UPDATE schema_meta SET value='99' WHERE key='schema_version'"); }
+  finally { unsupported.close(); }
+  const digest = () => createHash("sha256").update(readFileSync(coordinatorPath)).digest("hex");
+  const before = digest();
+  const degraded = foreground("embedded-degraded");
+  const refusedMarker = join(root, "refused-namespace-task.executions");
+  const refused = await launch(degraded, refusedMarker, false);
+  assert.equal(refused.isError, true, JSON.stringify(refused));
+  assert.match(refused.result.content[0].text, /requires a fresh isolated namespace or its exact recorded layout/);
+  await degraded.rpc("prompt", { message: "/harness-doctor" });
+  const unavailable = await degraded.find(event => event.type === "extension_ui_request" && event.method === "notify" &&
+    event.message?.includes("execution.embedded (embedded-unavailable)"));
+  assert.match(unavailable.message, /execution\.profile[^\n]+enabled=Subagent launches\b/);
+  assert.match(unavailable.message, /execution\.embedded[^\n]+failureStage=embedded-coordination/);
+  assert.equal(existsSync(refusedMarker), false);
+  assert.equal(existsSync(join(agent, "server-registration-v1.json")), false);
+  await close(degraded);
+  assert.equal(digest(), before);
+  report.degraded = { refused: refused.result.content[0].text, databaseUnchanged: true, isolatedSubagents: true };
   report.stage = "done";
 } catch (error) {
   report.firstFailure = String(error.stack ?? error);

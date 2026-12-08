@@ -98,6 +98,7 @@ export interface RuntimeModeStatusRequest {
 export interface RuntimeProfileStatus {
   managed: "pending" | "not-requested" | "available" | "unavailable";
   embedded?: { generation?: string; pid?: number; instanceId?: string; coordination: "shared" | "unavailable"; refusal?: RuntimeFailure;
+    owners?: readonly { instanceId: string; pid: number; status: "verified" | "absent" | "unverified" }[];
     contract?: { protocol: number; minimumProtocol: number; storageSchema: number; operationRecordVersion: number; capabilities: readonly string[] } };
   failure?: RuntimeFailure;
   enabled: readonly string[];

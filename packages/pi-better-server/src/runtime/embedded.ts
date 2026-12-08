@@ -13,7 +13,7 @@ import { WorkQueryExecutor } from "./query-executor.ts";
 import { RuntimeResultSupervision } from "./result-supervision.ts";
 import { runtimeTemporaryNames } from "./root.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
-import { openSharedBackground, type SharedBackground, type SharedBackgroundStage } from "./shared-background.ts";
+import { executionOwnerStatus, openSharedBackground, type ExecutionOwner, type SharedBackground, type SharedBackgroundStage } from "./shared-background.ts";
 import { CatalogAdmission } from "./catalog-admission.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview, type SupervisorWake } from "./supervisor-recipient.ts";
 import { supervisorEventRuntime } from "./supervisor-events.ts";
@@ -41,7 +41,7 @@ export function startEmbeddedProbe(agentDirectory: string, log = (_message: stri
   return startEmbedded(agentDir, randomUUID(), log);
 }
 
-/** Opt-in shared local Background execution for cooperating process-local hosts. */
+/** Shared local Background execution for cooperating process-local hosts. */
 export async function startSharedEmbeddedBackground(agentDirectory: string, options: {
   log?: (message: string) => void;
   onStage?: (stage: SharedBackgroundStage) => void;
@@ -167,7 +167,17 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   };
   const client = connect();
   return { client, connect, root, instanceId: instance, pid: process.pid, threadId,
-    coordinationStatus: () => coordination, mutationMetrics: () => mutationStoreMetrics(root), stop() {
+    coordinationStatus: () => coordination,
+    activeExecutionOwners() {
+      if (!shared || stopping) return;
+      try {
+        shared.verify();
+        const owners = supervision?.sharedExecutionOwners() as ExecutionOwner[] | undefined;
+        return owners?.filter(owner => /^[\da-f-]{36}$/i.test(owner.instance) && Number.isSafeInteger(owner.pid) && owner.pid > 0)
+          .map(owner => ({ instanceId: owner.instance, pid: owner.pid, status: executionOwnerStatus(owner) }));
+      } catch { return undefined; }
+    },
+    mutationMetrics: () => mutationStoreMetrics(root), stop() {
     return stopping ??= Promise.resolve().then(async () => {
       for (const current of clients) current.close();
       await Promise.allSettled(requests);

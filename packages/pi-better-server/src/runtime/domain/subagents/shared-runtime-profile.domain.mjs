@@ -166,7 +166,7 @@ class StartupProfile {
             ...(this.embeddedFactory && { embedded: { generation: this.embeddedFactory.generation,
                     pid: this.embeddedHost?.pid, instanceId: this.embeddedHost?.instanceId,
                     coordination: this.embeddedHost ? "shared" : "unavailable", refusal: this.embeddedFailure,
-                    contract: this.embeddedHost?.coordinationStatus?.() } }),
+                    contract: this.embeddedHost?.coordinationStatus?.(), owners: this.embeddedHost?.activeExecutionOwners?.() } }),
             enabled: capabilities.filter(([, enabled]) => enabled).map(([name]) => name),
             unavailable: capabilities.filter(([, enabled]) => !enabled).map(([name]) => name) };
     }

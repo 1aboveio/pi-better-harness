@@ -116,6 +116,13 @@ export class BackgroundRequests {
             WHERE NOT EXISTS (SELECT 1 FROM operations WHERE operation_id=a.operation_id)
             ORDER BY a.request_key LIMIT ?`).all(limit).map(row => JSON.parse(String(row.value)));
     }
+    sharedExecutionOwners(limit: number): NonNullable<BackgroundRequest['writerFence']>[] {
+        this.alive();
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 128) throw new Error('Shared Background owner limit must be 1..128');
+        const rows = this.context.db.prepare(`SELECT DISTINCT json_extract(s.value, '$.writerFence') AS owner
+            FROM shared_background_active a CROSS JOIN coordinator_state s ON s.key=a.request_key LIMIT ?`).all(limit);
+        return rows.flatMap(row => typeof row.owner === 'string' ? [JSON.parse(row.owner)] : []);
+    }
     private update(owner: string, key: string, fence: BackgroundRequest['writerFence'], change: (value: BackgroundRequest) => void) {
         this.alive();
         this.context.transaction(() => { const value = this.read(owner, key); if (!value)
