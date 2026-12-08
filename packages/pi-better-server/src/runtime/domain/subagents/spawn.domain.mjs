@@ -53,9 +53,10 @@ export function spawnDetached(args) {
     let proc;
     try {
         const direct = args.foregroundOwned;
+        const windowsShared = args.windowsShared;
         const lease = args.generationFd === undefined ? [] : [args.generationFd];
         proc = spawn(direct ? process.execPath : args.file, direct ? [fileURLToPath(new URL("./direct-worker.mjs", import.meta.url)), ...(lease.length ? ["--runtime-generation-lease"] : []), args.file, ...args.fileArgs] : args.fileArgs, {
-            stdio: direct ? ["ignore", outFd, outFd, "ipc", ...lease] : ["ignore", outFd, outFd, ...(lease.length ? ["ignore", ...lease] : [])],
+            stdio: direct || windowsShared ? ["ignore", outFd, outFd, "ipc", ...lease] : ["ignore", outFd, outFd, ...(lease.length ? ["ignore", ...lease] : [])],
             cwd: args.cwd,
             detached: true,
             windowsHide: true,
@@ -76,7 +77,7 @@ export function spawnDetached(args) {
                 if (typeof code === "number" && Number.isInteger(code))
                     workerExit = code;
             });
-        proc.on(args.foregroundOwned ? "exit" : "close", (code) => resolve(args.foregroundOwned ? workerExit ?? 1 : code));
+        proc.on(args.foregroundOwned || args.windowsShared ? "exit" : "close", (code) => resolve(args.foregroundOwned ? workerExit ?? 1 : code));
         proc.on("error", () => resolve(1));
     });
     if (!proc.pid) {
@@ -93,6 +94,8 @@ export function spawnDetached(args) {
         return { pid, exit, stopOwnedChild: () => { if (proc.connected)
                 proc.disconnect(); } };
     }
+    if (args.windowsShared)
+        proc.channel?.unref();
     return { pid, exit, ...(process.platform === "win32" ? { stopOwnedChild: () => { proc.kill("SIGKILL"); } } : {}) };
 }
 /** Kill an entire process group via negative-PID signal; fall back to the PID. */

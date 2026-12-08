@@ -32,7 +32,7 @@ export function processStartToken(pid) {
 
 /** Cross-host tokens cannot depend on the foreground's timezone. */
 export function sharedProcessStartToken(pid) {
-    if (process.platform === "linux") return processStartToken(pid);
+    if (process.platform === "linux" || process.platform === "win32") return processStartToken(pid);
     try {
         return execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
             encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"],

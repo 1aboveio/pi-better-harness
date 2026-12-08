@@ -60,6 +60,7 @@ export function spawnDetached(args: {
     /** Extra environment for the child, layered over this process's environment. */
     env?: Record<string, string>;
     foregroundOwned?: boolean;
+    windowsShared?: boolean;
     generationFd?: number;
 }): SpawnResult {
     mkdirSync(dirname(args.logPath), { recursive: true });
@@ -68,10 +69,11 @@ export function spawnDetached(args: {
     let proc;
     try {
         const direct = args.foregroundOwned;
+        const windowsShared = args.windowsShared;
         const lease = args.generationFd === undefined ? [] : [args.generationFd];
         proc = spawn(direct ? process.execPath : args.file,
             direct ? [fileURLToPath(new URL("./direct-worker.mjs", import.meta.url)), ...(lease.length ? ["--runtime-generation-lease"] : []), args.file, ...args.fileArgs] : args.fileArgs, {
-            stdio: direct ? ["ignore", outFd, outFd, "ipc", ...lease] : ["ignore", outFd, outFd, ...(lease.length ? ["ignore", ...lease] as const : [])],
+            stdio: direct || windowsShared ? ["ignore", outFd, outFd, "ipc", ...lease] : ["ignore", outFd, outFd, ...(lease.length ? ["ignore", ...lease] as const : [])],
             cwd: args.cwd,
             detached: true,
             windowsHide: true,
@@ -90,7 +92,7 @@ export function spawnDetached(args: {
             const code = (message as { exitCode?: unknown })?.exitCode;
             if (typeof code === "number" && Number.isInteger(code)) workerExit = code;
         });
-        proc.on(args.foregroundOwned ? "exit" : "close", (code) => resolve(args.foregroundOwned ? workerExit ?? 1 : code));
+        proc.on(args.foregroundOwned || args.windowsShared ? "exit" : "close", (code) => resolve(args.foregroundOwned ? workerExit ?? 1 : code));
         proc.on("error", () => resolve(1));
     });
 
@@ -104,6 +106,7 @@ export function spawnDetached(args: {
         proc.channel?.unref();
         return { pid, exit, stopOwnedChild: () => { if (proc.connected) proc.disconnect(); } };
     }
+    if (args.windowsShared) proc.channel?.unref();
     return { pid, exit, ...(process.platform === "win32" ? { stopOwnedChild: () => { proc.kill("SIGKILL"); } } : {}) };
 }
 

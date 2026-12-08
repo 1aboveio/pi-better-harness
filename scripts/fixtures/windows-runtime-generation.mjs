@@ -215,6 +215,77 @@ function installGenerationA(agent, npm, packs, env) {
   return local[0].path;
 }
 
+async function runEmbedded(root, npm, packs) {
+  const { createServer } = await import("node:http");
+  const { createHash } = await import("node:crypto");
+  const agent = join(root, "agent");
+  const project = join(root, "project");
+  mkdirSync(project, { recursive: true });
+  const sdk = join(process.cwd(), "node_modules", "@earendil-works", "pi-coding-agent");
+  const piManifest = json(join(sdk, "package.json"));
+  const pi = realpathSync(join(sdk, typeof piManifest.bin === "string" ? piManifest.bin : piManifest.bin.pi));
+  const env = { ...process.env, PI_CODING_AGENT_DIR: agent, NODE_DISABLE_COMPILE_CACHE: "1" };
+  delete env.PI_SUBAGENT_PREFLIGHT;
+  delete env.PI_OFFLINE;
+  const original = installGenerationA(agent, npm, packs, env);
+  const stage = join(root, "pack-next");
+  mkdirSync(stage);
+  execFileSync(join(process.env.SystemRoot, "System32", "tar.exe"), ["-xf", original, "--strip-components=1", "-C", stage], { windowsHide: true });
+  const name = "pi-better-harness", server = "pi-better-server";
+  const manifestPath = join(stage, "package.json"), oldManifest = json(manifestPath);
+  const manifest = { ...oldManifest, version: "999.0.0-windows-embedded" };
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  execFileSync(process.execPath, [npm, "pack", "--quiet", "--ignore-scripts", "--pack-destination", root], {
+    cwd: stage, env, windowsHide: true, stdio: "inherit", timeout: 60000,
+  });
+  const tarball = `${name}-${manifest.version}.tgz`;
+  const bytes = readFileSync(join(root, tarball));
+  const hash = algorithm => createHash(algorithm);
+  const integrity = `sha512-${hash("sha512").update(bytes).digest("base64")}`;
+  const lock = json(join(agent, "npm", "package-lock.json")).packages;
+  const serverVersion = lock[`node_modules/${server}`].version;
+  const serverIdentity = hash("sha256").update(readFileSync(join(agent, "npm", "node_modules", server, "src", "version.ts"))).digest("hex");
+  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion: piManifest.version,
+    candidate: { [name]: oldManifest.version, [server]: serverVersion }, next: { [name]: manifest.version, [server]: serverVersion },
+    serverIdentities: { [serverVersion]: serverIdentity }, integrity: {
+      [`${name}@${oldManifest.version}`]: lock[`node_modules/${name}`].integrity,
+      [`${name}@${manifest.version}`]: integrity, [`${server}@${serverVersion}`]: lock[`node_modules/${server}`].integrity,
+    } }));
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: [`npm:${name}`], npmCommand: [process.execPath, npm] }));
+  let requestedTarball = false;
+  const registry = createServer((req, res) => {
+    if (req.url === `/${name}`) {
+      const dist = { integrity, tarball: `http://127.0.0.1:${registry.address().port}/${tarball}` };
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ name, "dist-tags": { latest: manifest.version }, versions: { [manifest.version]: { ...manifest, dist } } }));
+    } else if (req.url === `/${tarball}`) {
+      requestedTarball = true;
+      res.end(bytes);
+    } else {
+      res.writeHead(307, { location: `https://registry.npmjs.org${req.url}` }).end();
+    }
+  });
+  await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${registry.address().port}`;
+  const driver = join(process.cwd(), "test", "installed-embedded.acceptance.mjs");
+  const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), driver, pi, root, "windows-embedded"], {
+    cwd: project, env: { ...env, COEXIST_REGISTRY: baseUrl }, stdio: "inherit", windowsHide: true,
+  });
+  const timer = setTimeout(() => child.kill(), 240000);
+  try {
+    const [code, signal] = await once(child, "exit");
+    assert.equal(code, 0, `Installed Embedded driver exited (${code ?? signal})`);
+    assert.ok(requestedTarball, "Pi did not fetch generation B from the fixture registry");
+    assert.equal(json(join(root, "embedded.json")).stage, "done");
+  } finally {
+    clearTimeout(timer);
+    const report = join(root, "embedded.json");
+    if (existsSync(report)) console.log(readFileSync(report, "utf8"));
+    registry.closeAllConnections();
+    await new Promise(resolve => registry.close(resolve));
+  }
+}
+
 async function run(agent, npm, packs) {
   assert.equal(`${process.platform}-${process.arch}`, "win32-x64");
   mkdirSync(agent, { recursive: true });
@@ -374,3 +445,4 @@ fs.writeFile = async function (path, ...args) {
 if (process.argv[2] === "--select") await select(resolve(process.argv[3]));
 if (process.argv[2] === "--install-generation-a") installGenerationA(resolve(process.argv[3]), process.argv[4], process.argv.slice(5), process.env);
 if (process.argv[2] === "--generation-test") await run(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
+if (process.argv[2] === "--embedded-test") await runEmbedded(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
