@@ -76,7 +76,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   }
   let work: WorkQueryExecutor;
   try { work = new WorkQueryExecutor(root, instance, { logWatchdog: log, budgetBuffer: lease.budget.buffer,
-    modelOptions: shared && { supervisorDirectory: shared.supervisorDirectory, baseDir: join(root, "subagents"), durableDir: join(root, "durable") } }); }
+    modelOptions: shared && { coordinatorPath: shared.database, supervisorDirectory: shared.supervisorDirectory, baseDir: join(root, "subagents"), durableDir: join(root, "durable") } }); }
   catch (error) { lease.release(); throw error; }
   let background: ReturnType<typeof createBackgroundTools> | undefined;
   let cancellation: RuntimeCancellation | undefined;

@@ -3,12 +3,13 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { closeSync, constants, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { openStore } from "../index.ts";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { openStore, SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } from "../index.ts";
 
 const base = "675852f9e740db1d3e0fa2dbd91b401baa27461a";
 const repo = realpathSync(fileURLToPath(new URL("../../../", import.meta.url)));
@@ -39,6 +40,77 @@ function snapshot(path: string, agent: string, registry: string) {
         };
     } finally { db.close(); }
 }
+
+test("the exported shared Background boundary isolates fresh requests in both pinned coordinator startup orders", {
+    timeout: 15_000, skip: process.platform !== "darwin" && process.platform !== "linux",
+}, async t => {
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "shared-background-boundary-")));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    const prior = join(scratch, "prior");
+    mkdirSync(prior, { mode: 0o700 });
+    execFileSync("tar", ["-xf", "-", "-C", prior], { timeout: 10_000, input: git("archive", base, "packages/operation-coordinator", "package.json") });
+    const { openStore: pinned } = await import(pathToFileURL(join(prior, "packages/operation-coordinator/src/store.ts")).href) as typeof import("../index.ts");
+    const filesAndBytes = (root: string) => readdirSync(root, { recursive: true, withFileTypes: true }).map(entry => {
+        const path = join(entry.parentPath, entry.name);
+        return [path.slice(root.length + 1), entry.isDirectory() ? "directory" : digest(readFileSync(path))];
+    }).sort(([left], [right]) => left.localeCompare(right));
+    const evidence = [];
+    for (const order of ["shared-first", "legacy-first"]) {
+        const agent = join(scratch, order);
+        mkdirSync(agent, { mode: 0o700 });
+        const normal = join(agent, "operation-coordinator.sqlite");
+        const isolated = join(agent, SHARED_BACKGROUND_DIRECTORY);
+        const path = join(isolated, SHARED_BACKGROUND_DATABASE);
+        const observations: Record<string, unknown> = { order, before: filesAndBytes(agent) };
+        let legacy: ReturnType<typeof pinned> | undefined;
+        let shared: ReturnType<typeof openStore> | undefined;
+        try {
+            if (order === "legacy-first") {
+                legacy = pinned({ path: normal });
+                legacy.backgroundRequests().accept("fixture", "legacy", "legacy-digest");
+            }
+            const before = filesAndBytes(agent);
+            assert.throws(() => openStore({ path: normal, sharedBackground: true }), /reserved database/);
+            assert.deepEqual(filesAndBytes(agent), before);
+            observations.refusalBefore = before;
+            observations.refusalAfter = filesAndBytes(agent);
+            assert.throws(() => openStore({ path, sharedBackground: true }), /private POSIX namespace/);
+            assert.deepEqual(filesAndBytes(agent), before);
+            mkdirSync(isolated, { mode: 0o700 });
+            const emptyNamespace = filesAndBytes(agent);
+            assert.throws(() => openStore({ path: join(isolated, "operation-coordinator.sqlite"), sharedBackground: true }), /reserved database/);
+            assert.deepEqual(filesAndBytes(agent), emptyNamespace);
+            shared = openStore({ path, sharedBackground: true });
+            legacy ??= pinned({ path: normal });
+            const legacyJournal = legacy.backgroundRequests();
+            const legacyBefore = filesAndBytes(agent).filter(([file]) => file.startsWith("operation-coordinator.sqlite"));
+            const request = shared.backgroundRequests().accept("fixture", "key", "digest",
+                { instance: "fixture", pid: process.pid, start: "fixture" }, { capacity: 1 });
+            assert.equal(request.record.sharedExecution, true);
+            assert.deepEqual(filesAndBytes(agent).filter(([file]) => file.startsWith("operation-coordinator.sqlite")), legacyBefore);
+            assert.equal(legacyJournal.read("fixture", "key"), undefined);
+            assert.equal(shared.backgroundRequests().read("fixture", "legacy"), undefined);
+            observations.isolatedAfter = filesAndBytes(agent);
+            observations.visibleToAlreadyOpenPinnedHandle = false;
+        } finally { shared?.close(); legacy?.close(); }
+        evidence.push(observations);
+    }
+    const previousAgent = join(scratch, "pilot");
+    const previousRoot = join(previousAgent, SHARED_BACKGROUND_DIRECTORY);
+    mkdirSync(previousRoot, { mode: 0o700, recursive: true });
+    const previousDb = pinned({ path: join(previousRoot, "operation-coordinator.sqlite") });
+    previousDb.backgroundRequests().accept("fixture", "previous", "previous-digest");
+    previousDb.close();
+    const pilotBefore = filesAndBytes(previousAgent);
+    assert.throws(() => openStore({ path: join(previousRoot, SHARED_BACKGROUND_DATABASE), sharedBackground: true }), /reserved database/);
+    const pilotAfter = filesAndBytes(previousAgent);
+    assert.deepEqual(pilotAfter, pilotBefore);
+    const evidenceDir = process.env.PI_MANAGED_RESTART_EVIDENCE;
+    if (evidenceDir) {
+        mkdirSync(evidenceDir, { recursive: true });
+        writeFileSync(join(evidenceDir, "shared-background-boundary.json"), JSON.stringify({ base, orders: evidence, pilot: { before: pilotBefore, after: pilotAfter } }, null, 2));
+    }
+});
 
 test("pinned production daemon refuses unsafe restart before changing authority or task files", {
     timeout: 75_000, skip: process.platform === "win32",

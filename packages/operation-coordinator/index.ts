@@ -45,6 +45,7 @@
  */
 export { SCHEMA_VERSION, TERMINAL_WAIT_PHASES } from "./src/types.ts";
 export { COORDINATION_PROTOCOL, OPERATION_RECORD_VERSION, OPERATION_REVISIONS } from "./src/compatibility.ts";
+export { SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } from "./src/private-state.ts";
 export type { CoordinationAdmission, CoordinationRequirements, CoordinationStatus } from "./src/compatibility.ts";
 export type { TaskCancellationIntent, TaskCancellationRequest } from "./src/task-cancellation.ts";
 export { cancellationCredential } from "./src/task-cancellation.ts";

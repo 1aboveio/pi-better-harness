@@ -22,7 +22,7 @@ import { describeOwnerDiff, normalizeOwner, requireCounter, requireId, requirePa
 import { ensureSchema } from "./schema.mjs";
 import { randomUUID } from "node:crypto";
 import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, contractCoordination, installCoordination, installManagedLaunchAuthority, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination } from "./compatibility.mjs";
-import { prepareEnrolledPath } from "./private-state.mjs";
+import { prepareEnrolledPath, prepareSharedBackgroundPath } from "./private-state.mjs";
 import { SupervisorEvents } from "./supervisor-events.mjs";
 import { ensureAssignmentChanges } from "./assignment-changes.mjs";
 import { columnNumber, createContext, getRow, openDatabase, run } from "./sqlite.mjs";
@@ -47,6 +47,8 @@ export function openStore(options) {
     const enrolled = options.coordination?.enrolled;
     if (enrolled && options.sharedBackground)
         throw new StoreError("coordination-compatibility", "Shared Background uses its own isolated layout.");
+    if (options.sharedBackground)
+        prepareSharedBackgroundPath(path);
     let consumerId;
     if (enrolled) {
         if (enrolled.role !== "owner" && enrolled.role !== "worker")

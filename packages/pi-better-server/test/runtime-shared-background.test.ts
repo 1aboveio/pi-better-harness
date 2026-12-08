@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { executionOwnerAbsent } from "../src/runtime/shared-background.ts";
-import { openStore } from "../../operation-coordinator/src/store.ts";
+import { openStore, SHARED_BACKGROUND_DATABASE } from "../../operation-coordinator/index.ts";
 // @ts-expect-error Generated admission identity implementation.
 import { readAdmissionStartToken, readProcessStartTokenFresh } from "../src/runtime/domain/background-service/process-identity.domain.mjs";
 
@@ -85,7 +85,7 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
         assert.equal(read(pathFor("first", "fault")), fault);
       }
       assert.equal(await processes[0]!.exited, "SIGKILL");
-      const database = new DatabaseSync(join(hosts[0].root, "operation-coordinator.sqlite"), { readOnly: true });
+      const database = new DatabaseSync(join(hosts[0].root, SHARED_BACKGROUND_DATABASE), { readOnly: true });
       try {
         const requestQuery = database.prepare("SELECT value FROM coordinator_state WHERE key GLOB 'background-request-v1:*'");
         const operationQuery = database.prepare("SELECT operation_id, terminal_revision, terminal_outcome FROM operations");
@@ -142,7 +142,7 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
     const expected = admissions.find(({ result }) => result.details?.operationId)?.result;
     assert.ok(expected, JSON.stringify(admissions));
     const { id, operationId } = expected.details;
-    const database = new DatabaseSync(join(hosts[0].root, "operation-coordinator.sqlite"), { readOnly: true });
+    const database = new DatabaseSync(join(hosts[0].root, SHARED_BACKGROUND_DATABASE), { readOnly: true });
     try {
       const [request] = database.prepare("SELECT value FROM coordinator_state WHERE key GLOB 'background-request-v1:*'").all().map(row => JSON.parse(String(row.value)));
       assert.equal(database.prepare("SELECT count(*) AS count FROM operations").get()?.count, 1);
@@ -181,7 +181,7 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
       assert.equal(notifications.filter(item => item.ack?.receipted === true).length, 1);
       assert.ok(notifications.every(item => item.foreign.deliveries.length === 0 && item.repeated.deliveries.length === 0));
       await until("both Supervisor recipient attachments", () => participants.every(name => existsSync(pathFor(name, "recipient"))));
-      const store = openStore({ path: join(hosts[0].root, "operation-coordinator.sqlite"), sharedBackground: true });
+      const store = openStore({ path: join(hosts[0].root, SHARED_BACKGROUND_DATABASE), sharedBackground: true });
       try {
         const reviews = store.supervisorReviews();
         const current = { outcomeRevision: "fixture-outcome", evidenceRevision: "fixture-evidence" };

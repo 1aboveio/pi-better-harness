@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { existsSync, watch, type FSWatcher } from "node:fs";
 import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
@@ -65,8 +65,9 @@ export class RuntimeResultSupervision {
     this.sharedJournal = shared && this.store.backgroundRequests();
     this.budget = lease.budget;
     this.releaseStore = lease.release;
+    const database = basename(this.store.path);
     this.watcher = watch(root, (_event, file) => {
-      if (!file || String(file).startsWith("operation-coordinator.sqlite")) this.schedule();
+      if (!file || String(file).startsWith(database)) this.schedule();
     });
     this.watcher.on("error", () => { this.watcher?.close(); this.watcher = undefined; });
     this.reconcile();

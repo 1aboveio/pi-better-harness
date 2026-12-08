@@ -196,10 +196,12 @@ export class BackgroundObservation {
     if (grant.launchToken !== op.launch_token || typeof grant.directory !== "string") throw new Error("Captured runner execution identity differs");
     return grant.directory;
   }
-  constructor(root: string, directory = join(tmpdir(), process.env.VITEST_POOL_ID ? `pi-better-background-tasks-vitest-${process.env.VITEST_POOL_ID}` : "pi-better-background-tasks", "supervisor"), indexDb?: any, changed = () => {}, readConnection?: (refresh?: boolean) => any, options: { defer?: boolean } = {}) {
+  private readonly coordinatorPath: string;
+  constructor(root: string, directory = join(tmpdir(), process.env.VITEST_POOL_ID ? `pi-better-background-tasks-vitest-${process.env.VITEST_POOL_ID}` : "pi-better-background-tasks", "supervisor"), indexDb?: any, changed = () => {}, readConnection?: (refresh?: boolean) => any, options: { defer?: boolean; coordinatorPath?: string } = {}) {
     this.readConnection = readConnection;
     this.changed = changed;
     this.root = root; this.directory = directory;
+    this.coordinatorPath = options.coordinatorPath ?? join(root, "operation-coordinator.sqlite");
     this.indexDb = indexDb;
     mkdirSync(join(root, "runtime-read-repair"), { recursive: true });
     // Create the owner's in-memory history tables once, never per acquisition attempt.
@@ -250,7 +252,7 @@ export class BackgroundObservation {
       dirtyOperations: new Set(this.dirtyOperations), changedOperations: new Map(this.changedOperations) };
     try {
       const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
-      const path = join(this.root, "operation-coordinator.sqlite");
+      const path = this.coordinatorPath;
       let identity;
       try { const info = statSync(path, { bigint: true }); identity = `${info.dev}:${info.ino}`; }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }

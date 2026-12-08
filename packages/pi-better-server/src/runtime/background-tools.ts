@@ -173,7 +173,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                             const origin = registry.readMeta(id)?.callbackOrigin;
                             return lease.budget.scheduleSource(`legacy-${kind}`, id, work, JSON.stringify([origin?.cwd ?? root, origin?.sessionId ?? null]), dueAt);
                         });
-                    service = createObservedWaitHost(pi, { sharedStore: lease.store, storePath: join(root, 'operation-coordinator.sqlite'), serverOwnedResults: true, pollMs: 0,
+                    service = createObservedWaitHost(pi, { sharedStore: lease.store, storePath: lease.store.path, serverOwnedResults: true, pollMs: 0,
                         supervisorDirectory: shared?.supervisorDirectory,
                         enterControl: () => lease.budget.enter('control'),
                         notifyParent: shared ? undefined : notifyParent, assertAdmission, openCancellationClient,

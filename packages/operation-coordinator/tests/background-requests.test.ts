@@ -1,15 +1,24 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { openStore } from '../src/store.ts';
+import { mkdirSync, realpathSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { openStore, SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } from '../index.ts';
 import { BACKGROUND_PENDING_QUERY } from '../src/background-requests.ts';
 import { test,afterEach } from 'node:test';
 import { cleanupHarnesses,createHarness } from './support.ts';
 afterEach(cleanupHarnesses);
 
-test('shared reservations are atomic across handles and an ambiguous writer retains its slot', t => {
+const posixOnly = { skip: process.platform !== 'darwin' && process.platform !== 'linux' };
+function makeSharedDirectory(path: string) {
+  const root = join(realpathSync(dirname(path)), SHARED_BACKGROUND_DIRECTORY);
+  mkdirSync(root, { mode: 0o700 });
+  return root;
+}
+
+test('shared reservations are atomic across handles and an ambiguous writer retains its slot', posixOnly, t => {
   const h = createHarness();
-  const path = `${h.path}.shared`;
+  const path = join(makeSharedDirectory(h.path), SHARED_BACKGROUND_DATABASE);
   const first = openStore({ path, sharedBackground: true, busyTimeoutMs: 25 });
   const peer = openStore({ path, sharedBackground: true, busyTimeoutMs: 25 });
   const lock = new DatabaseSync(path);
@@ -42,14 +51,14 @@ test('shared reservations are atomic across handles and an ambiguous writer reta
   assert.equal(receiver.accept('b', 'request', 'digest', other, budget).prior, false);
 });
 
-test('shared Background refuses a coordinator with legacy history before any mutation', () => {
+test('shared Background refuses a coordinator with legacy history before any mutation', posixOnly, () => {
   const h = createHarness();
   const journal = h.store.backgroundRequests();
   journal.accept('legacy', 'request', 'digest');
   const before = journal.read('legacy', 'request');
-  assert.throws(() => openStore({ path: h.path, sharedBackground: true }), /requires a fresh isolated namespace/);
+  assert.throws(() => openStore({ path: h.path, sharedBackground: true }), /reserved database/);
   assert.deepEqual(journal.read('legacy', 'request'), before);
-  const shared = openStore({ path: `${h.path}.isolated`, sharedBackground: true });
+  const shared = openStore({ path: join(makeSharedDirectory(h.path), SHARED_BACKGROUND_DATABASE), sharedBackground: true });
   try {
     assert.throws(() => openStore({ path: shared.path }), /requires a fresh isolated namespace/);
     assert.equal(shared.backgroundRequests().read('legacy', 'request'), undefined);

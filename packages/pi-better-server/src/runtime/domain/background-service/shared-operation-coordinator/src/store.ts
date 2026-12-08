@@ -30,7 +30,7 @@ import {
 import { ensureSchema } from "./schema.ts";
 import { randomUUID } from "node:crypto";
 import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, contractCoordination, installCoordination, installManagedLaunchAuthority, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination, type CoordinationStatus } from "./compatibility.ts";
-import { prepareEnrolledPath } from "./private-state.ts";
+import { prepareEnrolledPath, prepareSharedBackgroundPath } from "./private-state.ts";
 import { SupervisorEvents } from "./supervisor-events.ts";
 import { ensureAssignmentChanges } from "./assignment-changes.ts";
 import { columnNumber, createContext, getRow, openDatabase, run, type DatabaseLike, type StoreContext } from "./sqlite.ts";
@@ -366,6 +366,7 @@ export function openStore(options: StoreOptions): Store {
     const protocol = requestedProtocol(options.coordination?.requires);
     const enrolled = options.coordination?.enrolled;
     if (enrolled && options.sharedBackground) throw new StoreError("coordination-compatibility", "Shared Background uses its own isolated layout.");
+    if (options.sharedBackground) prepareSharedBackgroundPath(path);
     let consumerId: string | undefined;
     if (enrolled) {
         if (enrolled.role !== "owner" && enrolled.role !== "worker") throw new StoreError("validation", "Unknown coordination consumer role.");
