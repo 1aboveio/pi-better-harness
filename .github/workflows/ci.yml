@@ -960,10 +960,21 @@ jobs:
           packages/pi-better-subagents/tests/continuation.test.mjs
       - name: Prove completed-subagent continuation in a real SDK worker
         if: matrix.suite == 'continuation'
-        run: >-
-          node --import tsx --import ./scripts/isolate-registry.mjs --test
-          --test-skip-pattern='sandbox tool loading and use permissions'
-          packages/pi-better-subagents/tests/continuation.test.mjs
+        run: |
+          # Each process creates its own runtime, registry, and workspace.
+          test_file=packages/pi-better-subagents/tests/continuation.test.mjs
+          saved_recipes='^continuation across sessions and saved recipes( |$)'
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            --test-skip-pattern="sandbox tool loading and use permissions|$saved_recipes" \
+            "$test_file" &
+          first=$!
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            --test-name-pattern="$saved_recipes" "$test_file" &
+          second=$!
+          status=0
+          wait "$first" || status=$?
+          wait "$second" || status=$?
+          exit "$status"
       - name: Select pinned Node for managed launch tests
         id: launch-node
         if: ${{ !cancelled() && startsWith(matrix.suite, 'launch-') && steps.host-node24.outcome == 'success' && (success() || matrix.suite == 'launch-2') }}
