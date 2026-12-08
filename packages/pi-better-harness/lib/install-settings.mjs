@@ -13,6 +13,7 @@ const PLAN_PACKAGE = "pi-better-plan";
 // bundled manifest is installed separately, so loading it here would duplicate
 // those extensions (Goal, Sandbox, Subagents, ...).
 export const harnessExtensionFilters = [
+  "extensions/harness-server/index.ts",
   "extensions/task-context/index.ts",
   "extensions/settings/index.ts",
   "extensions/harness-instructions/index.ts",

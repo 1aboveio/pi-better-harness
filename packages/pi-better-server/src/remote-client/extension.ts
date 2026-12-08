@@ -267,10 +267,15 @@ export async function connectHost(options: RemoteOptions, local: LocalFrontend):
       if (selectedChoice.action === "create") sessionId = (await connection.call({ type: "create_session", cwd })).sessionId as string;
       await connection.call({ type: "open_session", sessionId });
       return RemoteClientSession.connect(connection, sessionId, {
-        reconnectAfterUpgrade: (notice, signal) => openUpgradeTransport(isLocalHost(options.host)
+        reconnectAfterUpgrade: (notice, signal, previousInstanceId) => openUpgradeTransport(isLocalHost(options.host)
           ? { agent: "pi", managedRuntime: true, ...(remoteDir ? { remoteDir } : {}) }
           : { host: options.host, agent: "pi", controlPathRoot, managedRuntime: true, ...(remoteDir ? { remoteDir } : {}) },
-        local.dependencies, signal, notice.buildId),
+        local.dependencies, signal, notice.buildId, previousInstanceId),
+        onUpgradeStatus: (phase, notice) => {
+          if (notice.kind !== "restart") return;
+          if (phase === "restarting") ui.notify(`Harness server on ${options.host} is restarting. This session will reconnect.`, "info");
+          if (phase === "ready") ui.notify(`Reconnected to the Harness server on ${options.host}.`, "info");
+        },
         onReconnected: replacement => {
           connection = replacement;
           void closeInitialTransport().catch(error => ui.notify(`Remote tunnel cleanup: ${String(error)}`, "warning"));

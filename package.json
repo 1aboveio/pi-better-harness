@@ -21,6 +21,7 @@
       "./packages/pi-better-ssh/src/index.ts",
       "./packages/pi-better-server/src/detach/extension.ts",
       "./packages/pi-better-server/src/remote-client/extension.ts",
+      "./packages/pi-better-harness/extensions/harness-server/index.ts",
       "./packages/pi-better-goal/src/index.ts",
       "./packages/pi-better-harness/extensions/task-context/index.ts",
       "./packages/pi-better-harness/extensions/project-context/index.ts",

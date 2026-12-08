@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { connectRuntimeSocket as connect } from "./windows-native.ts";
-import { claimDaemonOwner, inspectDaemonOwner, ownerIdentityVerified, sameOwner, type DaemonOwnerIdentity } from "../daemon-owner.ts";
+import { claimDaemonOwner, inspectDaemonOwner, ownerIdentityVerified, ownerIsAlive, sameOwner, type DaemonOwnerIdentity } from "../daemon-owner.ts";
 import { managedNodeLaunch } from "./node-options.ts";
 import { socketPathFor } from "./socket.ts";
 
@@ -77,6 +77,7 @@ export async function runGuardian(serverDir: string, rebind?: DaemonOwnerIdentit
   const release = claimDaemonOwner(serverDir, "guardian-owner");
   const budgetPath = join(serverDir, "guardian-restarts.json");
   try {
+    let restarting = false;
     let failures: number[] = [];
     try {
       const record = JSON.parse(readFileSync(budgetPath, "utf8"));
@@ -130,9 +131,14 @@ export async function runGuardian(serverDir: string, rebind?: DaemonOwnerIdentit
       }
       let checkpoint;
       try { checkpoint = JSON.parse(readFileSync(join(serverDir, "clean-stop.json"), "utf8")); } catch { /* Missing proof is a crash. */ }
-      if (checkpoint?.token === rebind.token && checkpoint?.pid === rebind.pid) return;
-      fault(rebind);
-      await delay(1000 * 2 ** Math.min(2, Math.max(0, failures.length - 1)));
+      if (checkpoint?.token === rebind.token && checkpoint?.pid === rebind.pid) {
+        if (checkpoint.reason !== "clean-stop" || typeof checkpoint.restartOperationId !== "string") return;
+        while (ownerIsAlive(rebind)) await delay(100);
+        restarting = true;
+      } else {
+        fault(rebind);
+        await delay(1000 * 2 ** Math.min(2, Math.max(0, failures.length - 1)));
+      }
     }
     const previous = inspectDaemonOwner(serverDir);
     if (previous.status === "dead") {
@@ -156,6 +162,11 @@ export async function runGuardian(serverDir: string, rebind?: DaemonOwnerIdentit
       let child: ReturnType<typeof spawn>;
       try {
         const { env, execArgv } = managedNodeLaunch(process.env, process.execArgv);
+        if (restarting) {
+          delete env.PI_SERVER_ACTIVATION_ID;
+          delete env.PI_SERVER_ROLLBACK_OPERATION_ID;
+          delete env.PI_SERVER_ROLLBACK_PERMIT;
+        }
         child = spawn(process.execPath, [...execArgv, fileURLToPath(new URL("../cli.ts", import.meta.url)), "--agent", "pi"], {
           windowsHide: true, env: { ...env, PI_SERVER_GUARDED_CHILD: "1", PI_SERVER_GUARDIAN_REBIND: "" }, stdio: ["ignore", output, output, "ipc"],
         });
@@ -176,7 +187,11 @@ export async function runGuardian(serverDir: string, rebind?: DaemonOwnerIdentit
       } finally { process.off("SIGTERM", stop); process.off("SIGINT", stop); }
       let checkpoint;
       try { checkpoint = JSON.parse(readFileSync(join(serverDir, "clean-stop.json"), "utf8")); } catch { /* Missing proof is a crash. */ }
-      if (cleanToken && checkpoint?.token === cleanToken && checkpoint?.pid === child.pid && checkpoint?.reason === "clean-stop") return;
+      if (cleanToken && checkpoint?.token === cleanToken && checkpoint?.pid === child.pid && checkpoint?.reason === "clean-stop") {
+        if (stopping || typeof checkpoint.restartOperationId !== "string") return;
+        restarting = true;
+        continue;
+      }
       if (stopping) {
         if (!ready) throw new Error("runtime-unavailable: startup stopped before readiness; no successful start was established");
         return;
