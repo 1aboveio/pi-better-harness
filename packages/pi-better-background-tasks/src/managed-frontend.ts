@@ -365,7 +365,9 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
                             if (!routing) return result;
                             const owner = result.details?.backgroundOwnership?.owner;
                             const embedded = embeddedSelected();
-                            return { ...result, details: { ...result.details, executionMode: embedded ? 'embedded' : 'managed', ...(owner && { owner }), ...(spawning && { runtimeMode }),
+                            const content = embedded && spawning && result.details?.id ? result.content.map((item: { type: string; text?: string }) => item.type === 'text' && item.text ?
+                                { ...item, text: item.text.replace('Register wait_for_operations when no independent work remains.', 'Keep Pi open for completion delivery.') } : item) : result.content;
+                            return { ...result, content, details: { ...result.details, executionMode: embedded ? 'embedded' : 'managed', ...(owner && { owner }), ...(spawning && { runtimeMode }),
                                 ...(result.details?.status !== 'outcome_unknown' && { capabilities: { callbacks: true, durableWaits: !embedded, assignmentContinuation: !embedded } }) } };
                         };
                         const result = spawning ? await observeNavigatorLaunch(context, 'background-tasks', id, params?.name || 'Background task launch', launch) : await launch();

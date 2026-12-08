@@ -97,7 +97,8 @@ export interface RuntimeModeStatusRequest {
 
 export interface RuntimeProfileStatus {
   managed: "pending" | "not-requested" | "available" | "unavailable";
-  embedded?: { generation?: string; pid?: number; instanceId?: string; coordination: "shared" | "unavailable"; refusal?: RuntimeFailure };
+  embedded?: { generation?: string; pid?: number; instanceId?: string; coordination: "shared" | "unavailable"; refusal?: RuntimeFailure;
+    contract?: { protocol: number; minimumProtocol: number; storageSchema: number; operationRecordVersion: number; capabilities: readonly string[] } };
   failure?: RuntimeFailure;
   enabled: readonly string[];
   unavailable: readonly string[];

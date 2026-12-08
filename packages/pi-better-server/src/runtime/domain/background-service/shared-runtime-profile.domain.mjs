@@ -155,7 +155,8 @@ class StartupProfile {
     capabilityStatus() {
         const { managed, backends } = this.current;
         const capabilities = [
-            ["Supervisor", managed.status === "available" || backends.backgroundTasks === "embedded"],
+            ["Supervisor", managed.status === "available"],
+            ["Supervisor recipient", managed.status === "available" || backends.backgroundTasks === "embedded"],
             ["Subagent launches", !!backends.subagents],
             ["Workflow assignments and worker continuation", backends.subagents === "managed"],
             ["Background Tasks launches", !!backends.backgroundTasks],
@@ -164,7 +165,8 @@ class StartupProfile {
         return { managed: managed.status, ...(managed.status === "unavailable" && { failure: managed.failure }),
             ...(this.embeddedFactory && { embedded: { generation: this.embeddedFactory.generation,
                     pid: this.embeddedHost?.pid, instanceId: this.embeddedHost?.instanceId,
-                    coordination: this.embeddedHost ? "shared" : "unavailable", refusal: this.embeddedFailure } }),
+                    coordination: this.embeddedHost ? "shared" : "unavailable", refusal: this.embeddedFailure,
+                    contract: this.embeddedHost?.coordinationStatus?.() } }),
             enabled: capabilities.filter(([, enabled]) => enabled).map(([name]) => name),
             unavailable: capabilities.filter(([, enabled]) => !enabled).map(([name]) => name) };
     }

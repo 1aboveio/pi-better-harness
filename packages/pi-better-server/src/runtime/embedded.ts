@@ -15,7 +15,8 @@ import { runtimeTemporaryNames } from "./root.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
 import { openSharedBackground, type SharedBackground, type SharedBackgroundStage } from "./shared-background.ts";
 import { CatalogAdmission } from "./catalog-admission.ts";
-import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview } from "./supervisor-recipient.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview, type SupervisorWake } from "./supervisor-recipient.ts";
+import { supervisorEventRuntime } from "./supervisor-events.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -86,6 +87,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   let stopping: Promise<void> | undefined;
   const requests = new Set<Promise<unknown>>();
   let catalogAdmission: CatalogAdmission | undefined, recipient: SupervisorRecipientRuntime | undefined;
+  let supervisorEvents: ReturnType<typeof supervisorEventRuntime> | undefined;
   const resultPort = { status() {
     supervision ??= new RuntimeResultSupervision(root, instance, undefined, shared);
     supervision.reconcile();
@@ -98,11 +100,12 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   ports.set(root, resultPort);
   const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1") : capabilities;
   const clients = new Set<ReturnType<typeof createLocalWorkClient>>();
-  const connect = () => {
+  const coordination = shared && lease.store.coordinationStatus();
+  const connect = (onSupervisorWake?: (event: SupervisorWake) => void) => {
     if (stopping) throw new Error("Embedded runtime is stopping");
     const attachment = {};
     const client = createLocalWorkClient(work, root, {
-      capabilities: currentSupervisorReview ? localCapabilities.concat("runtime-supervisor-review-recipient-v1") : localCapabilities,
+      capabilities: shared ? localCapabilities.concat("runtime-supervisor-review-recipient-v1") : localCapabilities,
       close() {
         clients.delete(client);
         recipient?.close(attachment);
@@ -116,14 +119,14 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
       if (type === "runtime_background_tool") {
         background ??= createBackgroundTools(root, instance, () => Boolean(stopping), scope => work.snapshot(scope),
           undefined, undefined, undefined, undefined,
-          connect, shared, generationLease);
+          () => connect(), shared, generationLease);
         return (await background).handle(command);
       }
       if (type === "runtime_result_supervision") {
         if (Object.keys(command).some(key => key !== "id" && key !== "type")) throw new Error("Unsupported supervision field");
         return resultPort.status();
       }
-      if (shared && currentSupervisorReview && (type === "runtime_bind_catalog_host" || type === SUPERVISOR_RECIPIENT_COMMAND)) {
+      if (shared && (type === "runtime_bind_catalog_host" || type === SUPERVISOR_RECIPIENT_COMMAND)) {
         shared.verify();
         const release = lease.budget.enter("control");
         if (!release) throw new Error("runtime-overloaded: control source capacity");
@@ -134,10 +137,14 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
             catalogAdmission.bind(command.authority, attachment);
             return { bound: true };
           }
-          if (command.events === true) throw new Error("Shared Embedded recipients use explicit polling");
+          if (command.events === true && !onSupervisorWake) throw new Error("Embedded recipient has no native event handler");
           const reviews = lease.store.supervisorReviews();
-          recipient ??= new SupervisorRecipientRuntime(root, catalogAdmission, () => reviews, currentSupervisorReview, undefined, shared.agentDir);
-          return await recipient.handle(attachment, command, () => {});
+          if (!recipient) {
+            recipient = new SupervisorRecipientRuntime(root, catalogAdmission, () => reviews, currentSupervisorReview ?? (review =>
+              review.scenario === "stall-diagnosis" ? supervisorEvents?.current(review) : undefined), undefined, shared.agentDir);
+            supervisorEvents = supervisorEventRuntime(shared.agentDir, lease.store.supervisorEvents(), recipient, id => reviews.getById(id), () => !stopping);
+          }
+          return await recipient.handle(attachment, command, onSupervisorWake ?? (() => {}));
         } finally { release(); }
       }
       if (cancellationCommands.has(type)) {
@@ -159,7 +166,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     return client;
   };
   const client = connect();
-  return { client, connect, root, instanceId: instance, pid: process.pid, threadId, mutationMetrics: () => mutationStoreMetrics(root), stop() {
+  return { client, connect, root, instanceId: instance, pid: process.pid, threadId,
+    coordinationStatus: () => coordination, mutationMetrics: () => mutationStoreMetrics(root), stop() {
     return stopping ??= Promise.resolve().then(async () => {
       for (const current of clients) current.close();
       await Promise.allSettled(requests);

@@ -2,7 +2,9 @@
 
 Pi chooses the execution backend for each loaded task component once per process and canonical agent directory. The component override takes precedence over the global setting, then Auto. An old explicit Auto remains an override. Start a new Pi process after saving settings or repairing the runtime. `/reload`, a new session and switching sessions keep the startup decision.
 
-When a loaded component requests Managed or Auto, Pi gives one shared startup attempt up to 60 seconds. Pending startup leaves ordinary Pi input, Goal/Todo and other local features available. A task request during that time waits for the decision and can cancel its own wait. If a second loader adds a task component after startup begins, that component reports that a new Pi process is required.
+On a qualified POSIX Pi npm installation, Auto Background Tasks retain the installed package generation and start a process-local Embedded host. The host coordinates local process launches and cancellation with compatible peers. Auto Subagents use their independently verified Direct path when Embedded is selected, since Embedded supplies no shared Subagent authority. The other packages and platforms use the existing daemon startup path.
+
+When a loaded component requests Managed, or Auto takes the daemon startup path, Pi gives that path one shared startup attempt up to 60 seconds. Pending startup leaves ordinary Pi input, Goal/Todo and other local features available. A task request during that time waits for the decision and can cancel its own wait. If a second loader adds a task component after startup begins, that component reports that a new Pi process is required.
 
 A successful attempt retains the verified Server instance with one connection for the process lifetime. A lost connection can reconnect to that same instance within a bounded deadline. Task-ID log and stop requests use the same owner fence as launches. After Server replacement, open a new Pi process to verify the new instance and recover work from its existing receipts and recorded ownership.
 

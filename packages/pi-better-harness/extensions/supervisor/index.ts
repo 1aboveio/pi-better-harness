@@ -37,10 +37,23 @@ function supervisor(pi: ExtensionAPI) {
   pi.on("session_start", (_event, ctx) => {
     active = ctx;
     if (installed) return;
-    void profile.start().then(({ managed }) => {
-      if (installed || active !== ctx || managed.status !== "available") return;
+    void profile.start().then(({ managed, backends }) => {
+      if (installed || active !== ctx) return;
+      const embedded = backends.backgroundTasks === "embedded" ? profile.embedded() : undefined;
+      if (managed.status !== "available" && !embedded) return;
       installed = true;
-      installSupervisor(pi, openSupervisorClient, ctx, managed.owner);
+      if (managed.status === "available") installSupervisor(pi, openSupervisorClient, ctx, managed.owner);
+      else if (embedded) {
+        registerSupervisorRecipient(pi, undefined, {
+          verify(context, id) {
+            const branch = context.sessionManager.getBranch();
+            const current = [...branch].reverse().find(entry => entry.type === "custom" && entry.customType === STALL);
+            const marker = current?.type === "custom" ? current.data as Partial<SupervisorObservation> | null : undefined;
+            return marker?.id === id && scenarioRevision(stall, context.sessionManager.getSessionId()) === marker.settingsRevision &&
+              branch.some(entry => entry.id === marker.branch) && scopeEvidence(branch)?.revision === marker.outcomeRevision;
+          },
+        }, embedded)(ctx);
+      }
     });
   });
 }

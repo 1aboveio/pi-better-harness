@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DaemonClient } from "pi-better-server/src/client.ts";
 import { socketPathFor } from "pi-better-server/src/runtime/socket.ts";
-import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SUPERVISOR_RECIPIENT_PAGE_SIZE, withSupervisorRecipientWriter } from "pi-better-server/src/runtime/supervisor-recipient.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SUPERVISOR_RECIPIENT_PAGE_SIZE, withSupervisorRecipientWriter, type SupervisorWake } from "pi-better-server/src/runtime/supervisor-recipient.ts";
 import type { SupervisorReviewDelivery } from "../../../operation-coordinator/src/supervisor-reviews.ts";
 import type { SupervisorEvent } from "../../../operation-coordinator/src/supervisor-events.ts";
 import { prepareCatalogHostGrant } from "pi-better-subagents/catalog-host-admission.ts";
@@ -13,23 +13,25 @@ import { restoreOutcome } from "../task-context/outcome-state.ts";
 import { scenarioRevision } from "../settings/supervisor.ts";
 import { reconcileSupervisorDelivery } from "./delivery.ts";
 import { scopeEvidence } from "./evidence.ts";
-import { verifyRuntimeOwner, type RuntimeOwner } from "../shared-runtime-profile.ts";
+import { verifyRuntimeOwner, type EmbeddedHost, type RuntimeOwner } from "../shared-runtime-profile.ts";
 
 type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery };
-type Attachment = { client: DaemonClient; agentDir: string; writerId: string };
+type RecipientClient = Pick<DaemonClient, "call" | "close">;
+type Attachment = { client: RecipientClient; agentDir: string; writerId: string };
 const scenario = "delivery-drift";
 
 export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: RuntimeOwner, events?: {
   verify(ctx: ExtensionContext, id: string): boolean;
   settingsChanged?(ctx: ExtensionContext): void;
-  requested(ctx: ExtensionContext, events: SupervisorEvent[]): Promise<void>;
-}) {
+  requested?(ctx: ExtensionContext, events: SupervisorEvent[]): Promise<void>;
+}, embedded?: EmbeddedHost) {
   let ctx: ExtensionContext | undefined;
   let connection: Attachment | undefined;
   let opening: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let stopSettingsWatch: (() => void) | undefined;
   let stopRuntimeWatch: (() => void) | undefined;
+  let stopEmbeddedWatch: (() => void) | undefined;
   let reconnects = 0;
   let scheduled = false;
   let draining = false;
@@ -42,6 +44,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   let readingEvents = false;
   const available = () => {
     const sessionId = ctx?.sessionManager.getSessionId();
+    if (embedded) return !!sessionId && !!events && !!scenarioRevision("stall-diagnosis", sessionId);
     return !!sessionId && !!(scenarioRevision(scenario, sessionId) || scenarioRevision("commitment-followup", sessionId) ||
       events && scenarioRevision("stall-diagnosis", sessionId));
   };
@@ -63,7 +66,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
 
   async function readRequests(active: ExtensionContext, attachment: Attachment) {
     const sessionId = active.sessionManager.getSessionId();
-    if (!events || !scenarioRevision("stall-diagnosis", sessionId)) return;
+    if (!events?.requested || !scenarioRevision("stall-diagnosis", sessionId)) return;
     readingEvents = true;
     eventWake = false;
     const current = () => ctx === active && connection === attachment;
@@ -115,6 +118,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   async function attach(active: ExtensionContext) {
     const file = active.sessionManager.getSessionFile();
     if (opening || retry || !file || !existsSync(file)) return;
+    if (embedded) return attachEmbedded(active, embedded);
     const registrationPath = join(getAgentDir(), "server-registration-v1.json");
     // The registration watcher schedules the first attempt when Managed becomes available.
     if (!existsSync(registrationPath)) return;
@@ -180,7 +184,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         if (ctx !== active) throw new Error("Pi recipient session changed");
         connection = { client: attached, agentDir, writerId: data.writerId };
         for (const finish of waiting) finish(connection);
-        eventWake = !!events;
+        eventWake = !!events?.requested;
         stopRuntimeWatch?.();
         stopRuntimeWatch = undefined;
         full = true;
@@ -191,6 +195,57 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       cleanup();
       reconnect(active);
     } finally { if (opening === controller) opening = undefined; }
+  }
+
+  async function attachEmbedded(active: ExtensionContext, host: EmbeddedHost) {
+    const controller = new AbortController();
+    opening = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(2500)]);
+    let grant: ReturnType<typeof prepareCatalogHostGrant> | undefined;
+    let client: Attachment["client"] | undefined;
+    let local: ReturnType<EmbeddedHost["connect"]> | undefined;
+    const close = () => {
+      local?.close();
+      if (connection?.client === client) connection = undefined;
+      try { if (grant) rmSync(grant.path, { force: true }); } catch { /* Catalog admission also revokes the grant. */ }
+    };
+    signal.addEventListener("abort", close, { once: true });
+    try {
+      const connected = local = host.connect(event => {
+        const wake = event as SupervisorWake;
+        if (!client || ctx !== active || connection?.client !== client) return;
+        if (wake.type === "runtime_supervisor_event_verify" && events) {
+          let fresh = false;
+          try { fresh = events.verify(active, wake.eventId); } catch { /* The scope is unavailable. */ }
+          void connected.request(SUPERVISOR_RECIPIENT_COMMAND, { action: "verify-event", nonce: wake.nonce, fresh }).catch(() => {});
+        }
+      });
+      const { instanceId, capabilities } = await connected.ready;
+      if (instanceId !== host.instanceId || !capabilities?.includes("runtime-supervisor-review-recipient-v1")) throw new Error("Unverified Embedded recipient");
+      signal.throwIfAborted();
+      grant = prepareCatalogHostGrant(host.root, instanceId, active, {}, true);
+      await local.request("runtime_bind_catalog_host", { authority: grant.authority });
+      const data = await local.request(SUPERVISOR_RECIPIENT_COMMAND, { action: "attach", authority: grant.authority, writerFence: true, events: !!events });
+      if (data?.status !== "attached" || typeof data.writerId !== "string") throw new Error("Missing Supervisor recipient writer fence");
+      signal.throwIfAborted();
+      if (ctx !== active) throw new Error("Pi recipient session changed");
+      client = {
+        async call({ type, ...fields }) {
+          if (typeof type !== "string") throw new Error("Missing Embedded recipient command type");
+          return { data: await connected.request(type, fields) } as Awaited<ReturnType<DaemonClient["call"]>>;
+        },
+        close() { close(); reconnect(active); },
+      };
+      connection = { client, agentDir: host.root, writerId: data.writerId };
+      full = true;
+      schedule();
+    } catch {
+      close();
+      reconnect(active);
+    } finally {
+      signal.removeEventListener("abort", close);
+      if (opening === controller) opening = undefined;
+    }
   }
 
   async function drain(active: ExtensionContext, attachment: Attachment) {
@@ -294,8 +349,16 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       if (ctx === active) events?.settingsChanged?.(active);
       runtimeChanged();
     });
-    const stopRegistration = observeNames(getAgentDir(), ["server-registration-v1.json"], runtimeChanged);
+    const stopRegistration = embedded ? undefined : observeNames(getAgentDir(), ["server-registration-v1.json"], runtimeChanged);
     stopSettingsWatch = () => { stopSettings?.(); stopRegistration?.(); };
+    if (embedded) {
+      stopEmbeddedWatch?.();
+      stopEmbeddedWatch = observeNames(embedded.root, ["shared-background.sqlite-wal"], () => {
+        if (!available()) return;
+        full = true;
+        schedule();
+      });
+    }
     boundary();
   };
   pi.on("session_start", (_event, active) => start(active));
@@ -313,6 +376,8 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     stopSettingsWatch = undefined;
     stopRuntimeWatch?.();
     stopRuntimeWatch = undefined;
+    stopEmbeddedWatch?.();
+    stopEmbeddedWatch = undefined;
     full = deferred = false;
     wakes.clear();
     for (const finish of waiting) finish();

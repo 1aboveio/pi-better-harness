@@ -12,7 +12,8 @@ type Decision = Readonly<{ managed: Managed; backends: Readonly<Partial<Record<R
     refusals?: Readonly<Partial<Record<RuntimeComponent, RuntimeFailure>>> }>;
 type Participant = { client: URL; verifyState(): Promise<void> };
 export type EmbeddedHost = {
-    root: string; pid: number; instanceId: string; connect(): EmbeddedConnection; stop(): Promise<void>;
+    root: string; pid: number; instanceId: string; connect(onSupervisorWake?: (event: unknown) => void): EmbeddedConnection; stop(): Promise<void>;
+    coordinationStatus?(): { protocol: number; minimumProtocol: number; storageSchema: number; operationRecordVersion: number; capabilities: readonly string[] };
 };
 export interface EmbeddedConnection {
     ready: Promise<{ instanceId: string; capabilities?: string[]; build?: { contentId?: string } }>;
@@ -161,7 +162,8 @@ class StartupProfile {
     capabilityStatus(): RuntimeProfileStatus {
         const { managed, backends } = this.current;
         const capabilities = [
-            ["Supervisor", managed.status === "available" || backends.backgroundTasks === "embedded"],
+            ["Supervisor", managed.status === "available"],
+            ["Supervisor recipient", managed.status === "available" || backends.backgroundTasks === "embedded"],
             ["Subagent launches", !!backends.subagents],
             ["Workflow assignments and worker continuation", backends.subagents === "managed"],
             ["Background Tasks launches", !!backends.backgroundTasks],
@@ -170,7 +172,8 @@ class StartupProfile {
         return { managed: managed.status, ...(managed.status === "unavailable" && { failure: managed.failure }),
             ...(this.embeddedFactory && { embedded: { generation: this.embeddedFactory.generation,
                 pid: this.embeddedHost?.pid, instanceId: this.embeddedHost?.instanceId,
-                coordination: this.embeddedHost ? "shared" : "unavailable", refusal: this.embeddedFailure } as const }),
+                coordination: this.embeddedHost ? "shared" : "unavailable", refusal: this.embeddedFailure,
+                contract: this.embeddedHost?.coordinationStatus?.() } as const }),
             enabled: capabilities.filter(([, enabled]) => enabled).map(([name]) => name),
             unavailable: capabilities.filter(([, enabled]) => !enabled).map(([name]) => name) };
     }
