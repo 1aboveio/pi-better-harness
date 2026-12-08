@@ -226,11 +226,31 @@ function verifyStartupProfile(directory, entries, modes) {
     });
   }
 }
+function verifyGeneration(directory) {
+  const fixture = "windows-runtime-generation.mjs";
+  copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), join(directory, fixture));
+  execFileSync(process.execPath, [fixture, "--generation-test", join(root, "generation"), npm, ...candidates], {
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
+  });
+}
 try {
   if (directSuite !== "standalone") {
     mkdirSync(install);
     npmRun(install, ["install", ...candidates, ...sdk]);
-    if (!registry && !baseline) verifyDoctor(install);
+    if (directSuite === "harness") {
+      const failures = [];
+      for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration]]) {
+        console.log(JSON.stringify({ check, status: "started" }));
+        try {
+          verify(install);
+          console.log(JSON.stringify({ check, status: "passed" }));
+        } catch (error) {
+          failures.push(error);
+          console.error(JSON.stringify({ check, status: "failed", message: error.message }), error);
+        }
+      }
+      if (failures.length) throw failures[0];
+    } else if (!registry && !baseline) verifyDoctor(install);
   }
   if (directOnly) {
     if (directSuite !== "standalone") {

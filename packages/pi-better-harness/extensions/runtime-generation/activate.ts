@@ -12,10 +12,12 @@ export default async function activate(pi: ExtensionAPI, agent: string, { root, 
   const load = (path: string) => import(pathToFileURL(path).href);
   const [{ default: startSubagents }, { default: startBackground }] = await Promise.all([load(subagents), load(background)]);
   await startSubagents(pi, undefined, leaseFd);
-  await startBackground(pi, { observeDirectTask: taskRecordWriter(agent) });
+  await startBackground(pi, process.platform === "win32" ? undefined : { observeDirectTask: taskRecordWriter(agent) });
   pi.events.on("pi-better-harness:runtime-generation-path-v1", request => {
     if (typeof (request as { reply?: unknown })?.reply === "function") (request as { reply(value: unknown): void }).reply({ background, subagents, root, bytes, reclaimed });
   });
+  // The experimental POSIX task record has a separate filesystem contract.
+  if (process.platform === "win32") return;
   pi.registerTool({
     name: "runtime_task_observe",
     label: "Observe Runtime Task",
