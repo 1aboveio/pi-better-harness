@@ -96,7 +96,7 @@ async function main(): Promise<void> {
   let shutdownBudget: ReturnType<typeof setTimeout> | undefined;
   const daemon = agent === "codex"
     ? await (await import("./codex/daemon.ts")).startCodexDaemon({ ...serverDir, log })
-    : await (await import("./server.ts")).startDaemon({ ...serverDir, log, onDraining: () => {
+    : await (await import("./server.ts")).startDaemon({ ...serverDir, log, guarded: true, onDraining: () => {
       shutdownBudget ??= setTimeout(() => { log("runtime-unavailable: shutdown exceeded 5000ms; writer state remains unverified"); process.exit(1); }, 5000);
       shutdownBudget.unref();
     } });

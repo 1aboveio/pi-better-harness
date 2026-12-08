@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [pi-better-harness@0.73.0] - 2026-12-08
+
+- Restart the local Harness server from the `/harness-server` menu or with `/harness-server restart`. Attached native sessions reconnect when the replacement is ready.
+
+## [pi-better-server@0.16.0] - 2026-12-08
+
+- Support graceful local server restart. Native clients retry announced replacements beyond 30 seconds and verify the new server instance before restoring the session.
+
+## [pi-better-subagents@0.44.4] - 2026-12-08
+
+- Use Server 0.16.0 for managed sessions.
+
+## [pi-better-background-tasks@0.23.4] - 2026-12-08
+
+- Use Server 0.16.0 for managed tasks.
+
 ## [pi-better-harness@0.72.0] - 2026-12-08
 
 ### Added
