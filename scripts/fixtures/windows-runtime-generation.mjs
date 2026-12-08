@@ -227,58 +227,109 @@ async function runEmbedded(root, npm, packs) {
   const env = { ...process.env, PI_CODING_AGENT_DIR: agent, NODE_DISABLE_COMPILE_CACHE: "1" };
   delete env.PI_SUBAGENT_PREFLIGHT;
   delete env.PI_OFFLINE;
-  const original = installGenerationA(agent, npm, packs, env);
-  const stage = join(root, "pack-next");
-  mkdirSync(stage);
-  execFileSync(join(process.env.SystemRoot, "System32", "tar.exe"), ["-xf", original, "--strip-components=1", "-C", stage], { windowsHide: true });
   const name = "pi-better-harness", server = "pi-better-server";
-  const manifestPath = join(stage, "package.json"), oldManifest = json(manifestPath);
-  const manifest = { ...oldManifest, version: "999.0.0-windows-embedded" };
-  writeFileSync(manifestPath, JSON.stringify(manifest));
-  execFileSync(process.execPath, [npm, "pack", "--quiet", "--ignore-scripts", "--pack-destination", root], {
-    cwd: stage, env, windowsHide: true, stdio: "inherit", timeout: 60000,
-  });
-  const tarball = `${name}-${manifest.version}.tgz`;
-  const bytes = readFileSync(join(root, tarball));
-  const hash = algorithm => createHash(algorithm);
-  const integrity = `sha512-${hash("sha512").update(bytes).digest("base64")}`;
-  const lock = json(join(agent, "npm", "package-lock.json")).packages;
-  const serverVersion = lock[`node_modules/${server}`].version;
-  const serverIdentity = hash("sha256").update(readFileSync(join(agent, "npm", "node_modules", server, "src", "version.ts"))).digest("hex");
+  const windows = process.platform === "win32";
+  if (!windows) for (const directory of ["home", "tmp"]) mkdirSync(join(root, directory), { mode: 0o700 });
+  const tar = windows ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+  const nextVersion = "999.0.0-windows-embedded";
+  // npm can satisfy a tarball by integrity from a previous local fixture run.
+  const updateFixture = randomUUID();
+  const artifacts = [];
+  const candidate = {}, next = {}, serverIdentities = {}, integrity = {};
+  function record(file, manifest) {
+    const bytes = readFileSync(file);
+    const digest = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+    integrity[`${manifest.name}@${manifest.version}`] = digest;
+    artifacts.push({ manifest, bytes, digest, path: `/${manifest.name}/-/${basename(file)}` });
+  }
+  const serverIdentity = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+  for (const packageName of [server, name]) {
+    const matches = packs.filter(pack => basename(pack).startsWith(`${packageName}-`) && pack.endsWith(".tgz"));
+    assert.equal(matches.length, 1, `Expected one exact A tarball for ${packageName}`);
+    const stage = join(root, `pack-${packageName}`);
+    mkdirSync(stage);
+    execFileSync(tar, ["-xf", matches[0], "--strip-components=1", "-C", stage], { windowsHide: true });
+    const manifestPath = join(stage, "package.json"), original = json(manifestPath);
+    assert.equal(original.name, packageName);
+    record(matches[0], original);
+    candidate[packageName] = original.version;
+    next[packageName] = nextVersion;
+    const manifest = { ...original, version: nextVersion, dependencies: { ...original.dependencies }, updateFixture };
+    if (packageName === server) {
+      const source = join(stage, "src", "version.ts");
+      serverIdentities[original.version] = serverIdentity(source);
+      const before = readFileSync(source, "utf8");
+      const after = before.replace(JSON.stringify(original.version), JSON.stringify(nextVersion));
+      assert.notEqual(after, before, "Server version source did not match the candidate manifest");
+      writeFileSync(source, after);
+      serverIdentities[nextVersion] = serverIdentity(source);
+    } else {
+      manifest.dependencies[server] = nextVersion;
+      for (const bundled of ["pi-better-background-tasks", "pi-better-subagents"]) {
+        const file = join(stage, "node_modules", bundled, "package.json");
+        const inner = json(file);
+        assert.equal(inner.dependencies[server], candidate[server]);
+        inner.version = nextVersion;
+        manifest.dependencies[bundled] = nextVersion;
+        inner.dependencies[server] = nextVersion;
+        writeFileSync(file, JSON.stringify(inner));
+      }
+    }
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    execFileSync(process.execPath, [npm, "pack", "--quiet", "--ignore-scripts", "--pack-destination", root], {
+      cwd: stage, env: { ...env, npm_config_cache: join(root, "pack-cache") }, windowsHide: true, stdio: "inherit", timeout: 60000,
+    });
+    record(join(root, `${packageName}-${nextVersion}.tgz`), manifest);
+  }
   writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion: piManifest.version,
-    candidate: { [name]: oldManifest.version, [server]: serverVersion }, next: { [name]: manifest.version, [server]: serverVersion },
-    serverIdentities: { [serverVersion]: serverIdentity }, integrity: {
-      [`${name}@${oldManifest.version}`]: lock[`node_modules/${name}`].integrity,
-      [`${name}@${manifest.version}`]: integrity, [`${server}@${serverVersion}`]: lock[`node_modules/${server}`].integrity,
-    } }));
-  writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: [`npm:${name}`], npmCommand: [process.execPath, npm] }));
-  let requestedTarball = false;
+    candidate, next, serverIdentities, integrity }));
+  const npmRoot = join(agent, "npm");
+  mkdirSync(npmRoot, { recursive: true, mode: 0o700 });
+  writeFileSync(join(npmRoot, "package.json"), '{"private":true}');
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: [`npm:${name}`], npmCommand: [process.execPath, npm] }), { mode: 0o600 });
+  const updateMarker = join(root, "latest");
+  const fetched = new Set();
   const registry = createServer((req, res) => {
-    if (req.url === `/${name}`) {
-      const dist = { integrity, tarball: `http://127.0.0.1:${registry.address().port}/${tarball}` };
+    const packageName = req.url.slice(1);
+    const item = artifacts.find(artifact => artifact.path === req.url);
+    if (packageName === name || packageName === server) {
+      const base = `http://127.0.0.1:${registry.address().port}`;
+      const versions = Object.fromEntries(artifacts.filter(({ manifest }) => manifest.name === packageName)
+        .map(({ manifest, digest, path }) => [manifest.version, { ...manifest, dist: { integrity: digest, tarball: base + path } }]));
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ name, "dist-tags": { latest: manifest.version }, versions: { [manifest.version]: { ...manifest, dist } } }));
-    } else if (req.url === `/${tarball}`) {
-      requestedTarball = true;
-      res.end(bytes);
+      res.setHeader("cache-control", "no-store");
+      const latest = existsSync(updateMarker) ? next : candidate;
+      res.end(JSON.stringify({ name: packageName, "dist-tags": { latest: latest[packageName] }, versions }));
+    } else if (item) {
+      fetched.add(item.path);
+      res.end(item.bytes);
     } else {
       res.writeHead(307, { location: `https://registry.npmjs.org${req.url}` }).end();
     }
   });
   await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${registry.address().port}`;
-  const driver = join(process.cwd(), "test", "installed-embedded.acceptance.mjs");
-  const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), driver, pi, root, "windows-embedded"], {
-    cwd: project, env: { ...env, COEXIST_REGISTRY: baseUrl }, stdio: "inherit", windowsHide: true,
-  });
-  const timer = setTimeout(() => child.kill(), 240000);
+  async function runChild(stage, args, directory, childEnv, timeout) {
+    const child = spawn(process.execPath, args, { cwd: directory, env: childEnv, stdio: "inherit", windowsHide: true });
+    const timer = setTimeout(() => child.kill(), timeout);
+    try {
+      const [code, signal] = await once(child, "exit");
+      assert.equal(code, 0, `${stage} exited (${code ?? signal})`);
+    } finally { clearTimeout(timer); }
+  }
   try {
-    const [code, signal] = await once(child, "exit");
-    assert.equal(code, 0, `Installed Embedded driver exited (${code ?? signal})`);
-    assert.ok(requestedTarball, "Pi did not fetch generation B from the fixture registry");
+    const installEnv = { ...env, npm_config_registry: baseUrl };
+    await runChild("Generation A reification", [npm, "install", "--save-exact", `${name}@${candidate[name]}`, ...npmOptions], npmRoot, installEnv, 120000);
+    const driver = join(process.cwd(), "test", "installed-embedded.acceptance.mjs");
+    const launch = windows ? pi : join(process.cwd(), "node_modules", ".bin", "pi");
+    await runChild("Installed Embedded driver", ["--import", import.meta.resolve("tsx"), driver, launch, root, windows ? "windows-embedded" : "ordinary-subagent"],
+      project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false" }, 240000);
+    for (const pkg of [name, server]) {
+      const tarball = `/${pkg}/-/${pkg}-${nextVersion}.tgz`;
+      assert.ok(fetched.has(tarball), `Pi did not fetch ${tarball} during update`);
+    }
     assert.equal(json(join(root, "embedded.json")).stage, "done");
   } finally {
-    clearTimeout(timer);
     const report = join(root, "embedded.json");
     if (existsSync(report)) console.log(readFileSync(report, "utf8"));
     registry.closeAllConnections();

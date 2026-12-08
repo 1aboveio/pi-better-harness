@@ -234,8 +234,12 @@ function verifyGeneration(directory) {
   });
 }
 function verifyEmbedded(directory) {
+  const tests = join(directory, "test");
+  mkdirSync(tests);
+  // The staged TypeScript fixtures import the ESM-only Pi SDK packages.
+  writeFileSync(join(tests, "package.json"), '{"type":"module"}', { flag: "wx" });
   for (const path of ["installed-embedded.acceptance.mjs", "support/subagent-offline-model.ts", "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"]) {
-    const dest = join(directory, "test", path);
+    const dest = join(tests, path);
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(fileURLToPath(new URL(`../packages/pi-better-server/test/${path}`, import.meta.url)), dest);
   }

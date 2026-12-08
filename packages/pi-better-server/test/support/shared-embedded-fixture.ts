@@ -136,8 +136,18 @@ export default function (pi: ExtensionAPI) {
         phase = "terminal-notification";
         await wait("notify");
         const foreign = await request("foreign-poll", "__background_poll", {}, undefined, "unrelated-0");
+        phase = "terminal-notification-claim";
+        write("notification-started", true);
         const delivery = await request("poll", "__background_poll", {});
-        const ack = delivery.deliveries[0] && await request("receipt", "__background_receipt", { token: delivery.deliveries[0].token, delivered: true });
+        phase = "terminal-notification-receipt";
+        let ack;
+        if (delivery.deliveries[0]) {
+          write("notification-claimed", true);
+          await wait("notify-receipt");
+          write("receipt-started", true);
+          ack = await request("receipt", "__background_receipt", { token: delivery.deliveries[0].token, delivered: true });
+        }
+        phase = "terminal-notification-replay";
         const repeated = await request("repeat-poll", "__background_poll", {});
         write("notification", { foreign, delivery, ack, repeated });
         phase = "steering";

@@ -33,7 +33,6 @@ const startPi = (args, options) => windows
   ? spawn(process.execPath, [pi, ...args], { ...options, windowsHide: true })
   : spawn(pi, args, options);
 const hosts = [];
-const children = new Set();
 const modelRequests = [];
 const offline = await startContinuationModel(root, prompt => modelRequests.push(prompt));
 writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(offline.baseUrl)), { mode: 0o600 });
@@ -131,7 +130,7 @@ function generationRoot(doctorRow, version) {
 }
 
 function windowsInventory(foregroundPids) {
-  const pipes = readdirSync("\\\\.\\pipe\\").filter(name => /^pi-better-(server|worker)|^pi-wb-/i.test(name)).sort();
+  const pipes = readdirSync("\\\\.\\pipe\\").filter(name => /^(?:pi-better-(?:server|operations|worker)-|pi-wb-)/i.test(name)).sort();
   const powershell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const sample = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command",
     "@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,Name) | ConvertTo-Json -Compress"],
@@ -391,7 +390,6 @@ try {
   const attempt = id => JSON.parse(inspection.prepare("SELECT data FROM shared_subagent_attempts_v1 WHERE id=?").get(id).data);
   const notification = id => inspection.prepare("SELECT claimed,entry FROM shared_subagent_notifications_v1 WHERE id=?").get(id);
   const originalWorker = attempt(subagentId);
-  children.add(originalWorker.writerPid);
   assert.equal(originalWorker.sdkMain, realpathSync(join(sdkDist, "main.js")));
   const { SessionManager } = await import(pathToFileURL(join(sdkDist, "index.js")).href);
   const siblingFile = join(root, "subagent-sibling.jsonl");
@@ -431,9 +429,8 @@ try {
     }
     assert.ok(active.owned.find(proc => proc.ProcessId === originalWorker.writerPid)?.CommandLine?.includes(generationA));
     assert.equal(active.owned.some(proc => /(?:daemon-entry|guardian-entry|private-runtime)/i.test(proc.CommandLine ?? "")), false);
-  } else {
-    assert.notEqual(artifacts.serverIdentities[artifacts.candidate["pi-better-server"]], artifacts.serverIdentities[artifacts.next["pi-better-server"]]);
   }
+  assert.notEqual(artifacts.serverIdentities[artifacts.candidate["pi-better-server"]], artifacts.serverIdentities[artifacts.next["pi-better-server"]]);
   assert.equal(await doctor(a, artifacts.candidate), report.a.doctor);
   report.stage = "ordinary-subagent-cross-generation";
   try {
@@ -480,7 +477,6 @@ try {
     await a.rpc("new_session");
     writeFileSync(join(root, `release-${gateKey}`), "");
     const receipt = await until("Ordinary owner completion was not persisted and receipted", () => notification(subagentId)?.entry);
-    children.delete(originalWorker.writerPid);
     const transcriptCallbacks = () => readFileSync(session, "utf8").trimEnd().split("\n").map(JSON.parse).filter(entry =>
       entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`));
     assert.deepEqual(transcriptCallbacks().map(entry => entry.id), [receipt]);
@@ -858,11 +854,13 @@ try {
     for (const name of ["embedded-A.executions.release", "final-background.executions.release"]) writeFileSync(join(root, name), "");
   }
   for (const host of hosts) host.child.stdin.end();
-  const timer = setTimeout(() => { for (const host of hosts) host.child.kill("SIGKILL"); }, 5000);
-  for (const pid of children) {
-    try { process.kill(windows ? pid : -pid, "SIGKILL"); }
-    catch (error) { if (error.code !== "ESRCH") report.workerCleanupFailure = String(error); }
-  }
+  // Closing Pi releases its Windows worker ownership channel. Workers held by
+  // the offline model are also released when the fixture closes its sockets.
+  const timer = setTimeout(() => {
+    for (const { child } of hosts) {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+  }, 5000);
   await offline.close();
   report.exits = await Promise.all(hosts.map(host => host.exit));
   clearTimeout(timer);
