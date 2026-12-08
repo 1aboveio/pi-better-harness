@@ -6,6 +6,7 @@ import { acquireMutationStore } from "./mutation-store.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { DeliveryDriftAdvice } from "./delivery-drift-advice.ts";
 import { consumeDeliveryWatchTerminal } from "./delivery-drift-intake.ts";
+import { executionOwnerAbsent, type SharedBackground } from "./shared-background.ts";
 // @ts-expect-error Generated canonical supervisor.
 import { createLocalSupervisor } from "./domain/background/supervisor/supervisor.mjs";
 // @ts-expect-error Generated canonical durable stop records.
@@ -51,8 +52,10 @@ export class RuntimeResultSupervision {
   private verificationMs: number;
   private readonly root: string;
   private deliveryDriftAdvice?: DeliveryDriftAdvice;
-  constructor(root: string, epoch: string, verificationMs = 30_000) {
+  private readonly shared?: SharedBackground;
+  constructor(root: string, epoch: string, verificationMs = 30_000, shared?: SharedBackground) {
     this.root = root;
+    this.shared = shared;
     this.verificationMs = verificationMs;
     this.epoch = epoch;
     this.hostId = `server:${epoch}`;
@@ -121,6 +124,7 @@ export class RuntimeResultSupervision {
     }
     this.metrics.passes++;
     try {
+      this.shared?.verify();
       this.observationReason = undefined;
       try {
       const page = this.store.resultSupervisionChanges(this.position);
@@ -172,11 +176,21 @@ export class RuntimeResultSupervision {
           uncertain("permission-unavailable: captured Background adapter or permission source unavailable");
           continue;
         }
-        if (grant.epoch !== this.epoch) {
+        if (!this.shared && grant.epoch !== this.epoch) {
           // Daemon startup has already proved the preceding root owner exited.
           grant = { ...grant, hostId: this.hostId, epoch: this.epoch };
           this.store.recoverResultSupervision(grant);
           entry.grant = grant;
+        }
+        if (this.shared && grant.directory !== this.shared.supervisorDirectory) {
+          uncertain("coordination-compatibility: runner directory is outside shared Background");
+          continue;
+        }
+        if (this.shared && grant.epoch !== this.epoch) {
+          const owner = this.store.backgroundRequests().executionOwner(operation.operationId);
+          // The admitting host remains the execution owner. A peer only needs
+          // publication authority once the exact runner has finished.
+          if (!owner || grant.epoch === owner.instance && !executionOwnerAbsent(owner)) continue;
         }
         this.metrics.inspections++;
         const inspection = createLocalSupervisor({ directory: grant.directory }).inspect(operation.taskId);
@@ -189,6 +203,12 @@ export class RuntimeResultSupervision {
           continue;
         }
         if (inspection.terminal) {
+          if (this.shared && grant.epoch !== this.epoch) {
+            const expectedEpoch = grant.epoch;
+            grant = { ...grant, hostId: this.hostId, epoch: this.epoch };
+            this.store.recoverResultSupervision({ ...grant, expectedEpoch });
+            entry.grant = grant;
+          }
           const deliveryWatch = grant.capability.captured.deliveryWatch;
           if (deliveryWatch) {
             try {
@@ -215,7 +235,7 @@ export class RuntimeResultSupervision {
         } catch (error) { uncertain(String(error)); }
       }
       this.observationReason ??= [...this.active.values()].find(entry => entry.failure)?.failure;
-      try { this.reconcileAssignmentCleanup(); }
+      try { if (!this.shared) this.reconcileAssignmentCleanup(); }
       catch (error) { this.assignmentCleanupReason = `Assignment cleanup: ${String(error)}`; }
     } catch (error) { this.observationReason = String(error); }
     finally {

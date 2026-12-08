@@ -14,6 +14,7 @@ export interface BackgroundRequest {
     acceptedAt?: number;
     lastProgressAt?: number;
     writerFence?: { instance: string; pid: number; start: string };
+    sharedExecution?: true;
 }
 const prefix = 'background-request-v1:';
 // A partial index excludes returned history. CASE protects other coordinator
@@ -21,6 +22,10 @@ const prefix = 'background-request-v1:';
 const pendingPredicate = "key GLOB 'background-request-v1:*' AND CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.state'), '') != 'returned' ELSE 1 END";
 export const BACKGROUND_PENDING_QUERY = `SELECT value FROM coordinator_state INDEXED BY background_requests_pending WHERE ${pendingPredicate} ORDER BY key LIMIT ?`;
 function storageKey(owner: string, key: string) { return prefix + createHash('sha256').update(JSON.stringify([owner, key])).digest('hex'); }
+const executionKey = (id: string) => `shared-background-operation-v1:${id}`;
+const sameWriter = (a: BackgroundRequest['writerFence'], b: BackgroundRequest['writerFence']) =>
+    !!a && !!b && a.instance === b.instance && a.pid === b.pid && a.start === b.start;
+
 export class BackgroundRequests {
     private context: StoreContext;
     private alive: () => void;
@@ -38,36 +43,65 @@ export class BackgroundRequests {
     private write(value: BackgroundRequest) {
         this.context.db.prepare('INSERT OR REPLACE INTO coordinator_state (key,value) VALUES (?,?)').run(storageKey(value.owner, value.key), JSON.stringify(value));
     }
-    accept(owner: string, key: string, digest: string, writerFence?: BackgroundRequest['writerFence']) {
+    accept(owner: string, key: string, digest: string, writerFence?: BackgroundRequest['writerFence'], sharedExecution?: true) {
         this.alive();
         return this.context.transaction(() => {
             const prior = this.read(owner, key);
             if (prior) {
-                if (prior.digest !== digest)
+                if (prior.digest !== digest || prior.sharedExecution !== sharedExecution)
                     throw new Error('request-conflict: Background request key changed content');
                 return { prior: true, record: prior };
             }
-            const record: BackgroundRequest = { owner, key, digest, state: 'accepted', operations: [], acceptedAt: Date.now(), lastProgressAt: Date.now(), writerFence };
+            if (sharedExecution && !writerFence) throw new Error('Shared Background admission requires an execution owner');
+            const record: BackgroundRequest = { owner, key, digest, state: 'accepted', operations: [], acceptedAt: Date.now(), lastProgressAt: Date.now(), writerFence, sharedExecution };
             this.write(record);
             return { prior: false, record };
         });
     }
-    dispatch(owner: string, key: string) { this.update(owner, key, value => { if (value.state !== 'accepted')
+    dispatch(owner: string, key: string, fence?: BackgroundRequest['writerFence']) { this.update(owner, key, fence, value => { if (value.state !== 'accepted')
         throw new Error('Background request already dispatched'); value.state = 'dispatching'; }); }
-    operation(owner: string, key: string, operation: BackgroundRequest['operations'][number]) {
-        this.update(owner, key, value => {
+    operation(owner: string, key: string, operation: BackgroundRequest['operations'][number], fence?: BackgroundRequest['writerFence']) {
+        this.update(owner, key, fence, value => {
             if (value.state !== 'dispatching')
                 throw new Error('Background request is not dispatching');
             if (value.operations.some(prior => prior.operationId === operation.operationId))
                 throw new Error('Background operation already prepared');
+            if (value.sharedExecution) {
+                if (value.operations.length) throw new Error('Shared Background request already has an operation');
+                this.context.db.prepare('INSERT INTO coordinator_state (key,value) VALUES (?,?)').run(executionKey(operation.operationId), JSON.stringify(value.writerFence));
+            }
             value.operations.push(operation);
         });
     }
-    finish(owner: string, key: string, result: unknown) { this.update(owner, key, value => { value.result = result; value.state = 'returned'; }); }
-    private update(owner: string, key: string, change: (value: BackgroundRequest) => void) {
+    executionOwner(operationId: string): BackgroundRequest['writerFence'] {
+        this.alive();
+        const row = this.context.db.prepare('SELECT value FROM coordinator_state WHERE key=?').get(executionKey(operationId));
+        return row ? JSON.parse(String(row.value)) : undefined;
+    }
+    finish(owner: string, key: string, result: unknown, fence?: BackgroundRequest['writerFence']) {
+        this.update(owner, key, fence, value => { value.result = result; value.state = 'returned'; });
+    }
+    recoverShared(expected: BackgroundRequest, result: unknown, absent: (owner: BackgroundRequest['writerFence']) => boolean) {
+        this.alive();
+        return this.context.transaction(() => {
+            const current = this.read(expected.owner, expected.key);
+            if (!current?.sharedExecution || current.state === 'returned' || !sameWriter(current.writerFence, expected.writerFence)
+                || current.state !== expected.state || JSON.stringify(current.operations) !== JSON.stringify(expected.operations)
+                || !absent(current.writerFence)) return current;
+            current.result = result;
+            current.state = 'returned';
+            current.lastProgressAt = Date.now();
+            this.write(current);
+            return current;
+        });
+    }
+    private update(owner: string, key: string, fence: BackgroundRequest['writerFence'], change: (value: BackgroundRequest) => void) {
         this.alive();
         this.context.transaction(() => { const value = this.read(owner, key); if (!value)
-            throw new Error('Background request not admitted'); change(value); value.lastProgressAt = Date.now(); this.write(value); });
+            throw new Error('Background request not admitted');
+            if (value.sharedExecution && (value.state === 'returned' || !sameWriter(value.writerFence, fence)))
+                throw new Error('stale-execution-owner: Shared Background request fence changed');
+            change(value); value.lastProgressAt = Date.now(); this.write(value); });
     }
     lifecycleReasons() {
         return this.pending().map(record => ({ kind: 'task', id: storageKey(record.owner, record.key),

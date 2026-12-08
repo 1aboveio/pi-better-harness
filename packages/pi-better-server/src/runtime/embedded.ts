@@ -12,6 +12,7 @@ import { WorkQueryExecutor } from "./query-executor.ts";
 import { RuntimeResultSupervision } from "./result-supervision.ts";
 import { runtimeTemporaryNames } from "./root.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
+import { openSharedBackground, type SharedBackground } from "./shared-background.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -33,11 +34,24 @@ export function startEmbeddedProbe(agentDirectory: string, log = (_message: stri
   if (["server-registration-v1.json", "operation-coordinator.sqlite", "subagents", "background-tool-admission"].some(name => existsSync(join(agentDir, name)))
       || runtimeTemporaryNames.some(name => existsSync(join(temporary, name)))) throw new Error("Embedded probe requires fresh task state");
   mkdirSync(join(agentDir, "embedded-wave-0"), { mode: 0o700 });
+  return startEmbedded(agentDir, randomUUID(), log);
+}
 
+/** Opt-in shared local Background execution for cooperating process-local hosts. */
+export function startSharedEmbeddedBackground(agentDirectory: string, log = (_message: string) => {}) {
+  const agentDir = realpathSync(getAgentDir());
+  if (agentDirectory !== agentDir) throw new Error("Shared Embedded Background requires the actual Pi agent directory");
   const instance = randomUUID();
-  const lease = acquireMutationStore(agentDir);
+  const shared = openSharedBackground(agentDir, instance);
+  shared.verify();
+  return startEmbedded(shared.root, instance, log, shared);
+}
+
+function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground) {
+  const lease = acquireMutationStore(root);
   let work: WorkQueryExecutor;
-  try { work = new WorkQueryExecutor(agentDir, instance, { logWatchdog: log, budgetBuffer: lease.budget.buffer }); }
+  try { work = new WorkQueryExecutor(root, instance, { logWatchdog: log, budgetBuffer: lease.budget.buffer,
+    modelOptions: shared && { supervisorDirectory: shared.supervisorDirectory, baseDir: join(root, "subagents"), durableDir: join(root, "durable") } }); }
   catch (error) { lease.release(); throw error; }
   let background: ReturnType<typeof createBackgroundTools> | undefined;
   let cancellation: RuntimeCancellation | undefined;
@@ -45,21 +59,25 @@ export function startEmbeddedProbe(agentDirectory: string, log = (_message: stri
   let stopping: Promise<void> | undefined;
   const requests = new Set<Promise<unknown>>();
   const resultPort = { status() {
-    supervision ??= new RuntimeResultSupervision(agentDir, instance);
+    supervision ??= new RuntimeResultSupervision(root, instance, undefined, shared);
     supervision.reconcile();
     return { hostId: supervision.hostId, epoch: supervision.epoch, reason: supervision.reason };
   } };
+  if (shared) {
+    try { supervision = new RuntimeResultSupervision(root, instance, undefined, shared); }
+    catch (error) { void work.close().finally(lease.release); throw error; }
+  }
   const ports: Map<string, unknown> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
-  ports.set(agentDir, resultPort);
-  const client = createLocalWorkClient(work, agentDir, { capabilities, dispatch(command) {
+  ports.set(root, resultPort);
+  const client = createLocalWorkClient(work, root, { capabilities: shared ? capabilities.filter(value => value !== "runtime-cancellation-v1").concat("runtime-shared-background-v1") : capabilities, dispatch(command) {
     const type = String(command.type);
     if (reads.has(type)) return;
     const request = Promise.resolve().then(async () => {
       if (stopping) throw new Error("Embedded probe is stopping");
       if (type === "runtime_background_tool") {
-        background ??= createBackgroundTools(agentDir, instance, () => Boolean(stopping), scope => work.snapshot(scope),
+        background ??= createBackgroundTools(root, instance, () => Boolean(stopping), scope => work.snapshot(scope),
           undefined, undefined, undefined, undefined,
-          () => ({ ready: client.ready, request: client.request.bind(client), close() {} }));
+          () => ({ ready: client.ready, request: client.request.bind(client), close() {} }), shared);
         return (await background).handle(command);
       }
       if (type === "runtime_result_supervision") {
@@ -67,10 +85,11 @@ export function startEmbeddedProbe(agentDirectory: string, log = (_message: stri
         return resultPort.status();
       }
       if (cancellationCommands.has(type)) {
+        if (shared) throw new Error("Shared Background cancellation is unavailable");
         const release = lease.budget.enter("control");
         if (!release) throw new Error("runtime-overloaded: control source capacity");
         try {
-          cancellation ??= new RuntimeCancellation(agentDir, instance);
+          cancellation ??= new RuntimeCancellation(root, instance);
           return await cancellation.handle(command, undefined, release);
         } finally { release(); }
       }
@@ -81,7 +100,7 @@ export function startEmbeddedProbe(agentDirectory: string, log = (_message: stri
     void request.then(settled, settled);
     return request;
   } });
-  return { client, pid: process.pid, threadId, mutationMetrics: () => mutationStoreMetrics(agentDir), stop() {
+  return { client, root, pid: process.pid, threadId, mutationMetrics: () => mutationStoreMetrics(root), stop() {
     return stopping ??= Promise.resolve().then(async () => {
       client.close();
       await Promise.allSettled(requests);
@@ -90,7 +109,7 @@ export function startEmbeddedProbe(agentDirectory: string, log = (_message: stri
         try { await cancellation?.close(); }
         finally {
           try { await supervision?.close(); }
-          finally { ports.delete(agentDir); try { await work.close(); } finally { lease.release(); } }
+          finally { ports.delete(root); try { await work.close(); } finally { lease.release(); } }
         }
       }
     });

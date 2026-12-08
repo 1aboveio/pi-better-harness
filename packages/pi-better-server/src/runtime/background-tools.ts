@@ -11,11 +11,13 @@ import { CatalogSources } from './catalog-sources.ts';
 import { CiRecovery, diagnoseCiRecovery, readCiStage, recoveryFreshMs, runViewArgs, type RecoveryDependencies } from './ci-recovery.ts';
 import { captureDeliveryWatch } from './delivery-drift-intake.ts';
 import type { WorkClient } from './work-client.mjs';
+import { executionOwnerAbsent, type SharedBackground } from './shared-background.ts';
 /** Fixed canonical adapter. It never owns a native parent transcript. */
 export async function createBackgroundTools(root: string, instance: string, draining: () => boolean = () => false, observe?: (scope: Record<string, unknown>) => Promise<any>, verificationMs = 30000,
     trace?: (slot: number, phase: 'queued' | 'executing' | 'recovery' | 'read-pending' | 'read-returned' | 'tool-pending' | 'tool-returned' | 'settled') => void,
     catalog = new CatalogSources(), recoveryDependencies?: Partial<RecoveryDependencies>,
-    openCancellationClient?: () => Pick<WorkClient, 'ready' | 'request' | 'close'>) {
+    openCancellationClient?: () => Pick<WorkClient, 'ready' | 'request' | 'close'>, shared?: SharedBackground) {
+    shared?.verify();
     const load = (file: string) => import(`./domain/background-service/${file}.domain.mjs`);
     const [{ createObservedWaitHost }, { registerTools }, { createBackgroundTaskRuntime }, sandbox, authority, permissions, registry, navigator, failures, reviewSettings] = await Promise.all([
         load('observed-waits'), load('tools'), load('runtime'), load('sandbox'), load('managed-authority'),
@@ -88,7 +90,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
         for (const view of new Set([...projections.keys(), ...recoveryVersions.keys()]))
             if (JSON.parse(view)[0] === key) forgetView(view);
     };
-    const effectivePolicy = (record: any) => effectiveBackgroundPolicy(record.policy, permissions.readPermissionSettings({ agentDir: () => root }).background, record.owner.workspace);
+    const effectivePolicy = (record: any) => effectiveBackgroundPolicy(record.policy, permissions.readPermissionSettings({ agentDir: () => shared?.agentDir ?? root }).background, record.owner.workspace);
     const currentOutcome = (record: any) => {
         const value = record.supervisorOutcome;
         if (!value || !record.branchIds.includes(value.id) || typeof value.objective !== 'string' || !value.objective.trim()
@@ -104,6 +106,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
         if (recoveryCandidates.size > 256) recoveryCandidates.delete(recoveryCandidates.keys().next().value!);
     };
     const assertAdmission = () => {
+        shared?.verify();
         if (!current)
             throw new Error('background-authority-unavailable');
         const fresh = authority.readBackgroundAuthority(root, instance, current.authority, false);
@@ -132,7 +135,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
         journal = lease.store.backgroundRequests();
         // Durable exact identities survive an interrupted RPC. Recover only
         // pending indexed batches and yield between them; never redispatch.
-        for (;;) {
+        while (!shared) {
             const batch = journal.pending();
             if (!batch.length) break;
             for (const previous of batch) journal.finish(previous.owner, previous.key, {
@@ -157,6 +160,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                             return lease.budget.scheduleSource(`legacy-${kind}`, id, work, JSON.stringify([origin?.cwd ?? root, origin?.sessionId ?? null]), dueAt);
                         });
                     service = createObservedWaitHost(pi, { sharedStore: lease.store, storePath: join(root, 'operation-coordinator.sqlite'), serverOwnedResults: true, pollMs: 0,
+                        supervisorDirectory: shared?.supervisorDirectory,
                         enterControl: () => lease.budget.enter('control'),
                         notifyParent, assertAdmission, openCancellationClient,
                         currentOutcomeId: () => current && currentOutcome(current.record)?.id,
@@ -189,7 +193,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                                 throw new Error('not_accepted: task belongs to another execution owner; explicit all:true is required');
                             return {requestId:`native-stop:${authority.backgroundDigest([record.owner,requestId,operation.taskId])}`,
                                 reason:`explicit native stop; requester ${authority.backgroundDigest(record.owner)}; grant ${record.id}`};
-                        }, beforeParentOperation: (operation: any) => journal.operation(current.ownerKey, current.record.key, operation) });
+                        }, beforeParentOperation: (operation: any) => journal.operation(current.ownerKey, current.record.key, operation, shared?.owner) });
                     registerTools(pi, runtime, () => undefined, { resumeLocal: false });
                     sandbox.observeForegroundSandboxPolicy(pi);
                     pi.events.on(sandbox.FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL, () => { if (current?.policy)
@@ -248,7 +252,13 @@ export async function createBackgroundTools(root: string, instance: string, drai
             trace?.(slot, 'queued');
             const request = tail.catch(() => undefined).then(async () => {
                 trace?.(slot, 'executing');
+                shared?.verify();
                 const record = authority.readBackgroundAuthority(root, instance, command.authority), key = ownerKey(record.owner);
+                if (shared && (record.version !== 2 || record.owner.kind !== 'parent-session'
+                    || record.pid !== shared.owner.pid || record.start !== shared.owner.start || record.tool !== 'bg_task_spawn'
+                    || record.params?.ssh || record.params?.callback !== false)) {
+                    throw new Error('not_accepted: shared Background currently supports local spawn with callbacks disabled');
+                }
                 // A warmed branch view must not overwrite another foreground's progress.
                 const viewKey = JSON.stringify([key, authority.backgroundDigest(record.branchIds)]);
                 const policy = effectivePolicy(record);
@@ -524,11 +534,20 @@ export async function createBackgroundTools(root: string, instance: string, drai
                 if (admission && draining() && !prior)
                     throw new Error('runtime-draining: new Background execution deferred for upgrade');
                 if (mutation) {
+                    assertAdmission();
                     const accepted = journal.accept(key, record.key, authority.backgroundDigest({ tool: record.tool, params: record.params }),
-                        { instance, pid: record.pid, start: record.start });
-                    if (accepted.prior)
-                        return accepted.record.result ?? { content: [{ type: 'text', text: 'Accepted Background request has an uncertain outcome; inspect its exact operations before issuing new work.' }], details: { status: 'outcome_unknown', operations: accepted.record.operations } };
-                    journal.dispatch(key, record.key);
+                        shared?.owner ?? { instance, pid: record.pid, start: record.start }, shared && true);
+                    if (accepted.prior) {
+                        const uncertain = { content: [{ type: 'text', text: 'Accepted Background request has an uncertain outcome; inspect its exact operations before issuing new work.' }], details: { status: 'outcome_unknown', operations: accepted.record.operations } };
+                        if (shared && executionOwnerAbsent(accepted.record.writerFence)) {
+                            const receipt = accepted.record.state === 'accepted'
+                                ? { content: [{ type: 'text', text: 'The original host exited before dispatch.' }], details: { status: 'not_launched', operations: [] } }
+                                : uncertain;
+                            return journal.recoverShared(accepted.record, receipt, executionOwnerAbsent)?.result ?? uncertain;
+                        }
+                        return accepted.record.result ?? uncertain;
+                    }
+                    journal.dispatch(key, record.key, shared?.owner);
                     onAccepted?.(`background-request-v1:${authority.backgroundDigest([key, record.key])}`);
                 }
                 assertAdmission();
@@ -540,7 +559,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                 }
                 catch (error) {
                     if (mutation)
-                        journal.finish(key, record.key, { content: [{ type: 'text', text: String(error) }], isError: true, details: { status: 'outcome_unknown', operations: journal.read(key, record.key)?.operations ?? [] } });
+                        journal.finish(key, record.key, { content: [{ type: 'text', text: String(error) }], isError: true, details: { status: 'outcome_unknown', operations: journal.read(key, record.key)?.operations ?? [] } }, shared?.owner);
                     throw error;
                 }
                 // An exact canonical tool reply can establish ownership before
@@ -553,7 +572,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                     owner: { kind: 'parent-session', sessionId: record.owner.sessionId, workspace: record.owner.workspace },
                 } } };
                 if (mutation)
-                    journal.finish(key, record.key, result);
+                    journal.finish(key, record.key, result, shared?.owner);
                 return result;
             }).catch(error => {
                 traceHandoff('request-error', { tool: current?.record.tool, sessionId: current?.record.owner.sessionId, error: String(error).slice(0, 256) });
