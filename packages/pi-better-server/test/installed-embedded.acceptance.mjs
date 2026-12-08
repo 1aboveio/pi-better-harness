@@ -138,11 +138,12 @@ async function readWorkerResult(host, worker) {
 }
 function installed(generation) {
   const lock = json(join(agent, "npm/package-lock.json")).packages;
-  for (const name of ["pi-better-harness", "pi-better-server"]) {
+  return Object.fromEntries(["pi-better-harness", "pi-better-server"].map(name => {
     const version = generation[name];
     assert.equal(lock[`node_modules/${name}`].version, version);
     assert.equal(lock[`node_modules/${name}`].integrity, artifacts.integrity[`${name}@${version}`]);
-  }
+    return [name, { version, integrity: lock[`node_modules/${name}`].integrity }];
+  }));
 }
 
 async function updateTo(generation, log) {
@@ -152,10 +153,9 @@ async function updateTo(generation, log) {
   const exit = opened(update);
   for (const stream of [update.stdout, update.stderr]) stream.on("data", bytes => appendFileSync(log, bytes));
   const timer = setTimeout(() => update.kill("SIGKILL"), 25000);
-  try { assert.deepEqual(await exit, { code: 0, signal: null }); }
-  finally { clearTimeout(timer); }
-  installed(generation);
-  return { args, generation, log };
+  const receipt = await exit.finally(() => clearTimeout(timer));
+  assert.deepEqual(receipt, { code: 0, signal: null });
+  return { args, generation, log, exit: receipt, installed: installed(generation) };
 }
 
 async function successiveUpgrade(a, b, session, coordinatorPath) {
@@ -168,29 +168,52 @@ async function successiveUpgrade(a, b, session, coordinatorPath) {
     const pid = await until(`${label}: retained command did not start`, () => existsSync(`${marker}.pid`) && Number(readFileSync(`${marker}.pid`, "utf8")));
     commands.push({ marker, pid, ...running.result.details });
   }
-  const update = await updateTo(artifacts.third, join(root, "embedded-update-C.log"));
+  report.secondUpdate = { update: await updateTo(artifacts.third, join(root, "embedded-update-C.log")), activeProcesses: {} };
   const c = foreground("embedded-C", session);
   await c.rpc("get_state");
-  const activeProcesses = {};
-  inspectEmbedded(root, [a.child.pid, b.child.pid, c.child.pid], commands.flatMap(({ id, pid }) => [taskClaim(id).pid, pid]), activeProcesses);
-  const generations = [];
-  for (const [host, generation] of [[a, artifacts.candidate], [b, artifacts.next], [c, artifacts.third]]) {
+  const taskPids = commands.flatMap(({ id, pid }) => [taskClaim(id).pid, pid]);
+  inspectEmbedded(root, [a.child.pid, b.child.pid, c.child.pid], taskPids, report.secondUpdate.activeProcesses);
+  report.secondUpdate.doctor = await doctor(c, artifacts.third);
+  report.stage = "third-update-with-active-A-and-B";
+  for (const { pid, marker } of commands) {
+    process.kill(pid, 0);
+    assert.equal(readFileSync(marker, "utf8"), "started\n");
+  }
+  report.thirdUpdate = { update: await updateTo(artifacts.fourth, join(root, "embedded-update-D.log")), activeProcesses: {}, generations: [], controlled: [] };
+  const d = foreground("embedded-D", session);
+  await d.rpc("get_state");
+  inspectEmbedded(root, [a.child.pid, b.child.pid, c.child.pid, d.child.pid], taskPids, report.thirdUpdate.activeProcesses);
+  for (const [host, generation] of [[a, artifacts.candidate], [b, artifacts.next], [c, artifacts.third], [d, artifacts.fourth]]) {
     const identity = await doctor(host, generation);
     for (const { id } of commands) {
       const observed = await host.tool("bg_task_status", { id, verbose: true });
       assert.equal(observed.isError, false, JSON.stringify(observed));
       assert.equal(JSON.parse(observed.result.content[0].text).status, "running");
     }
-    const worker = await launchWorker(host, `Worker after second update on ${host.child.pid}`, generation);
-    generations.push({ doctor: identity, subagent: { ...worker, status: await readWorkerResult(host, worker) } });
+    const selection = { doctor: identity };
+    report.thirdUpdate.generations.push(selection);
+    if (host !== d) {
+      const worker = await launchWorker(host, `Worker after third update on ${host.child.pid}`, generation);
+      selection.subagent = { ...worker, status: await readWorkerResult(host, worker) };
+    }
   }
+  const retained = report.thirdUpdate.generations.map(({ doctor }) => {
+    const name = doctor.match(/\bretainedGeneration=(live-[1-9]\d*-[A-Za-z0-9]{6})\b/)?.[1];
+    assert.ok(name, doctor);
+    return join(agent, "runtime-generations-wave0", name);
+  });
+  assert.equal(new Set(retained).size, 4);
+  assert.ok(retained.every(path => existsSync(path)), JSON.stringify(retained));
+  for (const [index, { subagent }] of report.thirdUpdate.generations.entries()) {
+    if (subagent) assert.ok(subagent.extension.startsWith(join(retained[index], "node_modules/pi-better-harness/node_modules/pi-better-subagents") + "/"), subagent.extension);
+  }
+  report.thirdUpdate.retained = retained;
   for (const { id, pid } of commands) {
     process.kill(pid, 0);
     const stop = await c.tool("bg_task_stop", { id });
     assert.equal(stop.isError, false, JSON.stringify(stop));
     assert.match(stop.result.content[0].text, /stop|cancel/i);
   }
-  const controlled = [];
   const database = new DatabaseSync(coordinatorPath, { readOnly: true });
   try {
     const terminal = database.prepare("SELECT terminal_outcome, terminal_revision FROM operations WHERE operation_id=?");
@@ -201,11 +224,14 @@ async function successiveUpgrade(a, b, session, coordinatorPath) {
       });
       assert.equal(result.terminal_revision, 1);
       assert.equal(readFileSync(marker, "utf8"), "started\n");
-      controlled.push({ id, operationId, pid, terminal: result });
+      const observed = await d.tool("bg_task_status", { id, verbose: true });
+      assert.equal(observed.isError, false, JSON.stringify(observed));
+      assert.equal(JSON.parse(observed.result.content[0].text).status, "cancelled");
+      report.thirdUpdate.controlled.push({ id, operationId, pid, terminal: result });
     }
   } finally { database.close(); }
+  await close(d);
   await close(c);
-  return { update, generations, activeProcesses, controlled };
 }
 
 async function navigator(coordinatorPath) {
@@ -475,7 +501,7 @@ try {
     report.subagents[label] = { ...worker, status: await readWorkerResult(host, worker) };
   }
   report.stage = "second-update-with-active-A-and-B";
-  report.secondUpdate = await successiveUpgrade(a, b, session, coordinatorPath);
+  await successiveUpgrade(a, b, session, coordinatorPath);
   assert.equal(existsSync(join(agent, "server-registration-v1.json")), false);
   report.stage = "last-foreground-exit";
   const effect = join(root, "last-foreground-task-result");
@@ -505,6 +531,9 @@ try {
   Object.assign(report.lastForegroundExit, { detachedRunnerFinished: true, terminalResultObservedOnResume: true });
   report.stage = "navigator-controls";
   report.navigator = await navigator(coordinatorPath);
+  const retained = report.thirdUpdate.retained;
+  for (const path of retained) assert.equal(existsSync(path), false, `Retained generation survived subsequent startup: ${path}`);
+  report.reclaimedAfterExit = retained;
   report.stage = "supervisor-native-recipient";
   // Produce a confirmed review through the coordinator for a synthetic, inactive session.
   // Delivery, fresh scope verification, and transcript receipt all run in normal installed Pi.

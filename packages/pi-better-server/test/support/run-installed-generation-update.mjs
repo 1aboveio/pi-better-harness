@@ -33,7 +33,7 @@ function successor(generation) {
     return [name, `${major}.${minor}.${Number(patch) + 1}-coexistence.${generation}`];
   }));
 }
-const next = successor(2), third = successor(3), interrupted = successor(4);
+const next = successor(2), third = successor(3), fourth = successor(5), interrupted = successor(4);
 const piVersion = "1.7.0";
 const workspaceLock = json(join(workspace, "package-lock.json")).packages;
 const overrides = Object.fromEntries(["tsx", "esbuild"].map(name => [name, workspaceLock[`node_modules/${name}`].version]));
@@ -91,7 +91,7 @@ async function pack(stage, manifest) {
   recordPackage(manifest, join(root, `${manifest.name}-${manifest.version}.tgz`));
 }
 recordPackage(manifestOf(join(inputs, server)), join(inputs, `${server}-${baseline[server]}.tgz`));
-for (const { [server]: version } of [candidate, next, third, interrupted]) {
+for (const { [server]: version } of [candidate, next, third, fourth, interrupted]) {
   const stage = join(root, `pack-server-${version}`);
   cpSync(packageDir(server), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
   const manifest = manifestOf(stage);
@@ -108,7 +108,7 @@ for (const { [server]: version } of [candidate, next, third, interrupted]) {
 const candidateStage = join(root, `pack-${candidate[name]}`);
 cpSync(packageDir(name), candidateStage, { recursive: true, filter: path => basename(path) !== "node_modules" });
 stageHarnessDependencies({ harnessRoot: candidateStage, ignoreScripts: true });
-for (const plan of [candidate, baseline, next, third, interrupted]) {
+for (const plan of [candidate, baseline, next, third, fourth, interrupted]) {
   const version = plan[name];
   const stage = join(root, `pack-${version}`);
   if (plan !== candidate) cpSync(candidateStage, stage, { recursive: true });
@@ -178,7 +178,7 @@ try {
   }
   // Store expected artifact integrity alongside the acceptance evidence.
   const integrity = Object.fromEntries(packages.map(({ manifest, integrity }) => [`${manifest.name}@${manifest.version}`, integrity]));
-  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, third, interrupted, overrides, integrity, serverIdentities }, null, 2));
+  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, third, fourth, interrupted, overrides, integrity, serverIdentities }, null, 2));
   if (mode !== "shared-subagent") {
     await install(agent, mode === "embedded" ? candidate : baseline);
     writeFileSync(join(root, "latest"), candidate[name]);
