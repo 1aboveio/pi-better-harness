@@ -2,7 +2,7 @@
  * execute the selected launcher with its own interpreter and SDK.
  */
 import { spawn } from 'node:child_process';
-import { accessSync, constants, fstatSync, statSync } from 'node:fs';
+import { accessSync, constants, statSync } from 'node:fs';
 import { delimiter, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import './child-preflight.mjs';
@@ -11,7 +11,7 @@ try {
   if (process.platform === "win32") (await import("./shared-windows-native.mjs")).ownWindowsWorkerTree();
   const retained = process.argv[2] === '--runtime-generation-lease';
   const [binary, ...args] = process.argv.slice(retained ? 3 : 2);
-  if (retained && !fstatSync(4).isFIFO()) throw new Error('Missing retained runtime generation lease');
+  if (retained) (await import('./runtime-generation-lease.mjs')).assertRuntimeGenerationLease(4);
   const launcherArgs = ['--extension', fileURLToPath(new URL('./child-preflight.mjs', import.meta.url)), ...args];
   // Node execve closes descriptors above stderr. The existing supervised
   // spawn path keeps the lease in the Pi CLI even if this wrapper dies.

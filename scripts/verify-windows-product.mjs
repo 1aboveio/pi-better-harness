@@ -237,6 +237,13 @@ try {
       verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts", "node_modules/pi-better-harness/extensions/background-tasks/index.ts");
       verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), true);
       verifyStartupProfile(install, ["subagents", "background-tasks", "supervisor"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), ["direct", "auto", "mixed"]);
+      if (directSuite === "harness") {
+        const fixture = "windows-runtime-generation.mjs";
+        copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), join(install, fixture));
+        execFileSync(process.execPath, [fixture, "--generation-test", join(root, "generation"), npm, ...candidates], {
+          cwd: install, env, stdio: "inherit", windowsHide: true, timeout: 420000,
+        });
+      }
     }
     if (directSuite !== "harness") {
       const standalone = installStandalone(packages);

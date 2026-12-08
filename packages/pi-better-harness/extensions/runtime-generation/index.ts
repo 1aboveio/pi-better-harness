@@ -5,7 +5,7 @@ import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import { readRuntimeModeSnapshot } from "../shared-runtime-mode.ts";
 import { retainInstalledGeneration } from "./generation.ts";
 
-/** Explicit Wave 0 entry. Pi's regular Harness entries remain the default. */
+/** Explicit retained Direct entry. Pi's regular Harness entries remain the default. */
 export default async function runtimeGeneration(pi: ExtensionAPI) {
   const agent = getAgentDir();
   const modes = readRuntimeModeSnapshot(agent, path => JSON.parse(readFileSync(path, "utf8")));

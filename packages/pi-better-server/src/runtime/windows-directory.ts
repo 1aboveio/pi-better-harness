@@ -142,6 +142,15 @@ export function verifiedWindowsTemp(path: string): string { return checkPath(pat
 export function ensureWindowsCodeDirectory(path: string, create = true) { checkPath(path, true, create, true); }
 export function checkWindowsFile(path: string) { checkPath(path, false, false); }
 
+/** Check an existing child of an already-verified private directory. */
+export function checkWindowsPrivateChild(path: string, directory: boolean) {
+  const os = api();
+  const handle = os.openPipe(win32.toNamespacedPath(path), 0x20080, 7, null, 3, 0x02200000, null);
+  if (!handle || BigInt.asIntN(64, handle) === -1n) unsafe(path, `cannot inspect existing object (Win32 ${os.lastError()})`);
+  try { checkObject(handle, path, false, directory); }
+  finally { os.close(handle); }
+}
+
 /** Check the effective NTFS access on a newly created private staging file. */
 export function checkWindowsExecuteAccess(path: string) {
   const os = windowsApi();
