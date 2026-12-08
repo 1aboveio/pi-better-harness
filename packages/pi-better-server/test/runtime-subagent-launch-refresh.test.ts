@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { killProcessTree } from "../../pi-better-subagents/spawn.ts";
 import { processMatchesStart } from "../src/daemon-owner.ts";
 import { WorkQueryExecutor } from "../src/runtime/query-executor.ts";
 import { startSourceRuntime } from "./support/source-runtime.ts";
@@ -76,10 +77,14 @@ test("overlapping managed launch receipts share one trailing liveness refresh", 
     writeFileSync(release, "release");
     await Promise.all([...launched].map(async id => {
       const { pid, pidStartTime } = JSON.parse(readFileSync(join(env.root, "pi-better-subagents/runs", id, "meta.json"), "utf8"));
-      if (!processMatchesStart(pid, pidStartTime)) return;
-      try { process.kill(-pid, "SIGKILL"); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-      await waitFor(`fixture worker ${id} to exit`, () => !processMatchesStart(pid, pidStartTime), 3000);
+      const workerExited = () => !processMatchesStart(pid, pidStartTime);
+      const label = `fixture worker ${id} to exit`;
+      // The offline provider can finish normally once the release file exists.
+      // On macOS a group signal can fail while the worker is exiting.
+      const released = await waitFor(label, workerExited, 1000).catch(() => false);
+      if (released || workerExited()) return;
+      killProcessTree(pid, "SIGKILL");
+      await waitFor(label, workerExited, 3000);
     }));
   });
   assert.equal((await Promise.race([once(parent, "message"), exited.then(() => { throw new Error(stderr); })]))[0].ready, true);
