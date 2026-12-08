@@ -137,7 +137,7 @@ before(async () => {
   execFileSync(process.execPath, [join(repoRoot, "scripts/stage-harness-dependencies.mjs")], {
     cwd: repoRoot, stdio: "pipe",
   });
-  runtimeOwner = await prepareOwnedRuntime(agentDir);
+  runtimeOwner = await prepareOwnedRuntime(agentDir, { nodeArchiveCache: process.env.PI_TEST_HARNESS_NODE_ARCHIVE });
   const factories = [];
   for (const source of defaultExtensionEntries()) {
     const extension = (await import(source)).default;

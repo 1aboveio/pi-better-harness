@@ -1,16 +1,37 @@
-import { chmodSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { basename, join } from "node:path";
 import assert from "node:assert/strict";
 import { inspectDaemonOwner } from "../../packages/pi-better-server/src/daemon-owner.ts";
 
-export async function prepareOwnedRuntime(agentDir) {
+export async function prepareOwnedRuntime(agentDir, { nodeArchiveCache } = {}) {
   // Fixture setup owns the canonical build prerequisite, once per test process.
   await import("../sync-runtime-client.mjs");
   // Cleanup-only entry points do not require the generated standalone client.
   const { ensureRuntime } = await import("../../packages/pi-better-subagents/runtime-client/src/runtime/client.mjs");
+  let fixtureArchive;
+  if (nodeArchiveCache) {
+    const { nodeDistribution } = await import("../../packages/pi-better-server/scripts/private-runtime/format.ts");
+    const distribution = nodeDistribution(`${process.platform}-${process.arch}`);
+    const root = join(agentDir, "managed-runtime");
+    const extension = basename(distribution.url).slice(distribution.directory.length);
+    fixtureArchive = join(root, `${distribution.directory}-${distribution.archiveSha256}${extension}`);
+    if (lstatSync(nodeArchiveCache, { throwIfNoEntry: false })?.isFile()) {
+      mkdirSync(root, { mode: 0o700 });
+      // ensureRuntime verifies restored bytes before it extracts the archive.
+      copyFileSync(nodeArchiveCache, fixtureArchive);
+    }
+  }
   await ensureRuntime({ agentDir });
-  const owner = inspectDaemonOwner(join(agentDir, "server"));
+  const serverDir = join(agentDir, "server");
+  const owner = inspectDaemonOwner(serverDir);
   assert.equal(owner.status, "live", "fixture runtime must have a verified owner");
+  if (fixtureArchive) {
+    try { copyFileSync(fixtureArchive, nodeArchiveCache); }
+    catch (error) {
+      await stopOwnedRuntime(serverDir, owner.owner);
+      throw error;
+    }
+  }
   return owner.owner;
 }
 

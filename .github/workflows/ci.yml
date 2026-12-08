@@ -1025,9 +1025,17 @@ jobs:
         run: npm run test:sandbox -w packages/pi-better-background-tasks
       # Keep running the harness checks if a package check fails, as the
       # independent job did. Both groups require the same Seatbelt preflight.
+      - name: Cache the official Node archive for the Harness fixture
+        if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/harness-node.archive
+          key: harness-node-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/pi-better-server/scripts/private-runtime/format.ts') }}
       - name: Run the whole-session harness demonstration
         id: confined-harness
         if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
+        env:
+          PI_TEST_HARNESS_NODE_ARCHIVE: ${{ runner.temp }}/harness-node.archive
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test scripts/harness-session.e2e.test.mjs
       - name: Run macOS sandbox-exec confinement checks
         if: ${{ !cancelled() && steps.confined-harness.outcome == 'success' }}
