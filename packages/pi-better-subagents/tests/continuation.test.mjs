@@ -1184,6 +1184,9 @@ describe("completed-subagent continuation", () => {
         }
     });
 
+});
+
+describe("continuation across sessions and saved recipes", () => {
     it("keeps one writer per conversation when a different foreground session continues it", async () => {
         const owner = makeHarness();
         const successor = makeHarness({ sessionId: "another-session" });
