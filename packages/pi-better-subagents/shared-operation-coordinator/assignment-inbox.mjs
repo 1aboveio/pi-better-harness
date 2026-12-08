@@ -61,6 +61,8 @@ export class AssignmentInbox {
         const changes = reset ? [] : source.prepare("SELECT * FROM assignment_changes WHERE seq>? ORDER BY seq LIMIT 128").all(after);
         this.more = !reset && Number(changes.at(-1)?.seq ?? after) < last;
         if (!reset && !changes.length) return this.batch(generation);
+        // Older Node builds lack isTransaction and retain the savepoint cleanup path.
+        const nested = this.shared && this.db.isTransaction !== false;
         this.db.exec(this.shared ? `SAVEPOINT ${this.alias}_receive` : "BEGIN IMMEDIATE");
         try {
             if (reset) {
@@ -78,7 +80,11 @@ export class AssignmentInbox {
             // The obligations above and received position commit together.
             if (changes.length) this.db.prepare(`UPDATE ${this.prefix}position SET received=? WHERE singleton=1`).run(changes.at(-1).seq);
             this.db.exec(this.shared ? `RELEASE ${this.alias}_receive` : "COMMIT");
-        } catch (error) { this.db.exec(this.shared ? `ROLLBACK TO ${this.alias}_receive; RELEASE ${this.alias}_receive` : "ROLLBACK"); throw error; }
+        } catch (error) {
+            // Releasing an outermost savepoint retries the commit, even after ROLLBACK TO.
+            if (this.db.isTransaction !== false) this.db.exec(nested ? `ROLLBACK TO ${this.alias}_receive; RELEASE ${this.alias}_receive` : "ROLLBACK");
+            throw error;
+        }
         return this.batch(generation);
     }
 
@@ -93,6 +99,7 @@ export class AssignmentInbox {
         if (batch.generation && batch.generation !== position?.generation) return;
         if (batch.size && ![...batch.keys()].some(scope => scope !== "*" || baselineComplete)) return;
         if (!batch.size && (!position || position.applied === position.received)) return;
+        const nested = this.shared && this.db.isTransaction !== false;
         this.db.exec(this.shared ? `SAVEPOINT ${this.alias}_ack` : "BEGIN IMMEDIATE");
         try {
             const remove = this.db.prepare(`DELETE FROM ${this.prefix}pending WHERE scope=? AND seq=?`);
@@ -104,7 +111,10 @@ export class AssignmentInbox {
             this.db.exec(`UPDATE ${this.prefix}position SET applied=max(0,min(received,
                 COALESCE((SELECT min(first_seq)-1 FROM ${this.prefix}pending), received))) WHERE singleton=1`);
             this.db.exec(this.shared ? `RELEASE ${this.alias}_ack` : "COMMIT");
-        } catch (error) { this.db.exec(this.shared ? `ROLLBACK TO ${this.alias}_ack; RELEASE ${this.alias}_ack` : "ROLLBACK"); throw error; }
+        } catch (error) {
+            if (this.db.isTransaction !== false) this.db.exec(nested ? `ROLLBACK TO ${this.alias}_ack; RELEASE ${this.alias}_ack` : "ROLLBACK");
+            throw error;
+        }
     }
     get hasPendingChanges() {
         return Boolean(this.more || this.db.prepare(`SELECT 1 FROM ${this.prefix}pending LIMIT 1`).get());

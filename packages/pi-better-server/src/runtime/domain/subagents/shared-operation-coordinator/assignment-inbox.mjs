@@ -71,6 +71,8 @@ export class AssignmentInbox {
         this.more = !reset && Number(changes.at(-1)?.seq ?? after) < last;
         if (!reset && !changes.length)
             return this.batch(generation);
+        // Older Node builds lack isTransaction and retain the savepoint cleanup path.
+        const nested = this.shared && this.db.isTransaction !== false;
         this.db.exec(this.shared ? `SAVEPOINT ${this.alias}_receive` : "BEGIN IMMEDIATE");
         try {
             if (reset) {
@@ -92,7 +94,9 @@ export class AssignmentInbox {
             this.db.exec(this.shared ? `RELEASE ${this.alias}_receive` : "COMMIT");
         }
         catch (error) {
-            this.db.exec(this.shared ? `ROLLBACK TO ${this.alias}_receive; RELEASE ${this.alias}_receive` : "ROLLBACK");
+            // Releasing an outermost savepoint retries the commit, even after ROLLBACK TO.
+            if (this.db.isTransaction !== false)
+                this.db.exec(nested ? `ROLLBACK TO ${this.alias}_receive; RELEASE ${this.alias}_receive` : "ROLLBACK");
             throw error;
         }
         return this.batch(generation);
@@ -110,6 +114,7 @@ export class AssignmentInbox {
             return;
         if (!batch.size && (!position || position.applied === position.received))
             return;
+        const nested = this.shared && this.db.isTransaction !== false;
         this.db.exec(this.shared ? `SAVEPOINT ${this.alias}_ack` : "BEGIN IMMEDIATE");
         try {
             const remove = this.db.prepare(`DELETE FROM ${this.prefix}pending WHERE scope=? AND seq=?`);
@@ -125,7 +130,8 @@ export class AssignmentInbox {
             this.db.exec(this.shared ? `RELEASE ${this.alias}_ack` : "COMMIT");
         }
         catch (error) {
-            this.db.exec(this.shared ? `ROLLBACK TO ${this.alias}_ack; RELEASE ${this.alias}_ack` : "ROLLBACK");
+            if (this.db.isTransaction !== false)
+                this.db.exec(nested ? `ROLLBACK TO ${this.alias}_ack; RELEASE ${this.alias}_ack` : "ROLLBACK");
             throw error;
         }
     }
