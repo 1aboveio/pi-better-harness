@@ -909,7 +909,8 @@ jobs:
           node-version: 22
           cache: npm
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund --update-notifier=false
+        timeout-minutes: 3
       - name: Require the macOS Seatbelt backend
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
       - name: Prove lifecycle, cancellation and crash recovery
@@ -940,7 +941,8 @@ jobs:
           node-version: 22
           cache: npm
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund --update-notifier=false
+        timeout-minutes: 3
       - name: Require the macOS Seatbelt backend
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
       - uses: actions/setup-node@v4
@@ -982,7 +984,8 @@ jobs:
           node-version: 22
           cache: npm
       - name: Install dependencies
-        run: npm ci --prefer-offline --no-audit --no-fund
+        run: npm ci --prefer-offline --no-audit --no-fund --update-notifier=false
+        timeout-minutes: 3
       - name: Require the macOS Seatbelt backend
         id: seatbelt
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
