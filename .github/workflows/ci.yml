@@ -949,15 +949,21 @@ jobs:
         id: host-node24
         with:
           node-version: 24
-      - name: Accept checkout recovery under macOS Seatbelt
+      - name: Accept checkout recovery and SDK tool permissions under macOS Seatbelt
         if: matrix.suite == 'launch-2'
-        run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/isolated-workspace.test.mjs
-      - name: Accept tool loading and use permissions in a real SDK worker
-        if: ${{ !cancelled() && steps.host-node24.outcome == 'success' && matrix.suite == 'launch-2' }}
-        run: >-
-          node --import tsx --import ./scripts/isolate-registry.mjs --test
-          --test-name-pattern='sandbox tool loading and use permissions'
-          packages/pi-better-subagents/tests/continuation.test.mjs
+        run: |
+          # Both suites own their fixture directories and run in separate processes.
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            packages/pi-better-subagents/tests/isolated-workspace.test.mjs &
+          checkout=$!
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            --test-name-pattern='sandbox tool loading and use permissions' \
+            packages/pi-better-subagents/tests/continuation.test.mjs &
+          permissions=$!
+          status=0
+          wait "$checkout" || status=$?
+          wait "$permissions" || status=$?
+          exit "$status"
       - name: Prove completed-subagent continuation in a real SDK worker
         if: matrix.suite == 'continuation'
         run: |
