@@ -97,7 +97,7 @@ test("the six-way CI split runs the longer workspace suites once, on separate sh
   const root = fixture(t);
   workspace(root, "pi-better-server", {});
   const assignments = [
-    ["pi-better-background-tasks", 3],
+    ["pi-better-background-tasks", 2],
     ["pi-better-sandbox", 5],
     ["sandbox-diagnostics", 6],
   ];
