@@ -16,12 +16,25 @@ export default async function (pi: ExtensionAPI) {
   } });
   const packages = ["pi-better-background-tasks", "pi-better-subagents"] as const;
   const entries: Array<{ name: string; version: string; entry: string }> = [];
-  for (const name of packages) {
-    const dir = join(root, name);
+  function add(name: string, dir: string, entry: string) {
     const manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-    const entry = realpathSync(join(dir, manifest.pi.extensions[0]));
-    await (await import(pathToFileURL(entry).href)).default(api);
     entries.push({ name, version: manifest.version, entry });
+  }
+  const installedEntry = process.env.COEXIST_INSTALLED_ENTRY;
+  if (installedEntry) {
+    await (await import(pathToFileURL(installedEntry).href)).default(api);
+    pi.events.emit("pi-better-harness:runtime-generation-path-v1", { reply(paths: { background: string; subagents: string }) {
+      add(packages[0], join(paths.background, "../.."), paths.background);
+      add(packages[1], join(paths.subagents, ".."), paths.subagents);
+    } });
+  } else {
+    for (const name of packages) {
+      const dir = join(root, name);
+      const manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      const entry = realpathSync(join(dir, manifest.pi.extensions[0]));
+      await (await import(pathToFileURL(entry).href)).default(api);
+      add(name, dir, entry);
+    }
   }
   const reply = (name: string, value: unknown) => {
     const path = join(mailbox, name);
@@ -44,7 +57,7 @@ export default async function (pi: ExtensionAPI) {
           const dependency = createRequire(entries[0]!.entry).resolve("pi-better-server/package.json");
           const directory = join(dependency, "..");
           const modulePath = join(directory, "src/version.ts");
-          const resource = join(root, packages[0], "runtime-client/artifacts/darwin-arm64.json");
+          const resource = join(entries[0]!.entry, "../../runtime-client/artifacts/darwin-arm64.json");
           const hash = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
           const marker = { dependencyVersion: JSON.parse(readFileSync(dependency, "utf8")).version, dependency,
             resource, resourceHash: hash(resource), modulePath, moduleHash: hash(modulePath) };

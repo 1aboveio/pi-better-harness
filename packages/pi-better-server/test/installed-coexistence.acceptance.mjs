@@ -10,7 +10,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const [pi, fixture, mode = "baseline"] = process.argv.slice(2);
-assert.ok(pi && fixture && ["baseline", "retained"].includes(mode), "Supply absolute Pi, seeded fixture directory, and baseline or retained");
+assert.ok(pi && fixture && ["baseline", "retained", "installed-entry"].includes(mode), "Supply absolute Pi, seeded fixture directory, and baseline, retained or installed-entry");
+const installed = mode === "installed-entry";
+const pinned = mode !== "baseline";
 const root = realpathSync(fixture), agent = join(root, "agent"), cwd = join(root, "project");
 assert.equal(process.platform, "darwin", "This fixture reads the published Darwin runtime manifest");
 for (const path of [root, agent, cwd, join(root, "home"), join(root, "tmp")]) {
@@ -21,13 +23,17 @@ const npm = join(agent, "npm"), modules = join(npm, "node_modules");
 const settings = join(agent, "settings.json");
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const names = ["pi-better-background-tasks", "pi-better-subagents"];
-const fullVersion = directory => Object.fromEntries([...names, "pi-better-server"].map(name => [name, json(join(directory, name, "package.json")).version]));
+const harness = "pi-better-harness";
+const components = directory => installed ? join(directory, harness, "node_modules") : directory;
+const fullVersion = directory => Object.fromEntries([...names, "pi-better-server"].map(name => [name,
+  json(join(names.includes(name) ? components(directory) : directory, name, "package.json")).version]));
 const versionsA = ["0.23.1", "0.44.1", "0.14.1"];
 const versionsB = ["0.23.2", "0.44.2", "0.14.2"];
 const env = { PATH: [dirname(pi), process.env.PATH].join(delimiter), HOME: join(root, "home"),
   PI_CODING_AGENT_DIR: agent, TMPDIR: join(root, "tmp"), PI_SUBAGENT_DURABLE_DIR: join(root, "durable"),
   PI_SANDBOX_RECOVERY_SNAPSHOT: "off", LC_ALL: "C", npm_config_cache: join(root, "../npm"), npm_config_ignore_scripts: "true",
   npm_config_prefer_offline: "true", npm_config_fetch_retries: "0", npm_config_fetch_timeout: "8000" };
+if (installed) env.npm_config_registry = process.env.COEXIST_REGISTRY;
 const probe = fileURLToPath(new URL("./support/installed-coexistence-probe.ts", import.meta.url));
 const offline = join(root, "offline.ts");
 const release = join(root, "release-background");
@@ -60,7 +66,8 @@ async function launch(label, directory) {
   const mailbox = join(root, label);
   mkdirSync(mailbox, { mode: 0o700 });
   const run = start(label, ["--mode", "rpc", "--no-session", "--no-extensions", "-e", probe],
-    { COEXIST_MODULES: directory, COEXIST_MAILBOX: mailbox, PI_OFFLINE: "1" });
+    { COEXIST_MODULES: directory, COEXIST_MAILBOX: mailbox, PI_OFFLINE: "1",
+      ...(installed && { COEXIST_INSTALLED_ENTRY: join(modules, harness, "extensions/runtime-generation/index.ts") }) });
   const ready = await until(`${label} startup; see ${run.log}`, () => existsSync(join(mailbox, "ready")) && json(join(mailbox, "ready")));
   assert.equal(ready.pid, run.child.pid);
   let sequence = 0;
@@ -80,7 +87,7 @@ const marker = path => createHash("sha256").update(readFileSync(path)).digest("h
 const workerPidFile = join(root, "worker-pids.jsonl");
 const modelCalls = () => readFileSync(workerPidFile, "utf8").trim().split("\n").map(JSON.parse);
 const markers = directory => ({ module: marker(join(directory, "pi-better-server/src/version.ts")),
-  resource: marker(join(directory, names[0], "runtime-client/artifacts/darwin-arm64.json")) });
+  resource: marker(join(components(directory), names[0], "runtime-client/artifacts/darwin-arm64.json")) });
 const workerEvidence = async (host, result) => {
   const runId = result?.details?.runId;
   if (!runId) return { result };
@@ -105,7 +112,8 @@ try {
   if (mode === "retained") cpSync(npm, retained, { recursive: true });
   const source = mode === "retained" ? join(retained, "node_modules") : modules;
   const config = json(settings);
-  config.packages = names.map(name => `npm:${name}`);
+  config.packages = (installed ? [harness] : names).map(name => `npm:${name}`);
+  if (installed) report.harnessBefore = json(join(modules, harness, "package.json")).version;
   config.piBetterHarness = { runtime: { executionMode: "direct" }, subagents: { providerExtensions: { openai: offline }, defaultTools: "read" } };
   writeFileSync(settings, JSON.stringify(config));
   writeFileSync(join(agent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline-fixture" } }), { mode: 0o600 });
@@ -129,9 +137,17 @@ queueMicrotask(()=>{stream.push({type:'start',partial:message});stream.push({typ
   report.stages.original = original;
   const taskId = original.details?.id;
   assert.ok(taskId, JSON.stringify(original));
-  const statusA = await bg(a, "bg_task_status", { id: taskId, verbose: true });
-  const originalMeta = JSON.parse(statusA.content[0].text);
-  const observe = { action: "observe", params: { path: join(dirname(originalMeta.logPath), "meta.json"), id: taskId, owner: a.ready.owner.sessionId } };
+  let observe;
+  if (installed) observe = { tool: "runtime_task_observe", params: { id: taskId } };
+  else {
+    const statusA = await bg(a, "bg_task_status", { id: taskId, verbose: true });
+    const originalMeta = JSON.parse(statusA.content[0].text);
+    observe = { action: "observe", params: { path: join(dirname(originalMeta.logPath), "meta.json"), id: taskId, owner: a.ready.owner.sessionId } };
+  }
+  const readObservation = async host => {
+    const value = await host.request(observe);
+    return installed ? value.details ?? value : value;
+  };
   report.originalCommandPid = Number(await until("original task command did not start", () => existsSync(commandA) && readFileSync(commandA, "utf8")));
   process.kill(report.originalCommandPid, 0);
   report.stage = "pi-update";
@@ -146,6 +162,10 @@ queueMicrotask(()=>{stream.push({type:'start',partial:message});stream.push({typ
   assert.ok(alive(a));
   process.kill(report.originalCommandPid, 0);
   report.updatedWhileOriginalActive = true;
+  if (installed) {
+    report.harnessAfter = json(join(modules, harness, "package.json")).version;
+    assert.notEqual(report.harnessAfter, report.harnessBefore);
+  }
   report.stage = "post-update-A-lazy";
   report.stages.lazyA = await a.request({ action: "lazy" });
   report.stage = "post-update-A-worker";
@@ -156,8 +176,13 @@ queueMicrotask(()=>{stream.push({type:'start',partial:message});stream.push({typ
   assert.ok(alive(a));
   report.stages.lazyB = await b.request({ action: "lazy" });
   report.stages.foreignRead = await bg(b, "bg_task_status", { id: taskId, all: true, verbose: true });
-  report.stages.sharedRunning = await b.request(observe);
+  report.stages.sharedRunning = await readObservation(b);
   assert.equal(report.stages.sharedRunning.status, "running", JSON.stringify(report.stages.sharedRunning));
+  if (installed) {
+    assert.equal(report.stages.sharedRunning.sessionId, a.ready.owner.sessionId);
+    assert.equal(report.stages.sharedRunning.version, 1);
+    assert.match(report.stages.foreignRead.error, /unavailable to this live session/);
+  }
   report.stages.bWork = await bg(b, "bg_task_spawn", command(join(root, "command-B.pid"), false));
   const bId = report.stages.bWork.details?.id;
   assert.ok(bId, JSON.stringify(report.stages.bWork));
@@ -173,12 +198,12 @@ queueMicrotask(()=>{stream.push({type:'start',partial:message});stream.push({typ
     await delay(50);
   }
   report.stages.originalLog = await bg(a, "bg_task_log", { id: taskId });
-  report.stages.sharedTerminal = await b.request(observe);
+  report.stages.sharedTerminal = await readObservation(b);
   assert.equal(report.stages.sharedTerminal.status, "succeeded", JSON.stringify(report.stages.sharedTerminal));
   report.stages.terminalB = await bg(b, "bg_task_status", { id: bId, verbose: true });
   assert.match(JSON.stringify(report.stages.originalLog), /original-A-complete/);
-  const markerA = mode === "retained" ? report.beforeMarkers : report.afterMarkers;
-  assert.equal(report.stages.lazyA.serverVersion, mode === "retained" ? versionsA[2] : versionsB[2], JSON.stringify(report.stages.lazyA));
+  const markerA = pinned ? report.beforeMarkers : report.afterMarkers;
+  assert.equal(report.stages.lazyA.serverVersion, pinned ? versionsA[2] : versionsB[2], JSON.stringify(report.stages.lazyA));
   assert.equal(report.stages.lazyA.moduleHash, markerA.module);
   assert.equal(report.stages.lazyA.resourceHash, markerA.resource);
   assert.equal(report.stages.lazyA.cached, false);
@@ -186,15 +211,17 @@ queueMicrotask(()=>{stream.push({type:'start',partial:message});stream.push({typ
   report.generationIntegrity = { aExpected: versionsA[2], aObserved: report.stages.lazyA.serverVersion,
     aKeptOriginal: report.stages.lazyA.serverVersion === versionsA[2] };
   report.stage = "worker-results";
-  for (const [evidence, expectedVersion, expectedRoot] of [
-    [report.stages.workerEvidenceA, mode === "retained" ? versionsA[1] : versionsB[1], source],
-    [report.stages.workerEvidenceB, versionsB[1], modules],
+  for (const [evidence, expectedVersion, owner, expectedRoot] of [
+    [report.stages.workerEvidenceA, pinned ? versionsA[1] : versionsB[1], a, source],
+    [report.stages.workerEvidenceB, versionsB[1], b, modules],
   ]) {
     assert.equal(evidence.status, "completed", evidence.errorTail ?? JSON.stringify(evidence));
     assert.equal(evidence.expectedOutput, true);
     const call = modelCalls().find(call => call.parent === evidence.pid);
     assert.equal(call?.version, expectedVersion, JSON.stringify(call));
-    assert.equal(call.extension, join(expectedRoot, names[1], "child-ownership.ts"));
+    const expectedEntry = installed ? dirname(owner.ready.entries[1].entry) : join(expectedRoot, names[1]);
+    assert.equal(call.extension, join(expectedEntry, "child-ownership.ts"));
+    if (installed) assert.ok(expectedEntry.startsWith(join(agent, "runtime-generations-wave0") + "/"));
   }
   report.runtimeState = ["server-registration-v1.json", "server", "managed-runtime"].filter(name => existsSync(join(agent, name)));
   assert.deepEqual(report.runtimeState, []);

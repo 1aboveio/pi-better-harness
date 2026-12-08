@@ -1,5 +1,6 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { createRequire } from "node:module";
+import * as nodeModule from "node:module";
 import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
 
@@ -17,9 +18,17 @@ setInterval(() => {
   parentPort.postMessage({ type: "heartbeat" });
 }, 250).unref();
 
-// The private runtime strips types natively. Older workspace runtimes use
-// their own loader because this worker does not inherit the parent's preloads.
-if (!process.features.typescript) {
+// Node's normal stripping refuses .ts in npm packages. This hook only covers
+// this package's erasable TypeScript and stays inside the existing read worker.
+const installed = new URL(import.meta.url).pathname.split("/").includes("node_modules");
+if (installed && process.features.typescript && nodeModule.registerHooks && nodeModule.stripTypeScriptTypes) {
+  const sourceRoot = new URL("../", import.meta.url).href;
+  nodeModule.registerHooks({ load(url, context, nextLoad) {
+    if (!url.startsWith(sourceRoot) || !url.endsWith(".ts")) return nextLoad(url, context);
+    const result = nextLoad(url, { ...context, format: "module" });
+    return { ...result, source: nodeModule.stripTypeScriptTypes(Buffer.from(result.source).toString("utf8")) };
+  } });
+} else if (installed || !process.features.typescript) {
   const { register } = await import("tsx/esm/api");
   register();
 }

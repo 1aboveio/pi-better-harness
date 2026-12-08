@@ -27,10 +27,11 @@ function loadPersistedPolicyReader() {
     const module = new URL("src/runtime/domain/sandbox-policy/permission-settings.domain.mjs", pathToFileURL(server));
     return import(module.href);
 }
-export function createDirectBackgroundFrontend(pi) {
+export function createDirectBackgroundFrontend(pi, observeTask) {
     let directory;
     let sessionId;
     let workspace;
+    let observationWorkspace;
     let liveContext;
     let closed = false;
     let closing;
@@ -39,8 +40,17 @@ export function createDirectBackgroundFrontend(pi) {
     const decisions = new Map();
     const authorize = new AsyncLocalStorage();
     const offMeta = onMetaChanged(meta => {
-        if (meta && directory && directRegistry.getStore() === directory)
-            records.set(meta.id, meta);
+        if (!meta || !directory || directRegistry.getStore() !== directory)
+            return;
+        records.set(meta.id, meta);
+        if (observeTask && workspace && sessionId && !meta.ssh && !meta.remote) {
+            try {
+                observeTask({ id: meta.id, workspace: observationWorkspace ??= realpathSync(workspace), sessionId, status: meta.status, exitCode: meta.lastExitCode });
+            }
+            catch (error) {
+                console.error(`Runtime task observation unavailable for ${meta.id}: ${String(error)}`);
+            }
+        }
     });
     const runtime = createBackgroundTaskRuntime(undefined, (origin, event) => {
         getCallbackBatcher(pi).enqueue({ ...event, getSuppressionReason: () => {

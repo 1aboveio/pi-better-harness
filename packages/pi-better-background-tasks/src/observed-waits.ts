@@ -582,6 +582,11 @@ export interface ObservedWaitHostOptions {
   assertAdmission?: () => void;
   /** Fixed native adapter alone may authorize an explicit cross-owner stop. */
   authorizeParentCancellation?: (input: { requester: OwnerIdentity; operation: OperationRecord; requestId: string }) => { requestId: string; reason: string };
+  openCancellationClient?: () => {
+    ready: Promise<unknown>;
+    request(type: string, params?: { credential: string }): Promise<any>;
+    close(): void;
+  };
   prepareWorkerPolicy?: (run: WorkerRunScope) => (() => void);
   beforeParentOperation?: (operation: { operationId: string; taskId: string; token: string }) => void;
   /** Private daemon hook, evaluated before the installed watcher is dispatched. */
@@ -1721,13 +1726,7 @@ export class ObservedWaitHost {
   }
 
   private async stopThroughRuntime(ctx: ExtensionContext, taskId: string, requestId: string): Promise<StatusView> {
-    const root = realpathSync(dirname(this.storePath));
-    const registrationPath = join(root, "server-registration-v1.json");
-    const registration = JSON.parse(readFileSync(registrationPath, "utf8"));
-    if (registration.agentDir !== root || registration.version !== 1) throw new Error("not_accepted: invalid canonical runtime registration");
-    const module = "./shared-work-client.mjs";
-    const { WorkClient } = await import(module);
-    const client = new WorkClient(socketPathFor(registration.serverDir), root, ["runtime-cancellation-v1"]);
+    const client = this.options.openCancellationClient?.() ?? await this.connectCancellation();
     let submitted = false;
     try {
       await client.ready;
@@ -1752,6 +1751,16 @@ export class ObservedWaitHost {
       if (!submitted) throw new Error(`not_accepted: cancellation ${requestId}: ${message}`);
       throw new Error(`outcome_unknown: cancellation ${requestId}; reconnect and query the same request before retrying: ${message}`);
     } finally { client.close(); }
+  }
+
+  private async connectCancellation() {
+    const root = realpathSync(dirname(this.storePath));
+    const registrationPath = join(root, "server-registration-v1.json");
+    const registration = JSON.parse(readFileSync(registrationPath, "utf8"));
+    if (registration.agentDir !== root || registration.version !== 1) throw new Error("not_accepted: invalid canonical runtime registration");
+    const module = "./shared-work-client.mjs";
+    const { WorkClient } = await import(module);
+    return new WorkClient(socketPathFor(registration.serverDir), root, ["runtime-cancellation-v1"]);
   }
 
   // ---- read-only projections for list, navigator and Goal -----------------
