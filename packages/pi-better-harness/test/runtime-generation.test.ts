@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
+import backgroundTasks from "../../pi-better-background-tasks/src/index.ts";
+import { nativeBackground } from "../../pi-better-background-tasks/src/test-support/native-background.ts";
 import { retainInstalledGeneration } from "../extensions/runtime-generation/generation.ts";
 import { observeTaskRecord, taskRecordWriter } from "../extensions/runtime-generation/task-record.ts";
 
@@ -49,4 +51,47 @@ test("task observation is scoped, versioned and owned by a single producer", { s
   assert.throws(() => observeTaskRecord(agent, task.workspace, id), /Unsupported task record/);
   chmodSync(path, 0o644);
   assert.throws(() => observeTaskRecord(agent, task.workspace, id), /Unsafe task record/);
+});
+
+test("closing a foreground publishes cancellation for its active Direct task", { skip: !posix, timeout: 10_000 }, async t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "wave0-close-")));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  let owner: Awaited<ReturnType<typeof nativeBackground>> | undefined;
+  try {
+    writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { runtime: { executionMode: "direct" } } }));
+    owner = await nativeBackground({ cwd: agent, factory: pi => backgroundTasks(pi, { observeDirectTask: taskRecordWriter(agent) }) });
+    const result = await owner.execute("bg_task_spawn", {
+      shell: false, argv: [process.execPath, "-e", "setTimeout(() => {}, 15_000)"], callback: false,
+    });
+    const id = result.match(/bg_direct_[a-z0-9]+_[a-z0-9]+_\d+/)?.[0];
+    assert.ok(id, result);
+    const running = observeTaskRecord(agent, agent, id);
+    assert.equal(running.status, "running");
+    assert.equal("sessionId" in running && running.sessionId, owner.manager.getSessionId());
+    const status = await owner.execute("bg_task_status", { id, verbose: true });
+    const pid = Number(status.match(/"pid": (\d+)/)?.[1]);
+    assert.ok(Number.isSafeInteger(pid) && pid > 0, status);
+    process.kill(pid, 0);
+
+    const closing = owner;
+    owner = undefined;
+    const warnings = t.mock.method(console, "error", () => {});
+    await closing.close();
+
+    assert.deepEqual(observeTaskRecord(agent, agent, id), { ...running, status: "cancelled" });
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    const storage = join(agent, "background-direct");
+    const retained = readdirSync(storage);
+    assert.equal(retained.length, 1, "keep evidence when POSIX whole-tree cleanup is unproven");
+    assert.equal(existsSync(join(storage, retained[0]!, "tasks", id, "meta.json")), true);
+    assert.ok(warnings.mock.calls.some(call => String(call.arguments[0]).includes("Direct Background cleanup unconfirmed")));
+  } finally {
+    try { await owner?.close(); }
+    finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+      rmSync(agent, { recursive: true, force: true });
+    }
+  }
 });

@@ -201,6 +201,11 @@ queueMicrotask(()=>{stream.push({type:'start',partial:message});stream.push({typ
   report.stages.sharedTerminal = await readObservation(b);
   assert.equal(report.stages.sharedTerminal.status, "succeeded", JSON.stringify(report.stages.sharedTerminal));
   report.stages.terminalB = await bg(b, "bg_task_status", { id: bId, verbose: true });
+  assert.equal(report.stages.terminalB.error, undefined, report.stages.terminalB.error);
+  const terminalB = JSON.parse(report.stages.terminalB.content[0].text);
+  assert.equal(terminalB.id, bId);
+  assert.equal(terminalB.status, "succeeded");
+  assert.equal(terminalB.lastExitCode, 0);
   assert.match(JSON.stringify(report.stages.originalLog), /original-A-complete/);
   const markerA = pinned ? report.beforeMarkers : report.afterMarkers;
   assert.equal(report.stages.lazyA.serverVersion, pinned ? versionsA[2] : versionsB[2], JSON.stringify(report.stages.lazyA));

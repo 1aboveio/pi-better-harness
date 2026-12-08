@@ -165,9 +165,10 @@ export function createDirectBackgroundFrontend(pi, observeTask) {
             return closing ??= (async () => {
                 closed = true;
                 runtime.suspendScheduledWork();
-                offMeta();
-                if (!directory)
+                if (!directory) {
+                    offMeta();
                     return;
+                }
                 const storage = directory;
                 const active = [];
                 const errors = [];
@@ -218,6 +219,8 @@ export function createDirectBackgroundFrontend(pi, observeTask) {
                     }
                 }
                 finally {
+                    // The stop path publishes terminal metadata while shutdown is draining.
+                    offMeta();
                     clearTimeout(timer);
                     records.clear();
                     decisions.clear();

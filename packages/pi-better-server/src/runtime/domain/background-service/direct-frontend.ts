@@ -157,8 +157,7 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (
       return closing ??= (async () => {
         closed = true;
         runtime.suspendScheduledWork();
-        offMeta();
-        if (!directory) return;
+        if (!directory) { offMeta(); return; }
         const storage = directory;
         const active: BackgroundTaskMeta[] = [];
         const errors: string[] = [];
@@ -195,7 +194,13 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (
             try { rmSync(storage, { recursive: true, force: true }); }
             catch (error) { console.error(`Direct Background could not remove ${storage}: ${String(error)}`); }
           }
-        } finally { clearTimeout(timer); records.clear(); decisions.clear(); }
+        } finally {
+          // The stop path publishes terminal metadata while shutdown is draining.
+          offMeta();
+          clearTimeout(timer);
+          records.clear();
+          decisions.clear();
+        }
       })();
     },
   };
