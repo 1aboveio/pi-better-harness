@@ -1,5 +1,6 @@
 import type { SupervisorReviewRecord, SupervisorReviewRevision, SupervisorReviewSummary } from "../../../operation-coordinator/src/supervisor-reviews.ts";
 import type { Store } from "../../../operation-coordinator/src/store.ts";
+import { isEventScenario } from "./supervisor-scenarios.ts";
 
 type Reviews = ReturnType<Store["supervisorReviews"]>;
 
@@ -29,7 +30,7 @@ function summary(row: SupervisorReviewSummary) {
 function detail(row: SupervisorReviewRecord) {
   return {
     ...summary(row), draft: row.originalText, expected: row.verification, evidence: row.evidence,
-    branch: row.owner.branchId, outcomeRevision: row.outcomeRevision, eventId: row.scenario === "stall-diagnosis" ? row.subject : undefined,
+    branch: row.owner.branchId, outcomeRevision: row.outcomeRevision, eventId: isEventScenario(row.scenario) ? row.subject : undefined,
     timing: row.timing?.replaceAll("-", "_") ?? null, advice: row.advice?.replaceAll("-", "_") ?? null,
     approvedText: row.delivery?.approvedText, receipt: row.delivery?.receipt,
     attempts: row.delivery ? { count: row.delivery.attempts, lastAt: row.delivery.lastAttemptAt } : undefined,

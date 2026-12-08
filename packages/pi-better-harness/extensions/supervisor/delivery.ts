@@ -9,6 +9,7 @@ export interface ApprovedSupervisorDelivery {
   readonly owner: Readonly<{ workspace: string; sessionId: string; branchId: string }>;
   readonly outcomeId: string;
   readonly approvedText: string;
+  readonly eventId?: string;
 }
 
 export type SupervisorDeliveryState = "pending" | "in-flight" | "indeterminate";
@@ -131,7 +132,7 @@ export async function reconcileSupervisorDelivery(
   try {
     if (!recipient.appendAsCurrentWriter(() => pi.sendMessage({
       customType: SUPERVISOR_DELIVERY, content: delivery.approvedText, display: true,
-      details: { deliveryId: delivery.deliveryId },
+      details: { deliveryId: delivery.deliveryId, ...(delivery.eventId && { eventId: delivery.eventId }) },
     }, { triggerTurn: false }))) return { status: "pending", reason: "recipient-unavailable" };
   } catch (cause) {
     error = cause;

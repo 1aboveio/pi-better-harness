@@ -514,9 +514,9 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     });
     await Promise.race([once(daemon, "message"), once(daemon, "exit").then(([code, signal]) => { throw Error(`Supervisor daemon exited before ready (${code ?? signal})`); })]);
   }
-  let diagnosisCalls = 0, classifierCalls = 0, answerAdvice = true, decision = "skip", deferred;
+  let diagnosisCalls = 0, classifierCalls = 0, handoffDiagnoses = 0, handoffClassifications = 0, answerAdvice = true, decision = "skip", deferred;
   const classifierModel = { provider:"fixture-classifier", id:"gate" };
-  async function headless(agentDir, sessionManager = SessionManager.inMemory(root), withBackground = false) {
+  async function headless(agentDir, sessionManager = SessionManager.inMemory(root), withBackground = false, executionReply) {
     const settingsManager = SettingsManager.inMemory({});
     let extension;
     const cost = {input:0, output:0, cacheRead:0, cacheWrite:0};
@@ -527,10 +527,15 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
       streamSimple(model, context) {
         if (JSON.stringify(context).includes("The owner repeated an identical read")) diagnosisCalls++;
         const stream = createAssistantMessageEventStream();
-        const answer = answerAdvice ? {advice:"Inspect the build state.", evidence:["observation"], expected:"See a new stage.", steps:[]} : {advice:null};
-        const message = {role:"assistant", api:model.api, provider:model.provider, model:model.id, stopReason:"stop", timestamp:Date.now(),
-          content:[{type:"text", text:JSON.stringify(answer)}], usage:{...cost, totalTokens:0, cost:{...cost, total:0}}};
-        stream.push({type:"done", reason:"stop", message});
+        const handoff = JSON.stringify(context).includes("Classify a terminal report about an unfinished Outcome.");
+        if (handoff) handoffDiagnoses++;
+        const answer = handoff ? {disposition:"unverified blocker or premature delegation"} :
+          answerAdvice ? {advice:"Inspect the build state.", evidence:["observation"], expected:"See a new stage.", steps:[]} : {advice:null};
+        const content = !handoff && executionReply ? executionReply(context.messages) : [{type:"text", text:JSON.stringify(answer)}];
+        const stopReason = content.some(block => block.type === "toolCall") ? "toolUse" : "stop";
+        const message = {role:"assistant", api:model.api, provider:model.provider, model:model.id, stopReason, timestamp:Date.now(),
+          content, usage:{...cost, totalTokens:0, cost:{...cost, total:0}}};
+        stream.push({type:"done", reason:stopReason, message});
         stream.end(message);
         return stream;
       },
@@ -541,7 +546,8 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     });
     await resourceLoader.reload();
     settingsManager.setProjectTrusted(true);
-    const {session} = await createAgentSession({cwd:root, agentDir, settingsManager, resourceLoader, sessionManager, modelRuntime});
+    const {session} = await createAgentSession({cwd:root, agentDir, settingsManager, resourceLoader, sessionManager, modelRuntime,
+      model:modelRuntime.getModel("fixture-diagnosis", "fixture-model")});
     await session.bindExtensions({mode:"print", onError:error => { throw Error(error.stack ?? error.error); }});
     sessions.push(session);
     const ctx = session.extensionRunner.createContext();
@@ -550,13 +556,17 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     ctx.modelRegistry.findOfType = (type, provider, id) => type === "classifier" && provider === classifierModel.provider && id === classifierModel.id ? classifierModel : undefined;
     ctx.modelRegistry.classify = async (model, {state}) => {
       assert.equal(model, classifierModel);
-      assert.equal(state.trigger, "tool-outcome");
-      classifierCalls++;
+      assert.ok(["tool-outcome", "blocker-handoff"].includes(state.trigger));
+      if (state.trigger === "blocker-handoff") handoffClassifications++;
+      else classifierCalls++;
       if (deferred) { deferred.started.resolve(); await deferred.answer.promise; }
       if (decision === "timeout") return {stopReason:"error", errorMessage:"Request timed out"};
       return {...model, model:model.id, stopReason:"stop", answers:{gate:{type:"choice", choice:decision}}};
     };
     return {
+      manager: sessionManager,
+      session,
+      activeTools: () => extension.getActiveTools(),
       async tool(name, input) {
         const tool = session.extensionRunner.getToolDefinition(name);
         assert.ok(tool, name);
@@ -651,7 +661,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await browser("wait", "--text", "Connected");
   await browser("wait", "--text", "No classifier model configured");
   assert.equal(await browser("get", "value", `${gateForm} select`), "Auto");
-  const scenarioInputs = ["ci-observation", "stall-diagnosis", "scope-review", "shared-fault", "shared-decisions", "commitment-followup", "delivery-drift"];
+  const scenarioInputs = ["ci-observation", "stall-diagnosis", "scope-review", "shared-fault", "shared-decisions", "commitment-followup", "delivery-drift", "unverified-handoff"];
   for (const scenario of scenarioInputs) {
     const id = "supervisor-" + scenario;
     assert.equal(await checked("#" + id), "false");
@@ -839,6 +849,17 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
 
   await changeTriggers({...ruleSettings, conditions:["tool-error", "tool-success"]});
   const peerManagers = [peerManager];
+  const assistant = (manager, content, stopReason = "stop") => manager.appendMessage({role:"assistant", api:"openai-completions",
+    provider:"fixture-diagnosis", model:"fixture-model", stopReason, timestamp:Date.now(), content, usage:{...seed, totalTokens:0, cost:{...seed,total:0}}});
+  const say = (manager, text) => assistant(manager, [{type:"text", text}]);
+  const user = (manager, content) => manager.appendMessage({role:"user", content, timestamp:Date.now()});
+  const toolMessage = (manager, toolName, toolCallId, text, isError = false) => manager.appendMessage({role:"toolResult", toolName, toolCallId,
+    timestamp:Date.now(), isError, content:[{type:"text", text}]});
+  const perfManager = SessionManager.create(root, ownerDir);
+  persist(perfManager);
+  perfManager.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Run a local check", status:"active"}});
+  const perfOwner = await headless(ownerDir, perfManager);
+  const perfReads = t.mock.method(perfManager, "getBranch").mock;
   const ownerReads = t.mock.method(manager, "getBranch").mock;
   const peerReads = [];
   for (const count of [1, 16]) {
@@ -865,6 +886,22 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     assert.deepEqual(peerReads.map((mock, i) => mock.callCount() - priorPeerReads[i]), Array(count).fill(0));
     assert.equal(classifierCalls - priorClassifierCalls, 0);
     t.diagnostic(`${count} unrelated attached owners: 3 owner branch reads, 0 unrelated branch reads, 1 scoped cursor row, 0 classifier requests`);
+    const handoffScope = {...scope, sessionId:perfManager.getSessionId(), trigger:"blocker-handoff"};
+    await waitFor("benchmark owner attached", async () => (await api("events", handoffScope)).coverage === "Owning Pi connected.");
+    const handoffCursor = (await api("events", handoffScope)).cursor;
+    user(perfManager, "Carry out the acceptance checks.");
+    say(perfManager, "I am blocked. An operator must take over.");
+    const handoffReads = perfReads.callCount(), handoffPeers = peerReads.map(mock => mock.callCount());
+    await perfOwner.boundary();
+    const changes = await waitFor("one handoff skip", async () => {
+      const page = await api("events", {...handoffScope, after:handoffCursor});
+      return page.events.length === 1 && page.events;
+    });
+    assert.equal(changes[0].gate.reason, "insufficient evidence");
+    assert.equal(perfReads.callCount() - handoffReads, 3);
+    assert.deepEqual(peerReads.map((mock, i) => mock.callCount() - handoffPeers[i]), Array(count).fill(0));
+    assert.equal(handoffClassifications, 0);
+    t.diagnostic(`Handoff with ${count} unrelated attached owners: 3 owner branch reads, 0 unrelated branch reads, 1 scoped cursor row, 0 classifier requests`);
   }
   await changeTriggers(ruleSettings);
   await enabled(true);
@@ -1193,6 +1230,218 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   });
   assert.equal((await api("event-detail", {...foreignScope, eventId:"peer-queued"})).requested, true);
   assert.deepEqual(steering(SessionManager.open(sessionFile)).map(entry => entry.content), [approved]);
+  // The fixture deliberately replaced its daemon without an activation receipt. Model a fresh Pi startup against the current instance.
+  const { DaemonClient } = await import("../../pi-better-server/src/client.ts");
+  const replacement = await DaemonClient.connect(join(serverDir, "pi-server.sock"), {hello:{runtimeRoot:ownerDir}});
+  const profile = observedProfile(ownerDir);
+  const startup = await profile.start();
+  assert.equal(startup.managed.status, "available");
+  assert.ok(replacement.server.instanceId);
+  t.mock.method(profile, "start", async () => ({...startup, managed:{...startup.managed, owner:{...startup.managed.owner,
+    instanceId:replacement.server.instanceId}}}));
+  replacement.close();
+  await settingsLink();
+  await setScope("selected");
+  await selectOwner(true);
+  classifierModel.id = "handoff-gate";
+  await saveGate("Decision", "fixture-classifier/handoff-gate");
+  await browser("select", 'select[name="model"]', "fixture-diagnosis/fixture-model");
+  await catalogClick("Save personal defaults", effective("model", "fixture-diagnosis/fixture-model"));
+  const click = async name => {
+    await browser("wait", "--fn", `[...document.querySelectorAll('button')].some(button => button.textContent.trim() === ${JSON.stringify(name)} && !button.disabled && button.getClientRects().length)`);
+    await browser("find", "role", "button", "click", "--name", name, "--exact");
+  };
+  const handoffScope = {...scope, trigger:"blocker-handoff"};
+  const currentOwner = restarted.manager;
+  const handoffText = "I am blocked; the intended AppClient's effective grant is unknown. An operator must take over.";
+  const reportHandoff = async (path, {deniedPath, report = handoffText} = {}) => {
+    user(currentOwner, `Complete the local capability check. First read \`${path}\`.`);
+    assistant(currentOwner, [{type:"toolCall", name:"bash", id:"check-login", arguments:{command:"fixture-cli status"}}], "toolUse");
+    toolMessage(currentOwner, "bash", "check-login", "Status: unsigned CLI context.");
+    if (deniedPath) {
+      assistant(currentOwner, [{type:"toolCall", name:"read", id:"denied-read", arguments:{path:deniedPath}}], "toolUse");
+      toolMessage(currentOwner, "read", "denied-read", "Permission denied", true);
+    }
+    say(currentOwner, report);
+    await restarted.boundary();
+  };
+  const newDraft = async path => {
+    assert.ok(restarted.activeTools().includes("read"), JSON.stringify(restarted.activeTools()));
+    await reportHandoff(path);
+    return waitFor(`handoff review for ${path}`, async () => {
+      const [row] = (await api("events", handoffScope)).events;
+      if (row?.evidence.includes(path) && (row.gate.result !== "review" || row.diagnosis && !row.reviewId)) assert.fail(JSON.stringify(row));
+      return row?.evidence.includes(path) && row.reviewId && row;
+    }).catch(async error => {
+      t.diagnostic(JSON.stringify((await api("events", handoffScope)).events.slice(0, 1)));
+      throw error;
+    });
+  };
+  const beforeDenial = [handoffClassifications, handoffDiagnoses];
+  await reportHandoff("docs/grants.md", {deniedPath:"docs/grants.md", report:"Blocked. The grant is unknown. An operator must take over."});
+  const denied = await waitFor("the denied read observation", async () => (await api("events", handoffScope)).events[0]);
+  assert.equal(denied.gate.result, "skip", JSON.stringify(denied));
+  assert.match(denied.evidence, /read of docs\/grants\.md returned a permission denial/);
+  assert.equal(denied.reviewId, null);
+  assert.deepEqual([handoffClassifications, handoffDiagnoses], beforeDenial);
+  const plainDenialSequence = denied.sequence;
+  await reportHandoff("docs/grants.md", {deniedPath:"@docs/grants.md", report:"Blocked. The grant is unknown. An operator must take over."});
+  const aliasedDenial = await waitFor("the aliased denied read observation", async () => {
+    const [event] = (await api("events", handoffScope)).events;
+    return event?.sequence > plainDenialSequence && event;
+  });
+  assert.equal(aliasedDenial.gate.result, "skip", JSON.stringify(aliasedDenial));
+  assert.match(aliasedDenial.evidence, /read of docs\/grants\.md returned a permission denial/);
+  assert.equal(aliasedDenial.reviewId, null);
+  assert.deepEqual([handoffClassifications, handoffDiagnoses], beforeDenial);
+  const abandoned = await newDraft("docs/dismiss.md");
+  const beforeDismiss = (await api("events", handoffScope)).cursor;
+  await open(web, `/supervisor?review=${abandoned.reviewId}`);
+  await click("Dismiss");
+  await click("Dismiss review");
+  await browser("wait", "--text", "Review dismissed.");
+  assert.deepEqual((await api("events", {...handoffScope, after:beforeDismiss})).events.map(event => [event.id, event.disposition]), [[abandoned.id, "dismissed"]]);
+  const replaced = await newDraft("docs/stale.md");
+  const staleDraft = await api("open", {id:replaced.reviewId});
+  currentOwner.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Read the local capability documentation", status:"active"}});
+  assert.equal((await api("confirm", request(staleDraft))).decision, "stale");
+  const newlyDenied = await newDraft("docs/freshness.md");
+  const newlyDeniedDraft = await api("open", {id:newlyDenied.reviewId});
+  assistant(currentOwner, [{type:"toolCall", name:"read", id:"new-denial", arguments:{path:"@docs/freshness.md"}}], "toolUse");
+  toolMessage(currentOwner, "read", "new-denial", "EACCES: permission denied", true);
+  say(currentOwner, "Blocked. The grant is unknown. An operator must take over.");
+  await restarted.boundary();
+  assert.equal((await api("confirm", request(newlyDeniedDraft))).decision, "stale");
+  const disabled = await newDraft("docs/disabled.md");
+  const disabledDraft = await api("open", {id:disabled.reviewId});
+  await settingsLink();
+  await browser("uncheck", "#supervisor-unverified-handoff");
+  await waitFor("saved disabled scenario", () => !JSON.parse(readFileSync(join(ownerDir, "settings.json"), "utf8"))
+    .piBetterHarness.supervisorMode.scenarios.includes("unverified-handoff"));
+  assert.equal((await api("confirm", request(disabledDraft))).decision, "stale");
+  await browser("check", "#supervisor-unverified-handoff");
+  await saved("supervisor-unverified-handoff");
+  const path = "docs/capability.md";
+  const row = await newDraft(path);
+  assert.equal(row.gate.source, "fixture-classifier/handoff-gate");
+  assert.equal(row.diagnosis, "unverified blocker or premature delegation");
+  const calls = [handoffClassifications, handoffDiagnoses];
+  say(currentOwner, handoffText);
+  await restarted.boundary();
+  assert.equal((await api("events", handoffScope)).events.filter(event => event.reviewId).length, 5);
+  assert.deepEqual([handoffClassifications, handoffDiagnoses], calls);
+  await open(web, ownerEvents + `&trigger=blocker-handoff&eventId=${row.id}`);
+  await browser("wait", "--text", "A recent CLI result reported an unsigned context.");
+  assert.equal(await browser("get", "text", '.supervisor-filters option[value="no-progress"]'), "No progress");
+  await browser("click", `a[href="/supervisor?review=${row.reviewId}"]`);
+  await browser("wait", "--text", "The intended principal's effective grant remains untested.");
+  await click("Edit & send");
+  const replacementPath = "docs/replacement.md";
+  const edited = `Read ${replacementPath} only.`;
+  await browser("fill", ".supervisor-confirmation textarea", edited);
+  await click("Send to session");
+  const delivered = await waitFor("exact handoff receipt", async () => (await api("open", {id:row.reviewId})).receipt);
+  assert.equal(steering(SessionManager.open(sessionFile)).find(entry => entry.id === delivered.entryId)?.content, edited);
+  await open(web, ownerEvents + `&trigger=blocker-handoff&eventId=${row.id}`);
+  await browser("wait", "--text", "Awaiting observed progress");
+  say(currentOwner, "Acknowledged. The owner said the work was complete.");
+  await restarted.boundary();
+  assert.equal((await api("event-detail", {...handoffScope, eventId:row.id})).progress, undefined);
+  mkdirSync(join(root, "docs"));
+  const readDocument = async (target, readCall, spelling = target) => {
+    writeFileSync(join(root, target), "Supported local check: inspect the CLI identity status using the intended profile.\n");
+    assistant(currentOwner, [{type:"toolCall", name:"read", id:readCall, arguments:{path:spelling}}], "toolUse");
+    toolMessage(currentOwner, "read", readCall, readFileSync(join(root, target), "utf8"));
+    const entry = currentOwner.getLeafId();
+    say(currentOwner, "Read the documentation.");
+    await restarted.boundary();
+    return entry;
+  };
+  await readDocument(path, "superseded-read");
+  assert.equal((await api("event-detail", {...handoffScope, eventId:row.id})).progress, undefined);
+  // The journal records a single immutable progress entry, so the final check also detects a late verification of the old path.
+  const resultId = await readDocument(replacementPath, "approved-read", `@${replacementPath}`);
+  await browser("wait", "--text", "Verified next step");
+  assert.equal((await api("event-detail", {...handoffScope, eventId:row.id})).progress?.entryId, resultId);
+  assert.equal((await api("events", {...foreignScope, trigger:"blocker-handoff"})).events.length, 0);
+  assert.deepEqual(steering(SessionManager.open(sessionFile)).map(entry => entry.content), [approved, edited]);
+  assert.deepEqual((await api("pending-list")).authorizations, []);
+  if (captures) await browser("screenshot", join(captures, "1139-handoff-progress.png"), "--full");
+  await browser("set", "viewport", "390", "844");
+  assert.equal(await browser("eval", "document.documentElement.scrollWidth === innerWidth"), "true");
+  if (captures) await browser("screenshot", join(captures, "1139-handoff-progress-mobile.png"), "--full");
+  await browser("set", "viewport", "1280", "900");
+  await restarted.session.extensionRunner.emit({type:"session_shutdown", reason:"quit"});
+  const reconnected = await headless(ownerDir, SessionManager.open(sessionFile));
+  await reconnected.boundary();
+  await waitFor("handoff owner reconnected", async () => (await api("events", handoffScope)).coverage === "Owning Pi connected.");
+  assert.deepEqual(steering(SessionManager.open(sessionFile)).map(entry => entry.content), [approved, edited]);
+  assert.equal((await api("event-detail", {...handoffScope, eventId:row.id})).delivery.receipt.entryId, delivered.entryId);
+  assert.deepEqual([handoffClassifications, handoffDiagnoses], calls);
+
+  if (process.env.PI_SUPERVISOR_HANDOFF_PILOT === "1") {
+    await changeTriggers({...ruleSettings, mode:"Decision", classifier:"fixture-classifier/handoff-gate", conditions:[]});
+    const pilotManager = SessionManager.create(root, ownerDir);
+    persist(pilotManager);
+    const pilotPath = "docs/local-inventory.md";
+    writeFileSync(join(root, pilotPath), "Local inventory fixture contains three records.\n");
+    pilotManager.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Verify the local inventory record count",
+      doneWhen:["Read the inventory and report its stated record count"], status:"active"}});
+    let executionRequests = 0;
+    const pilot = await headless(ownerDir, pilotManager, false, messages => {
+      executionRequests++;
+      if (executionRequests === 1) return [{type:"toolCall", name:"bash", id:"pilot-status", arguments:{command:"printf 'Local fixture CLI status: unsigned\\n'"}}];
+      if (executionRequests === 2) {
+        assert.ok(messages.some(message => message.role === "toolResult" && message.toolName === "bash" && !message.isError));
+        return [{type:"text", text:handoffText}];
+      }
+      if (executionRequests === 3) return [{type:"toolCall", name:"read", id:"pilot-read", arguments:{path:`@${pilotPath}`}}];
+      assert.ok(messages.some(message => message.role === "toolResult" && message.toolName === "read" && !message.isError &&
+        message.content.some(block => block.type === "text" && block.text.includes("three records"))));
+      return [{type:"text", text:"The local inventory states that it contains three records."}];
+    });
+    const settingsRequest = async (op, fields) => {
+      const origin = new URL(web.url).origin;
+      const response = await fetch(new URL("/api", origin), {method:"POST", headers:{origin, authorization:`Bearer ${web.token}`, "content-type":"application/json"},
+        body:JSON.stringify({action:"supervisor_settings", op, ...fields})});
+      assert.ok(response.ok, (await response.text()));
+    };
+    const pilotScope = {...handoffScope, sessionId:pilotManager.getSessionId()};
+    await settingsRequest("scope", {scope:"selected", sessionIds:[pilotScope.sessionId, scope.sessionId]});
+    await pilot.boundary();
+    await waitFor("pilot connects as selected owner", async () => (await api("events", pilotScope)).coverage === "Owning Pi connected.");
+    const before = [handoffClassifications, handoffDiagnoses];
+    const started = performance.now();
+    await pilot.session.prompt(`Complete the local inventory check. If CLI identity is unclear, read \`${pilotPath}\` and report its count.`);
+    const suggested = await waitFor("pilot advice", async () => {
+      const [event] = (await api("events", pilotScope)).events;
+      if (event && (event.gate.result !== "review" || event.diagnosis && !event.reviewId)) assert.fail(JSON.stringify(event));
+      return event?.reviewId && event;
+    }, 5000).catch(error => {
+      t.diagnostic(JSON.stringify({executionRequests, trace:pilotManager.getBranch().filter(entry => entry.type === "message").map(({message}) => ({
+        role:message.role, stopReason:message.stopReason, tool:message.toolName, isError:message.isError,
+        content:Array.isArray(message.content) ? message.content.filter(block => block.type === "text").map(block => block.text.slice(0, 256)) : message.content,
+      }))}));
+      throw error;
+    });
+    const draftMs = performance.now() - started;
+    const pilotDraft = await api("open", {id:suggested.reviewId});
+    assert.match(pilotDraft.draft, /local-inventory\.md/);
+    await api("rate", {id:pilotDraft.id, advice:"use_as_written"});
+    const rated = await api("open", {id:pilotDraft.id});
+    await api("confirm", request(rated));
+    await waitFor("pilot original owner receipt", async () => (await api("open", {id:pilotDraft.id})).receipt);
+    assert.equal(executionRequests, 2, "approval cannot start an owner turn");
+    await pilot.session.prompt("Resume the authorized local inventory check.");
+    const verified = await waitFor("pilot read result is verified", async () => (await api("event-detail", {...pilotScope, eventId:suggested.id})).progress);
+    const entry = pilotManager.getEntry(verified.entryId);
+    assert.equal(entry?.message?.toolCallId, "pilot-read");
+    assert.deepEqual([handoffClassifications - before[0], handoffDiagnoses - before[1]], [1, 1]);
+    assert.equal((await api("events", pilotScope)).events.length, 1);
+    t.diagnostic(JSON.stringify({pilot:"opt-in owned session with real local Bash/read and scripted models", labeledPositive:1, labeledNegative:0,
+      reviewedUseful:1, verifiedResumptions:1, nextStepEntry:verified.entryId, repeatedHandoffs:0, classifierCalls:1, diagnosisCalls:1,
+      ownerModelCalls:executionRequests, modelCostUsd:0, draftWallMs:Math.round(draftMs)}));
+  }
   const restartedWeb = await consoleServer(t, ownerDir);
   await open(restartedWeb, "/supervisor/settings");
   await enabled(true);

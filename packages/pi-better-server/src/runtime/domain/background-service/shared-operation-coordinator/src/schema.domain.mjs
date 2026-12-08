@@ -18,7 +18,7 @@
 import { SCHEMA_VERSION } from "./types.domain.mjs";
 import { StoreError } from "./errors.domain.mjs";
 import { columnText, getRow, getRows, run } from "./sqlite.domain.mjs";
-import { SUPERVISOR_DELIVERY_CLAIMS_DDL, SUPERVISOR_EVENT_DDL, SUPERVISOR_RECIPIENT_INDEX, SUPERVISOR_REVIEW_DDL } from "./supervisor-review-schema.domain.mjs";
+import { SUPERVISOR_DELIVERY_CLAIMS_DDL, SUPERVISOR_EVENT_DDL, SUPERVISOR_HANDOFF_CHANGES, SUPERVISOR_RECIPIENT_INDEX, SUPERVISOR_REVIEW_DDL } from "./supervisor-review-schema.domain.mjs";
 // Enforce the handoff even for an older process still using its bundled store.
 // Unknown legacy scopes conservatively conflict with any managed root scope.
 const RESULT_ADMISSION_FENCE = `CREATE TRIGGER IF NOT EXISTS result_scope_admission_v1
@@ -418,6 +418,12 @@ export function ensureSchema(ctx, initialSchema = SCHEMA_VERSION) {
     if (!tables.includes("supervisor_events")) {
         ctx.transaction(() => { for (const statement of SUPERVISOR_EVENT_DDL)
             ctx.db.exec(statement); });
+    }
+    else {
+        for (const [name, statement] of Object.entries(SUPERVISOR_HANDOFF_CHANGES)) {
+            if (!getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", name))
+                ctx.db.exec(statement);
+        }
     }
 }
 function ensureAssignmentCleanupSchema(ctx) {

@@ -11,6 +11,7 @@ import { reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
 import { readGoalPreferences } from "pi-better-goal/src/preferences.ts";
 import { restoreOutcome } from "../task-context/outcome-state.ts";
 import { scenarioRevision } from "../settings/supervisor.ts";
+import { handoffScenario, isEventScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 import { reconcileSupervisorDelivery } from "./delivery.ts";
 import { scopeEvidence } from "./evidence.ts";
 import { verifyRuntimeOwner, type EmbeddedHost, type RuntimeOwner } from "../shared-runtime-profile.ts";
@@ -21,7 +22,7 @@ type Attachment = { client: RecipientClient; agentDir: string; writerId: string 
 const scenario = "delivery-drift";
 
 export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: RuntimeOwner, events?: {
-  verify(ctx: ExtensionContext, id: string): boolean;
+  verify(ctx: ExtensionContext, id: string, branch?: string): boolean;
   settingsChanged?(ctx: ExtensionContext): void;
   requested?(ctx: ExtensionContext, events: SupervisorEvent[]): Promise<void>;
 }, embedded?: EmbeddedHost) {
@@ -46,7 +47,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     const sessionId = ctx?.sessionManager.getSessionId();
     if (embedded) return !!sessionId && !!events && !!scenarioRevision("stall-diagnosis", sessionId);
     return !!sessionId && !!(scenarioRevision(scenario, sessionId) || scenarioRevision("commitment-followup", sessionId) ||
-      events && scenarioRevision("stall-diagnosis", sessionId));
+      events && (scenarioRevision("stall-diagnosis", sessionId) || scenarioRevision(handoffScenario, sessionId)));
   };
 
   async function eventRequest(action: string, fields: Record<string, unknown>) {
@@ -163,7 +164,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
           if (wake?.type === "runtime_supervisor_event_ready") { eventWake = true; schedule(); return; }
           if (wake?.type === "runtime_supervisor_event_verify" && wake.eventId && wake.nonce && events && ctx === active) {
             let fresh = false;
-            try { fresh = events.verify(active, wake.eventId); } catch { /* The original scope is unavailable. */ }
+            try { fresh = events.verify(active, wake.eventId, wake.branch); } catch { /* The original scope is unavailable. */ }
             void attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "verify-event", nonce: wake.nonce, fresh }).catch(() => {});
             return;
           }
@@ -184,7 +185,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         if (ctx !== active) throw new Error("Pi recipient session changed");
         connection = { client: attached, agentDir, writerId: data.writerId };
         for (const finish of waiting) finish(connection);
-        eventWake = !!events?.requested;
+        eventWake = !!events?.requested && !!scenarioRevision("stall-diagnosis", active.sessionManager.getSessionId());
         stopRuntimeWatch?.();
         stopRuntimeWatch = undefined;
         full = true;
@@ -261,16 +262,17 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     };
     const process = async ({ scenario, delivery, eventId }: Dispatch & { eventId?: string }) => {
       const { id: reviewId, deliveryId, owner, outcomeRevision, approvedText, attempts } = delivery;
-      if (!owner.branchId || !current()) return;
+      const branch = owner.branchId;
+      if (!branch || !current()) return;
       const revision = scenarioRevision(scenario, owner.sessionId);
       const generation = boundaryGeneration;
       const binding = { reviewId, deliveryId };
-      const stallFresh = () => scenario !== "stall-diagnosis" || !!eventId && events?.verify(active, eventId) === true;
+      const eventFresh = () => !isEventScenario(scenario) || !!eventId && events?.verify(active, eventId, branch) === true;
       let claimId: string | undefined;
       const result = await reconcileSupervisorDelivery(pi, {
         currentContext: current,
         allowsNoTurnAppend: () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario, owner.sessionId) === revision &&
-          stallFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId),
+          eventFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId),
         async claimPending() {
           if (!idle()) return false;
           const reply = await request("claim", binding);
@@ -292,13 +294,14 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
           wakes.delete(reviewId);
           defer(generation);
         },
-      }, { deliveryId, owner: { workspace: owner.workspace, sessionId: owner.sessionId, branchId: owner.branchId }, outcomeId: outcomeRevision, approvedText },
+      }, { deliveryId, owner: { workspace: owner.workspace, sessionId: owner.sessionId, branchId: branch }, outcomeId: outcomeRevision, approvedText,
+        eventId: scenario === handoffScenario ? eventId : undefined },
       attempts ? "indeterminate" : "pending");
       if (result.status === "receipt" && current() && (claimId || attempts > 0)) {
         await request("receipt", { ...binding, entryId: result.entryId, deliveredAt: result.deliveredAt });
       }
       if (result.status === "pending" && current()) {
-        const status = !claimId && (result.reason === "scope-changed" || !stallFresh() || !revision && scenario === "stall-diagnosis")
+        const status = !claimId && (result.reason === "scope-changed" || !eventFresh() || !revision && isEventScenario(scenario))
           ? (await request("check", binding)).status : undefined;
         if (!claimId && status !== "stale" && current()) defer(generation);
       }

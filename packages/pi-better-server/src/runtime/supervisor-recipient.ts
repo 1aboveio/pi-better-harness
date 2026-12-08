@@ -6,6 +6,7 @@ import type { SupervisorReviewRecord, SupervisorReviewRevision, SupervisorReview
 import type { CatalogAdmission } from "./catalog-admission.ts";
 import { isSqliteLockContention } from "./log-checkpoints.ts";
 import { reviewRevision } from "./supervisor-admission.ts";
+import { isEventScenario } from "./supervisor-scenarios.ts";
 
 export const SUPERVISOR_RECIPIENT_COMMAND = "runtime_supervisor_recipient";
 export const SUPERVISOR_RECIPIENT_PAGE_SIZE = 16;
@@ -15,7 +16,7 @@ const WRITER_FENCE_BUSY_MS = 250;
 type RecipientScope = { workspace: string; sessionId: string };
 export type SupervisorWake = { type: typeof SUPERVISOR_RECIPIENT_EVENT; reviewId: string } |
   { type: "runtime_supervisor_event_ready" } |
-  { type: "runtime_supervisor_event_verify"; eventId: string; nonce: string } |
+  { type: "runtime_supervisor_event_verify"; eventId: string; nonce: string; branch?: string } |
   { type: "runtime_supervisor_scope_verify"; branch: string; outcome: string; nonce: string };
 type Attachment = { authority: unknown; scope: RecipientScope; wake: (event: SupervisorWake) => void; writerId: string; events: boolean;
   checks: Map<string, (fresh: boolean | undefined) => void> };
@@ -99,9 +100,9 @@ export class SupervisorRecipientRuntime {
     if (attachment?.events) attachment.wake({ type: "runtime_supervisor_event_ready" });
   }
 
-  verifyEvent(scope: RecipientScope, eventId: string) {
+  verifyEvent(scope: RecipientScope, eventId: string, branch?: string) {
     if (!this.observing(scope)) return;
-    return this.check(scope, nonce => ({ type: "runtime_supervisor_event_verify", eventId, nonce }));
+    return this.check(scope, nonce => ({ type: "runtime_supervisor_event_verify", eventId, nonce, branch }));
   }
 
   verifyScope(scope: RecipientScope, branch: string, outcome: string) {
@@ -171,7 +172,7 @@ export class SupervisorRecipientRuntime {
       if (after !== undefined && (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0)) throw new Error("Invalid recipient cursor");
       if (reviewId !== undefined && typeof reviewId !== "string") throw new Error("Invalid Supervisor review ID");
       return { reviews: reviews.recipientDeliveries(attachment.scope, { after, id: reviewId }).map(review => ({
-        scenario: review.scenario, delivery: review.delivery!, ...(review.scenario === "stall-diagnosis" && { eventId: review.subject }),
+        scenario: review.scenario, delivery: review.delivery!, ...(isEventScenario(review.scenario) && { eventId: review.subject }),
       })) };
     }
     if (action !== "claim" && action !== "release-unsent" && action !== "receipt" && action !== "check") throw new Error("Unknown Supervisor recipient action");
@@ -194,8 +195,8 @@ export class SupervisorRecipientRuntime {
     }
     const setting = () => reviewRevision(this.settingsRoot, review.scenario, attachment.scope.sessionId);
     const revision = setting();
-    // A stall check may retire a stale draft even after its owner loses eligibility.
-    if ((!revision && (action !== "check" || review.scenario !== "stall-diagnosis")) || delivery.status !== "pending" || delivery.attempts)
+    // Event checks can retire stale deliveries after their owner loses eligibility.
+    if ((!revision && (action !== "check" || !isEventScenario(review.scenario))) || delivery.status !== "pending" || delivery.attempts)
       return { status: "unavailable" };
     let current: SupervisorReviewRevision | undefined;
     try { current = await this.current(review); } catch { return { status: "unavailable" }; }

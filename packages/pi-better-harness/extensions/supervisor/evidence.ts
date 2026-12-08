@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import type { ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { OUTCOME_ENTRY, type Outcome } from "../task-context/outcome-state.ts";
 import { EXTENSION_NAME, type PlanEntry } from "../task-context/types.ts";
+import type { handoffScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 
-export type Scenario = "stall-diagnosis" | "scope-review" | "commitment-followup";
+export type Scenario = "stall-diagnosis" | "scope-review" | "commitment-followup" | typeof handoffScenario;
 type Branch = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
 export const ENTRY = "pi-better-harness:supervisor-review";
 export const digest = (text: string) => createHash("sha256").update(text).digest("hex");
