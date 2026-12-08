@@ -128,11 +128,20 @@ async function helloServer(t: TestContext, respond: (socket: Socket, request: an
   return { socketPath, requests };
 }
 
-function hello(socket: Socket, request: any, buildId: string) {
+function hello(socket: Socket, request: any, buildId: string, instanceId = `${buildId}-instance`) {
   socket.write(JSON.stringify({ id: request.id, type: "response", success: true, data: {
-    protocolVersion: 1, piVersion: VERSION, capabilities: ["native-client-v1"], buildId, instanceId: `${buildId}-instance`,
+    protocolVersion: 1, piVersion: VERSION, capabilities: ["native-client-v1"], buildId, instanceId,
   } }) + "\n");
 }
+
+test("same-build restart retries a hello from the previous instance", async t => {
+  const f = await helloServer(t, (socket, request, attempt) => hello(socket, request, "same-build", attempt === 1 ? "old" : "replacement"));
+  const connection = await openUpgradeTransport({ socket: f.socketPath }, { resolveTarget, retryDelayMs: 1 }, AbortSignal.timeout(2000), "same-build", "old");
+  try {
+    assert.equal(connection.client.server?.instanceId, "replacement");
+    assert.deepEqual(f.requests.map(request => request.type), ["hello", "hello"]);
+  } finally { connection.client.close(); await connection.dispose?.(); }
+});
 
 test("closed old transport and valid old hello are cleaned before reaching the announced build; only hello is sent", async t => {
   const peers = new Map<number, Socket>();
@@ -175,6 +184,7 @@ for (const error of [
   Object.assign(new Error("not ready"), { code: "ENOENT" }),
   Object.assign(new Error("not ready"), { code: "ECONNREFUSED" }),
   Object.assign(new Error("not ready"), { code: "ECONNRESET" }),
+  Object.assign(new Error("not ready"), { code: "EPIPE" }),
   Object.assign(new Error("not ready"), { code: "ETIMEDOUT" }),
   new DOMException("not ready", "TimeoutError"), new Error("Timeout"),
 ]) {
@@ -263,7 +273,7 @@ for (const stage of ["target", "client"] as const) {
   });
 }
 
-test("a valid old build stops at the deadline instead of being adopted or retried forever", async t => {
+test("the original client retries with exponential backoff beyond 30 seconds", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { target, client, closed } = resources();
   Object.assign(client.server!, { buildId: "old-build", instanceId: "old-instance", piVersion: VERSION, protocolVersion: 1 });
@@ -271,53 +281,66 @@ test("a valid old build stops at the deadline instead of being adopted or retrie
   const controller = new AbortController();
   const pending = openUpgradeTransport({}, {
     resolveTarget: async () => { attempts++; return target; }, connectClient: async () => client,
-    timeoutMs: 100, retryDelayMs: 250,
+    retryDelayMs: 10_000,
   }, controller.signal, "announced-build");
-  const rejected = assert.rejects(pending, { name: "TimeoutError" });
   await nextTurn();
   assert.deepEqual(closed, { target: 1, client: 1 });
-  t.mock.timers.tick(100);
-  await rejected;
-  assert.equal(attempts, 1);
+  for (const [index, interval] of [10_000, 20_000, 40_000].entries()) {
+    t.mock.timers.tick(interval - 1);
+    await nextTurn();
+    assert.equal(attempts, index + 1);
+    if (index === 2) Object.assign(client.server!, { buildId: "announced-build" });
+    t.mock.timers.tick(1);
+    await nextTurn();
+    assert.equal(attempts, index + 2);
+  }
+  const replacement = await pending;
+  replacement.client.close();
+  await replacement.dispose?.();
   assert.equal(getEventListeners(controller.signal, "abort").length, 0);
 });
 
-test("the deadline returns even if target cleanup is delayed, while cleanup remains owned", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("cancellation returns while delayed target cleanup remains owned", async () => {
+  const controller = new AbortController();
   const { target, closed } = resources();
   const cleanup = deferred<void>();
   let cleanupStarted = false;
   const pending = openUpgradeTransport({}, {
     resolveTarget: async () => ({ ...target, close: async () => { cleanupStarted = true; await cleanup.promise; await target.close(); } }),
-    connectClient: async () => { throw new Error("connection closed"); }, timeoutMs: 100,
-  }, new AbortController().signal, "announced-build");
-  const rejected = assert.rejects(pending, { name: "TimeoutError" });
+    connectClient: async () => { throw new Error("connection closed"); },
+  }, controller.signal, "announced-build");
+  const rejected = assert.rejects(pending, { name: "AbortError" });
   await nextTurn();
   assert.equal(cleanupStarted, true);
-  t.mock.timers.tick(100);
+  controller.abort();
   await rejected;
   cleanup.resolve();
   await nextTurn();
   assert.deepEqual(closed, { target: 1, client: 0 });
 });
 
-test("the bounded deadline aborts a stalled real hello and releases its target", async t => {
+test("a stalled hello times out and the next connection reaches the new build", async t => {
   const received = deferred<Socket>();
-  const f = await helloServer(t, socket => { received.resolve(socket); });
+  const f = await helloServer(t, (socket, request, attempt) => {
+    if (attempt === 1) received.resolve(socket);
+    else hello(socket, request, "announced-build");
+  });
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const controller = new AbortController();
   let closed = 0;
   const pending = openUpgradeTransport({ socket: f.socketPath }, {
     resolveTarget: async options => ({ ...await resolveTarget(options), close: async () => { closed++; } }),
-    timeoutMs: 100,
+    attemptTimeoutMs: 100, retryDelayMs: 1,
   }, controller.signal, "announced-build");
-  const rejected = assert.rejects(pending, { name: "TimeoutError" });
   const peer = await received.promise;
   const peerClosed = once(peer, "close");
   t.mock.timers.tick(100);
-  await rejected;
   await peerClosed;
   assert.equal(closed, 1);
+  t.mock.timers.tick(1);
+  const replacement = await pending;
+  replacement.client.close();
+  await replacement.dispose?.();
   assert.equal(getEventListeners(controller.signal, "abort").length, 0);
-  assert.deepEqual(f.requests.map(request => request.type), ["hello"]);
+  assert.deepEqual(f.requests.map(request => request.type), ["hello", "hello"]);
 });

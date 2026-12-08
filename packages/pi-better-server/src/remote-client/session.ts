@@ -35,12 +35,12 @@ export interface RemoteClientSessionOptions {
   onDisconnect?: () => void;
   onLocalCommand?: (text: string) => Promise<boolean>;
   localCommandCompletions?: (prefix: string) => ReturnType<typeof remoteArgumentCompletions> | Promise<ReturnType<typeof remoteArgumentCompletions>>;
-  reconnectAfterUpgrade?: (notice: RuntimeUpgradeNotice, signal: AbortSignal) => Promise<ReplacementRemoteTransport>;
+  reconnectAfterUpgrade?: (notice: RuntimeUpgradeNotice, signal: AbortSignal, previousInstanceId?: string) => Promise<ReplacementRemoteTransport>;
   onReconnected?: (client: DaemonClient) => void;
   onUpgradeStatus?: (phase: "restarting" | "reconnecting" | "ready", notice: RuntimeUpgradeNotice) => void;
 }
 
-export interface RuntimeUpgradeNotice { operationId: string; buildId: string }
+export interface RuntimeUpgradeNotice { operationId: string; buildId: string; kind?: "restart" }
 export interface ReplacementRemoteTransport {
   client: DaemonClient;
   dispose?: () => void | Promise<void>;
@@ -53,7 +53,7 @@ class SupersededTransportError extends Error {
 function upgradeNotice(event: Presentation): RuntimeUpgradeNotice | undefined {
   if (event.type !== "runtime_upgrade" || event.phase !== "restarting") return undefined;
   if (![event.operationId, event.buildId].every(value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{5,255}$/.test(value))) return undefined;
-  return { operationId: event.operationId, buildId: event.buildId };
+  return { operationId: event.operationId, buildId: event.buildId, ...(event.kind === "restart" ? { kind: "restart" } : {}) };
 }
 
 function validateReplacement(client: DaemonClient, previous: DaemonClient, notice: RuntimeUpgradeNotice): void {
@@ -577,7 +577,7 @@ export class RemoteClientSession {
           const abort = new AbortController();
           options.onUpgradeStatus?.("restarting", notice);
           options.onUpgradeStatus?.("reconnecting", notice);
-          const replacement = await options.reconnectAfterUpgrade(notice, abort.signal);
+          const replacement = await options.reconnectAfterUpgrade(notice, abort.signal, client.server?.instanceId);
           try { validateReplacement(replacement.client, client, notice); }
           catch (error) { replacement.client.close(); await replacement.dispose?.(); throw error; }
           return this.attach(replacement.client, sessionId, options, replacement, notice);
@@ -1060,7 +1060,7 @@ export class RemoteClientSession {
         let replacement: ReplacementRemoteTransport | undefined;
         let adopted = false;
         try {
-          replacement = await reconnect(notice, abort.signal);
+          replacement = await reconnect(notice, abort.signal, previous.server?.instanceId);
           abort.signal.throwIfAborted();
           this.assertConnected();
           validateReplacement(replacement.client, previous, notice);
