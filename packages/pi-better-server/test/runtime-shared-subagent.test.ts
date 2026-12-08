@@ -25,9 +25,12 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     : sdkHost ? join(sdkHost, "dist/main.js")
       : fileURLToPath(new URL("./main.js", import.meta.resolve("@earendil-works/pi-coding-agent"))));
   const reportPath = process.env.SHARED_SUBAGENT_REPORT;
+  const startedAt = performance.now();
+  const stageMs: Record<string, number> = {};
   const report: Record<string, unknown> = { status: "started", platform: process.platform, arch: process.arch, node: process.version };
   const saveReport = (stage: string, fields: Record<string, unknown> = {}) => {
-    Object.assign(report, fields, { stage });
+    stageMs[stage] = Math.round(performance.now() - startedAt);
+    Object.assign(report, fields, { stage, stageMs });
     if (reportPath) writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
   };
   saveReport("startup");
@@ -192,16 +195,23 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal((await owner.call(backgroundStatus))?.status, "running");
   saveReport("both-tasks-active", { subagent: { id, ownerPid: attempt.capacityOwner.pid, workerPid: attempt.writerPid, sdkMain: attempt.sdkMain },
     background: { id: backgroundId, operationId, ownerPid: writer.pid } });
-  const advanced = foreground("advanced", advancedFile);
-  children.push(advanced);
-  const advancedHello = await advanced.ready;
-  assert.equal(advancedHello.sessionId, a.sessionId);
-  assert.notEqual(advancedHello.branchId, a.branchId);
   const list = { tool: "subagent_list", key: "list", params: {} };
-  assert.deepEqual(await advanced.call(list), [{ id, outcome: null }]);
-  assert.equal((await advanced.call(control("subagent_result", id))).verified, true);
-  advanced.send({ tool: "quit" }); advanced.process.stdin!.end();
-  assert.deepEqual(await advanced.exit, { code: 0, signal: null });
+  async function verifyDescendant(host: ReturnType<typeof foreground>) {
+    const hello = await host.ready;
+    assert.equal(hello.sessionId, a.sessionId);
+    assert.notEqual(hello.branchId, a.branchId);
+    assert.deepEqual(await host.call(list), [{ id, outcome: null }]);
+    assert.deepEqual(await host.call(control("subagent_result", id)), { id, status: "running", outcome: null, verified: true });
+    return hello.branchId;
+  }
+  let descendant: string | undefined;
+  if (!installedRoot) {
+    const advanced = foreground("advanced", advancedFile);
+    children.push(advanced);
+    descendant = await verifyDescendant(advanced);
+    advanced.send({ tool: "quit" }); advanced.process.stdin!.end();
+    assert.deepEqual(await advanced.exit, { code: 0, signal: null });
+  }
   const foreign = foreground("foreign", foreignFile);
   children.push(foreign);
   const foreignHello = await foreign.ready;
@@ -212,7 +222,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.match((await foreign.call(control("subagent_stop", id))).error, /exact Subagent owner/);
   foreign.send({ tool: "quit" }); foreign.process.stdin!.end();
   assert.deepEqual(await foreign.exit, { code: 0, signal: null });
-  saveReport("branch-ancestry-verified", { ancestry: { id, launchAnchor: a.branchId, descendant: advancedHello.branchId, sibling: foreignHello.branchId } });
+  saveReport("sibling-refusal-verified");
   let updated: ReturnType<typeof foreground> | undefined;
   if (installedRoot) {
     const artifacts = read(process.env.SHARED_SUBAGENT_ARTIFACTS!);
@@ -230,11 +240,15 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const before = verifyInstalled(artifacts.candidate);
     assert.equal(a.identity, artifacts.serverIdentities[a.version]);
     const pi = process.env.SHARED_SUBAGENT_INSTALLED_PI!;
+    saveReport("update-started");
     await promisify(execFile)(pi, ["update", "--extensions", "--no-approve"], { cwd: workspace, timeout: 18000,
       env: { ...process.env, HOME: directory, PI_CODING_AGENT_DIR: agent } });
-    updated = foreground("updated");
+    saveReport("update-process-exited");
+    // The upgraded host can prove descendant access while the original attempt is still active.
+    updated = foreground("updated", advancedFile);
     children.push(updated);
     const newer = await updated.ready;
+    saveReport("updated-ready");
     assert.notEqual(newer.version, a.version);
     assert.notEqual(newer.identity, a.identity);
     assert.equal(newer.identity, artifacts.serverIdentities[newer.version]);
@@ -243,11 +257,13 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     assert.equal(retainedAttempt.writerPid, attempt.writerPid);
     assert.equal(retainedAttempt.sdkMain, foregroundSdkMain);
     const after = verifyInstalled(artifacts.next);
-    assert.deepEqual(await updated.call(control("subagent_result", id)), { id, status: "running", outcome: null, verified: true });
+    descendant = await verifyDescendant(updated);
     assert.equal((await updated.call(backgroundStatus))?.status, "running");
     t.diagnostic(JSON.stringify({ update: [a.version, newer.version], identities: [a.identity, newer.identity], active: id, backgroundId }));
     saveReport("update-observed", { update: { piVersion: artifacts.piVersion, command: ["pi", "update", "--extensions", "--no-approve"], before, after, updatedForeground: newer } });
   }
+  assert.ok(descendant);
+  saveReport("branch-ancestry-verified", { ancestry: { id, launchAnchor: a.branchId, descendant, sibling: foreignHello.branchId } });
   for (let index = 0; index < 30; index++) bg.accept("capacity", String(index), "fixture", writer, { capacity: 32 });
   assert.equal(count(), 32);
   assert.match(JSON.stringify(await owner.call(backgroundLaunch("over-background-capacity"))), /capacity reached/);
@@ -307,13 +323,17 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const ownerExit = "owner-exit";
   const ownerExitDigest = createHash("sha256").update(ownerExit).digest("hex");
   writeFileSync(join(directory, `control-${ownerExitDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
+  saveReport("owner-exit-spawning");
   const exitedId = (await owner.call(launch(ownerExit))).details?.runId;
   assert.ok(exitedId);
+  saveReport("owner-exit-admitted", { ownerExit: { id: exitedId } });
   await until("owner-exit worker bootstrapped", () => requests.includes(ownerExit) ? true : undefined);
   const orphan = JSON.parse(String(operation(exitedId)?.data));
   workerPids.add(orphan.writerPid);
+  saveReport("owner-exit-bootstrapped", { ownerExit: { id: exitedId, workerPid: orphan.writerPid } });
   owner.process.kill("SIGKILL");
   assert.deepEqual(await owner.exit, { code: null, signal: "SIGKILL" });
+  saveReport("owner-exit-killed");
   assert.equal(count(), 1);
   writeFileSync(join(directory, `release-${ownerExitDigest}`), "");
   await until("dead owner work settled without replay", () => operation(exitedId)?.outcome === "outcome_unknown" ? true : undefined);
@@ -326,6 +346,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(requests.filter(prompt => prompt === ownerExit).length, 1);
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM shared_subagent_attempts_v1").get()?.count, 3);
   assert.equal(existsSync(join(agent, "operation-coordinator.sqlite")), false);
+  saveReport("owner-exit-no-replay", { ownerExit: { id: exitedId, outcome: "outcome_unknown", executions: 1 } });
   const metrics = async (sessions: number) => observer.call({ tool: "metrics", sessions });
   const maintenanceReads = [];
   for (const sessions of [1, 16]) {
