@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, writeFileSync, existsSync, truncateSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync, existsSync, truncateSync } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -98,7 +98,9 @@ test("replacement manager revokes queued mechanical folds and close releases the
     execFileSync(executable, ["--import", "tsx", "--import", fileURLToPath(new URL("../../../scripts/isolate-registry.mjs", import.meta.url)), "--test", "--test-name-pattern=replacement manager revokes", fileURLToPath(import.meta.url)], { timeout: 20000, env: process.env });
     return;
   }
-  const root = process.env.PI_CODING_AGENT_DIR!, id = "fold_revoked";
+  const agentDir = process.env.PI_CODING_AGENT_DIR!, id = "fold_revoked";
+  mkdirSync(agentDir, { recursive: true });
+  const root = mkdtempSync(join(agentDir, "fold-revoked-"));
   const { createSubagentLaunch } = await import("../src/runtime/subagent-launch.ts");
   const first = await createSubagentLaunch(root, "fold-first", {});
   let second: any;
@@ -126,8 +128,9 @@ test("a stalled failure worker can be replaced by the same journal owner", { tim
     return;
   }
   const { createSubagentLaunch } = await import("../src/runtime/subagent-launch.ts");
-  const root = process.env.PI_CODING_AGENT_DIR!, id = "fold_retry";
-  mkdirSync(root, { recursive: true });
+  const agentDir = process.env.PI_CODING_AGENT_DIR!, id = "fold_retry";
+  mkdirSync(agentDir, { recursive: true });
+  const root = mkdtempSync(join(agentDir, "fold-retry-"));
   const windowMs = 40;
   const host = await createSubagentLaunch(root, "same-owner", {}, windowMs);
   try {

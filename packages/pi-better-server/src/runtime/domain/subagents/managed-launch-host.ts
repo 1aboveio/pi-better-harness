@@ -10,7 +10,7 @@ import extension from "./index.ts";
 import { bindRuntimeOutcomeStore } from "./assignment-outcomes.ts";
 import { catalogSnapshotFromWire } from "./catalog-store.ts";
 import { openLaunchJournal, launchDigest } from "./managed-launch-journal.mjs";
-import { baseDir, nextRunId, processStartToken, listMetas, notifyRunRemoved, writeMeta, listActiveMetasForParent, effectiveStatus, readMeta, readParkRecord, updateParkRecord } from "./registry.ts";
+import { baseDir, nextRunId, processStartToken, listMetas, notifyRunRemoved, writeMeta, listActiveMetasForParent, effectiveStatus, readMeta, readParkRecord, runDir, updateParkRecord, type RunMeta } from "./registry.ts";
 import { recoverLaunchMetadata } from "./managed-launch-recovery.ts";
 import { assertSubagentHandoff } from "./managed-launch-ownership.ts";
 import { createOwnerCapacityGates } from "./capacity.mjs";
@@ -165,26 +165,68 @@ export class ManagedSubagentHost {
         this.path = join(root, "operation-coordinator.sqlite");
         const active = listMetas({ includeArchived: false });
         assertSubagentHandoff(active, root);
-        const opened = openLaunchJournal(this.path, sharedStore);
+        const opened = openLaunchJournal(this.path, sharedStore, instance);
         this.journal = opened.journal;
         const unbind = sharedStore ? bindRuntimeOutcomeStore(root, sharedStore as Parameters<typeof bindRuntimeOutcomeStore>[1]) : () => {};
         this.closeJournal = () => { try { unbind(); } finally { opened.close(); } };
         try {
-            for (const meta of active) {
-                if (meta.management?.root !== root || !processExists(meta.pid) || processStartToken(meta.pid) !== meta.pidStartTime) continue;
-                const attempt = this.journal.attempt(meta.id), lease = readConversationLease(meta.sessionId);
-                if (!attempt || attempt.sessionId !== meta.sessionId || !lease || lease.token !== attempt.lease || lease.attemptId !== meta.id) {
-                    throw new Error(`writer-authority-unknown: ${meta.id}`);
+            // The daemon holds the registered transport's owner claim. Hold the
+            // journal write lock during inspection so bootstrap cannot publish a
+            // writer between the evidence check and the epoch change.
+            const { epoch, verified } = this.journal.recoverEpoch(instance, (previous, nextEpoch, intents) => {
+                const owns = (meta: Readonly<RunMeta>) => meta.management?.root === root
+                    && meta.management.instance === previous?.instance && meta.management.epoch === previous?.epoch;
+                const adopt = active.filter(meta => meta.management?.root === root && ["running", "orphaned"].includes(meta.status));
+                for (const meta of adopt) {
+                    const attempt = this.journal.attempt(meta.id);
+                    if (!owns(meta) || !attempt || attempt.sessionId !== meta.sessionId) {
+                        throw new Error(`launch-recovery-owner-unverified: ${meta.id}`);
+                    }
+                    if (!processExists(meta.pid) || processStartToken(meta.pid) !== meta.pidStartTime) continue;
+                    const lease = readConversationLease(meta.sessionId);
+                    if (!lease || lease.token !== attempt.lease || lease.attemptId !== meta.id) {
+                        throw new Error(`writer-authority-unknown: ${meta.id}`);
+                    }
                 }
-            }
+                const missing: RunMeta[] = [];
+                const recovered = new Map<string, RunMeta>();
+                for (const intent of intents) {
+                    if (!previous || intent.epoch !== previous.epoch) throw new Error("launch-recovery-owner-unverified: intent epoch differs from prior management");
+                    for (const attempt of JSON.parse(intent.attempts)) {
+                        const frozen = attempt.recoveryMeta as RunMeta | undefined;
+                        if (!/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(attempt.id) || recovered.has(attempt.id)
+                            || !frozen || !owns(frozen) || frozen.id !== attempt.id || frozen.sessionId !== attempt.sessionId || frozen.status !== "running") {
+                            throw new Error(`launch-recovery-owner-unverified: ${attempt.id}`);
+                        }
+                        const meta = readMeta(attempt.id);
+                        if (meta) {
+                            if (!owns(meta) || meta.id !== attempt.id || meta.sessionId !== attempt.sessionId) {
+                                throw new Error(`launch-recovery-owner-unverified: ${attempt.id}`);
+                            }
+                            recovered.set(attempt.id, meta);
+                        } else {
+                            if (lstatSync(join(runDir(attempt.id), "meta.json"), { throwIfNoEntry: false })) {
+                                throw new Error(`launch-recovery-owner-unverified: unreadable metadata for ${attempt.id}`);
+                            }
+                            const metadata = recoverLaunchMetadata(attempt, { root, instance, epoch: nextEpoch }, {
+                                pidExists: processExists, startToken: processStartToken, lease: readConversationLease,
+                            });
+                            recovered.set(attempt.id, metadata);
+                            missing.push(metadata);
+                        }
+                    }
+                }
+                return { previous, intents, adopt, missing, owns, recovered };
+            });
+            this.epoch = epoch;
             const priorFold = failureFoldRevocations.get(root);
             if (priorFold) Atomics.store(priorFold, 0, 1);
-            this.epoch = this.journal.epoch(instance);
             failureFoldRevocations.set(root, this.foldRevocation);
             // An unpublished reservation cannot have dispatched task code. Release
             // only a proven-dead manager's claim before SDK reconciliation sees it.
             for (const claim of (sharedStore as any)?.listResumeClaims() ?? []) {
-                if (!["claimed", "published"].includes(claim.state) || !/^(managed-)?subagents:/.test(claim.lease?.ownerId ?? "")) continue;
+                if (!["claimed", "published"].includes(claim.state) || !verified.previous
+                    || claim.lease?.ownerId !== `managed-subagents:${verified.previous.instance}`) continue;
                 const pid = claim.lease.pid;
                 if (!pid) continue;
                 if (processExists(pid) && (!claim.lease.processStartToken || Buffer.from(processStartToken(pid) ?? "").toString("base64url") === claim.lease.processStartToken || !processStartToken(pid))) continue;
@@ -196,7 +238,7 @@ export class ManagedSubagentHost {
                     const wait = (sharedStore as any).getWait({ waitId: claim.waitId, generation: claim.generation });
                     const prior = wait?.park?.attemptId ? readMeta(wait.park.attemptId) : undefined;
                     const park = prior ? readParkRecord(prior.id) : undefined;
-                    if (!prior || prior.management?.root !== root || claim.lease.ownerId !== `managed-subagents:${prior.management.instance}` || !park?.checkpoint) continue;
+                    if (!prior || !verified.owns(prior) || !park?.checkpoint) continue;
                     if (readConversationLease(prior.sessionId) && (!claim.lease.processStartToken || !releaseUnspawnedConversationLease({
                         sessionId: prior.sessionId, attemptId: claim.attemptId, managerPid: pid, managerStart: claim.lease.processStartToken,
                         canProveUnspawned: () => { this.journal.current(this.epoch); return !this.journal.attempt(claim.attemptId) && !readMeta(claim.attemptId); },
@@ -213,21 +255,18 @@ export class ManagedSubagentHost {
                     claimId: claim.claimId, claimToken: claim.claimToken, outcome: "ready",
                     reason: "Recovered unpublished reservation after exact manager exit" });
             }
-            for (const attempt of this.journal.unresolvedAttempts()) {
-                if (readMeta(attempt.id)) continue;
-                const meta = recoverLaunchMetadata(attempt, { root, instance, epoch: this.epoch }, {
-                    pidExists: processExists, startToken: processStartToken, lease: readConversationLease,
-                });
-                writeMeta(meta, { ifAbsent: true });
-                active.push(meta);
+            for (const meta of verified.missing) {
+                if (!writeMeta(meta, { ifAbsent: true })) throw new Error(`launch-recovery-metadata-changed: ${meta.id}`);
             }
-            for (const intent of this.journal.pendingIntents()) {
-                this.journal.finishRecovery(intent.owner, intent.request_key, this.epoch, this.recoveredResult(intent));
+            for (const intent of verified.intents) {
+                this.journal.finishRecovery(intent.owner, intent.request_key, this.epoch, this.recoveredResult(intent, id => verified.recovered.get(id)));
             }
-            for (const meta of active) {
-                if (meta.management?.root !== root || (meta.status !== "running" && meta.status !== "orphaned")) continue;
-                writeMeta({ ...meta, management: { root, instance, epoch: this.epoch },
-                    supervisionInterruptedAt: meta.supervisionInterruptedAt ?? Date.now(), supervisionInterruptedReason: "runtime-recovery" });
+            for (const meta of verified.adopt) {
+                writeMeta(meta, { patch: current => verified.owns(current) && current.sessionId === meta.sessionId
+                    && ["running", "orphaned"].includes(current.status) ? {
+                        management: { root, instance, epoch: this.epoch },
+                        supervisionInterruptedAt: current.supervisionInterruptedAt ?? Date.now(), supervisionInterruptedReason: "runtime-recovery",
+                    } : undefined });
             }
         } catch (error) {
             Atomics.store(this.foldRevocation, 0, 1);
@@ -406,9 +445,9 @@ export class ManagedSubagentHost {
         this.tail = result;
         return result;
     }
-    private recoveredResult(intent: { attempts: string }) {
+    private recoveredResult(intent: { attempts: string }, readRun = readMeta) {
         const ids = JSON.parse(intent.attempts).map(({ id }: any) => id);
-        const runs = ids.map((id: string) => readMeta(id));
+        const runs = ids.map((id: string) => readRun(id));
         const status = !ids.length ? "not_launched" : runs.every(Boolean) ? "recovered" : "outcome_unknown";
         return { details: { status, attempts: ids, runs: runs.filter(Boolean).map((meta: any) => ({
             runId: meta.id, sessionId: meta.sessionId, status: meta.status,

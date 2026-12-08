@@ -4,6 +4,9 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fork } from "node:child_process";
 import { once } from "node:events";
+import type { LaunchIntent } from "../../operation-coordinator/src/subagent-launch.ts";
+
+type ManagementIdentity = { instance: string; epoch: number };
 
 test("real SQLite launch journal retains exact retry identity and bootstrap fences epoch, lease and frozen policy", async () => {
   const base = resolve("../../.work/761"); mkdirSync(base, { recursive: true });
@@ -41,7 +44,12 @@ test("real SQLite launch journal retains exact retry identity and bootstrap fenc
     assert.throws(() => verifyManagedBootstrap(env), /already has a writer/);
     lease.release();
     assert.throws(() => verifyManagedBootstrap(env), /ENOENT/);
-    const successor = journal.epoch("replacement-server");
+    assert.throws(() => journal.epoch("replacement-server"), /verifies execution ownership/);
+    const { epoch: successor } = journal.recoverEpoch("replacement-server", (previous: ManagementIdentity | undefined, _next: number, [intent]: LaunchIntent[]) => {
+      assert.deepEqual({ ...previous }, { instance: "first-server", epoch });
+      assert.ok(intent);
+      assert.deepEqual(JSON.parse(intent.attempts).map((entry: { token: string }) => entry.token), [attempt.token]);
+    });
     assert.equal(successor, epoch + 1);
     assert.throws(() => verifyManagedBootstrap(env), /epoch\/token/);
     assert.throws(() => journal.prepare("owner", "request", epoch, { id }), /stale-runtime-epoch/);
@@ -67,7 +75,13 @@ test("SQLite launch-intent writer SIGKILL retains one attempt, recipe and token 
   assert.equal(code, null); assert.equal(signal, "SIGKILL");
   const { journal: recovered, close } = openLaunchJournal(path);
   try {
-    const epoch = recovered.epoch("replacement-server");
+    assert.throws(() => recovered.epoch("replacement-server"), /verifies execution ownership/);
+    const { epoch } = recovered.recoverEpoch("replacement-server", (previous: ManagementIdentity | undefined, _next: number, [intent]: LaunchIntent[]) => {
+      assert.equal(previous?.epoch, publication.epoch);
+      assert.ok(intent);
+      assert.equal(intent.owner, "original-recipient");
+      assert.equal(JSON.parse(intent.attempts)[0].token, publication.token);
+    });
     assert.equal(epoch, publication.epoch + 1);
     const replay = recovered.accept("original-recipient", "one-launch", "same-request", epoch);
     assert.equal(replay.prior, true);

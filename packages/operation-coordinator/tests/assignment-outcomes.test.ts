@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { createHarness, cleanupHarnesses, registerOperation, removeAssignmentOperationBinding, parentOwner, workerOwner } from "./support.ts";
+import { createHarness, cleanupHarnesses, registerOperation, removeAssignmentOperationBinding, removeCoordinationSchema, parentOwner, workerOwner } from "./support.ts";
 import { SCHEMA_VERSION, type AssignmentOutcomeInput } from "../index.ts";
 import { DatabaseSync } from "node:sqlite";
 
@@ -136,6 +136,7 @@ test("version 1 migrates without losing dependency evidence or published writer 
     const db = new DatabaseSync(h.path);
     // The fixture removes additive schema too, matching an actual v1 database.
     for (const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND (name GLOB 'assignment_change_*' OR name GLOB 'background_recovery_*')").all()) db.exec(`DROP TRIGGER "${row.name}"`);
+    removeCoordinationSchema(db);
     removeAssignmentOperationBinding(db);
     db.exec("DROP TABLE assignment_outcome_waits; DROP TABLE assignment_outcomes; DROP TABLE assignment_attempts; DROP TABLE assignment_bindings; ALTER TABLE outbox_events DROP COLUMN event_type; DROP INDEX waits_expiry; DROP INDEX waits_one_pending_per_owner; ALTER TABLE waits DROP COLUMN dispatch_disarmed; CREATE UNIQUE INDEX waits_one_pending_per_owner ON waits (owner_kind, owner_session_id, coalesce(owner_branch_id, '')) WHERE phase NOT IN ('consumed', 'cancelled'); UPDATE schema_meta SET value = '1' WHERE key = 'schema_version'");
     db.close();
@@ -195,6 +196,7 @@ test("version 2 outcome migration preserves receipts and disarms the historical 
     h.closeStore();
     const db = new DatabaseSync(h.path);
     removeAssignmentOperationBinding(db);
+    removeCoordinationSchema(db);
     db.exec("DROP TABLE assignment_attempts; DROP INDEX waits_expiry; DROP INDEX waits_one_pending_per_owner; ALTER TABLE waits DROP COLUMN dispatch_disarmed; CREATE UNIQUE INDEX waits_one_pending_per_owner ON waits (owner_kind, owner_session_id, coalesce(owner_branch_id, '')) WHERE phase NOT IN ('consumed', 'cancelled'); UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'");
     db.close();
     h.reopen();

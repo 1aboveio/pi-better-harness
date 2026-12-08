@@ -58,13 +58,15 @@ for (const pollution of ["foreign-table", "old-journal-only"]) {
   });
 }
 
-test("launch journal refuses a future coordinator version before creating launch tables", (t) => {
+test("launch journal refuses a future coordinator version without changing its schema", (t) => {
   const { path } = location(t); openStore({ path }).close();
   const db = new DatabaseSync(path);
   try {
+    const objects = () => db.prepare("SELECT name,sql FROM sqlite_master ORDER BY name").all();
+    const before = objects();
     db.prepare("UPDATE schema_meta SET value='999' WHERE key='schema_version'").run();
     assert.throws(() => openLaunchJournal(path), /schema version 999/);
-    assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE name IN ('subagent_launch_intents', 'subagent_management')").all(), []);
+    assert.deepEqual(objects(), before);
     assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value, "999");
   } finally { db.close(); }
 });

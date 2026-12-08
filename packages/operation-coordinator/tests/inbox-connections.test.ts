@@ -7,6 +7,49 @@ import { cleanupHarnesses, createHarness, workerOwner, parentOwner } from "./sup
 
 afterEach(cleanupHarnesses);
 
+test("outermost inbox writes roll back a busy commit while a peer still reads", () => {
+    const h = createHarness(), source = new DatabaseSync(h.path), derived = new DatabaseSync(":memory:");
+    const path = h.path + ".background";
+    const inbox = new AssignmentInbox(path, derived, { entityPrefix: "background:" });
+    const reader = new DatabaseSync(path);
+    try {
+        const readPosition = reader.prepare("SELECT received, applied FROM position");
+        reader.exec("BEGIN");
+        assert.equal(readPosition.get(), undefined);
+        assert.throws(() => inbox.receive(source, "source"), /database is locked/);
+        assert.equal(derived.isTransaction, false, "failed receive releases the owner's transaction");
+        assert.equal(inbox.metrics.repairs, 0);
+        reader.exec("ROLLBACK");
+
+        const batch = inbox.receive(source, "source");
+        assert.ok(batch.has("*"));
+        reader.exec("BEGIN");
+        assert.ok(readPosition.get());
+        assert.throws(() => inbox.acknowledge(batch, true), /database is locked/);
+        assert.equal(derived.isTransaction, false, "failed acknowledgement releases the owner's transaction");
+        assert.equal(inbox.metrics.pending, 1);
+        inbox.close();
+        reader.exec("ROLLBACK");
+
+        const reopened = new AssignmentInbox(path, derived, { entityPrefix: "background:" });
+        try {
+            reopened.acknowledge(batch, true);
+            assert.equal(reopened.metrics.pending, 0);
+            derived.exec("CREATE TABLE retained(value); BEGIN; INSERT INTO retained VALUES (42)");
+            reader.exec("BEGIN IMMEDIATE");
+            assert.throws(() => reopened.receive(source, "replacement"), /database is locked/);
+            assert.equal(derived.isTransaction, true, "nested failure preserves the caller's transaction");
+            reader.exec("ROLLBACK");
+            derived.exec("COMMIT");
+            assert.equal(derived.prepare("SELECT value FROM retained").get()?.value, 42);
+            assert.equal(reopened.metrics.pending, 0);
+        } finally {
+            if (derived.isTransaction) derived.exec("ROLLBACK");
+            reopened.close();
+        }
+    } finally { reader.close(); derived.close(); source.close(); h.closeStore(); }
+});
+
 test("two inbox consumers share a handle without sharing positions or attachment ownership", () => {
     const h = createHarness(), source = new DatabaseSync(h.path), derived = new DatabaseSync(":memory:");
     const assignment = new AssignmentInbox(h.path + ".assignments", derived);

@@ -1,6 +1,6 @@
 // Generated canonical coordinator. Do not edit directly.
 /**
- * Schema v5 for the durable operation coordinator.
+ * Base schema for the durable operation coordinator.
  *
  * The store refuses to open a database whose recorded version it does not
  * understand, and leaves the file untouched. An unreadable or newer database
@@ -343,7 +343,7 @@ function existingTables(ctx) {
  * Create the schema on an empty database, or verify the recorded version.
  * Any mismatch refuses without modifying the file.
  */
-export function ensureSchema(ctx) {
+export function ensureSchema(ctx, initialSchema = SCHEMA_VERSION) {
     const tables = existingTables(ctx);
     const hasMeta = tables.includes("schema_meta");
     if (!hasMeta) {
@@ -355,7 +355,7 @@ export function ensureSchema(ctx) {
                 ctx.db.exec(statement);
             if (process.platform === "win32")
                 ctx.db.exec(WINDOWS_CLEANUP_PROOF_GUARD);
-            run(ctx, "INSERT INTO schema_meta (key, value) VALUES (?, ?)", SCHEMA_VERSION_KEY, String(SCHEMA_VERSION));
+            run(ctx, "INSERT INTO schema_meta (key, value) VALUES (?, ?)", SCHEMA_VERSION_KEY, String(initialSchema));
         });
         return;
     }
@@ -365,7 +365,7 @@ export function ensureSchema(ctx) {
     }
     const raw = columnText(row, "value");
     const recorded = Number(raw);
-    if (!Number.isInteger(recorded) || recorded < 1) {
+    if (!Number.isSafeInteger(recorded) || recorded < 1 || String(recorded) !== raw) {
         throw new StoreError("schema-version", `The database records schema version ${JSON.stringify(raw)}, which is not a usable version. Records are left in place.`);
     }
     if (recorded > SCHEMA_VERSION) {

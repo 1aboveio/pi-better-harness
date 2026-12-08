@@ -8,9 +8,20 @@
  */
 import { columnBoolean, columnJson, columnNullableNumber, columnNullableText, columnNumber, columnText, getRow, getRows, } from "./sqlite.mjs";
 import { StoreError } from "./errors.mjs";
+import { RECORD_STATES } from "./compatibility.mjs";
+function storedState(row, column, values) {
+    const value = columnText(row, column);
+    if (!values.includes(value)) {
+        throw new StoreError("coordination-compatibility", `Unknown state in ${column}. Update the runtime to read this record. The record is left in place.`);
+    }
+    return value;
+}
+function terminalOutcome(row) {
+    return row.terminal_outcome === null ? null : storedState(row, "terminal_outcome", RECORD_STATES.outcome);
+}
 // ---- owner identity -----------------------------------------------------
 export function ownerFromRow(row, prefix = "owner") {
-    const kind = columnText(row, `${prefix}_kind`);
+    const kind = storedState(row, `${prefix}_kind`, RECORD_STATES.owner);
     return {
         kind,
         sessionId: columnText(row, `${prefix}_session_id`),
@@ -41,11 +52,11 @@ export function mapOperation(row) {
         supervision: columnJson(row, "supervision_json"),
         authorityRef: columnNullableText(row, "authority_ref"),
         intentRef: columnNullableText(row, "intent_ref"),
-        phase: columnText(row, "phase"),
-        health: columnText(row, "health"),
+        phase: storedState(row, "phase", RECORD_STATES.operation),
+        health: storedState(row, "health", RECORD_STATES.health),
         healthReason: columnNullableText(row, "health_reason"),
         terminalRevision: columnNumber(row, "terminal_revision"),
-        terminalOutcome: columnNullableText(row, "terminal_outcome"),
+        terminalOutcome: terminalOutcome(row),
         terminalEventId: columnNullableText(row, "terminal_event_id"),
         terminalDetailLost: columnBoolean(row, "terminal_detail_lost"),
         terminalReason: columnNullableText(row, "terminal_reason"),
@@ -120,7 +131,7 @@ export function readDependencies(ctx, waitId, generation) {
         operationId: columnText(row, "operation_id"),
         link: columnText(row, "link"),
         terminalRevision: columnNumber(row, "terminal_revision"),
-        terminalOutcome: columnNullableText(row, "terminal_outcome"),
+        terminalOutcome: terminalOutcome(row),
         settledAt: columnNullableNumber(row, "settled_at"),
     }));
 }
@@ -145,7 +156,7 @@ export function mapWait(ctx, row) {
         waitId,
         generation,
         owner: ownerFromRow(row),
-        phase: columnText(row, "phase"),
+        phase: storedState(row, "phase", RECORD_STATES.wait),
         phaseReason: columnNullableText(row, "phase_reason"),
         cancelEpoch: columnNumber(row, "cancel_epoch"),
         continuationNote: columnText(row, "continuation_note"),
@@ -176,7 +187,7 @@ export function mapClaim(row) {
         waitId: columnText(row, "wait_id"),
         generation: columnNumber(row, "generation"),
         cancelEpoch: columnNumber(row, "cancel_epoch"),
-        state: columnText(row, "state"),
+        state: storedState(row, "state", RECORD_STATES.claim),
         attemptId: columnNullableText(row, "attempt_id"),
         launchToken: columnNullableText(row, "launch_token"),
         lease: columnJson(row, "lease_json") ?? { ownerId: "unknown" },
@@ -254,16 +265,17 @@ export function mapOutbox(ctx, row) {
     const generation = columnNumber(row, "generation");
     const operationId = columnText(row, "operation_id");
     const terminalRevision = columnNumber(row, "terminal_revision");
+    const type = storedState(row, "event_type", RECORD_STATES.outboxType);
     return {
         eventId: columnText(row, "event_id"),
-        type: columnText(row, "event_type"),
+        type,
         operationId,
         terminalRevision,
         waitId,
         generation,
         recipient: ownerFromRow(row, "recipient"),
-        evidence: row.event_type === "assignment-outcome" ? readPins(ctx, waitId, generation, false) : readPinsForRevision(ctx, waitId, generation, operationId, terminalRevision),
-        state: columnText(row, "state"),
+        evidence: type === "assignment-outcome" ? readPins(ctx, waitId, generation, false) : readPinsForRevision(ctx, waitId, generation, operationId, terminalRevision),
+        state: storedState(row, "state", RECORD_STATES.outbox),
         attempts: columnNumber(row, "attempts"),
         dispatchClaim: columnJson(row, "dispatch_claim_json"),
         createdAt: columnNumber(row, "created_at"),

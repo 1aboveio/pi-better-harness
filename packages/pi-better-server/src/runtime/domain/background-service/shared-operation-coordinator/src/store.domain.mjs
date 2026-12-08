@@ -21,22 +21,81 @@ import { repairFailedResume } from "./recovery.domain.mjs";
 import { recordAssignmentOutcome, getAssignmentOutcome, inspectAssignmentOutcome, consumeAssignmentOutcome, registerAssignment, receiptAssignmentOutcome } from "./assignment-outcomes.domain.mjs";
 import { describeOwnerDiff, normalizeOwner, requireCounter, requireId, requirePath, } from "./validate.domain.mjs";
 import { ensureSchema } from "./schema.domain.mjs";
+import { randomUUID } from "node:crypto";
+import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, contractCoordination, installCoordination, installManagedLaunchAuthority, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination } from "./compatibility.domain.mjs";
+import { prepareEnrolledPath } from "./private-state.domain.mjs";
 import { SupervisorEvents } from "./supervisor-events.domain.mjs";
 import { ensureAssignmentChanges } from "./assignment-changes.domain.mjs";
-import { createContext, openDatabase, run } from "./sqlite.domain.mjs";
+import { columnNumber, createContext, getRow, openDatabase, run } from "./sqlite.domain.mjs";
 import { getOperation as readOperationRecord, listAssignmentCleanupOperations as readAssignmentCleanupOperations, listOperations as readOperationRecords, listRunningSupervisedBy as readRunningSupervisedBy, releaseSupervision as writeSupervisionRelease, recordSupervision as writeSupervision, recordTerminalOutcome as writeTerminalOutcome, registerOperation as writeOperation, } from "./operations.domain.mjs";
 import { getChangeRevision as readChangeRevision, readDiscoveryClaim as readClaim, readDiscoveryState, releaseDiscoveryClaim as deleteDiscoveryClaim, tryClaimDiscovery as writeDiscoveryClaim, } from "./discovery.domain.mjs";
 import { acknowledgeResult as writeAcknowledgement, cancelWait as writeCancellation, claimResume as writeClaim, findPendingWaitForOwner, getWait as readWait, listDependencies as readDependencies, listEvidencePins as readPins, listEvidenceReads as readReads, listResumeClaims as readClaims, listUnreconciledClaims, listWaits as readWaits, publishResumeAttempt as writeAttemptPublication, recordEvidencePin as writePin, recordEvidenceRead as writeRead, registerWait as writeWait, releaseEvidencePins as writePinRelease, holdFailedResume as writeHoldFailedResume, releaseResumeClaim as writeClaimRelease, transitionWaitPhase as writePhase, } from "./waits.domain.mjs";
 import { claimOutbox as writeOutboxClaim, hasDeliveredWaitDependency as readDeliveredWaitDependency, listDispatchableOutboxRecipients as readDispatchableOutboxRecipients, listOutbox as readOutbox, markOutboxDelivered as writeOutboxDelivery, releaseOutbox as writeOutboxRelease, } from "./outbox.domain.mjs";
-import { readOperationEvidence } from "./rows.domain.mjs";
+import { mapOperation, readOperationEvidence } from "./rows.domain.mjs";
 import { SCHEMA_VERSION, } from "./types.domain.mjs";
+function recordedSchema(db) {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").get()) {
+        const firstTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' LIMIT 1").get();
+        if (firstTable)
+            throw new StoreError("schema-version", "The database has tables but no schema_version. It was not written by the operation coordinator. Records are left in place.");
+        return undefined;
+    }
+    return db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value ?? null;
+}
 export function openStore(options) {
     const path = requirePath("path", options.path);
-    const db = openDatabase(path, { busyTimeoutMs: options.busyTimeoutMs ?? 5_000 });
-    const ctx = createContext(db, options.now ? { now: options.now } : {});
+    const protocol = requestedProtocol(options.coordination?.requires);
+    const enrolled = options.coordination?.enrolled;
+    let consumerId;
+    if (enrolled) {
+        if (enrolled.role !== "owner" && enrolled.role !== "worker")
+            throw new StoreError("validation", "Unknown coordination consumer role.");
+        requireId("buildId", enrolled.buildId);
+        prepareEnrolledPath(path);
+        consumerId = randomUUID();
+    }
+    const validate = (db) => {
+        const raw = recordedSchema(db);
+        if (raw === undefined)
+            return enrolled ? ENROLLED_SCHEMA : SCHEMA_VERSION;
+        if (raw === String(ENROLLED_SCHEMA) || raw === String(CONTRACTED_SCHEMA)) {
+            if (!enrolled)
+                throw new StoreError("schema-version", `Coordinator schema ${raw} requires enrolled consumers. Use the matching runtime and private state directory.`);
+            verifyCoordination(createContext(db), protocol);
+            return Number(raw);
+        }
+        if (enrolled)
+            throw new StoreError("migration-deferred", "Existing coordinator state can have unenrolled legacy Direct, Daemon or worker consumers. Keep the compatible layout.");
+        if (typeof raw !== "string" || !["1", "2", "3", String(SCHEMA_VERSION)].includes(raw)) {
+            const version = typeof raw === "string" && /^\d+$/.test(raw) ? raw : JSON.stringify(raw);
+            throw new StoreError("schema-version", `Unsupported coordinator schema version ${version}. Use a build that understands the stored schema. Records are left in place.`);
+        }
+        if (db.prepare("SELECT 1 FROM schema_meta WHERE key IN ('coordination_layout','coordination_protocol_min','operation_record_version')").get()) {
+            verifyCoordination(createContext(db), protocol);
+        }
+        return SCHEMA_VERSION;
+    };
+    const db = openDatabase(path, { busyTimeoutMs: options.busyTimeoutMs ?? 5_000, validate });
+    let admitted = false;
+    let managedLaunchOwnerVerified = false;
+    const ctx = createContext(db, { now: options.now, admitMutation: () => {
+            if (admitted)
+                verifyCoordination(ctx, protocol);
+        } });
     try {
-        ensureSchema(ctx);
-        ensureAssignmentChanges(ctx);
+        ctx.transaction(() => {
+            const schema = validate(db);
+            if (schema === SCHEMA_VERSION || recordedSchema(db) === undefined) {
+                ensureSchema(ctx, schema);
+                ensureAssignmentChanges(ctx);
+            }
+            installCoordination(ctx, schema, protocol);
+            if (schema === SCHEMA_VERSION)
+                installManagedLaunchAuthority(ctx, path);
+            if (enrolled && consumerId)
+                run(ctx, "INSERT INTO coordination_consumers VALUES (?, ?, ?, ?, ?)", consumerId, process.pid, enrolled.role, enrolled.buildId, protocol);
+        });
+        admitted = true;
     }
     catch (error) {
         try {
@@ -53,16 +112,35 @@ export function openStore(options) {
             throw new StoreError("closed", "This operation coordinator store was closed. Open a new handle instead of reusing it.");
         }
     };
+    const coordinationStatus = () => {
+        alive();
+        return verifyCoordination(ctx, protocol);
+    };
     const store = {
         overdueOperations() { alive(); return overdueOperations(ctx); },
         expireWaits() { alive(); return expireWaits(ctx); },
-        subagentLaunchJournal() { alive(); return new SubagentLaunchJournal(ctx, alive); },
+        subagentLaunchJournal(instance) {
+            if (coordinationStatus().storageSchema !== SCHEMA_VERSION) {
+                throw new StoreError("coordination-compatibility", "Managed worker launches require the compatible schema-4 coordinator. Enrolled stores exclude the legacy worker bootstrap.");
+            }
+            if (instance || !managedLaunchOwnerVerified) {
+                if (!ctx.transaction(() => installManagedLaunchAuthority(ctx, path, { instance }))) {
+                    throw new StoreError("coordination-compatibility", "Managed launch admission deferred. Only the verified owner of the registered daemon can open its launch journal.");
+                }
+                managedLaunchOwnerVerified = instance !== undefined;
+            }
+            return new SubagentLaunchJournal(ctx, alive);
+        },
         supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive); },
         supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },
         resultScopeManaged(scope) { alive(); return resultScopeManaged(ctx, scope); },
         handoffResultScope(input) { alive(); return handoffResultScope(ctx, input); },
         resultSupervision(id) { alive(); return resultSupervision(ctx, id); },
-        hasSubagentManagement() { alive(); return Boolean(ctx.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subagent_management'").get()); },
+        hasSubagentManagement() {
+            alive();
+            return !enrolled && Boolean(getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subagent_management'")
+                && getRow(ctx, "SELECT 1 FROM subagent_management WHERE singleton=1"));
+        },
         serverAssignmentCleanupRevision() { alive(); return serverAssignmentCleanupRevision(ctx); },
         serverAssignmentCleanup(limit, after) { alive(); return serverAssignmentCleanup(ctx, limit, after); },
         resultSupervisionChanges(after) { alive(); return resultSupervisionChanges(ctx, after); },
@@ -86,13 +164,27 @@ export function openStore(options) {
         getAssignmentOutcome(assignmentId) { alive(); return getAssignmentOutcome(ctx, assignmentId); },
         inspectAssignmentOutcome(input) { alive(); return inspectAssignmentOutcome(ctx, input); },
         consumeAssignmentOutcome(input) { alive(); return consumeAssignmentOutcome(ctx, input); },
-        schemaVersion: SCHEMA_VERSION,
+        get schemaVersion() { return coordinationStatus().storageSchema; },
+        coordinationStatus,
+        getOperationRevision(operationId) {
+            coordinationStatus();
+            const row = getRow(ctx, `SELECT op.*, COALESCE(r.revision, 0) AS revision FROM operations op
+                LEFT JOIN coordination_operation_revisions r USING(operation_id) WHERE op.operation_id=?`, requireId("operationId", operationId));
+            return row ? { recordVersion: OPERATION_RECORD_VERSION, revision: columnNumber(row, "revision"), operation: mapOperation(row) } : null;
+        },
+        contractCoordination() { alive(); return contractCoordination(ctx, consumerId); },
         path,
         close() {
             if (closed)
                 return;
             closed = true;
-            db.close();
+            try {
+                if (consumerId)
+                    ctx.transaction(() => run(ctx, "DELETE FROM coordination_consumers WHERE id=?", consumerId));
+            }
+            finally {
+                db.close();
+            }
         },
         parentRecoveryRevision(scope) { alive(); return parentRecoveryRevision(ctx, scope); },
         setParentCallbackPending(taskId, pending) { alive(); return setParentCallbackPending(ctx, taskId, pending); },
