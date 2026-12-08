@@ -5,13 +5,17 @@ import { createRequire } from "node:module";
 import { acquireMutationStore } from "./mutation-store.ts";
 import { type SharedBackground } from "./shared-background.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
+import type { EmbeddedSubagentRecipient } from "../../../harness-settings/runtime-profile.ts";
+import type { SharedSubagentLaunchJournal } from "../../../operation-coordinator/src/shared-subagent-launch.ts";
+// @ts-expect-error Generated canonical coordinator implementation.
+import { sharedSubagentOwnerKey } from "./domain/coordinator/src/shared-subagent-launch.mjs";
 // @ts-expect-error Generated canonical Subagent process identity implementation.
 import { sharedProcessStartToken } from "./domain/subagents/process-identity.mjs";
 // @ts-expect-error Generated canonical Subagent storage paths.
 import { sharedTaskWorkspaceRoot } from "./domain/session-store.mjs";
 
 /** One bounded control pass per cooperating host, independent of query clients. */
-export function openSharedSubagentLaunch(shared: SharedBackground, store: any, generationLease: number | undefined, sdkMain: string) {
+export function openSharedSubagentLaunch(shared: SharedBackground, store: any, generationLease: number | undefined, sdkMain: string, ordinary: boolean) {
   const owner = { ...shared.owner, start: sharedProcessStartToken(process.pid) };
   if (!owner.start) throw new Error("coordination-compatibility: shared Subagent host identity unavailable");
   const executionOwnerAbsent = (writer: typeof shared.owner) => {
@@ -42,7 +46,19 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
     shared.verify();
     if (paths.some((path, index) => identity(path) !== identities[index])) throw new Error("Shared Subagent state changed");
   };
-  const journal = store.sharedSubagentLaunchJournal();
+  const journal: SharedSubagentLaunchJournal = store.sharedSubagentLaunchJournal();
+  let recipient: EmbeddedSubagentRecipient | undefined;
+  let cachedScope: ReturnType<EmbeddedSubagentRecipient["scope"]>;
+  let cachedOwners: string[] = [];
+  const recipientOwners = (current: EmbeddedSubagentRecipient) => {
+    const scope = recipient === current && current.scope();
+    if (!scope) return [];
+    if (cachedScope !== scope) {
+      cachedScope = scope;
+      cachedOwners = scope.branchIds.map(branchId => sharedSubagentOwnerKey({ ...scope, branchId }));
+    }
+    return cachedOwners;
+  };
   let adapter: Promise<{ host: any; inScope<T>(fn: () => T): T }> | undefined;
   let maintenancePasses = 0;
   let activeReads = 0;
@@ -63,11 +79,32 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
           void adapter.then(({ host, inScope }) => inScope(() => host.maintainShared(id))).catch(() => {});
         } else if (absent(writer)) journal.recover(owner, key, id, executionOwnerAbsent);
       }
+      const current = recipient;
+      if (current) {
+        const owners = recipientOwners(current);
+        if (owners.length) {
+          current.reconcile((id, entry) => journal.receiptNotification(id, owners, entry));
+          for (const { id, label, outcome } of journal.pendingNotifications(owners)) {
+            current.enqueue({ id, label, status: outcome, claim() {
+              verify();
+              return journal.claimNotification(id, recipientOwners(current));
+            } });
+          }
+        }
+      }
     } catch { /* The next pass retries read contention without repeating a claimed stop. */ }
   };
   const timer = setInterval(tick, 500);
   timer.unref();
   return {
+    attachRecipient(current: EmbeddedSubagentRecipient) {
+      recipient = current;
+      return () => {
+        if (recipient !== current) return;
+        recipient = cachedScope = undefined;
+        cachedOwners = [];
+      };
+    },
     async handle(command: Record<string, unknown>) {
       verify();
       adapter ??= (async () => {
@@ -80,7 +117,7 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
         const { sharedSubagentStorage } = await import(scopePath);
         const inScope = <T>(fn: () => T): T => sharedSubagentStorage.run(shared.root, fn);
         const host = inScope(() => new ManagedSubagentHost(shared.root, shared.owner.instance, undefined, store,
-          undefined, undefined, undefined, undefined, { journal, owner, path: shared.database, verify, generationLease, sdkMain }));
+          undefined, undefined, undefined, undefined, { journal, owner, path: shared.database, verify, generationLease, sdkMain, ordinary }));
         return { host, inScope };
       })();
       const { host, inScope } = await adapter;
@@ -89,6 +126,7 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
     metrics: () => ({ maintenancePasses, activeReads }),
     async close() {
       clearInterval(timer);
+      recipient = undefined;
       const opened = await adapter?.catch(() => undefined);
       if (opened) await opened.inScope(() => opened.host.close());
     },

@@ -3,6 +3,10 @@ import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, watch } from "node:fs";
 import { join } from "node:path";
+import { Type } from "typebox";
+import { subagentListTool, subagentOutputTool, subagentResultTool, text } from "./tools.domain.mjs";
+import { projectAssignment } from "./assignment-projection.mjs";
+import { discoveryWorkspace, isWithinWorkspace } from "./workspace-scope.domain.mjs";
 import { fileURLToPath } from "node:url";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { verifyParkCheckpoint } from "./park-checkpoint.domain.mjs";
@@ -231,7 +235,7 @@ export class ManagedSubagentHost {
             const { journal, owner } = shared;
             this.epoch = 1;
             this.journal = {
-                accept: (session, key, digest) => journal.accept(session, key, digest, owner),
+                accept: (session, key, digest, _epoch, ancestry) => journal.accept(session, key, digest, owner, ancestry),
                 read: journal.read.bind(journal),
                 prepare: (session, key, _epoch, input) => journal.prepare(session, key, owner, input),
                 spawned: (session, key, _epoch, id, pid) => journal.spawned(session, key, owner, id, pid, sharedProcessStartToken(pid)),
@@ -397,11 +401,15 @@ export class ManagedSubagentHost {
             || record.secretHash.length !== digest.length || !timingSafeEqual(Buffer.from(record.secretHash), Buffer.from(digest))
             || !record.owner?.sessionId
             || !Number.isSafeInteger(record.pid)
-            || !["subagent_spawn", "subagent_spawn_batch", ...(this.shared ? ["subagent_list", "subagent_result", "subagent_stop"] : [])].includes(record.tool)
+            || !["subagent_spawn", "subagent_spawn_batch", ...(this.shared ? ["subagent_list", "subagent_result", "subagent_stop"] : []),
+                ...(this.shared?.ordinary ? ["subagent_output"] : [])].includes(record.tool)
             || typeof record.key !== "string" || !record.key)
             throw new Error("launch-authority-refused");
-        if (this.shared && (record.pid !== process.pid || typeof record.owner.branchId !== "string" || !record.owner.branchId))
+        if (this.shared && (record.pid !== process.pid || typeof record.owner.branchId !== "string" || !record.owner.branchId
+            || !Array.isArray(record.branchIds) || !record.branchIds.includes(record.owner.branchId)))
             throw new Error("permission-unavailable: exact Subagent branch and foreground identity required");
+        if (record.ordinary && !this.shared?.ordinary)
+            throw new Error("unsupported-capability: ordinary shared Subagent tools unavailable");
         if (record.owner.workspace !== realpathSync(record.owner.workspace))
             throw new Error("launch-authority-refused: noncanonical workspace");
         if (!record.start)
@@ -440,6 +448,15 @@ export class ManagedSubagentHost {
         return this.initializing ??= (async () => {
             const host = this;
             const port = {
+                get shared() { return host.current.ordinary === true; },
+                ...(host.shared && { authorizeConversation(meta) {
+                        const row = host.authorizedAttempt(host.current, meta.id);
+                        if (row.attempt.sessionId !== meta.sessionId || row.writer.instance !== meta.management?.instance
+                            || row.outcome !== meta.status || row.attempt.sdkMain !== host.sharedSdkMain
+                            || host.shared.journal.hasUnresolvedConversationAttempt(meta.sessionId)) {
+                            throw new Error("Cannot continue: shared Subagent terminal receipt or compatible SDK unavailable.");
+                        }
+                    } }),
                 scheduleRegistryCleanup: this.scheduleRegistryCleanup,
                 observeHealth: reconcile => host.observeHealth(reconcile),
                 activeProviders: () => host.current.activeProviders ?? {},
@@ -640,9 +657,13 @@ export class ManagedSubagentHost {
             if (this.shared) {
                 const params = record.params;
                 const jobs = record.tool === "subagent_spawn_batch" ? params?.jobs?.map((job) => ({ ...params.shared, ...job })) : [params];
-                if (!Array.isArray(jobs) || !jobs.length || jobs.some(job => !job || job.callback !== false || job.allow_nested
-                    || job.session_id || job.session_name || job.assignment)) {
-                    throw new Error("unsupported-capability: shared Subagent launch requires callback:false and a new, non-nested conversation");
+                if (!Array.isArray(jobs) || !jobs.length || jobs.some(job => !job || job.allow_nested || job.assignment || job.workflow
+                    || (!record.ordinary && (job.callback !== false || job.session_id || job.session_name)))) {
+                    throw new Error(record.ordinary ? "unsupported-capability: shared Subagents do not support nested delegation or workflow assignments."
+                        : "unsupported-capability: shared Subagent launch requires callback:false and a new, non-nested conversation");
+                }
+                if (record.ordinary && jobs.some(job => job.session_name !== undefined)) {
+                    throw new Error("Shared Subagent continuation requires the exact session_id.");
                 }
             }
             // A retried tool call keeps its accepted recipient even after Goal/branch edits.
@@ -650,7 +671,7 @@ export class ManagedSubagentHost {
             const digest = launchDigest({ tool: record.tool, params: record.params });
             let intent;
             try {
-                intent = this.journal.accept(ownerKey, record.key, digest, this.epoch);
+                intent = this.journal.accept(ownerKey, record.key, digest, this.epoch, record.ordinary ? this.sharedOwnerKeys(record) : undefined);
             }
             catch (error) {
                 if (!this.shared || error.code !== "store-busy")
@@ -694,23 +715,99 @@ export class ManagedSubagentHost {
         this.tail = result;
         return result;
     }
-    sharedControl(record) {
-        const id = record.params?.id;
+    sharedOwnerKeys(record) {
+        const ancestry = Array.isArray(record.branchIds) ? record.branchIds.filter((id) => typeof id === "string") : [];
+        return ancestry.map((branchId) => sharedSubagentOwnerKey({ ...record.owner, branchId }));
+    }
+    authorizedAttempt(record, id) {
         const journal = this.shared.journal;
-        const ancestry = new Set(Array.isArray(record.branchIds) ? record.branchIds.filter((id) => typeof id === "string") : []);
-        if (record.tool === "subagent_list")
-            return journal.list([...ancestry].map(branchId => sharedSubagentOwnerKey({ ...record.owner, branchId })));
         if (typeof id !== "string" || !/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(id))
             throw new Error("Exact Subagent run ID required");
         const row = journal.lookup(id);
         const original = row?.attempt.launchAuthority?.owner;
-        if (!row || !original || sharedSubagentOwnerKey(original) !== row.owner
-            || record.owner.workspace !== original.workspace || record.owner.sessionId !== original.sessionId
-            || !ancestry.has(original.branchId)) {
+        if (!row || !original || original.workspace !== record.owner.workspace || original.sessionId !== record.owner.sessionId
+            || sharedSubagentOwnerKey(original) !== row.owner || !record.branchIds?.includes(original.branchId)) {
             throw new Error("permission-unavailable: exact Subagent owner required");
         }
-        if (record.tool === "subagent_stop")
-            return journal.stop(id, row.owner);
+        return row;
+    }
+    sharedListPage(record, scope) {
+        const { workspace, sessionId, branchId } = record.owner;
+        const statuses = scope.statuses && new Set(scope.statuses);
+        const scopeKey = launchDigest([workspace, sessionId, scope.cwd, scope.statuses?.sort()]);
+        const cursorAt = (id) => `shared-subagent-list:${Buffer.from(JSON.stringify([scopeKey, branchId, id])).toString("base64url")}`;
+        let before;
+        if (scope.cursor) {
+            const prefix = "shared-subagent-list:";
+            let cursor;
+            if (scope.cursor.startsWith(prefix) && scope.cursor.length <= 512) {
+                try {
+                    cursor = JSON.parse(Buffer.from(scope.cursor.slice(prefix.length), "base64url").toString());
+                }
+                catch { /* Refuse malformed cursors with the same diagnostic. */ }
+            }
+            if (!Array.isArray(cursor) || cursor.length !== 3 || cursor[0] !== scopeKey || !record.branchIds.includes(cursor[1])
+                || typeof cursor[2] !== "string" || !/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(cursor[2])) {
+                throw new Error("Invalid or stale Subagent list cursor. Start a new page with the current branch and filters.");
+            }
+            before = cursor[2];
+        }
+        const terminalStatuses = {
+            completed: ["completed", "waiting"], failed: ["failed"], killed: ["killed", "cancelled"], lost: ["lost", "waiting"],
+        };
+        const outcomes = Object.entries(terminalStatuses).filter(([, names]) => !statuses || names.some(name => statuses.has(name)))
+            .map(([outcome]) => outcome);
+        // Active metadata can change before the terminal outcome is published.
+        const candidates = statuses?.size === 0 ? [] : this.shared.journal.listPage(this.sharedOwnerKeys(record), [null, ...outcomes], before, scope.limit + 1);
+        const scanned = candidates.slice(0, scope.limit);
+        const rows = scanned.flatMap(({ id, outcome }) => {
+            const meta = readMeta(id);
+            if (!meta || (scope.cwd && !isWithinWorkspace(discoveryWorkspace(meta), scope.cwd)))
+                return [];
+            const processStatus = outcome ?? effectiveStatus(meta);
+            const assignment = projectAssignment(meta, processStatus);
+            const status = !statuses || statuses.has(assignment.state) ? assignment.state : processStatus;
+            return !statuses || statuses.has(status) ? [{ meta, assignment, status, cursor: cursorAt(id) }] : [];
+        });
+        const last = scanned.at(-1);
+        const hasMore = last && candidates.length > scanned.length;
+        return {
+            rows,
+            status: "ready",
+            scopeRevision: launchDigest([scopeKey, rows.map(row => [row.meta.id, row.assignment.revision, row.status]), !!hasMore]),
+            ...(hasMore && { nextCursor: cursorAt(last.id) }),
+        };
+    }
+    sharedControl(record) {
+        const journal = this.shared.journal;
+        const use = (tool, params = record.params) => tool.execute(record.key, params, undefined, undefined, { cwd: record.owner.workspace });
+        if (record.tool === "subagent_list") {
+            if (!record.ordinary)
+                return journal.list(this.sharedOwnerKeys(record));
+            return use(subagentListTool(Type, { observeList: async (scope) => this.sharedListPage(record, scope) }));
+        }
+        const row = this.authorizedAttempt(record, record.params?.id);
+        const id = row.id;
+        if (record.tool === "subagent_stop") {
+            const result = journal.stop(id, row.owner);
+            return record.ordinary ? { ...text(`Subagent ${id}: ${result.status}${result.outcome ? ` (${result.outcome})` : ""}.`), details: result } : result;
+        }
+        if (record.ordinary) {
+            if (["operation_id", "outcome_revision", "disposition"].some(key => record.params[key] !== undefined)) {
+                throw new Error("unsupported-capability: shared Subagents do not expose durable assignment outcomes.");
+            }
+            if (row.outcome === "outcome_unknown")
+                return text(`[${id} · outcome_unknown] The original execution could not be verified.`);
+            const meta = readMeta(id);
+            if (meta?.sessionId !== row.attempt.sessionId || meta?.management?.instance !== row.writer.instance
+                || row.outcome !== null && meta.status !== row.outcome) {
+                throw new Error("Shared Subagent retained result is unavailable.");
+            }
+            if (record.tool === "subagent_result" && row.outcome === null && !["running", "orphaned"].includes(meta.status)) {
+                return text(`[${id} · pending] The owner has yet to commit the terminal receipt.`);
+            }
+            return use(record.tool === "subagent_result" ? subagentResultTool(Type) : subagentOutputTool(Type));
+        }
         if (row.outcome === "outcome_unknown")
             return { id, status: "outcome_unknown", outcome: row.outcome, verified: false };
         const meta = readMeta(id);
@@ -728,8 +825,9 @@ export class ManagedSubagentHost {
             const meta = readMeta(id);
             const attempt = shared.journal.lookup(id)?.attempt;
             if (meta && attempt && meta.sessionId === attempt.sessionId && meta.management?.instance === shared.owner.instance
-                && ["completed", "failed", "killed", "lost"].includes(meta.status))
-                shared.journal.settle(id, shared.owner, meta.status);
+                && ["completed", "failed", "killed", "lost"].includes(meta.status)) {
+                shared.journal.settle(id, shared.owner, meta.status, shared.ordinary && meta.callback !== false ? meta.name ?? id : undefined);
+            }
         }
         catch (error) {
             if (error.code === "store-busy") {

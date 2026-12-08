@@ -9,7 +9,7 @@ import { directStorage } from "./session-store.ts";
 import { subagentRuntimeMode, writeExecutionMode } from "./config.ts";
 import { RUNTIME_MODE_STATUS_REQUEST, canFallbackToDirect, isExecutionOverride, type RuntimeAvailability,
     type RuntimeBackend, type RuntimeFailure, type RuntimeModeStatusRequest } from "./shared-runtime-mode.ts";
-import { foregroundProfile, isHostedRuntime, waitForProfile } from "./shared-runtime-profile.ts";
+import { foregroundProfile, isHostedRuntime, waitForProfile, type EmbeddedSubagentRecipient } from "./shared-runtime-profile.ts";
 import { FOREGROUND_EXECUTION_POLICY_TEXT } from "./shared-execution-policy.ts";
 import { verifyManagedFallbackState } from "./managed-launch-client.ts";
 /**
@@ -105,7 +105,7 @@ import { describeTaskTools, planTaskTools, selectEffectiveTaskTools } from "./su
 import {
     announceExecutionAdapter, describeSubagentProcessPolicy, effectiveWorkerProcessAccess, observeSandboxPermissions, resolveCommandSettings, resolveSubagentPermissions,
 } from "./permission-policy.ts";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import {
     baseDir,
     taskWorkspaceDir,
@@ -2234,6 +2234,7 @@ function recoverInterruptedSubagents(pi: ExtensionAPI | undefined): number {
 function revalidateContinuationUnderLease(
     plan: ContinuationPlan,
     origin: RunCallbackOrigin | undefined,
+    authorize?: (meta: RunMeta) => void,
 ): void {
     const current = readMeta(plan.prior.id);
     if (!current) {
@@ -2242,12 +2243,18 @@ function revalidateContinuationUnderLease(
             `Its saved history is missing; restore the original history or launch a new run instead.`,
         );
     }
+    const others = listMetas({ includeArchived: Boolean(authorize) });
+    if (authorize) {
+        authorize(current);
+        if (latestConversationAttempt(current.sessionId, others)?.id !== current.id) {
+            throw new ContinuationError("Cannot continue: the shared conversation advanced during admission. Inspect its latest attempt.");
+        }
+    }
     const fresh = planContinuation({
         id: plan.prior.id,
         prior: current,
         origin,
-        // Archived attempts are completed and cannot be competing writers.
-        others: listMetas({ includeArchived: false }),
+        others,
     });
     if (fresh.conversation.sessionId !== plan.conversation.sessionId || fresh.conversation.path !== plan.conversation.path) {
         throw new ContinuationError(
@@ -2404,7 +2411,7 @@ function requestedSessionId(job: { session_id?: string; session_name?: string },
     return sessionId;
 }
 
-function continuationPlanFor(sessionId: string, origin: RunCallbackOrigin | undefined): ContinuationPlan {
+function continuationPlanFor(sessionId: string, origin: RunCallbackOrigin | undefined, authorize?: (meta: RunMeta) => void): ContinuationPlan {
     const others = listMetas();
     const latest = latestConversationAttempt(sessionId, others);
     if (!latest) {
@@ -2417,6 +2424,7 @@ function continuationPlanFor(sessionId: string, origin: RunCallbackOrigin | unde
     // Another process may have republished the authoritative record since indexing.
     const current = readMeta(latest.id);
     if (!current) throw new ContinuationError(`Cannot continue ${latest.id}: its saved run record is unavailable.`);
+    authorize?.(current);
     return planContinuation({ id: latest.id, prior: current, origin, others });
 }
 
@@ -2479,6 +2487,13 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     directNavigatorOwner = managed ? undefined : foreground;
     const directSelected = () => profile && !profile.restartRequired("subagents")
         && (profile.snapshot().backends.subagents === "direct" || runtimeMode().effectiveMode === "direct");
+    const legacyRun = (id: unknown) => typeof id === "string" && /^sa_[a-z0-9]+_\d+$/i.test(id) && Boolean(readMeta(id)?.management);
+    const embeddedRequest = async (key: string, tool: string, params: unknown, ctx: ExtensionContext, signal?: AbortSignal) => {
+        const host = profile?.embedded();
+        if (!host?.attachSubagentRecipient) throw profile?.componentUnavailable("subagents") ?? new Error("Shared Subagent authority is unavailable.");
+        const { submitManagedLaunch } = await import("./managed-launch-client.ts");
+        return submitManagedLaunch(pi, ctx, key, tool, params, signal, undefined, host, true);
+    };
     // A standalone Subagents install has no Harness extension, so the parent
     // session applies the same linked-worktree project boundary as its children.
     pi.on("before_agent_start", (event) => {
@@ -2847,7 +2862,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             restoreDelegationMode(ctx);
             await workerOperations.start();
             return launchWorkflowAssignment(pi, ctx, key, params, args => definition.execute(key, args, signal, onUpdate, ctx));
-        } } : { ...definition, description: definition.description + " In Direct mode the foreground owns the child until exit. Durable continuation, workflow assignments and worker waits require Managed mode.", async execute(key, params, signal, onUpdate, ctx) {
+        } } : { ...definition, description: definition.description + " In Direct mode the foreground owns the child until exit. Saved session continuation requires Embedded or Managed. Workflow assignments and worker waits require Managed.", async execute(key, params, signal, onUpdate, ctx) {
             ctx = captureLaunchContext(ctx);
             catalogHostFrom(ctx);
             const selection = runtimeMode();
@@ -2866,6 +2881,8 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 const details = { ...result.details, executionMode: backend, requestedExecutionMode: mode, runtimeMode: selection,
                     ...(backend === "direct" && { executionCapabilities: {
                         durableContinuation: false, durableAssignments: false, workerWaits: false, nestedDelegation: false,
+                    } }), ...(backend === "embedded" && { executionCapabilities: {
+                        durableContinuation: true, durableAssignments: false, workerWaits: false, nestedDelegation: false,
                     } }), ...(fallback && { fallback }) };
                 return { ...result, details, ...("structuredContent" in result ? { structuredContent: details } : {}) };
             };
@@ -2898,6 +2915,11 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     }
                 }
                 return launchDirect(fallback);
+            }
+            if (backend === "embedded") {
+                if (request.workflow) throw new Error("Durable workflow assignments require Managed execution.");
+                const result = await embeddedRequest(key, definition.name, params, ctx, signal);
+                return result.isError ? result : withLaunchDetails(result, "embedded");
             }
             const expected = startup?.managed.status === "available" ? startup.managed.owner : undefined;
             const { submitManagedLaunch } = await import("./managed-launch-client.ts");
@@ -3220,7 +3242,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             // Cleanup, restoration and the actual writer share the conversation lease.
             if (resume || managed) lease = acquireConversationLease({ sessionId, attemptId: id });
             if (resume) {
-                revalidateContinuationUnderLease(resume, callbackOrigin);
+                revalidateContinuationUnderLease(resume, callbackOrigin, managed?.authorizeConversation);
                 if (isolated) isolated = restoreWorkspace(isolated, p.recover_in_clone, resume.prior.id);
             }
             if (!resume && isolated) {
@@ -3324,7 +3346,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 bridgePlan.capabilities = { background: { spawn: has("bg_task_spawn"), watch: has("bg_task_watch"), status: has("bg_task_status"), log: has("bg_task_log") }, wait: has("wait_for_operations"), acknowledge: has("acknowledge_operation_result"), parking: has("wait_for_operations") };
             }
             const parent = ownerBindingFromContext(ctx);
-            const assignment: AssignmentBinding | undefined = direct ? undefined : internal?.resumeWait && resume?.prior.assignment
+            const assignment: AssignmentBinding | undefined = direct || managed?.shared ? undefined : internal?.resumeWait && resume?.prior.assignment
                 ? resume.prior.assignment
                 : parent.sessionId && typeof ctx.sessionManager?.getBranch === "function" ? { version: 1, assignmentId: id,
                     owner: { kind: "worker-conversation", sessionId, workspace: cwd, branchId: parent.branchId, goalId: parent.goalId },
@@ -3484,7 +3506,15 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     ...modelPromptArgs, ...(!resume.recipe.baseExtensionArgs ? trustedExtArgs : []),
                     "--extension", childSteerExtensionPath(), "--extension", join(selfDir(), "child-ownership.ts")]
                     .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value);
-                assertContinuationExtensions(resume.prior.id, resume.recipe,
+                // Compatible Embedded generations each lease their own built-in worker controls.
+                // Other saved extension paths still have to match exactly.
+                const checkRecipe = managed?.shared ? { ...resume.recipe, baseExtensionArgs:
+                    (resume.recipe.baseExtensionArgs ?? resume.recipe.extensionArgs)?.map((value, index, args) => {
+                        if (args[index - 1] !== "--extension" || !["child-steer.ts", "child-ownership.ts", "child-codemode.ts"].includes(basename(value))
+                            || !dirname(value).endsWith("/src/runtime/domain/subagents")) return value;
+                        return join(selfDir(), basename(value));
+                    }) } : resume.recipe;
+                assertContinuationExtensions(resume.prior.id, checkRecipe,
                     workerArgs(referenceArgs), (taskTools?.trusted ?? []).map(tool => ({ ...tool, loadPath: workerPath(tool.loadPath) })));
             }
             if (sandboxEnabled && resolution.mode === "inherit") {
@@ -3595,7 +3625,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 throw new Error(`Max concurrent subagents (${maxConcurrent}) reached. Stop or let some finish first.`);
             }
             // Recheck the saved conversation after asynchronous launch preparation.
-            if (resume) revalidateContinuationUnderLease(resume, callbackOrigin);
+            if (resume) revalidateContinuationUnderLease(resume, callbackOrigin, managed?.authorizeConversation);
             const preflightPath = join(runDir(id), "child-preflight.json");
             writeFileSync(preflightPath, JSON.stringify({ ...fullResolution, model, tools: selectedTools,
                 optionalTrustedTools,
@@ -4200,7 +4230,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     // lease, callback, and finalization path runs as for a fresh
                     // launch; only the conversation and recipe are inherited. The
                     // catalog is never re-resolved for a saved conversation.
-                    const plan = continuationPlanFor(p.session_id, verifiedOriginFromContext(ctx) ?? activeCallbackOrigin);
+                    const plan = continuationPlanFor(p.session_id, verifiedOriginFromContext(ctx) ?? activeCallbackOrigin, managed?.authorizeConversation);
                     assertContinuationLaunchOptions(p as unknown as Record<string, unknown>, plan.recipe, "");
                     const continuation: SpawnParams = {
                         prompt: p.prompt,
@@ -4505,7 +4535,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     }
                     let plan: ContinuationPlan | undefined;
                     if (sessionId !== undefined) {
-                        plan = continuationPlanFor(sessionId, verifiedOriginFromContext(ctx) ?? activeCallbackOrigin);
+                        plan = continuationPlanFor(sessionId, verifiedOriginFromContext(ctx) ?? activeCallbackOrigin, managed?.authorizeConversation);
                         assertContinuationLaunchOptions(
                             launch as unknown as Record<string, unknown>, plan.recipe, `Job ${i + 1}: `, { includeName: false },
                         );
@@ -4594,6 +4624,11 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 if (p?.disposition !== undefined || p?.operation_id !== undefined) throw new Error("Durable assignment outcomes require Managed execution.");
                 return foreground.run(() => local.execute(...args));
             }
+            if (profile && source === undefined && !legacyRun(p?.id)) {
+                const startup = await waitForProfile(profile, args[2]);
+                if (startup.backends.subagents === "embedded") return embeddedRequest(args[0], remote.name, p, args[4], args[2]);
+                if (startup.refusals?.subagents?.stage.startsWith("embedded")) throw profile.componentUnavailable("subagents");
+            }
             if (directSelected() && p?.id && (!/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(p.id) || !readMeta(p.id)?.management)) throw new Error("Unknown Direct run in this foreground session.");
             return remote.execute(...args);
         } };
@@ -4622,6 +4657,11 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 await foreground.settled(target);
                 return result;
             }
+            if (profile && !legacyRun(target)) {
+                const startup = await waitForProfile(profile, signal);
+                if (startup.backends.subagents === "embedded") return embeddedRequest(toolCallId, "subagent_stop", params, ctx as ExtensionContext, signal);
+                if (startup.refusals?.subagents?.stage.startsWith("embedded")) throw profile.componentUnavailable("subagents");
+            }
             if (directSelected() && (typeof target !== "string" || !/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(target) || !readMeta(target)?.management)) {
                 throw new Error("Unknown Direct run in this foreground session.");
             }
@@ -4649,7 +4689,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     publishAcceptanceHooks();
 
     const agentOperations = createAgentOperations({
-        get sharedCatalog() { return !directSelected(); },
+        get sharedCatalog() { return !directSelected() && profile?.snapshot().backends.subagents !== "embedded"; },
         projectConfigDirName,
         sessionSettings: agentSessionSettings,
         readSkillDefaults,
@@ -4936,9 +4976,12 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     // alive, resume the ticking widget. Deferred out of the factory per pi's
     // "no background resources at load" rule.
     let restoreObservation: NodeJS.Immediate | undefined;
+    let detachEmbeddedRecipient: (() => void) | undefined;
     let offFirstAssignment: (() => void) | undefined;
     const cancelDeferredObservation = () => {
         if (restoreObservation) clearImmediate(restoreObservation);
+        detachEmbeddedRecipient?.();
+        detachEmbeddedRecipient = undefined;
         offFirstAssignment?.();
         offFirstAssignment = undefined;
     };
@@ -5004,6 +5047,54 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         if (hosted) restoreObservationForSession();
         void startupPending?.then(() => {
             restoreObservationForSession();
+            if (!sessionTornDown && foreground === sessionOwner && profile?.snapshot().backends.subagents === "embedded") {
+                let branch: ReturnType<typeof ctx.sessionManager.getBranch> = [];
+                let leaf: string | null | undefined;
+                let scope: ReturnType<EmbeddedSubagentRecipient["scope"]>;
+                let reconciledLeaf: string | undefined;
+                const receipted = new Set<string>();
+                const origin = verifiedOriginFromContext(ctx);
+                if (origin?.sessionId) detachEmbeddedRecipient = profile.embedded()?.attachSubagentRecipient?.({
+                    scope() {
+                        if (sessionTornDown || foreground !== sessionOwner || ctx.sessionManager.getSessionId() !== origin.sessionId) return;
+                        const next = ctx.sessionManager.getLeafId();
+                        if (leaf !== next) {
+                            leaf = next;
+                            branch = ctx.sessionManager.getBranch();
+                            scope = { workspace: origin.cwd, sessionId: origin.sessionId!, branchIds: branch.map(entry => entry.id) };
+                        }
+                        return scope;
+                    },
+                    reconcile(receipt) {
+                        if (reconciledLeaf === leaf) return;
+                        const file = ctx.sessionManager.getSessionFile();
+                        let saved: ReturnType<typeof ctx.sessionManager.getBranch> | undefined;
+                        let awaitingPersistence = false;
+                        for (let index = branch.length - 1; index >= 0; index--) {
+                            const entry = branch[index]!;
+                            if (entry.id === reconciledLeaf) break;
+                            const message = entry.type === "custom_message" ? entry : entry.type === "message" && entry.message.role === "custom" ? entry.message : undefined;
+                            if (message?.customType !== "background-completion-batch") continue;
+                            const ids = (message.details as { completionEventIds?: string[] } | undefined)?.completionEventIds;
+                            for (const id of ids ?? []) {
+                                if (typeof id !== "string" || !id.startsWith("shared-subagent:") || receipted.has(id) || !file) continue;
+                                saved ??= PiCodingAgent.SessionManager.open(file).getEntries();
+                                if (outcomeTranscriptReceipt(saved, id) !== entry.id) {
+                                    awaitingPersistence = true;
+                                    continue;
+                                }
+                                receipt(id.slice("shared-subagent:".length), entry.id);
+                                receipted.add(id);
+                            }
+                        }
+                        if (!awaitingPersistence) reconciledLeaf = branch.at(-1)?.id;
+                    },
+                    enqueue(event) {
+                        getCallbackBatcher(pi).enqueue({ ...event, source: "subagents", detailTool: "subagent_result",
+                            receiptId: `shared-subagent:${event.id}`, claimDelivery: event.claim });
+                    },
+                });
+            }
             if (!sessionTornDown && foreground === sessionOwner && ctx.hasUI && typeof ctx.ui.notify === "function") {
                 const notice = profile?.startupNotice("subagents");
                 if (notice) ctx.ui.notify(notice, "warning");

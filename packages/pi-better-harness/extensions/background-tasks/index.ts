@@ -21,7 +21,11 @@ export default async function backgroundTasks(pi: ExtensionAPI) {
       if (typeof module.startSharedEmbeddedBackground !== "function") {
         throw Object.assign(new Error("The installed Server does not support shared Embedded Background"), { code: "EMBEDDED_UNSUPPORTED" });
       }
-      return module.startSharedEmbeddedBackground(profile.agentDir, { generationLease: retained.leaseFd });
+      return module.startSharedEmbeddedBackground(profile.agentDir, {
+        generationLease: retained.leaseFd,
+        sharedSubagents: profile.modes.subagents.effectiveMode === "auto",
+        ordinarySubagents: true,
+      });
     } });
     pi.on("session_shutdown", async event => {
       if (event.reason === "quit") await profile.stopEmbedded();

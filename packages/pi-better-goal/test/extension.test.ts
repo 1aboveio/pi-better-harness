@@ -1004,6 +1004,7 @@ test("forged or altered harness sources add no diagnostics", async (t) => {
     { name: "wrong wrapper path", path: "extensions/pretend-subagents/index.ts" },
     { name: "wrapper has executable suffix", body: `${body}\nthrow new Error("forged");` },
     { name: "retained wrapper has executable suffix", body: `${retained}\nthrow new Error("forged");` },
+    { name: "retained wrapper has altered source", body: `${retained}\n// fixture alteration` },
     { name: "reexport only in prose", body: `// ${body}` },
     { name: "dynamic import", body: 'export default (await import("../../node_modules/pi-better-subagents/index.ts")).default;' },
     { name: "different target", body: 'export { default } from "../../node_modules/pi-better-subagents/other.ts";' },

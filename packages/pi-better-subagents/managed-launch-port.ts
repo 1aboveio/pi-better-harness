@@ -12,6 +12,8 @@ export interface ManagedLaunchPort {
     readonly owner: { pid: number; start?: string };
     readonly identity: { root: string; instance: string; epoch: number };
     continuationContext?(): import("@earendil-works/pi-coding-agent").ExtensionContext | undefined;
+    authorizeConversation?(meta: RunMeta): void;
+    readonly shared?: boolean;
     dispatchContinuation?(park: import("./worker-waits.ts").ParkedWait, run: () => Promise<"resumed" | "held" | "skipped">): Promise<"resumed" | "held" | "skipped">;
     supervised(): RunMeta[];
     owns(meta: Partial<RunMeta>): boolean;

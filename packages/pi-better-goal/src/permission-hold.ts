@@ -19,6 +19,7 @@ export const MAX_PERMISSION_RECORDS = 128;
 const RETAINED_SUBAGENT_WRAPPERS = new Set([
   "b73e4f9b25170b62cd223020ef338b1e6036c8e0d7eac9f1ca8588e3db9ff1af",
   "ad7822b784b360ce7dd3ccd859415289266b96b6021f2c8b85bc9508210b2f42",
+  "23ce692833e895663ed6a959d4e1487c69860b40ae80494dbdfed30b1a9301fe",
 ]);
 
 export type PermissionRecord =

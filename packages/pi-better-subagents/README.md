@@ -216,16 +216,30 @@ mode row under **Agents → Delegation** edits the same value, as does
 `/subagents execution inherit|auto|managed|direct` in a standalone install.
 **Inherit** follows the global runtime setting, which defaults to **Auto**.
 An existing explicit **Auto** choice remains an override.
-Auto tries Managed for each launch. A pre-submission infrastructure failure can
+On the daemon startup path Auto attempts Managed. A pre-submission infrastructure failure can
 select Direct for eligible work after independent Direct checks pass. The receipt
 reports the mode, backend, and fallback stage and reason. Permission refusals, unsafe shared state,
 cancellation, missing capabilities and uncertain receipts prevent fallback. Workflow
-assignments, nested delegation and saved-session continuation require managed execution.
+assignments and nested delegation require Managed execution. Saved-session continuation
+is available through Managed and qualified shared Embedded execution.
 The menu saves your choice immediately in `piBetterHarness.subagents.executionMode`
 and applies it to new launches. Existing work keeps its original owner and can
 still be inspected by run ID. In Auto mode,
 `subagent_list` shows the backend used by the last launch; pass `source: "managed"`
 or `source: "direct"` to list runs from a specific backend.
+
+On a qualified Harness npm installation where Background Tasks selects Embedded,
+Auto Subagents use the shared Embedded host. The launch receipt reports
+`executionMode: "embedded"`. The owning session and branches descending from its
+launch point can list runs, read results or output, request stop, and continue a
+saved conversation by exact `session_id` across a compatible package update. Completion callbacks use
+the owning branch and `callback:false` keeps the result available on demand.
+When a handoff was claimed but Pi could not verify whether it reached the
+transcript, the result stays readable and the runtime does not send a second
+callback for that completion.
+If the runtime refuses shared coordination, select explicit Direct for eligible
+live-session work. Use explicit Managed for workflow assignments, worker waits
+and nested delegation.
 
 Direct runs use the foreground's Pi installation, role catalog, model and
 tool settings, preflight checks and sandbox permissions. Use `agents_catalog`,
@@ -235,7 +249,7 @@ receipt identifies an attempt. Its exit and output determine its result.
 Leave the foreground open for asynchronous work and completion callbacks.
 Reloading, switching sessions and quitting stop Direct workers. Direct
 execution requires private temporary storage. A forced exit can leave private
-files in the OS temporary directory. Managed execution is required for saved
-conversation continuation, worker waits, durable workflow outcomes and
-cross-session supervision. Managed admission failures never change the mode.
+files in the OS temporary directory. Use Managed for worker waits, durable
+workflow outcomes and cross-session supervision. Managed admission failures
+leave the mode unchanged.
 

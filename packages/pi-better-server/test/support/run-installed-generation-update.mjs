@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { stageHarnessDependencies } from "../../../../scripts/stage-harness-dependencies.mjs";
 
 const [parent, mode = "installed-entry"] = process.argv.slice(2);
-assert.ok(parent && ["installed-entry", "embedded", "shared-subagent", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
+assert.ok(parent && ["installed-entry", "embedded", "ordinary-subagent", "shared-subagent", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
 const root = mkdtempSync(join(realpathSync(parent), "wave0-update-"));
 for (const name of ["agent", "home", "inputs", "pi", "project", "tmp"]) mkdirSync(join(root, name), { mode: 0o700 });
 console.log(root);
@@ -180,7 +180,7 @@ try {
   const integrity = Object.fromEntries(packages.map(({ manifest, integrity }) => [`${manifest.name}@${manifest.version}`, integrity]));
   writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, third, fourth, interrupted, overrides, integrity, serverIdentities }, null, 2));
   if (mode !== "shared-subagent") {
-    await install(agent, mode === "embedded" ? candidate : baseline);
+    await install(agent, mode === "embedded" || mode === "ordinary-subagent" ? candidate : baseline);
     writeFileSync(join(root, "latest"), candidate[name]);
   }
   if (mode === "installed-entry" || mode === "all") {
@@ -188,9 +188,20 @@ try {
     await run(process.execPath, [driver, pi, root, "installed-entry"], workspace, updatesEnv, 180_000);
     assert.ok(fetched.includes(`/${server}/-/${server}-${interrupted[server]}.tgz`), "Pi must fetch the interrupted dependency");
   }
-  if (mode === "embedded" || mode === "all") {
+  if (mode === "embedded" || mode === "ordinary-subagent" || mode === "all") {
     const driver = fileURLToPath(new URL("../installed-embedded.acceptance.mjs", import.meta.url));
-    await run(process.execPath, [driver, pi, root], workspace, updatesEnv, 180_000);
+    await run(process.execPath, [driver, pi, root, mode], workspace, updatesEnv, 180_000);
+    assert.equal(json(join(root, "embedded.json")).stage, "done");
+    if (mode === "all") {
+      const ordinaryRoot = join(root, "ordinary");
+      mkdirSync(ordinaryRoot, { mode: 0o700 });
+      for (const directory of ["agent", "home", "project", "tmp"]) mkdirSync(join(ordinaryRoot, directory), { mode: 0o700 });
+      writeFileSync(join(ordinaryRoot, "artifacts.json"), readFileSync(join(root, "artifacts.json")));
+      await install(join(ordinaryRoot, "agent"), candidate);
+      await run(process.execPath, [driver, pi, ordinaryRoot, "ordinary-subagent"], workspace,
+        { ...updatesEnv, COEXIST_LATEST: join(root, "latest") }, 180_000);
+      assert.equal(json(join(ordinaryRoot, "embedded.json")).stage, "done");
+    }
   }
   if (mode === "shared-subagent" || mode === "all") {
     const sharedRoot = join(root, "shared-subagent");
