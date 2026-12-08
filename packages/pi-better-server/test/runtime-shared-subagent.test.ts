@@ -155,12 +155,33 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const held = "held-shared-worker";
   const digest = createHash("sha256").update(held).digest("hex");
   writeFileSync(join(directory, `control-${digest}.json`), JSON.stringify({ holdForForegroundExit: true }));
+  const admissionLock = new DatabaseSync(path);
+  try {
+    admissionLock.exec("BEGIN IMMEDIATE");
+    const refused = await first.call(launch("race", held));
+    assert.equal(refused.isError, true, JSON.stringify(refused));
+    assert.deepEqual(refused.details, { status: "not_accepted", code: "store-busy" });
+    assert.equal(database.prepare("SELECT COUNT(*) AS count FROM shared_subagent_intents_v1").get()?.count, 0);
+    assert.equal(count(), 0);
+    assert.equal(requests.length, 0);
+  } finally { admissionLock.close(); }
   const raced = await Promise.all([first.call(launch("race", held)), second.call(launch("race", held))]);
   const id = raced.find(receipt => receipt.details?.launched)?.details.runId;
   assert.ok(id, JSON.stringify(raced));
-  const duplicate = raced.find(receipt => !receipt.details?.launched);
-  if (duplicate) assert.equal(duplicate.details?.status, "outcome_unknown", JSON.stringify(duplicate));
-  for (const host of [first, second]) assert.equal((await host.call(launch("race", held))).details?.runId, id);
+  for (const receipt of raced) {
+    if (receipt.details?.launched) assert.equal(receipt.details.runId, id);
+    else if (receipt.details?.status === "not_accepted") {
+      assert.equal(receipt.isError, true);
+      assert.deepEqual(receipt.details, { status: "not_accepted", code: "store-busy" });
+    } else assert.equal(receipt.details?.status, "outcome_unknown", JSON.stringify(receipt));
+  }
+  const receiptLock = new DatabaseSync(path);
+  try {
+    receiptLock.exec("BEGIN IMMEDIATE");
+    for (const host of [first, second]) assert.equal((await host.call(launch("race", held))).details?.runId, id);
+    assert.match((await second.call(launch("race", "changed request"))).error, /request-conflict/);
+  } finally { receiptLock.close(); }
+  saveReport("admission-contention-verified", { admission: { refusedBeforeWrite: true, duplicateRunId: id, changedRequestRefused: true } });
   const workerLog = join(a.root, "subagents", "runs", id, "output.log");
   await until("worker bootstrap and model call", () => requests.length === 1 ? true : undefined).catch(error => {
     const row = operation(id);

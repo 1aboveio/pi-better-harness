@@ -648,7 +648,17 @@ export class ManagedSubagentHost {
             // A retried tool call keeps its accepted recipient even after Goal/branch edits.
             const ownerKey = this.shared ? sharedSubagentOwnerKey(record.owner) : JSON.stringify([record.owner.workspace, record.owner.sessionId]);
             const digest = launchDigest({ tool: record.tool, params: record.params });
-            const intent = this.journal.accept(ownerKey, record.key, digest, this.epoch);
+            let intent;
+            try {
+                intent = this.journal.accept(ownerKey, record.key, digest, this.epoch);
+            }
+            catch (error) {
+                if (!this.shared || error.code !== "store-busy")
+                    throw error;
+                // The coordinator refused BEGIN IMMEDIATE before this request could write an intent.
+                return { isError: true, details: { status: "not_accepted", code: "store-busy" },
+                    content: [{ type: "text", text: "Shared Subagent launch was not admitted because the coordinator is busy. Retry with the same request key after the write finishes." }] };
+            }
             onAccepted?.(`launch-progress:${launchDigest([ownerKey, record.key])}`);
             this.requestRecords.set(requestId, { ...this.requestRecords.get(requestId), phase: 'accepted',
                 operation: `launch-progress:${launchDigest([ownerKey, record.key])}`, lastProgressAt: Date.now() });
