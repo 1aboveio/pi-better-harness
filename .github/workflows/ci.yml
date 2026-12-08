@@ -946,22 +946,32 @@ jobs:
       - name: Require the macOS Seatbelt backend
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
       - uses: actions/setup-node@v4
-        if: matrix.suite != 'launch-2'
+        id: host-node24
         with:
           node-version: 24
       - name: Accept checkout recovery under macOS Seatbelt
         if: matrix.suite == 'launch-1'
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/isolated-workspace.test.mjs
       - name: Accept tool loading and use permissions in a real SDK worker
+        if: matrix.suite == 'launch-2'
+        run: >-
+          node --import tsx --import ./scripts/isolate-registry.mjs --test
+          --test-name-pattern='sandbox tool loading and use permissions'
+          packages/pi-better-subagents/tests/continuation.test.mjs
+      - name: Prove completed-subagent continuation in a real SDK worker
         if: matrix.suite == 'continuation'
-        run: node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-subagents/tests/continuation.test.mjs
+        run: >-
+          node --import tsx --import ./scripts/isolate-registry.mjs --test
+          --test-skip-pattern='sandbox tool loading and use permissions'
+          packages/pi-better-subagents/tests/continuation.test.mjs
       - name: Select pinned Node for managed launch tests
-        if: startsWith(matrix.suite, 'launch-')
+        id: launch-node
+        if: ${{ !cancelled() && startsWith(matrix.suite, 'launch-') && steps.host-node24.outcome == 'success' && (success() || matrix.suite == 'launch-2') }}
         uses: actions/setup-node@v4
         with:
           node-version: 24.14.1
       - name: Prove subagent launch and bootstrap ownership on Node 24
-        if: startsWith(matrix.suite, 'launch-')
+        if: ${{ !cancelled() && steps.launch-node.outcome == 'success' }}
         working-directory: packages/pi-better-server
         env:
           SUITE: ${{ matrix.suite }}
