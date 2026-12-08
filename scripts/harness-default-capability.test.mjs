@@ -246,6 +246,10 @@ test("the bundled tarball loads the default extensions and shares one verified s
       }
     }
 
+    for (const dir of ["pi-better-subagents", "pi-better-background-tasks/src"]) {
+      carries(`node_modules/${dir}/foreground-entry.ts`);
+      carries(`node_modules/${dir}/foreground.bundle.mjs`);
+    }
     // Every extension the bundle declares must load from the tarball, including
     // the Outcome & Todo helpers the Harness now owns itself.
     for (const entry of harnessManifest.pi.extensions) {

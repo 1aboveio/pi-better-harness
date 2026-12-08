@@ -48,6 +48,7 @@
   "files": [
     "runtime-client/**",
     "src/**/*.ts",
+    "src/foreground.bundle.mjs",
     "src/shared-operation-coordinator/assignment-observation.mjs",
     "src/shared-work-client.mjs",
     "src/shared-windows-native.mjs",

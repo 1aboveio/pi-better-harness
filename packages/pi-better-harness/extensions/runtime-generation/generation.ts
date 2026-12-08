@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, cpSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { closeSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { pathToFileURL } from "node:url";
 
 export function privateDirectory(path: string, sharedRead = false) {
   const stat = lstatSync(path);
@@ -117,6 +118,17 @@ const selections: Map<string, Generation> = (globalThis as any)[key] ??= new Map
 export function isEmbeddedInstallation(agent: string, installed: string) {
   return ["darwin", "linux"].includes(process.platform) &&
     installed === join(realpathSync(agent), "npm", "node_modules", "pi-better-harness");
+}
+
+export async function loadRetainedForeground(generation: Generation, component: string, source: string) {
+  const entry = join(generation.root, "node_modules", component, source);
+  const prebuilt = join(dirname(entry), "foreground-entry.ts");
+  if (existsSync(prebuilt)) {
+    const { default: activate } = await import(pathToFileURL(prebuilt).href);
+    if (activate) return activate;
+  }
+  const { default: activate } = await import(pathToFileURL(entry).href);
+  return activate;
 }
 
 /** A published directory is selected by one foreground only. Readers of its

@@ -14,9 +14,12 @@ import { EXTENSION_NAME } from "./types.js";
 export const MAX_PERMISSION_BLOCKERS = 32;
 export const MAX_PERMISSION_RECORDS = 128;
 
-// Normalized source digest of the generation-aware Harness Subagent entry.
+// Normalized source digests of the generation-aware Harness Subagent entries.
 // The installed producer test checks this against the actual packed wrapper.
-const RETAINED_SUBAGENT_WRAPPER = "b73e4f9b25170b62cd223020ef338b1e6036c8e0d7eac9f1ca8588e3db9ff1af";
+const RETAINED_SUBAGENT_WRAPPERS = new Set([
+  "b73e4f9b25170b62cd223020ef338b1e6036c8e0d7eac9f1ca8588e3db9ff1af",
+  "ad7822b784b360ce7dd3ccd859415289266b96b6021f2c8b85bc9508210b2f42",
+]);
 
 export type PermissionRecord =
   | { version: 1; kind: "permission-hold"; goalId: string; blocker: PermissionBlocker; at: number }
@@ -112,7 +115,7 @@ export function isParentBlockerProducer(pi: ExtensionAPI, toolName: string): boo
     // The SDK attributes tools to the loaded wrapper. Require a known shipped source.
     const wrapper = readFileSync(path, "utf8").trim();
     if (wrapper !== 'export { default } from "../../node_modules/pi-better-subagents/index.ts";' &&
-        createHash("sha256").update(wrapper.replaceAll("\r\n", "\n")).digest("hex") !== RETAINED_SUBAGENT_WRAPPER) return false;
+        !RETAINED_SUBAGENT_WRAPPERS.has(createHash("sha256").update(wrapper.replaceAll("\r\n", "\n")).digest("hex"))) return false;
     return isSubagentEntry(realpathSync(join(root, "node_modules/pi-better-subagents/index.ts")));
   } catch {
     return false;

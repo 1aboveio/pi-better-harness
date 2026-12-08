@@ -16,7 +16,9 @@ export function installedHarnessFixture() {
       recursive: true, filter: (source) => basename(source) !== "node_modules",
     });
     mkdirSync(join(root, "scripts"));
-    cpSync(join(repo, "scripts/stage-harness-dependencies.mjs"), join(root, "scripts/stage-harness-dependencies.mjs"));
+    for (const file of ["stage-harness-dependencies.mjs", "build-harness-foreground.mjs"]) {
+      cpSync(join(repo, "scripts", file), join(root, "scripts", file));
+    }
     const env = { ...process.env, npm_config_ignore_scripts: "true" };
     // Staging now includes the router's third-party Ollama dependency. Make
     // installed external dependencies available before assembling the bundle;

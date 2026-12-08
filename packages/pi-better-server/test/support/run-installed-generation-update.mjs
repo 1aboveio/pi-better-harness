@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -125,6 +125,13 @@ for (const plan of [candidate, baseline, next, third, interrupted]) {
     }
   }
   if (plan === baseline) {
+    // Generation A keeps the pre-bundle package layout. Its retained source
+    // must continue to launch workers even after a prebuilt generation installs.
+    for (const dir of [subagents, `${background}/src`]) {
+      for (const file of ["foreground-entry.ts", "foreground.bundle.mjs"]) {
+        rmSync(join(stage, "node_modules", dir, file));
+      }
+    }
     const artifacts = join(stage, "node_modules", background, "runtime-client/artifacts");
     cpSync(join(inputs, background, "runtime-client/artifacts"), artifacts, { recursive: true });
   }

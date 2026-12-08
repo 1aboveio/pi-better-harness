@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { foregroundProfile, isHostedRuntime } from "../shared-runtime-profile.ts";
-import { isEmbeddedInstallation, retainInstalledGeneration, type Generation } from "../runtime-generation/generation.ts";
+import { isEmbeddedInstallation, loadRetainedForeground, retainInstalledGeneration, type Generation } from "../runtime-generation/generation.ts";
 
 export default async function backgroundTasks(pi: ExtensionAPI) {
   const installed = fileURLToPath(new URL("../../", import.meta.url)).replace(/[/\\]$/, "");
@@ -27,8 +27,8 @@ export default async function backgroundTasks(pi: ExtensionAPI) {
       if (event.reason === "quit") await profile.stopEmbedded();
     });
   }
-  const { default: activate } = generation
-    ? await import(pathToFileURL(join(generation.root, "node_modules/pi-better-background-tasks/src/index.ts")).href)
-    : await import("../../node_modules/pi-better-background-tasks/src/index.ts");
+  const activate = generation
+    ? await loadRetainedForeground(generation, "pi-better-background-tasks", "src/index.ts")
+    : (await import("../../node_modules/pi-better-background-tasks/src/index.ts")).default;
   activate(pi);
 }

@@ -69,6 +69,7 @@ export function stageHarnessDependencies({ harnessRoot = harnessDir, ignoreScrip
         { stdio: "inherit" },
       );
     }
+    execFileSync(process.execPath, [join(root, "scripts/build-harness-foreground.mjs"), nodeModulesDir], { stdio: "inherit" });
 
     // A component that is no longer bundled (retired Plan) must not stay staged:
     // a stale copy is packed again the moment a dependency of that name returns.
