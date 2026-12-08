@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,10 +15,27 @@ const harnessAt = agent => join(agent, "npm", "node_modules", "pi-better-harness
 const stateAt = agent => join(agent, "runtime-generations-windows-v1");
 const version = async root => (await import(pathToFileURL(join(root, "package.json")).href, { with: { type: "json" } })).default.version;
 
+function retainedEntryLoader() {
+  // A native import from this .mjs probe would leave Pi's extension loader.
+  // Give this probe's loader the peers from the same SDK that owns the CLI.
+  const sdk = import.meta.resolve("@earendil-works/pi-coding-agent");
+  const require = createRequire(sdk);
+  const { createJiti } = require("jiti");
+  const host = createJiti(sdk);
+  const alias = { "@earendil-works/pi-coding-agent": fileURLToPath(sdk) };
+  for (const peer of ["pi-ai", "pi-agent-core", "pi-tui"]) {
+    const specifier = `@earendil-works/${peer}`;
+    alias[specifier] = fileURLToPath(host.esmResolve(peer === "pi-ai" ? `${specifier}/compat` : specifier));
+  }
+  for (const peer of ["typebox", "typebox/compile", "typebox/value"]) alias[peer] = require.resolve(peer);
+  return createJiti(sdk, { moduleCache: false, alias });
+}
+
 // The configured offline provider runs inside the real Direct Pi worker, after
 // both launch wrappers. Read fd 4 here so dropping the flag and fd also fails.
 async function workerProvider(pi) {
   const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
+  const { getPackageDir, VERSION } = await import("@earendil-works/pi-coding-agent");
   pi.registerProvider("openai", {
     baseUrl: "https://example.invalid", apiKey: "offline-fixture", api: "openai-completions",
     models: [{ id: "gpt-4.1", name: "Generation fixture", input: ["text"], reasoning: false,
@@ -25,11 +43,16 @@ async function workerProvider(pi) {
     streamSimple(model) {
       const extension = realpathSync(process.argv.find(arg => basename(arg) === "child-ownership.ts"));
       const root = join(dirname(extension), "../..");
-      const path = join(root, "../..", "lease-v1");
-      const lease = fstatSync(4, { bigint: true }), expected = lstatSync(path, { bigint: true });
-      assert.ok(lease.isFile() && lease.ino === expected.ino && lease.dev === expected.dev, "The public Direct worker lacks its generation handle");
+      const lease = fstatSync(4, { bigint: true });
+      if (process.platform === "win32") {
+        const expected = lstatSync(join(root, "../..", "lease-v1"), { bigint: true });
+        assert.ok(lease.isFile() && lease.ino === expected.ino && lease.dev === expected.dev, "The public Direct worker lacks its generation handle");
+      } else {
+        assert.ok(lease.isFIFO(), "The public Direct worker lacks its generation FIFO");
+      }
       const evidence = join(process.cwd(), "direct-worker.json");
-      writeFileSync(evidence + ".tmp", JSON.stringify({ pid: process.pid, node: process.execPath, root, extension }));
+      writeFileSync(evidence + ".tmp", JSON.stringify({ pid: process.pid, node: process.execPath, root, extension,
+        sdkEntry: realpathSync(process.argv[1]), sdkRoot: realpathSync(getPackageDir()), sdkVersion: VERSION }));
       renameSync(evidence + ".tmp", evidence);
       const stream = createAssistantMessageEventStream();
       const answer = { role: "assistant", content: [{ type: "text", text: "generation-worker-complete" }], api: model.api,
@@ -55,7 +78,9 @@ export default async function probe(pi) {
     if (name === "registerTool") return tool => { tools.set(tool.name, tool); target.registerTool(tool); };
     return Reflect.get(target, name);
   } });
-  await (await load(join(harnessAt(agent), "extensions/runtime-generation/index.ts"))).default(api);
+  const entry = realpathSync(join(harnessAt(agent), "extensions/runtime-generation/index.ts"));
+  const activate = await retainedEntryLoader().import(entry, { default: true });
+  await activate(api);
   pi.on("session_start", async (_event, ctx) => {
     let paths;
     pi.events.emit("pi-better-harness:runtime-generation-path-v1", { reply(value) { paths = value; } });
@@ -171,6 +196,8 @@ function reify(npm, agent, env, stage, args) {
 }
 
 function installGenerationA(agent, npm, packs, env) {
+  mkdirSync(agent, { recursive: true });
+  agent = realpathSync(agent);
   const npmRoot = join(agent, "npm"), localPacks = join(agent, "packs");
   // Pi uses the host SDK. Harness already bundles Subagents and Background.
   // Only the two npm inputs for this closure need to be reified in the agent.
@@ -190,6 +217,8 @@ function installGenerationA(agent, npm, packs, env) {
 
 async function run(agent, npm, packs) {
   assert.equal(`${process.platform}-${process.arch}`, "win32-x64");
+  mkdirSync(agent, { recursive: true });
+  agent = realpathSync(agent);
   const cwd = process.cwd(); // Existing SDK install and tsx loader.
   const npmRoot = join(agent, "npm");
   const installed = harnessAt(agent);
@@ -197,7 +226,6 @@ async function run(agent, npm, packs) {
   const invoke = (args, options = {}) => execFileSync(process.execPath, args, {
     cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "inherit"], encoding: "utf8", timeout: 120000, ...options,
   });
-  mkdirSync(agent, { recursive: true });
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-4.1",
     piBetterHarness: { runtime: { executionMode: "direct" }, subagents: { providerExtensions: { openai: fixture } } } }));
   writeFileSync(join(agent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline-fixture" } }));
@@ -214,8 +242,9 @@ async function run(agent, npm, packs) {
 
   const pi = join(cwd, "node_modules", "@earendil-works", "pi-coding-agent");
   const bin = json(join(pi, "package.json")).bin;
+  const piEntry = realpathSync(join(pi, typeof bin === "string" ? bin : bin.pi));
   delete env.PI_SUBAGENT_PREFLIGHT;
-  const owner = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), join(pi, typeof bin === "string" ? bin : bin.pi),
+  const owner = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), piEntry,
     "--mode", "rpc", "--no-extensions", "--extension", fixture], {
     cwd: agent, env, windowsHide: true, stdio: ["pipe", "inherit", "inherit", "ipc"],
   });
@@ -223,7 +252,9 @@ async function run(agent, npm, packs) {
   async function message(action) {
     const response = once(owner, "message", { signal: AbortSignal.timeout(60000) });
     if (action) owner.send(action);
-    const [data] = await response;
+    const [data] = await Promise.race([response, ownerExit.then(([code, signal]) => {
+      throw new Error(`Foreground Pi exited before ${action ?? "generation selection"} (${code ?? signal})`);
+    })]);
     assert.ok(!data.error, data.error);
     return data;
   }
@@ -252,6 +283,9 @@ async function run(agent, npm, packs) {
     const direct = json(directEvidence);
     assert.equal(direct.root.toLowerCase(), a.root.toLowerCase());
     assert.equal(direct.node, process.execPath);
+    assert.equal(direct.sdkEntry, piEntry);
+    assert.equal(direct.sdkRoot, realpathSync(pi));
+    assert.equal(direct.sdkVersion, json(join(pi, "package.json")).version);
     assert.notEqual(direct.pid, owner.pid);
     let directResult;
     await eventually(async () => {
