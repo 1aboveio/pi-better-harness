@@ -48,7 +48,7 @@ async function until(label, read, duration = 12000) {
 function foreground(label, session, extraEnv = {}) {
   const args = ["--mode", "rpc", "--provider", "fake", "--model", "fake-1", "-e", model, "-e", reloadProbe];
   if (session) args.push("--session", session);
-  const child = spawn(pi, args, { cwd, env: { ...env, ...extraEnv }, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(pi, args, { cwd, env: { ...env, PI_OFFLINE: "1", ...extraEnv }, stdio: ["pipe", "pipe", "pipe"] });
   const exit = opened(child), log = join(root, `${label}.log`), events = [];
   const start = performance.now();
   let sequence = 0;
