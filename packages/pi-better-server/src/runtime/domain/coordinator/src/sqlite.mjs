@@ -53,6 +53,7 @@ export function openDatabase(path, options) {
     const waitMs = Math.min(60_000, Math.max(0, Math.floor(options.busyTimeoutMs)));
     try {
         db.exec(`PRAGMA busy_timeout = ${waitMs}`);
+        options.validate?.(db);
         if (path !== ":memory:")
             db.exec("PRAGMA journal_mode = WAL");
         // A terminal revision must survive an ordinary process crash.

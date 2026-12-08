@@ -46,6 +46,7 @@
  * to be durable.
  */
 export { SCHEMA_VERSION, TERMINAL_WAIT_PHASES } from "./src/types.domain.mjs";
+export { COORDINATION_PROTOCOL, OPERATION_RECORD_VERSION, OPERATION_REVISIONS } from "./src/compatibility.domain.mjs";
 export { cancellationCredential } from "./src/task-cancellation.domain.mjs";
 export { StoreError, isStoreError } from "./src/errors.domain.mjs";
 export { openStore, ownerDiff } from "./src/store.domain.mjs";

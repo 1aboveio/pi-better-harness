@@ -40,6 +40,61 @@ One `Store` per process path. Reopen after a restart to read the same records.
 Calls are synchronous and transactional; each refusal throws `StoreError` with a
 typed `code` and leaves no partial record.
 
+### Runtime generation compatibility (#1117)
+
+Storage schema, operation record version, coordination protocol, and runtime
+build ID are independent. The daemon socket protocol and the Wave 0 observation
+file have their own contracts. The observation file grants read-only access.
+
+- Schema 4 remains the normal shared store. On first open, the coordinator adds
+  operation revision tracking and state guards under the existing SQLite write
+  lock. Existing schema-4 clients at the merged base can open and write known
+  records. SQLite increments an operation's revision in the same transaction
+  as the write, even through an older connection that was already open. The
+  revision of an untouched historical operation is `0`. This revision is
+  separate from its terminal revision.
+- `openStore({ path, coordination: { requires } })` admits protocols 1 and 2,
+  operation record version 1, and the `operation-revisions-v1` capability.
+  `store.coordinationStatus()` reports the selected protocol and on-disk versions.
+  `store.getOperationRevision(id)` returns the operation and its revision from
+  one SQLite snapshot. Adjacent and successive builds can coexist while they
+  share this range. Build IDs do not determine compatibility. Additional states
+  cannot be published to the current operation, wait, claim, or delivery records.
+- Contraction on an existing schema-4 root reports `migration-deferred`. A
+  legacy Direct foreground can hold an open connection without reporting its
+  presence. Neither a missing daemon lock nor a stopped daemon proves that
+  every legacy owner and worker has exited. Existing roots retain the compatible
+  layout.
+- `coordination.enrolled: { role, buildId }` explicitly opts a fresh, private
+  POSIX database into schema 5. This mode never promotes a schema-4 database.
+  Schema 5 is published in the creation transaction and older Direct, Daemon,
+  and worker coordinator binaries refuse it before they can obtain a store.
+  Each owner and worker opens its own enrolled handle before consuming shared
+  records and keeps it open for the lifetime of that access.
+- `store.contractCoordination()` explicitly migrates schema 5 to 6. It
+  serializes the consumer check, revision table rename and protocol floor
+  update in one write transaction. Open protocol-2 handles remain usable.
+  A protocol-1 enrollment blocks contraction until its handle closes or the OS
+  confirms its PID is absent. An uninspectable or reused live PID blocks the
+  change. An inspection covers at most 256 incompatible enrollments. These
+  opt-in schemas cover the enrolled coordinator API, not the legacy raw SQL
+  read models. Foreground and daemon defaults still use schema 4.
+
+When a requirement or stored format is unknown, preserve the original state and
+start a compatible build. When an enrolled migration names a live or unverified
+PID, close the incompatible owner and its workers, then retry explicitly.
+Contraction does not replay work or move running tasks. The shared service can
+report refusal while a Pi foreground session continues accepting commands.
+
+Installing the compatible layout touches no historical row. Each guarded
+record mutation checks a fixed set of indexed metadata keys. Each operation
+insert or update adds one primary-key revision upsert. Normal reads and renders
+do not inspect owner processes. Only explicit contraction probes incompatible
+PIDs. `tests/coordination-compatibility.test.ts` covers the independent-process
+writer, migration and worker cases in the workspace CI suite. The server
+suite's `runtime-coordination-compatibility.test.ts` covers Pi foreground use
+alongside refusal of shared coordination.
+
 ## Records
 
 | Table | Holds | Invariant |

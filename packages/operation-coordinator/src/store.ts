@@ -27,9 +27,12 @@ import {
     requirePath,
 } from "./validate.ts";
 import { ensureSchema } from "./schema.ts";
+import { randomUUID } from "node:crypto";
+import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, contractCoordination, installCoordination, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination, type CoordinationStatus } from "./compatibility.ts";
+import { prepareEnrolledPath } from "./private-state.ts";
 import { SupervisorEvents } from "./supervisor-events.ts";
 import { ensureAssignmentChanges } from "./assignment-changes.ts";
-import { createContext, openDatabase, run, type StoreContext } from "./sqlite.ts";
+import { columnNumber, createContext, getRow, openDatabase, run, type DatabaseLike, type StoreContext } from "./sqlite.ts";
 import {
     getOperation as readOperationRecord,
     listAssignmentCleanupOperations as readAssignmentCleanupOperations,
@@ -76,7 +79,7 @@ import {
     markOutboxDelivered as writeOutboxDelivery,
     releaseOutbox as writeOutboxRelease,
 } from "./outbox.ts";
-import { readOperationEvidence } from "./rows.ts";
+import { mapOperation, readOperationEvidence } from "./rows.ts";
 import {
     SCHEMA_VERSION,
     type AcknowledgeResultInput,
@@ -166,6 +169,10 @@ export interface Store {
     consumeAssignmentOutcome(input: Parameters<typeof consumeAssignmentOutcome>[1]): AssignmentOutcomeRecord;
     /** Schema version this handle verified on open. */
     readonly schemaVersion: number;
+    coordinationStatus(): CoordinationStatus;
+    getOperationRevision(operationId: string): { recordVersion: number; revision: number; operation: OperationRecord } | null;
+    /** Try to retire protocol 1 of a store created with mandatory enrollment. */
+    contractCoordination(): boolean;
     /** Database path this handle opened. */
     readonly path: string;
     /** Release the database handle. Subsequent calls are refused. */
@@ -341,13 +348,57 @@ export interface Store {
 
 export type { OperationFilter };
 
+function recordedSchema(db: DatabaseLike): unknown {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").get()) {
+        const firstTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' LIMIT 1").get();
+        if (firstTable) throw new StoreError("schema-version", "The database has tables but no schema_version. It was not written by the operation coordinator. Records are left in place.");
+        return undefined;
+    }
+    return db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value ?? null;
+}
+
 export function openStore(options: StoreOptions): Store {
     const path = requirePath("path", options.path);
-    const db = openDatabase(path, { busyTimeoutMs: options.busyTimeoutMs ?? 5_000 });
+    const protocol = requestedProtocol(options.coordination?.requires);
+    const enrolled = options.coordination?.enrolled;
+    let consumerId: string | undefined;
+    if (enrolled) {
+        if (enrolled.role !== "owner" && enrolled.role !== "worker") throw new StoreError("validation", "Unknown coordination consumer role.");
+        requireId("buildId", enrolled.buildId);
+        prepareEnrolledPath(path);
+        consumerId = randomUUID();
+    }
+    const validate = (db: DatabaseLike): number => {
+        const raw = recordedSchema(db);
+        if (raw === undefined) return enrolled ? ENROLLED_SCHEMA : SCHEMA_VERSION;
+        if (raw === String(ENROLLED_SCHEMA) || raw === String(CONTRACTED_SCHEMA)) {
+            if (!enrolled) throw new StoreError("schema-version", `Coordinator schema ${raw} requires enrolled consumers. Use the matching runtime and private state directory.`);
+            verifyCoordination(createContext(db), protocol);
+            return Number(raw);
+        }
+        if (enrolled) throw new StoreError("migration-deferred", "Existing coordinator state can have unenrolled legacy Direct, Daemon or worker consumers. Keep the compatible layout.");
+        if (typeof raw !== "string" || !["1", "2", "3", String(SCHEMA_VERSION)].includes(raw)) {
+            const version = typeof raw === "string" && /^\d+$/.test(raw) ? raw : JSON.stringify(raw);
+            throw new StoreError("schema-version", `Unsupported coordinator schema version ${version}. Use a build that understands the stored schema. Records are left in place.`);
+        }
+        if (db.prepare("SELECT 1 FROM schema_meta WHERE key IN ('coordination_layout','coordination_protocol_min','operation_record_version')").get()) {
+            verifyCoordination(createContext(db), protocol);
+        }
+        return SCHEMA_VERSION;
+    };
+    const db = openDatabase(path, { busyTimeoutMs: options.busyTimeoutMs ?? 5_000, validate });
     const ctx: StoreContext = createContext(db, options.now ? { now: options.now } : {});
     try {
-        ensureSchema(ctx);
-        ensureAssignmentChanges(ctx);
+        ctx.transaction(() => {
+            const schema = validate(db);
+            if (schema === SCHEMA_VERSION || recordedSchema(db) === undefined) {
+                ensureSchema(ctx, schema);
+                ensureAssignmentChanges(ctx);
+                installCoordination(ctx, schema, protocol);
+            }
+            if (enrolled && consumerId) run(ctx, "INSERT INTO coordination_consumers VALUES (?, ?, ?, ?, ?)",
+                consumerId, process.pid, enrolled.role, enrolled.buildId, protocol);
+        });
     } catch (error) {
         try {
             db.close();
@@ -365,6 +416,14 @@ export function openStore(options: StoreOptions): Store {
                 "This operation coordinator store was closed. Open a new handle instead of reusing it.",
             );
         }
+    };
+    const coordinationStatus = () => {
+        alive();
+        const status = verifyCoordination(ctx, protocol);
+        if (![SCHEMA_VERSION, ENROLLED_SCHEMA, CONTRACTED_SCHEMA].includes(status.storageSchema)) {
+            throw new StoreError("schema-version", "Unknown coordinator schema. Reopen with a compatible runtime.");
+        }
+        return status;
     };
 
     const store: Store = {
@@ -400,12 +459,21 @@ export function openStore(options: StoreOptions): Store {
         getAssignmentOutcome(assignmentId) { alive(); return getAssignmentOutcome(ctx, assignmentId); },
         inspectAssignmentOutcome(input) { alive(); return inspectAssignmentOutcome(ctx, input); },
         consumeAssignmentOutcome(input) { alive(); return consumeAssignmentOutcome(ctx, input); },
-        schemaVersion: SCHEMA_VERSION,
+        get schemaVersion() { return coordinationStatus().storageSchema; },
+        coordinationStatus,
+        getOperationRevision(operationId) {
+            coordinationStatus();
+            const row = getRow(ctx, `SELECT op.*, COALESCE(r.revision, 0) AS revision FROM operations op
+                LEFT JOIN coordination_operation_revisions r USING(operation_id) WHERE op.operation_id=?`, requireId("operationId", operationId));
+            return row ? { recordVersion: OPERATION_RECORD_VERSION, revision: columnNumber(row, "revision"), operation: mapOperation(row) } : null;
+        },
+        contractCoordination() { alive(); return contractCoordination(ctx, consumerId); },
         path,
         close() {
             if (closed) return;
             closed = true;
-            db.close();
+            try { if (consumerId) run(ctx, "DELETE FROM coordination_consumers WHERE id=?", consumerId); }
+            finally { db.close(); }
         },
         parentRecoveryRevision(scope) { alive(); return parentRecoveryRevision(ctx, scope); },
         setParentCallbackPending(taskId, pending) { alive(); return setParentCallbackPending(ctx, taskId, pending); },

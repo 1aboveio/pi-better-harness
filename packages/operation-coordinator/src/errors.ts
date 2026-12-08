@@ -8,6 +8,8 @@
 export type StoreErrorCode =
     /** The database was written by another schema version. Records are left untouched. */
     | "schema-version"
+    | "coordination-compatibility"
+    | "migration-deferred"
     /** This runtime has no `node:sqlite`, so durability cannot be promised. */
     | "sqlite-unavailable"
     /** Another process holds the write lock for longer than the configured budget. */

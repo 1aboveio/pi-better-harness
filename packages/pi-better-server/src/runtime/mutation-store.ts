@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { createWorkBudget } from "./work-budget.ts";
 // @ts-expect-error Generated canonical coordinator.
-import { openStore } from "./domain/coordinator/index.mjs";
+import { COORDINATION_PROTOCOL, OPERATION_RECORD_VERSION, OPERATION_REVISIONS, openStore } from "./domain/coordinator/index.mjs";
 
 // Query workers own their read connection. All main-thread mutation services
 // share this connection, keeping mutations within the root's two-connection budget.
@@ -12,7 +12,9 @@ export function acquireMutationStore(root: string): { store: any; budget: Return
   const key = realpathSync(root);
   let entry = stores.get(key);
   if (!entry) {
-    entry = { store: openStore({ path: join(key, "operation-coordinator.sqlite") }), leases: 0, budget: createWorkBudget() };
+    entry = { store: openStore({ path: join(key, "operation-coordinator.sqlite"), coordination: { requires: {
+      protocol: COORDINATION_PROTOCOL, operationRecordVersion: OPERATION_RECORD_VERSION, capabilities: [OPERATION_REVISIONS],
+    } } }), leases: 0, budget: createWorkBudget() };
     stores.set(key, entry);
   }
   entry.leases++;

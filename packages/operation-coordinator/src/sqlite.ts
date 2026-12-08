@@ -56,6 +56,7 @@ function isSqliteBusy(error: unknown): boolean {
 
 export interface OpenDatabaseOptions {
     busyTimeoutMs: number;
+    validate?(db: DatabaseLike): void;
 }
 
 export function openDatabase(path: string, options: OpenDatabaseOptions): DatabaseLike {
@@ -73,6 +74,7 @@ export function openDatabase(path: string, options: OpenDatabaseOptions): Databa
     const waitMs = Math.min(60_000, Math.max(0, Math.floor(options.busyTimeoutMs)));
     try {
         db.exec(`PRAGMA busy_timeout = ${waitMs}`);
+        options.validate?.(db);
         if (path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
         // A terminal revision must survive an ordinary process crash.
         db.exec("PRAGMA synchronous = FULL");

@@ -130,12 +130,22 @@ test("captured recipient is immutable and delivery reconciliation is independent
     assert.equal(h.store.claimOutbox({ type: "assignment-outcome", claimToken: "replay", claimedBy: "reload" }).length, 0);
 });
 
+function removeCoordinationSchema(db: DatabaseSync): void {
+    for (const { name } of db.prepare(`SELECT name FROM sqlite_master WHERE type='trigger'
+        AND (name GLOB 'coordination_*' OR name GLOB 'operation_record_revision_*')`).all()) {
+        db.exec(`DROP TRIGGER "${name}"`);
+    }
+    db.exec(`DROP VIEW coordination_operation_revisions; DROP TABLE operation_record_revisions_v1;
+        DELETE FROM schema_meta WHERE key IN ('coordination_layout','coordination_protocol_min','operation_record_version')`);
+}
+
 test("version 1 migrates without losing dependency evidence or published writer claims", () => {
     const { h, input } = fixture();
     h.closeStore();
     const db = new DatabaseSync(h.path);
     // The fixture removes additive schema too, matching an actual v1 database.
     for (const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND (name GLOB 'assignment_change_*' OR name GLOB 'background_recovery_*')").all()) db.exec(`DROP TRIGGER "${row.name}"`);
+    removeCoordinationSchema(db);
     removeAssignmentOperationBinding(db);
     db.exec("DROP TABLE assignment_outcome_waits; DROP TABLE assignment_outcomes; DROP TABLE assignment_attempts; DROP TABLE assignment_bindings; ALTER TABLE outbox_events DROP COLUMN event_type; DROP INDEX waits_expiry; DROP INDEX waits_one_pending_per_owner; ALTER TABLE waits DROP COLUMN dispatch_disarmed; CREATE UNIQUE INDEX waits_one_pending_per_owner ON waits (owner_kind, owner_session_id, coalesce(owner_branch_id, '')) WHERE phase NOT IN ('consumed', 'cancelled'); UPDATE schema_meta SET value = '1' WHERE key = 'schema_version'");
     db.close();
@@ -195,6 +205,7 @@ test("version 2 outcome migration preserves receipts and disarms the historical 
     h.closeStore();
     const db = new DatabaseSync(h.path);
     removeAssignmentOperationBinding(db);
+    removeCoordinationSchema(db);
     db.exec("DROP TABLE assignment_attempts; DROP INDEX waits_expiry; DROP INDEX waits_one_pending_per_owner; ALTER TABLE waits DROP COLUMN dispatch_disarmed; CREATE UNIQUE INDEX waits_one_pending_per_owner ON waits (owner_kind, owner_session_id, coalesce(owner_branch_id, '')) WHERE phase NOT IN ('consumed', 'cancelled'); UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'");
     db.close();
     h.reopen();

@@ -699,6 +699,7 @@ export interface StoreOptions {
      * agent directory. `:memory:` is accepted for throwaway stores only.
      */
     path: string;
+    coordination?: import("./compatibility.ts").CoordinationAdmission;
     /** How long SQLite waits for a competing writer. Default 5000 ms. */
     busyTimeoutMs?: number;
     /** Clock seam for deterministic tests. Defaults to `Date.now`. */
