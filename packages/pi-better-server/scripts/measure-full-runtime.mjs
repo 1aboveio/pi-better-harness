@@ -3,7 +3,6 @@ import { sourceProvenance } from './source-provenance.mjs';
 import { randomUUID } from 'node:crypto';
 import { fork } from 'node:child_process';
 import { cpus, totalmem, release, arch } from 'node:os';
-import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,17 +31,60 @@ writeFileSync(join(agent, 'agents/roles/fixture.md'), '---\nschema: pi-agent/v1\
 let errors = '', seq = 0; const children = [], clients = [];
 const report = { root, mode: process.env.PI_FULL_RUNTIME_MATRIX_ONLY ? "mixed-adapter-smoke-not-performance" : "resource-matrix", platform: process.platform, node: process.version, machine:{release:release(),arch:arch(),cpus:cpus().length,cpuModel:cpus()[0]?.model,totalMemory:totalmem()}, source:sourceProvenance(fileURLToPath(new URL('../../..', import.meta.url))), scope: 'Actual guardian, server, SDK Pi clients, managed worker, Background runner/command, two real RemoteClientSession adapters over loopback Unix transport with HostedSessions (not cross-machine SSH); sampler overhead included', scenarios: [] };
 const output = process.env.PI_FULL_RUNTIME_REPORT ?? join(root, 'report.json');
-function start(url, fixtureProfile = false) { const child = fork(url, [], { execPath,
+function start(url, fixtureProfile = false, args = []) { const child = fork(url, args, { execPath,
   execArgv: ['--import', 'tsx', ...(fixtureProfile ? ['--import', new URL('../test/support/source-cli-profile.mjs', import.meta.url).href] : [])],
   env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }); children.push(child); child.stdout.resume(); child.stderr.on('data', d => { errors += d; }); return child; }
 async function until(label, fn, timeout = 30000) { const deadline = Date.now()+timeout; while (Date.now()<deadline) { const value = await fn(); if (value) return value; await delay(25); } throw new Error(`${label} timed out: ${errors.slice(-4000)}`); }
-function message(child, predicate) { return new Promise((resolve, reject) => { const timer = setTimeout(() => { cleanup(); reject(new Error(`IPC timeout: ${errors.slice(-2000)}`)); }, 30000); const on = value => { if (predicate(value)) { cleanup(); resolve(value); } }; const exit = () => { cleanup(); reject(new Error(`Child exited: ${errors}`)); }; function cleanup() { clearTimeout(timer); child.off('message', on); child.off('exit', exit); } child.on('message', on); child.once('exit', exit); }); }
+function message(child, predicate, label = '') {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => fail('IPC timeout'), 30000);
+    const onMessage = value => { if (predicate(value)) { cleanup(); resolve(value); } };
+    const onExit = () => fail('Child exited');
+    function fail(reason) {
+      cleanup();
+      reject(new Error(`${reason}${label ? ` (${label})` : ''}: ${errors.slice(-2000)}`));
+    }
+    function cleanup() {
+      clearTimeout(timer);
+      child.off('message', onMessage);
+      child.off('exit', onExit);
+    }
+    child.on('message', onMessage);
+    child.once('exit', onExit);
+  });
+}
+const foregrounds = [];
+function startForeground(target) {
+  const startedAt = Date.now();
+  const child = start(new URL('./measure-full-runtime/frontend.ts', import.meta.url), false, ['--record-startup']);
+  const index = foregrounds.length + 1;
+  const record = { child, index, target, startedAt, readyReceivedAt: null, stderr: '' };
+  foregrounds.push(record);
+  const ready = message(child, event => event.ready, `foreground ${index}/${target}, pid ${child.pid}, waiting for ready`)
+    .then(() => { record.readyReceivedAt = Date.now(); })
+  child.stderr.on('data', chunk => {
+    if (record.readyReceivedAt === null) record.stderr = (record.stderr + chunk).slice(-1000);
+  });
+  return { child, ready };
+}
+function readStartupSample(pid, suffix) {
+  try { return JSON.parse(readFileSync(join(samples, `${pid}.${suffix}`), 'utf8')); }
+  catch { return null; }
+}
+function snapshotForegrounds() {
+  const at = Date.now();
+  return foregrounds.map(({ child, ...record }) => ({
+    ...record, pid: child.pid, at, connected: child.connected, exitCode: child.exitCode, signalCode: child.signalCode,
+    lastPhase: readStartupSample(child.pid, 'startup'), sampledAt: readStartupSample(child.pid, 'json')?.at ?? null,
+  }));
+}
 async function call(child, tool, params, key = `resource-${++seq}`) { const id = ++seq, pending = message(child, m => m.id === id); child.send({ id, key, tool, params }); const reply = await pending; assert.equal(reply.error, undefined, reply.stack); return reply.result; }
 function observed() { return readdirSync(samples).filter(name => name.endsWith('.json')).flatMap(name => { try { const value = JSON.parse(readFileSync(join(samples,name),'utf8')); return processMatchesStart(value.identity.pid,value.identity.start) ? [value] : []; } catch { return []; } }); }
 let guardian, work; const hostedClients=[], remotes=[];
 try {
   guardian = start(new URL('../src/cli.ts', import.meta.url), true);
   const owner = await until('server owner', () => { const v = inspectDaemonOwner(transport); return v.status === 'live' && v.owner; });
+  report.startupOwner = { pid: owner.pid, instanceId: owner.token };
   await until('socket', async () => { try { work = new WorkClient(join(transport,'pi-server.sock'), agent); await work.ready; return true; } catch { work?.close(); return false; } });
   writeFileSync(join(agent,'server-registration-v1.json'), JSON.stringify({ version:1, agentDir:agent, serverDir:transport }));
   for (let i=0;i<2;i++) {
@@ -56,7 +98,9 @@ try {
   const remoteLaunch=remoteProof.details;
   assert.ok(remoteLaunch?.operationId,JSON.stringify(remoteProof));
   report.mixed={transport:'loopback Unix RemoteClientSession, not cross-machine SSH',recipient:remotes[0].sessionId,otherRecipient:remotes[1].sessionId,operationId:remoteLaunch.operationId,localExtensionHandlers:false};
-  const first = start(new URL('./measure-full-runtime/frontend.ts', import.meta.url)); await message(first,m=>m.ready); clients.push(first);
+  const { child: first, ready } = startForeground(1);
+  await ready;
+  clients.push(first);
   const launch = await call(first,'subagent_spawn',{ prompt:'Execute fixture',role:'fixture',model:'openai/gpt-4.1',callback:false,tools:'read',skills:[] });
   assert.equal(launch.details.launched,true,JSON.stringify(launch));
   const metaPath = join(root,'pi-better-subagents/runs',launch.details.runId,'meta.json');
@@ -78,9 +122,9 @@ try {
   await work.request('runtime_cancellation_status');
   for (const count of (process.env.PI_FULL_RUNTIME_MATRIX_ONLY?[1]:[1,5,10])) {
     const pendingClients = Array.from({ length: count - clients.length }, () => {
-      const child = start(new URL('./measure-full-runtime/frontend.ts', import.meta.url));
+      const { child, ready } = startForeground(count);
       clients.push(child);
-      return message(child, event => event.ready);
+      return ready;
     });
     await Promise.all(pendingClients);
     await work.get({cwd,active:true});
@@ -141,15 +185,28 @@ try {
   report.mixed.exactRecipientReceipt=receipt;report.mixed.isolation=true;
 } catch(error) { report.failure=String(error); throw error; }
 finally {
-  const owned = observed().map(value => value.identity).filter(identity=>identity.pid!==process.pid);
-  writeFileSync(join(cwd,'release'),'done'); writeFileSync(join(cwd,'finish'),'done');
-  work?.close(); for(const remote of remotes) await remote.dispose(); for(const client of hostedClients) client.close();
-  for(const child of clients) if(child.connected) child.send({stop:true});
-  await delay(1000);
-  for(const child of children) if(child.exitCode===null&&child.signalCode===null) child.kill('SIGTERM');
-  await delay(1000);
-  for (const identity of owned) if (processMatchesStart(identity.pid, identity.start)) { try { process.kill(identity.pid, 'SIGTERM'); } catch(error) { if(error.code !== 'ESRCH') throw error; } }
-  await delay(500);
-  for (const identity of owned) if (processMatchesStart(identity.pid, identity.start)) { try { process.kill(identity.pid, 'SIGKILL'); } catch(error) { if(error.code !== 'ESRCH') throw error; } }
+  report.foregroundStartup = snapshotForegrounds();
+  if (report.failure) {
+    const inspection = inspectDaemonOwner(transport);
+    report.ownerAtFailure = { status: inspection.status, pid: inspection.owner?.pid, instanceId: inspection.owner?.token };
+  }
+  const cleanupErrors = report.cleanupErrors = [];
+  try {
+    const owned = observed().map(value => value.identity).filter(identity=>identity.pid!==process.pid);
+    writeFileSync(join(cwd,'release'),'done'); writeFileSync(join(cwd,'finish'),'done');
+    work?.close(); for(const remote of remotes) await remote.dispose(); for(const client of hostedClients) client.close();
+    for (const child of clients) if (child.connected) child.send({stop:true}, error => {
+      if (error) cleanupErrors.push(`Stop pid ${child.pid}: ${error}`);
+    });
+    await delay(1000);
+    for(const child of children) if(child.exitCode===null&&child.signalCode===null) child.kill('SIGTERM');
+    await delay(1000);
+    for (const identity of owned) if (processMatchesStart(identity.pid, identity.start)) { try { process.kill(identity.pid, 'SIGTERM'); } catch(error) { if(error.code !== 'ESRCH') throw error; } }
+    await delay(500);
+    for (const identity of owned) if (processMatchesStart(identity.pid, identity.start)) { try { process.kill(identity.pid, 'SIGKILL'); } catch(error) { if(error.code !== 'ESRCH') throw error; } }
+  } catch (error) {
+    cleanupErrors.push(String(error));
+  }
   writeFileSync(output,JSON.stringify({...report,errors:errors.slice(-4000)},null,2)); console.log(`Full runtime report: ${output}`);
+  if (cleanupErrors.length && !report.failure) throw new Error(cleanupErrors.join('\n'));
 }

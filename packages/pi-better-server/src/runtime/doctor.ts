@@ -1,7 +1,7 @@
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, release, tmpdir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { decodeServerArtifact, decodeServerArchive, readPackagedServerArchive, readStagedRuntime } from "../startup/artifact.ts";
@@ -55,7 +55,7 @@ function launchEvidence(failure: RuntimeFailure): Evidence {
   if (["infrastructure-unavailable", "policy-refused", "unsafe-trust-boundary", "cancelled", "unsupported-capability", "outcome-unknown"].includes(failure.reason)) {
     evidence.failureReason = failure.reason;
   }
-  if (["runtime-cache-root", "runtime-cache-miss", "runtime-platform", "runtime-installation", "runtime-startup", "runtime-settings", "shared-runtime-state", "launch-receipt"].includes(failure.stage)) evidence.failureStage = failure.stage;
+  if (["runtime-cache-root", "runtime-cache-miss", "runtime-platform", "runtime-installation", "runtime-startup", "runtime-settings", "shared-runtime-state", "launch-receipt", "embedded-coordination"].includes(failure.stage)) evidence.failureStage = failure.stage;
   if (["not-submitted", "confirmed-not-admitted", "unknown", "partial", "admitted"].includes(failure.admission)) evidence.admission = failure.admission;
   return evidence;
 }
@@ -313,6 +313,31 @@ export async function collectDoctorReport(options: Options, operations: Operatio
         enabled: processProfile.enabled, unavailable: processProfile.unavailable,
         ...(processProfile.failure && launchEvidence(processProfile.failure)),
       });
+  }
+  const embedded = processProfile?.embedded;
+  if (embedded) {
+    const contract = embedded.contract;
+    const refusal = embedded.compatibilityRefusal;
+    add("execution.embedded", "embedded", embedded.coordination === "shared" ? "pass" : "warn",
+      embedded.coordination === "shared" ? "embedded-shared" : "embedded-unavailable",
+      refusal?.cause === "unsupported-schema" ? "The shared Background database uses an unsupported storage schema. Its records were left in place."
+        : refusal?.cause === "incompatible-layout" ? "The database is outside the supported shared Background layout. Its records were left in place."
+        : "Process-local Background host and coordination contract.", {
+        host: "embedded", coordination: embedded.coordination, pid: embedded.pid ?? null, instanceId: embedded.instanceId ?? null,
+        retainedGeneration: embedded.generation ? basename(dirname(dirname(embedded.generation))) : null,
+        serverVersion: embedded.serverVersion ?? null,
+        serverIdentity: embedded.serverIdentity ?? null,
+        migration: contract ? "none" : refusal?.migration ?? "not-attempted",
+        ...(contract && { ...contract, observedSchema: contract.storageSchema, supportedSchema: contract.storageSchema }),
+        ...(refusal && { refusalCause: refusal.cause, observedSchema: refusal.observedSchema, supportedSchema: refusal.supportedSchema }),
+        ...(embedded.refusal && launchEvidence(embedded.refusal)),
+      });
+    if (embedded.coordination === "shared") {
+      add("execution.embedded.owners", "embedded", embedded.owners ? "pass" : "unknown", embedded.owners ? "reservation-owners" : "owners-unavailable",
+        "Execution owners recorded by the active Background reservations.", {
+          owners: embedded.owners?.map(({ instanceId, pid, status }) => `${pid}/${instanceId}/${status}`) ?? null,
+        });
+    }
   }
   for (const [component, label, suffix] of [["subagents", "Subagents", ""], ["backgroundTasks", "Background Tasks", ".background-tasks"]] as const) {
     const selection = modes?.[component];

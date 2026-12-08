@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -16,6 +16,7 @@ import supervisor from "../packages/pi-better-harness/extensions/supervisor/inde
 import { claimDaemonOwner, inspectDaemonOwner } from "../packages/pi-better-server/src/daemon-owner.ts";
 import { foregroundProfile } from "../packages/harness-settings/runtime-profile.ts";
 import { verifyManagedFallbackState } from "../packages/harness-settings/runtime-fallback-state.ts";
+import { openStore } from "../packages/operation-coordinator/index.ts";
 
 for (const resumed of [false, true]) {
   test(`ordinary Pi input with a stalled runtime handshake in a ${resumed ? "restored" : "fresh"} session`, { timeout: 15000 }, async t => {
@@ -231,7 +232,8 @@ test("explicit task tools verify existing state after a cache-only startup failu
     extensionFactories: [subagents, background] });
   await resourceLoader.reload();
   assert.deepEqual(resourceLoader.getExtensions().errors, []);
-  ({ session } = await createAgentSession({ cwd: root, agentDir: root, sessionManager: SessionManager.inMemory(root), settingsManager, resourceLoader }));
+  const manager = SessionManager.inMemory(root);
+  ({ session } = await createAgentSession({ cwd: root, agentDir: root, sessionManager: manager, settingsManager, resourceLoader }));
   await session.bindExtensions({ mode: "rpc" });
   const startup = await profile.start();
   assert.equal(startup.managed.failure.stage, "runtime-cache-root");
@@ -253,10 +255,39 @@ test("explicit task tools verify existing state after a cache-only startup failu
   assert.deepEqual(requests, [], "refusing an unsafe socket must precede network and task requests");
 
   chmodSync(socketPath, 0o600);
+  const admission = join(root, "background-tool-admission");
+  for (const [name, params] of calls.slice(0, 2)) {
+    await assert.rejects(run(name, params, "unknown-task"), /original Managed Background owner cannot be verified/);
+  }
+  assert.deepEqual(requests, [], "missing launch evidence must refuse before connecting");
+  assert.equal(existsSync(admission), false, "missing launch evidence must refuse before grant creation");
+
+  // Seed the exact receipt produced by an owned launch, then exercise the existing transport double.
+  const launchKey = "original-launch", operationId = "op_owned_fixture";
+  const launchDetails = { id: taskId, operationId };
+  const journalOwner = JSON.stringify([root, manager.getSessionId()]);
+  const database = join(root, "operation-coordinator.sqlite");
+  const store = openStore({ path: database });
+  try {
+    const journal = store.backgroundRequests();
+    journal.accept(journalOwner, launchKey, "fixture", { instance: recorded.owner.token, pid: recorded.owner.pid, start: recorded.owner.start });
+    journal.dispatch(journalOwner, launchKey);
+    journal.operation(journalOwner, launchKey, { operationId, taskId, token: "fixture" });
+    journal.finish(journalOwner, launchKey, { details: launchDetails });
+  } finally { store.close(); }
+  chmodSync(database, 0o600);
+  manager.appendMessage({ role: "toolResult", toolCallId: launchKey, toolName: "bg_task_spawn",
+    content: [{ type: "text", text: "Owned Background launch receipt" }], details: launchDetails, isError: false, timestamp: Date.now() });
+
   const expectedOwner = owner.instanceId;
   owner.instanceId = "wrong-owner";
-  for (const [name, params] of calls) await assert.rejects(run(name, params, "mismatch"), /Managed runtime owner changed/);
+  for (const [name, params] of calls) {
+    await assert.rejects(run(name, params, "mismatch"), name.startsWith("bg_")
+      ? /Managed Background owner changed before submission/ : /Managed runtime owner changed/);
+  }
+  assert.equal(requests.filter(type => type === "hello").length, calls.length, "each mismatch reached the verified transport handshake");
   assert.equal(requests.filter(type => type === "runtime_background_tool" || type === "runtime_get_snapshot").length, 0);
+  assert.equal(existsSync(admission), false, "changed owner must refuse before grant creation");
 
   owner.instanceId = expectedOwner;
   for (const [name, params] of calls) {
@@ -265,6 +296,7 @@ test("explicit task tools verify existing state after a cache-only startup failu
     if (name.startsWith("bg_")) assert.match(result.content[0].text, /existing Background task/);
   }
   assert.equal(requests.filter(type => type === "runtime_background_tool").length, 2);
+  assert.deepEqual(readdirSync(admission), [], "confirmed original-owner grants are removed after use");
   assert.equal(requests.filter(type => type === "runtime_get_snapshot").length, 1);
   assert.ok(!requests.includes("runtime_get_status"), "explicit recovery must not reopen the startup decision");
 });

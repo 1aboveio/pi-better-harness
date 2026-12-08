@@ -1,6 +1,6 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { threadId } from "node:worker_threads";
@@ -13,9 +13,11 @@ import { WorkQueryExecutor } from "./query-executor.ts";
 import { RuntimeResultSupervision } from "./result-supervision.ts";
 import { runtimeTemporaryNames } from "./root.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
-import { openSharedBackground, type SharedBackground, type SharedBackgroundStage } from "./shared-background.ts";
+import { executionOwnerStatus, openSharedBackground, type ExecutionOwner, type SharedBackground, type SharedBackgroundStage } from "./shared-background.ts";
 import { CatalogAdmission } from "./catalog-admission.ts";
-import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview } from "./supervisor-recipient.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview, type SupervisorWake } from "./supervisor-recipient.ts";
+import { supervisorEventRuntime } from "./supervisor-events.ts";
+import { SERVER_VERSION } from "../version.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -40,14 +42,15 @@ export function startEmbeddedProbe(agentDirectory: string, log = (_message: stri
   return startEmbedded(agentDir, randomUUID(), log);
 }
 
-/** Opt-in shared local Background execution for cooperating process-local hosts. */
+/** Shared local Background execution for cooperating process-local hosts. */
 export async function startSharedEmbeddedBackground(agentDirectory: string, options: {
   log?: (message: string) => void;
   onStage?: (stage: SharedBackgroundStage) => void;
   currentSupervisorReview?: CurrentSupervisorReview;
+  generationLease?: number;
 } = {}) {
   const agentDir = realpathSync(getAgentDir());
-  if (agentDirectory !== agentDir) throw new Error("Shared Embedded Background requires the actual Pi agent directory");
+  if (agentDirectory !== agentDir || lstatSync(getAgentDir()).isSymbolicLink()) throw new Error("Shared Embedded Background requires the actual Pi agent directory");
   const instance = randomUUID();
   const shared = openSharedBackground(agentDir, instance, options.onStage);
   const deadline = performance.now() + 1000;
@@ -63,12 +66,12 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
     }
     try { shared.activate(); }
     catch (error) { lease.release(); throw error; }
-    return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview);
+    return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease);
   }
 }
 
 function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground,
-  lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview) {
+  lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview, generationLease?: number) {
   const ports: Map<string, unknown> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
   if (ports.has(root)) {
     lease.release();
@@ -85,7 +88,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   let stopping: Promise<void> | undefined;
   const requests = new Set<Promise<unknown>>();
   let catalogAdmission: CatalogAdmission | undefined, recipient: SupervisorRecipientRuntime | undefined;
-  const attachment = {};
+  let supervisorEvents: ReturnType<typeof supervisorEventRuntime> | undefined;
   const resultPort = { status() {
     supervision ??= new RuntimeResultSupervision(root, instance, undefined, shared);
     supervision.reconcile();
@@ -97,22 +100,34 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   }
   ports.set(root, resultPort);
   const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1") : capabilities;
-  const client = createLocalWorkClient(work, root, { capabilities: currentSupervisorReview ? localCapabilities.concat("runtime-supervisor-review-recipient-v1") : localCapabilities, dispatch(command) {
+  const clients = new Set<ReturnType<typeof createLocalWorkClient>>();
+  const coordination = shared && lease.store.coordinationStatus();
+  const connect = (onSupervisorWake?: (event: SupervisorWake) => void) => {
+    if (stopping) throw new Error("Embedded runtime is stopping");
+    const attachment = {};
+    const client = createLocalWorkClient(work, root, {
+      capabilities: shared ? localCapabilities.concat("runtime-supervisor-review-recipient-v1") : localCapabilities,
+      close() {
+        clients.delete(client);
+        recipient?.close(attachment);
+        catalogAdmission?.close(attachment);
+      },
+      dispatch(command) {
     const type = String(command.type);
     if (reads.has(type)) return;
     const request = Promise.resolve().then(async () => {
-      if (stopping) throw new Error("Embedded probe is stopping");
+      if (stopping) throw new Error("Embedded runtime is stopping");
       if (type === "runtime_background_tool") {
         background ??= createBackgroundTools(root, instance, () => Boolean(stopping), scope => work.snapshot(scope),
           undefined, undefined, undefined, undefined,
-          () => ({ ready: client.ready, request: client.request.bind(client), close() {} }), shared);
+          () => connect(), shared, generationLease);
         return (await background).handle(command);
       }
       if (type === "runtime_result_supervision") {
         if (Object.keys(command).some(key => key !== "id" && key !== "type")) throw new Error("Unsupported supervision field");
         return resultPort.status();
       }
-      if (shared && currentSupervisorReview && (type === "runtime_bind_catalog_host" || type === SUPERVISOR_RECIPIENT_COMMAND)) {
+      if (shared && (type === "runtime_bind_catalog_host" || type === SUPERVISOR_RECIPIENT_COMMAND)) {
         shared.verify();
         const release = lease.budget.enter("control");
         if (!release) throw new Error("runtime-overloaded: control source capacity");
@@ -123,10 +138,14 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
             catalogAdmission.bind(command.authority, attachment);
             return { bound: true };
           }
-          if (command.events === true) throw new Error("Shared Embedded recipients use explicit polling");
+          if (command.events === true && !onSupervisorWake) throw new Error("Embedded recipient has no native event handler");
           const reviews = lease.store.supervisorReviews();
-          recipient ??= new SupervisorRecipientRuntime(root, catalogAdmission, () => reviews, currentSupervisorReview, undefined, shared.agentDir);
-          return await recipient.handle(attachment, command, () => {});
+          if (!recipient) {
+            recipient = new SupervisorRecipientRuntime(root, catalogAdmission, () => reviews, currentSupervisorReview ?? (review =>
+              review.scenario === "stall-diagnosis" ? supervisorEvents?.current(review) : undefined), undefined, shared.agentDir);
+            supervisorEvents = supervisorEventRuntime(shared.agentDir, lease.store.supervisorEvents(), recipient, id => reviews.getById(id), () => !stopping);
+          }
+          return await recipient.handle(attachment, command, onSupervisorWake ?? (() => {}));
         } finally { release(); }
       }
       if (cancellationCommands.has(type)) {
@@ -137,19 +156,41 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
           return await cancellation.handle(command, undefined, release);
         } finally { release(); }
       }
-      throw new Error("Unsupported Embedded probe command");
+      throw new Error("Unsupported Embedded runtime command");
     });
     requests.add(request);
     const settled = () => { requests.delete(request); };
     void request.then(settled, settled);
     return request;
-  } });
-  return { client, root, pid: process.pid, threadId, mutationMetrics: () => mutationStoreMetrics(root), stop() {
+    } });
+    clients.add(client);
+    return client;
+  };
+  const client = connect();
+  return { client, connect, root, instanceId: instance, pid: process.pid, threadId,
+    serverVersion: SERVER_VERSION,
+    serverIdentity: shared && generationLease !== undefined
+      ? createHash("sha256").update(readFileSync(new URL("../version.ts", import.meta.url))).digest("hex") : undefined,
+    hasBackgroundTask(taskId: string) {
+      if (!shared || stopping) throw new Error("Embedded Background namespace is unavailable");
+      shared.verify();
+      lease.store.coordinationStatus();
+      return lease.store.listOperations({ taskId }).length !== 0;
+    },
+    coordinationStatus: () => coordination,
+    activeExecutionOwners() {
+      if (!shared || stopping) return;
+      try {
+        shared.verify();
+        const owners = supervision?.sharedExecutionOwners() as ExecutionOwner[] | undefined;
+        return owners?.filter(owner => /^[\da-f-]{36}$/i.test(owner.instance) && Number.isSafeInteger(owner.pid) && owner.pid > 0)
+          .map(owner => ({ instanceId: owner.instance, pid: owner.pid, status: executionOwnerStatus(owner) }));
+      } catch { return undefined; }
+    },
+    mutationMetrics: () => mutationStoreMetrics(root), stop() {
     return stopping ??= Promise.resolve().then(async () => {
-      client.close();
+      for (const current of clients) current.close();
       await Promise.allSettled(requests);
-      recipient?.close(attachment);
-      catalogAdmission?.close(attachment);
       try { await (await background?.catch(() => undefined))?.close(); }
       finally {
         try { await cancellation?.close(); }

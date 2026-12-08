@@ -5,7 +5,7 @@ export const EXECUTION_OVERRIDES = ["inherit", ...EXECUTION_MODES] as const;
 export type ExecutionMode = typeof EXECUTION_MODES[number];
 export type ExecutionOverride = typeof EXECUTION_OVERRIDES[number];
 export type RuntimeComponent = "subagents" | "backgroundTasks";
-export type RuntimeBackend = "managed" | "direct";
+export type RuntimeBackend = "managed" | "embedded" | "direct";
 
 export interface ResolvedRuntimeMode {
   requestedMode: ExecutionOverride;
@@ -83,7 +83,8 @@ export type RuntimeAvailability = { status: "untested" | "available" } | { statu
 export interface RuntimeModeStatus extends ResolvedRuntimeMode {
   version: 1;
   component: RuntimeComponent;
-  backends: Record<RuntimeBackend, { supported: boolean; availability: RuntimeAvailability }>;
+  backends: Record<"managed" | "direct", { supported: boolean; availability: RuntimeAvailability }> &
+    Partial<Record<"embedded", { supported: boolean; availability: RuntimeAvailability }>>;
   backend?: RuntimeBackend;
   restartRequired?: boolean;
   fallback?: RuntimeFailure;
@@ -94,8 +95,21 @@ export interface RuntimeModeStatusRequest {
   reply(status: RuntimeModeStatus): void;
 }
 
+export type EmbeddedCompatibilityRefusal = {
+  cause: "incompatible-layout" | "unsupported-schema";
+  observedSchema: number | null;
+  supportedSchema: number;
+  migration: "refused";
+};
+
 export interface RuntimeProfileStatus {
   managed: "pending" | "not-requested" | "available" | "unavailable";
+  embedded?: { generation?: string; pid?: number; instanceId?: string; coordination: "shared" | "unavailable"; refusal?: RuntimeFailure;
+    compatibilityRefusal?: EmbeddedCompatibilityRefusal;
+    serverVersion?: string;
+    serverIdentity?: string;
+    owners?: readonly { instanceId: string; pid: number; status: "verified" | "absent" | "unverified" }[];
+    contract?: { protocol: number; minimumProtocol: number; storageSchema: number; operationRecordVersion: number; capabilities: readonly string[] } };
   failure?: RuntimeFailure;
   enabled: readonly string[];
   unavailable: readonly string[];

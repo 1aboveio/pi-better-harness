@@ -112,18 +112,19 @@ function observationClient(pi, scope) {
             const root = await realpath(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"));
             const profile = observedProfile(root);
             const startup = profile && await waitForProfile(profile, controller.signal);
-            if (startup && (startup.managed.status !== "available" || startup.backends.backgroundTasks !== "managed")) {
+            const embedded = startup?.backends.backgroundTasks === "embedded" ? profile?.embedded() : undefined;
+            if (startup && !embedded && (startup.managed.status !== "available" || startup.backends.backgroundTasks !== "managed")) {
                 throw startup.backends.backgroundTasks === "direct" ? new Error("Background Tasks use Direct in this process.")
                     : profile.componentUnavailable("backgroundTasks");
             }
-            const registration = JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal }));
-            if (registration.version !== 1 || registration.agentDir !== root)
+            const registration = embedded ? undefined : JSON.parse(await readFile(join(root, "server-registration-v1.json"), { encoding: "utf8", signal: controller.signal }));
+            if (!embedded && (registration.version !== 1 || registration.agentDir !== root))
                 throw new Error("Invalid canonical runtime registration");
             const module = new URL("./shared-work-client.mjs", import.meta.url).href;
             const { connectWorkClient } = await import(module);
             const connect = async () => {
                 checkOpen();
-                const client = await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-background-state-v1"], {
+                const client = embedded?.connect() ?? await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-background-state-v1"], {
                     signal: controller.signal, timeoutMs: 2500,
                 });
                 let subscribed = false;
@@ -137,7 +138,8 @@ function observationClient(pi, scope) {
                 });
                 try {
                     const hello = await client.ready;
-                    verifyRuntimeOwner(startup?.managed.status === "available" ? startup.managed.owner : undefined, registration.serverDir, hello.instanceId, hello.build?.contentId);
+                    if (!embedded)
+                        verifyRuntimeOwner(startup?.managed.status === "available" ? startup.managed.owner : undefined, registration.serverDir, hello.instanceId, hello.build?.contentId);
                     checkOpen();
                     await client.subscribe(scope);
                     checkOpen();

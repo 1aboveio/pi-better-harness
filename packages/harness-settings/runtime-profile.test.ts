@@ -66,3 +66,35 @@ test("a component added after startup reports restart required without reopening
     assert.deepEqual(decision.backends, {});
     assert.equal(verifyState.mock.callCount(), 0);
 });
+
+test("an Embedded coordination refusal leaves only independently verified isolated capabilities", async t => {
+    const root = mkdtempSync(join(tmpdir(), "runtime-profile-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const verifyState = t.mock.fn(async () => {});
+    const profile = foregroundProfile(root, "subagents", { client: unavailableClient, verifyState });
+    foregroundProfile(root, "backgroundTasks", { client: unavailableClient, verifyState });
+    profile.offerEmbedded({ async start() { throw new Error("Unsupported shared coordinator schema"); } });
+    const decision = await profile.start();
+    assert.deepEqual(decision.backends, { subagents: "direct" });
+    assert.equal(decision.managed.status, "not-requested");
+    assert.equal(verifyState.mock.callCount(), 1);
+    assert.match(profile.componentUnavailable("backgroundTasks").message, /Unsupported shared coordinator schema/);
+    assert.equal(profile.capabilityStatus().embedded?.refusal?.admission, "not-submitted");
+});
+
+test("explicit Direct and Managed do not attempt Embedded or substitute another mode", async t => {
+    for (const executionMode of ["direct", "managed"]) {
+        const root = mkdtempSync(join(tmpdir(), "runtime-profile-"));
+        t.after(() => rmSync(root, { recursive: true, force: true }));
+        writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { runtime: { executionMode } } }));
+        const verifyState = t.mock.fn(async () => {});
+        const start = t.mock.fn(async () => { throw new Error("Unexpected Embedded start"); });
+        const profile = foregroundProfile(root, "backgroundTasks", { client: unavailableClient, verifyState });
+        profile.offerEmbedded({ start });
+        const decision = await profile.start();
+        assert.equal(start.mock.callCount(), 0);
+        assert.equal(verifyState.mock.callCount(), 0);
+        assert.equal(decision.backends.backgroundTasks, executionMode === "direct" ? "direct" : undefined);
+        assert.equal(decision.managed.status, executionMode === "direct" ? "not-requested" : "unavailable");
+    }
+});

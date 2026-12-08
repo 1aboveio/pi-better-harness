@@ -49,6 +49,7 @@ export class RuntimeResultSupervision {
   private idleCleanupCursor?: { hostId: string; operationId: string; revision: number };
   private assignmentCleanupReason?: string;
   get reason() { return this.assignmentCleanupReason ?? this.observationReason; }
+  sharedExecutionOwners() { return this.sharedJournal?.sharedExecutionOwners(ENTITY_BUDGET); }
   private verificationMs: number;
   private readonly root: string;
   private deliveryDriftAdvice?: DeliveryDriftAdvice;
@@ -66,7 +67,7 @@ export class RuntimeResultSupervision {
     this.budget = lease.budget;
     this.releaseStore = lease.release;
     const database = basename(this.store.path);
-    this.watcher = watch(root, (_event, file) => {
+    this.watcher = watch(root, { persistent: !shared }, (_event, file) => {
       if (!file || String(file).startsWith(database)) this.schedule();
     });
     this.watcher.on("error", () => { this.watcher?.close(); this.watcher = undefined; });
@@ -88,7 +89,7 @@ export class RuntimeResultSupervision {
     this.taskWatchers.get(grant.operationId)?.close();
     this.taskWatchers.delete(grant.operationId);
     try {
-      const watcher = watch(join(grant.directory, "tasks", this.store.getOperation(grant.operationId).taskId), () => {
+      const watcher = watch(join(grant.directory, "tasks", this.store.getOperation(grant.operationId).taskId), { persistent: !this.shared }, () => {
         if (this.active.has(grant.operationId)) { this.dirty.add(grant.operationId); this.schedule(); }
       });
       watcher.on("error", () => { watcher.close(); this.taskWatchers.delete(grant.operationId); });

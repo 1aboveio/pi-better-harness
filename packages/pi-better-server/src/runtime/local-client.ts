@@ -7,6 +7,7 @@ import type { WorkQueryExecutor } from "./query-executor.ts";
 export function createLocalWorkClient(executor: WorkQueryExecutor, agentDir: string, embedded?: {
   capabilities: HelloIdentity["capabilities"];
   dispatch(command: Record<string, unknown>): Promise<unknown> | undefined;
+  close?(): void;
 }): WorkClient {
   let connection: ReturnType<WorkQueryExecutor["connect"]>;
   let greeted = false;
@@ -28,7 +29,7 @@ export function createLocalWorkClient(executor: WorkQueryExecutor, agentDir: str
       }
       done();
     },
-    destroy(error, done) { connection?.close(); done(error); },
+    destroy(error, done) { connection?.close(); embedded?.close?.(); done(error); },
   });
   // The worker's event output feeds the readable side; client requests use the writable side.
   const events = new Duplex({

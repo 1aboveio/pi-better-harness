@@ -67,7 +67,14 @@ export function openStore(options) {
         }
         const sharedLayout = db.prepare("SELECT value FROM schema_meta WHERE key='shared_background_layout'").get()?.value;
         if (options.sharedBackground ? sharedLayout !== "1" || raw !== String(SCHEMA_VERSION) : sharedLayout !== undefined) {
-            throw new StoreError("coordination-compatibility", "Shared Background requires a fresh isolated namespace or its exact recorded layout. Records are left in place.");
+            const error = new StoreError("coordination-compatibility", "Shared Background requires a fresh isolated namespace or its exact recorded layout. Records are left in place.");
+            if (!options.sharedBackground)
+                throw error;
+            throw Object.assign(error, { sharedBackgroundRefusal: {
+                    cause: sharedLayout !== "1" ? "incompatible-layout" : "unsupported-schema",
+                    observedSchema: typeof raw === "string" && /^\d{1,9}$/.test(raw) ? Number(raw) : null,
+                    supportedSchema: SCHEMA_VERSION, migration: "refused",
+                } });
         }
         if (raw === String(ENROLLED_SCHEMA) || raw === String(CONTRACTED_SCHEMA)) {
             if (!enrolled)

@@ -22,7 +22,7 @@ export default function backgroundTasksExtension(pi: ExtensionAPI, options?: { o
     client, verifyState: () => verifyManagedFallbackState(root, new URL("./", client)),
   });
   const direct = createDirectBackgroundFrontend(pi, options?.observeDirectTask);
-  const {host: observedWaits, proxy, ui, directSelected, managedSelected} = createManagedBackgroundFrontend(pi, { direct, profile });
+  const {host: observedWaits, proxy, ui, directSelected, managedSelected, embeddedSelected} = createManagedBackgroundFrontend(pi, { direct, profile });
   const navigator = createBackgroundTasksNavigator(undefined, ui, direct);
   initializeNavigatorPanels(pi);
   const intervalLabel = (minutes: number) => `${minutes} minute${minutes === 1 ? "" : "s"}`;
@@ -43,7 +43,7 @@ export default function backgroundTasksExtension(pi: ExtensionAPI, options?: { o
   // Returning a prompt on modern pi would set forceSystemPrompt, and the request
   // would then carry a snapshot, so sections published after it never arrive.
   pi.on("before_agent_start", (event) => {
-    if (managedSelected() || directSelected()) return deliverBackgroundTasksPrompt(event, directSelected());
+    if (managedSelected() || directSelected()) return deliverBackgroundTasksPrompt(event, directSelected() || embeddedSelected());
   });
   const directGoalActivity = () => directSelected() ? [...direct.records()] : undefined;
   registerBackgroundTasksGoalProvider(pi, directGoalActivity);
@@ -79,7 +79,7 @@ export default function backgroundTasksExtension(pi: ExtensionAPI, options?: { o
     if (!profile) return;
     void profile.start().then(startup => {
       if (startupSession !== session) return;
-      if (startup.backends.backgroundTasks === "managed") {
+      if (startup.backends.backgroundTasks === "managed" || startup.backends.backgroundTasks === "embedded") {
         observedWaits.activateManagedTools();
         if (restore) void observedWaits.reconcileNow().catch(() => undefined);
       }

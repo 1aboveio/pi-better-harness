@@ -7,8 +7,8 @@ import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageHarnessDependencies } from "../../../../scripts/stage-harness-dependencies.mjs";
 
-const [parent] = process.argv.slice(2);
-assert.equal(process.argv.length, 3, "Supply an existing evidence directory");
+const [parent, mode = "installed-entry"] = process.argv.slice(2);
+assert.ok(parent && ["installed-entry", "embedded", "all"].includes(mode), "Supply an existing evidence directory and optional embedded or all mode");
 const root = mkdtempSync(join(realpathSync(parent), "wave0-update-"));
 for (const name of ["agent", "home", "inputs", "pi", "project", "tmp"]) mkdirSync(join(root, name), { mode: 0o700 });
 console.log(root);
@@ -79,6 +79,7 @@ for (const [task, packageName] of [["build:installer", server], ["build:doctor",
 }
 
 const packages = [];
+const serverIdentities = {};
 function recordPackage(manifest, path) {
   const bytes = readFileSync(path);
   packages.push({ manifest, path, bytes, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}` });
@@ -99,6 +100,7 @@ for (const { [server]: version } of [candidate, next, interrupted]) {
     writeFileSync(serverSource, readFileSync(serverSource, "utf8").replace(JSON.stringify(manifest.version), JSON.stringify(version)));
     manifest.version = version;
   }
+  serverIdentities[version] = createHash("sha256").update(readFileSync(serverSource)).digest("hex");
   // npm may otherwise use the tarball by integrity without making a request.
   if (version === interrupted[server]) manifest.coexistenceFixture = randomUUID();
   await pack(stage, manifest);
@@ -160,19 +162,26 @@ try {
   const npm = join(agent, "npm");
   mkdirSync(npm, { mode: 0o700 });
   writeFileSync(join(npm, "package.json"), JSON.stringify({ private: true, overrides }));
-  console.log("Install baseline A into the disposable Pi npm directory");
-  writeFileSync(join(root, "latest"), baseline[name]);
-  await run("npm", ["install", "--legacy-peer-deps", "--no-fund", "--no-audit", "--prefix", npm, `${name}@${baseline[name]}`], cwd,
+  const initial = mode === "embedded" ? candidate : baseline;
+  console.log(`Install ${initial[name]} into the disposable Pi npm directory`);
+  writeFileSync(join(root, "latest"), initial[name]);
+  await run("npm", ["install", "--legacy-peer-deps", "--no-fund", "--no-audit", "--prefix", npm, `${name}@${initial[name]}`], cwd,
     { ...provisionEnv, npm_config_registry: updatesEnv.COEXIST_REGISTRY }, 120_000);
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: [`npm:${name}`] }));
   writeFileSync(join(root, "latest"), candidate[name]);
   // Store expected artifact integrity alongside the acceptance evidence.
   const integrity = Object.fromEntries(packages.map(({ manifest, integrity }) => [`${manifest.name}@${manifest.version}`, integrity]));
-  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity }, null, 2));
-  const driver = fileURLToPath(new URL("../installed-coexistence.acceptance.mjs", import.meta.url));
-  await run(process.execPath, [driver, pi, root, "installed-entry"], workspace, updatesEnv, 180_000);
+  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity, serverIdentities }, null, 2));
+  if (mode !== "embedded") {
+    const driver = fileURLToPath(new URL("../installed-coexistence.acceptance.mjs", import.meta.url));
+    await run(process.execPath, [driver, pi, root, "installed-entry"], workspace, updatesEnv, 180_000);
+    assert.ok(fetched.includes(`/${server}/-/${server}-${interrupted[server]}.tgz`), "Pi must fetch the interrupted dependency");
+  }
+  if (mode !== "installed-entry") {
+    const driver = fileURLToPath(new URL("../installed-embedded.acceptance.mjs", import.meta.url));
+    await run(process.execPath, [driver, pi, root], workspace, updatesEnv, 180_000);
+  }
   assert.ok(fetched.includes(`/${name}`), "Pi must check the fixture registry");
-  assert.ok(fetched.includes(`/${server}/-/${server}-${interrupted[server]}.tgz`), "Pi must fetch the interrupted dependency");
 } finally {
   writeFileSync(join(root, "registry-requests.json"), JSON.stringify(fetched));
   registry.closeAllConnections();

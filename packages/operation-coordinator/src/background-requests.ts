@@ -21,7 +21,7 @@ const prefix = 'background-request-v1:';
 // records and makes corrupt request rows visible to recovery rather than hiding them.
 const pendingPredicate = "key GLOB 'background-request-v1:*' AND CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.state'), '') != 'returned' ELSE 1 END";
 export const BACKGROUND_PENDING_QUERY = `SELECT value FROM coordinator_state INDEXED BY background_requests_pending WHERE ${pendingPredicate} ORDER BY key LIMIT ?`;
-function storageKey(owner: string, key: string) { return prefix + createHash('sha256').update(JSON.stringify([owner, key])).digest('hex'); }
+export function backgroundRequestStorageKey(owner: string, key: string) { return prefix + createHash('sha256').update(JSON.stringify([owner, key])).digest('hex'); }
 const executionKey = (id: string) => `shared-background-operation-v1:${id}`;
 const sameWriter = (a: BackgroundRequest['writerFence'], b: BackgroundRequest['writerFence']) =>
     !!a && !!b && a.instance === b.instance && a.pid === b.pid && a.start === b.start;
@@ -37,11 +37,11 @@ export class BackgroundRequests {
     }
     read(owner: string, key: string): BackgroundRequest | undefined {
         this.alive();
-        const row = this.context.db.prepare('SELECT value FROM coordinator_state WHERE key=?').get(storageKey(owner, key));
+        const row = this.context.db.prepare('SELECT value FROM coordinator_state WHERE key=?').get(backgroundRequestStorageKey(owner, key));
         return row ? JSON.parse(String(row.value)) : undefined;
     }
     private write(value: BackgroundRequest) {
-        this.context.db.prepare('INSERT OR REPLACE INTO coordinator_state (key,value) VALUES (?,?)').run(storageKey(value.owner, value.key), JSON.stringify(value));
+        this.context.db.prepare('INSERT OR REPLACE INTO coordinator_state (key,value) VALUES (?,?)').run(backgroundRequestStorageKey(value.owner, value.key), JSON.stringify(value));
     }
     accept(owner: string, key: string, digest: string, writerFence?: BackgroundRequest['writerFence'], shared?: { capacity: number }) {
         this.alive();
@@ -59,7 +59,7 @@ export class BackgroundRequests {
                 throw new Error('not_accepted: shared Background execution capacity reached');
             }
             const record: BackgroundRequest = { owner, key, digest, state: 'accepted', operations: [], acceptedAt: Date.now(), lastProgressAt: Date.now(), writerFence, sharedExecution };
-            if (shared) this.context.db.prepare('INSERT INTO shared_background_active(request_key) VALUES (?)').run(storageKey(owner, key));
+            if (shared) this.context.db.prepare('INSERT INTO shared_background_active(request_key) VALUES (?)').run(backgroundRequestStorageKey(owner, key));
             this.write(record);
             return { prior: false, record };
         });
@@ -75,7 +75,7 @@ export class BackgroundRequests {
             if (value.sharedExecution) {
                 if (value.operations.length) throw new Error('Shared Background request already has an operation');
                 this.context.db.prepare('INSERT INTO coordinator_state (key,value) VALUES (?,?)').run(executionKey(operation.operationId), JSON.stringify(value.writerFence));
-                if (this.context.db.prepare('UPDATE shared_background_active SET operation_id=? WHERE request_key=?').run(operation.operationId, storageKey(owner, key)).changes !== 1)
+                if (this.context.db.prepare('UPDATE shared_background_active SET operation_id=? WHERE request_key=?').run(operation.operationId, backgroundRequestStorageKey(owner, key)).changes !== 1)
                     throw new Error('stale-execution-owner: Shared Background reservation disappeared');
             }
             value.operations.push(operation);
@@ -93,7 +93,7 @@ export class BackgroundRequests {
         value.result = result;
         value.state = 'returned';
         if (value.sharedExecution) this.context.db.prepare(`DELETE FROM shared_background_active WHERE request_key=?
-            AND NOT EXISTS (SELECT 1 FROM operations WHERE operation_id=shared_background_active.operation_id AND phase='running')`).run(storageKey(value.owner, value.key));
+            AND NOT EXISTS (SELECT 1 FROM operations WHERE operation_id=shared_background_active.operation_id AND phase='running')`).run(backgroundRequestStorageKey(value.owner, value.key));
     }
     recoverShared(expected: BackgroundRequest, result: unknown, absent: (owner: BackgroundRequest['writerFence']) => boolean) {
         this.alive();
@@ -116,6 +116,13 @@ export class BackgroundRequests {
             WHERE NOT EXISTS (SELECT 1 FROM operations WHERE operation_id=a.operation_id)
             ORDER BY a.request_key LIMIT ?`).all(limit).map(row => JSON.parse(String(row.value)));
     }
+    sharedExecutionOwners(limit: number): NonNullable<BackgroundRequest['writerFence']>[] {
+        this.alive();
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 128) throw new Error('Shared Background owner limit must be 1..128');
+        const rows = this.context.db.prepare(`SELECT DISTINCT json_extract(s.value, '$.writerFence') AS owner
+            FROM shared_background_active a CROSS JOIN coordinator_state s ON s.key=a.request_key LIMIT ?`).all(limit);
+        return rows.flatMap(row => typeof row.owner === 'string' ? [JSON.parse(row.owner)] : []);
+    }
     private update(owner: string, key: string, fence: BackgroundRequest['writerFence'], change: (value: BackgroundRequest) => void) {
         this.alive();
         this.context.transaction(() => { const value = this.read(owner, key); if (!value)
@@ -125,7 +132,7 @@ export class BackgroundRequests {
             change(value); value.lastProgressAt = Date.now(); this.write(value); });
     }
     lifecycleReasons() {
-        return this.pending().map(record => ({ kind: 'task', id: storageKey(record.owner, record.key),
+        return this.pending().map(record => ({ kind: 'task', id: backgroundRequestStorageKey(record.owner, record.key),
             owner: record.owner, state: record.state, acceptedAt: record.acceptedAt ?? null,
             writerFence: record.writerFence ?? null,
             lastProgressAt: record.lastProgressAt ?? null, executionDeadline: null, nextDeadline: null,

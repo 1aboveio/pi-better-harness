@@ -23,7 +23,8 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
         ?? { requestedMode: 'managed', effectiveMode: 'managed', source: 'default' } as const;
     const directSelected = () => !profile?.restartRequired('backgroundTasks')
         && (selection().effectiveMode === 'direct' || profile?.snapshot().backends.backgroundTasks === 'direct');
-    const managedSelected = () => !profile || profile.snapshot().backends.backgroundTasks === 'managed';
+    const embeddedSelected = () => profile?.snapshot().backends.backgroundTasks === 'embedded';
+    const managedSelected = () => !profile || profile.snapshot().backends.backgroundTasks === 'managed' || embeddedSelected();
     const resetAvailability = () => { directAvailability = { status: 'untested' }; };
     const stopStatus = profile && pi.events?.on?.(RUNTIME_MODE_STATUS_REQUEST, (payload: unknown) => {
         const request = payload as RuntimeModeStatusRequest | undefined;
@@ -213,7 +214,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
     const host = {
         activateManagedTools() {
             if (!managedSelected()) return;
-            for (const register of managedRegistrations.splice(0)) register();
+            if (!embeddedSelected()) for (const register of managedRegistrations.splice(0)) register();
             if (requestedNavigatorObservation) {
                 requestedNavigatorObservation = false;
                 activate();
@@ -257,8 +258,12 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             const key = `${id}:${lines}`;
             return logs.get(key);
         },
-        async stopDurableTask(origin: any, id: string) { if (!active(origin))
-            return; const result = await request('__background_stop', { id }); await host.reconcileNow(); return result; },
+        async stopDurableTask(origin: any, id: string) {
+            if (!active(origin)) return;
+            const result = await request('__background_stop', { id });
+            await host.reconcileNow().catch(() => undefined);
+            return result;
+        },
         dismissDurableTask(origin: any, id: string) { if (!active(origin))
             return false; void request('__background_dismiss', { id }).then(() => reconcile()).catch(() => undefined); return false; },
     };
@@ -277,7 +282,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
     });
     if (profile) managedRegistrations.push(registerConsult);
     else registerConsult();
-    pi.events?.on?.('pi-better-background-tasks:managed-capability',(request:any)=>{if(ctx&&managedSelected()&&typeof request?.accept==='function')request.accept({version:1,assignmentContinuation:1});});
+    pi.events?.on?.('pi-better-background-tasks:managed-capability',(request:any)=>{if(ctx&&managedSelected()&&!embeddedSelected()&&typeof request?.accept==='function')request.accept({version:1,assignmentContinuation:1});});
     onBackgroundObservation(pi, () => { details.clear(); logs.clear(); void reconcile().catch(() => undefined); });
     const proxy = new Proxy(pi, { get(target, key) {
             if (key === 'registerTool')
@@ -363,8 +368,11 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
                             result ??= await requestBackgroundTool(pi, context, id, definition.name, params, definition.parameters, signal, existingTask);
                             if (!routing) return result;
                             const owner = result.details?.backgroundOwnership?.owner;
-                            return { ...result, details: { ...result.details, executionMode: 'managed', ...(owner && { owner }), ...(spawning && { runtimeMode }),
-                                ...(result.details?.status !== 'outcome_unknown' && { capabilities: { callbacks: true, durableWaits: true, assignmentContinuation: true } }) } };
+                            const embedded = embeddedSelected() && result.details?.executionMode !== 'managed';
+                            const content = embedded && spawning && result.details?.id ? result.content.map((item: { type: string; text?: string }) => item.type === 'text' && item.text ?
+                                { ...item, text: item.text.replace('Register wait_for_operations when no independent work remains.', 'Keep Pi open for completion delivery.') } : item) : result.content;
+                            return { ...result, content, details: { ...result.details, executionMode: embedded ? 'embedded' : 'managed', ...(owner && { owner }), ...(spawning && { runtimeMode }),
+                                ...(result.details?.status !== 'outcome_unknown' && { capabilities: { callbacks: true, durableWaits: !embedded, assignmentContinuation: !embedded } }) } };
                         };
                         const result = spawning ? await observeNavigatorLaunch(context, 'background-tasks', id, params?.name || 'Background task launch', launch) : await launch();
                         if (ctx === context && generation === capturedGeneration && adoptedScope === capturedScope) rememberOwnership(result.details?.backgroundOwnership, context);
@@ -391,10 +399,35 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             if (cache.has(key))
                 return;
             cache.set(key, null);
-            void request(durable ? '__background_log' : '__background_detail', { id, lines }).then(value => { if(version===generation){cache.set(key, value); notify();} }, () => {if(version===generation)cache.delete(key);});
+            void request(durable ? '__background_log' : '__background_detail', { id, lines }).then(value => {
+                if (version === generation) { cache.set(key, value); notify(); }
+            }, error => {
+                if (version !== generation) return;
+                cache.delete(key);
+                if (embeddedSelected() && ctx?.hasUI) ctx.ui.notify(`Background log unavailable for ${id}: ${String(error)}`, 'error');
+            });
         },
         detail(id, now, options) { return details.get(`${id}:${options?.logTailLines ?? 40}`) ?? null; },
-        close(id) { if (cachedTask(id)?.readOnly) return {action: 'not-closable', providerId: 'background-tasks', id}; void request('__background_action', { id, action: rows.find(row => row.id === id)?.active || legacyRows.find(row => row.id === id)?.status === 'running' ? 'stop' : 'dismiss' }).then(() => reconcile()).catch(() => undefined); return { action: 'requested', providerId: 'background-tasks', id }; }
+        close(id) {
+            const row = cachedTask(id), providerId = 'background-tasks';
+            if (row?.readOnly) return { action: 'not-closable', providerId, id };
+            if (embeddedSelected()) {
+                const context = ctx, version = generation;
+                if (!context || !row) return { action: 'missing', providerId, id };
+                if (!row.active) {
+                    if (context.hasUI) context.ui.notify('Embedded Background retains terminal task evidence until it expires.', 'info');
+                    return { action: 'not-closable', providerId, id };
+                }
+                const origin = { cwd: context.cwd, sessionId: context.sessionManager.getSessionId() };
+                void host.stopDurableTask(origin, id).catch(error => {
+                    if (version === generation && ctx?.hasUI) ctx.ui.notify(`Background stop failed for ${id}: ${String(error)}`, 'error');
+                });
+            } else {
+                const stopping = row?.active || legacyRows.find(candidate => candidate.id === id)?.status === 'running';
+                void request('__background_action', { id, action: stopping ? 'stop' : 'dismiss' }).then(() => reconcile()).catch(() => undefined);
+            }
+            return { action: 'requested', providerId, id };
+        }
     };
-    return { host, proxy, ui, directSelected, managedSelected };
+    return { host, proxy, ui, directSelected, managedSelected, embeddedSelected };
 }
