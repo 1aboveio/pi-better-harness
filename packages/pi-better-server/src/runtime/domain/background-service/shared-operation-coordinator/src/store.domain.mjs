@@ -76,18 +76,23 @@ export function openStore(options) {
         return SCHEMA_VERSION;
     };
     const db = openDatabase(path, { busyTimeoutMs: options.busyTimeoutMs ?? 5_000, validate });
-    const ctx = createContext(db, options.now ? { now: options.now } : {});
+    let admitted = false;
+    const ctx = createContext(db, { now: options.now, admitMutation: () => {
+            if (admitted)
+                verifyCoordination(ctx, protocol);
+        } });
     try {
         ctx.transaction(() => {
             const schema = validate(db);
             if (schema === SCHEMA_VERSION || recordedSchema(db) === undefined) {
                 ensureSchema(ctx, schema);
                 ensureAssignmentChanges(ctx);
-                installCoordination(ctx, schema, protocol);
             }
+            installCoordination(ctx, schema, protocol);
             if (enrolled && consumerId)
                 run(ctx, "INSERT INTO coordination_consumers VALUES (?, ?, ?, ?, ?)", consumerId, process.pid, enrolled.role, enrolled.buildId, protocol);
         });
+        admitted = true;
     }
     catch (error) {
         try {
@@ -106,11 +111,7 @@ export function openStore(options) {
     };
     const coordinationStatus = () => {
         alive();
-        const status = verifyCoordination(ctx, protocol);
-        if (![SCHEMA_VERSION, ENROLLED_SCHEMA, CONTRACTED_SCHEMA].includes(status.storageSchema)) {
-            throw new StoreError("schema-version", "Unknown coordinator schema. Reopen with a compatible runtime.");
-        }
-        return status;
+        return verifyCoordination(ctx, protocol);
     };
     const store = {
         overdueOperations() { alive(); return overdueOperations(ctx); },
@@ -161,7 +162,7 @@ export function openStore(options) {
             closed = true;
             try {
                 if (consumerId)
-                    run(ctx, "DELETE FROM coordination_consumers WHERE id=?", consumerId);
+                    ctx.transaction(() => run(ctx, "DELETE FROM coordination_consumers WHERE id=?", consumerId));
             }
             finally {
                 db.close();

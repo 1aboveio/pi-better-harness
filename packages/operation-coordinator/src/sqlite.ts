@@ -98,7 +98,7 @@ export interface StoreContext {
 
 export function createContext(
     db: DatabaseLike,
-    options: { now?: () => number } = {},
+    options: { now?: () => number; admitMutation?: () => void } = {},
 ): StoreContext {
     const now = options.now ?? (() => Date.now());
     let depth = 0;
@@ -130,6 +130,7 @@ export function createContext(
             }
             depth = 1;
             try {
+                options.admitMutation?.();
                 const result = body();
                 db.exec("COMMIT");
                 return result;

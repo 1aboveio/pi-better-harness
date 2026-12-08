@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { createHarness, cleanupHarnesses, registerOperation, removeAssignmentOperationBinding, parentOwner, workerOwner } from "./support.ts";
+import { createHarness, cleanupHarnesses, registerOperation, removeAssignmentOperationBinding, removeCoordinationSchema, parentOwner, workerOwner } from "./support.ts";
 import { SCHEMA_VERSION, type AssignmentOutcomeInput } from "../index.ts";
 import { DatabaseSync } from "node:sqlite";
 
@@ -129,15 +129,6 @@ test("captured recipient is immutable and delivery reconciliation is independent
     assert.equal(h.store.listEvidencePins({ waitId: outcome.eventId, generation: 1 }).length, 2);
     assert.equal(h.store.claimOutbox({ type: "assignment-outcome", claimToken: "replay", claimedBy: "reload" }).length, 0);
 });
-
-function removeCoordinationSchema(db: DatabaseSync): void {
-    for (const { name } of db.prepare(`SELECT name FROM sqlite_master WHERE type='trigger'
-        AND (name GLOB 'coordination_*' OR name GLOB 'operation_record_revision_*')`).all()) {
-        db.exec(`DROP TRIGGER "${name}"`);
-    }
-    db.exec(`DROP VIEW coordination_operation_revisions; DROP TABLE operation_record_revisions_v1;
-        DELETE FROM schema_meta WHERE key IN ('coordination_layout','coordination_protocol_min','operation_record_version')`);
-}
 
 test("version 1 migrates without losing dependency evidence or published writer claims", () => {
     const { h, input } = fixture();

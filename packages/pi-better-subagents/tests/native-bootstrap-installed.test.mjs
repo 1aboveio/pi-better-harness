@@ -93,7 +93,11 @@ test("installed native bootstrap verifies admission and records exactly one writ
     const proof = { path: join(root, "coordinator.sqlite"), owner: "owner", key: "key", id: "attempt", epoch: 1, token: "token" };
     const db = new DatabaseSync(proof.path);
     t.after(() => db.close());
-    db.exec("CREATE TABLE subagent_management (singleton INTEGER PRIMARY KEY, epoch INTEGER); INSERT INTO subagent_management VALUES (1, 1); CREATE TABLE subagent_launch_intents (owner TEXT, request_key TEXT, epoch INTEGER, attempts TEXT)");
+    db.exec(`CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta VALUES ('schema_version','4');
+        CREATE TABLE subagent_management (singleton INTEGER PRIMARY KEY, epoch INTEGER);
+        INSERT INTO subagent_management VALUES (1, 1);
+        CREATE TABLE subagent_launch_intents (owner TEXT, request_key TEXT, epoch INTEGER, attempts TEXT)`);
     const save = value => db.prepare("INSERT INTO subagent_launch_intents VALUES ('owner', 'key', 1, ?)").run(JSON.stringify([value]));
     save(attempt);
     const denied = run("managed-launch-bootstrap.mjs", { ...proof, token: "wrong" });

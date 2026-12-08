@@ -70,6 +70,16 @@ export function removeAssignmentOperationBinding(db: DatabaseSync): void {
     db.exec("DROP INDEX operations_assignment_cleanup; ALTER TABLE operations DROP COLUMN assignment_attempt_id");
 }
 
+/** Strip current coordination objects before synthesizing an older schema. */
+export function removeCoordinationSchema(db: DatabaseSync): void {
+    for (const { name } of db.prepare(`SELECT name FROM sqlite_master WHERE type='trigger'
+        AND (name GLOB 'coordination_*' OR name GLOB 'operation_record_revision_*')`).all()) {
+        db.exec(`DROP TRIGGER "${name}"`);
+    }
+    db.exec(`DROP VIEW coordination_operation_revisions; DROP TABLE operation_record_revisions_v1;
+        DELETE FROM schema_meta WHERE key IN ('coordination_layout','coordination_protocol_min','operation_record_version','coordination_authority_guards')`);
+}
+
 /** The parent session from ADR 0020's replay scenario. */
 export const parentOwner: OwnerIdentity = {
     kind: "parent-session",

@@ -100,6 +100,7 @@ export function createContext(db, options = {}) {
             }
             depth = 1;
             try {
+                options.admitMutation?.();
                 const result = body();
                 db.exec("COMMIT");
                 return result;

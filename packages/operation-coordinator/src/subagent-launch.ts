@@ -1,5 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { StoreContext } from "./sqlite.ts";
+import { guardManagedLaunchTables } from "./compatibility.ts";
+import { StoreError } from "./errors.ts";
+import { SCHEMA_VERSION } from "./types.ts";
 
 export interface LaunchAttempt {
     id: string;
@@ -35,11 +38,18 @@ export class SubagentLaunchJournal {
     constructor(context: StoreContext, alive: () => void) {
         this.context = context;
         this.alive = alive;
-        this.transaction(() => this.db.exec(`CREATE TABLE IF NOT EXISTS subagent_launch_intents (
-            owner TEXT NOT NULL, request_key TEXT NOT NULL, digest TEXT NOT NULL,
-            epoch INTEGER NOT NULL, state TEXT NOT NULL, attempts TEXT NOT NULL, result TEXT,
-            PRIMARY KEY(owner, request_key));
-            CREATE TABLE IF NOT EXISTS subagent_management (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance TEXT NOT NULL, epoch INTEGER NOT NULL);`));
+        this.transaction(() => {
+            const schema = this.db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value;
+            if (schema !== String(SCHEMA_VERSION)) {
+                throw new StoreError("coordination-compatibility", "Managed worker launches require the compatible schema-4 coordinator. Enrolled stores exclude the legacy worker bootstrap.");
+            }
+            this.db.exec(`CREATE TABLE IF NOT EXISTS subagent_launch_intents (
+                owner TEXT NOT NULL, request_key TEXT NOT NULL, digest TEXT NOT NULL,
+                epoch INTEGER NOT NULL, state TEXT NOT NULL, attempts TEXT NOT NULL, result TEXT,
+                PRIMARY KEY(owner, request_key));
+                CREATE TABLE IF NOT EXISTS subagent_management (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance TEXT NOT NULL, epoch INTEGER NOT NULL);`);
+            guardManagedLaunchTables(this.context);
+        });
     }
     private get db() { this.alive(); return this.context.db; }
     private transaction<T>(run: () => T): T { this.alive(); return this.context.transaction(run); }

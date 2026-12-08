@@ -13,6 +13,13 @@ export function verifyManagedBootstrap(env = process.env) {
     db.exec("PRAGMA busy_timeout=5000");
     db.exec("BEGIN IMMEDIATE");
     try {
+        const meta = new Map(db.prepare(`SELECT key,value FROM schema_meta WHERE key IN
+            ('schema_version','coordination_layout','coordination_protocol_min','operation_record_version')`).all().map(({ key, value }) => [key, value]));
+        const compatible = meta.size === 1 || (meta.get("coordination_layout") === "1"
+            && meta.get("coordination_protocol_min") === "1" && meta.get("operation_record_version") === "1");
+        if (meta.get("schema_version") !== "4" || !compatible) {
+            throw new Error("coordination-compatibility: managed worker requires the compatible schema-4 coordinator layout");
+        }
         const epoch = db.prepare("SELECT epoch FROM subagent_management WHERE singleton=1").get()?.epoch;
         const row = db.prepare("SELECT * FROM subagent_launch_intents WHERE owner=? AND request_key=?").get(proof.owner, proof.key);
         const attempt = row && JSON.parse(row.attempts).find(value => value.id === proof.id);
