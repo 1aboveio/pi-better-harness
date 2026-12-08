@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -19,7 +19,7 @@ import { managerBackground } from "./test-support/manager-background.js";
 import { nativeBackground } from "./test-support/native-background.js";
 import { recordFailure } from "./failures.js";
 import { CALLBACK_SETTINGS_ENTRY, getCallbackBatcher } from "./shared-callback-batcher.js";
-import { metaPathFor, readMeta, taskDir, writeMeta } from "./registry.js";
+import { baseDir, metaPathFor, readMeta, taskDir, writeMeta } from "./registry.js";
 import { defaultSupervisorDirectory } from "./supervisor/index.js";
 import { currentProcessStartToken } from "./process-identity.js";
 import { FOREGROUND_SANDBOX_POLICY_CHANNEL, FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL } from "./sandbox.js";
@@ -408,7 +408,11 @@ describe("manager-domain SDK integration and native server acceptance", () => {
       expect(navigator).toContain("tmux");
       expect(navigator).not.toContain("a-very-long-remote-command");
     } finally {
-      rmSync(taskDir(id), { recursive: true, force: true });
+      // The shared read worker can still inspect this task while the fixture is
+      // subscribed. Remove it from discovery before deleting any of its files.
+      const retired = join(baseDir(), `retired-${id}`);
+      renameSync(taskDir(id), retired);
+      rmSync(retired, { recursive: true, force: true });
     }
   });
 
