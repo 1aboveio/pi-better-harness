@@ -299,6 +299,11 @@ test("Background indexed pages merge legacy rows and fence cursors and off-page 
         reads: metrics.historyMetadataEvidence } }).slice(0, 8192)); } catch {}
     }
     assert.equal(metrics.background.history.metadataReads, 7, "six initial records and one changed record are the only legacy metadata reads");
+    const evidence = metrics.historyMetadataEvidence;
+    assert.ok(evidence, "the query worker exposes the recorded metadata reads in its metrics");
+    assert.equal(evidence.total, 7);
+    assert.equal(evidence.dropped, 0);
+    assert.deepEqual(evidence.reads.map((read: { id: string }) => read.id).sort(), [...ids, ids[0]].sort());
   } finally {
     client.close(); await executor.close(); writer.close();
     for (const id of ids) rmSync(taskDir(id), { recursive: true, force: true });
