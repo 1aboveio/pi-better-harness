@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { inspectDaemonOwner, ownerIsAlive, processMatchesStart } from "../src/daemon-owner.ts";
 import { startDaemon } from "../src/server.ts";
 import { WorkClient } from "../src/runtime/work-client.mjs";
@@ -126,34 +126,63 @@ test("idle shutdown fault gets one bounded recovery within the shutdown budget",
   assert.equal(inspectDaemonOwner(env.serverDir).status, "dead");
 });
 
-test("guardian loss binds exact live server without replacing its owner, then follows clean idle exit", { timeout: 40_000 }, async t => {
-  const env = makeEnv();
-  const original = runtime(env);
-  t.after(async () => {
-    const server = inspectDaemonOwner(env.serverDir);
-    if (server.status === "live") process.kill(server.owner.pid, "SIGTERM");
-    await waitFor("server cleanup", () => inspectDaemonOwner(env.serverDir).status !== "live");
+// Each case owns a separate agent directory and guardian. Let the two
+// real idle windows overlap while keeping the rest of the lifecycle tests serial.
+describe("real runtime idle exit", { concurrency: 2 }, () => {
+  test("guardian loss binds exact live server without replacing its owner, then follows clean idle exit", { timeout: 40_000 }, async t => {
+    const env = makeEnv();
+    const original = runtime(env);
+    t.after(async () => {
+      const server = inspectDaemonOwner(env.serverDir);
+      if (server.status === "live") process.kill(server.owner.pid, "SIGTERM");
+      await waitFor("server cleanup", () => inspectDaemonOwner(env.serverDir).status !== "live");
+      const guardian = inspectDaemonOwner(env.serverDir, "guardian-owner");
+      if (guardian.status === "live") process.kill(guardian.owner.pid, "SIGTERM");
+    });
+    const server = await liveServer(env);
+    assert.ok(server.start, "Process-start identity is required for qualified guardian binding; local ps denial must remain visible");
+    const closed = once(original.child, "close");
+    original.child.kill("SIGKILL"); await closed;
+    const binding = await waitFor("replacement guardian handshake", async () => {
+      const probe = await Client.connect(join(env.serverDir, "pi-server.sock"));
+      try {
+        await probe.request({ type: "hello", protocolVersion: 1, runtimeRoot: env.agentDir });
+        return (await probe.request({ type: "runtime_get_status" })).data.guardianBinding;
+      } finally { probe.close(); }
+    });
+    assert.notEqual(binding.pid, original.child.pid);
+    assert.ok(binding.start);
+    const current = inspectDaemonOwner(env.serverDir);
+    assert.equal(current.status, "live");
+    if (current.status === "live") assert.deepEqual(current.owner, server);
+    await waitFor("server and rebound guardian idle exit", () => inspectDaemonOwner(env.serverDir).status === "missing"
+      && inspectDaemonOwner(env.serverDir, "guardian-owner").status === "missing", 35_000);
+  });
+
+  test("default runtime-only idle exits real server and guardian within 30s plus 5s", { timeout: 40_000 }, async t => {
+    const env = makeEnv();
+    const child = spawn(process.execPath, ["--import", "tsx", fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "--agent", "pi"], {
+      env: { ...process.env, ...env.vars }, stdio: ["ignore", "pipe", "pipe"],
+    });
+    let errors = ""; child.stderr!.on("data", chunk => { errors += chunk; });
+    const exited = once(child, "exit");
+    t.after(async () => { if (child.exitCode === null && child.signalCode === null) { child.kill("SIGTERM"); await exited; } });
+    const owner = await waitFor("real server", () => {
+      const owner = inspectDaemonOwner(env.serverDir);
+      return owner.status === "live" && existsSync(join(env.serverDir, "pi-server.sock")) ? owner.owner : undefined;
+    });
     const guardian = inspectDaemonOwner(env.serverDir, "guardian-owner");
-    if (guardian.status === "live") process.kill(guardian.owner.pid, "SIGTERM");
+    assert.equal(guardian.status, "live", errors);
+    assert.notEqual(owner.pid, child.pid);
+    const started = Date.now();
+    const [code, signal] = await exited;
+    assert.equal(code, 0, errors); assert.equal(signal, null, errors);
+    assert.ok(Date.now() - started <= 35_000, errors);
+    assert.equal(ownerIsAlive(owner), false);
+    assert.equal(inspectDaemonOwner(env.serverDir).status, "missing");
+    assert.equal(inspectDaemonOwner(env.serverDir, "guardian-owner").status, "missing");
+    assert.equal(JSON.parse(readFileSync(join(env.serverDir, "clean-stop.json"), "utf8")).token, owner.token);
   });
-  const server = await liveServer(env);
-  assert.ok(server.start, "Process-start identity is required for qualified guardian binding; local ps denial must remain visible");
-  const closed = once(original.child, "close");
-  original.child.kill("SIGKILL"); await closed;
-  const binding = await waitFor("replacement guardian handshake", async () => {
-    const probe = await Client.connect(join(env.serverDir, "pi-server.sock"));
-    try {
-      await probe.request({ type: "hello", protocolVersion: 1, runtimeRoot: env.agentDir });
-      return (await probe.request({ type: "runtime_get_status" })).data.guardianBinding;
-    } finally { probe.close(); }
-  });
-  assert.notEqual(binding.pid, original.child.pid);
-  assert.ok(binding.start);
-  const current = inspectDaemonOwner(env.serverDir);
-  assert.equal(current.status, "live");
-  if (current.status === "live") assert.deepEqual(current.owner, server);
-  await waitFor("server and rebound guardian idle exit", () => inspectDaemonOwner(env.serverDir).status === "missing"
-    && inspectDaemonOwner(env.serverDir, "guardian-owner").status === "missing", 35_000);
 });
 
 test("all recovery processes lost require explicit restart and preserve durable state", { timeout: 20_000 }, async t => {
@@ -293,31 +322,6 @@ test("registered work connection retains runtime without hosted ownership; probe
   now += 99; await daemon.sweepIdle(); assert.equal(existsSync(daemon.socketPath), true);
   now++; await daemon.sweepIdle(); await daemon.closed;
   assert.equal(existsSync(daemon.socketPath), false);
-});
-
-test("default runtime-only idle exits real server and guardian within 30s plus 5s", { timeout: 40_000 }, async t => {
-  const env = makeEnv();
-  const child = spawn(process.execPath, ["--import", "tsx", fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "--agent", "pi"], {
-    env: { ...process.env, ...env.vars }, stdio: ["ignore", "pipe", "pipe"],
-  });
-  let errors = ""; child.stderr!.on("data", chunk => { errors += chunk; });
-  const exited = once(child, "exit");
-  t.after(async () => { if (child.exitCode === null && child.signalCode === null) { child.kill("SIGTERM"); await exited; } });
-  const owner = await waitFor("real server", () => {
-    const owner = inspectDaemonOwner(env.serverDir);
-    return owner.status === "live" && existsSync(join(env.serverDir, "pi-server.sock")) ? owner.owner : undefined;
-  });
-  const guardian = inspectDaemonOwner(env.serverDir, "guardian-owner");
-  assert.equal(guardian.status, "live", errors);
-  assert.notEqual(owner.pid, child.pid);
-  const started = Date.now();
-  const [code, signal] = await exited;
-  assert.equal(code, 0, errors); assert.equal(signal, null, errors);
-  assert.ok(Date.now() - started <= 35_000, errors);
-  assert.equal(ownerIsAlive(owner), false);
-  assert.equal(inspectDaemonOwner(env.serverDir).status, "missing");
-  assert.equal(inspectDaemonOwner(env.serverDir, "guardian-owner").status, "missing");
-  assert.equal(JSON.parse(readFileSync(join(env.serverDir, "clean-stop.json"), "utf8")).token, owner.token);
 });
 
 test("100 runtime registration/shutdown races accept or reject for reconnect", { timeout: 60_000 }, async () => {
