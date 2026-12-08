@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { openStore } from "../src/runtime/domain/coordinator/index.mjs";
+import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
 
-const [pi, root] = process.argv.slice(2);
+const [pi, root, mode] = process.argv.slice(2);
+const ordinaryOnly = mode === "ordinary-subagent";
 assert.ok(pi && root && process.env.COEXIST_REGISTRY);
 const agent = join(root, "agent"), cwd = join(root, "project");
 const settings = join(agent, "settings.json"), reportPath = join(root, "embedded.json");
@@ -21,9 +23,18 @@ const artifacts = json(join(root, "artifacts.json"));
 const env = { PATH: `${dirname(pi)}${delimiter}${process.env.PATH}`, HOME: join(root, "home"), LC_ALL: "C", TMPDIR: join(root, "tmp"),
   PI_CODING_AGENT_DIR: agent, PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
   PI_TEST_EMBEDDED_LIFECYCLE: lifecyclePath,
-  npm_config_cache: process.env.npm_config_cache, npm_config_registry: process.env.COEXIST_REGISTRY, npm_config_ignore_scripts: "true" };
+  npm_config_cache: process.env.npm_config_cache, npm_config_registry: process.env.COEXIST_REGISTRY, npm_config_ignore_scripts: "true",
+  npm_config_prefer_offline: process.env.npm_config_prefer_offline ?? "true",
+  npm_config_fetch_retries: process.env.npm_config_fetch_retries ?? "0",
+  npm_config_fetch_timeout: process.env.npm_config_fetch_timeout ?? "8000" };
 const hosts = [];
+const children = new Set();
+const modelRequests = [];
+const offline = await startContinuationModel(root, prompt => modelRequests.push(prompt));
+writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(offline.baseUrl)), { mode: 0o600 });
+const workerParams = { model: "test/model", clean: true, tools: "read", skills: [], isolation: false };
 const report = { stage: "startup", pi: artifacts.piVersion, node: process.version };
+const saveReport = () => writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
 const opened = child => new Promise(resolve => {
   child.once("exit", (code, signal) => resolve({ code, signal }));
   child.once("error", error => resolve({ error: String(error) }));
@@ -62,9 +73,9 @@ function foreground(label, session, extraEnv = {}) {
     assert.equal(reply.success, true, JSON.stringify(reply));
     return reply.data;
   };
-  const tool = async (name, params) => {
+  const tool = async (name, params, key) => {
     const after = events.length;
-    await rpc("prompt", { message: `background fixture ${JSON.stringify({ name, params })}` });
+    await rpc("prompt", { message: `background fixture ${JSON.stringify({ name, params, key })}` });
     const done = await find(event => event.type === "tool_execution_end" && event.toolName === name, after);
     await until(`${label}: turn did not finish`, async () => !(await rpc("get_state")).isStreaming);
     return done;
@@ -103,7 +114,7 @@ async function close(host) {
   finally { clearTimeout(timer); }
 }
 
-const launch = (host, marker, hold) => host.tool("bg_task_spawn", { shell: false, callback: true, timeout_seconds: 30,
+const launch = (host, marker, hold) => host.tool("bg_task_spawn", { shell: false, callback: true, timeout_seconds: hold ? 90 : 30,
   argv: [process.execPath, "-e", `const fs=require('node:fs');fs.appendFileSync(process.argv[1], 'started\\n');console.log('embedded-proof');${hold ? "setInterval(()=>{},1000);" : ""}`, marker] });
 function installed(generation) {
   const lock = json(join(agent, "npm/package-lock.json")).packages;
@@ -269,6 +280,36 @@ try {
   await until("A command did not start", () => existsSync(marker));
   const session = (await a.rpc("get_state")).sessionFile;
   assert.ok(session);
+  report.stage = "ordinary-subagent-admission";
+  const prompt = "Ordinary installed worker held across the update";
+  const gateKey = createHash("sha256").update(prompt).digest("hex");
+  const answer = "BEGIN ORDINARY ANSWER\n" + Array.from({ length: 25 }, (_, index) => `Line ${index} from the original worker`).join("\n") + "\nEND ORDINARY ANSWER";
+  writeFileSync(join(root, `control-${gateKey}.json`), JSON.stringify({ holdForForegroundExit: true, answer }));
+  const ordinaryParams = { ...workerParams, prompt };
+  const firstLaunch = await a.tool("subagent_spawn", ordinaryParams, "fixture-cross-generation");
+  assert.equal(firstLaunch.isError, false, JSON.stringify(firstLaunch));
+  assert.equal(firstLaunch.result.details.executionMode, "embedded", JSON.stringify(firstLaunch));
+  const { runId: subagentId, sessionId: conversation } = firstLaunch.result.details;
+  assert.ok(subagentId && conversation, JSON.stringify(firstLaunch));
+  await until("Ordinary worker did not reach the offline model", () => modelRequests.includes(prompt));
+  const coordinatorPath = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
+  const inspection = new DatabaseSync(coordinatorPath, { readOnly: true });
+  const attempt = id => JSON.parse(inspection.prepare("SELECT data FROM shared_subagent_attempts_v1 WHERE id=?").get(id).data);
+  const notification = id => inspection.prepare("SELECT claimed,entry FROM shared_subagent_notifications_v1 WHERE id=?").get(id);
+  const originalWorker = attempt(subagentId);
+  children.add(originalWorker.writerPid);
+  assert.equal(originalWorker.sdkMain, realpathSync(join(dirname(pi), "../@earendil-works/pi-coding-agent/dist/main.js")));
+  const { SessionManager } = await import(pathToFileURL(join(dirname(pi), "../@earendil-works/pi-coding-agent/dist/index.js")).href);
+  const siblingFile = join(root, "subagent-sibling.jsonl");
+  const ownerSnapshot = readFileSync(session);
+  writeFileSync(siblingFile, ownerSnapshot);
+  const siblingSession = SessionManager.open(siblingFile);
+  const anchor = originalWorker.launchAuthority.owner.branchId;
+  const parent = siblingSession.getEntry(anchor).parentId;
+  assert.ok(parent);
+  siblingSession.branch(parent);
+  siblingSession.appendCustomEntry("fixture-subagent-sibling", {});
+  // Advance the owner transcript across the anchor and let B load that branch.
   report.stage = "update-with-active-A";
   writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
   const update = spawn(pi, ["update", "--extensions", "--no-approve"], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -285,6 +326,66 @@ try {
   report.b.doctor = await doctor(b, artifacts.next, a.child.pid);
   assert.notEqual(artifacts.serverIdentities[artifacts.candidate["pi-better-server"]], artifacts.serverIdentities[artifacts.next["pi-better-server"]]);
   assert.equal(await doctor(a, artifacts.candidate), report.a.doctor);
+  report.stage = "ordinary-subagent-cross-generation";
+  try {
+    const liveResult = await b.tool("subagent_result", { id: subagentId });
+    assert.equal(liveResult.isError, false, JSON.stringify(liveResult));
+    assert.match(liveResult.result.content[0].text, /running/);
+    const ownedList = await b.tool("subagent_list", {});
+    assert.ok(ownedList.result.content[0].text.includes(subagentId));
+    const liveOutput = await b.tool("subagent_output", { id: subagentId, mode: "raw" });
+    assert.equal(liveOutput.isError, false, JSON.stringify(liveOutput));
+    const replay = await b.tool("subagent_spawn", ordinaryParams, "fixture-cross-generation");
+    assert.equal(replay.result.details.runId, subagentId, JSON.stringify(replay));
+    assert.equal(attempt(subagentId).writerPid, originalWorker.writerPid);
+    const sibling = foreground("embedded-subagent-sibling", siblingFile);
+    for (const [name, params] of [["subagent_result", { id: subagentId, all: true }], ["subagent_stop", { id: subagentId }],
+      ["subagent_spawn", { session_id: conversation, prompt: "unauthorized shared continuation" }]]) {
+      const denied = await sibling.tool(name, params);
+      assert.equal(denied.isError, true, JSON.stringify(denied));
+      assert.match(denied.result.content[0].text, /exact Subagent owner/);
+    }
+    const siblingList = await sibling.tool("subagent_list", { all: true });
+    assert.match(siblingList.result.content[0].text, /No subagent runs match filters/);
+    await a.rpc("new_session");
+    writeFileSync(join(root, `release-${gateKey}`), "");
+    const receipt = await until("Ordinary owner completion was not persisted and receipted", () => notification(subagentId)?.entry);
+    children.delete(originalWorker.writerPid);
+    const transcriptCallbacks = () => readFileSync(session, "utf8").trimEnd().split("\n").map(JSON.parse).filter(entry =>
+      entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`));
+    assert.deepEqual(transcriptCallbacks().map(entry => entry.id), [receipt]);
+    const completed = await b.tool("subagent_result", { id: subagentId, max_bytes: 8192 });
+    assert.equal(completed.isError, false, JSON.stringify(completed));
+    assert.ok(completed.result.content[0].text.includes(answer), JSON.stringify(completed));
+    const followup = "Ordinary installed conversation continuation";
+    const continuationParams = { session_id: conversation, prompt: followup, callback: false };
+    const continued = await b.tool("subagent_spawn", continuationParams, "fixture-continuation");
+    assert.equal(continued.isError, false, JSON.stringify(continued));
+    assert.equal(continued.result.details.sessionId, conversation, JSON.stringify(continued));
+    assert.notEqual(continued.result.details.runId, subagentId);
+    const continuedId = continued.result.details.runId;
+    await until("Continued worker did not settle", () => inspection.prepare("SELECT outcome FROM shared_subagent_attempts_v1 WHERE id=?").get(continuedId)?.outcome === "completed");
+    const secondAnswer = await b.tool("subagent_result", { id: continuedId });
+    assert.match(secondAnswer.result.content[0].text, new RegExp(`FOLLOWUP:${followup}`));
+    assert.equal(notification(continuedId), undefined);
+    const continuedReplay = await b.tool("subagent_spawn", continuationParams, "fixture-continuation");
+    assert.equal(continuedReplay.result.details.runId, continuedId, JSON.stringify(continuedReplay));
+    const staleFile = join(root, "subagent-stale-owner.jsonl");
+    writeFileSync(staleFile, ownerSnapshot);
+    assert.equal((await sibling.rpc("switch_session", { sessionPath: staleFile })).cancelled, false);
+    const staleContinuation = await sibling.tool("subagent_spawn", { session_id: conversation, prompt: "stale owner continuation" });
+    assert.equal(staleContinuation.isError, true, JSON.stringify(staleContinuation));
+    assert.match(staleContinuation.result.content[0].text, /exact Subagent owner/);
+    await close(sibling);
+    assert.equal(modelRequests.filter(request => request === prompt).length, 1);
+    assert.equal(modelRequests.filter(request => request === followup).length, 1);
+    assert.deepEqual(transcriptCallbacks().map(entry => entry.id), [receipt]);
+    report.ordinarySubagents = { subagentId, continuationId: continuedId, conversation, ownerPid: a.child.pid,
+      workerPid: originalWorker.writerPid, sdkMain: originalWorker.sdkMain, receipt, fullAnswer: true, listAndOutput: true,
+      callbackFalse: true, siblingRefused: true, staleOwnerRefused: true, replayedReceipt: true, replayedContinuation: true };
+    saveReport();
+    await a.rpc("switch_session", { sessionPath: session });
+  } finally { inspection.close(); }
   const observed = await b.tool("bg_task_status", { id, verbose: true });
   assert.equal(observed.isError, false, JSON.stringify(observed));
   assert.match(observed.result.content[0].text, /running/);
@@ -293,128 +394,132 @@ try {
   assert.match(stopped.result.content[0].text, /stop|cancel/i);
   assert.equal(readFileSync(marker, "utf8"), "started\n");
   report.b.stopped = id;
-  report.stage = "contention";
-  const coordinatorPath = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
-  const lock = new DatabaseSync(coordinatorPath);
-  const blockedMarker = join(root, "blocked-task.executions");
-  try {
-    lock.exec("BEGIN IMMEDIATE");
-    const at = performance.now();
-    const after = b.events.length;
-    const attempt = launch(b, blockedMarker, false);
-    await b.find(event => event.type === "tool_execution_start" && event.toolName === "bg_task_spawn", after);
-    const inputAt = performance.now();
-    await b.rpc("get_state");
-    const inputMs = performance.now() - inputAt;
-    const refused = await attempt;
-    assert.equal(refused.isError, true, JSON.stringify(refused));
-    assert.match(refused.result.content[0].text, /Another process is writing to the operation coordinator store/);
-    assert.equal(existsSync(blockedMarker), false);
-    report.contention = { launchMs: performance.now() - at, inputMs, requestRefused: true, started: false };
-  } finally { lock.close(); }
-  const callbackId = `background-terminal:${original.result.details.operationId}`;
-  const entries = file => readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
-  const callbacks = () => entries(session).filter(entry => entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(callbackId));
-  await until("No native Background completion", () => callbacks().length);
-  assert.equal(callbacks().length, 1);
-  report.backgroundCompletion = callbacks()[0].id;
-  report.stage = "session-lifecycle";
-  const currentLifecycle = () => entries(lifecyclePath).filter(entry => entry.pid === b.child.pid);
-  const beforeReload = currentLifecycle().at(-1);
-  const afterEvent = b.events.length;
-  await b.rpc("prompt", { message: "/fixture-reload" });
-  const reinitialized = await until("Pi reload did not reinitialize the extension", () => currentLifecycle().find(event => event.phase === "start" && event.reason === "reload"));
-  assert.notEqual(reinitialized.instance, beforeReload.instance);
-  assert.equal(reinitialized.sessionId, beforeReload.sessionId);
-  assert.ok(currentLifecycle().some(event => event.phase === "shutdown" && event.reason === "reload" && event.instance === beforeReload.instance));
-  assert.equal(b.events.slice(afterEvent).some(event => event.type === "agent_start"), false);
-  report.reload = { before: beforeReload, after: reinitialized };
-  assert.equal(await doctor(b, artifacts.next), report.b.doctor);
-  assert.equal((await b.rpc("get_state")).sessionFile, session);
-  const fork = await b.rpc("clone");
-  assert.equal(fork.cancelled, false);
-  assert.notEqual((await b.rpc("get_state")).sessionFile, session);
-  const foreignStop = await b.tool("bg_task_stop", { id });
-  assert.match(foreignStop.result.content[0].text, /not_accepted: task belongs to another (execution owner|branch)/);
-  assert.equal((await b.rpc("new_session")).cancelled, false);
-  assert.equal((await b.rpc("switch_session", { sessionPath: session })).cancelled, false);
-  assert.equal(await doctor(b, artifacts.next), report.b.doctor);
-  assert.equal(callbacks().length, 1);
-  report.lifecycle = ["reload", "fork", "new", "resume"];
-  report.stage = "independent-work";
-  for (const [host, label] of [[a, "retained-A"], [b, "new-B"]]) {
-    const next = await launch(host, join(root, `${label}.executions`), false);
-    assert.equal(next.isError, false, JSON.stringify(next));
-    assert.equal(next.result.details.executionMode, "embedded");
+  if (ordinaryOnly) {
+    await close(b);
+    await close(a);
+  } else {
+    report.stage = "contention";
+    const lock = new DatabaseSync(coordinatorPath);
+    const blockedMarker = join(root, "blocked-task.executions");
+    try {
+      lock.exec("BEGIN IMMEDIATE");
+      const at = performance.now();
+      const after = b.events.length;
+      const attempt = launch(b, blockedMarker, false);
+      await b.find(event => event.type === "tool_execution_start" && event.toolName === "bg_task_spawn", after);
+      const inputAt = performance.now();
+      await b.rpc("get_state");
+      const inputMs = performance.now() - inputAt;
+      const refused = await attempt;
+      assert.equal(refused.isError, true, JSON.stringify(refused));
+      assert.match(refused.result.content[0].text, /Another process is writing to the operation coordinator store/);
+      assert.equal(existsSync(blockedMarker), false);
+      report.contention = { launchMs: performance.now() - at, inputMs, requestRefused: true, started: false };
+    } finally { lock.close(); }
+    const callbackId = `background-terminal:${original.result.details.operationId}`;
+    const entries = file => readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
+    const callbacks = () => entries(session).filter(entry => entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(callbackId));
+    await until("No native Background completion", () => callbacks().length);
+    assert.equal(callbacks().length, 1);
+    assert.equal(entries(session).filter(entry => entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`)).length, 1);
+    report.backgroundCompletion = callbacks()[0].id;
+    report.stage = "session-lifecycle";
+    const currentLifecycle = () => entries(lifecyclePath).filter(entry => entry.pid === b.child.pid);
+    const beforeReload = currentLifecycle().at(-1);
+    const afterEvent = b.events.length;
+    await b.rpc("prompt", { message: "/fixture-reload" });
+    const reinitialized = await until("Pi reload did not reinitialize the extension", () => currentLifecycle().find(event => event.phase === "start" && event.reason === "reload"));
+    assert.notEqual(reinitialized.instance, beforeReload.instance);
+    assert.equal(reinitialized.sessionId, beforeReload.sessionId);
+    assert.ok(currentLifecycle().some(event => event.phase === "shutdown" && event.reason === "reload" && event.instance === beforeReload.instance));
+    assert.equal(b.events.slice(afterEvent).some(event => event.type === "agent_start"), false);
+    report.reload = { before: beforeReload, after: reinitialized };
+    assert.equal(await doctor(b, artifacts.next), report.b.doctor);
+    assert.equal((await b.rpc("get_state")).sessionFile, session);
+    const fork = await b.rpc("clone");
+    assert.equal(fork.cancelled, false);
+    assert.notEqual((await b.rpc("get_state")).sessionFile, session);
+    const foreignStop = await b.tool("bg_task_stop", { id });
+    assert.match(foreignStop.result.content[0].text, /not_accepted: task belongs to another (execution owner|branch)/);
+    assert.equal((await b.rpc("new_session")).cancelled, false);
+    assert.equal((await b.rpc("switch_session", { sessionPath: session })).cancelled, false);
+    assert.equal(await doctor(b, artifacts.next), report.b.doctor);
+    assert.equal(callbacks().length, 1);
+    report.lifecycle = ["reload", "fork", "new", "resume"];
+    report.stage = "independent-work";
+    for (const [host, label] of [[a, "retained-A"], [b, "new-B"]]) {
+      const next = await launch(host, join(root, `${label}.executions`), false);
+      assert.equal(next.isError, false, JSON.stringify(next));
+      assert.equal(next.result.details.executionMode, "embedded");
+    }
+    assert.equal(existsSync(join(agent, "server-registration-v1.json")), false);
+    report.stage = "last-foreground-exit";
+    const gate = join(root, "release-last-foreground-task"), effect = join(root, "last-foreground-task-result");
+    const pending = await a.tool("bg_task_spawn", { shell: false, callback: false, timeout_seconds: 20,
+      argv: [process.execPath, "-e", "const fs=require('node:fs');const t=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(t);fs.appendFileSync(process.argv[2],'finished');}},25);", gate, effect] });
+    assert.equal(pending.isError, false, JSON.stringify(pending));
+    const running = pending.result.details.id;
+    await close(b);
+    await close(a);
+    writeFileSync(gate, "release");
+    await until("Detached runner did not finish its already-admitted command", () => existsSync(effect));
+    assert.equal(readFileSync(effect, "utf8"), "finished");
+    const recovered = foreground("embedded-recover", session);
+    const status = await recovered.tool("bg_task_status", { id: running, verbose: true });
+    assert.equal(status.isError, false, JSON.stringify(status));
+    assert.match(status.result.content[0].text, /succeeded/);
+    await close(recovered);
+    report.lastForegroundExit = { task: running, detachedRunnerFinished: true, terminalResultObservedOnResume: true };
+    report.stage = "supervisor-native-recipient";
+    // Produce a confirmed review through the coordinator for a synthetic, inactive session.
+    // Delivery, fresh scope verification, and transcript receipt all run in normal installed Pi.
+    const sessions = join(dirname(session), "embedded-supervisor-fixture");
+    mkdirSync(sessions, { mode: 0o700 });
+    const manager = SessionManager.create(cwd, sessions);
+    const user = manager.appendMessage({ role: "user", content: "Verify one synthetic Supervisor delivery", timestamp: Date.now() });
+    manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Fixture ready" }], api: "fake-api", provider: "fake", model: "fake-1", stopReason: "stop", timestamp: Date.now(),
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+    const outcome = manager.appendCustomEntry("pi-better-harness:outcome", { version: 1, outcome: { status: "active", objective: "Verify the native Supervisor recipient", doneWhen: [], boundaries: [] } });
+    const scope = { workspace: cwd, sessionId: manager.getSessionId() };
+    const observation = { id: "installed-supervisor", at: Date.now(), branch: outcome, trigger: "repeated-read", outcome,
+      outcomeRevision: `${outcome}/${user}/`, evidenceRevision: "installed-supervisor-evidence", settingsRevision: "installed-embedded",
+      evidence: "Synthetic repeated reads", timing: "Fixture observation", gate: { source: "Rule", result: "review", reason: "Synthetic observation" } };
+    manager.appendCustomEntry("pi-better-harness:supervisor-stall-evidence", { id: observation.id, branch: outcome,
+      outcomeRevision: observation.outcomeRevision, settingsRevision: observation.settingsRevision });
+    const store = openStore({ path: coordinatorPath, sharedBackground: true });
+    try {
+      const journal = store.supervisorEvents(), reviews = store.supervisorReviews();
+      const row = journal.record(scope, observation);
+      const draft = journal.diagnose(row, "Draft ready", { originalText: "Inspect the synthetic task result.", verification: "One native Supervisor message" });
+      const review = reviews.getById(draft.reviewId);
+      const confirmed = reviews.decide({ id: review.id, owner: review.owner }, { action: "confirm", expectedReviewRevision: review.revision,
+        expectedEvidenceRevision: review.evidenceRevision, current: { outcomeRevision: outcome, evidenceRevision: observation.evidenceRevision } });
+      const recipient = foreground("embedded-recipient", manager.getSessionFile());
+      await recipient.rpc("get_state");
+      const deliveries = () => entries(manager.getSessionFile()).filter(entry => entry.customType === "pi-better-harness:supervisor-delivery" &&
+        entry.details?.deliveryId === confirmed.delivery.deliveryId);
+      const result = await until("Supervisor recipient did not receipt the confirmed review", () => {
+        const state = reviews.getById(review.id).delivery;
+        return state.receipt && state;
+      });
+      assert.equal(result.attempts, 1);
+      assert.equal(deliveries().length, 1);
+      assert.equal(deliveries()[0].display, true);
+      assert.equal(deliveries()[0].id, result.receipt.entryId);
+      assert.equal(deliveries()[0].content, confirmed.delivery.approvedText);
+      report.supervisor = { pid: recipient.child.pid, delivery: result.deliveryId, entryId: result.receipt.entryId, attempts: result.attempts };
+    } finally { store.close(); }
+    await close(hosts.at(-1));
   }
-  assert.equal(existsSync(join(agent, "server-registration-v1.json")), false);
-  report.stage = "last-foreground-exit";
-  const gate = join(root, "release-last-foreground-task"), effect = join(root, "last-foreground-task-result");
-  const pending = await a.tool("bg_task_spawn", { shell: false, callback: false, timeout_seconds: 20,
-    argv: [process.execPath, "-e", "const fs=require('node:fs');const t=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(t);fs.appendFileSync(process.argv[2],'finished');}},25);", gate, effect] });
-  assert.equal(pending.isError, false, JSON.stringify(pending));
-  const running = pending.result.details.id;
-  await close(b);
-  await close(a);
-  writeFileSync(gate, "release");
-  await until("Detached runner did not finish its already-admitted command", () => existsSync(effect));
-  assert.equal(readFileSync(effect, "utf8"), "finished");
-  const recovered = foreground("embedded-recover", session);
-  const status = await recovered.tool("bg_task_status", { id: running, verbose: true });
-  assert.equal(status.isError, false, JSON.stringify(status));
-  assert.match(status.result.content[0].text, /succeeded/);
-  await close(recovered);
-  report.lastForegroundExit = { task: running, detachedRunnerFinished: true, terminalResultObservedOnResume: true };
-  report.stage = "navigator-controls";
-  report.navigator = await navigator(coordinatorPath);
-  report.stage = "supervisor-native-recipient";
-  // Produce a confirmed review through the coordinator for a synthetic, inactive session.
-  // Delivery, fresh scope verification, and transcript receipt all run in normal installed Pi.
-  const { SessionManager } = await import(pathToFileURL(join(dirname(pi), "../@earendil-works/pi-coding-agent/dist/index.js")).href);
-  const sessions = join(dirname(session), "embedded-supervisor-fixture");
-  mkdirSync(sessions, { mode: 0o700 });
-  const manager = SessionManager.create(cwd, sessions);
-  const user = manager.appendMessage({ role: "user", content: "Verify one synthetic Supervisor delivery", timestamp: Date.now() });
-  manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Fixture ready" }], api: "fake-api", provider: "fake", model: "fake-1", stopReason: "stop", timestamp: Date.now(),
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
-  const outcome = manager.appendCustomEntry("pi-better-harness:outcome", { version: 1, outcome: { status: "active", objective: "Verify the native Supervisor recipient", doneWhen: [], boundaries: [] } });
-  const scope = { workspace: cwd, sessionId: manager.getSessionId() };
-  const observation = { id: "installed-supervisor", at: Date.now(), branch: outcome, trigger: "repeated-read", outcome,
-    outcomeRevision: `${outcome}/${user}/`, evidenceRevision: "installed-supervisor-evidence", settingsRevision: "installed-embedded",
-    evidence: "Synthetic repeated reads", timing: "Fixture observation", gate: { source: "Rule", result: "review", reason: "Synthetic observation" } };
-  manager.appendCustomEntry("pi-better-harness:supervisor-stall-evidence", { id: observation.id, branch: outcome,
-    outcomeRevision: observation.outcomeRevision, settingsRevision: observation.settingsRevision });
-  const store = openStore({ path: coordinatorPath, sharedBackground: true });
-  try {
-    const journal = store.supervisorEvents(), reviews = store.supervisorReviews();
-    const row = journal.record(scope, observation);
-    const draft = journal.diagnose(row, "Draft ready", { originalText: "Inspect the synthetic task result.", verification: "One native Supervisor message" });
-    const review = reviews.getById(draft.reviewId);
-    const confirmed = reviews.decide({ id: review.id, owner: review.owner }, { action: "confirm", expectedReviewRevision: review.revision,
-      expectedEvidenceRevision: review.evidenceRevision, current: { outcomeRevision: outcome, evidenceRevision: observation.evidenceRevision } });
-    const recipient = foreground("embedded-recipient", manager.getSessionFile());
-    await recipient.rpc("get_state");
-    const deliveries = () => entries(manager.getSessionFile()).filter(entry => entry.customType === "pi-better-harness:supervisor-delivery" &&
-      entry.details?.deliveryId === confirmed.delivery.deliveryId);
-    const result = await until("Supervisor recipient did not receipt the confirmed review", () => {
-      const state = reviews.getById(review.id).delivery;
-      return state.receipt && state;
-    });
-    assert.equal(result.attempts, 1);
-    assert.equal(deliveries().length, 1);
-    assert.equal(deliveries()[0].display, true);
-    assert.equal(deliveries()[0].id, result.receipt.entryId);
-    assert.equal(deliveries()[0].content, confirmed.delivery.approvedText);
-    report.supervisor = { pid: recipient.child.pid, delivery: result.deliveryId, entryId: result.receipt.entryId, attempts: result.attempts };
-  } finally { store.close(); }
   report.stage = "strict-direct-and-policy";
-  await close(hosts.at(-1));
   config.piBetterHarness.runtime = { executionMode: "direct" };
   writeFileSync(settings, JSON.stringify(config));
   const direct = foreground("explicit-direct");
   const local = await launch(direct, join(root, "explicit-direct.executions"), false);
   assert.equal(local.result.details.executionMode, "direct", JSON.stringify(local));
   assert.equal(local.result.details.capabilities.durableWaits, false);
+  const directSubagent = await direct.tool("subagent_spawn", { ...workerParams, prompt: "Explicit Direct worker", callback: false });
+  assert.equal(directSubagent.result.details?.executionMode, "direct", JSON.stringify(directSubagent));
   await close(direct);
   delete config.piBetterHarness.runtime;
   const unrestricted = { enabled: false, commands: true, shell: true, network: true,
@@ -446,22 +551,45 @@ try {
   await degraded.rpc("prompt", { message: "/harness-doctor" });
   const unavailable = await degraded.find(event => event.type === "extension_ui_request" && event.method === "notify" &&
     event.message?.includes("execution.embedded (embedded-unavailable)"));
-  assert.match(unavailable.message, /execution\.profile[^\n]+enabled=Subagent launches\b/);
+  assert.match(unavailable.message, /execution\.profile[^\n]+unavailable=[^\n]*Subagent launches\b/);
   assert.match(unavailable.message, /execution\.embedded[^\n]+failureStage=embedded-coordination/);
   const refusal = unavailable.message.split("\n").find(line => line.includes("execution.embedded (embedded-unavailable)"));
   for (const field of ["observedSchema=99", "supportedSchema=4", "refusalCause=unsupported-schema", "migration=refused", "admission=not-submitted"]) {
     assert.ok(refusal?.includes(field), refusal);
   }
   assert.equal(existsSync(refusedMarker), false);
+  const refusedSubagent = await degraded.tool("subagent_spawn", { ...workerParams, prompt: "Incompatible shared worker", callback: false });
+  assert.equal(refusedSubagent.isError, true, JSON.stringify(refusedSubagent));
+  assert.match(refusedSubagent.result.content[0].text, /requires a fresh isolated namespace or its exact recorded layout/);
+  assert.equal(modelRequests.includes("Incompatible shared worker"), false);
+  await degraded.rpc("prompt", { message: "Independent offline foreground work" });
+  await degraded.find(event => event.type === "message_end" && JSON.stringify(event).includes("echo:Independent offline foreground work"));
   assert.equal(existsSync(join(agent, "server-registration-v1.json")), false);
   await close(degraded);
   assert.equal(digest(), before);
-  report.degraded = { refused: refused.result.content[0].text, doctor: refusal, databaseUnchanged: true, isolatedSubagents: true };
+  report.degraded = { refused: refused.result.content[0].text, doctor: refusal, databaseUnchanged: true, subagentsRefused: true, foregroundUsable: true };
+  config.piBetterHarness.subagents = { executionMode: "direct" };
+  writeFileSync(settings, JSON.stringify(config));
+  const isolated = foreground("embedded-degraded-explicit-direct");
+  const isolatedPrompt = "Explicit Direct while shared coordination is incompatible";
+  const isolatedWorker = await isolated.tool("subagent_spawn", { ...workerParams, prompt: isolatedPrompt, callback: false });
+  assert.equal(isolatedWorker.result.details?.executionMode, "direct", JSON.stringify(isolatedWorker));
+  await until("Explicit Direct worker did not reach the model during shared refusal", () => modelRequests.includes(isolatedPrompt));
+  await close(isolated);
+  assert.equal(digest(), before);
+  report.degraded.explicitDirect = true;
+  saveReport();
+  delete config.piBetterHarness.subagents;
+  writeFileSync(settings, JSON.stringify(config));
   const restore = new DatabaseSync(coordinatorPath);
   try { restore.exec("UPDATE schema_meta SET value='4' WHERE key='schema_version'"); }
   finally { restore.close(); }
-  report.stage = "legacy-exact-resume";
-  report.legacy = await legacyResume(config, coordinatorPath);
+  if (!ordinaryOnly) {
+    report.stage = "legacy-exact-resume";
+    report.legacy = await legacyResume(config, coordinatorPath);
+    report.stage = "navigator-controls";
+    report.navigator = await navigator(coordinatorPath);
+  }
   report.stage = "done";
 } catch (error) {
   report.firstFailure = String(error.stack ?? error);
@@ -470,11 +598,16 @@ try {
 } finally {
   for (const host of hosts) host.child.stdin.end();
   const timer = setTimeout(() => { for (const host of hosts) host.child.kill("SIGKILL"); }, 5000);
+  for (const pid of children) {
+    try { process.kill(-pid, "SIGKILL"); }
+    catch (error) { if (error.code !== "ESRCH") report.workerCleanupFailure = String(error); }
+  }
+  await offline.close();
   report.exits = await Promise.all(hosts.map(host => host.exit));
   clearTimeout(timer);
   if (report.exits.some(exit => exit.code !== 0)) {
     report.cleanupFailure = { stage: "foreground shutdown", exits: report.exits };
     process.exitCode = 1;
   }
-  writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
+  saveReport();
 }

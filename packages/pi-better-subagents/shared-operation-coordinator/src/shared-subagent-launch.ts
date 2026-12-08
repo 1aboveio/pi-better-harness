@@ -19,6 +19,15 @@ export function installSharedSubagentJournal(context: StoreContext) {
             id TEXT PRIMARY KEY, slot TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, key TEXT NOT NULL,
             data TEXT NOT NULL, outcome TEXT, stop TEXT) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS shared_subagent_attempt_intent_v1 ON shared_subagent_attempts_v1(owner,key);
+        CREATE INDEX IF NOT EXISTS shared_subagent_unresolved_conversation_v1
+            ON shared_subagent_attempts_v1(json_extract(data, '$.sessionId'))
+            WHERE outcome IS NULL OR outcome='outcome_unknown';
+        CREATE INDEX IF NOT EXISTS shared_subagent_intent_key_v1 ON shared_subagent_intents_v1(key,owner);
+        CREATE TABLE IF NOT EXISTS shared_subagent_notifications_v1 (
+            id TEXT PRIMARY KEY, owner TEXT NOT NULL, label TEXT NOT NULL, outcome TEXT NOT NULL,
+            claimed INTEGER NOT NULL DEFAULT 0, entry TEXT) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS shared_subagent_pending_notifications_v1
+            ON shared_subagent_notifications_v1(owner,id) WHERE claimed=0;
         CREATE TABLE IF NOT EXISTS shared_subagent_slots_v1 (
             slot TEXT PRIMARY KEY, owner TEXT NOT NULL, key TEXT NOT NULL, id TEXT UNIQUE) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS shared_subagent_unbound_v1 ON shared_subagent_slots_v1(owner,key) WHERE id IS NULL;
@@ -49,14 +58,19 @@ export class SharedSubagentLaunchJournal {
             attempts: JSON.stringify(this.db.prepare("SELECT data FROM shared_subagent_attempts_v1 WHERE owner=? AND key=?").all(owner, key)
                 .map(attempt => JSON.parse(String(attempt.data)))) };
     }
-    accept(owner: string, key: string, digest: string, writer: SharedSubagentOwner) {
-        const prior = this.read(owner, key);
+    accept(owner: string, key: string, digest: string, writer: SharedSubagentOwner, ancestry: readonly string[] = []) {
+        const read = () => {
+            const original = ancestry.length && this.db.prepare(`SELECT owner FROM shared_subagent_intents_v1
+                WHERE key=? AND owner IN (SELECT value FROM json_each(?)) LIMIT 1`).get(key, JSON.stringify(ancestry))?.owner;
+            return this.read(typeof original === "string" ? original : owner, key);
+        };
+        const prior = read();
         if (prior) {
             if (prior.digest !== digest) throw new Error("request-conflict: launch key has different content");
             return { ...prior, prior: true };
         }
         return this.transaction(() => {
-            const prior = this.read(owner, key);
+            const prior = read();
             if (prior) {
                 if (prior.digest !== digest) throw new Error("request-conflict: launch key has different content");
                 return { ...prior, prior: true };
@@ -113,6 +127,10 @@ export class SharedSubagentLaunchJournal {
         return this.db.prepare(`SELECT id,outcome FROM shared_subagent_attempts_v1
             WHERE owner IN (SELECT value FROM json_each(?)) ORDER BY id DESC LIMIT 100`).all(JSON.stringify(owners));
     }
+    hasUnresolvedConversationAttempt(sessionId: string) {
+        return Boolean(this.db.prepare(`SELECT 1 FROM shared_subagent_attempts_v1
+            WHERE json_extract(data, '$.sessionId')=? AND (outcome IS NULL OR outcome='outcome_unknown') LIMIT 1`).get(sessionId));
+    }
     spawned(owner: string, key: string, writer: SharedSubagentOwner, id: string, pid: number, sharedSpawnStart?: string) {
         this.transaction(() => {
             this.assertWriter(owner, key, writer);
@@ -130,14 +148,29 @@ export class SharedSubagentLaunchJournal {
             this.release(owner, key, writer);
         });
     }
-    settle(id: string, writer: SharedSubagentOwner, outcome: string) {
+    settle(id: string, writer: SharedSubagentOwner, outcome: string, notificationLabel?: string) {
         return this.transaction(() => {
             const row = this.lookup(id);
             if (!row || row.outcome !== null || !sameWriter(row.writer, writer)) return false;
             this.db.prepare("UPDATE shared_subagent_attempts_v1 SET outcome=? WHERE id=?").run(outcome, id);
+            if (notificationLabel !== undefined) this.db.prepare(`INSERT INTO shared_subagent_notifications_v1
+                (id,owner,label,outcome) VALUES (?,?,?,?)`).run(id, row.owner, notificationLabel, outcome);
             this.free(row.slot);
             return true;
         });
+    }
+    pendingNotifications(owners: readonly string[]) {
+        return this.db.prepare(`SELECT id,label,outcome FROM shared_subagent_notifications_v1
+            WHERE claimed=0 AND owner IN (SELECT value FROM json_each(?)) ORDER BY id LIMIT 32`)
+            .all(JSON.stringify(owners)) as { id: string; label: string; outcome: string }[];
+    }
+    claimNotification(id: string, owners: readonly string[]) {
+        return this.transaction(() => Boolean(this.db.prepare(`UPDATE shared_subagent_notifications_v1 SET claimed=1
+            WHERE id=? AND claimed=0 AND owner IN (SELECT value FROM json_each(?))`).run(id, JSON.stringify(owners)).changes));
+    }
+    receiptNotification(id: string, owners: readonly string[], entry: string) {
+        this.transaction(() => this.db.prepare(`UPDATE shared_subagent_notifications_v1 SET entry=?
+            WHERE id=? AND claimed=1 AND entry IS NULL AND owner IN (SELECT value FROM json_each(?))`).run(entry, id, JSON.stringify(owners)));
     }
     stop(id: string, owner: string) {
         return this.transaction(() => {

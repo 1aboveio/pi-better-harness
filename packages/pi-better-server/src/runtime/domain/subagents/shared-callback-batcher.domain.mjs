@@ -499,10 +499,37 @@ export function createCallbackBatcher(host, options = {}) {
                 schedule(deferred ? retryMs : windowMs);
             return !deferred;
         }
-        const packed = packCallbackBatch(deliverable.map(([, item]) => item.event), { maxBytes });
+        let packed = packCallbackBatch(deliverable.map(([, item]) => item.event), { maxBytes });
         const representedSet = new Set(packed.represented);
-        const representedItems = deliverable.filter(([, item]) => representedSet.has(item.event));
+        const representedItems = deliverable.filter(([key, item]) => {
+            if (!representedSet.has(item.event))
+                return false;
+            if (!item.event.claimDelivery)
+                return true;
+            try {
+                if (item.event.claimDelivery())
+                    return true;
+            }
+            catch {
+                pending.set(key, item);
+                deferred = true;
+            }
+            inFlight.delete(key);
+            return false;
+        });
         const overflowItems = deliverable.filter(([, item]) => !representedSet.has(item.event));
+        if (representedItems.length !== representedSet.size) {
+            packed = packCallbackBatch(representedItems.map(([, item]) => item.event), { maxBytes });
+        }
+        if (!representedItems.length) {
+            for (const [key, item] of overflowItems) {
+                pending.set(key, item);
+                inFlight.delete(key);
+            }
+            if (pending.size)
+                schedule(retryMs);
+            return false;
+        }
         const receiptDetails = { completionEventIds: representedItems.map(([, item]) => item.event.receiptId).filter((id) => Boolean(id)) };
         try {
             // Pi may defer the requested run while settled handlers finish, leaving
@@ -523,7 +550,7 @@ export function createCallbackBatcher(host, options = {}) {
             awaitingRun = false;
             for (const [key] of deliverable)
                 inFlight.delete(key);
-            const retryItems = [...deliverable, ...pending.entries()]
+            const retryItems = [...representedItems, ...overflowItems, ...pending.entries()]
                 .sort((a, b) => a[1].sequence - b[1].sequence);
             pending.clear();
             for (const [key, item] of retryItems) {

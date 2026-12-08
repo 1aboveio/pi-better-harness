@@ -102,6 +102,7 @@ export type LoadedRun =
     | { kind: "unreadable"; detail: string };
 
 export type SubagentToolSession = {
+    listRuns?: () => RunMeta[];
     observeAssignment?: (id: string) => Promise<{ assignment: ReturnType<typeof assignmentFor> | undefined; snapshot: unknown }>;
     observeList?: (scope: object) => Promise<any>;
     inspectOutcome?: (meta: RunMeta, params: Record<string, unknown>, ctx?: unknown) => unknown;

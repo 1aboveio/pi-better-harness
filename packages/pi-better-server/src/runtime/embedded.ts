@@ -51,9 +51,16 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
   currentSupervisorReview?: CurrentSupervisorReview;
   generationLease?: number;
   sharedSubagents?: boolean;
+  ordinarySubagents?: boolean;
 } = {}) {
   // Capture the foreground SDK before startup or a later launch crosses an await.
-  const sharedSubagentSdkMain = options.sharedSubagents ? resolveSharedSdkMain() : undefined;
+  let sharedSubagentSdkMain: string | undefined;
+  let sharedSubagentRefusal: string | undefined;
+  try { if (options.sharedSubagents) sharedSubagentSdkMain = resolveSharedSdkMain(); }
+  catch (error) {
+    if (!options.ordinarySubagents) throw error;
+    sharedSubagentRefusal = String(error);
+  }
   const agentDir = realpathSync(getAgentDir());
   if (agentDirectory !== agentDir || lstatSync(getAgentDir()).isSymbolicLink()) throw new Error("Shared Embedded Background requires the actual Pi agent directory");
   const instance = randomUUID();
@@ -71,12 +78,14 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
     }
     try { shared.activate(); }
     catch (error) { lease.release(); throw error; }
-    return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease, sharedSubagentSdkMain);
+    return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease,
+      sharedSubagentSdkMain, options.ordinarySubagents, sharedSubagentRefusal);
   }
 }
 
 function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground,
-  lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview, generationLease?: number, sharedSubagentSdkMain?: string) {
+  lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview, generationLease?: number,
+  sharedSubagentSdkMain?: string, ordinarySubagents = false, sharedSubagentRefusal?: string) {
   const ports: Map<string, unknown> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
   if (ports.has(root)) {
     lease.release();
@@ -85,7 +94,13 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   let work: WorkQueryExecutor;
   let subagents: ReturnType<typeof openSharedSubagentLaunch> | undefined;
   try {
-    if (shared && sharedSubagentSdkMain) subagents = openSharedSubagentLaunch(shared, lease.store, generationLease, sharedSubagentSdkMain);
+    if (shared && sharedSubagentSdkMain) {
+      try { subagents = openSharedSubagentLaunch(shared, lease.store, generationLease, sharedSubagentSdkMain, ordinarySubagents); }
+      catch (error) {
+        if (!ordinarySubagents) throw error;
+        sharedSubagentRefusal = String(error);
+      }
+    }
     work = new WorkQueryExecutor(root, instance, { logWatchdog: log, budgetBuffer: lease.budget.buffer,
       modelOptions: shared && { coordinatorPath: shared.database, processLocalIndexes: true, supervisorDirectory: shared.supervisorDirectory,
         baseDir: join(root, "subagents"), durableDir: join(root, "durable") } });
@@ -114,6 +129,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   ports.set(root, resultPort);
   const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1") : capabilities;
   if (subagents) localCapabilities.push("runtime-shared-subagent-v1");
+  if (subagents && ordinarySubagents) localCapabilities.push("runtime-shared-subagent-tools-v1");
   const clients = new Set<ReturnType<typeof createLocalWorkClient>>();
   const coordination = shared && lease.store.coordinationStatus();
   const connect = (onSupervisorWake?: (event: SupervisorWake) => void) => {
@@ -191,7 +207,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     return client;
   };
   const client = connect();
-  return { client, connect, root, instanceId: instance, pid: process.pid, threadId,
+  return { client, connect, root, instanceId: instance, pid: process.pid, threadId, sharedSubagentRefusal,
+    attachSubagentRecipient: ordinarySubagents ? subagents?.attachRecipient : undefined,
     serverVersion: SERVER_VERSION,
     serverIdentity: shared && generationLease !== undefined
       ? createHash("sha256").update(readFileSync(new URL("../version.ts", import.meta.url))).digest("hex") : undefined,

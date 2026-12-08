@@ -303,7 +303,7 @@ export function subagentListTool(Type, baseSession = {}) {
                 lines.push(`statusCursor=${status}`);
                 return { ...text(lines.join("\n")), details: { snapshot: { ...snapshot, rows: snapshot.rows.slice(0, last ? snapshot.rows.indexOf(last) + 1 : 0) } } };
             }
-            const index = listRunRecords();
+            const index = session.listRuns ? { metas: session.listRuns(), unreadable: [], abandoned: [] } : listRunRecords();
             const metas = index.metas;
             const resolved = resolveActiveOrigin(session);
             // List scope is a folder, not a session: peers in the same folder
