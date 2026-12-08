@@ -37,9 +37,18 @@ export default function (pi: ExtensionAPI) {
         ? pathToFileURL(join(generation.root, "../pi-better-server/src/runtime/embedded.ts")).href
         : "../../src/runtime/embedded.ts");
       phase("embeddedModule");
-      const launchClient = generation
-        ? pathToFileURL(join(generation.root, "node_modules/pi-better-subagents/managed-launch-client.ts")).href
-        : "../../../pi-better-subagents/managed-launch-client.ts";
+      const subagents = generation && join(generation.root, "node_modules/pi-better-subagents");
+      const prebuilt = subagents && join(subagents, "foreground-entry.ts");
+      let loadClient: ReturnType<typeof loadLaunchClient> | undefined;
+      async function loadLaunchClient() {
+        if (prebuilt && existsSync(prebuilt)) {
+          const { submitManagedLaunch } = await import(pathToFileURL(prebuilt).href);
+          if (submitManagedLaunch) return submitManagedLaunch;
+        }
+        const source = subagents ? pathToFileURL(join(subagents, "managed-launch-client.ts")).href
+          : "../../../pi-better-subagents/managed-launch-client.ts";
+        return (await import(source)).submitManagedLaunch;
+      }
       host = await startSharedEmbeddedBackground(getAgentDir(), { sharedSubagents: true, generationLease: generation?.leaseFd });
       const hello = await host!.client.ready;
       phase("hello");
@@ -64,6 +73,7 @@ export default function (pi: ExtensionAPI) {
       for (let sequence = 1; ; sequence++) {
         const command = file(`request-${sequence}`);
         while (!existsSync(command)) await delay(10);
+        if (sequence === 1) phase("firstRequest");
         const request = JSON.parse(readFileSync(command, "utf8"));
         if (request.tool === "quit") break;
         let result;
@@ -79,10 +89,12 @@ export default function (pi: ExtensionAPI) {
             const { rows } = await host!.client.get({ ...backgroundScope, id: request.params.id, detail: true });
             result = rows.find(row => row.meta.id === request.params.id)?.meta ?? null;
           } else {
-            const { submitManagedLaunch } = await import(launchClient);
+            const submitManagedLaunch = await (loadClient ??= loadLaunchClient());
+            if (sequence === 1) phase("firstLaunchClient");
             result = await submitManagedLaunch(pi, ctx, request.key, request.tool, request.params, undefined, undefined, host!);
           }
         } catch (error) { result = { error: String(error) }; }
+        if (sequence === 1) phase("firstReply");
         publish(`reply-${sequence}`, JSON.stringify(result));
       }
     } catch (error) { publish("failure", String((error as Error).stack)); }
