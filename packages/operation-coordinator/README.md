@@ -70,9 +70,10 @@ file have their own contracts. The observation file grants read-only access.
   foreign-owned records require a compatible runtime or verified ownership
   evidence before retrying managed execution. Foreground Pi and the existing
   Direct startup policy remain independent of this refusal.
-  A prior daemon already recovering historical records must finish or stop
-  before Managed admission can proceed. Deferral preserves the existing
-  journal and cannot revoke work an older daemon already read.
+  While a prior daemon may still own historical recovery, the new candidate
+  defers Managed admission and leaves the existing launch journal and task
+  files untouched. The legacy daemon can still read and modify historical
+  records under its existing authority, including attempts it has yet to read.
 - `openStore({ path, coordination: { requires } })` admits protocols 1 and 2,
   operation record version 1, and the `operation-revisions-v1` capability.
   `store.coordinationStatus()` reports the selected protocol and on-disk versions.

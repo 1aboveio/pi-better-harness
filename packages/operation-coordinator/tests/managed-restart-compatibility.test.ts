@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
@@ -133,8 +133,18 @@ test("pinned production daemon refuses unsafe restart before changing authority 
         } finally { db.close(); }
 
         if (scenario.startsWith("epoch-first")) {
-            const child = spawn(process.execPath, [...args(prior), "pause-after-epoch"], { cwd: root, env, stdio: "pipe" });
+            const fifo = join(root, "release-recovery");
+            execFileSync("mkfifo", ["-m", "600", fifo], { timeout: 3000 });
+            // Bootstrap the FIFO without blocking the parent, then give the
+            // child a separate open file description in blocking mode.
+            const bootstrap = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+            const release = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+            closeSync(bootstrap);
+            const gate = openSync(fifo, constants.O_RDONLY);
+            const child = spawn(process.execPath, [...args(prior), "pause-after-epoch"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe", gate] });
+            closeSync(gate);
             const exit = once(child, "exit");
+            assert.ok(child.stdout && child.stderr);
             const lines = createInterface({ input: child.stdout });
             let stderr = "";
             child.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-4096); });
@@ -142,9 +152,20 @@ test("pinned production daemon refuses unsafe restart before changing authority 
                 const [line] = await once(lines, "line", { signal: AbortSignal.timeout(10_000) });
                 const paused = observed.paused = JSON.parse(line);
                 assert.equal(paused.paused, true);
+                assert.equal(paused.pid, child.pid);
+                assert.match(paused.stack.join("\n"), /SubagentLaunchJournal\.epoch/);
                 assert.equal(paused.owner.epoch, 2);
                 assert.notEqual(paused.owner.instance, original.instanceId);
+                const lock = join(transport, "daemon-owner");
+                const ownerFile = `owner-${paused.owner.instance}.json`;
+                assert.deepEqual(readdirSync(lock), [ownerFile]);
+                const ownerBytes = readFileSync(join(lock, ownerFile), "utf8");
+                const owner = observed.transportOwner = JSON.parse(ownerBytes);
+                assert.equal(owner.pid, child.pid);
+                assert.equal(owner.token, paused.owner.instance);
                 const before = observed.before = snapshot(path, agent, temp);
+                assert.equal(before.database.subagent_launch_intents[0].state, "accepted");
+                assert.ok(!before.files.registry.some(([name]) => name.endsWith("meta.json")));
                 const live = openStore({ path });
                 try {
                     assert.equal(live.coordinationStatus().storageSchema, 4);
@@ -152,6 +173,7 @@ test("pinned production daemon refuses unsafe restart before changing authority 
                     assert.throws(() => live.subagentLaunchJournal(paused.owner.instance), /Managed launch admission deferred/);
                 } finally { live.close(); }
                 const deferred = observed.deferred = snapshot(path, agent, temp);
+                assert.equal(readFileSync(join(lock, ownerFile), "utf8"), ownerBytes);
                 assert.deepEqual(deferred.files, before.files);
                 assert.deepEqual(deferred.database.subagent_launch_intents, before.database.subagent_launch_intents);
                 assert.deepEqual(deferred.database.subagent_management, before.database.subagent_management);
@@ -173,9 +195,11 @@ test("pinned production daemon refuses unsafe restart before changing authority 
                     assert.equal(after.database.schema_meta.find(row => row.key === "coordination_authority_guards")?.value, "5");
                 } else {
                     const result = once(lines, "line", { signal: AbortSignal.timeout(10_000) });
-                    child.stdin.end("1");
+                    assert.equal(writeSync(release, Buffer.from([1])), 1);
                     const [output] = await result;
                     const pinned = observed.pinnedRestart = verify(prior, JSON.parse(output));
+                    assert.equal(pinned.pid, paused.pid);
+                    assert.equal(pinned.instanceId, paused.owner.instance);
                     assert.match(pinned.refusal, /launch-authority-refused/);
                     assert.equal(pinned.subagentManagement.runtimeEpoch, 2);
                     assert.deepEqual(await exit, [0, null], stderr);
@@ -185,10 +209,16 @@ test("pinned production daemon refuses unsafe restart before changing authority 
                     assert.equal(intent.state, "returned");
                     assert.deepEqual(JSON.parse(String(intent.attempts)), attempts);
                     if (scenario === "epoch-first-compatible") {
+                        const [publication] = pinned.metadataWrites;
+                        assert.equal(pinned.metadataWrites.length, 1);
+                        assert.equal(publication.pid, child.pid);
+                        assert.equal(publication.path, join(registry, "runs", id, "meta.json"));
+                        assert.match(publication.stack.join("\n"), /new ManagedSubagentHost/);
                         assert.deepEqual(JSON.parse(String(intent.result)).details.runs, [{ runId: id, sessionId: frozen(id).sessionId, status: "lost" }]);
                         const meta = JSON.parse(readFileSync(join(registry, "runs", id, "meta.json"), "utf8"));
                         assert.equal(meta.pid, 0);
                         assert.equal(meta.management.instance, pinned.instanceId);
+                        assert.equal(meta.management.epoch, paused.owner.epoch);
                         assert.ok(meta.endedAt);
                     } else {
                         assert.deepEqual(after.files, before.files);
@@ -196,6 +226,7 @@ test("pinned production daemon refuses unsafe restart before changing authority 
                 }
             } finally {
                 if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+                closeSync(release);
                 await exit;
                 lines.close();
             }

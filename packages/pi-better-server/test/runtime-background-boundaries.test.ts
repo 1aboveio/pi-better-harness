@@ -1,7 +1,7 @@
 import test from "node:test";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { EventEmitter } from "node:events";
 import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -302,6 +302,55 @@ test("Background indexed pages merge legacy rows and fence cursors and off-page 
   } finally {
     client.close(); await executor.close(); writer.close();
     for (const id of ids) rmSync(taskDir(id), { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Background history reads one committed metadata update when sidecar work overlaps publication", async t => {
+  const root = mkdtempSync("/tmp/p754-metadata-race-");
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+  const db = new DatabaseSync(":memory:");
+  const history = new BackgroundHistory(db, root, () => undefined, () => [], () => {});
+  const id = "bg_754_metadata_overlap", directory = taskDir(id);
+  const scope = { cwd: root, sessionId: "parent" };
+  const meta = { id, status: "succeeded", kind: "process", startedAt: 1, endedAt: 2,
+    logPath: join(directory, "output.log"), cwd: root, callbackOrigin: scope };
+  const fs = createRequire(import.meta.url)("node:fs/promises");
+  const stat = fs.stat;
+  try {
+    writeMeta(meta);
+    await t.waitFor(() => {
+      history.read(scope);
+      assert.equal(history.queryStatus, "ready");
+    });
+    assert.equal(history.metrics.metadataReads, 1);
+
+    // Model the observable truncate/write boundary of the legacy writeMeta.
+    // Complete its one update while the refresh is inspecting the sidecar.
+    let published = false;
+    t.mock.method(fs, "stat", async (path: string, ...args: unknown[]) => {
+      if (!published && path === join(directory, "failures.jsonl")) {
+        writeMeta({ ...meta, name: "committed update" });
+        published = true;
+      }
+      return stat(path, ...args);
+    });
+    syncBuiltinESMExports();
+    writeFileSync(join(directory, "meta.json"), "");
+    history.invalidate();
+    await t.waitFor(() => {
+      const page = history.read(scope);
+      assert.equal(history.queryStatus, "ready");
+      assert.equal(page.records[0]?.meta.name, "committed update");
+    });
+    assert.equal(published, true);
+    assert.equal(history.metrics.metadataReads, 2, "one initial read and one read for the committed update");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await history.close();
+    db.close();
+    rmSync(directory, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
   }
 });

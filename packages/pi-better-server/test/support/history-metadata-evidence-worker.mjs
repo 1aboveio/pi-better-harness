@@ -29,8 +29,8 @@ fs.readFileSync = function(path, ...args) {
 };
 syncBuiltinESMExports();
 const { WorkReadModel } = await import("../../src/runtime/read-model.ts");
-const descriptor = Object.getOwnPropertyDescriptor(WorkReadModel.prototype, "metrics");
-Object.defineProperty(WorkReadModel.prototype, "metrics", { ...descriptor, get() {
+const descriptor = Object.getOwnPropertyDescriptor(WorkReadModel.prototype, "indexCounters");
+Object.defineProperty(WorkReadModel.prototype, "indexCounters", { ...descriptor, get() {
   return { ...descriptor.get.call(this), historyMetadataEvidence: { ...evidence, reads: [...evidence.reads] } };
 } });
 await import("../../src/runtime/query-worker.mjs");

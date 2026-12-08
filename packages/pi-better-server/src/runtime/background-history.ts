@@ -334,10 +334,12 @@ export class BackgroundHistory {
       if (!/^[A-Za-z0-9_-]+$/.test(id)) continue;
       const key = `l:${id}`, path = join(tasksDir(), id);
       this.metrics.inputStats += 3;
-      const signature = await identity(join(path, "meta.json"));
       const failure = digest([await identity(join(path, "failures.jsonl")), await identity(join(path, "failures.jsonl.observed"))]);
       while (ownerBusy()) await delay(10);
       if (this.closed) return;
+      // Keep the metadata signature and read in the same turn. A legacy writer
+      // can finish replacing the bytes while the sidecar stats are in flight.
+      const signature = currentIdentity(join(path, "meta.json"));
       if (previous.get(key)?.signature === signature) { seen.add(key); updateFailure(key, failure); }
       else {
         this.metrics.metadataReads++;
