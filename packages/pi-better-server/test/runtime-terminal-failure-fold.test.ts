@@ -38,7 +38,7 @@ test("manager folds a changed old terminal log without a foreground and reconnec
   });
   const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true, extensionFactories: [extension, provider] });
   let session: any;
-  let releasingWitness: unknown, owedWitness: unknown;
+  let releasingWitness: unknown;
   try {
     await loader.reload();
     let manager = SessionManager.create(cwd, agentDir + "/sessions");
@@ -51,7 +51,9 @@ test("manager folds a changed old terminal log without a foreground and reconnec
     manager.appendCustomEntry("saved-recipient", {});
     manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Saved recipient" }], api: "openai-completions", provider: "failure-fixture", model: "model", stopReason: "stop", timestamp: Date.now(), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
     const id = "sa_managed_old_failure";
-    mkdirSync(runDir(id), { recursive: true }); writeFileSync(logPathFor(id), "{}\n");
+    const cleanLog = "{}\n";
+    const incidentId = `malformed:${Buffer.byteLength(cleanLog)}`;
+    mkdirSync(runDir(id), { recursive: true }); writeFileSync(logPathFor(id), cleanLog);
     writeMeta({ id, sessionId: id, status: "lost", pid: 0, spawnPid: process.pid, cwd,
       startedAt: Date.now() - 120000, endedAt: Date.now() - 60000, lostAt: Date.now() - 60000,
       lostCallbackSentAt: Date.now() - 60000, callback: true, promptPreview: "fixture", logPath: logPathFor(id),
@@ -76,23 +78,20 @@ test("manager folds a changed old terminal log without a foreground and reconnec
       const state = readRunFailures(id), at = Date.now();
       const pending = pendingFailureAttention(state, at, { terminal: true });
       if (pending) releasingWitness = { at, pending, state };
-      return Boolean(pending);
+      // The journal's presence marker can precede its first append.
+      return pending?.incidents.includes(incidentId) === true;
     }, "manager did not durably fold the changed raw log");
     assert.equal(turns, 0, "no recipient is live to produce the failure ledger");
     assert.equal(existsSync(failurePath(foreign)), false, "foreign-root records do not authorize canonical writes");
-    const owedState = readRunFailures(id), owedAt = Date.now();
-    const owed = pendingFailureAttention(owedState, owedAt, { terminal: true });
-    owedWitness = { at: owedAt, pending: owed ?? null, state: owedState };
-    assert.ok(owed.incidents.length);
     manager = SessionManager.open(file); await loader.reload(); await open();
     await until(() => turns === 1, "reconnected original recipient did not receive new failure attention");
     await session.waitForIdle();
-    await until(() => !pendingFailureAttention(readRunFailures(id), Date.now(), { terminal: true }), "native handoff did not record the exact failure receipt");
+    await until(() => Object.hasOwn(readRunFailures(id).delivered, incidentId), "native handoff did not record the exact failure receipt");
     assert.equal(turns, 1, "handled old health callback is not delivered again");
   } catch (error) {
     const { workObservation } = await import(domain + "work-observation.ts");
     console.error("failure-fold diagnostics", turns, workObservation(), readRunFailures("sa_managed_old_failure"), daemon.diagnostics());
-    console.error("failure-fold wait witness", JSON.stringify({ releasingWitness, owedWitness }).slice(0, 8192));
+    console.error("failure-fold wait witness", JSON.stringify({ releasingWitness }).slice(0, 8192));
     throw error;
   } finally {
     if (session) { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); session.dispose(); }

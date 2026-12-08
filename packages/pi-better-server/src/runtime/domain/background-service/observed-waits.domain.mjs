@@ -1217,14 +1217,7 @@ export class ObservedWaitHost {
         return proof.credential;
     }
     async stopThroughRuntime(ctx, taskId, requestId) {
-        const root = realpathSync(dirname(this.storePath));
-        const registrationPath = join(root, "server-registration-v1.json");
-        const registration = JSON.parse(readFileSync(registrationPath, "utf8"));
-        if (registration.agentDir !== root || registration.version !== 1)
-            throw new Error("not_accepted: invalid canonical runtime registration");
-        const module = "./shared-work-client.mjs";
-        const { WorkClient } = await import(module);
-        const client = new WorkClient(socketPathFor(registration.serverDir), root, ["runtime-cancellation-v1"]);
+        const client = this.options.openCancellationClient?.() ?? await this.connectCancellation();
         let submitted = false;
         try {
             await client.ready;
@@ -1257,6 +1250,16 @@ export class ObservedWaitHost {
         finally {
             client.close();
         }
+    }
+    async connectCancellation() {
+        const root = realpathSync(dirname(this.storePath));
+        const registrationPath = join(root, "server-registration-v1.json");
+        const registration = JSON.parse(readFileSync(registrationPath, "utf8"));
+        if (registration.agentDir !== root || registration.version !== 1)
+            throw new Error("not_accepted: invalid canonical runtime registration");
+        const module = "./shared-work-client.mjs";
+        const { WorkClient } = await import(module);
+        return new WorkClient(socketPathFor(registration.serverDir), root, ["runtime-cancellation-v1"]);
     }
     // ---- read-only projections for list, navigator and Goal -----------------
     /**

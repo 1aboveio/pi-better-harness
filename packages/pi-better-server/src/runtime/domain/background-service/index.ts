@@ -14,14 +14,14 @@ import { createDirectBackgroundFrontend } from "./direct-frontend.js";
 import { foregroundProfile, isHostedRuntime } from "./shared-runtime-profile.ts";
 import { verifyManagedFallbackState } from "./shared-runtime-fallback-state.ts";
 
-export default function backgroundTasksExtension(pi: ExtensionAPI): void {
+export default function backgroundTasksExtension(pi: ExtensionAPI, options?: { observeDirectTask?: Parameters<typeof createDirectBackgroundFrontend>[1] }): void {
   if (typeof pi.registerCommand === "function") harnessMenu(pi);
   const root = getAgentDir();
   const client = new URL("../runtime-client/src/runtime/client.mjs", import.meta.url);
   const profile = isHostedRuntime(pi.events) ? undefined : foregroundProfile(root, "backgroundTasks", {
     client, verifyState: () => verifyManagedFallbackState(root, new URL("./", client)),
   });
-  const direct = createDirectBackgroundFrontend(pi);
+  const direct = createDirectBackgroundFrontend(pi, options?.observeDirectTask);
   const {host: observedWaits, proxy, ui, directSelected, managedSelected} = createManagedBackgroundFrontend(pi, { direct, profile });
   const navigator = createBackgroundTasksNavigator(undefined, ui, direct);
   initializeNavigatorPanels(pi);

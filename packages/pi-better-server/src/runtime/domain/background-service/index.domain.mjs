@@ -14,7 +14,7 @@ import { readBackgroundReviewInterval, saveBackgroundReviewInterval } from "./re
 import { createDirectBackgroundFrontend } from "./direct-frontend.domain.mjs";
 import { foregroundProfile, isHostedRuntime } from "./shared-runtime-profile.domain.mjs";
 import { verifyManagedFallbackState } from "./shared-runtime-fallback-state.domain.mjs";
-export default function backgroundTasksExtension(pi) {
+export default function backgroundTasksExtension(pi, options) {
     if (typeof pi.registerCommand === "function")
         harnessMenu(pi);
     const root = getAgentDir();
@@ -22,7 +22,7 @@ export default function backgroundTasksExtension(pi) {
     const profile = isHostedRuntime(pi.events) ? undefined : foregroundProfile(root, "backgroundTasks", {
         client, verifyState: () => verifyManagedFallbackState(root, new URL("./", client)),
     });
-    const direct = createDirectBackgroundFrontend(pi);
+    const direct = createDirectBackgroundFrontend(pi, options?.observeDirectTask);
     const { host: observedWaits, proxy, ui, directSelected, managedSelected } = createManagedBackgroundFrontend(pi, { direct, profile });
     const navigator = createBackgroundTasksNavigator(undefined, ui, direct);
     initializeNavigatorPanels(pi);

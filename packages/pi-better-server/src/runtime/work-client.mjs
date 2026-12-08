@@ -278,6 +278,9 @@ export async function connectWorkClient(socketPath, agentDir, capabilities = [],
         await delay(Math.min(backoff, remaining()), undefined, { signal: options.signal });
         backoff = Math.min(1000, backoff * 2);
     }
+    // A delayed retry can skip the connection catch after recovery has settled.
+    options.signal?.throwIfAborted();
+    if (recoveryError) throw recoveryError;
     throw new Error("runtime-unavailable: reconnect deadline exceeded; task state is unknown, retry after recovery", { cause: lastError });
     } finally {
         const remainingDemand = connectionDemands.get(key) - 1;

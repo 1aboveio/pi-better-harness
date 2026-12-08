@@ -31,10 +31,13 @@ function loadPersistedPolicyReader() {
   return import(module.href);
 }
 
-export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
+export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (task: {
+  id: string; sessionId: string; workspace: string; status: string; exitCode?: number | null;
+}) => void) {
   let directory: string | undefined;
   let sessionId: string | undefined;
   let workspace: string | undefined;
+  let observationWorkspace: string | undefined;
   let liveContext: ExtensionContext | undefined;
   let closed = false;
   let closing: Promise<void> | undefined;
@@ -43,7 +46,12 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
   const decisions = new Map<string, { runtimeMode: ResolvedRuntimeMode; fallback?: RuntimeFailure }>();
   const authorize = new AsyncLocalStorage<(() => void) | undefined>();
   const offMeta = onMetaChanged(meta => {
-    if (meta && directory && directRegistry.getStore() === directory) records.set(meta.id, meta);
+    if (!meta || !directory || directRegistry.getStore() !== directory) return;
+    records.set(meta.id, meta);
+    if (observeTask && workspace && sessionId && !meta.ssh && !meta.remote) {
+      try { observeTask({ id: meta.id, workspace: observationWorkspace ??= realpathSync(workspace), sessionId, status: meta.status, exitCode: meta.lastExitCode }); }
+      catch (error) { console.error(`Runtime task observation unavailable for ${meta.id}: ${String(error)}`); }
+    }
   });
   const runtime = createBackgroundTaskRuntime(undefined, (origin, event) => {
     getCallbackBatcher(pi).enqueue({ ...event, getSuppressionReason: () => {
@@ -149,8 +157,7 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
       return closing ??= (async () => {
         closed = true;
         runtime.suspendScheduledWork();
-        offMeta();
-        if (!directory) return;
+        if (!directory) { offMeta(); return; }
         const storage = directory;
         const active: BackgroundTaskMeta[] = [];
         const errors: string[] = [];
@@ -187,7 +194,13 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI) {
             try { rmSync(storage, { recursive: true, force: true }); }
             catch (error) { console.error(`Direct Background could not remove ${storage}: ${String(error)}`); }
           }
-        } finally { clearTimeout(timer); records.clear(); decisions.clear(); }
+        } finally {
+          // The stop path publishes terminal metadata while shutdown is draining.
+          offMeta();
+          clearTimeout(timer);
+          records.clear();
+          decisions.clear();
+        }
       })();
     },
   };

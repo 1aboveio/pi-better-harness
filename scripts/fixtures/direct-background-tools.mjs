@@ -41,7 +41,7 @@ const text = result => result.content.map(part => part.text).join("\n");
 async function eventually(check, describe = () => "Timed out waiting for Direct task evidence") {
   const deadline = Date.now() + 12_000;
   while (!await check()) {
-    if (Date.now() >= deadline) assert.fail(describe());
+    if (Date.now() >= deadline) assert.fail(await describe());
     await delay(50);
   }
 }
@@ -127,13 +127,34 @@ try {
     return { id: task.details.id, pids, launches };
   };
   const timed = await longRunning("timeout", 3);
+  let lastTimedStatus;
+  const describeTimeout = async (checkpoint) => {
+    const evidence = { taskId: timed.id, lastStatus: lastTimedStatus?.slice(0, 1024) };
+    let launcherPid;
+    try {
+      const result = await call("bg_task_status", { id: timed.id, verbose: true });
+      const meta = JSON.parse(result.content[0].text);
+      launcherPid = meta.pid;
+      evidence.task = { status: meta.status, startedAt: meta.startedAt, deadlineAt: meta.deadlineAt,
+        endedAt: meta.endedAt, stopError: meta.stopError, ownedProcessCleanup: meta.ownedProcessCleanup,
+        exitCode: meta.lastExitCode, signal: meta.lastSignal };
+    } catch (error) { evidence.statusReadError = String(error).slice(0, 512); }
+    const [commandPid, descendantPid] = timed.pids;
+    evidence.processes = Object.entries({ launcher: launcherPid, command: commandPid, descendant: descendantPid })
+      .filter(([, pid]) => Number.isSafeInteger(pid) && pid > 0)
+      .map(([role, pid]) => {
+        try { return { role, pid, present: probe(pid) }; }
+        catch (error) { return { role, pid, probeError: error.code ?? String(error).slice(0, 200) }; }
+      });
+    return `Timed out waiting for Direct timeout task ${checkpoint}: ${JSON.stringify(evidence)}`;
+  };
   await eventually(async () => {
-    const status = text(await call("bg_task_status", { id: timed.id }));
-    if (!status.includes("timed_out")) return false;
-    if (process.platform !== "win32") assert.match(status, /Whole-tree cleanup is unproven/);
+    lastTimedStatus = text(await call("bg_task_status", { id: timed.id }));
+    if (!lastTimedStatus.includes("timed_out")) return false;
+    if (process.platform !== "win32") assert.match(lastTimedStatus, /Whole-tree cleanup is unproven/);
     return true;
-  });
-  await eventually(() => timed.pids.every(pid => !probe(pid)));
+  }, () => describeTimeout("status timed_out"));
+  await eventually(() => timed.pids.every(pid => !probe(pid)), () => describeTimeout("command and descendant to exit"));
   const stopped = await longRunning("stop", 20);
   mode("managed");
   const stopReceipt = text(await call("bg_task_stop", { id: stopped.id }));
