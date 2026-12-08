@@ -192,6 +192,8 @@ export function withHarnessCommands(install) {
         let host;
         const api = Object.create(pi);
         api.registerCommand = (name, command) => {
+            if (name === "harness-web")
+                return pi.registerCommand(name, command);
             host ??= harnessMenu(pi);
             if (host.commands.has(name))
                 return;
