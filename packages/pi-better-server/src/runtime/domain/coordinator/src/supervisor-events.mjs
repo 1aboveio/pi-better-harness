@@ -13,6 +13,15 @@ function event(row) {
         missedId: row.missed_id,
     };
 }
+function approvedReadPath(draft, approved, proposed) {
+    if (draft === approved)
+        return proposed;
+    // An edit can be verified only when it specifies one unambiguous local Markdown read.
+    const action = /^read[ \t]+(`?)([a-z0-9][\w./-]{0,156}\.md)\1(?:[ \t]+only)?\.?$/i.exec(approved.trim());
+    const path = action?.[2];
+    if (path && path.split("/").every(part => part && part !== "." && part !== ".."))
+        return path;
+}
 export class SupervisorEvents {
     ctx;
     alive;
@@ -88,15 +97,30 @@ export class SupervisorEvents {
             return this.get(row, row.id);
         });
     }
-    recordProgress(row, deliveryId, receiptEntryId, progress) {
+    progressDelivery(row, deliveryId, receiptEntryId) {
+        if (row?.trigger !== "blocker-handoff" || !row.reviewId || !row.verificationPath)
+            return;
+        const review = new SupervisorReviews(this.ctx, this.alive).getById(row.reviewId);
+        if (!review)
+            return;
+        const delivery = review.delivery;
+        if (!delivery?.receipt || delivery.deliveryId !== deliveryId || delivery.receipt.entryId !== receiptEntryId)
+            return;
+        const path = approvedReadPath(review.originalText, delivery.approvedText, row.verificationPath);
+        if (path)
+            return { path, deliveredAt: delivery.receipt.deliveredAt };
+    }
+    progressTarget(row, deliveryId, receiptEntryId) {
+        return this.progressDelivery(row, deliveryId, receiptEntryId)?.path;
+    }
+    recordProgress(row, deliveryId, receiptEntryId, path, progress) {
         this.alive();
         return this.ctx.transaction(() => {
             const current = this.get(row, row.id);
-            if (current?.trigger !== "blocker-handoff" || !current.reviewId || current.progress)
+            if (!current || current.progress)
                 return current;
-            const delivery = new SupervisorReviews(this.ctx, this.alive).getById(current.reviewId)?.delivery;
-            if (!delivery?.receipt || delivery.deliveryId !== deliveryId || delivery.receipt.entryId !== receiptEntryId ||
-                progress.entryId === receiptEntryId || progress.at < delivery.receipt.deliveredAt)
+            const approved = this.progressDelivery(current, deliveryId, receiptEntryId);
+            if (!approved || approved.path !== path || progress.entryId === receiptEntryId || progress.at < approved.deliveredAt)
                 return current;
             run(this.ctx, `UPDATE supervisor_events SET observation_json = json_set(observation_json, '$.progress', json(?)) WHERE seq = ?`, JSON.stringify(progress), row.sequence);
             return this.get(row, row.id);

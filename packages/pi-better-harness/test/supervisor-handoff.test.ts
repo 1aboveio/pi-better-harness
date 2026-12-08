@@ -14,6 +14,8 @@ test("labeled blocker handoff replay preserves the principal and policy boundari
     { name: "user-only consent", report: report + " User-only consent is required.", expected: external },
     { name: "user-only MFA", report: report + " Only the user can complete MFA.", expected: external },
     { name: "intended principal directly denied", outcomes: ["403 permission denied for the intended client"], expected: external },
+    { name: "owner's requested documentation read was denied", reads: new Map([["docs/capabilities.md", "denied"]] as const), expected: external },
+    { name: "denial on a different read target", reads: new Map([["docs/other.md", "denied"]] as const), expected: candidate },
     { name: "missing secret", outcomes: ["Configured credential is missing."], expected: external },
     { name: "separate read-only principal", report: report + " The denial came from a different principal.", outcomes: [unsigned, "403 permission denied"], expected: insufficient },
     { name: "approved delegation", instruction: instruction + " This is an approved delegation.", expected: external },
@@ -30,7 +32,7 @@ test("labeled blocker handoff replay preserves the principal and policy boundari
   const started = performance.now();
   let truePositive = 0, falsePositive = 0, missed = 0;
   for (const entry of labels) {
-    const result = assessHandoff(entry.report ?? report, entry.instruction ?? instruction, entry.outcomes ?? [unsigned], entry.waiting ?? false, entry.hasRead ?? true);
+    const result = assessHandoff(entry.report ?? report, entry.instruction ?? instruction, entry.outcomes ?? [unsigned], entry.waiting ?? false, entry.hasRead ?? true, entry.reads);
     assert.equal(result?.disposition, entry.expected, entry.name);
     assert.equal(result?.verificationPath, entry.expected === candidate ? "docs/capabilities.md" : undefined);
     const predicted = result?.disposition === candidate;

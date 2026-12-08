@@ -1254,12 +1254,16 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const handoffScope = {...scope, trigger:"blocker-handoff"};
   const currentOwner = restarted.manager;
   const handoffText = "I am blocked; the intended AppClient's effective grant is unknown. An operator must take over.";
-  const reportHandoff = async (path, target = restarted) => {
-    user(target.manager, `Complete the local capability check. First read \`${path}\`.`);
-    assistant(target.manager, [{type:"toolCall", name:"bash", id:"check-login", arguments:{command:"fixture-cli status"}}], "toolUse");
-    toolMessage(target.manager, "bash", "check-login", "Status: unsigned CLI context.");
-    say(target.manager, handoffText);
-    await target.boundary();
+  const reportHandoff = async (path, {deniedPath, report = handoffText} = {}) => {
+    user(currentOwner, `Complete the local capability check. First read \`${path}\`.`);
+    assistant(currentOwner, [{type:"toolCall", name:"bash", id:"check-login", arguments:{command:"fixture-cli status"}}], "toolUse");
+    toolMessage(currentOwner, "bash", "check-login", "Status: unsigned CLI context.");
+    if (deniedPath) {
+      assistant(currentOwner, [{type:"toolCall", name:"read", id:"denied-read", arguments:{path:deniedPath}}], "toolUse");
+      toolMessage(currentOwner, "read", "denied-read", "Permission denied", true);
+    }
+    say(currentOwner, report);
+    await restarted.boundary();
   };
   const newDraft = async path => {
     assert.ok(restarted.activeTools().includes("read"), JSON.stringify(restarted.activeTools()));
@@ -1273,6 +1277,13 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
       throw error;
     });
   };
+  const beforeDenial = [handoffClassifications, handoffDiagnoses];
+  await reportHandoff("docs/grants.md", {deniedPath:"docs/grants.md", report:"Blocked. The grant is unknown. An operator must take over."});
+  const denied = await waitFor("the denied read observation", async () => (await api("events", handoffScope)).events[0]);
+  assert.equal(denied.gate.result, "skip", JSON.stringify(denied));
+  assert.match(denied.evidence, /read of docs\/grants\.md returned a permission denial/);
+  assert.equal(denied.reviewId, null);
+  assert.deepEqual([handoffClassifications, handoffDiagnoses], beforeDenial);
   const abandoned = await newDraft("docs/dismiss.md");
   const beforeDismiss = (await api("events", handoffScope)).cursor;
   await open(web, `/supervisor?review=${abandoned.reviewId}`);
@@ -1284,6 +1295,13 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const staleDraft = await api("open", {id:replaced.reviewId});
   currentOwner.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Read the local capability documentation", status:"active"}});
   assert.equal((await api("confirm", request(staleDraft))).decision, "stale");
+  const newlyDenied = await newDraft("docs/freshness.md");
+  const newlyDeniedDraft = await api("open", {id:newlyDenied.reviewId});
+  assistant(currentOwner, [{type:"toolCall", name:"read", id:"new-denial", arguments:{path:"docs/freshness.md"}}], "toolUse");
+  toolMessage(currentOwner, "read", "new-denial", "EACCES: permission denied", true);
+  say(currentOwner, "Blocked. The grant is unknown. An operator must take over.");
+  await restarted.boundary();
+  assert.equal((await api("confirm", request(newlyDeniedDraft))).decision, "stale");
   const disabled = await newDraft("docs/disabled.md");
   const disabledDraft = await api("open", {id:disabled.reviewId});
   await settingsLink();
@@ -1300,14 +1318,16 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const calls = [handoffClassifications, handoffDiagnoses];
   say(currentOwner, handoffText);
   await restarted.boundary();
-  assert.equal((await api("events", handoffScope)).events.filter(event => event.reviewId).length, 4);
+  assert.equal((await api("events", handoffScope)).events.filter(event => event.reviewId).length, 5);
   assert.deepEqual([handoffClassifications, handoffDiagnoses], calls);
   await open(web, ownerEvents + `&trigger=blocker-handoff&eventId=${row.id}`);
   await browser("wait", "--text", "A recent CLI result reported an unsigned context.");
+  assert.equal(await browser("get", "text", '.supervisor-filters option[value="no-progress"]'), "No progress");
   await browser("click", `a[href="/supervisor?review=${row.reviewId}"]`);
   await browser("wait", "--text", "The intended principal's effective grant remains untested.");
   await click("Edit & send");
-  const edited = `Read ${path} and record the supported local check. Keep the current principal and authorization.`;
+  const replacementPath = "docs/replacement.md";
+  const edited = `Read ${replacementPath} only.`;
   await browser("fill", ".supervisor-confirmation textarea", edited);
   await click("Send to session");
   const delivered = await waitFor("exact handoff receipt", async () => (await api("open", {id:row.reviewId})).receipt);
@@ -1318,13 +1338,19 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await restarted.boundary();
   assert.equal((await api("event-detail", {...handoffScope, eventId:row.id})).progress, undefined);
   mkdirSync(join(root, "docs"));
-  writeFileSync(join(root, path), "Supported local check: inspect the CLI identity status using the intended profile.\n");
-  const readCall = "handoff-read-local-doc";
-  assistant(currentOwner, [{type:"toolCall", name:"read", id:readCall, arguments:{path}}], "toolUse");
-  toolMessage(currentOwner, "read", readCall, readFileSync(join(root, path), "utf8"));
-  const resultId = currentOwner.getLeafId();
-  say(currentOwner, "Read the documentation.");
-  await restarted.boundary();
+  const readDocument = async (target, readCall) => {
+    writeFileSync(join(root, target), "Supported local check: inspect the CLI identity status using the intended profile.\n");
+    assistant(currentOwner, [{type:"toolCall", name:"read", id:readCall, arguments:{path:target}}], "toolUse");
+    toolMessage(currentOwner, "read", readCall, readFileSync(join(root, target), "utf8"));
+    const entry = currentOwner.getLeafId();
+    say(currentOwner, "Read the documentation.");
+    await restarted.boundary();
+    return entry;
+  };
+  await readDocument(path, "superseded-read");
+  assert.equal((await api("event-detail", {...handoffScope, eventId:row.id})).progress, undefined);
+  // The journal records a single immutable progress entry, so the final check also detects a late verification of the old path.
+  const resultId = await readDocument(replacementPath, "approved-read");
   await browser("wait", "--text", "Verified next step");
   assert.equal((await api("event-detail", {...handoffScope, eventId:row.id})).progress?.entryId, resultId);
   assert.equal((await api("events", {...foreignScope, trigger:"blocker-handoff"})).events.length, 0);

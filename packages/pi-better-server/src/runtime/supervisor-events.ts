@@ -75,11 +75,15 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
         return { events: setting(scope.sessionId, "repeated-read") && allowed(scope.sessionId) ? journal.requested(scope, after) : [] };
       }
       const row = journal.get(scope, text(command.eventId, "event ID"));
-      if (command.action === "event-progress") {
+      if (command.action === "event-progress" || command.action === "event-progress-target") {
         if (row?.trigger !== handoffTrigger || !setting(scope.sessionId, row.trigger) || !allowed(scope.sessionId)) return;
+        const deliveryId = text(command.deliveryId, "delivery ID");
+        const receiptEntryId = text(command.receiptEntryId, "receipt entry ID");
+        if (command.action === "event-progress-target") return { outcome: row.outcome, progress: row.progress,
+          path: !row.progress ? journal.progressTarget(row, deliveryId, receiptEntryId) : undefined };
         const at = cursor(command.at);
         if (at === undefined) throw new Error("Invalid progress time.");
-        return journal.recordProgress(row, text(command.deliveryId, "delivery ID"), text(command.receiptEntryId, "receipt entry ID"),
+        return journal.recordProgress(row, deliveryId, receiptEntryId, text(command.path, "progress path"),
           { entryId: text(command.entryId, "progress entry ID"), at });
       }
       if (command.action !== "event-diagnose") throw new Error("Unknown Supervisor event action.");

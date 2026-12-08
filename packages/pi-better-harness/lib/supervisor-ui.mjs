@@ -459,7 +459,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
   const fields = new Map();
   for (const [key, label, choices] of [["workspace", "Workspace"], ["sessionId", "Session"],
     ["trigger", "Trigger", [["", "All triggers"], ["healthy-wait", "Healthy wait"], ["repeated-read", "Repeated read"],
-      ["commit-change", "Commit change"], ["tool-outcome", "Tool outcome"], ["no-progress"], ["blocker-handoff", "Blocker handoff"]]],
+      ["commit-change", "Commit change"], ["tool-outcome", "Tool outcome"], ["no-progress", "No progress"], ["blocker-handoff", "Blocker handoff"]]],
     ["result", "Gate result", [["", "All results"], ["skip", "Skip"], ["review", "Review"], ["suppressed", "Suppressed"], ["failure", "Failure"]]]]) {
     const field = element("label", label), input = element(choices ? "select" : "input");
     if (choices) input.append(...choices.map(([value, text]) => new Option(text, value)));

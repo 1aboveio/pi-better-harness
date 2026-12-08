@@ -503,13 +503,18 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     if (!evidence) return;
     const { eventId, deliveryId, receiptEntryId, reads } = evidence;
     if (lastProgressEntry === receiptEntryId) return;
+    const binding = { eventId, deliveryId, receiptEntryId };
     try {
-      const row = await attachRecipient.eventRequest("event-lookup", { eventId }) as SupervisorEvent | null;
-      if (!row?.verificationPath || scopeEvidence(ctx.sessionManager.getBranch())?.outcomeId !== row.outcome) return;
-      if (row.progress) { lastProgressEntry = receiptEntryId; return; }
-      const progress = reads.get(row.verificationPath);
-      if (!progress || !ctx.sessionManager.getEntry(progress.entryId) || !ctx.isIdle()) return;
-      const saved = await attachRecipient.eventRequest("event-progress", { eventId, deliveryId, receiptEntryId, ...progress }) as SupervisorEvent | null;
+      const target = await attachRecipient.eventRequest("event-progress-target", binding) as
+        { outcome: string; path?: string; progress?: SupervisorEvent["progress"] } | undefined;
+      if (!target || !ctx.isIdle()) return;
+      const branch = ctx.sessionManager.getBranch();
+      if (scopeEvidence(branch)?.outcomeId !== target.outcome) return;
+      if (target.progress) { lastProgressEntry = receiptEntryId; return; }
+      const path = target.path;
+      const progress = path && reads.get(path);
+      if (!progress || !branch.some(entry => entry.id === progress.entryId)) return;
+      const saved = await attachRecipient.eventRequest("event-progress", { ...binding, path, ...progress }) as SupervisorEvent | null;
       if (saved?.progress) lastProgressEntry = receiptEntryId;
     } catch { /* Retain the transcript proof for the next owner boundary. */ }
   }

@@ -149,6 +149,45 @@ test("persists read, independent feedback, dismissal and missed triggers in hist
     assert.deepEqual(restarted.listPendingDeliveries(), []);
 });
 
+test("handoff progress requires the read in the delivered approval", t => {
+    const { h } = setup(t);
+    const store = h.reopen();
+    const events = store.supervisorEvents();
+    const reviews = store.supervisorReviews();
+    const cases = [
+        { edit: undefined, expected: "docs/capability.md" },
+        { edit: "Read docs/replacement.md only.", expected: "docs/replacement.md" },
+        { edit: "Read `docs/replacement.md`.", expected: "docs/replacement.md" },
+        { edit: "Check whether docs/capability.md should be read.", expected: undefined },
+        { edit: "Read docs/capability.md and export the data.", expected: undefined },
+        { edit: "Read docs/../private.md only.", expected: undefined },
+    ];
+    for (const [index, { edit, expected }] of cases.entries()) {
+        const scope = { workspace: owner.workspace, sessionId: `event-owner-${index}` };
+        const row = events.record(scope, { id: `handoff-${index}`, trigger: "blocker-handoff", at: 800, branch: "branch-1",
+            outcome: current.outcomeRevision, outcomeRevision: current.outcomeRevision, settingsRevision: "settings-1",
+            evidenceRevision: current.evidenceRevision, evidence: "The grant is unknown.", timing: "Terminal report",
+            gate: { source: "Rule", result: "review", reason: "Unverified handoff" }, verificationPath: "docs/capability.md" })!;
+        const diagnosed = events.diagnose(row, "Draft ready", { originalText: "Read docs/capability.md to check the grant.", verification: "Read the documentation." });
+        const review = reviews.getById(diagnosed.reviewId!)!;
+        const delivery = reviews.decide(review, { ...confirm, approvedText: edit }).delivery!;
+        const receipt = "recipient-entry";
+        assert.equal(events.progressTarget(diagnosed, delivery.deliveryId, receipt), undefined, "confirmation alone cannot verify progress");
+        assert.equal(reviews.claimDelivery(delivery, current).started, true);
+        const deliveredAt = Date.now();
+        reviews.recordDeliveryReceipt(delivery, { deliveryId: delivery.deliveryId, recipient: review.owner,
+            approvedText: delivery.approvedText, entryId: receipt, deliveredAt });
+        const progress = { entryId: "read-entry", at: deliveredAt + 1 };
+        assert.equal(events.progressTarget(diagnosed, delivery.deliveryId, receipt), expected, edit);
+        const wrongPath = expected === "docs/capability.md" ? "docs/replacement.md" : "docs/capability.md";
+        assert.equal(events.recordProgress(diagnosed, delivery.deliveryId, receipt, wrongPath, progress)?.progress, undefined, edit);
+        if (!expected) continue;
+        assert.equal(events.recordProgress(diagnosed, delivery.deliveryId, "wrong-receipt", expected, progress)?.progress, undefined);
+        assert.equal(events.recordProgress(diagnosed, delivery.deliveryId, receipt, expected, { ...progress, at: deliveredAt - 1 })?.progress, undefined);
+        assert.deepEqual(events.recordProgress(diagnosed, delivery.deliveryId, receipt, expected, progress)?.progress, progress);
+    }
+});
+
 test("coalesces stable evidence and uses an indexed pending list for the exact owner", (t) => {
     const { h, reviews } = setup(t);
     const first = reviews.recordReview(draft).record;
