@@ -121,7 +121,8 @@ export class SupervisorRecipientRuntime {
   observing(scope: RecipientScope) { return this.recipients.get(recipientKey(scope))?.events === true; }
 
   queueObserved(scope: RecipientScope, deliveryId: string) {
-    return this.recipients.get(recipientKey(scope))?.queued === deliveryId;
+    const attachment = this.recipients.get(recipientKey(scope));
+    return attachment?.queued === deliveryId && (!this.sharedWriters || this.scopeWriter(scope) === attachment.writerId);
   }
 
   scopeWriter(scope: RecipientScope) { return withWriterFence(this.agentDir, scope, writerIdentity); }

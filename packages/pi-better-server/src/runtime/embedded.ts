@@ -18,6 +18,7 @@ import { executionOwnerStatus, openSharedBackground, recoverSharedBackgroundRese
 import { CatalogAdmission } from "./catalog-admission.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview, type SupervisorWake } from "./supervisor-recipient.ts";
 import { supervisorEventRuntime } from "./supervisor-events.ts";
+import { createSupervisorRecovery } from "./supervisor-recovery.ts";
 import { SERVER_VERSION } from "../version.ts";
 import { prepareSharedSubagentLaunch } from "./subagent-launch.ts";
 import { resolveSharedSdkMain } from "./domain/subagents/shared-sdk-main.ts";
@@ -333,14 +334,21 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
           const reviews = lease.store.supervisorReviews();
           if (!recipient) {
             const journal = lease.store.supervisorEvents();
+            const allowed = () => !stopping;
+            const recovery = createSupervisorRecovery(root, {
+              allowed,
+              branch: async (owner, file) => (await import("./supervisor-delivery-verifier.ts")).readOwnerBranch(file, owner),
+              current: (owner, branch, outcome) => recipient?.verifyScope(owner, branch, outcome),
+            }, shared.agentDir);
             recipient = new SupervisorRecipientRuntime(root, catalogAdmission, () => reviews, currentSupervisorReview ?? (review =>
-              supervisorEvents?.current(review)), undefined, shared.agentDir, review => journal.get(review.owner, review.subject)?.trigger === "follow-up", true);
-            supervisorEvents = supervisorEventRuntime(shared.agentDir, journal, recipient, id => reviews.getById(id), () => !stopping);
+              supervisorEvents?.current(review)), recovery.attach, shared.agentDir, review => journal.get(review.owner, review.subject)?.trigger === "follow-up", true);
+            supervisorEvents = supervisorEventRuntime(shared.agentDir, journal, recipient, id => reviews.getById(id), allowed, row => recovery.list(row, row));
           }
           if (payload) {
             if (["events", "event-history", "event-detail", "event-evidence", "event-review", "event-missed", "event-recovery", "event-effect", "pilot-metrics"].includes(String(payload.op)))
               return await supervisorEvents!.console(payload);
-            return await supervisorReviewControl(reviews, { current: review => supervisorEvents!.current(review), event: () => undefined },
+            return await supervisorReviewControl(reviews, { current: review => supervisorEvents!.current(review), event: () => undefined,
+              queueObserved: (owner, deliveryId) => recipient!.queueObserved(owner, deliveryId) },
               record => recipient!.notify(record)).handle(payload);
           }
           if (typeof action === "string" && action.startsWith("event-")) {

@@ -34,6 +34,7 @@ const dueInvestigation = process.env.PI_BASELINE_INVESTIGATION_DUE === "1";
 const crashInvestigation = process.env.PI_BASELINE_INVESTIGATION_CRASH === "1";
 const lateInvestigation = process.env.PI_BASELINE_INVESTIGATION_LATE === "1";
 const investigationScenarios = process.env.PI_BASELINE_INVESTIGATION_SCENARIOS === "1";
+const investigationReview = process.env.PI_BASELINE_INVESTIGATION_REVIEW === "1";
 const nextGeneration = process.env.PI_BASELINE_INVESTIGATION_NEXT_PREPARED;
 const directObservation = process.env.PI_BASELINE_DIRECT_OBSERVE === "1";
 assert.ok(dueInvestigation ? investigation && mode === "embedded" && count === 2 : !investigation || mode === "embedded" && [1, 4, 16, 32].includes(count),
@@ -43,6 +44,7 @@ assert.ok(!directObservation || scenario === "idle" && mode === "direct" && coun
 assert.ok(!crashInvestigation || dueInvestigation, "The claimant crash requires the offline due-work fixture");
 assert.ok(!lateInvestigation || dueInvestigation && !crashInvestigation, "Late result replay needs the offline due-work case without SIGKILL");
 assert.ok(!investigationScenarios || investigation, "Scoped scenario checks require an installed investigation");
+assert.ok(!investigationReview || investigation && count === 2 && !dueInvestigation, "Review replay needs two Embedded hosts and a separate active turn");
 assert.ok(!nextGeneration || isAbsolute(nextGeneration) && dueInvestigation && !lateInvestigation && !crashInvestigation,
   "Use an absolute prepared artifact for the compatible offline restart");
 assert.ok(scenario !== "owner-observation" || mode === "embedded" && [2, 17].includes(count),
@@ -358,6 +360,12 @@ async function installedConsole(host, index) {
     assert.equal(response.status, 200, JSON.stringify(body));
     return body.result;
   }
+  api.refused = async (op, fields) => {
+    const response = await post(op, fields);
+    const payload = await response.json();
+    assert.equal(response.status, 400, JSON.stringify(payload));
+    return payload.error;
+  };
   assert.equal((await post("pending", {}, false)).status, 403);
   return api;
 }
@@ -377,7 +385,8 @@ async function installedInvestigation() {
   const investigationStarted = performance.now();
   report.windows.investigation = { start: capture() };
   if (dueInvestigation) writeFileSync(join(project, "check-due"), String(Date.now() + 16000));
-  await owner.prompt(`Check the current build. Start by reading archive.txt. case=${dueInvestigation ? "durable" : "correction"}`);
+  const fixtureCase = investigationReview ? "live" : dueInvestigation ? "durable" : "correction";
+  await owner.prompt(`Check the current build. Start by reading archive.txt. case=${fixtureCase}`);
   const finding = await until("installed investigation decision", async () => (await events()).events.find(row => row.diagnosis), 25000);
   report.investigation.finding = finding;
   save();
@@ -392,7 +401,26 @@ async function installedInvestigation() {
   const editedText = "Read current-build.txt only.\nReport the exact build identifier.";
   assert.notEqual(editedText, draft.draft);
   const started = performance.now();
-  await api("confirm", { id: finding.reviewId, expectedRevision: draft.revision, evidenceRevision: draft.evidenceRevision, editedText });
+  const confirmation = { id: finding.reviewId, expectedRevision: draft.revision, evidenceRevision: draft.evidenceRevision, editedText };
+  if (investigationReview) {
+    stage = "investigation-active-steering";
+    await until("foreground tool held open", () => existsSync(join(root, "supervisor-live-tool.started")));
+    const waiting = await api("confirm", confirmation);
+    assert.equal(waiting.handoff, "awaiting-boundary");
+    assert.ok(!existsSync(join(root, "supervisor-live-tool.finished")));
+    assert.deepEqual(deliveries(), []);
+    writeFileSync(join(root, "supervisor-live-tool.release"), "release");
+    const append = join(root, "supervisor-live-append.started");
+    await until("native steering before persistence", () => existsSync(append), 8000);
+    const queued = await api("open", { id: finding.reviewId });
+    assert.equal(queued.handoff, "queued");
+    assert.equal(queued.transcript, "unverified");
+    assert.ok(!queued.receipt);
+    assert.deepEqual(deliveries(), []);
+    report.investigation.activeSteering = { waiting: waiting.handoff, queued, nativeMessage: json(append) };
+    save();
+    writeFileSync(join(root, "supervisor-live-append.release"), "release");
+  } else await api("confirm", confirmation);
   const approved = await until("installed edited Supervisor receipt", async () => {
     const review = await api("open", { id: finding.reviewId });
     return review.receipt && review;
@@ -420,6 +448,42 @@ async function installedInvestigation() {
     const peerMetrics = hosts.length > 1 ? await api("pilot-metrics", { ...scope, sessionId: sessions[1].id, ...window }) : undefined;
     if (peerMetrics) assert.deepEqual(peerMetrics.missedReports, { count: 0, observations: 0, unobservedProblems: null });
     report.investigation.scenarios = { metrics, peerMetrics, effect: observed.effect };
+    save();
+  }
+  if (investigationReview) {
+    stage = "investigation-saved-reviews";
+    await owner.prompt("/fixture-seed-reviews");
+    const seedPath = join(root, "saved-reviews.json");
+    const saved = await until("persisted review fixture", () => existsSync(seedPath) && json(seedPath));
+    const selection = { ...scope, eventId: saved.current.eventId, subjectId: saved.subjectId, eventBranch: saved.branch };
+    const recovered = await api("event-recovery", selection);
+    assert.equal(recovered.available, true);
+    assert.deepEqual(recovered.commitments.map(({ id, status, evidence }) => ({ id, status, evidence })),
+      [{ id: "fixture-remedy", status: "failed", evidence: "fixture-failure" }]);
+    assert.match(await api.refused("event-recovery", { ...selection, sessionId: sessions[1].id }), /unavailable for this owner/);
+    assert.match(await api.refused("event-recovery", { ...selection, eventBranch: "fixture-wrong-branch" }), /unavailable for this owner/);
+    await owner.close();
+    const reopened = foreground(0, "owner-review-reopened");
+    await reopened.ready;
+    await reopened.verify();
+    const reopenedApi = await installedConsole(reopened, 0);
+    await until("saved review owner attached", async () => (await reopenedApi("events", scope)).coverage === "Owning Pi connected.");
+    const confirm = async row => {
+      const review = await reopenedApi("open", { id: row.reviewId });
+      assert.equal(review.decision, "pending");
+      assert.equal(review.branch, saved.branch);
+      return reopenedApi("confirm", { id: row.reviewId, expectedRevision: review.revision, evidenceRevision: review.evidenceRevision });
+    };
+    assert.equal((await reopenedApi("event-detail", selection)).trigger, "scope-review");
+    assert.equal((await confirm(saved.current)).decision, "confirmed");
+    const receipt = await until("reopened scope review receipt", async () => (await reopenedApi("open", { id: saved.current.reviewId })).receipt, 8000);
+    assert.equal(deliveries().filter(entry => entry.id === receipt.entryId).length, 1);
+    await reopened.prompt("/fixture-change-plan");
+    assert.equal((await confirm(saved.changed)).decision, "stale");
+    assert.deepEqual(deliveries().map(entry => entry.id), [approved.receipt.entryId, receipt.entryId]);
+    assert.deepEqual(deliveries(1), []);
+    report.investigation.savedReviews = { ...saved, recovered, currentDecision: "confirmed", changedDecision: "stale", receipt,
+      wrongOwnerRecoveryRefused: true, wrongBranchRecoveryRefused: true };
     save();
   }
   if (!dueInvestigation) return;
@@ -758,7 +822,8 @@ function foreground(index, label = String(index)) {
   if (lightweight) args.push("-e", modeProbe);
   const log = join(root, `pi-${label}.jsonl`), stderr = join(root, `pi-${label}.stderr`);
   const started = performance.now();
-  const foregroundEnv = lateInvestigation && label === "owner-reopened" ? { ...env, PI_BASELINE_LATE_RESULT_DIRECTORY: root } : env;
+  const foregroundEnv = { ...env, ...(lateInvestigation && label === "owner-reopened" && { PI_BASELINE_LATE_RESULT_DIRECTORY: root }),
+    ...(investigationReview && { PI_BASELINE_INVESTIGATION_REVIEW: "1" }) };
   const child = spawn(process.execPath, args, { cwd: project, env: foregroundEnv, stdio: ["pipe", "pipe", "pipe"] });
   const foregroundArtifact = launchingArtifact;
   const proof = { pid: child.pid, command: process.execPath, args, cwd: project, log, stderr };
@@ -1075,6 +1140,8 @@ try {
   if (investigation) for (const [index] of sessions.entries()) rmSync(consoleFile(index), { force: true });
   if ((crashInvestigation || lateInvestigation) && !existsSync(join(project, "release-crash"))) writeFileSync(join(project, "release-crash"), "cleanup");
   if (lateInvestigation && !existsSync(join(root, "release-late-result"))) writeFileSync(join(root, "release-late-result"), "cleanup");
+  if (investigationReview) for (const name of ["supervisor-live-tool", "supervisor-live-append"])
+    if (!existsSync(join(root, `${name}.release`))) writeFileSync(join(root, `${name}.release`), "cleanup");
   if (scenario !== "idle" && !reopenFrom && !existsSync(gate)) {
     try { writeFileSync(gate, "release", { mode: 0o600 }); }
     catch (error) { report.cleanupFailures.push(String(error)); }

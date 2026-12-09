@@ -46,7 +46,7 @@ function observation(value: unknown): SupervisorObservation {
 
 export function supervisorEventRuntime(root: string, journal: SupervisorEvents, recipients: SupervisorRecipientRuntime,
     review: (id: string) => SupervisorReviewRecord | null, allowed: (id: string) => boolean,
-    recovery?: (event: SupervisorEvent) => Promise<unknown>) {
+    recovery: (event: SupervisorEvent) => Promise<unknown>) {
   const setting = (sessionId: string, trigger: string) => reviewRevision(root, eventScenario(trigger), sessionId);
   function linkedReview(row: SupervisorEvent, id: string | null) {
     const linked = id ? review(id) : null;
@@ -194,7 +194,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       }
       if (command.op === "event-evidence" || command.op === "event-recovery") {
         if (!history) throw new Error("Select a subject and branch for this reference.");
-        if (command.op === "event-recovery") return recovery?.(row) ?? { available: false, commitments: [] };
+        if (command.op === "event-recovery") return recovery(row);
         const evidenceId = text(command.evidenceId, "evidence ID");
         const investigation = row.investigation;
         const reference = investigation?.evidence?.find(item => item.id === evidenceId) ?? (evidenceId === "observation" &&

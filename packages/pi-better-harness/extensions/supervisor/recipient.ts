@@ -72,7 +72,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   let eventWake = false;
   let readingEvents = false;
   const run = createCallbackRunBoundary();
-  const treeOperations = embedded ? undefined : trackTreeOperations();
+  const treeOperations = trackTreeOperations();
   let live: Dispatch | undefined;
   let receiptReady = false;
   let untrackedTree = false;
@@ -316,7 +316,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         }
         if (wake.type === "runtime_supervisor_event_verify" && events) {
           let fresh = false;
-          try { fresh = events.verify(active, wake.eventId, wake.branch); } catch { /* The scope is unavailable. */ }
+          try { fresh = events.verify(active, wake.eventId, wake.branch, wake.scenario); } catch { /* The scope is unavailable. */ }
           void connected.request(SUPERVISOR_RECIPIENT_COMMAND, { action: "verify-event", nonce: wake.nonce, fresh }).catch(() => {});
         }
         if (wake.type === "runtime_supervisor_subject_observe" && events) {
@@ -340,7 +340,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         },
         close() { close(); reconnect(active); },
       };
-      connection = { client, agentDir: host.root, writerId: data.writerId };
+      connection = { client, agentDir: host.root, writerId: data.writerId, steeringReservations: data.steeringReservations === true };
       attachWake(connection, grant.authority, data.recipientRevision);
       for (const finish of waiting) finish(connection);
       eventWake = !!host.supervisorAvailable && !!events?.requested;

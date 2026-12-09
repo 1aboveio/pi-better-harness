@@ -50,8 +50,8 @@ export function createSupervisorRecovery(root: string, sources: {
   allowed(id: string): boolean;
   current(owner: Owner, branch: string, outcome: string): Promise<boolean | undefined> | undefined;
   now?: () => number;
-}) {
-  const setting = (owner: Owner) => reviewRevision(root, "commitment-followup", owner.sessionId);
+}, settingsRoot = root) {
+  const setting = (owner: Owner) => reviewRevision(settingsRoot, "commitment-followup", owner.sessionId);
   const now = sources.now ?? Date.now;
   function withRecovery<T>(run: (db: DatabaseSync) => T): T {
     const db = openSupervisorDatabase(root, "recovery");
@@ -68,18 +68,18 @@ export function createSupervisorRecovery(root: string, sources: {
     if (typeof file !== "string" || canonicalSupervisorSessionFile(file) !== file) return;
     const branch = await sources.branch(owner, file);
     if (!branch || !sources.allowed(owner.sessionId)) return;
-    if (!history) return readCommitments(root, owner, branch);
+    if (!history) return readCommitments(settingsRoot, owner, branch);
     const through = branch.findIndex(entry => entry.id === history.branch);
     if (through < 0) return;
     if (!isSupervisorScopeRevision(history.outcomeRevision)) {
-      return readCommitments(root, owner, branch, { primary: history.outcome.split("/")[0]!, through });
+      return readCommitments(settingsRoot, owner, branch, { primary: history.outcome.split("/")[0]!, through });
     }
     // A legacy Outcome ID is usable only if the recorded branch reconstructs this exact event revision.
-    const scopedOwner = supervisorSubjectOwner(root, owner.workspace, owner.sessionId);
+    const scopedOwner = supervisorSubjectOwner(settingsRoot, owner.workspace, owner.sessionId);
     const prefix = through === branch.length - 1 ? branch : branch.slice(0, through + 1);
     const captured = scopedOwner && supervisorSubject(scopedOwner, prefix);
     const priorOutcome = captured?.revision === history.outcomeRevision ? captured.outcomeId : undefined;
-    return readCommitments(root, owner, branch, { primary: history.outcomeRevision, priorOutcome, through });
+    return readCommitments(settingsRoot, owner, branch, { primary: history.outcomeRevision, priorOutcome, through });
   }
   return {
     attach(owner: Owner, file: unknown) {
