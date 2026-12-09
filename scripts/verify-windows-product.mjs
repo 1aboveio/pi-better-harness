@@ -252,14 +252,14 @@ function verifyEmbedded(directory, mixed = false) {
     : ["--embedded-test", runDir, npm, ...candidates];
   try {
     execFileSync(process.execPath, ["windows-runtime-generation.mjs", ...inputs], {
-      cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: mixed ? 510000 : 360000,
+      cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: mixed ? 630000 : 360000,
     });
   } finally {
     if (runtimeEvidence && existsSync(runDir)) {
       const destination = resolve(runtimeEvidence, campaign);
       mkdirSync(destination, { recursive: true });
       for (const file of readdirSync(runDir)) {
-        if (/^(?:artifacts\.json|embedded\.json|embedded-.*\.log|embedded-lifecycle\.jsonl|registry-fetches\.json|coordinator-history\.sqlite|transcript-receipts\.json)$/.test(file)) {
+        if (/^(?:artifacts\.json|embedded\.json|embedded-.*\.log|embedded-lifecycle\.jsonl|registry-fetches\.json|coordinator-history\.sqlite|transcript-receipts\.json|legacy-publication\.json|legacy-coordinator\.sqlite)$/.test(file)) {
           copyFileSync(join(runDir, file), join(destination, file));
         }
       }

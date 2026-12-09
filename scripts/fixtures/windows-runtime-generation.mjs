@@ -22,9 +22,59 @@ const integrityOf = bytes => `sha512-${createHash("sha512").update(bytes).digest
 const packageNames = ["pi-better-harness", "pi-better-server", "pi-better-subagents", "pi-better-background-tasks"];
 const [harness, serverPackage, subagentsPackage, background] = packageNames;
 const serverEntry = "src/runtime/background-tools.ts";
+const coordinatorEntry = "src/runtime/domain/coordinator/src/store.mjs";
 const subagentEntry = "managed-launch-host.ts";
 const domain = "src/runtime/domain/subagents";
 const domainEntry = `${domain}/managed-launch-host.domain.mjs`;
+const legacyCoordinator = {
+  revision: "4ce5b941887ce95cac0e3b515dd97863bebd5e19",
+  version: "0.14.1",
+  integrity: "sha512-+Et9ATwCMNyI9H3dRBa+RXBTruvmpJbHkwZXwIjSNlyrfcERZKOa2gH0Z/6QcKhWRvEPWgXc6bXljWUfgf2/Kg==",
+  storeSha256: "2b96e112851c5a7736f192d3e676a772b3d54e2e5b9d48a7ecde4a9d7f560d92",
+};
+
+async function legacyPublication(prefix, path, sessionId, cwd, expected) {
+  const home = join(prefix, "node_modules", serverPackage);
+  const lock = json(join(prefix, "package-lock.json")).packages[`node_modules/${serverPackage}`];
+  assert.equal(lock.version, legacyCoordinator.version);
+  assert.equal(lock.integrity, legacyCoordinator.integrity);
+  assert.equal(json(join(home, "package.json")).version, lock.version);
+  const coordinator = join(home, "src/runtime/domain/coordinator");
+  const storeSha256 = sha256(readFileSync(join(home, coordinatorEntry)));
+  assert.equal(storeSha256, legacyCoordinator.storeSha256);
+  const { openStore, SCHEMA_VERSION } = await load(join(coordinator, "index.mjs"));
+  const owner = { kind: "parent-session", workspace: cwd, sessionId };
+  const operation = { operationId: "origin-0141-operation", taskId: "origin-0141-task", token: "origin-0141-launch" };
+  const key = "origin-0141-request", digest = "origin-0141-input";
+  const store = openStore({ path });
+  try {
+    const journal = store.backgroundRequests();
+    if (!expected) {
+      assert.equal(journal.accept(sessionId, key, digest).prior, false);
+      journal.dispatch(sessionId, key);
+      store.registerOperation({ ...operation, launchToken: operation.token, owner, observer: { kind: "local-supervisor", version: "1" } });
+      journal.operation(sessionId, key, operation);
+      journal.finish(sessionId, key, { status: "returned", taskId: operation.taskId });
+      store.recordTerminalOutcome({ operationId: operation.operationId, owner, eventId: "origin-0141-terminal", outcome: "succeeded", reason: "Published legacy fixture result" });
+    }
+    const receipt = journal.read(sessionId, key);
+    const history = store.getOperation(operation.operationId);
+    assert.equal(receipt.state, "returned");
+    assert.equal(history.terminalRevision, 1);
+    assert.equal(history.terminalOutcome, "succeeded");
+    if (expected) {
+      assert.deepEqual({ receipt, history }, expected);
+      assert.deepEqual(journal.accept(sessionId, key, digest), { prior: true, record: receipt });
+    }
+    // Inspect the contract before the publishing connection closes its WAL.
+    const { DatabaseSync } = await import("node:sqlite");
+    const inspection = new DatabaseSync(path, { readOnly: true });
+    try {
+      const contract = Object.fromEntries(inspection.prepare("SELECT key, value FROM schema_meta ORDER BY key").all().map(row => [row.key, row.value]));
+      return { pid: process.pid, entry: join(coordinator, "index.mjs"), schema: SCHEMA_VERSION, ...legacyCoordinator, receipt, history, contract };
+    } finally { inspection.close(); }
+  } finally { store.close(); }
+}
 
 function exactPack(packs, name) {
   const matches = packs.filter(file => basename(file).startsWith(`${name}-`) && file.endsWith(".tgz"));
@@ -89,6 +139,7 @@ function inspectMixedPackSet(stages, { packs, provenance }) {
   assert.equal(implementation.subagent, sourceHash(readFileSync(join(serverRoot, domain, subagentEntry))));
   const files = {
     [`${serverPackage}/${serverEntry}`]: join(serverRoot, serverEntry),
+    [`${serverPackage}/${coordinatorEntry}`]: join(serverRoot, coordinatorEntry),
     [`${serverPackage}/${domainEntry}`]: join(serverRoot, domainEntry),
     [`${serverPackage}/${domain}/managed-launch-bootstrap.mjs`]: join(serverRoot, domain, "managed-launch-bootstrap.mjs"),
     [`${harness}/node_modules/${subagentsPackage}/${subagentEntry}`]: join(bundled(subagentsPackage), subagentEntry),
@@ -382,13 +433,14 @@ async function runEmbedded(root, npm, packs, mixed) {
   }
   const campaign = mixed ? "mixed-runtime" : "same-runtime-package-retention";
   writeFileSync(join(root, "artifacts.json"), JSON.stringify({ campaign, piVersion: piManifest.version,
-    candidate, next, serverIdentities, integrity, provenance }, null, 2) + "\n");
+    candidate, next, serverIdentities, integrity, provenance, ...(mixed && { legacyCoordinator }) }, null, 2) + "\n");
   const npmRoot = join(agent, "npm");
   mkdirSync(npmRoot, { recursive: true, mode: 0o700 });
   writeFileSync(join(npmRoot, "package.json"), '{"private":true}');
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: [`npm:${name}`], npmCommand: [process.execPath, npm] }), { mode: 0o600 });
   const updateMarker = join(root, "latest");
   const fetched = new Set();
+  const legacyReceiver = join(root, "legacy-receiver");
   const registry = createServer((req, res) => {
     const packageName = req.url.slice(1);
     const item = artifacts.find(artifact => artifact.path === req.url);
@@ -401,7 +453,7 @@ async function runEmbedded(root, npm, packs, mixed) {
       const latest = existsSync(updateMarker) && !(mixed && packageName === server) ? next : candidate;
       res.end(JSON.stringify({ name: packageName, "dist-tags": { latest: latest[packageName] }, versions }));
     } else if (item) {
-      fetched.add(item.path);
+      if (!existsSync(legacyReceiver)) fetched.add(item.path);
       res.end(item.bytes);
     } else {
       res.writeHead(307, { location: `https://registry.npmjs.org${req.url}` }).end();
@@ -419,11 +471,21 @@ async function runEmbedded(root, npm, packs, mixed) {
   }
   try {
     const installEnv = { ...env, npm_config_registry: baseUrl };
+    if (mixed) {
+      const producer = join(root, "legacy-producer");
+      mkdirSync(producer, { mode: 0o700 });
+      writeFileSync(join(producer, "package.json"), '{"private":true}');
+      const registryEnv = { ...env, npm_config_registry: "https://registry.npmjs.org/" };
+      const archive = join(producer, `${server}-${legacyCoordinator.version}.tgz`);
+      await runChild("Legacy coordinator package fetch", [npm, "pack", "--quiet", `${server}@${legacyCoordinator.version}`, ...npmOptions], producer, registryEnv, 45000);
+      assert.equal(integrityOf(readFileSync(archive)), legacyCoordinator.integrity);
+      await runChild("Legacy coordinator reification", [npm, "install", "--prefix", producer, "--save-exact", archive, ...npmOptions], producer, registryEnv, 60000);
+    }
     await runChild("Generation A reification", [npm, "install", "--save-exact", `${name}@${candidate[name]}`, ...npmOptions], npmRoot, installEnv, 120000);
     const driver = join(process.cwd(), "test", "installed-embedded-windows.acceptance.mjs");
     const launch = windows ? pi : join(process.cwd(), "node_modules", ".bin", "pi");
     await runChild("Installed Embedded driver", ["--import", import.meta.resolve("tsx"), driver, launch, root, windows ? "windows-embedded" : "ordinary-subagent"],
-      project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false" }, mixed ? 330000 : 240000);
+      project, { ...env, COEXIST_REGISTRY: baseUrl, COEXIST_FIXTURE: fixture, COEXIST_NPM: npm, npm_config_prefer_offline: mixed ? "true" : "false" }, mixed ? 385000 : 240000);
     for (const pkg of [name, server]) {
       const tarball = `/${pkg}/-/${pkg}-${next[pkg]}.tgz`;
       assert.ok(fetched.has(tarball), `Pi did not fetch ${tarball} during update`);
@@ -599,6 +661,12 @@ if (process.argv[2] === "--install-generation-a") installGenerationA(resolve(pro
 if (process.argv[2] === "--generation-test") await run(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
 if (process.argv[2] === "--embedded-test") await runEmbedded(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
 if (process.argv[2] === "--record-packs") packSource(resolve(process.argv[3]), resolve(process.argv[4]), true);
+if (process.argv[2] === "--legacy-publication") {
+  const [, , , prefix, path, sessionId, cwd, receiptFile] = process.argv;
+  const saved = existsSync(receiptFile) ? json(receiptFile) : undefined;
+  const result = await legacyPublication(prefix, path, sessionId, cwd, saved && { receipt: saved.receipt, history: saved.history });
+  console.log(JSON.stringify(result));
+}
 if (process.argv[2] === "--mixed-test") {
   const [, , , root, npm, baselinePacks, candidatePacks] = process.argv;
   const a = packSource(resolve(baselinePacks)), b = packSource(resolve(candidatePacks));

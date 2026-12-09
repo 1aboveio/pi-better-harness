@@ -119,7 +119,7 @@ For #1107 Embedded coexistence on Tencent x64, use the `windows-installed (harne
 ./scripts/verify-windows-runtime-user.ps1 -Packs runtime-packs -Product -DirectOnly -DirectSuite harness -MixedBaselinePacks mixed-baseline-packs -RuntimeEvidence C:/winvm-work/source/embedded-evidence
 ```
 
-Collect `out.log`, `err.log`, and the `same-runtime-package-retention` and `mixed-runtime` directories under `embedded-evidence/runtime-evidence`. The mixed run includes the original and reified package identities, native process observations, coordinator history and transcript receipts. Record the first failed stage and its error separately from cleanup errors.
+Collect `out.log`, `err.log`, and the `same-runtime-package-retention` and `mixed-runtime` directories under `embedded-evidence/runtime-evidence`. The mixed run includes package identities, native process observations, coordinator history and transcript receipts. It also installs the integrity-pinned published Server 0.14.1 to produce a legacy coordination database and retains that database and its publication receipt separately. Record the first failed stage and its error separately from cleanup errors.
 
 After each acceptance session, run the following commands from the operator checkout and verify the reported cleanup.
 

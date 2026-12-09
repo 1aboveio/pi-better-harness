@@ -105,7 +105,7 @@ import { describeTaskTools, planTaskTools, selectEffectiveTaskTools } from "./su
 import {
     announceExecutionAdapter, describeSubagentProcessPolicy, effectiveWorkerProcessAccess, observeSandboxPermissions, resolveCommandSettings, resolveSubagentPermissions,
 } from "./permission-policy.ts";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import {
     baseDir,
     taskWorkspaceDir,
@@ -200,6 +200,7 @@ import {
     ContinuationError,
     acquireConversationLease,
     assertContinuationExtensions,
+    rebindRetainedContinuationExtensions,
     buildLaunchRecipe,
     planContinuation,
     type ContinuationPlan,
@@ -3488,19 +3489,9 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             const modelPromptEntry = join("extensions", "codex-model-prompt", "index.ts");
             const modelPrompt = harnessRoot && join(harnessRoot, modelPromptEntry);
             const savedExtensions = resume?.recipe.baseExtensionArgs ?? resume?.recipe.extensionArgs;
-            // Older Shared Embedded recorded the built-in model prompt under the mutable npm tree.
-            // Only that exact built-in and the corresponding file in a private generation can move.
-            const compatibleExtensions = retainedShared && modelPrompt && savedExtensions
-                ? savedExtensions.map((value, index, args) => {
-                    if (args[index - 1] !== "--extension") return value;
-                    const parts = relative(PiCodingAgent.getAgentDir(), value).split(sep);
-                    const packageEntry = join("node_modules", "pi-better-harness", modelPromptEntry);
-                    const installed = parts[0] === "npm" && parts.slice(1).join(sep) === packageEntry;
-                    const retained = ["runtime-generations-wave0", "runtime-generations-windows-v1"].includes(parts[0])
-                        && /^live-[1-9]\d*-[A-Za-z0-9]{6}$/.test(parts[1])
-                        && parts.slice(2).join(sep) === packageEntry;
-                    return installed || retained ? modelPrompt : value;
-                }) : savedExtensions;
+            const compatibleExtensions = retainedShared && savedExtensions
+                ? rebindRetainedContinuationExtensions(savedExtensions, PiCodingAgent.getAgentDir(), selfDir(), modelPrompt)
+                : savedExtensions;
             const modelPromptArgs = modelPrompt && existsSync(modelPrompt) &&
                 (!compatibleExtensions || compatibleExtensions.includes(modelPrompt))
                 ? ["--extension", modelPrompt] : [];
@@ -3524,12 +3515,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value);
                 // Compatible Embedded generations each lease their own built-in worker controls.
                 // Other saved extension paths still have to match exactly.
-                const checkRecipe = managed?.shared ? { ...resume.recipe, baseExtensionArgs:
-                    compatibleExtensions?.map((value, index, args) => {
-                        if (args[index - 1] !== "--extension" || !["child-steer.ts", "child-ownership.ts", "child-codemode.ts"].includes(basename(value))
-                            || !dirname(value).endsWith(join(sep, "src", "runtime", "domain", "subagents"))) return value;
-                        return join(selfDir(), basename(value));
-                    }) } : resume.recipe;
+                const checkRecipe = retainedShared ? { ...resume.recipe, baseExtensionArgs: compatibleExtensions } : resume.recipe;
                 assertContinuationExtensions(resume.prior.id, checkRecipe,
                     workerArgs(referenceArgs), (taskTools?.trusted ?? []).map(tool => ({ ...tool, loadPath: workerPath(tool.loadPath) })));
             }

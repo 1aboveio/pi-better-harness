@@ -57,7 +57,7 @@ import { hasWorkspaceCheckpoint } from "./isolated-workspace.domain.mjs";
  */
 import { randomBytes } from "node:crypto";
 import { closeSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
 import { createRequire } from "node:module";
 import { baseDir, listMetas, processStartToken, readMeta, } from "./registry.domain.mjs";
 import { processExists } from "./spawn.domain.mjs";
@@ -182,6 +182,38 @@ export function buildLaunchRecipe(input) {
     if (input.skills === undefined)
         delete recipe.skills;
     return recipe;
+}
+const retainedWorkerDirectory = join("node_modules", "pi-better-server", "src", "runtime", "domain", "subagents");
+const retainedWorkerControls = ["child-steer.ts", "child-ownership.ts", "child-codemode.ts"];
+const harnessModelPrompt = join("node_modules", "pi-better-harness", "extensions", "codex-model-prompt", "index.ts");
+/** Resolve only the fixed built-in entries shipped under this agent's retained package trees. */
+export function rebindRetainedContinuationExtensions(args, agent, worker, modelPrompt) {
+    const retainedEntry = (path) => {
+        if (!isAbsolute(path) || normalize(path) !== path)
+            return;
+        const [state, generation, ...entry] = relative(agent, path).split(sep);
+        if ((state === "runtime-generations-wave0" || state === "runtime-generations-windows-v1")
+            && /^live-[1-9]\d*-[A-Za-z0-9]{6}$/.test(generation))
+            return { state, generation, entry: entry.join(sep) };
+    };
+    const receiving = retainedEntry(worker);
+    if (receiving?.entry !== retainedWorkerDirectory)
+        return args;
+    const receivingPrompt = join(agent, receiving.state, receiving.generation, harnessModelPrompt);
+    return args.map((path, index) => {
+        if (args[index - 1] !== "--extension")
+            return path;
+        const prior = retainedEntry(path);
+        if (modelPrompt === receivingPrompt && (path === join(agent, "npm", harnessModelPrompt)
+            || (prior?.state === receiving.state && prior.entry === harnessModelPrompt)))
+            return receivingPrompt;
+        if (prior?.state === receiving.state) {
+            const control = retainedWorkerControls.find(name => prior.entry === join(retainedWorkerDirectory, name));
+            if (control)
+                return join(worker, control);
+        }
+        return path;
+    });
 }
 /** Compare implementation identity separately from current permission admission. */
 export function assertContinuationExtensions(priorId, recipe, baseArgs, trusted) {

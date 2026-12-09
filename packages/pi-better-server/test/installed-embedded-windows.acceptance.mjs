@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { findPackageJSON } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { createInterface } from "node:readline";
@@ -29,7 +29,8 @@ const env = { ...(windows ? process.env : { HOME: join(root, "home"), LC_ALL: "C
   PATH: `${dirname(windows ? process.execPath : pi)}${delimiter}${process.env.PATH}`,
   PI_CODING_AGENT_DIR: agent, PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
   PI_TEST_EMBEDDED_LIFECYCLE: lifecyclePath,
-  npm_config_cache: process.env.npm_config_cache, npm_config_registry: process.env.COEXIST_REGISTRY, npm_config_ignore_scripts: "true",
+   npm_config_cache: process.env.npm_config_cache, npm_config_registry: process.env.COEXIST_REGISTRY, npm_config_ignore_scripts: "true",
+   npm_config_audit: "false", npm_config_fund: "false",
   npm_config_prefer_offline: process.env.npm_config_prefer_offline ?? "true",
   npm_config_fetch_retries: process.env.npm_config_fetch_retries ?? "0",
   npm_config_fetch_timeout: process.env.npm_config_fetch_timeout ?? "8000" };
@@ -151,11 +152,10 @@ async function close(host) {
   finally { clearTimeout(timer); }
 }
 
-const generationStore = join(agent, windows ? "runtime-generations-windows-v1" : "runtime-generations-wave0");
-function generationRoot(doctorRow, version) {
+function generationRoot(doctorRow, version, agentDir = agent) {
   const generation = doctorRow.match(/\bretainedGeneration=(live-[a-zA-Z0-9-]+)\b/)?.[1];
   assert.ok(generation, doctorRow);
-  const retained = join(generationStore, generation);
+  const retained = join(agentDir, windows ? "runtime-generations-windows-v1" : "runtime-generations-wave0", generation);
   assert.equal(json(join(retained, "node_modules", "pi-better-harness", "package.json")).version, version);
   return retained;
 }
@@ -208,8 +208,8 @@ const launch = (host, marker, hold, resource) => host.tool("bg_task_spawn", { sh
   argv: [process.execPath, "-e", `const fs=require('node:fs');fs.appendFileSync(process.argv[1], 'started\\n');console.log('embedded-proof');${hold ?
     "const timer=setInterval(()=>{if(!fs.existsSync(process.argv[1]+'.release'))return;clearInterval(timer);if(process.argv[2]){const hash=require('node:crypto').createHash('sha256').update(fs.readFileSync(process.argv[2])).digest('hex');fs.writeFileSync(process.argv[1]+'.resource',hash);}},100);" : ""}`,
     marker, ...(resource ? [resource] : [])] });
-function installed(generation) {
-  const lock = json(join(agent, "npm/package-lock.json")).packages;
+function installed(generation, agentDir = agent) {
+  const lock = json(join(agentDir, "npm/package-lock.json")).packages;
   return Object.fromEntries(["pi-better-harness", "pi-better-server"].map(name => {
     const version = generation[name];
     const row = lock[`node_modules/${name}`];
@@ -220,6 +220,91 @@ function installed(generation) {
   }));
 }
 
+async function refuseLegacyGeneration(SessionManager) {
+  const receiverAgent = join(root, "legacy-receiver"), npmRoot = join(receiverAgent, "npm");
+  const state = join(receiverAgent, "embedded-shared-background-v1");
+  mkdirSync(state, { recursive: true, mode: 0o700 });
+  mkdirSync(npmRoot, { mode: 0o700 });
+  writeFileSync(join(npmRoot, "package.json"), '{"private":true}');
+  writeFileSync(join(receiverAgent, "settings.json"), JSON.stringify({ packages: ["npm:pi-better-harness"] }));
+  copyFileSync(join(agent, "models.json"), join(receiverAgent, "models.json"));
+  const npm = process.env.COEXIST_NPM;
+  execFileSync(process.execPath, [npm, "install", "--save-exact", `pi-better-harness@${artifacts.next["pi-better-harness"]}`,
+    "--legacy-peer-deps", "--no-audit", "--no-fund", "--ignore-scripts"], {
+    cwd: npmRoot, env, stdio: "inherit", windowsHide: true, timeout: 60000,
+  });
+  const lock = installed(artifacts.next, receiverAgent);
+  const sessions = join(root, "legacy-receiver-sessions");
+  mkdirSync(sessions, { mode: 0o700 });
+  const session = SessionManager.create(cwd, sessions);
+  session.appendMessage({ role: "user", content: "Legacy coordinator owner", timestamp: Date.now() });
+  session.appendMessage({ role: "assistant", content: [{ type: "text", text: "Ready" }], api: "fake-api", provider: "fake", model: "fake-1", stopReason: "stop", timestamp: Date.now(),
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: {} } });
+  assert.ok(existsSync(session.getSessionFile()));
+  const dbPath = join(state, "shared-background.sqlite");
+  const publicationFile = join(root, "legacy-publication.json");
+  const publication = () => JSON.parse(execFileSync(process.execPath, [process.env.COEXIST_FIXTURE, "--legacy-publication",
+    join(root, "legacy-producer"), dbPath, session.getSessionId(), cwd, publicationFile], {
+    cwd, env, encoding: "utf8", windowsHide: true, timeout: 15000,
+  }));
+  report.stage = "legacy-generation-publication";
+  const original = publication();
+  writeFileSync(publicationFile, JSON.stringify(original, null, 2) + "\n");
+  assert.equal(original.revision, artifacts.legacyCoordinator.revision);
+  assert.equal(original.storeSha256, artifacts.legacyCoordinator.storeSha256);
+  assert.notEqual(original.revision, artifacts.provenance.b.revision);
+  const storeEntry = "pi-better-server/src/runtime/domain/coordinator/src/store.mjs";
+  const receiverStoreSha256 = digest(join(npmRoot, "node_modules", storeEntry));
+  assert.notEqual(receiverStoreSha256, original.storeSha256);
+  const { contract } = original;
+  assert.equal(contract.schema_version, String(original.schema));
+  assert.equal(contract.shared_background_layout, undefined);
+  const snapshot = () => Object.fromEntries(readdirSync(state, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name)).map(entry => [entry.name, entry.isFile() ? digest(join(state, entry.name)) : entry.isDirectory() ? "directory" : "other"]));
+  const before = snapshot();
+  report.incompatibleGeneration = { producer: original, contract, before };
+  saveReport();
+  report.stage = "legacy-generation-refusal";
+  const receiver = foreground("embedded-legacy-refusal", session.getSessionFile(), { PI_CODING_AGENT_DIR: receiverAgent });
+  await receiver.rpc("prompt", { message: "/harness-doctor" });
+  const doctor = await receiver.find(event => event.type === "extension_ui_request" && event.message?.includes("refusalCause=incompatible-layout"));
+  const row = doctor.message.split("\n").find(line => line.includes("execution.embedded (embedded-unavailable)"));
+  assert.match(row, /observedSchema=4.*supportedSchema=4/);
+  assert.match(row, /migration=refused/);
+  assert.match(row, /admission=not-submitted/);
+  const retainedRoot = generationRoot(row, artifacts.next["pi-better-harness"], receiverAgent);
+  const implementation = checkImplementation(join(retainedRoot, "node_modules"), "b");
+  assert.equal(implementation.files[storeEntry], receiverStoreSha256);
+  const taskId = original.history.taskId;
+  const observed = await receiver.tool("bg_task_status", { id: taskId, verbose: true });
+  assert.equal(observed.isError, true, JSON.stringify(observed));
+  assert.equal(observed.result.content[0].text, "No existing runtime registration");
+  assert.doesNotMatch(JSON.stringify(observed.result), /origin-0141-(?:launch|terminal|request)|"terminalRevision":1|succeeded|published legacy fixture result/i);
+  const marker = join(root, "legacy-refused.executions");
+  const refused = await launch(receiver, marker, false);
+  assert.equal(refused.isError, true, JSON.stringify(refused));
+  assert.match(refused.result.content[0].text, /requires a fresh isolated namespace or its exact recorded layout/);
+  assert.equal(existsSync(marker), false);
+  const prompt = "Legacy contract must refuse Subagent execution";
+  const refusedSubagent = await receiver.tool("subagent_spawn", { ...workerParams, prompt });
+  assert.equal(refusedSubagent.isError, true, JSON.stringify(refusedSubagent));
+  assert.match(refusedSubagent.result.content[0].text, /requires a fresh isolated namespace or its exact recorded layout/);
+  assert.equal(modelRequests.includes(prompt), false);
+  await receiver.rpc("prompt", { message: "Independent work while legacy coordination is refused" });
+  await receiver.find(event => event.type === "message_end" && JSON.stringify(event).includes("echo:Independent work while legacy coordination is refused"));
+  await close(receiver);
+  const after = snapshot();
+  assert.deepEqual(after, before);
+  const reopened = publication();
+  assert.deepEqual(reopened.receipt, original.receipt);
+  assert.deepEqual(reopened.history, original.history);
+  assert.deepEqual(reopened.contract, contract);
+  copyFileSync(dbPath, join(root, "legacy-coordinator.sqlite"));
+  Object.assign(report.incompatibleGeneration, { receiver: { pid: receiver.child.pid, lock, implementation, receiverStoreSha256, doctor: row },
+    statusRefusal: observed.result.content[0].text, backgroundRefusal: refused.result.content[0].text,
+    subagentRefusal: refusedSubagent.result.content[0].text, after, reopened, independentForeground: true });
+}
+
 try {
   const sdk = installedPiSdk(pi);
   report.sdk = sdk;
@@ -227,6 +312,12 @@ try {
   const config = json(settings);
   config.packages = ["npm:pi-better-harness"];
   config.piBetterHarness = { supervisorMode: { enabled: true, scenarios: ["stall-diagnosis"], revision: "installed-embedded" } };
+  const customControl = join(root, "custom", "src", "runtime", "domain", "subagents", "child-steer.ts");
+  if (mixed) {
+    mkdirSync(dirname(customControl), { recursive: true, mode: 0o700 });
+    writeFileSync(customControl, "export default function fixtureProvider() {}\n");
+    config.piBetterHarness.subagents = { providerExtensions: { test: customControl } };
+  }
   writeFileSync(settings, JSON.stringify(config));
   const initialWindows = windows ? windowsInventory([]) : undefined;
   const a = foreground("embedded-A");
@@ -258,7 +349,7 @@ try {
   const gateKey = createHash("sha256").update(prompt).digest("hex");
   const answer = "BEGIN ORDINARY ANSWER\n" + Array.from({ length: 25 }, (_, index) => `Line ${index} from the original worker`).join("\n") + "\nEND ORDINARY ANSWER";
   writeFileSync(join(root, `control-${gateKey}.json`), JSON.stringify({ holdForForegroundExit: true, answer }));
-  const ordinaryParams = { ...workerParams, prompt };
+  const ordinaryParams = { ...workerParams, clean: !mixed, prompt };
   const firstLaunch = await a.tool("subagent_spawn", ordinaryParams, "fixture-cross-generation");
   assert.equal(firstLaunch.isError, false, JSON.stringify(firstLaunch));
   assert.equal(firstLaunch.result.details.executionMode, "embedded", JSON.stringify(firstLaunch));
@@ -355,11 +446,13 @@ try {
     }
     const siblingList = await sibling.tool("subagent_list", { all: true });
     assert.match(siblingList.result.content[0].text, /No subagent runs match filters/);
-    if (mixed && windows) {
-      const denied = await sibling.tool("bg_task_stop", { id });
+    if (mixed) {
+      const outsider = foreground("embedded-background-outsider");
+      const denied = await outsider.tool("bg_task_stop", { id });
       assert.match(denied.result.content[0].text, /not_accepted: task belongs to another (execution owner|branch)/);
       assert.match((await b.tool("bg_task_status", { id })).result.content[0].text, /running/i);
-      report.backgroundSiblingRefusal = denied.result.content[0].text;
+      await close(outsider);
+      report.backgroundOutsiderRefusal = denied.result.content[0].text;
     }
     report.stage = "ordinary-subagent-cross-generation";
     await a.rpc("new_session");
@@ -439,6 +532,19 @@ try {
       workerPid: originalWorker.writerPid, sdkMain: originalWorker.sdkMain, continuationSdkMain: continuedWorker.sdkMain,
       receipt, fullAnswer: true, listAndOutput: true,
       callbackFalse: true, siblingRefused: true, staleOwnerRefused: true, replayedReceipt: true, replayedContinuation: true, rawAnswer: true };
+    if (mixed) {
+      const attemptFile = id => join(dirname(coordinatorPath), "durable", "attempts", `${id}.json`);
+      const recipePaths = id => {
+        const { meta } = json(attemptFile(id));
+        return meta.recipe.baseExtensionArgs.filter((_path, index, args) => args[index - 1] === "--extension");
+      };
+      const oldPaths = recipePaths(subagentId), newPaths = recipePaths(continuedId);
+      const builtIn = generation => join(generation, "node_modules", "pi-better-server", "src", "runtime", "domain", "subagents", "child-steer.ts");
+      assert.ok(oldPaths.includes(customControl) && newPaths.includes(customControl), JSON.stringify({ oldPaths, newPaths }));
+      assert.ok(oldPaths.includes(builtIn(generationA)), JSON.stringify(oldPaths));
+      assert.ok(newPaths.includes(builtIn(generationB)), JSON.stringify(newPaths));
+      report.ordinarySubagents.extensionProvenance = { customControl, oldPaths, newPaths };
+    }
     saveReport();
     await a.rpc("switch_session", { sessionPath: session });
   } finally { inspection.close(); }
@@ -648,6 +754,8 @@ try {
   if (mixed) {
     assert.deepEqual(history(), historical);
     report.degraded.historicalRecordsUnchanged = true;
+    const { SessionManager } = await import(pathToFileURL(sdk.sdkEntry).href);
+    await refuseLegacyGeneration(SessionManager);
   }
   report.stage = "done";
 } catch (error) {

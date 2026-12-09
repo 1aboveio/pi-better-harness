@@ -4,7 +4,35 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { planTaskTools } from '../subagent-tools.ts';
-import { assertContinuationExtensions, ContinuationError } from '../continuation.ts';
+import { assertContinuationExtensions, ContinuationError, rebindRetainedContinuationExtensions } from '../continuation.ts';
+import { extensionArgs, resolveExtensions } from '../extensions.mjs';
+
+test('retained continuation rebinds exact worker controls and keeps configured lookalikes at their original paths', () => {
+  const agent = join(tmpdir(), 'fixture-agent');
+  const retained = join(agent, 'runtime-generations-wave0');
+  const domain = join('src', 'runtime', 'domain', 'subagents');
+  const worker = generation => join(retained, generation, 'node_modules', 'pi-better-server', domain);
+  const old = worker('live-11-abcdef'), receiving = worker('live-12-ghijkl');
+  const prompt = join('node_modules', 'pi-better-harness', 'extensions', 'codex-model-prompt', 'index.ts');
+  const receivingPrompt = join(retained, 'live-12-ghijkl', prompt);
+  const provider = path => extensionArgs(resolveExtensions({ model: 'test/model', config: { providerExtensions: { test: path } } }), spec => spec).args;
+  for (const name of ['child-steer.ts', 'child-ownership.ts', 'child-codemode.ts']) {
+    const external = join(agent, 'custom', domain, name);
+    const saved = [...provider(external), '--extension', join(old, name), '--extension', join(agent, 'npm', prompt)];
+    const rebound = rebindRetainedContinuationExtensions(saved, agent, receiving, receivingPrompt);
+    const expected = [...provider(external), '--extension', join(receiving, name), '--extension', receivingPrompt];
+    assert.deepEqual(rebound, expected);
+    assert.doesNotThrow(() => assertContinuationExtensions('prior', { baseExtensionArgs: rebound }, expected, []));
+    const changed = [...provider(join(receiving, name)), ...expected.slice(provider(external).length)];
+    assert.throws(() => assertContinuationExtensions('prior', { baseExtensionArgs: rebound }, changed, []), ContinuationError);
+    const foreign = join(retained, 'live-11-abcdef', 'node_modules', 'another-server', domain, name);
+    assert.deepEqual(rebindRetainedContinuationExtensions(['--extension', foreign], agent, receiving, false), ['--extension', foreign]);
+  }
+  const oldPrompt = join(retained, 'live-11-abcdef', prompt);
+  assert.deepEqual(rebindRetainedContinuationExtensions(['--extension', oldPrompt], agent, receiving, receivingPrompt), ['--extension', receivingPrompt]);
+  const externalPrompt = join(agent, 'custom', prompt);
+  assert.deepEqual(rebindRetainedContinuationExtensions(['--extension', externalPrompt], agent, receiving, receivingPrompt), ['--extension', externalPrompt]);
+});
 
 test('removing a provider or its network access narrows continuation while implementation replacement still refuses', () => {
   const root = mkdtempSync(join(tmpdir(), 'continuation-permissions-'));
