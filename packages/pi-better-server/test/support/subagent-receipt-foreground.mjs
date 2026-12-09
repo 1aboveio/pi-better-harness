@@ -1,5 +1,5 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { foregroundProfile } from "../../../harness-settings/runtime-profile.ts";
+import { foregroundProfile } from "../../../pi-better-subagents/shared-runtime-profile.ts";
 import subagents from "../../../pi-better-subagents/index.ts";
 import { startSharedEmbeddedBackground } from "../../src/runtime/embedded.ts";
 
