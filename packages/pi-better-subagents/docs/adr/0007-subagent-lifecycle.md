@@ -10,6 +10,10 @@ This ADR defines the contract between a subagent, its supervisor and its parent.
 - **Preserve recorded work.** The parent can recover results, supporting evidence and the last known verification state across execution attempts, even if the worker exits before sending a final message.
 - **Deliver the requested outcome.** The parent can retrieve a durable result describing what the worker accomplished and what remains. The assignment determines the deliverable. It may be an answer, a report, generated files or code changes. All use the same result and notification contract.
 
+## Runtime-initiated investigations
+
+[Harness 0037](../../../../docs/adr/0037-investigative-supervisor.md) adds a run-level invocation for supervision. Its initiator is the runtime, the subject identifies authorized evidence and a runtime handler consumes the decision. Reuse catalog resolution, process admission, run IDs, attempt logs, cancellation, time limits and result recovery. A subject can outlive a foreground attachment. Keep supervision runs out of parent callbacks, assignment completion, nested delegation and automatic Supervisor triggers. Mechanical health and timeout handling still apply. The assignment transitions below govern parent-delegated work.
+
 ## From launch to a terminal outcome
 
 | Transition | Contract |
