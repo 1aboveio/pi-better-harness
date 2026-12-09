@@ -14,6 +14,8 @@ export interface ManagedLaunchPort {
     continuationContext?(): import("@earendil-works/pi-coding-agent").ExtensionContext | undefined;
     authorizeConversation?(meta: RunMeta): void;
     readonly shared?: boolean;
+    /** Set only by the in-process managed host for a runtime-owned invocation. */
+    readonly supervision?: boolean;
     dispatchContinuation?(park: import("./worker-waits.ts").ParkedWait, run: () => Promise<"resumed" | "held" | "skipped">): Promise<"resumed" | "held" | "skipped">;
     supervised(): RunMeta[];
     owns(meta: Partial<RunMeta>): boolean;
