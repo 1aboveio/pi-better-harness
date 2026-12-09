@@ -11,6 +11,7 @@ import { expireWaits, overdueOperations } from "./expiry.ts";
 import { setUpgradeFence } from "./upgrade.ts";
 import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback, type ParentCallbackScope, type ParentCallbackPage, type RecentBackgroundTerminalPage } from './background-parent-callbacks.ts';
 import { BackgroundRequests } from "./background-requests.ts";
+import { previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.ts";
 import { StoreError } from "./errors.ts";
 import { SubagentLaunchJournal } from "./subagent-launch.ts";
 import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.ts";
@@ -73,6 +74,8 @@ import {
     releaseResumeClaim as writeClaimRelease,
     transitionWaitPhase as writePhase,
 } from "./waits.ts";
+
+type Tail<T extends unknown[]> = T extends [unknown, ...infer Rest] ? Rest : never;
 import {
     claimOutbox as writeOutboxClaim,
     hasDeliveredWaitDependency as readDeliveredWaitDependency,
@@ -134,6 +137,9 @@ import {
 } from "./types.ts";
 
 export interface Store {
+    previewBackgroundHistory(...args: Tail<Parameters<typeof previewBackgroundHistory>>): ReturnType<typeof previewBackgroundHistory>;
+    reserveBackgroundHistory(...args: Tail<Parameters<typeof reserveBackgroundHistory>>): ReturnType<typeof reserveBackgroundHistory>;
+    removeBackgroundHistory(...args: Tail<Parameters<typeof removeBackgroundHistory>>): ReturnType<typeof removeBackgroundHistory>;
     overdueOperations(): OperationRecord[];
     expireWaits(): number;
     hasSubagentManagement(): boolean;
@@ -458,6 +464,9 @@ export function openStore(options: StoreOptions): Store {
     let sharedSubagentJournal: SharedSubagentLaunchJournal | undefined;
 
     const store: Store = {
+        previewBackgroundHistory(...args) { alive(); return previewBackgroundHistory(ctx, ...args); },
+        reserveBackgroundHistory(...args) { alive(); return reserveBackgroundHistory(ctx, ...args); },
+        removeBackgroundHistory(...args) { alive(); return removeBackgroundHistory(ctx, ...args); },
         overdueOperations() { alive(); return overdueOperations(ctx); },
         expireWaits() { alive(); return expireWaits(ctx); },
         subagentLaunchJournal(instance) {

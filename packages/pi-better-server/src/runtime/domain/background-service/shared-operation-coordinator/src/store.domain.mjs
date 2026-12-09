@@ -12,6 +12,7 @@ import { expireWaits, overdueOperations } from "./expiry.domain.mjs";
 import { setUpgradeFence } from "./upgrade.domain.mjs";
 import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback } from "./background-parent-callbacks.domain.mjs";
 import { BackgroundRequests } from "./background-requests.domain.mjs";
+import { previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.domain.mjs";
 import { StoreError } from "./errors.domain.mjs";
 import { SubagentLaunchJournal } from "./subagent-launch.domain.mjs";
 import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.domain.mjs";
@@ -144,6 +145,9 @@ export function openStore(options) {
     };
     let sharedSubagentJournal;
     const store = {
+        previewBackgroundHistory(...args) { alive(); return previewBackgroundHistory(ctx, ...args); },
+        reserveBackgroundHistory(...args) { alive(); return reserveBackgroundHistory(ctx, ...args); },
+        removeBackgroundHistory(...args) { alive(); return removeBackgroundHistory(ctx, ...args); },
         overdueOperations() { alive(); return overdueOperations(ctx); },
         expireWaits() { alive(); return expireWaits(ctx); },
         subagentLaunchJournal(instance) {

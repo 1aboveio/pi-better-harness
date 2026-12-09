@@ -73,6 +73,8 @@ On reattachment, check that a pending stall alert still applies. Retire it if th
 
 ## Failure evidence
 
+The shared Server's opt-in [physical history cleanup](0038-protected-background-history.md) preserves these ownership, callback and evidence obligations. UI dismissal only changes visibility.
+
 A watch can remain running while its check fails. Record the failed observation and expose it to the owner. Before accepting a success match, verify that any configured failure condition could be evaluated and did not match. Missing or unreadable evidence is reported as incomplete.
 
 The launching parent may declare `operation_id` and `expected_exit_codes` on `bg_task_spawn`, `bg_task_watch`, or `bg_task`. Validate intent before launch. A declared exit code counts as expected. A later successful task recovers earlier unresolved failures when it started after the failure and matches the operation ID, task kind, working directory, SSH target and owner. Ownership matches by nonempty session ID, or by spawning process for sessionless tasks. Expected failures and observation gaps retain their dispositions. [Shared failure observations](0006-shared-failure-observations.md)

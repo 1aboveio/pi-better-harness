@@ -542,6 +542,22 @@ All owned test runtimes were stopped. The active host daemon was not upgraded or
 restarted. These checks are development compatibility evidence, not full custom
 extension UI parity or a production release.
 
+## Background history maintenance
+
+An operator can use `runtime_background_retention` on the shared Server's private socket after `hello` with the exact canonical agent directory in `runtimeRoot`. Use the same cutoff in preview and apply. The cutoff is an epoch timestamp in milliseconds. A terminal record must be older than that cutoff.
+
+```json
+{"type":"runtime_background_retention","id":"preview-1","action":"preview","cutoff":1700000000000,"limit":16}
+```
+
+Preview returns `eligible` and `held` records with reasons. Pass `nextAfter` back as `after` to get the next page. It reports up to 16 records per page and changes no history. To remove records, copy only the desired eligible operation IDs into an explicit apply request.
+
+```json
+{"type":"runtime_background_retention","id":"apply-1","action":"apply","cutoff":1700000000000,"operationIds":["operation-id-from-preview"]}
+```
+
+Apply accepts up to 16 IDs and reports which records it removed or held after rechecking their protections. A held apply entry with `fenced: true` crossed the reservation boundary. Keep the remaining evidence and investigate before any manual repair. Subsequent cleanup attempts hold a preexisting reservation. Navigator dismissal changes visibility only. [Retention and recovery contract](../../docs/adr/0038-protected-background-history.md)
+
 ## pi-remote
 
 ```sh
