@@ -1121,6 +1121,9 @@ jobs:
           exit "$status"
       - name: Run local background-task confinement checks
         run: npm run test:sandbox -w packages/pi-better-background-tasks
+      - name: Verify scoped Supervisor worker tools with Seatbelt available
+        working-directory: packages/pi-better-server
+        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-supervisor-tools.test.ts
       # Keep running the harness checks if a package check fails, as the
       # independent job did. Both groups require the same Seatbelt preflight.
       - name: Run the whole-session harness demonstration
@@ -1256,6 +1259,11 @@ jobs:
       - name: Run local background-task confinement checks
         if: env.AFFECTED == 'true'
         run: npm run test:sandbox -w packages/pi-better-background-tasks
+
+      - name: Verify scoped Supervisor worker tools with Bubblewrap available
+        if: env.AFFECTED == 'true'
+        working-directory: packages/pi-better-server
+        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-supervisor-tools.test.ts
 
       # The whole-session demonstration gates itself on a real backend, and the
       # only job that runs the root suite is `ci`, which has none — so without

@@ -3237,7 +3237,9 @@ function installSubagents(pi, managed, generationFd) {
                 });
             if (requestedSandboxDir)
                 mkdirSync(requestedSandboxDir, { recursive: true });
-            const workerPrompt = workspaceNote ? workspaceNote + "\n\n" + p.prompt : p.prompt;
+            // Pi 0.82.1 interprets leading @ as an attachment and leading - as an option.
+            const prompt = supervisorScope && /^[-@]/.test(p.prompt) ? `Supervisor investigation\n\n${p.prompt}` : p.prompt;
+            const workerPrompt = workspaceNote ? workspaceNote + "\n\n" + prompt : prompt;
             writeFileSync(promptPathFor(id), workerPrompt);
             // A continuation keeps the recipe's launch intent; only current
             // permission-driven adjustments are re-derived from it.

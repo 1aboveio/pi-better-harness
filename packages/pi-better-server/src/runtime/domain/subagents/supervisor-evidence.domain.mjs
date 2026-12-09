@@ -117,7 +117,16 @@ export async function openSupervisorEvidence(scope, selection, permissions, asse
                 || [path, canonical].some(target => relative(scope.workspace, target).split(sep).some(part => PRIVATE_PATH.test(part)))) {
                 throw new Error("supervisor-path-refused");
             }
-            return readRegular(path, canonical, OUTPUT_LIMIT / 2, true);
+            const result = await readRegular(path, canonical, OUTPUT_LIMIT / 2, true);
+            const firstLine = result.text.split("\n", 1)[0] ?? "";
+            let firstRecord;
+            try {
+                firstRecord = JSON.parse(firstLine);
+            }
+            catch { /* Ordinary workspace text need not be JSON. */ }
+            if (firstRecord?.type === "session")
+                throw new Error("supervisor-path-refused");
+            return result;
         }
         const grant = grants.get(JSON.stringify([tool, input.adapter, input.resource]));
         if (!grant || (grant.requiresNetwork && !permissions.network))

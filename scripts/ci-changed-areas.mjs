@@ -54,6 +54,7 @@ const AREA_PATTERNS = {
     "packages/pi-better-server/test/support/subagent-launch-sdk.mjs",
     "packages/pi-better-server/test/support/native-message-framing.mjs",
     "packages/pi-better-server/test/runtime-subagent-park*.ts",
+    "packages/pi-better-server/test/runtime-subagent-supervisor-tools.test.ts",
     "packages/pi-better-server/test/daemon-owner.test.ts",
     "packages/pi-better-server/test/runtime-cancellation.test.ts",
     "packages/pi-better-server/test/runtime-lifecycle.test.ts",
