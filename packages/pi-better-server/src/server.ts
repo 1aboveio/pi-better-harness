@@ -34,6 +34,7 @@ import { acquireMutationStore, mutationStoreMetrics } from "./runtime/mutation-s
 import { WorkQueryExecutor, type ReadRequestTrace } from "./runtime/query-executor.ts";
 import { createSubagentLaunch } from "./runtime/subagent-launch.ts";
 import { supervisorInvestigationRuntime } from "./runtime/supervisor-investigation.ts";
+import { supervisorWorkRuntime } from "./runtime/supervisor-work.ts";
 import { supervisorReviewControl } from "./runtime/supervisor-review-control.ts";
 import { acceptSupervisorConsoleGrant } from "./runtime/supervisor-console-admission.ts";
 import { createDeliveryProgressControl, createDeliveryReviewVerifier, readOwnerBranch } from "./runtime/supervisor-delivery-verifier.ts";
@@ -245,13 +246,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     };
     const currentScope = (owner: { workspace: string; sessionId: string }, branch: string, outcome: string) => recipients.verifyScope(owner, branch, outcome);
     const recovery = createSupervisorRecovery(resultRoot, { allowed, branch: readSupervisorBranch, current: currentScope });
-    const recipients: SupervisorRecipientRuntime = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => reviews, currentReview, recovery.attach);
-    const progress = createDeliveryProgressControl(resultRoot, { allowed, branch: readSupervisorBranch, current: currentScope });
     const eventJournal = controlStore.store.supervisorEvents();
+    const recipients: SupervisorRecipientRuntime = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => reviews, currentReview, recovery.attach,
+      resultRoot, review => eventJournal.get(review.owner, review.subject)?.trigger === "follow-up");
+    const progress = createDeliveryProgressControl(resultRoot, { allowed, branch: readSupervisorBranch, current: currentScope });
     const events = supervisorEventRuntime(resultRoot, eventJournal, recipients,
       id => reviews.getById(id), allowed, row => recovery.list(row, row));
+    const investigationSources = { launch: initializeLaunch, branch: readSupervisorBranch, allowed, log };
+    const supervisorWork = supervisorWorkRuntime(resultRoot, controlStore.store.supervisorWork(), eventJournal, recipients, catalog.supervisor,
+      { ...investigationSources, available: () => !upgradeFenced && !draining });
     const investigations = supervisorInvestigationRuntime(resultRoot, eventJournal, recipients, catalog.supervisor,
-      { launch: initializeLaunch, branch: readSupervisorBranch, allowed, log });
+      investigationSources, supervisorWork);
     const reviewControl = supervisorReviewControl(reviews, {
       current: currentReview, event: options.supervisorReviewSources?.event ?? (sessionId => deliveryDriftEvent(resultRoot, sessionId)),
     }, record => recipients.notify(record));
@@ -843,6 +848,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
 
     let closePipe: (() => Promise<void>) | undefined;
     cleanupStartup = async () => {
+      await supervisorWork.stop();
       await cancellations?.close();
       await (await launchInitialization?.catch(() => undefined))?.close();
           await (await backgroundInitialization?.catch(() => undefined))?.close();
@@ -865,6 +871,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     });
     if (process.platform !== "win32") chmodSync(socketPath, 0o600);
     log(`listening on ${socketPath}`);
+    supervisorWork.start();
 
     let stopped: Promise<void> | undefined;
     let maintenance: Promise<void> | undefined;
@@ -977,7 +984,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             log(`runtime observation unavailable at idle shutdown: ${String(error)}`);
           }
           // No create/open can slip between this check and the synchronous admission fence.
-          if (runtimeClients.size > 0 || registry.activeCount > 0 || inFlight > 0 || launches?.busy || backgroundTools?.busy || resultSupervision?.busy || cancellations?.busy || sessionMaintenance?.busy || nativeHost.busy || registry.hasPendingOperations) return;
+          if (runtimeClients.size > 0 || registry.activeCount > 0 || inFlight > 0 || launches?.busy || backgroundTools?.busy || resultSupervision?.busy || cancellations?.busy || sessionMaintenance?.busy || nativeHost.busy || supervisorWork.busy || registry.hasPendingOperations) return;
           // An assignment can end after startup or between two asynchronous stops.
           if (cleanupBlocksShutdown() || resultSupervision?.livenessReasons().length) return;
           draining = true;
@@ -1000,6 +1007,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           }
           stopTaskExpiry();
           if (timer) clearInterval(timer);
+          await supervisorWork.stop();
           await pendingMaintenance?.catch(error => log(`maintenance interrupted during shutdown: ${String(error)}`));
           if (upgradeCommitted || restartOperationId) {
             // Let queued restarting events reach both attached views before closing their transports.

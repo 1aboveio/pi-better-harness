@@ -29,6 +29,7 @@ import { randomUUID } from "node:crypto";
 import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, contractCoordination, installCoordination, installManagedLaunchAuthority, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination } from "./compatibility.domain.mjs";
 import { assertSharedBackgroundSupervisorState, prepareEnrolledPath, prepareSharedBackgroundPath } from "./private-state.domain.mjs";
 import { SupervisorEvents } from "./supervisor-events.domain.mjs";
+import { SupervisorWork } from "./supervisor-work.domain.mjs";
 import { ensureAssignmentChanges } from "./assignment-changes.domain.mjs";
 import { columnNumber, createContext, getRow, openDatabase, run } from "./sqlite.domain.mjs";
 import { getOperation as readOperationRecord, listAssignmentCleanupOperations as readAssignmentCleanupOperations, listOperations as readOperationRecords, listRunningSupervisedBy as readRunningSupervisedBy, releaseSupervision as writeSupervisionRelease, recordSupervision as writeSupervision, recordTerminalOutcome as writeTerminalOutcome, registerOperation as writeOperation, } from "./operations.domain.mjs";
@@ -180,6 +181,7 @@ export function openStore(options) {
         },
         supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive, path); },
         supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },
+        supervisorWork() { alive(); return new SupervisorWork(ctx, alive); },
         resultScopeManaged(scope) { alive(); return resultScopeManaged(ctx, scope); },
         handoffResultScope(input) { alive(); return handoffResultScope(ctx, input); },
         resultSupervision(id) { alive(); return resultSupervision(ctx, id); },

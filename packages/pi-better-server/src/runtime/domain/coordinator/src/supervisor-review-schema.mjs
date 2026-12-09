@@ -86,11 +86,15 @@ END`,
 };
 export const SUPERVISOR_EVENT_SUBJECT = `COALESCE(json_extract(observation_json, '$.subjectId'), json_extract(observation_json, '$.outcomeRevision'))`;
 export const SUPERVISOR_EVENT_BRANCH = `json_extract(observation_json, '$.branch')`;
+export const SUPERVISOR_EVENT_SCOPE_REVISION = `json_extract(observation_json, '$.outcomeRevision')`;
+export const SUPERVISOR_ACCEPTED_FINDING = `json_extract(observation_json, '$.investigation.status') = 'accepted'`;
 export const SUPERVISOR_PENDING_PUBLICATION = `json_extract(observation_json, '$.publishReview') = 1 AND review_id IS NULL`;
 export const SUPERVISOR_MEMORY_DDL = [
     `CREATE INDEX IF NOT EXISTS supervisor_events_subject ON supervisor_events(workspace, session_id, ${SUPERVISOR_EVENT_SUBJECT}, seq)`,
     `CREATE INDEX IF NOT EXISTS supervisor_events_subject_branch ON supervisor_events(workspace, session_id, ${SUPERVISOR_EVENT_SUBJECT}, ${SUPERVISOR_EVENT_BRANCH}, seq)`,
     `CREATE INDEX IF NOT EXISTS supervisor_events_pending_publication ON supervisor_events(seq) WHERE ${SUPERVISOR_PENDING_PUBLICATION}`,
+    `CREATE INDEX IF NOT EXISTS supervisor_events_accepted_scope ON supervisor_events(workspace, session_id,
+        ${SUPERVISOR_EVENT_SUBJECT}, ${SUPERVISOR_EVENT_SCOPE_REVISION}, seq) WHERE ${SUPERVISOR_ACCEPTED_FINDING}`,
 ];
 export const SUPERVISOR_EVENT_DDL = [
     `CREATE TABLE IF NOT EXISTS supervisor_events (

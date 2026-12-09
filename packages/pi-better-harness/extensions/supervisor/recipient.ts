@@ -317,14 +317,14 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       try { return (await client.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action, ...fields })).data; }
       finally { clearTimeout(timeout); }
     };
-    const process = async ({ scenario, delivery, eventId }: Dispatch & { eventId?: string }) => {
+    const process = async ({ scenario, delivery, eventId, scopeOnly }: Dispatch & { eventId?: string; scopeOnly?: boolean }) => {
       const { id: reviewId, deliveryId, owner, outcomeRevision, approvedText, attempts } = delivery;
       const branch = owner.branchId;
       if (!branch || !current()) return;
       const revision = scenarioRevision(scenario, owner.sessionId);
       const generation = boundaryGeneration;
       const binding = { reviewId, deliveryId };
-      const eventFresh = () => !isEventScenario(scenario) || !!eventId && events?.verify(active, eventId, branch) === true;
+      const eventFresh = () => scopeOnly || !isEventScenario(scenario) || !!eventId && events?.verify(active, eventId, branch) === true;
       let claimId: string | undefined;
       const result = await reconcileSupervisorDelivery(pi, {
         agentDir: getAgentDir(),
