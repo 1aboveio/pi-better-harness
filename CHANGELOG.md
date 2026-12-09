@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Join the [Agentier Discord community](https://agentier.app/community) for Pi Better Harness support, feature discussions, and workflow examples. (#1186)
+
 ## [pi-better-harness@0.73.0] - 2026-12-08
 
 - Restart the local Harness server from the `/harness-server` menu or with `/harness-server restart`. Attached native sessions reconnect when the replacement is ready.
