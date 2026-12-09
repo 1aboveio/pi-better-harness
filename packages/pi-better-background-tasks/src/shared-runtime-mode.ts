@@ -109,6 +109,7 @@ export interface RuntimeProfileStatus {
     compatibilityRefusal?: EmbeddedCompatibilityRefusal;
     serverVersion?: string;
     serverIdentity?: string;
+    activity?: Readonly<Record<string, { state: string; reason?: string }>>;
     owners?: readonly { instanceId: string; pid: number; status: "verified" | "absent" | "unverified" }[];
     contract?: { protocol: number; minimumProtocol: number; storageSchema: number; operationRecordVersion: number; capabilities: readonly string[] } };
   failure?: RuntimeFailure;

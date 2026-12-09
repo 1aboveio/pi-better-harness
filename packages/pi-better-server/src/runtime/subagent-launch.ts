@@ -14,8 +14,8 @@ import { sharedProcessStartToken } from "./domain/subagents/process-identity.mjs
 // @ts-expect-error Generated canonical Subagent storage paths.
 import { sharedTaskWorkspaceRoot } from "./domain/session-store.mjs";
 
-/** One bounded control pass per cooperating host, independent of query clients. */
-export function openSharedSubagentLaunch(shared: SharedBackground, store: any, generationLease: number | undefined, sdkMain: string, ordinary: boolean) {
+/** Check admission up front. The host drives recovery and opens the launch adapter on demand. */
+export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any, generationLease: number | undefined, sdkMain: string, ordinary: boolean) {
   const owner = { ...shared.owner, start: sharedProcessStartToken(process.pid) };
   if (!owner.start) throw new Error("coordination-compatibility: shared Subagent host identity unavailable");
   const executionOwnerAbsent = (writer: typeof shared.owner) => {
@@ -32,19 +32,26 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
   ].map(name => join(shared.root, name));
   paths.push(sharedTaskWorkspaceRoot(shared.root));
   const identity = (path: string) => {
-    const stat = lstatSync(path);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return undefined;
     if (!stat.isDirectory() || realpathSync(path) !== path || !isPrivateRuntimePath(path, stat))
       throw new Error("coordination-compatibility: shared Subagents require private state directories");
     return `${stat.dev}:${stat.ino}`;
   };
-  const identities = paths.map(path => {
-    try { mkdirSync(path, { mode: 0o700 }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-    return identity(path);
-  });
-  const verify = () => {
+  const identities = paths.map(identity);
+  const verify = (create = false) => {
     shared.verify();
-    if (paths.some((path, index) => identity(path) !== identities[index])) throw new Error("Shared Subagent state changed");
+    for (const [index, path] of paths.entries()) {
+      let current = identity(path);
+      if (identities[index] !== undefined && current !== identities[index]) throw new Error("Shared Subagent state changed");
+      if (!current && create) {
+        try { mkdirSync(path, { mode: 0o700 }); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+        current = identity(path);
+        if (!current) throw new Error("Shared Subagent state changed");
+      }
+      identities[index] = current;
+    }
   };
   const journal: SharedSubagentLaunchJournal = store.sharedSubagentLaunchJournal();
   let recipient: EmbeddedSubagentRecipient | undefined;
@@ -60,14 +67,16 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
     return cachedOwners;
   };
   let adapter: Promise<{ host: any; inScope<T>(fn: () => T): T }> | undefined;
+  let closing: Promise<void> | undefined;
+  let commands = 0;
+  let retryAt = 0;
+  let failure: unknown;
   let maintenancePasses = 0;
   let activeReads = 0;
   const tick = () => {
-    try {
-      verify();
-      maintenancePasses++;
-      const active = journal.active();
-      activeReads++;
+    const active = journal.active(); activeReads++;
+    if (active.length) {
+      verify(); maintenancePasses++;
       const gone = new Map<string, boolean>();
       const absent = (owner: typeof shared.owner) => {
         const key = JSON.stringify(owner);
@@ -79,24 +88,30 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
           void adapter.then(({ host, inScope }) => inScope(() => host.maintainShared(id))).catch(() => {});
         } else if (absent(writer)) journal.recover(owner, key, id, executionOwnerAbsent);
       }
-      const current = recipient;
-      if (current) {
-        const owners = recipientOwners(current);
-        if (owners.length) {
-          current.reconcile((id, entry) => journal.receiptNotification(id, owners, entry));
-          for (const { id, label, outcome } of journal.pendingNotifications(owners)) {
-            current.enqueue({ id, label, status: outcome, claim() {
-              verify();
-              return journal.claimNotification(id, recipientOwners(current));
-            } });
-          }
+    }
+    if (adapter && !commands && !active.some(entry => entry.writer.instance === shared.owner.instance)) {
+      const previous = adapter;
+      adapter = undefined;
+      closing = previous.then(({ host, inScope }) => inScope(() => host.close())).catch(error => { failure = error; })
+        .finally(() => { closing = undefined; });
+    }
+    const current = recipient;
+    if (current) {
+      const owners = recipientOwners(current);
+      if (owners.length) {
+        current.reconcile((id, entry) => { verify(); journal.receiptNotification(id, owners, entry); });
+        for (const { id, label, outcome } of journal.pendingNotifications(owners)) {
+          current.enqueue({ id, label, status: outcome, claim() {
+            verify();
+            return journal.claimNotification(id, recipientOwners(current));
+          } });
         }
       }
-    } catch { /* The next pass retries read contention without repeating a claimed stop. */ }
+    }
+    return Boolean(active.length || commands);
   };
-  const timer = setInterval(tick, 500);
-  timer.unref();
   return {
+    tick,
     attachRecipient(current: EmbeddedSubagentRecipient) {
       recipient = current;
       return () => {
@@ -106,27 +121,39 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
       };
     },
     async handle(command: Record<string, unknown>) {
-      verify();
-      adapter ??= (async () => {
-        const versionPath = "./domain/subagents/managed-node-version.mjs";
-        const { assertManagedSubagentNode } = await import(versionPath);
-        assertManagedSubagentNode();
-        const modulePath = "./domain/subagents/managed-launch-host.domain.mjs";
-        const scopePath = "./domain/subagents/session-store.domain.mjs";
-        const { ManagedSubagentHost } = await import(modulePath);
-        const { sharedSubagentStorage } = await import(scopePath);
-        const inScope = <T>(fn: () => T): T => sharedSubagentStorage.run(shared.root, fn);
-        const host = inScope(() => new ManagedSubagentHost(shared.root, shared.owner.instance, undefined, store,
-          undefined, undefined, undefined, undefined, { journal, owner, path: shared.database, verify, generationLease, sdkMain, ordinary }));
-        return { host, inScope };
-      })();
-      const { host, inScope } = await adapter;
-      return inScope(() => host.handle(command));
+      commands++;
+      try {
+        if (closing) await closing;
+        if (Date.now() < retryAt) throw failure;
+        adapter ??= (async () => {
+          verify(true);
+          const versionPath = "./domain/subagents/managed-node-version.mjs";
+          const { assertManagedSubagentNode } = await import(versionPath);
+          assertManagedSubagentNode();
+          const modulePath = "./domain/subagents/managed-launch-host.domain.mjs";
+          const scopePath = "./domain/subagents/session-store.domain.mjs";
+          const { ManagedSubagentHost } = await import(modulePath);
+          const { sharedSubagentStorage } = await import(scopePath);
+          const inScope = <T>(fn: () => T): T => sharedSubagentStorage.run(shared.root, fn);
+          const host = inScope(() => new ManagedSubagentHost(shared.root, shared.owner.instance, undefined, store,
+            undefined, undefined, undefined, undefined, { journal, owner, path: shared.database, verify: () => verify(), generationLease, sdkMain, ordinary }));
+          failure = undefined;
+          return { host, inScope };
+        })().catch(error => {
+          adapter = undefined;
+          failure = error;
+          retryAt = Date.now() + 1000;
+          throw error;
+        });
+        const { host, inScope } = await adapter;
+        return await inScope(() => host.handle(command));
+      } finally { commands--; }
     },
+    status: () => failure === undefined ? { state: adapter ? "active" : "prepared" } : { state: "failed", reason: String(failure) },
     metrics: () => ({ maintenancePasses, activeReads }),
     async close() {
-      clearInterval(timer);
       recipient = undefined;
+      await closing;
       const opened = await adapter?.catch(() => undefined);
       if (opened) await opened.inScope(() => opened.host.close());
     },

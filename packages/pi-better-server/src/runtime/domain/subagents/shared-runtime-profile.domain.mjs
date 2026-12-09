@@ -168,7 +168,8 @@ class StartupProfile {
                     coordination: this.embeddedHost ? "shared" : "unavailable", refusal: this.embeddedFailure,
                     compatibilityRefusal: this.embeddedCompatibilityRefusal, serverVersion: this.embeddedHost?.serverVersion,
                     serverIdentity: this.embeddedHost?.serverIdentity,
-                    contract: this.embeddedHost?.coordinationStatus?.(), owners: this.embeddedHost?.activeExecutionOwners?.() } }),
+                    contract: this.embeddedHost?.coordinationStatus?.(), owners: this.embeddedHost?.activeExecutionOwners?.(),
+                    activity: this.embeddedHost?.capabilityActivity?.() } }),
             enabled: capabilities.filter(([, enabled]) => enabled).map(([name]) => name),
             unavailable: capabilities.filter(([, enabled]) => !enabled).map(([name]) => name) };
     }

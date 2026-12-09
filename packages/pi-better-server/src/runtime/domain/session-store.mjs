@@ -58,7 +58,7 @@ const ARCHIVE_META_KEYS = [
     "lifecycleClassification", "cwd", "promptPreview", "logPath", "sessionId",
     "rootRunId", "resumedFrom", "recipe", "sandbox", "taskRuntime", "callback",
     "batchId", "batchName", "model", "effort", "spawnPid", "spawnPidStartTime",
-    "dismissedAt", "purpose",
+    "dismissedAt", "purpose", "supervision",
     // A parked attempt's disposition and operation binding outlive the volatile
     // run directory: the resume path and cleanup protection read this record.
     "park", "operations", "assignment", "pidStartTime",

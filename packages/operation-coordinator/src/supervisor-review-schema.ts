@@ -88,6 +88,15 @@ END`,
 END`,
 };
 
+export const SUPERVISOR_EVENT_SUBJECT = `COALESCE(json_extract(observation_json, '$.subjectId'), json_extract(observation_json, '$.outcomeRevision'))`;
+export const SUPERVISOR_EVENT_BRANCH = `json_extract(observation_json, '$.branch')`;
+export const SUPERVISOR_PENDING_PUBLICATION = `json_extract(observation_json, '$.publishReview') = 1 AND review_id IS NULL`;
+export const SUPERVISOR_MEMORY_DDL = [
+    `CREATE INDEX IF NOT EXISTS supervisor_events_subject ON supervisor_events(workspace, session_id, ${SUPERVISOR_EVENT_SUBJECT}, seq)`,
+    `CREATE INDEX IF NOT EXISTS supervisor_events_subject_branch ON supervisor_events(workspace, session_id, ${SUPERVISOR_EVENT_SUBJECT}, ${SUPERVISOR_EVENT_BRANCH}, seq)`,
+    `CREATE INDEX IF NOT EXISTS supervisor_events_pending_publication ON supervisor_events(seq) WHERE ${SUPERVISOR_PENDING_PUBLICATION}`,
+];
+
 export const SUPERVISOR_EVENT_DDL = [
     `CREATE TABLE IF NOT EXISTS supervisor_events (
         seq INTEGER PRIMARY KEY,
@@ -108,6 +117,7 @@ export const SUPERVISOR_EVENT_DDL = [
              ON supervisor_events(${scope}, ${filters}seq)`)),
     `CREATE INDEX IF NOT EXISTS supervisor_events_requested
      ON supervisor_events(workspace, session_id, seq) WHERE requested = 1`,
+    ...SUPERVISOR_MEMORY_DDL,
     `CREATE TABLE IF NOT EXISTS supervisor_event_changes (
         seq INTEGER PRIMARY KEY,
         event_seq INTEGER NOT NULL REFERENCES supervisor_events(seq),

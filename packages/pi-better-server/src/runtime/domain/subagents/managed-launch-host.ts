@@ -24,22 +24,29 @@ import { Worker } from "node:worker_threads";
 import { processExists } from "./spawn.ts";
 import type { ManagedLaunchPort } from "./managed-launch-port.ts";
 import type { SharedSubagentLaunchJournal, SharedSubagentOwner } from "./shared-operation-coordinator/src/shared-subagent-launch.ts";
+import type { LaunchAttempt } from "./shared-operation-coordinator/src/subagent-launch.ts";
 import { sharedSubagentOwnerKey } from "./shared-operation-coordinator/src/shared-subagent-launch.ts";
 import { loadLaunchSnapshot } from "./catalog-runtime.ts";
+import type { SupervisorEvidenceScope } from "./supervisor-evidence.ts";
 import { stopRun } from "./stop.ts";
 import { sharedProcessStartToken } from "./process-identity.mjs";
 import { resolveSharedSdkMain } from "./shared-sdk-main.ts";
 import { loadRunRecord } from "./output-payload.ts";
-import { parseRunForLifecycle } from "./parse.ts";
+import { parseRun, readRunTranscript } from "./parse.ts";
 import { readBoundedTail } from "./shared-log-utils.ts";
+import { readSupervisionDecision } from "./supervision-decision.mjs";
+import { loadConfig, normalizeConcurrencyCap } from "./config.ts";
 
 type SharedLaunch = { journal: SharedSubagentLaunchJournal; owner: SharedSubagentOwner; path: string;
     verify(): void; generationLease?: number; sdkMain?: string; ordinary?: boolean };
 
-type SupervisionRequest = {
+export type SupervisionRequest = {
     subject: { workspace: string; sessionId: string; branchId: string };
     requestId: string;
 };
+
+const supervisionConsumer = "investigative-supervisor";
+const supervisionBudget = { modelRounds: 8, toolCalls: 16 } as const;
 
 function supervisionOwner({ subject }: SupervisionRequest) {
     return JSON.stringify(["supervision", subject.workspace, subject.sessionId, subject.branchId]);
@@ -182,6 +189,24 @@ export class ManagedSubagentHost {
     private capacityFor = createOwnerCapacityGates(({ pid, start }: { pid: number; start: string }) =>
         listActiveMetasForParent(pid).filter(meta => meta.spawnPidStartTime === start && effectiveStatus(meta) === "running").length
         + this.journal.unresolvedAttempts().filter((attempt: any) => attempt.capacityOwner?.pid === pid && attempt.capacityOwner?.start === start && !readMeta(attempt.id)).length);
+
+    private managedCapacityAvailable(count: number, supervisor: boolean) {
+        // Ordinary-only operation keeps the original per-parent capacity domain.
+        // During mixed work share the configured daemon cap across foreground owners.
+        if (!supervisor && ![...this.known.values()].some(meta => meta.purpose === "supervision")) return true;
+        let running = 0, supervision = 0;
+        for (const { id } of this.known.values()) {
+            const meta = readMeta(id);
+            if (!meta || effectiveStatus(meta) !== "running") continue;
+            running++;
+            if (meta.purpose === "supervision") supervision++;
+        }
+        const unpublished = this.journal.unresolvedAttempts().filter(attempt => !readMeta(attempt.id));
+        running += unpublished.length;
+        supervision += unpublished.filter(attempt => (attempt.recoveryMeta as RunMeta | undefined)?.purpose === "supervision").length;
+        const cap = normalizeConcurrencyCap(loadConfig().maxConcurrent);
+        return running + count <= cap && (!supervisor || supervision + count <= Math.max(1, cap - 1));
+    }
     get cleaningRegistry() { return this.registryCleanup !== undefined; }
     get busy() { return this.pending > 0 || Boolean(this.failureResponse || this.failureWorkerExit) || this.cleaningRegistry; }
     status() {
@@ -380,7 +405,8 @@ export class ManagedSubagentHost {
             const host = this;
             const port: ManagedLaunchPort = {
                 get shared() { return host.current.ordinary === true; },
-                get supervision() { return host.current.supervision === true; },
+                get supervisorScope() { return host.current.supervisorScope; },
+                get supervisorBudget() { return host.current.supervisorBudget; },
                 ...(host.shared && { authorizeConversation(meta: RunMeta) {
                     const row = host.authorizedAttempt(host.current, meta.id);
                     if (row.attempt.sessionId !== meta.sessionId || row.writer.instance !== meta.management?.instance
@@ -403,7 +429,15 @@ export class ManagedSubagentHost {
                 capacity: () => {
                     const gate = host.capacityFor(host.current);
                     const shared = host.shared;
-                    if (!shared) return gate;
+                    if (!shared) {
+                        const supervisor = Boolean(host.current.supervisorScope);
+                        return {
+                            get pending() { return gate.pending; },
+                            tryReserve: (count, cap) => host.managedCapacityAvailable(gate.pending + count, supervisor) && gate.tryReserve(count, cap),
+                            commit: gate.commit,
+                            release: gate.release,
+                        };
+                    }
                     const { ownerKey, key } = host.current;
                     return {
                         get pending() { return gate.pending; },
@@ -420,7 +454,7 @@ export class ManagedSubagentHost {
                 attempt: () => host.shared ? `sa_${Date.now().toString(36)}_${randomBytes(12).toString("hex")}` : nextRunId(),
                 workerCommand: args => ({ file: process.execPath, fileArgs: [fileURLToPath(new URL("./managed-worker.mjs", import.meta.url)), ...args] }),
                 snapshot: async configuration => {
-                    if (host.shared || host.current.supervision) return loadLaunchSnapshot(configuration);
+                    if (host.shared || host.current.supervisorScope) return loadLaunchSnapshot(configuration);
                     const command = host.catalog.connection();
                     command({ type: "runtime_register_catalog", cwd: host.current.owner.workspace,
                         sessionId: host.current.owner.sessionId, authority: host.current.catalogAuthority });
@@ -435,7 +469,7 @@ export class ManagedSubagentHost {
                         host.current.key = `${host.current.baseKey}:${input.id}`;
                         host.current.digest = launchDigest({ key: host.current.key, runId: host.current.priorRunId });
                         host.journal.accept(host.current.ownerKey, host.current.key, host.current.digest, host.epoch);
-                    } else if (host.current.supervision) {
+                    } else if (host.current.supervisorScope) {
                         const permissions = intersectContinuationPermissions({}, host.readPermissions?.());
                         if (launchDigest(permissions) !== launchDigest(host.current.permissions)) throw new Error("supervision-permissions-changed");
                     } else {
@@ -447,12 +481,16 @@ export class ManagedSubagentHost {
                     const attempt = host.journal.prepare(host.current.ownerKey, host.current.key, host.epoch, { ...input, preflightDigest, policyDigest,
                         ...(host.shared && { sdkMain: host.sharedSdkMain }),
                         capacityOwner: { pid: host.current.pid, start: host.current.start },
-                        launchAuthority: host.current.launchAuthority ?? { owner: host.current.owner, pid: host.current.pid, start: host.current.start, settings: host.current.settings, model: host.current.model, projectTrusted: host.current.projectTrusted, background: host.current.background, activeProviders: host.current.activeProviders, permissions: host.current.permissions } });
+                        launchAuthority: host.current.supervisorScope
+                            ? { ...host.current.launchAuthority, initiator: { kind: "runtime", root: host.root }, consumer: supervisionConsumer,
+                                budget: host.current.supervisorBudget }
+                            : host.current.launchAuthority ?? { owner: host.current.owner, pid: host.current.pid, start: host.current.start, settings: host.current.settings, model: host.current.model, projectTrusted: host.current.projectTrusted, background: host.current.background, activeProviders: host.current.activeProviders, permissions: host.current.permissions } });
                     return { PI_MANAGED_SUBAGENT: JSON.stringify({ path: host.path, owner: host.current.ownerKey,
                         key: host.current.key, epoch: host.epoch, id: input.id, token: attempt.token,
                         ...(host.shared && { shared: 1, generationLease: host.shared.generationLease !== undefined }) }) };
                 },
                 spawned: (id, pid) => { host.journal.spawned(host.current.ownerKey, host.current.key, host.epoch, id, pid, processStartToken(pid)); setImmediate(() => host.healthChanged?.(id)); },
+                published: meta => { if (!host.shared) host.known.set(meta.id, meta); },
                 ...(host.shared && { observeExit(id: string, exit: Promise<void>) {
                     // Exit completion can reject after a terminal run file is
                     // written, for example if assignment publication is busy.
@@ -553,56 +591,115 @@ export class ManagedSubagentHost {
         return this.dispatch(() => this.grant(command.authority), command.authority, onAccepted);
     }
 
-    /** W0, trusted in-process only. The fixture owns the mapped evidence tool and its scope. */
-    async launchSupervision(input: SupervisionRequest & { prompt: string; maxMinutes?: number }) {
-        const { subject: { workspace, sessionId, branchId }, requestId, prompt, maxMinutes = 1 } = input;
-        const scope = { subject: { workspace, sessionId, branchId }, requestId };
+    /** Trusted in-process entry point. Only the runtime can supply evidence grants. */
+    async launchSupervision(input: { subject: SupervisorEvidenceScope; requestId: string; prompt: string; maxMinutes?: number; sandbox?: boolean;
+        limits?: { modelRounds?: number; toolCalls?: number } }) {
+        const { subject: { workspace, sessionId, branchId, sessionFile, sources }, requestId, prompt, maxMinutes = 1, sandbox } = input;
+        const budget = { modelRounds: input.limits?.modelRounds ?? supervisionBudget.modelRounds,
+            toolCalls: input.limits?.toolCalls ?? supervisionBudget.toolCalls };
+        if (!Number.isFinite(maxMinutes) || maxMinutes <= 0 || maxMinutes > 1
+            || !Number.isSafeInteger(budget.modelRounds) || budget.modelRounds < 1 || budget.modelRounds > supervisionBudget.modelRounds
+            || !Number.isSafeInteger(budget.toolCalls) || budget.toolCalls < 0 || budget.toolCalls > supervisionBudget.toolCalls) {
+            throw new Error("Runtime supervision limits exceed the admitted budget.");
+        }
+        const subject = { workspace, sessionId, branchId, sessionFile, sources: sources?.map(source => ({ ...source })),
+            assertCurrent: input.subject.assertCurrent };
+        const grant = {
+            purpose: "supervision", requestId, subject: { workspace, sessionId, branchId, sessionFile },
+            sources: subject.sources?.map(({ tool, adapter, resource, requiresNetwork }) => ({ tool, adapter, resource, requiresNetwork })),
+        };
         return this.dispatch(() => {
+            subject.assertCurrent?.();
             const start = processStartToken(process.pid);
-            if (this.shared || this.sharedClosed || !start || !sessionId || !branchId || !requestId
+            if (this.shared || this.sharedClosed || !start || !sessionId || !branchId || !requestId || !prompt || !sessionFile
                 || workspace !== realpathSync(workspace) || !statSync(workspace).isDirectory()) {
                 throw new Error("Runtime supervision launch authority unavailable.");
             }
             return {
-                key: requestId, tool: "subagent_spawn", supervision: true,
-                owner: { workspace }, ownerKey: supervisionOwner(scope), pid: process.pid, start,
+                key: requestId, tool: "subagent_spawn", owner: { workspace }, pid: process.pid, start,
                 permissions: intersectContinuationPermissions({}, this.readPermissions?.()),
-                launchAuthority: { purpose: "supervision", ...scope },
-                params: { prompt, role: "role.supervisor", tools: "supervisor_evidence_read", skills: [],
-                    max_minutes: maxMinutes, callback: false, isolation: false, sandbox: false },
+                launchAuthority: grant,
+                supervisorBudget: budget,
+                params: { prompt, role: "role.supervisor", skills: [], max_minutes: maxMinutes, callback: false, isolation: false, sandbox },
             };
-        });
+        }, undefined, undefined, subject);
+    }
+
+    /** Reconcile a lost reply by request identity before deciding whether to retry. */
+    reconcileSupervision(scope: SupervisionRequest) {
+        if (this.shared || this.sharedClosed) throw new Error("Runtime supervision launch authority unavailable.");
+        this.journal.current(this.epoch);
+        const intent = this.journal.read(supervisionOwner(scope), scope.requestId);
+        if (!intent) return { state: "absent" as const };
+        const [attempt, extra] = JSON.parse(intent.attempts) as LaunchAttempt[];
+        if (!attempt) return { state: intent.state === "returned" ? "not_launched" as const : "pending" as const };
+        const frozen = attempt.recoveryMeta as RunMeta | undefined;
+        const authority = attempt.launchAuthority as { initiator?: { kind: string; root: string }; consumer?: string;
+            budget?: { modelRounds: number; toolCalls: number } } | undefined;
+        const subject = frozen?.supervision;
+        // W0 attempts have the same root and subject binding in their frozen metadata.
+        const initiator = { kind: "runtime" as const, root: this.root };
+        if (extra || frozen?.purpose !== "supervision" || frozen.id !== attempt.id || frozen.sessionId !== attempt.sessionId
+            || frozen.management?.root !== this.root || !frozen.catalog || !frozen.recipe || !subject
+            || frozen.recipe.attemptId !== attempt.id || frozen.recipe.sessionId !== attempt.sessionId
+            || supervisionOwner({ subject, requestId: scope.requestId }) !== intent.owner
+            || (authority?.initiator !== undefined && (authority.initiator.kind !== initiator.kind || authority.initiator.root !== initiator.root))
+            || (authority?.consumer !== undefined && authority.consumer !== supervisionConsumer)) {
+            throw new Error("Runtime supervision attempt identity unavailable.");
+        }
+        return {
+            state: "attempt" as const, runId: attempt.id, attemptId: frozen.recipe.attemptId, sessionId: attempt.sessionId,
+            launchEpoch: intent.epoch, launchState: attempt.state, bootstrapped: attempt.bootstrapped === true,
+            initiator, subject, consumer: supervisionConsumer, catalog: frozen.catalog,
+            model: frozen.model, effort: frozen.effort, tools: frozen.recipe.tools, budget: authority?.budget,
+        };
     }
 
     private supervisionRun(scope: SupervisionRequest, id: string, allowRetained: boolean) {
-        this.journal.current(this.epoch);
-        const intent = this.journal.read(supervisionOwner(scope), scope.requestId);
-        const attempt = intent && JSON.parse(intent.attempts).find((entry: { id: string }) => entry.id === id);
-        if (!attempt) throw new Error("Runtime supervision attempt unavailable for this subject.");
+        const attempt = this.reconcileSupervision(scope);
+        if (attempt.state !== "attempt" || attempt.runId !== id) throw new Error("Runtime supervision attempt unavailable for this subject.");
         const loaded = loadRunRecord(id);
         const meta = loaded.kind === "ok" && (allowRetained || !loaded.retained) ? loaded.meta : undefined;
-        if (!meta || meta.purpose !== "supervision" || meta.sessionId !== attempt.sessionId || meta.cwd !== scope.subject.workspace) {
+        if (!meta || meta.purpose !== "supervision" || meta.sessionId !== attempt.sessionId || meta.cwd !== scope.subject.workspace
+            || meta.management?.root !== this.root) {
             throw new Error("Runtime supervision run evidence unavailable.");
         }
-        return meta;
+        return { attempt, meta };
+    }
+
+    readSupervisionStatus(scope: SupervisionRequest, id: string) {
+        return this.supervisionRun(scope, id, true).meta.status;
     }
 
     readSupervisionResult(scope: SupervisionRequest, id: string) {
-        const meta = this.supervisionRun(scope, id, true);
-        return { status: meta.status, timingStop: meta.timing?.stopReason,
-            answer: meta.status === "completed" && !meta.timing?.stopReason ? parseRunForLifecycle(id).finalText : undefined,
-            log: readBoundedTail(meta.logPath, 64 * 1024) };
+        const { attempt, meta } = this.supervisionRun(scope, id, true);
+        const answer = meta.status === "completed" && !meta.timing?.stopReason ? parseRun(id).finalText : undefined;
+        const log = readBoundedTail(meta.logPath, 64 * 1024);
+        const budgetStop = meta.status === "failed" ? /^Supervisor budget exhausted: (model-rounds|tool-calls)$/m.exec(log.text)?.[1] : undefined;
+        const evidence = answer === undefined ? [] : readRunTranscript(id, { maxBytes: 16 * 1024 * 1024, maxEntries: 128 }).entries.flatMap(entry => {
+            if (entry.type !== "tool" || entry.isError || entry.state !== "completed" || !entry.name.startsWith("supervisor_read_")) return [];
+            const details = (entry.result as { details?: { reference?: { id: string; source: string; target: string }; evidence?: unknown } })?.details;
+            const reference = details?.reference;
+            if (!reference || !/^read:[a-f0-9-]{36}$/.test(reference.id) || typeof reference.source !== "string" || typeof reference.target !== "string") return [];
+            const file = reference.source === "file" ? details?.evidence as { text?: unknown; truncated?: boolean } | undefined : undefined;
+            const source = typeof file?.text === "string" ? file.text : JSON.stringify(details?.evidence);
+            return [{ ...reference, toolCallId: entry.id, ...(source !== undefined && {
+                excerpt: source.slice(0, 1024), truncated: source.length > 1024 || file?.truncated === true,
+            }) }];
+        });
+        return { attempt, status: meta.status, timingStop: meta.timing?.stopReason, classification: meta.lifecycleClassification,
+            budgetStop, answer, ...(answer !== undefined && readSupervisionDecision(answer)), evidence, log };
     }
 
     stopSupervision(scope: SupervisionRequest, id: string) {
-        const meta = this.supervisionRun(scope, id, false);
+        const { meta } = this.supervisionRun(scope, id, false);
         if (meta.management?.root !== this.root || meta.management.instance !== this.instance || meta.management.epoch !== this.epoch) {
             throw new Error("Runtime supervision writer authority unavailable.");
         }
         return stopRun(id);
     }
 
-    private dispatch(admit: () => any, authority?: unknown, onAccepted?: (id: string) => void) {
+    private dispatch(admit: () => any, authority?: unknown, onAccepted?: (id: string) => void, supervisorScope?: SupervisorEvidenceScope) {
         this.pending++;
         const requestId = ++this.requestSequence;
         this.requestRecords.set(requestId, { kind: 'launch-request', id: requestId, phase: 'queued-unaccepted',
@@ -625,8 +722,12 @@ export class ManagedSubagentHost {
                 }
             }
             // A retried tool call keeps its accepted recipient even after Goal/branch edits.
-            const ownerKey = record.supervision ? record.ownerKey : this.shared ? sharedSubagentOwnerKey(record.owner) : JSON.stringify([record.owner.workspace, record.owner.sessionId]);
-            const digest = launchDigest({ tool: record.tool, params: record.params });
+            const ownerKey = supervisorScope ? supervisionOwner({ subject: supervisorScope, requestId: record.key })
+                : this.shared ? sharedSubagentOwnerKey(record.owner) : JSON.stringify([record.owner.workspace, record.owner.sessionId]);
+            const limits = record.supervisorBudget;
+            const tighterLimits = supervisorScope && (limits.modelRounds !== supervisionBudget.modelRounds || limits.toolCalls !== supervisionBudget.toolCalls);
+            const digest = launchDigest({ tool: record.tool, params: record.params, ...(supervisorScope && { evidence: record.launchAuthority }),
+                ...(tighterLimits && { limits }) });
             const intent = this.journal.accept(ownerKey, record.key, digest, this.epoch,
                 record.ordinary ? this.sharedOwnerKeys(record) : undefined);
             onAccepted?.(`launch-progress:${launchDigest([ownerKey, record.key])}`);
@@ -639,11 +740,11 @@ export class ManagedSubagentHost {
                 return this.recoveredResult(intent);
             }
             try {
-                this.current = { ...record, ownerKey, authority, grantDigest: authority ? launchDigest(record) : undefined };
+                this.current = { ...record, ownerKey, authority, supervisorScope, grantDigest: authority ? launchDigest(record) : undefined };
                 this.acceptedRequestLive = true;
                 await this.initialize();
                 this.api.events.emit("pi-better-sandbox:policy", { state: "enabled", ...record.permissions });
-                const context = record.supervision
+                const context = supervisorScope
                     ? { ...this.session.extensionRunner.createContext(), cwd: record.owner.workspace, model: undefined, hasUI: false, isProjectTrusted: () => false }
                     : this.executionContext(record);
                 const tool = this.session.extensionRunner.getToolDefinition(record.tool);

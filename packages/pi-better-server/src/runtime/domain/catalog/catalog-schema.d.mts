@@ -1,4 +1,5 @@
 import { type ThinkingLevel } from "./thinking.mjs";
+import { type SupervisorToolAllowlist } from "./supervisor-tool-policy.mjs";
 export type { ThinkingLevel };
 export declare const CATALOG_SCHEMA_VERSION: "pi-agent/v1";
 export type CatalogSchemaVersion = typeof CATALOG_SCHEMA_VERSION;
@@ -190,6 +191,7 @@ interface DefinitionBase {
 export interface RoleDefinition extends DefinitionBase {
     kind: "role";
     defaults: PortablePreferences;
+    toolAllowlist?: SupervisorToolAllowlist;
 }
 export interface AgentDefinition extends DefinitionBase {
     kind: "agent";

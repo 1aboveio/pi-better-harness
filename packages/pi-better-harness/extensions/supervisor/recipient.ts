@@ -12,8 +12,10 @@ import { readGoalPreferences } from "pi-better-goal/src/preferences.ts";
 import { restoreOutcome } from "../task-context/outcome-state.ts";
 import { scenarioRevision } from "../settings/supervisor.ts";
 import { handoffScenario, isEventScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
+import { isSupervisorScopeRevision, matchesSupervisorScope, supervisorSubjectOwner } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { reconcileSupervisorDelivery } from "./delivery.ts";
-import { scopeEvidence } from "./evidence.ts";
+import { supervisorAssignment } from "pi-better-subagents/supervisor-client.mjs";
+import { observeSupervisorSubject } from "./evidence.ts";
 import { verifyRuntimeOwner, type EmbeddedHost, type RuntimeOwner } from "../shared-runtime-profile.ts";
 
 type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery };
@@ -43,6 +45,17 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   const waiting = new Set<(value?: Attachment) => void>();
   let eventWake = false;
   let readingEvents = false;
+  let lastObservation: { active: ExtensionContext; leaf: string | null; idle: boolean; snapshot: ReturnType<typeof observeSupervisorSubject> } | undefined;
+  function subjectObservation(active: ExtensionContext, agentDir?: string) {
+    const file = active.sessionManager.getSessionFile();
+    const leaf = active.sessionManager.getLeafId();
+    const idle = active.isIdle();
+    if (file && existsSync(file) && lastObservation?.active === active && lastObservation.leaf === leaf && lastObservation.idle === idle)
+      return lastObservation.snapshot;
+    const snapshot = observeSupervisorSubject(active, agentDir);
+    lastObservation = snapshot.coverage === "observed" ? { active, leaf, idle, snapshot } : undefined;
+    return snapshot;
+  }
   const available = () => {
     const sessionId = ctx?.sessionManager.getSessionId();
     if (embedded) return !!sessionId && !!events && !!scenarioRevision("stall-diagnosis", sessionId);
@@ -60,7 +73,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       schedule();
     });
     if (!attached || attached !== connection) throw new Error("Supervisor owner disconnected");
-    const timer = setTimeout(() => attached.client.close(), 5000);
+    const timer = setTimeout(() => attached.client.close(), action === "event-investigate" ? 45_000 : 5000);
     try { return (await attached.client.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action, ...fields })).data; }
     finally { clearTimeout(timer); }
   }
@@ -193,6 +206,11 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         attached.onEvent(({ event }) => {
           const wake = event as { type?: string; reviewId?: string; eventId?: string; nonce?: string; branch?: string; outcome?: string } | undefined;
           if (wake?.type === "runtime_supervisor_event_ready") { eventWake = true; schedule(); return; }
+          if (wake?.type === "runtime_supervisor_subject_observe" && wake.nonce && ctx === active && events) {
+            const snapshot = subjectObservation(active, agentDir);
+            void attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "observe-subject", nonce: wake.nonce, snapshot }).catch(() => {});
+            return;
+          }
           if (wake?.type === "runtime_supervisor_event_verify" && wake.eventId && wake.nonce && events && ctx === active) {
             let fresh = false;
             try { fresh = events.verify(active, wake.eventId, wake.branch); } catch { /* The original scope is unavailable. */ }
@@ -201,7 +219,9 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
           }
           if (wake?.type === "runtime_supervisor_scope_verify" && wake.nonce && ctx === active) {
             const branch = active.sessionManager.getBranch();
-            const fresh = branch.some(entry => entry.id === wake.branch) && scopeEvidence(branch)?.outcomeId === wake.outcome;
+            const owner = supervisorSubjectOwner(agentDir, active.cwd, active.sessionManager.getSessionId());
+            const fresh = !!owner && typeof wake.branch === "string" && typeof wake.outcome === "string" && matchesSupervisorScope(
+              owner, branch, { branchId: wake.branch, outcomeId: wake.outcome }, supervisorAssignment(owner));
             void attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "verify-scope", nonce: wake.nonce, fresh }).catch(() => {});
             return;
           }
@@ -251,6 +271,10 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
           let fresh = false;
           try { fresh = events.verify(active, wake.eventId); } catch { /* The scope is unavailable. */ }
           void connected.request(SUPERVISOR_RECIPIENT_COMMAND, { action: "verify-event", nonce: wake.nonce, fresh }).catch(() => {});
+        }
+        if (wake.type === "runtime_supervisor_subject_observe" && events) {
+          const snapshot = subjectObservation(active);
+          void connected.request(SUPERVISOR_RECIPIENT_COMMAND, { action: "observe-subject", nonce: wake.nonce, snapshot }).catch(() => {});
         }
       });
       const { instanceId, capabilities } = await connected.ready;
@@ -303,9 +327,10 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       const eventFresh = () => !isEventScenario(scenario) || !!eventId && events?.verify(active, eventId, branch) === true;
       let claimId: string | undefined;
       const result = await reconcileSupervisorDelivery(pi, {
+        agentDir: getAgentDir(),
         currentContext: current,
         allowsNoTurnAppend: () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario, owner.sessionId) === revision &&
-          eventFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId),
+          eventFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId, outcomeRevision),
         async claimPending() {
           if (!idle()) return false;
           const reply = await request("claim", binding);
@@ -404,6 +429,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   pi.on("session_compact", boundary);
   pi.on("session_shutdown", () => {
     ctx = undefined;
+    lastObservation = undefined;
     clearTimeout(retry);
     retry = undefined;
     opening?.abort();
@@ -459,7 +485,7 @@ function observeNames(directory: string, names: readonly string[], changed: () =
   };
 }
 
-function goalAllowsAppend(ctx: ExtensionContext, goalId: string | null | undefined) {
+function goalAllowsAppend(ctx: ExtensionContext, goalId: string | null | undefined, scopeRevision: string) {
   if (process.env.PI_BETTER_GOAL_DISABLE_WAKE === "1" || process.env.PI_BETTER_EXTENSION_DISABLE_WAKE === "1") return false;
   try {
     if (!readGoalPreferences().autoContinue) return false;
@@ -467,7 +493,8 @@ function goalAllowsAppend(ctx: ExtensionContext, goalId: string | null | undefin
     const goal = reconstructGoalSnapshot(branch);
     const outcome = restoreOutcome(branch, goal);
     const boundGoal = goalId ?? outcome?.goalId;
-    return outcome?.status === "active" && goal?.status !== "paused" && goal?.status !== "budgetLimited" &&
+    return (outcome?.status === "active" || isSupervisorScopeRevision(scopeRevision) && outcome?.status !== "paused") &&
+      goal?.status !== "paused" && goal?.status !== "budgetLimited" &&
       (!boundGoal || goal?.goalId === boundGoal && goal.status === "active");
   } catch { return false; }
 }

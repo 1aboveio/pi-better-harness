@@ -42,6 +42,399 @@ function consoleBrowser(t, name) {
   return browser;
 }
 
+test("Daemon investigates an instruction-only stall and the Console delivers the edited decision", {timeout:120000}, async t => {
+  register();
+  const { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+  const { createAssistantMessageEventStream, InMemoryCredentialStore } = await import("@earendil-works/pi-ai");
+  const { openSupervisorClient } = await import("pi-better-subagents/supervisor-client.mjs");
+  const { installSupervisor } = await import("../extensions/supervisor/index.ts");
+  const { waitFor } = await import("../../pi-better-server/test/helpers.ts");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "investigation-")));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "workspace");
+  const socketRoot = Buffer.byteLength(join(root, "s", "pi-server.sock")) <= 103 ? root : process.cwd();
+  const serverDir = [..."ijklmnopqr"].map(name => join(socketRoot, name)).find(path => {
+    try { mkdirSync(path); return true; }
+    catch (error) { if (error.code !== "EEXIST") throw error; return false; }
+  });
+  assert.ok(serverDir, "a private daemon socket directory is available");
+  mkdirSync(join(agentDir, "agents"), { recursive:true });
+  mkdirSync(workspace);
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const prevStall = process.env.PI_BETTER_STALL_MS;
+  const registration = {version:1, agentDir, serverDir};
+  const manager = SessionManager.create(workspace, join(agentDir, "sessions"));
+  const scope = {workspace, sessionId:manager.getSessionId()};
+  const saveSettings = ({enabled = true, selected = true, correction = true, revision = "initial", classifier = ""} = {}) => {
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({piBetterHarness:{
+      supervisorMode:{enabled, scope:"selected", sessionIds:selected ? [scope.sessionId] : [], revision,
+        scenarios:["stall-diagnosis", ...(correction ? ["scope-review"] : [])],
+        gate:{mode:classifier ? "Decision" : "Rule", classifier, conditions:["repeated-read"], cooldownSeconds:0}},
+      subagents:{providerExtensions:{openai:new URL("../../pi-better-server/test/support/investigation-model.ts", import.meta.url).pathname}},
+    }}));
+  };
+  saveSettings();
+  writeFileSync(join(agentDir, "agents", "settings.json"), JSON.stringify({version:1, defaults:{"role.supervisor":{model:"openai/gpt-4.1", effort:"off"}}}));
+  writeFileSync(join(agentDir, "server-registration-v1.json"), JSON.stringify(registration));
+  writeFileSync(join(agentDir, "auth.json"), JSON.stringify({openai:{type:"api_key", key:"offline"}}));
+  writeFileSync(join(workspace, "build-map.txt"), "The fixture points at the archive instead of the current build.");
+  writeFileSync(join(workspace, "archive.txt"), "The archived build is idle.");
+  const env = {...process.env, PI_CODING_AGENT_DIR:agentDir, PI_SERVER_DIR:serverDir};
+  delete env.PI_SERVER_ACTIVATION_ID;
+  delete env.PI_SERVER_RUNTIME_MANIFEST;
+  delete env.PI_SERVER_GUARDIAN_REBIND;
+  delete env.PI_SERVER_GUARDED_CHILD;
+  let daemon, exited, session, approvedReview;
+  async function startDaemon() {
+    daemon = fork(new URL("../../pi-better-server/test/support/work-daemon.ts", import.meta.url), [], {
+      execArgv:["--import", "tsx"], env, stdio:["ignore", "ignore", "inherit", "ipc"],
+    });
+    exited = once(daemon, "exit");
+    await Promise.race([once(daemon, "message"), exited.then(([code]) => { throw Error(`Investigation daemon exited before ready (${code})`); })]);
+  }
+  async function stopDaemon() {
+    if (daemon.exitCode === null && daemon.signalCode === null) daemon.send("stop");
+    const timeout = setTimeout(() => daemon.kill("SIGKILL"), 4000);
+    try { await exited; } finally { clearTimeout(timeout); }
+  }
+  t.after(async () => {
+    try {
+      if (session) { await session.extensionRunner.emit({type:"session_shutdown", reason:"quit"}); session.dispose(); }
+      await stopDaemon();
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+      if (prevStall === undefined) delete process.env.PI_BETTER_STALL_MS; else process.env.PI_BETTER_STALL_MS = prevStall;
+      rmSync(serverDir, {recursive:true, force:true});
+      rmSync(root, {recursive:true, force:true});
+    }
+  });
+  await startDaemon();
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.PI_BETTER_STALL_MS = "1";
+  const settingsManager = SettingsManager.inMemory({});
+  settingsManager.setProjectTrusted(true);
+  const resources = new DefaultResourceLoader({cwd:workspace, agentDir, settingsManager, noExtensions:true,
+    noSkills:true, noContextFiles:true, extensionFactories:[pi => installSupervisor(pi, openSupervisorClient)]});
+  await resources.reload();
+  const modelRuntime = await ModelRuntime.create({credentials:new InMemoryCredentialStore(), refreshOnCreate:false,
+    modelsPath:join(agentDir, "models.json"), modelsStorePath:join(agentDir, "models-store.json")});
+  const cost = {input:0, output:0, cacheRead:0, cacheWrite:0};
+  let rounds = 0;
+  modelRuntime.registerProvider("fixture-owner", {api:"openai-completions", baseUrl:"https://example.invalid", apiKey:"offline",
+    models:[{id:"owner", name:"Fixture owner", input:["text"], reasoning:false, contextWindow:128000, maxTokens:1024, cost}],
+    streamSimple(model) {
+      const stream = createAssistantMessageEventStream();
+      const call = ++rounds <= 3;
+      const stopReason = call ? "toolUse" : "stop";
+      const content = call ? [{type:"toolCall", id:`read-${rounds}`, name:"read", arguments:{path:"archive.txt"}}]
+        : [{type:"text", text:"The archived build is idle."}];
+      const message = {role:"assistant", api:model.api, provider:model.provider, model:model.id, stopReason, timestamp:Date.now(), content,
+        usage:{...cost, totalTokens:0, cost:{...cost,total:0}}};
+      stream.push({type:"start", partial:message});
+      stream.push({type:"done", reason:stopReason, message});
+      stream.end();
+      return stream;
+    },
+  });
+  ({session} = await createAgentSession({cwd:workspace, agentDir, settingsManager, resourceLoader:resources, sessionManager:manager, modelRuntime,
+    model:modelRuntime.getModel("fixture-owner", "owner")}));
+  await session.bindExtensions({mode:"print", onError:error => t.diagnostic(error.stack ?? error.error)});
+  const web = await consoleServer(t, agentDir);
+  const origin = new URL(web.url).origin;
+  const post = (op, fields = {}) => fetch(origin + "/api", {method:"POST", headers:{origin, "content-type":"application/json", authorization:`Bearer ${web.token}`},
+      body:JSON.stringify({action:"supervisor_reviews", op, ...fields})});
+  const api = async (op, fields = {}) => {
+    const response = await post(op, fields);
+    const data = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(data));
+    return data.result;
+  };
+  const events = () => api("events", {...scope, trigger:"repeated-read"});
+  const start = async (mode, repeated = true) => {
+    const cursor = (await events()).cursor;
+    rounds = repeated ? 0 : 3;
+    await session.prompt(`Check the current build. Start by reading archive.txt. case=${mode}`);
+    return cursor;
+  };
+  const after = async (cursor, predicate) => waitFor("managed investigation state", async () =>
+    (await api("events", {...scope, trigger:"repeated-read", after:cursor})).events.find(predicate));
+  const completed = cursor => after(cursor, row => !!row.diagnosis);
+  const steer = () => SessionManager.open(manager.getSessionFile()).getEntries().filter(entry =>
+    entry.type === "custom_message" && entry.customType === "pi-better-harness:supervisor-delivery");
+  const eventUrl = id => `${origin}/supervisor/events?${new URLSearchParams({...scope, eventId:id})}#${web.token}`;
+  const browser = process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1" ? consoleBrowser(t, "investigation") : undefined;
+  const find = await completed(await start("correction"));
+  assert.equal(find.investigation?.status, "accepted", JSON.stringify(find));
+  assert.equal(find.investigation.decision.disposition, "propose-steering");
+  assert.match(find.investigation.decision.summary, /archive instead of the current build/);
+  assert.deepEqual(find.investigation.evidence.map(({source,target}) => [source,target]), [["file", "build-map.txt"]]);
+  assert.equal(find.investigation.decision.steering.expectedResult, "The current build identifier is visible.");
+  assert.equal(find.investigation.decision.steering.verification, "Compare the identifier with the owner instruction.");
+  assert.ok(find.reviewId);
+  const replay = await api("event-review", {...scope, eventId:find.id});
+  assert.equal(replay.reviewId, find.reviewId);
+  assert.deepEqual(replay.investigation, find.investigation);
+  const consultation = session.extensionRunner.getToolDefinition("supervisor_review");
+  const consult = () => consultation.execute("consult", {scenario:"stall-diagnosis"}, undefined, undefined, session.extensionRunner.createContext());
+  assert.equal((await consult()).details.investigation.runId, find.investigation.runId);
+  assert.equal((await api("pending")).pendingCount, 1);
+  assert.equal(steer().length, 0);
+
+  if (browser) {
+    await browser("open", eventUrl(find.id));
+    await browser("wait", "--text", "Repeated read");
+    await browser("wait", "--text", find.investigation.runId);
+    await browser("wait", "--text", "Propose steering");
+    await browser("find", "text", "Investigation evidence", "click", "--exact");
+    await browser("wait", "--text", "build-map.txt");
+    const captures = process.env.PI_SUPERVISOR_SCREENSHOTS;
+    if (captures) await browser("screenshot", join(captures, "1171-investigation.png"), "--full");
+    await browser("find", "role", "link", "click", "--name", "Open steering review", "--exact");
+    await browser("wait", ".supervisor-decisions button.primary:enabled");
+    await browser("find", "role", "button", "click", "--name", "Edit & send", "--exact");
+    const approved = "Read current-build.txt only.\nReport the build identifier.";
+    await browser("fill", ".supervisor-confirmation textarea", approved);
+    await browser("find", "role", "button", "click", "--name", "Send to session", "--exact");
+    await browser("wait", "--text", "Confirmation recorded.");
+    const confirmed = await waitFor("idle recipient receipt", async () => {
+      const review = await api("open", {id:find.reviewId});
+      return review.receipt && review;
+    });
+    const {receipt} = confirmed;
+    approvedReview = confirmed;
+    assert.deepEqual(steer().map(entry => [entry.id, entry.content]), [[receipt.entryId, approved]]);
+    assert.ok(SessionManager.open(manager.getSessionFile()).getBranch().some(entry => entry.id === receipt.entryId));
+    assert.equal(confirmed.approvedText, approved);
+    assert.equal(rounds, 4, "idle delivery does not wake the owner");
+    await browser("find", "role", "button", "click", "--name", "Refresh", "--exact");
+    await browser("wait", "--text", "Recipient receipt");
+    if (captures) await browser("screenshot", join(captures, "1171-idle-receipt.png"), "--full");
+    t.diagnostic(JSON.stringify({reviewId:find.reviewId, runId:find.investigation.runId, approvedText:confirmed.approvedText, receipt}));
+  }
+
+  const consultationCursor = await start("consultation", false);
+  const consulted = await consult();
+  assert.match(consulted.content[0].text, /propose-steering: .*archive instead of the current build/);
+  assert.equal(consulted.details.investigation.status, "accepted");
+  assert.notEqual(consulted.details.investigation.runId, find.investigation.runId);
+  assert.deepEqual((await api("events", {...scope, after:consultationCursor})).events, []);
+  assert.deepEqual((await api("list")).reviews.map(review => review.id), [find.reviewId]);
+  assert.equal(rounds, 4, "consultation does not wake the owner");
+
+  for (const disposition of ["no-action", "insufficient-evidence", "escalate"]) {
+    const row = await completed(await start(disposition));
+    assert.equal(row.investigation?.decision?.disposition, disposition, JSON.stringify(row));
+    assert.equal(row.investigation.decision.followUp.question, "Has the build identifier changed?");
+    assert.deepEqual(row.investigation.decision.followUp.evidence, row.investigation.decision.evidence);
+    assert.equal(row.reviewId, null);
+  }
+  const invalid = await completed(await start("invalid"));
+  assert.equal(invalid.investigation?.status, "invalid", JSON.stringify(invalid));
+  assert.equal(invalid.reviewId, null);
+  saveSettings({correction:false, revision:"no-scope-corrections"});
+  const filtered = await completed(await start("correction"));
+  assert.equal(filtered.investigation?.decision?.disposition, "propose-steering", JSON.stringify(filtered));
+  assert.equal(filtered.reviewId, null);
+  saveSettings({revision:"scope-corrections-restored"});
+  const staleCursor = await start("stale");
+  await waitFor("worker read evidence before revision changed", () => existsSync(join(workspace, "entered-stale")));
+  saveSettings({revision:"settings-revised"});
+  writeFileSync(join(workspace, "release-stale"), "complete model");
+  const stale = await completed(staleCursor);
+  assert.equal(stale.investigation?.status, "stale", JSON.stringify(stale));
+  assert.equal(stale.reviewId, null);
+
+  const cancelledCursor = await start("cancelled");
+  await waitFor("worker read evidence before replacement input", () => existsSync(join(workspace, "entered-cancelled")));
+  await start("replacement", false);
+  const cancelled = await completed(cancelledCursor);
+  assert.equal(cancelled.investigation?.status, "cancelled", JSON.stringify(cancelled));
+  assert.equal(cancelled.reviewId, null);
+
+  const disabledCursor = await start("disabled");
+  await waitFor("worker read additional evidence", () => existsSync(join(workspace, "entered-disabled")));
+  saveSettings({enabled:false, revision:"disabled"});
+  writeFileSync(join(workspace, "release-disabled"), "complete model");
+  const disabled = await completed(disabledCursor);
+  assert.ok(["stale", "cancelled"].includes(disabled.investigation?.status), JSON.stringify(disabled));
+  assert.equal(disabled.reviewId, null);
+  saveSettings({selected:false, revision:"deselected"});
+  const deselectedCursor = await start("deselected");
+  assert.deepEqual((await api("events", {...scope, after:deselectedCursor})).events, []);
+  assert.match((await consult()).content[0].text, /disabled for this session/);
+  assert.deepEqual((await api("list")).reviews.map(review => review.id), [find.reviewId]);
+  assert.equal(steer().length, process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1" ? 1 : 0);
+  assert.equal(rounds, 4, "deselection does not wake the owner");
+
+  let manualFinding, boundaryReviewId;
+  await t.test("R1: an explicit Console request investigates a classifier-skipped historical stall", async () => {
+    const classifier = {provider:"fixture-classifier", id:"gate"};
+    const registry = session.extensionRunner.createContext().modelRegistry;
+    registry.findOfType = (type, provider, id) =>
+      type === "classifier" && provider === classifier.provider && id === classifier.id ? classifier : undefined;
+    registry.classify = async () => ({...classifier, model:classifier.id, stopReason:"stop", answers:{gate:{type:"choice", choice:"skip"}}});
+    saveSettings({revision:"manual-history", classifier:"fixture-classifier/gate"});
+    const cursor = await start("historical");
+    const skipped = await after(cursor, () => true);
+    assert.equal(skipped.gate.source, "fixture-classifier/gate");
+    assert.equal(skipped.gate.result, "skip");
+    assert.equal(skipped.investigation, undefined);
+    const request = () => api("event-review", {...scope, eventId:skipped.id});
+    if (browser) {
+      await browser("open", eventUrl(skipped.id));
+      await browser("wait", "--text", "fixture-classifier/gate Skip");
+      await browser("find", "role", "button", "click", "--name", "Request review", "--exact");
+      await browser("wait", "--text", "Scoped review requested.");
+    } else {
+      assert.equal((await request()).requested, true);
+    }
+    const reviewed = await completed(cursor);
+    manualFinding = reviewed;
+    assert.equal(reviewed.investigation?.status, "accepted", JSON.stringify(reviewed));
+    assert.equal(reviewed.investigation.decision.disposition, "propose-steering");
+    assert.deepEqual(reviewed.investigation.evidence.map(({source,target}) => [source,target]), [["file", "build-map.txt"]]);
+    assert.equal(reviewed.requested, false);
+    assert.equal(reviewed.reviewId, null);
+    assert.equal(reviewed.delivery, null);
+    assert.deepEqual((await request()).investigation, reviewed.investigation);
+    assert.deepEqual((await api("list")).reviews.map(review => review.id), [find.reviewId]);
+    assert.equal(steer().length, browser ? 1 : 0);
+    assert.equal(rounds, 4, "the explicit request does not wake the owner model");
+    if (browser) {
+      await browser("wait", "--text", reviewed.investigation.runId);
+      await browser("wait", "--text", "Propose steering");
+      assert.equal(await browser("get", "count", ".supervisor-event[open] a[href*='review=']"), "0");
+    }
+    t.diagnostic(JSON.stringify({finding:"R1", eventId:reviewed.id, runId:reviewed.investigation.runId, gate:skipped.gate.result,
+      status:reviewed.investigation.status, reviewId:reviewed.reviewId, delivery:reviewed.delivery, ownerRounds:rounds}));
+  });
+
+  await t.test("R2: the managed verification method fits the review journal boundary", async () => {
+    saveSettings({revision:"verification-boundary"});
+    const accepted = await completed(await start("verification-limit"));
+    const rejected = await completed(await start("verification-over-limit"));
+    assert.equal(accepted.investigation?.status, "accepted", JSON.stringify(accepted));
+    assert.ok(accepted.reviewId);
+    boundaryReviewId = accepted.reviewId;
+    assert.equal((await api("open", {id:accepted.reviewId})).expected, "v".repeat(2048));
+    assert.equal(rejected.investigation?.status, "invalid", JSON.stringify(rejected));
+    assert.equal(rejected.reviewId, null);
+    assert.equal(rejected.delivery, null);
+    assert.deepEqual((await api("list")).reviews.map(review => review.id), [accepted.reviewId, find.reviewId]);
+    assert.equal(steer().length, browser ? 1 : 0);
+    assert.equal(rounds, 4);
+    t.diagnostic(JSON.stringify({finding:"R2", acceptedLength:2048, reviewId:accepted.reviewId, rejectedLength:2049, rejectedStatus:rejected.investigation.status}));
+  });
+
+  await stopDaemon();
+  const logPaths = [join(tmpdir(), "pi-better-subagents", "runs", find.investigation.runId, "output.log"),
+    join(agentDir, "subagents", "results", find.investigation.runId, "output.log")];
+  assert.ok(logPaths.some(existsSync), "the managed fixture produced an original run log");
+  for (const path of logPaths) rmSync(path, {force:true});
+
+  const { openStore } = await import("../../operation-coordinator/src/store.ts");
+  const store = openStore({path:join(agentDir, "operation-coordinator.sqlite")});
+  const legacyId = "legacy-finding-fixture";
+  const pendingIds = Array.from({length:17}, (_, index) => `interrupted-finding-${index}`);
+  const observation = {trigger:"repeated-read", at:1, branch:find.branch, outcome:find.outcome, outcomeRevision:find.outcomeRevision,
+    settingsRevision:"fixture", evidence:"An earlier archive investigation", timing:"Fixture observation",
+    gate:{source:"Rule", result:"review", reason:"Repeated reads"}};
+  try {
+    const journal = store.supervisorEvents();
+    // Legacy rows retain their scope revision as the subject selector when no stable subject ID was recorded.
+    const legacy = journal.record(scope, {...observation, id:legacyId, evidenceRevision:"legacy-evidence"});
+    const run = {version:1, runId:"sa_legacy_1", attemptId:"legacy-attempt", status:"running"};
+    journal.startInvestigation(legacy, run);
+    journal.diagnose(legacy, "Legacy finding", undefined, {...run, status:"accepted",
+      decision:{disposition:"no-action", summary:"Legacy finding", evidence:["legacy-ref"]},
+      evidence:[{id:"legacy-ref", source:"file", target:"removed-source.txt"}]});
+    const scoping = {...observation, subjectId:find.subjectId};
+    journal.record(scope, {...scoping, id:"older-sibling-branch", branch:"sibling-branch", evidenceRevision:"older-sibling"});
+    for (let index = 0; index < 32; index++) journal.record(scope, {...scoping, id:`other-history-${index}`, evidenceRevision:`other-evidence-${index}`,
+      ...(index === 0 && {trigger:"healthy-wait"})});
+    for (const [id, owner, patch] of [
+      ["foreign-workspace", {...scope, workspace:join(root, "sibling-workspace")}, {}],
+      ["foreign-session", {...scope, sessionId:"sibling-session"}, {}],
+      ["foreign-subject", scope, {subjectId:"sibling-subject"}],
+      ["foreign-branch", scope, {branch:"sibling-branch"}],
+    ]) journal.record(owner, {...scoping, ...patch, id, evidenceRevision:id});
+    for (const [index, id] of pendingIds.entries()) {
+      const pending = journal.record(scope, {...scoping, id, evidenceRevision:id});
+      const interruptedRun = {version:1, runId:`sa_interrupted_${index}`, attemptId:`interrupted-attempt-${index}`, status:"running"};
+      journal.startInvestigation(pending, interruptedRun);
+      journal.acceptInvestigation(pending, {...interruptedRun, status:"accepted", decision:find.investigation.decision}, find.subjectId, true);
+      assert.equal(journal.get(scope, id).reviewId, null);
+    }
+    const pending = journal.pendingInvestigationReviews();
+    assert.deepEqual(pending.map(row => row.id), pendingIds.slice(0, 16));
+    assert.deepEqual(journal.pendingInvestigationReviews(pending.at(-1).sequence).map(row => row.id), pendingIds.slice(16));
+  } finally { store.close(); }
+  await startDaemon();
+
+  const selection = {...scope, subjectId:find.subjectId, eventBranch:find.branch};
+  const ref = {...selection, eventId:find.id, evidenceId:find.investigation.evidence[0].id};
+  const first = await api("event-history", selection);
+  const second = await api("event-history", {...selection, cursor:first.nextCursor});
+  assert.equal(first.events.length, 32);
+  const saved = [...first.events, ...second.events];
+  assert.deepEqual(saved.map(row => row.id), [...pendingIds].reverse().concat(
+    Array.from({length:32}, (_, index) => `other-history-${31-index}`), find.id));
+  assert.equal(second.nextCursor, undefined);
+  const restored = await api("event-detail", {...selection, eventId:find.id});
+  assert.deepEqual([restored.outcomeRevision, restored.evidenceRevision, restored.investigation, restored.reviewId],
+    [find.outcomeRevision, find.evidenceRevision, find.investigation, find.reviewId]);
+  if (approvedReview) assert.deepEqual([restored.delivery.approvedText, restored.delivery.receipt], [approvedReview.approvedText, approvedReview.receipt]);
+  const interrupted = saved.slice(0, pendingIds.length);
+  assert.equal(new Set(interrupted.map(row => row.reviewId)).size, 17);
+  for (const row of interrupted) {
+    assert.ok(row.reviewId, `${row.id} has a review before explicit replay`);
+    assert.equal((await api("event-review", {...selection, eventId:row.id})).reviewId, row.reviewId);
+  }
+  const reopened = openStore({path:join(agentDir, "operation-coordinator.sqlite")});
+  try { assert.deepEqual(reopened.supervisorEvents().pendingInvestigationReviews(), []); }
+  finally { reopened.close(); }
+  const manual = await api("event-review", {...scope, subjectId:manualFinding.subjectId, eventBranch:manualFinding.branch, eventId:manualFinding.id});
+  assert.deepEqual([manual.investigation, manual.requested, manual.reviewId, manual.delivery], [manualFinding.investigation, false, null, null]);
+  assert.deepEqual(new Set((await api("list")).reviews.map(row => row.id)), new Set([find.reviewId, boundaryReviewId, ...interrupted.map(row => row.reviewId)]));
+  const retained = await api("event-evidence", ref);
+  assert.deepEqual([retained.availability, retained.excerpt, retained.runId, retained.evidenceRevision],
+    ["retained", "The fixture points at the archive instead of the current build.", find.investigation.runId, find.evidenceRevision]);
+  for (const patch of [{workspace:join(root, "sibling-workspace")}, {sessionId:"sibling-session"}, {subjectId:"sibling-subject"},
+    {eventBranch:"sibling-branch"}, {eventId:"foreign-branch"}, {evidenceId:"someone-elses-reference"}]) {
+    const denied = await post("event-evidence", {...ref, ...patch});
+    assert.equal(denied.ok, false);
+    assert.match((await denied.json()).error, /unavailable/);
+  }
+  const legacyScope = {...scope, subjectId:find.outcomeRevision, eventBranch:find.branch};
+  const legacy = await api("event-evidence", {...legacyScope, eventId:legacyId, evidenceId:"legacy-ref"});
+  assert.deepEqual([legacy.availability, legacy.runId, legacy.attemptId, legacy.evidenceRevision, legacy.target, legacy.excerpt],
+    ["unavailable", "sa_legacy_1", "legacy-attempt", "legacy-evidence", "removed-source.txt", undefined]);
+  if (browser) {
+    await browser("open", eventUrl(find.id));
+    await browser("wait", "--text", "Open subject history");
+    await browser("find", "role", "link", "click", "--name", "Open subject history", "--exact");
+    await browser("wait", "--text", "Saved subject history");
+    const siblingRows = () => browser("get", "count", '.supervisor-event a[href*="eventBranch=sibling-branch"]');
+    assert.equal(await siblingRows(), "0", "initial history is confined to the selected event branch");
+    await browser("find", "role", "button", "click", "--name", "Refresh", "--exact");
+    await browser("wait", ".panel-foot button:enabled");
+    assert.equal(await siblingRows(), "0", "refresh keeps the selected branch");
+    const earlierWait = `[...document.querySelectorAll('.supervisor-event-heading')].some(node => node.textContent.startsWith('Healthy wait'))`;
+    assert.equal(await browser("eval", earlierWait), "false");
+    await browser("find", "role", "button", "click", "--name", "Load older events", "--exact");
+    await browser("wait", "--fn", earlierWait);
+    assert.equal(await siblingRows(), "0", "older history keeps the selected branch");
+    await browser("find", "text", "Investigation evidence", "click", "--exact");
+    await browser("find", "role", "button", "click", "--name", "Inspect evidence: build-map.txt", "--exact");
+    await browser("wait", "--text", retained.excerpt);
+    await browser("wait", "--text", "Evidence provenance");
+    if (process.env.PI_SUPERVISOR_SCREENSHOTS) await browser("screenshot", join(process.env.PI_SUPERVISOR_SCREENSHOTS, "1173-subject-history.png"), "--full");
+    t.diagnostic(JSON.stringify({site:"Supervisor Events after Daemon replacement", subjectId:find.subjectId, eventId:find.id,
+      runId:retained.runId, evidenceId:retained.id, reviewId:find.reviewId, replayedReviewCount:interrupted.length,
+      siblingRows:0, pages:[first.events.length, second.events.length]}));
+  }
+});
+
 test("Supervisor route and module are served by the local console", async t => {
   const web = await consoleServer(t);
   const origin = new URL(web.url).origin;
@@ -435,7 +828,7 @@ test("late Supervisor event actions leave the newly selected filter and cursor i
     })()`));
     assert.deepEqual(result, {
       action:{op, fields:{workspace:"/workspace", sessionId:"A", eventId:"event-A"}},
-      refresh:{sessionId:"B", after:20}, filter:"?sessionId=B", rows:0, notice:"",
+      refresh:{sessionId:"B", includeSubject:true, after:20}, filter:"?sessionId=B", rows:0, notice:"",
     }, label);
   }
 });
