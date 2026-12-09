@@ -22,6 +22,7 @@ import { SERVER_VERSION } from "../version.ts";
 import { prepareSharedSubagentLaunch } from "./subagent-launch.ts";
 import { resolveSharedSdkMain } from "./domain/subagents/shared-sdk-main.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
+import { sharedBackgroundRead } from "./shared-background-read.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -206,7 +207,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     recoveryTimer.unref();
   };
   ports.set(root, resultPort);
-  const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1") : capabilities;
+  const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1", "runtime-shared-background-read-v1") : capabilities;
   if (subagents) localCapabilities.push("runtime-shared-subagent-v1");
   if (subagents && ordinarySubagents) localCapabilities.push("runtime-shared-subagent-tools-v1");
   const clients = new Set<ReturnType<typeof createLocalWorkClient>>();
@@ -234,6 +235,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     if (!work && type === "runtime_get_metrics") return Promise.resolve({ executor: { worker: "inactive" }, inboxDiagnosticsFresh: false });
     if (!work && (type === "runtime_get_snapshot" || type === "runtime_subscribe")) workScope(command.scope);
     if (reads.has(type)) return;
+    if (type === "runtime_background_tool" && requests.size >= 64) throw new Error("runtime-overloaded: Background request capacity");
     const request = Promise.resolve().then(async () => {
       if (stopping) throw new Error("Embedded runtime is stopping");
       if (subagents && type === "runtime_launch_subagent") {
@@ -242,10 +244,13 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         try { return await subagents.handle(command); } finally { release(); }
       }
       if (type === "runtime_background_tool") {
+        const observe = async (scope: Record<string, unknown>) => (await openReads()).snapshot(scope);
+        const sharedRead = shared && sharedBackgroundRead(shared, lease.store, command, scope => observe({ ...scope }), () => Boolean(stopping));
+        if (sharedRead) return sharedRead;
         if (retiringBackground) await retiringBackground;
         if (stopping) throw new Error("Embedded runtime is stopping");
         if (Date.now() < backgroundRetryAt) throw new Error(backgroundFailure);
-        background ??= createBackgroundTools(root, instance, () => Boolean(stopping), async scope => (await openReads()).snapshot(scope),
+        background ??= createBackgroundTools(root, instance, () => Boolean(stopping), observe,
           undefined, undefined, undefined, undefined, () => connect(), shared, generationLease).then(opened => {
           backgroundFailure = undefined;
           return openedBackground = opened;

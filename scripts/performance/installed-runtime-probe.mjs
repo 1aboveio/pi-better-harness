@@ -16,6 +16,41 @@ function measure(operation) {
   }
 }
 const require = createRequire(import.meta.url);
+if (isMainThread && process.env.PI_BASELINE_FIRST_TOOL_TRACE === "1") {
+  const output = join(process.env.PI_BASELINE_SAMPLES, `${process.pid}-first-tool.jsonl`);
+  const record = (stage, fields) => appendFileSync(output, JSON.stringify({ stage, at: performance.timeOrigin + performance.now(), ...fields }) + "\n");
+  const workers = require("node:worker_threads");
+  const Worker = workers.Worker;
+  workers.Worker = class extends Worker {
+    constructor(url, ...args) {
+      super(url, ...args);
+      if (!String(url).endsWith("/query-worker.mjs")) return;
+      const thread = this.threadId;
+      let count = 0;
+      record("worker-created", { thread });
+      this.once("online", () => record("worker-online", { thread }));
+      this.on("message", message => {
+        if (["read-started", "reply"].includes(message.type) && message.id <= 16) {
+          record(message.type, { thread, queryId: message.id, ...(message.type === "read-started" && { workerAt: message.at }) });
+        }
+      });
+      const send = this.postMessage;
+      this.postMessage = function (message, ...args) {
+        if (message.type === "query" && count++ < 16) record("query-posted", { thread, queryId: message.id, command: message.command.type });
+        return send.call(this, message, ...args);
+      };
+    }
+  };
+  const stream = require("node:stream");
+  const write = stream.Duplex.prototype.write;
+  stream.Duplex.prototype.write = function (chunk, ...args) {
+    if (typeof chunk === "string" && chunk.startsWith('{"id":') && chunk.includes('"type":"runtime_')) {
+      const type = chunk.match(/"type":"(runtime_[a-z_]+)"/)?.[1];
+      if (["runtime_background_tool", "runtime_get_snapshot", "runtime_subscribe"].includes(type)) record("local-request", { command: type });
+    }
+    return write.call(this, chunk, ...args);
+  };
+}
 const sqlite = require("node:sqlite");
 sqlite.DatabaseSync = class extends DatabaseSync {
   constructor(...args) {

@@ -13,6 +13,7 @@ import type { RuntimeFailure } from './shared-runtime-mode.ts';
 import { isHostedRuntime, observedProfile, verifyRuntimeOwner, waitForProfile } from './shared-runtime-profile.ts';
 import { verifyExistingManagedOwner } from './shared-runtime-fallback-state.ts';
 import { readManagedTaskOwner } from './managed-task-owner.ts';
+import { isDefaultBackgroundList } from './list-schema.js';
 /** Native host proof carries scope and captured policy. Watch evidence can reference the native session file. */
 export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, parameters?: unknown, signal?: AbortSignal, existingTask = false): Promise<any> {
     if (signal?.aborted)
@@ -29,13 +30,14 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     if (startup && !selectedEmbedded && !existingTask && (startup.managed.status !== 'available' || startup.backends.backgroundTasks !== 'managed')) {
         throw startup.backends.backgroundTasks === 'direct' ? new Error('Background Tasks use Direct in this process.') : profile!.componentUnavailable('backgroundTasks');
     }
+    const hostedRead = !existingTask && selectedEmbedded && isDefaultBackgroundList(tool, params);
     if (!existingTask && list && backgroundListNeedsHistory(input)) {
         // The root history index is shared. Wait on its read plane before acquiring
         // a grant or entering the serialized tool queue, even for an all-session list.
         const snapshot = await backgroundObservation(pi, ctx, true, false, { limit: 1 }, { timeoutMs: 60000, signal });
         if (snapshot.status !== 'ready')
             throw new Error(snapshot.reason ?? `Background history is ${snapshot.status}`);
-    } else if (!existingTask) {
+    } else if (!existingTask && !hostedRead) {
         await backgroundObservation(pi, ctx);
     }
     signal?.throwIfAborted();
@@ -78,6 +80,7 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
         if (!embedded) verifyRuntimeOwner(existingOwner ?? frozenOwner, registration.serverDir, hello.instanceId, hello.build?.contentId);
         else if (hello.instanceId !== embedded.instanceId || !hello.capabilities?.includes('runtime-shared-background-v1'))
             throw new Error('Unverified Embedded Background connection');
+        if (hostedRead && !hello.capabilities?.includes('runtime-shared-background-read-v1')) await backgroundObservation(pi, ctx);
         signal?.throwIfAborted();
         const branch = ctx.sessionManager.getBranch();
         const branchIds = branch.map(entry => entry.id).filter((value): value is string => typeof value === 'string');

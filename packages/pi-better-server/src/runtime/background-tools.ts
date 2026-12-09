@@ -268,26 +268,9 @@ export async function createBackgroundTools(root: string, instance: string, drai
                 const sharedLog = shared && record.tool === '__background_log';
                 const sharedRead = shared && ['list', 'status', 'log'].includes(action);
                 const sharedSpawn = action === 'spawn' && ['bg_task', 'bg_task_spawn'].includes(record.tool) && !record.params?.ssh;
-                const sharedNotification = shared && ['__background_poll', '__background_receipt'].includes(record.tool);
                 if (shared && (record.version !== 2 || record.owner.kind !== 'parent-session'
-                    || record.pid !== shared.owner.pid || record.start !== shared.owner.start || !sharedStop && !sharedLog && !sharedNotification && !sharedRead && !sharedSpawn)) {
+                    || record.pid !== shared.owner.pid || record.start !== shared.owner.start || !sharedStop && !sharedLog && !sharedRead && !sharedSpawn)) {
                     throw new Error('not_accepted: Embedded Background supports local spawn, list, status, log and exact cancellation. Choose Managed and restart Pi for other operations.');
-                }
-                if (sharedNotification) {
-                    if (record.tool === '__background_receipt') {
-                        return { receipted: record.params?.delivered === true && typeof record.params.token === 'string'
-                            && lease.store.receiptSharedParentCallback(record.owner, record.params.token, instance) };
-                    }
-                    const snapshot = await observe?.({ background: true, cwd: record.owner.workspace, sessionId: record.owner.sessionId });
-                    const tasks = snapshot?.rows.filter(({ meta }: any) => meta.durable && !meta.callbackPending &&
-                        (!meta.parentRecipient?.branchId || record.branchIds.includes(meta.parentRecipient.branchId))).map(({ meta }: any) => meta);
-                    const operations = lease.store.claimSharedParentCallbacks(record.owner, record.branchIds, instance);
-                    return { status: snapshot?.status, tasks, deliveries: operations.map((operation: import('../../../operation-coordinator/src/types.ts').OperationRecord) => ({
-                        token: operation.operationId, receiptId: `background-terminal:${operation.operationId}`,
-                        notification: { operationId: operation.operationId, taskId: operation.taskId, status: operation.terminalOutcome,
-                            origin: { cwd: operation.owner.workspace, sessionId: operation.owner.sessionId }, branchId: operation.owner.branchId,
-                            outcome: operation.terminalOutcome, event: { summary: `Background task ${operation.taskId} ${operation.terminalOutcome}.` } },
-                    })) };
                 }
                 if (sharedStop || sharedLog) {
                     const id = record.params?.id;

@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
+// @ts-expect-error Generated native grant checks.
+import { backgroundParametersDigest } from "../src/runtime/domain/background-service/managed-authority.domain.mjs";
+// @ts-expect-error Generated native process identity.
+import { readAdmissionStartToken } from "../src/runtime/domain/background-service/process-identity.domain.mjs";
+import { CursorFields, ListParams } from "../../pi-better-background-tasks/src/list-schema.ts";
 
 test("Embedded opens one read worker for concurrent authorized reads and closes it on stop", {
   skip: process.platform !== "darwin" && process.platform !== "linux",
@@ -36,6 +42,19 @@ test("Embedded opens one read worker for concurrent authorized reads and closes 
     assert.equal(workerCount(), baseline);
 
     chmodSync(host.root, 0o700);
+    const grants = join(host.root, "background-tool-admission");
+    mkdirSync(grants, { mode: 0o700 });
+    const list = (parametersDigest: string) => {
+      const id = randomUUID(), secret = randomBytes(32).toString("hex");
+      writeFileSync(join(grants, `${id}.json`), JSON.stringify({ id, version: 2, instanceId: host!.instanceId,
+        secretHash: createHash("sha256").update(secret).digest("hex"), key: id, tool: "bg_task_list", params: {}, parametersDigest,
+        owner: { kind: "parent-session", workspace: directory, sessionId: "owner" }, branchIds: [],
+        pid: process.pid, start: readAdmissionStartToken(process.pid), projectTrusted: true }), { mode: 0o600 });
+      return first.request("runtime_background_tool", { authority: { id, secret } });
+    };
+    await assert.rejects(list(backgroundParametersDigest(CursorFields)), /capability-mismatch: Background tool schema/);
+    assert.equal(host.capabilityActivity().background.state, "prepared");
+    assert.equal(workerCount(), baseline);
     const snapshots = await Promise.all([first.get(scope), second.subscribe(scope)]);
     assert.deepEqual(snapshots.map(snapshot => snapshot.instanceId), [host.instanceId, host.instanceId]);
     let snapshot = snapshots[0]!;
@@ -45,6 +64,8 @@ test("Embedded opens one read worker for concurrent authorized reads and closes 
       snapshot = await first.get(scope);
     }
     assert.equal(snapshot.status, "ready", snapshot.reason);
+    assert.match((await list(backgroundParametersDigest(ListParams))).content[0].text, /no background tasks/i);
+    assert.equal(host.capabilityActivity().background.state, "prepared");
     assert.equal(workerCount(), baseline + 1);
     assert.equal(host.capabilityActivity().resultSupervision.state, "prepared");
     await second.request("runtime_unsubscribe");
