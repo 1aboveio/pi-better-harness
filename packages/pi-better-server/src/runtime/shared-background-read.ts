@@ -3,6 +3,8 @@ import type { Store } from "../../../operation-coordinator/src/store.ts";
 import type { WorkScope, WorkSnapshot } from "./read-model.ts";
 import type { SharedBackground } from "./shared-background.ts";
 import { effectiveBackgroundPolicy } from "./background-policy.ts";
+// @ts-expect-error Generated policy reader. Loading it does not acquire a settings lock.
+import { readPermissionSettings } from "./domain/sandbox-policy/permission-settings.domain.mjs";
 // @ts-expect-error Generated canonical Background authority.
 import { backgroundDigest, backgroundParametersDigest, readBackgroundAuthority } from "./domain/background-service/managed-authority.domain.mjs";
 // @ts-expect-error Generated canonical tool schema.
@@ -31,26 +33,21 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
   };
   const scope = { background: true, cwd: record.owner.workspace, sessionId: record.owner.sessionId };
   if (list) return (async () => {
-    const permissionsPath = "./domain/sandbox-policy/permission-settings.domain.mjs";
-    const permissions = import(permissionsPath).then(({ readPermissionSettings }) => {
-      const policy = () => backgroundDigest(effectiveBackgroundPolicy(record.policy,
-        readPermissionSettings({ agentDir: () => shared.agentDir }).background, scope.cwd) ?? null);
-      return { policy, capturedPolicy: policy() };
-    });
-    const projection = async () => {
-      const deadline = performance.now() + 3000;
-      for (;;) {
-        const snapshot = await observe({ ...scope, processId: record.pid });
-        if (snapshot.status === "ready") return snapshot;
-        if (snapshot.status === "degraded" || performance.now() >= deadline) throw new Error(snapshot.reason ?? "Background activity is unverified");
-        await delay(20);
+    const policy = () => backgroundDigest(effectiveBackgroundPolicy(record.policy,
+      readPermissionSettings({ agentDir: () => shared.agentDir }).background, scope.cwd) ?? null);
+    const capturedPolicy = policy();
+    const deadline = performance.now() + 3000;
+    for (;;) {
+      verify();
+      const snapshot = await observe({ ...scope, processId: record.pid });
+      if (snapshot.status === "ready") {
         verify();
+        if (policy() !== capturedPolicy) throw new Error("background-authority-changed");
+        return { backgroundList: { rows: snapshot.rows, backgroundIndex: snapshot.backgroundIndex } };
       }
-    };
-    const [snapshot, { policy, capturedPolicy }] = await Promise.all([projection(), permissions]);
-    verify();
-    if (policy() !== capturedPolicy) throw new Error("background-authority-changed");
-    return { backgroundList: { rows: snapshot.rows, backgroundIndex: snapshot.backgroundIndex } };
+      if (snapshot.status === "degraded" || performance.now() >= deadline) throw new Error(snapshot.reason ?? "Background activity is unverified");
+      await delay(20);
+    }
   })();
   return (async () => {
     if (record.tool === "__background_receipt") {

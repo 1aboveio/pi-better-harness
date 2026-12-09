@@ -19,6 +19,13 @@ const require = createRequire(import.meta.url);
 if (isMainThread && process.env.PI_BASELINE_FIRST_TOOL_TRACE === "1") {
   const output = join(process.env.PI_BASELINE_SAMPLES, `${process.pid}-first-tool.jsonl`);
   const record = (stage, fields) => appendFileSync(output, JSON.stringify({ stage, at: performance.timeOrigin + performance.now(), ...fields }) + "\n");
+  const wait = Atomics.wait;
+  Atomics.wait = function (...args) {
+    const start = performance.now();
+    const result = wait(...args);
+    if (new Error().stack?.includes("shared-harness-settings")) record("settings-lock-wait", { ms: performance.now() - start });
+    return result;
+  };
   const workers = require("node:worker_threads");
   const Worker = workers.Worker;
   workers.Worker = class extends Worker {
