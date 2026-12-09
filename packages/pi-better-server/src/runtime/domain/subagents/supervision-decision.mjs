@@ -1,7 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-subagents/supervision-decision.mjs. Do not edit directly.
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-export const supervisionDecisionInstructions = `Return one JSON object as the final answer, with no Markdown. Include disposition (no-action, insufficient-evidence, escalate, or propose-steering), a summary string, and an evidence array of reference strings. For propose-steering include steering with text, expectedResult, and verification strings. If another check is warranted, include followUp with earliestAt (Unix time in milliseconds), reason, question, and an evidence array.`;
 const text = Type.String({ minLength: 1, maxLength: 2400, pattern: "\\S" });
 const evidence = Type.Array(Type.String({ minLength: 1, maxLength: 256 }), { maxItems: 32 });
 const decision = Type.Object({

@@ -6,11 +6,18 @@ import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { getAgentDir, parseSessionEntries } from "@earendil-works/pi-coding-agent";
-import { credentialFilePaths } from "./shared-sandbox-core.domain.mjs";
+import { credentialFilePaths, STORED_CREDENTIAL_LOCATIONS } from "./shared-sandbox-core.domain.mjs";
 import { SUPERVISOR_READ_TOOLS } from "./supervisor-tool-policy.domain.mjs";
 const OUTPUT_LIMIT = 48 * 1024;
 const SESSION_LIMIT = 8 * 1024 * 1024;
 const PRIVATE_PATH = /^(?:\.env(?:\..*)?|\.git|\.pi|\.ssh|\.aws|\.gnupg|\.config|\.netrc|\.npmrc|\.git-credentials|auth\.json|(?:.*[._-])?(?:credentials?|secrets?)(?:[._-].*)?|.*\.(?:pem|key|p12|pfx)|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?)$/i;
+const STORED_CREDENTIAL_SEGMENTS = STORED_CREDENTIAL_LOCATIONS.map(location => `/${location.toLowerCase()}/`);
+function isPrivateWorkspacePath(workspace, path) {
+    const parts = relative(workspace, path).split(sep);
+    const segments = `/${parts.join("/").toLowerCase()}/`;
+    return parts.some(part => PRIVATE_PATH.test(part))
+        || STORED_CREDENTIAL_SEGMENTS.some(location => segments.includes(location));
+}
 function inside(root, target) {
     const fromRoot = relative(root, target);
     return fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot);
@@ -92,7 +99,7 @@ export async function openSupervisorEvidence(scope, selection, permissions, asse
     const allowed = new Set(tools);
     const token = randomBytes(32).toString("hex");
     const abort = new AbortController();
-    const credentials = credentialFilePaths(homedir());
+    const credentials = credentialFilePaths(homedir(), {}, { includeBroadStores: true });
     const agentDir = await realpath(getAgentDir());
     async function read(tool, input) {
         assertCurrent();
@@ -108,14 +115,15 @@ export async function openSupervisorEvidence(scope, selection, permissions, asse
             if (!input.path || input.path.includes(":"))
                 throw new Error("supervisor-path-refused");
             const path = resolve(scope.workspace, input.path);
-            if (!inside(scope.workspace, path))
+            if (!inside(scope.workspace, path) || isPrivateWorkspacePath(scope.workspace, path)) {
                 throw new Error("supervisor-path-refused");
+            }
             const canonical = await realpath(path);
             const root = await lstat(scope.workspace);
             if (root.dev !== workspaceIdentity.dev || root.ino !== workspaceIdentity.ino
                 || !inside(scope.workspace, canonical) || inside(agentDir, canonical) || canonical === scope.sessionFile
                 || credentials.some(credential => inside(credential, canonical))
-                || [path, canonical].some(target => relative(scope.workspace, target).split(sep).some(part => PRIVATE_PATH.test(part)))) {
+                || (canonical !== path && isPrivateWorkspacePath(scope.workspace, canonical))) {
                 throw new Error("supervisor-path-refused");
             }
             const result = await readRegular(path, canonical, OUTPUT_LIMIT / 2, true);
