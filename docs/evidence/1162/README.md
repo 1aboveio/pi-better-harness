@@ -184,12 +184,19 @@ Run `node --test scripts/performance/installed-runtime-observations.test.mjs` to
 
 Six focused generation/recipient tests passed with the repo's `tsx` loader and registry isolation. The wider targeted-file run recorded a daemon startup error, `Startup admission: startup intent has no activation journal`. A separate generation test run recorded `generation remained after the inherited reader exited`. Both logs are retained, alongside the initial manual invocation's module-loader errors. No package startup policy or product runtime was changed.
 
-The installed package update across generations remains open. The repository already has an installed update runner with an embedded mode. Run the following from this worktree with Node `24.14.1`, installed workspace dependencies, public npm access for pinned historical artifacts, and a command slot that can outlast the runner's multi-stage provisioning plus the driver's 180-second allowance. The output contains `wave0-update-*/embedded.json` with stage `done` and the driver logs when it completes.
+### Installed Embedded package update acceptance
+
+Run `bgs_d27879befdfd714da65d` passed on the unchanged baseline product at `b148ed31`. With Pi `1.7.0`, Node `24.14.1`, `fd` `10.4.2`, and a short private socket path, the driver reached `done` and all 13 foregrounds exited with code 0. It verified cross-generation observation and cancellation, Subagent receipt and continuation replay, Background completion and recovery after the last foreground exited, session reload, incompatible-schema refusal with the database left intact, and Navigator stop by the owning session. [Run summary and artifact identities](installed-update-summary.json)
+
+Earlier attempts remain part of the evidence. The long-path run failed at `legacy-exact-resume` because the 147-byte socket path exceeded the 103-byte limit. A short-path attempt exited at `ordinary-subagent-cross-generation` when the sibling foreground exited early. A subsequent pinned-Node attempt stopped at `navigator-controls` with `Navigator list`. The successful run used the short path and supplied `fd` on `PATH`. The separate macOS live Supervisor misses remain recorded above.
+
+To reproduce the acceptance, use a clean checkout of `b148ed31`, installed workspace dependencies, public npm access for pinned historical artifacts, and a command slot that covers provisioning and the driver's 180-second allowance. Put Node `24.14.1` and `fd` `10.4.2` on `PATH` before starting. The private root contains `wave0-update-*/embedded.json` and the driver logs. A successful report has stage `done` and 13 clean exits.
 
 ```bash
-fixture="$(cd ../../resources/1162 && pwd -P)"
-npm_config_cache="$fixture/tools" node packages/pi-better-server/test/support/run-installed-generation-update.mjs \
-  "$fixture/scratch" embedded > "$fixture/scratch/1162-installed-embedded-update.log" 2>&1
+private_root="$(mktemp -d /tmp/p1162.XXXXXX)"
+private_root="$(cd "$private_root" && pwd -P)"
+npm_config_cache="$private_root/npm-cache" node packages/pi-better-server/test/support/run-installed-generation-update.mjs \
+  "$private_root" embedded > "$private_root/installed-update.log" 2>&1
 ```
 
 Further comparisons require repeated matched historical runs, a verified Linux Daemon runtime, native Windows Daemon/Direct, and timing instrumentation that can attribute SQLite lock waits separately from queries. Keep the four-Pi idle budgets above scoped to their original macOS repetitions.
