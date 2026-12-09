@@ -480,7 +480,7 @@ export function openStore(options: StoreOptions): Store {
             }
             return sharedSubagentJournal;
         },
-        supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive); },
+        supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive, path); },
         supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },
         resultScopeManaged(scope) { alive(); return resultScopeManaged(ctx, scope); },
         handoffResultScope(input) { alive(); return handoffResultScope(ctx, input); },
