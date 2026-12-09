@@ -16,7 +16,7 @@ import { registerSharedFault } from "./shared-fault.ts";
 import { registerSupervisorRecipient } from "./recipient.ts";
 import { digest, ENTRY, matchesEvidenceScope, observeSupervisorSubject, readFingerprint, RepeatedRead, scopeEvidence, type Scenario } from "./evidence.ts";
 import { foregroundProfile, isHostedRuntime, type RuntimeOwner } from "../shared-runtime-profile.ts";
-import type { SupervisorEvent, SupervisorObservation } from "../../../operation-coordinator/src/supervisor-events.ts";
+import type { SupervisorEvent, SupervisorInvestigation, SupervisorObservation } from "../../../operation-coordinator/src/supervisor-events.ts";
 import { SupervisorClassifier } from "./classifier.ts";
 import { handoffScenario, handoffTrigger } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 import { supervisorWait } from "pi-better-server/src/runtime/supervisor-scope.ts";
@@ -172,6 +172,28 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   const diagnose = (eventId: string, diagnosis: string, draft?: {originalText: string; verification: string}) =>
     attachRecipient.eventRequest("event-diagnose", { eventId, diagnosis, ...draft });
 
+  async function investigate(scopeRevision: string, eventId?: string, consult = false, caller?: AbortSignal) {
+    if (pending) return;
+    const controller = new AbortController();
+    const signal = caller ? AbortSignal.any([controller.signal, caller]) : controller.signal;
+    if (signal.aborted) return;
+    pending = controller;
+    pendingScenario = stall;
+    const requestId = randomUUID();
+    const request = attachRecipient.eventRequest("event-investigate", { requestId, scopeRevision, eventId, consult });
+    const cancel = () => { void attachRecipient.eventRequest("event-cancel-investigation", { requestId }).catch(() => {}); };
+    signal.addEventListener("abort", cancel, { once: true });
+    available = request.then(() => {}, () => {});
+    try {
+      const result = await request as { status: string; investigation?: SupervisorInvestigation };
+      return signal.aborted ? undefined : result.investigation;
+    } catch { /* The owner can continue if the investigation runtime is unavailable. */ }
+    finally {
+      signal.removeEventListener("abort", cancel);
+      if (pending === controller) { pending = undefined; available = undefined; }
+    }
+  }
+
   async function runStall(ctx: ExtensionContext, row: SupervisorEvent) {
     if (diagnosing.has(row.id)) return;
     diagnosing.add(row.id);
@@ -181,7 +203,9 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
         await diagnose(row.id, "Historical evidence is outside the current stall scope");
         return;
       }
-      const result = await review(ctx, stall, row.evidence, false, undefined, row);
+      const scope = scopeEvidence(ctx);
+      const managed = row.trigger === "repeated-read" && scope && !scope.outcomeId && !scope.goalId && !scope.assignmentId;
+      const result = managed ? await investigate(scope.revision, row.id) : await review(ctx, stall, row.evidence, false, undefined, row);
       if (result === undefined) await diagnose(row.id, stallFresh(ctx, row.id) || historicalScope(ctx, row) ? "Diagnosis unavailable" : "Evidence or settings changed");
       return result;
     }
@@ -542,10 +566,18 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     name: "supervisor_review", label: "Review Goal",
     description: "Consult Supervisor about scope or a possible progress stall. Shares the proactive review and returns prior advice without another push.",
     parameters: Type.Object({ scenario: StringEnum(["scope-review", "stall-diagnosis"] as const) }),
-    async execute(_id, { scenario }, _signal, _update, ctx) {
+    async execute(_id, { scenario }, signal, _update, ctx) {
       const reply = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
       if (scenario !== "scope-review" && scenario !== "stall-diagnosis") return reply("Unknown Supervisor scenario.");
       if (!scenarioRevision(scenario, ctx.sessionManager.getSessionId())) return reply("This Supervisor scenario is disabled for this session.");
+      const scope = scenario === stall ? scopeEvidence(ctx) : undefined;
+      if (scope && !scope.outcomeId && !scope.goalId && !scope.assignmentId) {
+        const eventId = stallEvent?.trigger === "repeated-read" && stallFresh(ctx, stallEvent.id) ? stallEvent.id : undefined;
+        const result = await investigate(scope.revision, eventId, true, signal);
+        const decision = result?.decision;
+        return decision ? { ...reply(`${decision.disposition}: ${decision.summary}`), details: { investigation: result } }
+          : reply("No completed investigation available for the current evidence.");
+      }
       const detail = scenario === "scope-review" ? scopeChange : stallEvidence;
       if (!detail) return reply("No repeated-read stall has been observed.");
       return reply(await review(ctx, scenario, detail, false) ?? "No completed review available for the current evidence.");
