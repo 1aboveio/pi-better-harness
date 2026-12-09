@@ -13,6 +13,8 @@ import { supervisorConsultTool, supervisorOutcome } from "./ci-observation.domai
 import { isHostedRuntime, observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
 import { verifyExistingManagedOwner } from "./shared-runtime-fallback-state.domain.mjs";
 import { readManagedTaskOwner } from "./managed-task-owner.domain.mjs";
+import { isDefaultBackgroundList } from "./list-schema.domain.mjs";
+import { formatObservedList } from "./output.domain.mjs";
 /** Native host proof carries scope and captured policy. Watch evidence can reference the native session file. */
 export async function requestBackgroundTool(pi, ctx, key, tool, params, parameters, signal, existingTask = false) {
     if (signal?.aborted)
@@ -30,6 +32,7 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
     if (startup && !selectedEmbedded && !existingTask && (startup.managed.status !== 'available' || startup.backends.backgroundTasks !== 'managed')) {
         throw startup.backends.backgroundTasks === 'direct' ? new Error('Background Tasks use Direct in this process.') : profile.componentUnavailable('backgroundTasks');
     }
+    const hostedRead = !existingTask && selectedEmbedded && isDefaultBackgroundList(tool, params);
     if (!existingTask && list && backgroundListNeedsHistory(input)) {
         // The root history index is shared. Wait on its read plane before acquiring
         // a grant or entering the serialized tool queue, even for an all-session list.
@@ -37,7 +40,7 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
         if (snapshot.status !== 'ready')
             throw new Error(snapshot.reason ?? `Background history is ${snapshot.status}`);
     }
-    else if (!existingTask) {
+    else if (!existingTask && !hostedRead) {
         await backgroundObservation(pi, ctx);
     }
     signal?.throwIfAborted();
@@ -82,6 +85,10 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
             verifyRuntimeOwner(existingOwner ?? frozenOwner, registration.serverDir, hello.instanceId, hello.build?.contentId);
         else if (hello.instanceId !== embedded.instanceId || !hello.capabilities?.includes('runtime-shared-background-v1'))
             throw new Error('Unverified Embedded Background connection');
+        const projectedList = hostedRead && hello.capabilities?.includes('runtime-background-list-projection-v1');
+        const implicitProjection = hostedRead && hello.capabilities?.includes('runtime-shared-background-read-v1');
+        if (hostedRead && !projectedList && !implicitProjection)
+            await backgroundObservation(pi, ctx);
         signal?.throwIfAborted();
         const branch = ctx.sessionManager.getBranch();
         const branchIds = branch.map(entry => entry.id).filter((value) => typeof value === 'string');
@@ -122,7 +129,17 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
             }
         });
         signal?.throwIfAborted();
-        const result = await client.request('runtime_background_tool', { authority: { id, secret } }, { trackLaunchOutcome: spawning });
+        const result = await client.request('runtime_background_tool', {
+            authority: { id, secret }, ...(projectedList && { projection: 'background-list-v1' }),
+        }, { trackLaunchOutcome: spawning });
+        if (projectedList || implicitProjection) {
+            if (!Array.isArray(result.backgroundList?.rows))
+                throw new Error('Invalid Embedded Background list response');
+            if (ctx.sessionManager.getSessionId() !== sessionId || realpathSync(ctx.cwd) !== workspace)
+                throw new Error('Background list cancelled because its session changed');
+            const text = formatObservedList({ origin: { cwd: workspace, sessionId } }, result.backgroundList);
+            return { content: [{ type: 'text', text }] };
+        }
         return legacyExact ? { ...result, details: { ...result.details, executionMode: 'managed' } } : result;
     }
     catch (error) {

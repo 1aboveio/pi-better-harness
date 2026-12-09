@@ -18,9 +18,25 @@ export function resultSupervisionChanges(ctx, after) {
     return { generation, seq, reset, more: seq < last,
         operationIds: [...new Set(rows.filter(row => row.entity === "background:operation").map(row => String(row.entity_id)))] };
 }
-export function resultSupervisions(ctx, activeOnly = false) {
+export function activeResultSupervisionPage(ctx, limit, after = 0) {
+    // Page the running index before looking up grants. Rows without grants still
+    // advance the cursor, so pending admissions cannot starve later recovery.
+    const pageSize = Math.min(128, requireCounter("limit", limit));
+    const rows = ctx.db.prepare(`WITH page AS MATERIALIZED (
+        SELECT rowid, operation_id, task_id FROM operations INDEXED BY operations_phase
+        WHERE phase = 'running' AND rowid > ? ORDER BY rowid LIMIT ?
+    ) SELECT p.rowid, p.task_id, s.value FROM page p
+      LEFT JOIN coordinator_state s ON s.key = ? || p.operation_id ORDER BY p.rowid`)
+        .all(requireCounter("after", after), pageSize, PREFIX);
+    return {
+        grants: rows.flatMap(row => row.value === null ? [] : [{ taskId: String(row.task_id), grant: JSON.parse(String(row.value)) }]),
+        next: rows.length === pageSize ? Number(rows.at(-1)?.rowid ?? 0) : 0,
+    };
+}
+export function resultSupervisions(ctx, activeOnly = false, hostId) {
     const rows = activeOnly
-        ? ctx.db.prepare("SELECT s.value FROM operations o JOIN coordinator_state s ON s.key = ? || o.operation_id WHERE o.phase = 'running'").all(PREFIX)
+        ? ctx.db.prepare(`SELECT s.value FROM operations o JOIN coordinator_state s ON s.key = ? || o.operation_id
+            WHERE o.phase = 'running'${hostId === undefined ? "" : " AND o.supervision_host_id = ?"}`).all(PREFIX, ...(hostId === undefined ? [] : [hostId]))
         : ctx.db.prepare("SELECT value FROM coordinator_state WHERE key LIKE ?").all(`${PREFIX}%`);
     return rows
         .map(row => JSON.parse(String(row.value)));

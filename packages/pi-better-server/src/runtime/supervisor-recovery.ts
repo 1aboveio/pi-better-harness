@@ -14,7 +14,7 @@ type Commitment = { id: string; outcome: string; action: string; verification: s
 type Update = Commitment & { entry: string; at: string };
 const commitmentKey = (item: Commitment) => JSON.stringify([item.outcome, item.id]);
 
-function readCommitments(branch: SessionEntry[], bindings?: CommitmentBindings) {
+function readCommitments(root: string, owner: Owner, branch: SessionEntry[], bindings?: CommitmentBindings) {
   let outcome: string | undefined;
   let hasScopedCommitment = false;
   const records = new Map<string, Update[]>();
@@ -24,10 +24,9 @@ function readCommitments(branch: SessionEntry[], bindings?: CommitmentBindings) 
       outcome = (entry.data as { outcome?: { status?: string } } | null)?.outcome?.status === "active" ? entry.id : undefined;
     } else if (entry.customType === "pi-better-harness:supervisor-commitment") {
       const item = entry.data as Commitment | null;
-      if (!item || typeof item.id !== "string" || typeof item.outcome !== "string" ||
-          bindings && item.outcome !== bindings.primary && !(index <= bindings.through && item.outcome === bindings.priorOutcome) ||
-          typeof item.action !== "string" ||
+      if (!item || typeof item.id !== "string" || typeof item.outcome !== "string" || typeof item.action !== "string" ||
           typeof item.verification !== "string" || !["accepted", "attempted", "failed", "verified"].includes(item.status)) continue;
+      if (bindings && item.outcome !== bindings.primary && !(index <= bindings.through && item.outcome === bindings.priorOutcome)) continue;
       if (isSupervisorScopeRevision(item.outcome)) hasScopedCommitment = true;
       else if (item.outcome !== outcome) continue;
       const key = commitmentKey(item);
@@ -42,7 +41,8 @@ function readCommitments(branch: SessionEntry[], bindings?: CommitmentBindings) 
       records.set(key, history);
     }
   }
-  return { outcome, hasScopedCommitment, records };
+  const scopedOwner = !bindings && hasScopedCommitment ? supervisorSubjectOwner(root, owner.workspace, owner.sessionId) : undefined;
+  return { outcome, scopeRevision: scopedOwner && supervisorSubject(scopedOwner, branch)?.revision, records };
 }
 
 export function createSupervisorRecovery(root: string, sources: {
@@ -68,24 +68,18 @@ export function createSupervisorRecovery(root: string, sources: {
     if (typeof file !== "string" || canonicalSupervisorSessionFile(file) !== file) return;
     const branch = await sources.branch(owner, file);
     if (!branch || !sources.allowed(owner.sessionId)) return;
-    if (!history) {
-      const view = readCommitments(branch);
-      const scopedOwner = view.hasScopedCommitment ? supervisorSubjectOwner(root, owner.workspace, owner.sessionId) : undefined;
-      return { ...view, scopeRevision: scopedOwner && supervisorSubject(scopedOwner, branch)?.revision };
-    }
+    if (!history) return readCommitments(root, owner, branch);
     const through = branch.findIndex(entry => entry.id === history.branch);
     if (through < 0) return;
-    let bindings: CommitmentBindings;
     if (!isSupervisorScopeRevision(history.outcomeRevision)) {
-      bindings = { primary: history.outcome.split("/")[0]!, through };
-    } else {
-      // A legacy Outcome ID is usable only if the recorded branch reconstructs this exact event revision.
-      const scopedOwner = supervisorSubjectOwner(root, owner.workspace, owner.sessionId);
-      const captured = scopedOwner && supervisorSubject(scopedOwner, branch.slice(0, through + 1));
-      const priorOutcome = captured?.revision === history.outcomeRevision ? captured.outcomeId : undefined;
-      bindings = { primary: history.outcomeRevision, priorOutcome, through };
+      return readCommitments(root, owner, branch, { primary: history.outcome.split("/")[0]!, through });
     }
-    return { ...readCommitments(branch, bindings), scopeRevision: undefined };
+    // A legacy Outcome ID is usable only if the recorded branch reconstructs this exact event revision.
+    const scopedOwner = supervisorSubjectOwner(root, owner.workspace, owner.sessionId);
+    const prefix = through === branch.length - 1 ? branch : branch.slice(0, through + 1);
+    const captured = scopedOwner && supervisorSubject(scopedOwner, prefix);
+    const priorOutcome = captured?.revision === history.outcomeRevision ? captured.outcomeId : undefined;
+    return readCommitments(root, owner, branch, { primary: history.outcomeRevision, priorOutcome, through });
   }
   return {
     attach(owner: Owner, file: unknown) {
