@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import type { LaunchIntent } from "../../operation-coordinator/src/subagent-launch.ts";
+import { openStore } from "../../operation-coordinator/index.ts";
 
 type ManagementIdentity = { instance: string; epoch: number };
 
@@ -18,6 +19,9 @@ test("real SQLite launch journal retains exact retry identity and bootstrap fenc
   const { acquireConversationLease } = await import(domain + "continuation.ts");
   const { nextRunId } = await import(domain + "registry.ts");
   const path = join(root, "coordinator.sqlite"), opened = openLaunchJournal(path), journal = opened.journal;
+  const store = openStore({ path });
+  try { assert.deepEqual(store.enableBackgroundRetention(), { enabled: true }); }
+  finally { store.close(); }
   const epoch = journal.epoch("first-server"), id = nextRunId();
   const lease = acquireConversationLease({ sessionId: id, attemptId: id });
   const preflightPath = join(root, "preflight.json"), policyPath = join(root, "policy.json");

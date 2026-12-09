@@ -12,6 +12,9 @@ import { expireWaits, overdueOperations } from "./expiry.domain.mjs";
 import { setUpgradeFence } from "./upgrade.domain.mjs";
 import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback } from "./background-parent-callbacks.domain.mjs";
 import { BackgroundRequests } from "./background-requests.domain.mjs";
+import { installBackgroundRetentionFence, previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.domain.mjs";
+import { backgroundRetentionEnabled, enableBackgroundRetention } from "./background-retention-transition.domain.mjs";
+import { BACKGROUND_RETENTION_TABLE, installEvidencePathFence, registerEvidencePathKeys } from "./background-retention-evidence.domain.mjs";
 import { StoreError } from "./errors.domain.mjs";
 import { SubagentLaunchJournal } from "./subagent-launch.domain.mjs";
 import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.domain.mjs";
@@ -103,12 +106,19 @@ export function openStore(options) {
                 verifyCoordination(ctx, protocol, options.sharedBackground);
         } });
     try {
+        registerEvidencePathKeys(db);
         ctx.transaction(() => {
             const schema = validate(db);
             const fresh = recordedSchema(db) === undefined;
             if (schema === SCHEMA_VERSION || fresh) {
                 ensureSchema(ctx, schema);
                 ensureAssignmentChanges(ctx);
+            }
+            if (backgroundRetentionEnabled(ctx)) {
+                installBackgroundRetentionFence(ctx);
+            }
+            else if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", BACKGROUND_RETENTION_TABLE)) {
+                installEvidencePathFence(ctx);
             }
             installCoordination(ctx, schema, protocol);
             if (options.sharedBackground && fresh) {
@@ -145,6 +155,10 @@ export function openStore(options) {
     };
     let sharedSubagentJournal;
     const store = {
+        enableBackgroundRetention() { alive(); return enableBackgroundRetention(ctx, installBackgroundRetentionFence); },
+        previewBackgroundHistory(...args) { alive(); return previewBackgroundHistory(ctx, ...args); },
+        reserveBackgroundHistory(...args) { alive(); return reserveBackgroundHistory(ctx, ...args); },
+        removeBackgroundHistory(...args) { alive(); return removeBackgroundHistory(ctx, ...args); },
         overdueOperations() { alive(); return overdueOperations(ctx); },
         expireWaits() { alive(); return expireWaits(ctx); },
         subagentLaunchJournal(instance) {

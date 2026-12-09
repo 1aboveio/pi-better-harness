@@ -4,6 +4,8 @@
 
 Accepted. The [server cleanup tests](../../packages/pi-better-server/test/runtime-assignment-cleanup.test.ts) exercise cleanup after a terminal assignment outcome.
 
+[ADR 0038](0038-protected-background-history.md) covers the separate removal of old terminal task history after its protection checks pass.
+
 ## Decision
 
 When the coordinator commits a terminal outcome for a subagent assignment, its supervisor must stop any still-running background tasks owned by that assignment. This applies to successful completion, final failure, and explicit cancellation. A background task with no remaining execution owner should not keep running. This extends [ADR 0020](0020-observed-waits-retain-an-owner.md), which defines ownership and the terminal assignment outcome.

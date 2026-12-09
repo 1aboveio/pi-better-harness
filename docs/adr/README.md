@@ -45,6 +45,7 @@ These records explain how the current policies evolved. Use the Sandbox and Back
 | Tools, commands and processes | [Harness 0009 · Guarded and trusted tools](0009-guarded-and-trusted-subagent-tools.md), [0011 · Process inventory](0011-fixed-read-only-process-inventory.md), [0019 · Application and shell controls](0019-application-and-shell-controls.md), [0024 · macOS process identity](0024-sandbox-process-identity-compatibility.md) |
 | Diagnostics and admission | [Harness 0015 · Local diagnostics](0015-local-sandbox-diagnostics.md), [0017 · Background adapter admission](0017-background-adapter-admission.md) |
 | Background cleanup | [Harness 0025 · Assignment-owned task cleanup](0025-assignment-terminal-task-cleanup.md) |
+| Background history | [Harness 0038 · Protected Background history](0038-protected-background-history.md) |
 
 ## Reading and updating a decision
 

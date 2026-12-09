@@ -17,6 +17,8 @@ After the handshake, restore the original session and its scoped subscriptions a
 
 ## Notification invariants
 
+[Physical Background history cleanup](0038-protected-background-history.md) holds pending or uncertain handoffs and preserves durable recipient receipts.
+
 1. **Record evidence before notifying.** A completion points to the durable result. A health alert or wait review identifies the observed condition and where to inspect it. Keep the notification bounded. The owner can retrieve the underlying evidence while delivery is delayed or when unsolicited task callbacks are disabled.
 2. **Route to the recorded recipient.** Bind the logical event to its producer, source identity and intended session and eligible branch. For a wait, include its generation. An unavailable recipient leaves eligible work pending. Reopening the same directory in a different session never transfers delivery.
 3. **Recheck before handoff.** Confirm recipient eligibility, the applicable callback setting and, for a conditional alert, that its condition still holds. Retire an obsolete alert after progress, cancellation or termination. A new incident, or a later review explicitly due under the wait policy, has its own identity.

@@ -11,6 +11,9 @@ import { expireWaits, overdueOperations } from "./expiry.ts";
 import { setUpgradeFence } from "./upgrade.ts";
 import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback, type ParentCallbackScope, type ParentCallbackPage, type RecentBackgroundTerminalPage } from './background-parent-callbacks.ts';
 import { BackgroundRequests } from "./background-requests.ts";
+import { installBackgroundRetentionFence, previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.ts";
+import { backgroundRetentionEnabled, enableBackgroundRetention } from "./background-retention-transition.ts";
+import { BACKGROUND_RETENTION_TABLE, installEvidencePathFence, registerEvidencePathKeys } from "./background-retention-evidence.ts";
 import { StoreError } from "./errors.ts";
 import { SubagentLaunchJournal } from "./subagent-launch.ts";
 import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.ts";
@@ -74,6 +77,8 @@ import {
     releaseResumeClaim as writeClaimRelease,
     transitionWaitPhase as writePhase,
 } from "./waits.ts";
+
+type Tail<T extends unknown[]> = T extends [unknown, ...infer Rest] ? Rest : never;
 import {
     claimOutbox as writeOutboxClaim,
     hasDeliveredWaitDependency as readDeliveredWaitDependency,
@@ -135,6 +140,10 @@ import {
 } from "./types.ts";
 
 export interface Store {
+    enableBackgroundRetention(): ReturnType<typeof enableBackgroundRetention>;
+    previewBackgroundHistory(...args: Tail<Parameters<typeof previewBackgroundHistory>>): ReturnType<typeof previewBackgroundHistory>;
+    reserveBackgroundHistory(...args: Tail<Parameters<typeof reserveBackgroundHistory>>): ReturnType<typeof reserveBackgroundHistory>;
+    removeBackgroundHistory(...args: Tail<Parameters<typeof removeBackgroundHistory>>): ReturnType<typeof removeBackgroundHistory>;
     overdueOperations(): OperationRecord[];
     expireWaits(): number;
     hasSubagentManagement(): boolean;
@@ -417,12 +426,18 @@ export function openStore(options: StoreOptions): Store {
         if (admitted) verifyCoordination(ctx, protocol, options.sharedBackground);
     } });
     try {
+        registerEvidencePathKeys(db);
         ctx.transaction(() => {
             const schema = validate(db);
             const fresh = recordedSchema(db) === undefined;
             if (schema === SCHEMA_VERSION || fresh) {
                 ensureSchema(ctx, schema);
                 ensureAssignmentChanges(ctx);
+            }
+            if (backgroundRetentionEnabled(ctx)) {
+                installBackgroundRetentionFence(ctx);
+            } else if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", BACKGROUND_RETENTION_TABLE)) {
+                installEvidencePathFence(ctx);
             }
             installCoordination(ctx, schema, protocol);
             if (options.sharedBackground && fresh) {
@@ -461,6 +476,10 @@ export function openStore(options: StoreOptions): Store {
     let sharedSubagentJournal: SharedSubagentLaunchJournal | undefined;
 
     const store: Store = {
+        enableBackgroundRetention() { alive(); return enableBackgroundRetention(ctx, installBackgroundRetentionFence); },
+        previewBackgroundHistory(...args) { alive(); return previewBackgroundHistory(ctx, ...args); },
+        reserveBackgroundHistory(...args) { alive(); return reserveBackgroundHistory(ctx, ...args); },
+        removeBackgroundHistory(...args) { alive(); return removeBackgroundHistory(ctx, ...args); },
         overdueOperations() { alive(); return overdueOperations(ctx); },
         expireWaits() { alive(); return expireWaits(ctx); },
         subagentLaunchJournal(instance) {

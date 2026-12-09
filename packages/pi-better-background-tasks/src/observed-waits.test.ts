@@ -1175,6 +1175,10 @@ describe("worker operation service", () => {
       proof: { checkpointRecorded: true, writerLeaseReleased: true, writerPidGone: true },
     });
     expect(checkpointed.phase).toBe("waiting");
+    const foreign = createCtx(root, "foreign-parent");
+    expect(host.waitViewForParent(foreign, wait.waitId, wait.generation)).toBeUndefined();
+    expect(() => host.cancelWaitForParent(foreign, wait.waitId, wait.generation, "foreign cancellation")).toThrow(/owner|belong/i);
+    host.start(ctx);
 
     await until(host, () => ready.length === 1);
     expect(ready[0]?.parkedAttemptId).toBe("attempt-1");

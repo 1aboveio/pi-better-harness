@@ -24,6 +24,9 @@ import { HostedSession } from "./hosted-session.ts";
 import { readLifecycleConfig, type LifecycleConfig } from "./lifecycle-config.ts";
 import { runtimeRoot, verifyWindowsRuntimeState } from "./runtime/root.ts";
 import { startTaskExpiry } from "./runtime/task-expiry.ts";
+import { backgroundRetention } from "./runtime/background-retention.ts";
+// @ts-expect-error Generated canonical supervisor directory.
+import { defaultSupervisorDirectory } from "./runtime/domain/background/supervisor/supervisor.mjs";
 import { RuntimeCancellation } from "./runtime/cancellation.ts";
 import { RuntimeResultSupervision } from "./runtime/result-supervision.ts";
 import { SharedCatalog } from "./runtime/catalog.ts";
@@ -514,6 +517,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             if (runtimeInFlight >= 32) throw new Error("runtime-overloaded");
             runtimeInFlight++;
             try { return reply({data: await (await initializeBackground()).handle(command, accepted('background-request'))}); } finally { runtimeInFlight--; }
+          }
+          if (type === "runtime_background_retention") {
+            if (!greetedForAgentDirectory) throw new Error("Background history retention requires the current agent directory");
+            if (upgradeFenced && command.action !== "preview") throw new Error("Background history retention is unavailable during runtime upgrade");
+            if (command.action === "opt-in" && (inFlight !== 1 || backgroundTools?.busy || launches?.busy || cancellations?.busy
+                || resultSupervision?.busy || registry.activeCount || registry.hasPendingOperations)) {
+              throw new Error("background-history-retention: protected-work prevents opt-in");
+            }
+            if (socket.writableLength > 4 * 1024 * 1024) { socket.destroy(); return; }
+            const release = controlStore.budget.enter("repair");
+            if (!release) throw new Error("runtime-overloaded: repair source capacity");
+            try { return reply({ data: backgroundRetention(controlStore.store, defaultSupervisorDirectory(), command) }); }
+            finally { release(); }
           }
           if (type === "runtime_launch_subagent") {
             if (!greeted) throw new Error("not_accepted: launch requires hello");

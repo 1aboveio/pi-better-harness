@@ -1,4 +1,4 @@
-import { symlinkSync, realpathSync } from "node:fs";
+import { existsSync, symlinkSync, realpathSync } from "node:fs";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -29,6 +29,32 @@ function frameCollector(model: WorkReadModel, frames: SnapshotFrame[]) {
 }
 
 type SnapshotFrame = { snapshot: WorkSnapshot; previousSeq: number };
+
+test("passive observations leave a missing supervisor namespace and its unverified task alone", async () => {
+  const root = mkdtempSync(join(tmpdir(), "background-missing-supervisor-"));
+  const directory = join(root, "supervisor");
+  const store = openStore({ path: join(root, "operation-coordinator.sqlite") });
+  const model = new WorkReadModel(root, "missing", { supervisorDirectory: directory,
+    baseDir: join(root, "raw"), durableDir: join(root, "archive"), intervalMs: 60000 });
+  const owner = { kind: "parent-session", workspace: root, sessionId: "owner" };
+  const operationId = "unverified";
+  const scope = { background: true, cwd: root, sessionId: owner.sessionId, id: taskId(0) };
+  try {
+    mkdirSync(directory);
+    store.registerOperation({ operationId, taskId: scope.id, launchToken: operationId, owner, observer });
+    await model.reconcile();
+    rmSync(directory, { recursive: true });
+    for (let pass = 0; pass < 3; pass++) {
+      await model.reconcile(false);
+      assert.equal(model.snapshot(scope).rows[0]?.meta.terminal, false);
+      assert.equal(existsSync(directory), false);
+    }
+    assert.equal(store.getOperation(operationId)?.phase, "running");
+    assert.equal(store.getOperation(operationId)?.terminalOutcome, null);
+  } finally {
+    await model.close(); store.close(); rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("ending an assignment clears its wait from the parent's cached terminal task", async () => {
   const root = mkdtempSync(join(tmpdir(), "background-terminal-wait-"));
