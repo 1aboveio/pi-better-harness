@@ -14,6 +14,7 @@ import { isHostedRuntime, observedProfile, verifyRuntimeOwner, waitForProfile } 
 import { verifyExistingManagedOwner } from "./shared-runtime-fallback-state.domain.mjs";
 import { readManagedTaskOwner } from "./managed-task-owner.domain.mjs";
 import { isDefaultBackgroundList } from "./list-schema.domain.mjs";
+import { formatObservedList } from "./output.domain.mjs";
 /** Native host proof carries scope and captured policy. Watch evidence can reference the native session file. */
 export async function requestBackgroundTool(pi, ctx, key, tool, params, parameters, signal, existingTask = false) {
     if (signal?.aborted)
@@ -127,6 +128,14 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
         });
         signal?.throwIfAborted();
         const result = await client.request('runtime_background_tool', { authority: { id, secret } }, { trackLaunchOutcome: spawning });
+        if (hostedRead && hello.capabilities?.includes('runtime-shared-background-read-v1')) {
+            if (!Array.isArray(result.backgroundList?.rows))
+                throw new Error('Invalid Embedded Background list response');
+            if (ctx.sessionManager.getSessionId() !== sessionId || realpathSync(ctx.cwd) !== workspace)
+                throw new Error('Background list cancelled because its session changed');
+            const text = formatObservedList({ origin: { cwd: workspace, sessionId } }, result.backgroundList);
+            return { content: [{ type: 'text', text }] };
+        }
         return legacyExact ? { ...result, details: { ...result.details, executionMode: 'managed' } } : result;
     }
     catch (error) {

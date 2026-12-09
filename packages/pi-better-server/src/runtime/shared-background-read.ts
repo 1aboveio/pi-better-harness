@@ -37,7 +37,6 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
         readPermissionSettings({ agentDir: () => shared.agentDir }).background, scope.cwd) ?? null);
       return { policy, capturedPolicy: policy() };
     });
-    const outputPath = "./domain/background-service/output.domain.mjs";
     const projection = async () => {
       const deadline = performance.now() + 3000;
       for (;;) {
@@ -48,10 +47,10 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
         verify();
       }
     };
-    const [{ formatObservedList }, snapshot, { policy, capturedPolicy }] = await Promise.all([import(outputPath), projection(), permissions]);
+    const [snapshot, { policy, capturedPolicy }] = await Promise.all([projection(), permissions]);
     verify();
     if (policy() !== capturedPolicy) throw new Error("background-authority-changed");
-    return { content: [{ type: "text", text: formatObservedList({ origin: { cwd: scope.cwd, sessionId: scope.sessionId } }, snapshot) }] };
+    return { backgroundList: { rows: snapshot.rows, backgroundIndex: snapshot.backgroundIndex } };
   })();
   return (async () => {
     if (record.tool === "__background_receipt") {

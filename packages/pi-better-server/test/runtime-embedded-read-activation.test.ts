@@ -64,7 +64,7 @@ test("Embedded opens one read worker for concurrent authorized reads and closes 
       snapshot = await first.get(scope);
     }
     assert.equal(snapshot.status, "ready", snapshot.reason);
-    assert.match((await list(backgroundParametersDigest(ListParams))).content[0].text, /no background tasks/i);
+    assert.deepEqual((await list(backgroundParametersDigest(ListParams))).backgroundList.rows, []);
     assert.equal(host.capabilityActivity().background.state, "prepared");
     assert.equal(workerCount(), baseline + 1);
     assert.equal(host.capabilityActivity().resultSupervision.state, "prepared");
