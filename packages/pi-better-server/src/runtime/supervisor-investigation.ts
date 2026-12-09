@@ -20,6 +20,7 @@ type Scope = { workspace: string; sessionId: string };
 type Receipt = { status: string; investigation?: SupervisorInvestigation };
 export type SupervisionRequest = { subject: Scope & { branchId: string; sessionFile: string; assertCurrent(): void }; requestId: string };
 type LaunchHost = {
+  release?(): void;
   launchSupervision(input: SupervisionRequest & { prompt: string; maxMinutes: number; limits?: { modelRounds: number; toolCalls: number } }): Promise<unknown>;
   reconcileSupervision(input: SupervisionRequest): { state: "absent" | "pending" | "not_launched" } |
     { state: "attempt"; runId: string; attemptId: string; sessionFile?: string };
@@ -177,6 +178,7 @@ export function supervisorInvestigationRuntime(root: string, journal: Supervisor
           try { host.stopSupervision(request, investigation.runId); }
           catch (error) { sources.log(`Supervisor investigation cleanup failed: ${String(error)}`); }
         }
+        host?.release?.();
         admission.request({ cwd: scope.workspace, sessionId: scope.sessionId }, { action: "release", token, scenario, scopeRevision: revision });
         active = undefined;
       }

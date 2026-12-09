@@ -105,3 +105,54 @@ test("a newer finding retires an outstanding check without launching unrelated w
         t.diagnostic(`${peers} unrelated owners: 1 due claim, 0 reservations, 0 launches, ${(performance.now() - started).toFixed(2)} ms locally`);
     }
 });
+
+test("a newer scoped finding fences queued and launched immediate work across reopen", t => {
+    t.after(cleanupHarnesses);
+    const h = createHarness();
+    let now = 20_000;
+    const store = h.reopen({ now: () => now });
+    const events = store.supervisorEvents(), queue = store.supervisorWork();
+    const scope = { workspace: "/work", sessionId: "session" };
+    const event = (id: string, revision = "scope") => events.record(scope, {
+        id, at: now, branch: "leaf", subjectId: "subject", trigger: "repeated-read", outcome: revision,
+        outcomeRevision: revision, evidenceRevision: id, settingsRevision: "selected", evidence: id,
+        timing: "Idle", gate: { source: "Rule", result: "review", reason: "Check evidence" },
+    })!;
+    const result = (id: string) => ({ version: 1 as const, status: "accepted" as const, runId: id, attemptId: id,
+        decision: { disposition: "no-action" as const, summary: "Build finished", evidence: [] } });
+    const saveFinding = (row: ReturnType<typeof event>) => {
+        const decision = result(row.id);
+        events.startInvestigation(row, { ...decision, status: "running" });
+        assert.equal(events.acceptInvestigation(row, decision, row.subjectId, false).investigation?.status, "accepted");
+    };
+
+    const earlier = event("earlier");
+    const queued = event("queued"), launched = event("launched");
+    queue.enqueue(queued, "/owner.jsonl", queued.subjectId);
+    queue.enqueue(launched, "/owner.jsonl", launched.subjectId);
+    saveFinding(event("other-scope", "different-revision"));
+    const inflight = queue.claim("original", launched.id)!;
+    assert.equal(queue.check(inflight), "current");
+    const attempt = queue.reserve(inflight, "leaf")!;
+    assert.ok(queue.recordLaunch(inflight, attempt.slot, result("worker")));
+
+    saveFinding(event("newer"));
+    saveFinding(earlier);
+    assert.equal(queue.check(inflight), "superseded");
+    assert.equal(queue.accept(inflight, result("worker"), false), undefined);
+
+    const reopened = h.reopen({ now: () => now });
+    const recovered = reopened.supervisorWork();
+    now += 10_000;
+    const beforeLaunch = recovered.claim("replacement", queued.id)!;
+    assert.equal(recovered.check(beforeLaunch), "superseded");
+    assert.equal(recovered.reserve(beforeLaunch, "leaf"), undefined);
+    assert.deepEqual(recovered.attempts(queued.id), []);
+    const afterLaunch = recovered.claim("replacement", launched.id)!;
+    assert.equal(recovered.attempt(afterLaunch)?.launch?.runId, "worker");
+    assert.equal(recovered.accept(afterLaunch, result("worker"), false), undefined);
+    const saved = reopened.supervisorEvents().get(scope, launched.id)!;
+    assert.equal(saved.investigation?.status, "running");
+    assert.equal(saved.reviewId, null);
+    assert.equal(saved.nextCheck, undefined);
+});

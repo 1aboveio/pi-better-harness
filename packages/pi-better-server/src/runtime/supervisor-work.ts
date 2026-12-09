@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { SupervisorEvent, SupervisorEvents, SupervisorInvestigation } from "../../../operation-coordinator/src/supervisor-events.ts";
-import { supervisorLaunchBudget, supervisorWorkBatch, type SupervisorWork, type SupervisorWorkClaim } from "../../../operation-coordinator/src/supervisor-work.ts";
+import type { SupervisorWork, SupervisorWorkClaim } from "../../../operation-coordinator/src/supervisor-work.ts";
+// @ts-expect-error Generated canonical coordinator.
+import { supervisorLaunchBudget, supervisorWorkBatch } from "./domain/coordinator/src/supervisor-work.mjs";
 import { readSupervisorSettings, type SupervisorAdmission } from "./supervisor-admission.ts";
 import { canonicalSupervisorSessionFile, investigationPrompt, readInvestigationDecision, type InvestigationSources, type SupervisionRequest } from "./supervisor-investigation.ts";
 import type { SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
@@ -73,6 +75,7 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
     let release: (() => void) | undefined;
     let runningResult: SupervisorInvestigation | undefined;
     let stopRun: (() => unknown) | undefined;
+    let host: Awaited<ReturnType<InvestigationSources["launch"]>> | undefined;
     const renew = setInterval(() => {
       try { queue.renew(claim); } catch (error) { sources.log(`Supervisor work lease renewal failed: ${String(error)}`); }
     }, 2_500);
@@ -88,7 +91,7 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
       if (settleInvalid()) return;
       if (!live) { queue.finish(claim, "cancelled", "Investigation scope changed or is unavailable"); return; }
       assertCurrent();
-      const host = await sources.launch();
+      const launchedBy = host = await sources.launch();
       const branch = claim.parent ? live.branch.at(-1)!.id : row.branch;
       let attempt = queue.attempt(claim) ?? queue.reserve(claim, branch);
       while (attempt) {
@@ -125,7 +128,7 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
           throw new Error("Supervisor launch evidence does not match the original request");
         }
         const { runId, attemptId } = launch;
-        stopRun = () => host.stopSupervision(input, runId);
+        stopRun = () => launchedBy.stopSupervision(input, runId);
         if (!queue.recordLaunch(claim, attempt.slot, launch)) {
           if (settleInvalid()) return;
           throw new Error("Supervisor launch evidence does not match the original request");
@@ -174,6 +177,7 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
       if (stopRun && !stopped && queue.isLatestFence(claim)) {
         try { stopRun(); } catch (error) { sources.log(`Supervisor investigation cleanup failed: ${String(error)}`); }
       }
+      host?.release?.();
       release?.();
     }
   }

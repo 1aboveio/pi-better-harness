@@ -337,6 +337,11 @@ export async function collectDoctorReport(options: Options, operations: Operatio
         "Execution owners recorded by the active Background reservations.", {
           owners: embedded.owners?.map(({ instanceId, pid, status }) => `${pid}/${instanceId}/${status}`) ?? null,
         });
+      for (const [capability, { state, reason }] of Object.entries(embedded.activity ?? {})) {
+        const failure = reason?.match(/\b(coordination-compatibility|permission-unavailable|store-busy|runtime-unhealthy|runtime-overloaded)\b/)?.[1];
+        add(`execution.embedded.${capability}`, "embedded", reason ? "warn" : "pass", failure ?? state,
+          `Embedded ${capability} activity in this Pi process.`, { capability, state });
+      }
     }
   }
   for (const [component, label, suffix] of [["subagents", "Subagents", ""], ["backgroundTasks", "Background Tasks", ".background-tasks"]] as const) {
