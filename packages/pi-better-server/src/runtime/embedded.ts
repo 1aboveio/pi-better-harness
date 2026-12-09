@@ -91,7 +91,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     lease.release();
     throw new Error("An Embedded host already owns this namespace in this Pi process");
   }
-  let work: WorkQueryExecutor;
+  let work: WorkQueryExecutor | undefined;
   let subagents: ReturnType<typeof openSharedSubagentLaunch> | undefined;
   try {
     if (shared && sharedSubagentSdkMain) {
@@ -101,9 +101,6 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         sharedSubagentRefusal = String(error);
       }
     }
-    work = new WorkQueryExecutor(root, instance, { logWatchdog: log, budgetBuffer: lease.budget.buffer,
-      modelOptions: shared && { coordinatorPath: shared.database, processLocalIndexes: true, supervisorDirectory: shared.supervisorDirectory,
-        baseDir: join(root, "subagents"), durableDir: join(root, "durable") } });
   } catch (error) {
     void Promise.resolve(subagents?.close()).finally(lease.release);
     throw error;
@@ -112,6 +109,13 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   let cancellation: RuntimeCancellation | undefined;
   let supervision: RuntimeResultSupervision | undefined;
   let stopping: Promise<void> | undefined;
+  const openReads = () => {
+    if (stopping) throw new Error("Embedded runtime is stopping");
+    shared?.verify();
+    return work ??= new WorkQueryExecutor(root, instance, { logWatchdog: log, budgetBuffer: lease.budget.buffer,
+      modelOptions: shared && { coordinatorPath: shared.database, processLocalIndexes: true, supervisorDirectory: shared.supervisorDirectory,
+        baseDir: join(root, "subagents"), durableDir: join(root, "durable") } });
+  };
   const requests = new Set<Promise<unknown>>();
   let catalogAdmission: CatalogAdmission | undefined, recipient: SupervisorRecipientRuntime | undefined;
   let supervisorEvents: ReturnType<typeof supervisorEventRuntime> | undefined;
@@ -124,7 +128,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     try {
       supervision = new RuntimeResultSupervision(root, instance, undefined, shared);
     }
-    catch (error) { void Promise.resolve(subagents?.close()).finally(() => work.close()).finally(lease.release); throw error; }
+    catch (error) { void Promise.resolve(subagents?.close()).finally(lease.release); throw error; }
   }
   ports.set(root, resultPort);
   const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1") : capabilities;
@@ -134,8 +138,10 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   const coordination = shared && lease.store.coordinationStatus();
   const connect = (onSupervisorWake?: (event: SupervisorWake) => void) => {
     if (stopping) throw new Error("Embedded runtime is stopping");
+    if (clients.size >= 64) throw new Error("runtime-overloaded: too many read clients; retry later");
     const attachment = {};
-    const client = createLocalWorkClient(work, root, {
+    const client = createLocalWorkClient(openReads, root, {
+      instanceId: instance,
       capabilities: shared ? localCapabilities.concat("runtime-supervisor-review-recipient-v1") : localCapabilities,
       close() {
         clients.delete(client);
@@ -149,6 +155,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     if (shared && (type === "runtime_get_snapshot" || type === "runtime_subscribe")
         && (command.scope as { background?: unknown } | undefined)?.background !== true)
       return Promise.reject(new Error("permission-unavailable: shared Subagent inspection requires a native branch grant"));
+    if (!work && type === "runtime_unsubscribe") return Promise.resolve({ unsubscribed: true });
+    if (!work && type === "runtime_get_metrics") return Promise.resolve({ executor: { worker: "inactive" }, inboxDiagnosticsFresh: false });
     if (reads.has(type)) return;
     const request = Promise.resolve().then(async () => {
       if (stopping) throw new Error("Embedded runtime is stopping");
@@ -158,7 +166,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         try { return await subagents.handle(command); } finally { release(); }
       }
       if (type === "runtime_background_tool") {
-        background ??= createBackgroundTools(root, instance, () => Boolean(stopping), scope => work.snapshot(scope),
+        background ??= createBackgroundTools(root, instance, () => Boolean(stopping), scope => openReads().snapshot(scope),
           undefined, undefined, undefined, undefined,
           () => connect(), shared, generationLease);
         return (await background).handle(command);
@@ -237,7 +245,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         try { try { await subagents?.close(); } finally { await cancellation?.close(); } }
         finally {
           try { await supervision?.close(); }
-          finally { ports.delete(root); try { await work.close(); } finally { lease.release(); } }
+          finally { ports.delete(root); try { await work?.close(); } finally { lease.release(); } }
         }
       }
     });
