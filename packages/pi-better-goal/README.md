@@ -135,7 +135,7 @@ Do not use it when you only need a note or checklist outside Pi's runtime state.
 | Pi | Required |
 | Install method | `pi install npm:pi-better-goal` |
 | Background providers | Works with registered providers |
-| Development runtime | Node.js 22+ |
+| Pi host and development runtime | Node.js 22.19.0 or newer, matching Pi |
 
 ## Update Or Remove
 

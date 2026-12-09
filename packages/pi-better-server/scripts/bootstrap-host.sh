@@ -5,7 +5,7 @@
 #
 # The runtime/server live under PREFIX; Pi packages live in the Pi agent directory.
 # Nothing system-wide is touched and no root is needed. The setup pins:
-#   NODE_VERSION  the Node.js runtime (>= 22.18 so .ts runs without a loader)
+#   NODE_VERSION  the Node.js runtime (>= 22.19.0 to meet Pi's requirement)
 #   PI_VERSION    @earendil-works/pi-coding-agent
 #   HARNESS_VERSION  pi-better-harness, installed as a Pi package
 #   MINIMAL_TOOLS_VERSION, ASK_USER_QUESTION_VERSION, WEB_TOOLS_VERSION
