@@ -253,6 +253,7 @@ export interface RunMeta {
     management?: { root: string; instance: string; epoch: number };
     /** Foreground session that is allowed to receive unsolicited callbacks. */
     callbackOrigin?: RunCallbackOrigin;
+    supervision?: { workspace: string; sessionId: string; branchId: string };
     /** Durable ordinary-completion callback recovery and successful-handoff markers. */
     completionCallbackPendingAt?: number;
     completionCallbackSentAt?: number;

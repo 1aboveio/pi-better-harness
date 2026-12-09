@@ -449,6 +449,7 @@ export class ManagedSubagentHost {
             const host = this;
             const port = {
                 get shared() { return host.current.ordinary === true; },
+                get supervisorScope() { return host.current.supervisorScope; },
                 ...(host.shared && { authorizeConversation(meta) {
                         const row = host.authorizedAttempt(host.current, meta.id);
                         if (row.attempt.sessionId !== meta.sessionId || row.writer.instance !== meta.management?.instance
@@ -500,7 +501,7 @@ export class ManagedSubagentHost {
                 attempt: () => host.shared ? `sa_${Date.now().toString(36)}_${randomBytes(12).toString("hex")}` : nextRunId(),
                 workerCommand: args => ({ file: process.execPath, fileArgs: [fileURLToPath(new URL("./managed-worker.mjs", import.meta.url)), ...args] }),
                 snapshot: async (configuration) => {
-                    if (host.shared)
+                    if (host.shared || host.current.supervisorScope)
                         return loadLaunchSnapshot(configuration);
                     const command = host.catalog.connection();
                     command({ type: "runtime_register_catalog", cwd: host.current.owner.workspace,
@@ -520,7 +521,7 @@ export class ManagedSubagentHost {
                         host.current.digest = launchDigest({ key: host.current.key, runId: host.current.priorRunId });
                         host.journal.accept(host.current.ownerKey, host.current.key, host.current.digest, host.epoch);
                     }
-                    else {
+                    else if (!host.current.supervisorScope) {
                         const fresh = host.grant(host.current.authority);
                         if (launchDigest(fresh) !== host.current.grantDigest)
                             throw new Error("launch-authority-changed");
@@ -642,6 +643,17 @@ export class ManagedSubagentHost {
                 })) }, content: [{ type: "text", text: `Original launch ${status}; no replacement attempt was dispatched.` }] };
     }
     handle(command, onAccepted) {
+        return this.handleLaunch(command, onAccepted);
+    }
+    /** In-process entry point for the Supervisor runtime, unreachable through work RPC. */
+    launchSupervision(input) {
+        if (this.shared || !input.key || !input.prompt || !input.scope.sessionId || !input.scope.branchId) {
+            throw new Error("supervisor-launch-authority-refused");
+        }
+        const scope = { ...input.scope, sources: input.scope.sources?.map(source => ({ ...source })) };
+        return this.handleLaunch({}, undefined, { ...input, scope });
+    }
+    handleLaunch(command, onAccepted, supervision) {
         if (Object.keys(command).some(key => !["id", "type", "authority"].includes(key)))
             return Promise.reject(new Error("unsupported launch field"));
         this.pending++;
@@ -650,7 +662,14 @@ export class ManagedSubagentHost {
             lastProgressAt: Date.now(), executionDeadline: null, nextDeadline: null,
             recovery: 'validate-captured-native-authority-before-admission-no-detached-execution-lease' });
         const result = this.tail.catch(() => undefined).then(async () => {
-            const record = this.grant(command.authority);
+            const record = supervision ? {
+                tool: "subagent_spawn", key: supervision.key, pid: process.pid, start: processStartToken(process.pid),
+                owner: { workspace: supervision.scope.workspace, sessionId: supervision.scope.sessionId, branchId: supervision.scope.branchId },
+                settings: [], projectTrusted: false,
+                permissions: intersectContinuationPermissions({}, this.readPermissions?.()), supervisorScope: supervision.scope,
+                params: { role: "role.supervisor", prompt: supervision.prompt, callback: false,
+                    isolation: false, skills: [], sandbox: supervision.sandbox },
+            } : this.grant(command.authority);
             this.shared?.verify();
             if (this.shared && !record.tool.startsWith("subagent_spawn"))
                 return this.sharedControl(record);
@@ -667,8 +686,13 @@ export class ManagedSubagentHost {
                 }
             }
             // A retried tool call keeps its accepted recipient even after Goal/branch edits.
-            const ownerKey = this.shared ? sharedSubagentOwnerKey(record.owner) : JSON.stringify([record.owner.workspace, record.owner.sessionId]);
-            const digest = launchDigest({ tool: record.tool, params: record.params });
+            const ownerKey = this.shared ? sharedSubagentOwnerKey(record.owner) : supervision
+                ? JSON.stringify(["supervision", record.owner.workspace, record.owner.sessionId, record.owner.branchId])
+                : JSON.stringify([record.owner.workspace, record.owner.sessionId]);
+            const digest = launchDigest({ tool: record.tool, params: record.params, ...(supervision && {
+                    sessionFile: supervision.scope.sessionFile,
+                    sources: supervision.scope.sources?.map(({ tool, adapter, resource, requiresNetwork }) => [tool, adapter, resource, requiresNetwork]),
+                }) });
             const intent = this.journal.accept(ownerKey, record.key, digest, this.epoch, record.ordinary ? this.sharedOwnerKeys(record) : undefined);
             onAccepted?.(`launch-progress:${launchDigest([ownerKey, record.key])}`);
             this.requestRecords.set(requestId, { ...this.requestRecords.get(requestId), phase: 'accepted',

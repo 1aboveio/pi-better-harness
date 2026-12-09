@@ -2386,6 +2386,8 @@ function continuationPlanFor(sessionId, origin, authorize) {
     const current = readMeta(latest.id);
     if (!current)
         throw new ContinuationError(`Cannot continue ${latest.id}: its saved run record is unavailable.`);
+    if (current.supervision)
+        throw new ContinuationError("Supervisor investigations require a new runtime admission.");
     authorize?.(current);
     return planContinuation({ id: latest.id, prior: current, origin, others });
 }
@@ -3003,6 +3005,9 @@ function installSubagents(pi, managed, generationFd) {
                 prepared.push(job);
                 continue;
             }
+            if (result.assign.catalog.toolAllowlist && !managed?.supervisorScope) {
+                throw new Error("This catalog toolAllowlist requires a scoped Supervisor runtime launch. No worker was started.");
+            }
             prepared.push({ ...job, ...result.assign });
         }
         return { status: "ready", jobs: prepared, snapshot };
@@ -3021,6 +3026,7 @@ function installSubagents(pi, managed, generationFd) {
      */
     internal) {
         const direct = directStorage.getStore() ? foreground : undefined;
+        const supervisorScope = managed?.supervisorScope;
         if (direct && (resume || p.session_id || p.allow_nested))
             throw new Error("Conversation continuation and nested delegation require Managed execution.");
         const { resolveChildClosure, resolveChildLaunch, configSnapshot } = await import("./child-dependencies.mjs");
@@ -3165,6 +3171,7 @@ function installSubagents(pi, managed, generationFd) {
         // (#325, #332, #623).
         let lease;
         let spawned;
+        let evidence;
         let launchScratch;
         let committed = false;
         let createdWorkspace = false;
@@ -3234,7 +3241,7 @@ function installSubagents(pi, managed, generationFd) {
             writeFileSync(promptPathFor(id), workerPrompt);
             // A continuation keeps the recipe's launch intent; only current
             // permission-driven adjustments are re-derived from it.
-            const requestedTools = resume ? callerLaunchTools(resume.recipe.tools) : p.tools;
+            const requestedTools = supervisorScope ? "" : resume ? callerLaunchTools(resume.recipe.tools) : p.tools;
             const requestedExcludeTools = resume ? resume.recipe.excludeTools ?? "" : p.exclude_tools ?? "";
             const clean = resume ? resume.recipe.clean : p.clean === true;
             const allowNested = resume ? resume.recipe.allowNested : p.allow_nested === true;
@@ -3280,7 +3287,7 @@ function installSubagents(pi, managed, generationFd) {
                 bridgePlan.capabilities = { background: { spawn: has("bg_task_spawn"), watch: has("bg_task_watch"), status: has("bg_task_status"), log: has("bg_task_log") }, wait: has("wait_for_operations"), acknowledge: has("acknowledge_operation_result"), parking: has("wait_for_operations") };
             }
             const parent = ownerBindingFromContext(ctx);
-            const assignment = direct || managed?.shared ? undefined : internal?.resumeWait && resume?.prior.assignment
+            const assignment = direct || managed?.shared || supervisorScope ? undefined : internal?.resumeWait && resume?.prior.assignment
                 ? resume.prior.assignment
                 : parent.sessionId && typeof ctx.sessionManager?.getBranch === "function" ? { version: 1, assignmentId: id,
                     owner: { kind: "worker-conversation", sessionId, workspace: cwd, branchId: parent.branchId, goalId: parent.goalId },
@@ -3380,6 +3387,8 @@ function installSubagents(pi, managed, generationFd) {
                 extensionConfig = normalProviders;
             if (legacyToolLoading && cfg.inheritExtensions)
                 extensionConfig = { ...cfg, toolExtensions: {} };
+            if (supervisorScope)
+                extensionConfig = { ...extensionConfig, inheritExtensions: false, toolExtensions: {} };
             const dependencyOptions = {
                 model, virtual: (() => {
                     const slash = model?.indexOf("/") ?? -1;
@@ -3419,11 +3428,11 @@ function installSubagents(pi, managed, generationFd) {
             const modelPromptArgs = modelPrompt && existsSync(modelPrompt) &&
                 (!resume?.recipe.extensionArgs || resume.recipe.extensionArgs.includes(modelPrompt))
                 ? ["--extension", modelPrompt] : [];
-            const extArgs = workerArgs([...resolvedExtArgs, ...trustedExtArgs, ...codemodeArgs, ...modelPromptArgs,
-                "--extension", childSteerExtensionPath(), "--extension", join(selfDir(), "child-ownership.ts")]
+            const ordinaryControls = supervisorScope ? [] : [...codemodeArgs, ...modelPromptArgs,
+                "--extension", childSteerExtensionPath(), "--extension", join(selfDir(), "child-ownership.ts")];
+            const extArgs = workerArgs([...resolvedExtArgs, ...trustedExtArgs, ...ordinaryControls]
                 .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value));
-            const baseExtensionArgs = workerArgs([...resolvedExtArgs, ...codemodeArgs, ...modelPromptArgs,
-                "--extension", childSteerExtensionPath(), "--extension", join(selfDir(), "child-ownership.ts")]
+            const baseExtensionArgs = workerArgs([...resolvedExtArgs, ...ordinaryControls]
                 .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value));
             if (resume?.recipe.extensionArgs) {
                 // A model escalation may change provider auth, but an unchanged tool
@@ -3484,7 +3493,8 @@ function installSubagents(pi, managed, generationFd) {
                 ...skillLaunchArgs(skills),
                 ...(allow && !sandboxEnabled ? ["--tools", allow] : []),
                 ...(excludes.size ? ["--exclude-tools", [...excludes].join(",")] : []),
-                ...(sandboxEnabled ? ["--no-builtin-tools", "--no-approve"] : approve ? ["--approve"] : []),
+                ...(sandboxEnabled || supervisorScope ? ["--no-builtin-tools", "--no-approve"] : approve ? ["--approve"] : []),
+                ...(supervisorScope ? ["--no-context-files", "--no-prompt-templates"] : []),
                 workerPrompt,
             ];
             const selectedTools = allow.split(",").filter((name) => name && !excludes.has(name));
@@ -3562,11 +3572,22 @@ function installSubagents(pi, managed, generationFd) {
             // Recheck the saved conversation after asynchronous launch preparation.
             if (resume)
                 revalidateContinuationUnderLease(resume, callbackOrigin, managed?.authorizeConversation);
+            if (supervisorScope) {
+                if (cwd !== supervisorScope.workspace || !launchCatalog || !managed)
+                    throw new Error("supervisor-launch-scope-refused");
+                const { openSupervisorEvidence } = await import("./supervisor-evidence.domain.mjs");
+                evidence = await openSupervisorEvidence(supervisorScope, p.catalog?.toolAllowlist, {
+                    projectRead: !sandboxEnabled || taskPermissions?.projectFiles !== "off",
+                    network: !sandboxEnabled || (taskPermissions ?? DEFAULT_TASK_PERMISSIONS).network,
+                }, managed.assertCurrent);
+                selectedTools.push(...evidence.plan.tools);
+            }
             const preflightPath = join(runDir(id), "child-preflight.json");
             writeFileSync(preflightPath, JSON.stringify({ ...fullResolution, model, tools: selectedTools,
                 optionalTrustedTools,
+                ...(evidence && { supervisorEvidence: evidence.plan }),
                 configSnapshot: configSnapshot([dirname(configPath()), join(cwd, ".pi")]),
-            }));
+            }), evidence ? { mode: 0o600 } : undefined);
             // Register the worker's bridge run before the child can start, so the
             // child's first handshake finds a bound run and its task authority is
             // already captured. A resume requires the bridge: without it the
@@ -3654,7 +3675,7 @@ function installSubagents(pi, managed, generationFd) {
                 ...(!legacyToolLoading ? { toolLoadingVersion: 1 } : {}),
                 ...(isolated ? { workspace: isolated, workspaceAuthority } : {}),
                 attemptId: id, sessionId, sessionDir: childSessionDir, cwd, model, effort: thinking,
-                tools: callerLaunchTools(allow), excludeTools: requestedExcludes.size ? [...requestedExcludes].join(",") : undefined,
+                tools: supervisorScope ? selectedTools.join(",") : callerLaunchTools(allow), excludeTools: requestedExcludes.size ? [...requestedExcludes].join(",") : undefined,
                 ...(optionalTrustedTools.length ? { optionalTrustedTools } : {}),
                 skills: skills.mode === "inherit" ? undefined : [...skills.paths], clean, allowNested, approve,
                 sandbox: sandboxEnabled, sandboxDir: requestedSandboxDir, gitCloneWorkspace, callback: callbackEnabled, name: launchName,
@@ -3686,6 +3707,7 @@ function installSubagents(pi, managed, generationFd) {
                 recipe,
                 ...(managed ? { management: managed.identity } : {}),
                 callbackOrigin,
+                ...(supervisorScope && { supervision: { workspace: supervisorScope.workspace, sessionId: supervisorScope.sessionId, branchId: supervisorScope.branchId } }),
                 sandbox: sandboxDir, taskRuntime: Boolean(taskRuntime), taskScratch: taskRuntime?.policy.scratch, callback: callbackEnabled,
                 ...batchInfo,
                 // The launch record is JSON. Registry freezes that value; it does not
@@ -3762,7 +3784,7 @@ function installSubagents(pi, managed, generationFd) {
             // Register exit supervision before any fallible post-spawn publication.
             // A failed metadata write must not strand a running child without a close
             // handler; the lease stays held until that child has actually exited.
-            const exitCompletion = completeOwnedExit(spawned.exit, code => finalizeRun(pi, ctx, id, code), () => { lease?.release(); }, async () => {
+            const exitCompletion = completeOwnedExit(spawned.exit, code => finalizeRun(pi, ctx, id, code), () => { evidence?.close(); lease?.release(); }, async () => {
                 if (workerBridge)
                     workerOperations.release(id, "attempt-exited");
                 // Reconcile this attempt's earlier published writer before its
@@ -3834,6 +3856,7 @@ function installSubagents(pi, managed, generationFd) {
             // must not keep running unsupervised; its log goes with the
             // attempt, because a record without metadata can never be read.
             if (!committed) {
+                evidence?.close();
                 const { abortUncommittedLaunch } = await import("./launch-abort.domain.mjs");
                 await abortUncommittedLaunch(id, {
                     child: spawned, lease,

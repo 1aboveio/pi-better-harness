@@ -304,6 +304,7 @@ export async function prepareCatalogJob(snapshot, job, host) {
             ...(alias ? { alias } : {}),
         },
         instructionMode: resolved.effective.instructionMode,
+        toolAllowlist: resolved.effective.toolAllowlist,
         ...(origin(resolved.effective.source) ? { source: origin(resolved.effective.source) } : {}),
         ...(origin(resolved.effective.roleSource) ? { roleSource: origin(resolved.effective.roleSource) } : {}),
         effective: {

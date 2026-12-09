@@ -2,6 +2,7 @@ import type { SubagentConfig } from "./config.ts";
 import type { CatalogHost } from "./catalog-runtime.ts";
 import type { CatalogSnapshot } from "./catalog-store.ts";
 import type { RunMeta } from "./registry.ts";
+import type { SupervisorEvidenceScope } from "./supervisor-evidence.ts";
 
 /** Fixed server adapter port; never deserialized from a socket request. */
 export interface ManagedLaunchPort {
@@ -14,6 +15,7 @@ export interface ManagedLaunchPort {
     continuationContext?(): import("@earendil-works/pi-coding-agent").ExtensionContext | undefined;
     authorizeConversation?(meta: RunMeta): void;
     readonly shared?: boolean;
+    readonly supervisorScope?: SupervisorEvidenceScope;
     dispatchContinuation?(park: import("./worker-waits.ts").ParkedWait, run: () => Promise<"resumed" | "held" | "skipped">): Promise<"resumed" | "held" | "skipped">;
     supervised(): RunMeta[];
     owns(meta: Partial<RunMeta>): boolean;
