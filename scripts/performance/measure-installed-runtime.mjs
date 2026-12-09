@@ -14,19 +14,27 @@ const count = Number(countArg), windowMs = Number(windowArg);
 const scenario = process.env.PI_BASELINE_SCENARIO ?? "idle";
 const nodeArchive = process.env.PI_BASELINE_DAEMON_NODE_ARCHIVE;
 const daemonManifest = process.env.PI_BASELINE_DAEMON_RUNTIME_MANIFEST;
+const reopenFrom = process.env.PI_BASELINE_REOPEN_REPORT;
 const shutdownBatch = Number(process.env.PI_BASELINE_SHUTDOWN_BATCH ?? count);
 const expected = { embedded: "embedded", daemon: "managed", direct: "direct" }[mode];
 assert.ok(input && output && expected && [1, 4, 16, 17, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
   "Usage: node measure-installed-runtime.mjs PREPARED NEW_OUTPUT embedded|daemon|direct [1|4|16|17|32] [WINDOW_MS] [NEW_TRANSPORT_DIR]");
 assert.ok(process.env.npm_config_cache && isAbsolute(process.env.npm_config_cache), "Set npm_config_cache to an absolute fixture cache path");
-assert.ok(["idle", "mixed", "historical"].includes(scenario), "PI_BASELINE_SCENARIO must be idle, mixed, or historical");
+assert.ok(["idle", "mixed", "historical", "supervisor", "lifecycle"].includes(scenario),
+  "PI_BASELINE_SCENARIO must be idle, mixed, historical, supervisor, or lifecycle");
 assert.ok(scenario !== "historical" || count === 17 && mode !== "direct", "The shared historical fixture requires 17 Embedded or Daemon foregrounds");
+assert.ok(scenario !== "supervisor" || count >= 4 && mode !== "direct", "Supervisor requires at least four Embedded or Daemon foregrounds");
+assert.ok(scenario !== "lifecycle" || mode !== "direct", "The lifecycle fixture checks shared cancellation revisions and callback receipts in Embedded or Daemon");
+assert.ok(!reopenFrom || scenario === "supervisor" && mode === "embedded" && isAbsolute(reopenFrom),
+  "Reopen requires an absolute report path from a stopped Embedded Supervisor fixture");
 assert.ok(!nodeArchive || mode === "daemon" && isAbsolute(nodeArchive), "A private absolute Node archive path requires Daemon mode");
 assert.ok(!daemonManifest || mode === "daemon" && isAbsolute(daemonManifest) && !nodeArchive,
   "An absolute staged runtime manifest requires Daemon mode and excludes a Node archive input");
 assert.ok(Number.isSafeInteger(shutdownBatch) && shutdownBatch > 0, "Shutdown batch size must be a positive integer");
 const prepared = realpathSync(input), root = resolve(output);
-const agent = join(root, "agent"), samples = join(root, "samples"), project = join(root, "project");
+const priorRoot = reopenFrom && dirname(realpathSync(reopenFrom));
+const state = priorRoot || root;
+const agent = join(state, "agent"), samples = join(root, "samples"), project = join(state, "project");
 const transport = resolve(transportArg ?? join(agent, "server"));
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const artifact = json(join(prepared, "prepared.json"));
@@ -37,7 +45,7 @@ const fake = fileURLToPath(new URL("../../packages/pi-better-server/test/fixture
 const modeProbe = fileURLToPath(new URL("./installed-runtime-mode.ts", import.meta.url));
 const probe = new URL("./installed-runtime-probe.mjs", import.meta.url).href;
 const home = join(root, "home"), temp = join(root, "tmp");
-for (const path of [root, agent, home, temp, samples, project]) mkdirSync(path, { mode: 0o700 });
+for (const path of [root, home, temp, samples, ...(reopenFrom ? [] : [agent, project])]) mkdirSync(path, { mode: 0o700 });
 const report = { mode, count, scenario, windowMs, shutdownBatch, source: artifact.source, packages: artifact.packages, pi: artifact.pi,
   machine: { platform: process.platform, arch: arch(), release: release(), cpu: cpus()[0]?.model, logicalCpus: cpus().length, totalMemory: totalmem(), node: process.version },
   setup: "fresh disposable agent and runtime state, offline model, npm tarballs prepared before startup",
@@ -47,10 +55,12 @@ const report = { mode, count, scenario, windowMs, shutdownBatch, source: artifac
 const env = { PATH: `${join(prepared, "pi", "node_modules", ".bin")}${delimiter}${process.env.PATH}`, HOME: home, LC_ALL: "C",
   TMPDIR: temp, TMP: temp, TEMP: temp, NODE_OPTIONS: `--import=${probe}`, PI_BASELINE_SAMPLES: samples, PI_CODING_AGENT_DIR: agent,
   PI_SERVER_DIR: transport, PI_SERVER_AGENT: "pi", PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
+  ...(["supervisor", "lifecycle"].includes(scenario) && { PI_BASELINE_DETAIL: "1" }),
   npm_config_cache: process.env.npm_config_cache, npm_config_registry: "https://registry.npmjs.org", npm_config_ignore_scripts: "true" };
 const hosts = [];
 const gate = join(root, "finish-background-fixture");
 const ownedTasks = [];
+const sessions = [];
 let stage = "setup", ownsTransport = false;
 function save() {
   const temporary = join(root, "report.tmp");
@@ -67,15 +77,19 @@ async function until(label, get, ms = 25000) {
   throw new Error(`${label}: timed out after ${ms} ms`);
 }
 
-async function prepareHistory(npm) {
+async function openFixtureStore(npm) {
   const { openStore, SHARED_BACKGROUND_DIRECTORY, SHARED_BACKGROUND_DATABASE } = await import(pathToFileURL(join(npm,
     "node_modules/pi-better-server/src/runtime/domain/coordinator/index.mjs")).href);
   const sharedBackground = mode === "embedded";
   const directory = sharedBackground ? join(agent, SHARED_BACKGROUND_DIRECTORY) : agent;
-  if (sharedBackground) mkdirSync(directory, { mode: 0o700 });
+  if (sharedBackground && !existsSync(directory)) mkdirSync(directory, { mode: 0o700 });
   const path = join(directory, sharedBackground ? SHARED_BACKGROUND_DATABASE : "operation-coordinator.sqlite");
+  return { path, store: openStore({ path, sharedBackground }) };
+}
+
+async function prepareHistory(npm) {
+  const { path, store } = await openFixtureStore(npm);
   const owner = { kind: "parent-session", sessionId: "historical-fixture-owner", workspace: project };
-  const store = openStore({ path, sharedBackground });
   try {
     for (let index = 0; index < 2558; index++) {
       const operationId = `fixture-history-${index}`;
@@ -97,6 +111,7 @@ function verifyHistory() {
 }
 
 async function mixedWorkload(taskCount) {
+  const lifecycle = scenario === "lifecycle";
   const worker = `const fs = require('node:fs');
     const [gate, marker] = process.argv.slice(1);
     fs.appendFileSync(marker, 'started\\n');
@@ -109,9 +124,10 @@ async function mixedWorkload(taskCount) {
     }, 25);`;
   report.tasks = [];
   const owner = hosts[0];
-  for (let index = 0; index < taskCount; index++) {
+  const callbackStart = owner.eventCount();
+  for (let index = 0; index < taskCount + Number(lifecycle); index++) {
     const marker = join(root, `worker-${index}.txt`);
-    const { result, ms } = await owner.tool("bg_task_spawn", { name: `fixture-${index}`, shell: false, callback: false,
+    const { result, ms } = await owner.tool("bg_task_spawn", { name: `fixture-${index}`, shell: false, callback: lifecycle && index < taskCount,
       timeout_seconds: Math.ceil(windowMs / 1000) + 30, argv: [process.execPath, "-e", worker, gate, marker] });
     const id = result.details?.id;
     assert.ok(id, JSON.stringify(result));
@@ -126,8 +142,40 @@ async function mixedWorkload(taskCount) {
   save();
   await delay(windowMs);
   report.windows.active.end = capture();
+  if (lifecycle) {
+    const proof = ownedTasks.pop();
+    const started = performance.now();
+    const params = { id: proof.id, request_id: "baseline-single-cancellation" };
+    const stop = await owner.tool("bg_task_stop", params);
+    report.cancellation = { id: proof.id, reply: stop.result, replyMs: stop.ms };
+    save();
+    proof.terminal = await until(`cancelled status for ${proof.id}`, async () => {
+      const { result } = await owner.tool("bg_task_status", { id: proof.id, verbose: true });
+      const text = result.content[0]?.text;
+      return /\bcancelled\b/i.test(text) && text;
+    });
+    report.cancellation.terminalObservedMs = performance.now() - started;
+    report.cancellation.retry = (await owner.tool("bg_task_stop", params)).result;
+    assert.deepEqual(report.cancellation.retry, stop.result, "Retry changed the cancellation receipt");
+    const { result } = await owner.tool("bg_task_status", { id: proof.id, verbose: true });
+    const original = JSON.parse(proof.terminal);
+    const current = JSON.parse(result.content[0].text);
+    assert.equal(current.status, "cancelled");
+    assert.equal(current.terminalRevision, original.terminalRevision);
+    save();
+  }
+  const peerStarts = hosts.slice(1).map(host => host.agentStarts());
   const released = performance.now();
   writeFileSync(gate, "release", { mode: 0o600 });
+  if (lifecycle) {
+    const callbackEvents = () => owner.completionsSince(callbackStart);
+    try {
+      await until("owner completion callbacks", () => ownedTasks.every(({ id }) => callbackEvents().some(({ message }) => message.content.includes(id))), 8000);
+    } finally {
+      report.callbacks = callbackEvents().map(({ at, message }) => ({ latencyMs: at - released, message }));
+      save();
+    }
+  }
   for (const proof of ownedTasks) {
     await until(`worker ${proof.id} did not complete`, () => readFileSync(proof.marker, "utf8").includes("finished"));
     assert.equal(readFileSync(proof.marker, "utf8"), "started\nfinished\n", `Unexpected execution or completion count for ${proof.id}`);
@@ -138,19 +186,195 @@ async function mixedWorkload(taskCount) {
     });
     proof.terminalObservedMs = performance.now() - released;
   }
+  if (lifecycle) {
+    const messages = owner.completionsSince(callbackStart);
+    for (const { id } of ownedTasks) assert.equal(messages.filter(({ message }) => message.content.includes(id)).length, 1);
+    assert.equal(readFileSync(report.tasks.at(-1).marker, "utf8"), "started\n");
+    for (const [index, host] of hosts.slice(1).entries()) {
+      assert.equal(host.completionsSince(0).length, 0);
+      assert.equal(host.agentStarts(), peerStarts[index]);
+    }
+    report.lifecycleCounters = supervisorCounters();
+  }
 }
 
-function foreground(index) {
+async function supervisorSettings() {
+  const { SessionManager } = await import(pathToFileURL(join(piDir, json(join(piDir, "package.json")).exports["."].import)).href);
+  for (let index = 0; index < count; index++) {
+    const dir = join(root, `session-${index}`);
+    mkdirSync(dir, { mode: 0o700 });
+    const manager = SessionManager.create(project, dir);
+    const user = manager.appendMessage({ role: "user", content: "Verify one local Supervisor delivery", timestamp: Date.now() });
+    manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Fixture ready" }], api: "fake-api", provider: "fake", model: "fake-1", stopReason: "stop", timestamp: Date.now(),
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+    let observation;
+    if (index === 1) {
+      const outcome = manager.appendCustomEntry("pi-better-harness:outcome", { version: 1,
+        outcome: { status: "active", objective: "Verify one local Supervisor delivery", doneWhen: [], boundaries: [] } });
+      observation = { id: `baseline-${index}`, at: Date.now(), branch: outcome, trigger: "repeated-read", outcome,
+        outcomeRevision: `${outcome}/${user}/`, evidenceRevision: "baseline-offline-evidence", settingsRevision: "baseline-selected-v1",
+        evidence: "Synthetic repeated read", timing: "Fixture observation", gate: { source: "Rule", result: "review", reason: "Synthetic observation" } };
+      manager.appendCustomEntry("pi-better-harness:supervisor-stall-evidence", { id: observation.id, branch: outcome,
+        outcomeRevision: observation.outcomeRevision, settingsRevision: observation.settingsRevision });
+    }
+    sessions.push({ id: manager.getSessionId(), path: manager.getSessionFile(), selected: index === 1 || index === 2, observation });
+  }
+  report.supervisor = { sessions };
+  return { supervisorMode: { enabled: true, scope: "selected", sessionIds: sessions.filter(session => session.selected).map(({ id }) => id),
+    scenarios: ["stall-diagnosis"], revision: "baseline-selected-v1", gate: { mode: "Rule", classifier: "", cooldownSeconds: 45, conditions: ["repeated-read"] } } };
+}
+
+function supervisorCounters() {
+  const result = { fullReviewList: {}, targetedReviewRead: {}, sharedDirectoryEvents: {}, walCallbacks: 0, executionOwnerProbes: 0 };
+  for (const name of readdirSync(samples)) {
+    const text = readFileSync(join(samples, name), "utf8");
+    const row = text.trimEnd().split("\n").at(-1);
+    let detail;
+    try { detail = JSON.parse(row).detail; } catch { continue; }
+    if (!detail) continue;
+    for (const key of ["fullReviewList", "targetedReviewRead", "sharedDirectoryEvents"]) {
+      for (const [id, count] of Object.entries(detail[key])) result[key][id] = (result[key][id] ?? 0) + count;
+    }
+    result.walCallbacks += detail.walCallbacks;
+    result.executionOwnerProbes += detail.executionOwnerProbes;
+  }
+  return result;
+}
+
+async function selectedSupervisorWorkload(npm) {
+  const selected = sessions.filter(session => session.selected);
+  await until("selected Supervisor recipient initial reads", () => {
+    const counters = supervisorCounters();
+    return selected.every(session => counters.fullReviewList[session.id] > 0) && counters;
+  }, 8000);
+  report.supervisor.before = supervisorCounters();
+  const turns = hosts.map(host => host.agentStarts());
+  await mixedWorkload(3);
+  await delay(500);
+  report.supervisor.after = supervisorCounters();
+  report.supervisor.modelTurns = hosts.map((host, index) => host.agentStarts() - turns[index]);
+  assert.deepEqual(report.supervisor.modelTurns.slice(1), Array(count - 1).fill(0), "Background writes caused an unrelated model turn");
+  save();
+  const target = selected[0], observation = target.observation;
+  const { store } = await openFixtureStore(npm);
+  try {
+    const journal = store.supervisorEvents(), reviews = store.supervisorReviews();
+    const row = journal.record({ workspace: project, sessionId: target.id }, observation);
+    const draft = journal.diagnose(row, "Draft ready", { originalText: "Inspect the synthetic task result.", verification: "One native Supervisor message" });
+    const review = reviews.getById(draft.reviewId);
+    const started = performance.now();
+    const confirmed = reviews.decide({ id: review.id, owner: review.owner }, { action: "confirm", expectedReviewRevision: review.revision,
+      expectedEvidenceRevision: review.evidenceRevision, current: { outcomeRevision: observation.outcome, evidenceRevision: observation.evidenceRevision } });
+    const readDelivery = () => reviews.getById(review.id).delivery;
+    const receipt = () => {
+      const delivery = readDelivery();
+      return delivery.receipt && delivery;
+    };
+    report.supervisor.liveReceipt = { windowMs: 8000, reviewId: review.id, committed: confirmed.delivery };
+    let result;
+    try {
+      result = await until("targeted Supervisor receipt", receipt, report.supervisor.liveReceipt.windowMs);
+      report.supervisor.liveReceipt.latencyMs = performance.now() - started;
+    } catch (error) {
+      if (error.message !== `targeted Supervisor receipt: timed out after ${report.supervisor.liveReceipt.windowMs} ms`) throw error;
+      report.supervisor.liveReceipt.miss = error.message;
+      report.firstFailure = { stage, error: error.message, evidence: root };
+    }
+    report.supervisor.liveReceipt.observed = Boolean(result);
+    report.supervisor.liveReceipt.delivery = readDelivery();
+    report.supervisor.liveReceipt.counters = supervisorCounters();
+    if (!result) {
+      save();
+      const index = sessions.indexOf(target);
+      await hosts[index].close();
+      const recovering = performance.now();
+      const replacement = foreground(index, `${index}-reopened`);
+      report.supervisor.recovery = { pid: replacement.child.pid, before: supervisorCounters(), windowMs: 8000 };
+      try {
+        await replacement.ready;
+        await replacement.verify();
+        result = await until("reopened Supervisor recipient receipt", receipt, report.supervisor.recovery.windowMs);
+        report.supervisor.recovery.observed = true;
+        report.supervisor.recovery.latencyMs = performance.now() - recovering;
+      } finally {
+        await delay(300);
+        report.supervisor.recovery.delivery = readDelivery();
+        report.supervisor.recovery.after = supervisorCounters();
+        save();
+      }
+    }
+    assert.equal(result.attempts, 1);
+    assert.equal(result.approvedText, confirmed.delivery.approvedText);
+    verifySupervisorMessage(sessions.indexOf(target), result);
+    report.supervisor.delivery = { id: result.deliveryId, recipient: target.id, attempts: result.attempts, latencyMs: performance.now() - started };
+  } finally { store.close(); }
+}
+
+async function reopenStoppedRecipient(npm) {
+  const prior = json(reopenFrom);
+  assert.equal(prior.source, artifact.source);
+  assert.deepEqual(prior.packages, artifact.packages);
+  assert.deepEqual(prior.pi, artifact.pi);
+  assert.ok(prior.mode === mode && prior.scenario === scenario && prior.count === count);
+  assert.ok(prior.supervisor.liveReceipt?.miss, "Expected a recorded live receipt miss");
+  for (const { pid } of prior.foregrounds) {
+    assert.ok(Number.isSafeInteger(pid) && pid > 0);
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, `Prior fixture PID ${pid} still exists`);
+  }
+  sessions.push(...prior.supervisor.sessions);
+  const { reviewId, delivery: before } = prior.supervisor.liveReceipt;
+  const index = sessions.findIndex(({ id }) => id === before.owner.sessionId);
+  assert.ok(index >= 0 && sessions[index].selected);
+  assert.ok(sessions.every(({ path }) => realpathSync(path).startsWith(`${state}${sep}`)));
+  const { store } = await openFixtureStore(npm);
+  const reviews = store.supervisorReviews();
+  const readDelivery = () => reviews.getById(reviewId).delivery;
+  try {
+    assert.deepEqual(readDelivery(), before);
+    const started = performance.now();
+    const replacement = foreground(index, `${index}-reopened`);
+    report.supervisor = { sessions, recovery: { from: reopenFrom, before, pid: replacement.child.pid, windowMs: 8000 } };
+    save();
+    await replacement.ready;
+    await replacement.verify();
+    const delivery = await until("reopened Supervisor recipient receipt", () => {
+      const current = readDelivery();
+      return current.receipt && current;
+    }, report.supervisor.recovery.windowMs);
+    report.supervisor.recovery.latencyMs = performance.now() - started;
+    assert.equal(delivery.attempts, 1);
+    verifySupervisorMessage(index, delivery);
+  } finally {
+    if (report.supervisor) {
+      await delay(300);
+      report.supervisor.recovery.after = readDelivery();
+      report.supervisor.recovery.counters = supervisorCounters();
+      save();
+    }
+    store.close();
+  }
+}
+
+function verifySupervisorMessage(index, delivery) {
+  for (const [position, session] of sessions.entries()) {
+    const entries = readFileSync(session.path, "utf8").trimEnd().split("\n").map(JSON.parse).filter(entry =>
+      entry.customType === "pi-better-harness:supervisor-delivery" && entry.details?.deliveryId === delivery.deliveryId);
+    assert.deepEqual(entries.map(entry => entry.content), position === index ? [delivery.approvedText] : []);
+  }
+}
+
+function foreground(index, label = String(index)) {
   const args = [pi, "--mode", "rpc", "--provider", "fake", "--model", "fake-1", "-e", fake];
+  if (sessions[index]) args.push("--session", sessions[index].path);
   const lightweight = (mode === "daemon" || count >= 16) && index !== 0;
   if (lightweight) args.push("-e", modeProbe);
-  const log = join(root, `pi-${index}.jsonl`), stderr = join(root, `pi-${index}.stderr`);
+  const log = join(root, `pi-${label}.jsonl`), stderr = join(root, `pi-${label}.stderr`);
   const started = performance.now();
   const child = spawn(process.execPath, args, { cwd: project, env, stdio: ["pipe", "pipe", "pipe"] });
   const proof = { pid: child.pid, command: process.execPath, args, cwd: project, log, stderr };
   report.foregrounds.push(proof);
   const events = [];
-  let sequence = 0, exit;
+  let sequence = 0, exit, closing;
   const exited = new Promise(resolveExit => {
     child.once("error", error => { exit = { error: String(error) }; resolveExit(exit); });
     child.once("close", (code, signal) => { exit ??= { code, signal }; resolveExit(exit); });
@@ -215,18 +439,25 @@ function foreground(index) {
       assert.match(embedded, new RegExp(`\\bserverVersion=${artifact.packages["pi-better-server"].version}\\b`));
     }
   }
-  const host = { child, proof, verify, tool, get ready() { return rpc("get_state", {}, 105000).then(reply => { proof.startupMs = reply.at - started; }); },
-    async close() {
-      const closing = performance.now();
+  const host = { child, proof, verify, tool, agentStarts: () => events.filter(({ data }) => data.type === "agent_start").length,
+    eventCount: () => events.length,
+    completionsSince: after => events.slice(after).flatMap(({ data, at }) => data.type === "message_start" &&
+      data.message?.customType === "background-completion-batch" ? [{ message: data.message, at }] : []),
+    get ready() { return rpc("get_state", {}, 105000).then(reply => {
+      proof.startupMs = reply.at - started;
+      if (sessions[index]) assert.equal(reply.data.data.sessionId, sessions[index].id);
+    }); },
+    close() { return closing ??= (async () => {
+      const began = performance.now();
       child.stdin.end();
       const kill = setTimeout(() => child.kill("SIGKILL"), 5000);
       try {
         proof.exit = await exited;
-        proof.exitMs = performance.now() - closing;
+        proof.exitMs = performance.now() - began;
         assert.deepEqual(proof.exit, { code: 0, signal: null }, `PID ${child.pid} exceeded graceful shutdown or failed. See ${stderr} and ${log}`);
       }
       finally { clearTimeout(kill); }
-    } };
+    })(); } };
   hosts.push(host);
   return host;
 }
@@ -251,7 +482,19 @@ function capture() {
     if (!children.length) break;
     for (const row of children) owned.add(row.pid);
   }
-  return { at, processes: processRows?.filter(row => owned.has(row.pid)) ?? null };
+  const processes = processRows?.filter(row => owned.has(row.pid)) ?? null;
+  if (process.platform === "linux") for (const row of processes) {
+    try {
+      const stats = readFileSync(`/proc/${row.pid}/smaps_rollup`, "utf8");
+      const kib = field => Number(stats.match(new RegExp(`^${field}:\\s+(\\d+) kB$`, "m"))?.[1]);
+      const pss = kib("Pss"), privateMemory = kib("Private_Clean") + kib("Private_Dirty");
+      if (Number.isFinite(pss) && Number.isFinite(privateMemory)) {
+        row.pssKiB = pss;
+        row.privateKiB = privateMemory;
+      } else row.memoryError = "smaps_rollup fields unavailable";
+    } catch (error) { row.memoryError = error.code ?? String(error); }
+  }
+  return { at, processes };
 }
 
 function launchStagedDaemon(npm) {
@@ -281,7 +524,7 @@ function verifiedDaemon() {
   return owner.status === "live" && ownerIdentityVerified(owner.owner);
 }
 
-try {
+async function measure() {
   save();
   if (mode === "daemon") {
     if (process.platform !== "win32") assert.ok(Buffer.byteLength(join(transport, "pi-server.sock")) <= 103, "Use a private, unused transport directory with a shorter absolute path");
@@ -297,6 +540,10 @@ try {
   }
   stage = "install-fixture";
   const npm = join(agent, "npm");
+  if (reopenFrom) {
+    stage = "supervisor-reopen";
+    return reopenStoppedRecipient(npm);
+  }
   mkdirSync(npm, { mode: 0o700 });
   for (const name of ["package.json", "package-lock.json"]) copyFileSync(join(prepared, "npm", name), join(npm, name));
   symlinkSync(join(prepared, "tarballs"), join(agent, "tarballs"), "junction");
@@ -311,7 +558,8 @@ try {
     throw new Error(`${error.message}\n${readFileSync(installLog, "utf8").slice(-2500)}`, { cause: error });
   } finally { closeSync(fd); }
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: ["npm:pi-better-harness"],
-    piBetterHarness: { runtime: { executionMode: { embedded: "auto", daemon: "managed", direct: "direct" }[mode] } } }));
+    piBetterHarness: { runtime: { executionMode: { embedded: "auto", daemon: "managed", direct: "direct" }[mode] },
+      ...(scenario === "supervisor" && await supervisorSettings()) } }));
   if (scenario === "historical") {
     stage = "seed-history";
     save();
@@ -363,19 +611,27 @@ try {
   report.windows.idle.end = capture();
   stage = "first-tool";
   save();
-  await Promise.all(hosts.map(async host => { host.proof.firstToolMs = (await host.tool("bg_task_list", {})).ms; }));
+  const toolHosts = scenario === "supervisor" ? hosts.slice(0, 1) : hosts;
+  await Promise.all(toolHosts.map(async host => { host.proof.firstToolMs = (await host.tool("bg_task_list", {})).ms; }));
   if (scenario !== "idle") {
     stage = `${scenario}-workload`;
     save();
-    await mixedWorkload(scenario === "historical" ? 11 : 3);
+    if (scenario === "supervisor") await selectedSupervisorWorkload(npm);
+    else await mixedWorkload(scenario === "historical" ? 11 : 3);
   }
-  report.verified = true;
+}
+
+try {
+  await measure();
+  report.verified = !report.firstFailure;
 } catch (error) {
-  report.firstFailure = { stage, error: String(error.stack ?? error), evidence: root };
+  const failure = { stage, error: String(error.stack ?? error), evidence: root };
+  if (report.firstFailure) report.followupFailure = failure;
+  else report.firstFailure = failure;
 } finally {
   stage = "cleanup";
   save();
-  if (scenario !== "idle" && !existsSync(gate)) {
+  if (scenario !== "idle" && !reopenFrom && !existsSync(gate)) {
     try { writeFileSync(gate, "release", { mode: 0o600 }); }
     catch (error) { report.cleanupFailures.push(String(error)); }
   }

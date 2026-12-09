@@ -110,4 +110,82 @@ The following ceilings are the maximum across three verified repetitions per mod
 
 The correctness criteria are one effective backend report and one successful tool result per foreground, zero unintended daemon owners for Embedded or Direct, zero leftover fixture servers, and exactly one execution and terminal result for each released task. Selected Supervisor notification coverage has its own evidence requirements.
 
-Remaining #1162 coverage includes selected Supervisor recipients, unrelated writes, callback delivery during completion bursts, update and recovery, and clean repeated historical captures. Still unmeasured are private/PSS memory, SQLite wait durations, owner verification calls, WAL/event wakeups, review-list calls, cancellation and notification latency, and duplicate or lost durable notifications. This checkpoint ran on macOS only. Linux and ordinary-user Windows measurements need native test hosts. In this revision the installed shared Embedded path selects macOS/Linux, so compare Daemon and Direct on Windows where supported. The external corporate-device gate remains with #1107.
+## Selected Supervisor recipients and unrelated writes
+
+Run `PI_BASELINE_SCENARIO=supervisor` with four foregrounds, a requested 3,000 ms window and private state. The installed owner in slot 0 releases three gated Background tasks with callbacks disabled. Slots 1 and 2 are selected Supervisor recipients and slot 3 is unselected. After the burst, a separate fixture writer confirms one synthetic stall review for slot 1 through the installed coordinator. That writer commits a durable row directly. It does not issue a Console confirmation or call the Daemon's in-process notification path. The eight-second live receipt check measures propagation of this external write. Reopen keeps the same recipient and checks the durable receipt, one attempt and one exact session message. The live miss stays a failing result even when the recovery check succeeds.
+
+| Run | Extra full review-list reads during Background phase, target / selected peer | WAL callbacks during Background phase | Native owner identity reads during Background phase | Peer model starts | Live review | Same-session reopen |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| macOS Embedded `supervisor-embedded-4c` | 0 / 0 | 0 | 32 | 0 | 8,000 ms miss | Separate retry below |
+| macOS Embedded `supervisor-embedded-4d` | 0 / 0 | 0 | 21 | 0 | 8,000 ms miss, pending with zero attempts | 27,418 ms including cold Pi restart and Doctor |
+| macOS warm Daemon `supervisor-daemon-4a` | 0 / 0 | 0 | 0 through Embedded owner path | 0 | 8,000 ms miss, pending with zero attempts | 2,368 ms including restart and process-mode verification |
+| Linux arm64 container Embedded `linux-supervisor-4a` | 37 / 39 | 675 | 53 | 0 | 34 ms to observe the receipt | Live receipt, one attempt |
+
+Each selected recipient initially made one full-list read. Neither unselected session made a recipient list read in these observations. On both macOS reopens, the target made one additional full-list read and two targeted reads, and the peer made zero additional reads. The standalone Embedded reopen recorded zero filename-matched WAL callbacks. The runner hit its 58-second outer limit after recording the original `4d` miss. The standalone run verified all four old foreground PIDs were gone before reopening. The original `4c` miss and all four graceful exits are also retained. On Linux, the extra reads follow the pinned path `recipient.ts` `observeNames` → WAL callback → full drain → `recipientDeliveries`. The counter counts instrumented filesystem callbacks across processes, including callbacks outside the recipient. It counts neither unique SQLite commits nor scheduler wakeups. The Linux query counts demonstrate amplification under unrelated writes at two selected recipients. The macOS run did not observe the same WAL signal on this workload. The Daemon comparison measures an external write, so it cannot establish live Console-to-recipient behavior.
+
+```bash
+PI_BASELINE_SCENARIO=supervisor node "$run" "$fixture/scratch/prepared" "$fixture/scratch/supervisor-embedded-new" embedded 4 3000
+PI_BASELINE_SCENARIO=supervisor PI_BASELINE_REOPEN_REPORT="$fixture/scratch/supervisor-embedded-4d/report.json" \
+  node "$run" "$fixture/scratch/prepared" "$fixture/scratch/supervisor-reopen-new" embedded 4 3000
+PI_BASELINE_SCENARIO=supervisor PI_BASELINE_DAEMON_RUNTIME_MANIFEST="${manifests[0]}" \
+  node "$run" "$fixture/scratch/prepared" "$fixture/scratch/supervisor-daemon-new" daemon 4 3000 "$PWD/d"
+```
+
+The standalone command requires a stopped fixture whose report recorded an eight-second miss and whose private review is still pending. It consumes that pending delivery, so the original `4d` state has already served its purpose. Use a fresh missed fixture on repetition. The inline replay can reopen automatically within a longer command slot.
+
+## Cancellation and callback burst
+
+Run `PI_BASELINE_SCENARIO=lifecycle` with the same installed fixture. One foreground launches four gated Background tasks. It cancels the fourth, repeats the same `request_id`, and verifies the same cancellation receipt and terminal revision. After releasing the remaining three, the fixture checks worker markers, terminal results, one callback per operation, and absence of callbacks or model turns on peers during the release phase. The active sample window precedes cancellation. Counts below are individual pre-change observations, with RPC and offline model overhead included.
+
+| Run | Active window (requested ms) | Cancel tool result / observed terminal (ms) | Owner callback batches after release (ms) | Graceful foreground exits |
+| --- | ---: | ---: | --- | ---: |
+| macOS Embedded, one Pi | 1,000 | 778 / 835 | 245, 1,552 | 1/1 |
+| macOS Embedded, four Pi | 3,000 | 218 / 280 | 176, 1,021 | 4/4 |
+| macOS warm Daemon, one Pi | 1,000 | 381 / 507 | 533, 691, 1,421 | 1/1 |
+
+All three released tasks reached terminal revision 1 in the four-Pi run and the cancelled task remained at revision 1 after retry. That run observed 40 native owner start-token reads through `executionOwnerStatus`, all in the three non-owning Pi PIDs. The single-Pi Embedded run observed zero. The four-Pi Supervisor runs also attributed all measured owner probes to non-owning Pi processes. These counts measure the `/bin/ps` or `/proc/<pid>/stat` calls that succeeded in reaching the identity-read path. Early missing-owner and liveness-check returns are outside this counter. Daemon and Direct use different owner paths. The first four-Pi lifecycle attempt exceeded the 57-second command limit after four admissions. Its fixture workers exited at their own deadlines and the second four-Pi run passed.
+
+```bash
+PI_BASELINE_SCENARIO=lifecycle node "$run" "$fixture/scratch/prepared" "$fixture/scratch/lifecycle-embedded-new" embedded 4 3000
+PI_BASELINE_SCENARIO=lifecycle PI_BASELINE_DAEMON_RUNTIME_MANIFEST="${manifests[0]}" \
+  node "$run" "$fixture/scratch/prepared" "$fixture/scratch/lifecycle-daemon-new" daemon 1 1000 "$PWD/d"
+```
+
+This lifecycle comparison uses shared cancellation revisions and durable callback receipts. Direct can run local tasks but lacks the same shared coordinator scenario.
+
+## Linux container and unavailable hosts
+
+The Linux observations used Docker Desktop's arm64 LinuxKit `6.5.11` kernel with four vCPUs, 8,228,286,464 bytes of memory, Node `24.14.1` and UID/GID 1000. This is Linux process and filesystem evidence from an unprivileged container on the same Mac. It does not qualify a standalone Linux desktop. Use the same pinned tarballs and install the locked Pi and OS-specific dependencies on Linux. Do not copy a macOS `node_modules` tree. The first two Embedded runs, on a bind mount and on tmpfs, failed effective-mode verification. RPC exposed `npm installed lock is missing node_modules/@esbuild/linux-arm64`; Doctor reported `unsafe-trust-boundary`. Caching the pinned `@esbuild/linux-arm64@0.28.1` tarball and reinstalling from the existing lock resolved the failure. The Linux cold Daemon attempt timed out waiting 40 seconds for verified transport during provisioning. Pi exited normally and no ready Daemon was established.
+
+| Successful Linux run | Startup / first owner tool (ms) | End idle RSS / PSS / private (KiB) | Graceful exits |
+| --- | ---: | ---: | ---: |
+| Direct, one Pi | 12,442 / 96 | 629,444 / 608,844 / 588,184 | 1/1 |
+| Embedded, one Pi | 11,503 / 842 | 678,812 / 655,620 / 632,492 | 1/1 |
+| Embedded, four Pi with selected Supervisor | 9,844–10,060 / 25 | 2,526,388 / 2,351,224 / 2,306,688 | 4/4 |
+
+Linux PSS and private memory use `/proc/<pid>/smaps_rollup` (`Private_Clean` plus `Private_Dirty`). End-active totals for the four-Pi Linux run were 2,835,720 KiB RSS, 2,415,460 KiB PSS, and 2,366,108 KiB private, including sampled worker processes. Equivalent macOS private/PSS values were unavailable. The local Parallels Windows VM reported `invalid`. There was no accessible ordinary-user Windows host. Installed shared Embedded selects macOS/Linux in this revision. Compare Daemon and Direct on Windows where supported. The external corporate-device gate remains with #1107.
+
+For container replay, mount the checkout read-only at `/repo`, the private fixture at `/fixture`, and a private Linux tmpfs at `/p` (`uid=1000,gid=1000,mode=0700,exec`). Use the locally available `node:24.14.1-bookworm` arm64 image and `--user 1000:1000`. Create `prepared-linux` from the Mac `prepared.json`, Pi and Harness npm manifests and lockfiles, with its `tarballs` pointing to the original fixture tarballs. In `prepared-linux/pi`, run `npm ci --offline --ignore-scripts --no-audit --no-fund`. Set `npm_config_cache=/fixture/tools`. When needed, seed the cache with `npm cache add https://registry.npmjs.org/@esbuild/linux-arm64/-/linux-arm64-0.28.1.tgz`; fixture `npm ci` validates it against the original lockfile integrity. Then run the following in `/repo` and copy the report and samples outside `/p` before leaving the container.
+
+```bash
+node scripts/performance/measure-installed-runtime.mjs /fixture/scratch/prepared-linux /p/single-embedded embedded 1 3000
+node scripts/performance/measure-installed-runtime.mjs /fixture/scratch/prepared-linux /p/single-direct direct 1 3000
+PI_BASELINE_SCENARIO=supervisor node scripts/performance/measure-installed-runtime.mjs \
+  /fixture/scratch/prepared-linux /p/selected-supervisor embedded 4 3000
+```
+
+## Retained measurements and remaining comparisons
+
+`supervisor-lifecycle-native.tar.gz` retains reports, raw RPC, session entries where available, worker markers, sampler JSONL and focused-check logs. `detail-summary.json` sums the last sampled cumulative row of each PID/thread. It reports instrumented connection opens/closes, `SELECT` calls, `INSERT`/`UPDATE`/`DELETE` calls, `exec` and surfaced busy errors. The timings and counts exclude the fixture writer and may omit operations between a thread's last sample and exit. These totals cover different run durations, so use the per-run phase samples for rate comparisons. SQLite lock-wait duration was unavailable. The isolated reopen check and Linux live check each recorded one durable receipt and one intended message, with zero peer messages in the observed sessions. The data does not establish loss rates over a longer period.
+
+Six focused generation/recipient tests passed with the repo's `tsx` loader and registry isolation. The wider targeted-file run recorded a daemon startup error, `Startup admission: startup intent has no activation journal`. A separate generation test run recorded `generation remained after the inherited reader exited`. Both logs are retained, alongside the initial manual invocation's module-loader errors. No package startup policy or product runtime was changed.
+
+The installed package update across generations remains open. The repository already has an installed update runner with an embedded mode. Run the following from this worktree with Node `24.14.1`, installed workspace dependencies, public npm access for pinned historical artifacts, and a command slot that can outlast the runner's multi-stage provisioning plus the driver's 180-second allowance. The output contains `wave0-update-*/embedded.json` with stage `done` and the driver logs when it completes.
+
+```bash
+fixture="$(cd ../../resources/1162 && pwd -P)"
+npm_config_cache="$fixture/tools" node packages/pi-better-server/test/support/run-installed-generation-update.mjs \
+  "$fixture/scratch" embedded > "$fixture/scratch/1162-installed-embedded-update.log" 2>&1
+```
+
+Further comparisons require repeated matched historical runs, a verified Linux Daemon runtime, native Windows Daemon/Direct, and timing instrumentation that can attribute SQLite lock waits separately from queries. Keep the four-Pi idle budgets above scoped to their original macOS repetitions.
