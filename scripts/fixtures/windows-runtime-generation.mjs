@@ -161,6 +161,26 @@ async function eventually(probe, message, timeout = 20000) {
 const npmOptions = ["--legacy-peer-deps", "--prefer-offline", "--fetch-retries=0", "--fetch-timeout=15000",
   "--no-audit", "--no-fund", "--ignore-scripts", "--update-notifier=false"];
 
+function reportNpmTiming(logs, started, details) {
+  let timers;
+  // An interrupted npm may have written only its debug log. Keep paths and registry output out of CI.
+  try {
+    const runs = readdirSync(logs);
+    const timing = runs.find(name => name.endsWith("-timing.json"));
+    if (timing) {
+      timers = Object.fromEntries(Object.entries(json(join(logs, timing)).timers)
+        .filter(([key]) => /^(?:idealTree|reify)(?::[a-zA-Z]+)?$/.test(key)));
+    } else {
+      const debug = runs.find(name => name.endsWith("-debug-0.log"));
+      if (debug) timers = Object.fromEntries([...readFileSync(join(logs, debug), "utf8")
+        .matchAll(/\btiming (idealTree|reify)(:[a-zA-Z]+)? Completed in (\d+)ms/g)]
+        .map(([, phase, subphase, ms]) => [phase + (subphase ?? ""), Number(ms)]));
+    }
+  } catch { /* The npm failure remains the primary error. */ }
+  console.log(JSON.stringify({ check: "Windows generation npm", ...details,
+    elapsedMs: Math.round(performance.now() - started), timers }));
+}
+
 function reify(npm, agent, env, stage, args) {
   const cwd = join(agent, "npm"), logs = join(agent, "npm-timings", stage);
   const started = performance.now();
@@ -174,24 +194,7 @@ function reify(npm, agent, env, stage, args) {
     code = error.code ?? error.status;
     throw error;
   } finally {
-    let timers;
-    // An interrupted npm may have written only its debug log. Print only the
-    // timing fields from that log, keeping paths and registry output out of it.
-    try {
-      const runs = readdirSync(logs);
-      const timing = runs.find(name => name.endsWith("-timing.json"));
-      if (timing) {
-        timers = Object.fromEntries(Object.entries(json(join(logs, timing)).timers)
-          .filter(([key]) => /^(?:idealTree|reify)(?::[a-zA-Z]+)?$/.test(key)));
-      } else {
-        const debug = runs.find(name => name.endsWith("-debug-0.log"));
-        if (debug) timers = Object.fromEntries([...readFileSync(join(logs, debug), "utf8")
-          .matchAll(/\btiming (idealTree|reify)(:[a-zA-Z]+)? Completed in (\d+)ms/g)]
-          .map(([, phase, subphase, ms]) => [phase + (subphase ?? ""), Number(ms)]));
-      }
-    } catch { /* The npm failure remains the primary error. */ }
-    console.log(JSON.stringify({ check: "Windows generation npm", stage, status, code,
-      elapsedMs: Math.round(performance.now() - started), timers }));
+    reportNpmTiming(logs, started, { stage, status, code });
   }
 }
 
@@ -421,7 +424,9 @@ async function run(agent, npm, packs) {
     // Stop real npm after reification replaced the package, before it can commit
     // the hidden installed lock. The preload is confined to this one fixture npm.
     const barrier = join(agent, "npm-before-hidden-lock"), preload = join(agent, "pause-npm.cjs");
+    const preloadStarted = join(agent, "npm-preload-started"), logs = join(agent, "npm-timings", "interrupted-rollback");
     writeFileSync(preload, `const fs = require('node:fs/promises');
+require('node:fs').writeFileSync(${JSON.stringify(preloadStarted)}, 'ready');
 const write = fs.writeFile;
 fs.writeFile = async function (path, ...args) {
   if (String(path).endsWith('/.package-lock.json') || String(path).endsWith('\\\\.package-lock.json')) {
@@ -430,17 +435,23 @@ fs.writeFile = async function (path, ...args) {
   }
   return write.call(this, path, ...args);
 };`);
-    interrupted = spawn(process.execPath, ["--require", preload, npm, "install", "--prefix", npmRoot, "--save-exact", ...npmOptions, old], {
+    const interruptStarted = performance.now();
+    interrupted = spawn(process.execPath, ["--require", preload, npm, "install", "--prefix", npmRoot, "--save-exact", ...npmOptions, "--timing", `--logs-dir=${logs}`, old], {
       cwd: npmRoot, env, stdio: "inherit", windowsHide: true,
     });
     const interruptedExit = once(interrupted, "exit");
     // The exit promise is also awaited after the deliberate interruption. Race
     // it here so an npm start or reification error is visible before the deadline.
-    await Promise.race([
-      eventually(() => existsSync(barrier) || interrupted.exitCode !== null || interrupted.signalCode !== null,
-        "npm did not reach the hidden-lock commit barrier", 45000),
-      interruptedExit.then(([code, signal]) => { throw new Error(`npm exited before the hidden-lock commit barrier (${code ?? signal})`); }),
-    ]);
+    try {
+      await Promise.race([
+        eventually(() => existsSync(barrier) || interrupted.exitCode !== null || interrupted.signalCode !== null,
+          "npm did not reach the hidden-lock commit barrier", 45000),
+        interruptedExit.then(([code, signal]) => { throw new Error(`npm exited before the hidden-lock commit barrier (${code ?? signal})`); }),
+      ]);
+    } finally {
+      reportNpmTiming(logs, interruptStarted, { stage: "interrupted-rollback", preloadStarted: existsSync(preloadStarted),
+        barrierReached: existsSync(barrier), code: interrupted.exitCode, signal: interrupted.signalCode });
+    }
     assert.ok(existsSync(barrier) && interrupted.exitCode === null && interrupted.signalCode === null,
       `npm exited before the hidden-lock commit barrier (${interrupted.exitCode ?? interrupted.signalCode})`);
     assert.equal(json(join(installed, "package.json")).version, aVersion, "Rollback had not reified before interruption");

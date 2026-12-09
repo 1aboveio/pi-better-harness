@@ -34,7 +34,11 @@ const startPi = (args, options) => windows
   : spawn(pi, args, options);
 const hosts = [];
 const modelRequests = [];
-const offline = await startContinuationModel(root, prompt => modelRequests.push(prompt));
+const modelRequestTimes = new Map();
+const offline = await startContinuationModel(root, prompt => {
+  modelRequests.push(prompt);
+  if (!modelRequestTimes.has(prompt)) modelRequestTimes.set(prompt, performance.now());
+});
 writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(offline.baseUrl)), { mode: 0o600 });
 const workerParams = { model: "test/model", clean: true, tools: "read", skills: [], isolation: false };
 const report = { stage: "startup", pi: artifacts.piVersion, node: process.version };
@@ -407,7 +411,9 @@ try {
   const prompt = "Ordinary installed worker held across the update";
   const gateKey = createHash("sha256").update(prompt).digest("hex");
   const answer = "BEGIN ORDINARY ANSWER\n" + Array.from({ length: 25 }, (_, index) => `Line ${index} from the original worker`).join("\n") + "\nEND ORDINARY ANSWER";
-  writeFileSync(join(root, `control-${gateKey}.json`), JSON.stringify({ holdForForegroundExit: true, answer }));
+  // The installed campaign's watchdog bounds this handshake across update and B's
+  // startup. Closing the fixture server also releases the held connection.
+  writeFileSync(join(root, `control-${gateKey}.json`), JSON.stringify({ releaseFromFixture: true, answer }));
   const ordinaryParams = { ...workerParams, prompt };
   const firstLaunch = await a.tool("subagent_spawn", ordinaryParams, "fixture-cross-generation");
   assert.equal(firstLaunch.isError, false, JSON.stringify(firstLaunch));
@@ -415,6 +421,8 @@ try {
   const { runId: subagentId, sessionId: conversation } = firstLaunch.result.details;
   assert.ok(subagentId && conversation, JSON.stringify(firstLaunch));
   await until("Ordinary worker did not reach the offline model", () => modelRequests.includes(prompt));
+  const requestedAt = modelRequestTimes.get(prompt);
+  report.originalModelGate = { requestedAtMs: requestedAt };
   const coordinatorPath = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
   const inspection = new DatabaseSync(coordinatorPath, { readOnly: true });
   const attempt = id => JSON.parse(inspection.prepare("SELECT data FROM shared_subagent_attempts_v1 WHERE id=?").get(id).data);
@@ -445,11 +453,13 @@ try {
   const timer = setTimeout(() => update.kill("SIGKILL"), windows ? 60000 : 25000);
   try { assert.deepEqual(await updateExit, { code: 0, signal: null }); }
   finally { clearTimeout(timer); }
+  report.originalModelGate.updateElapsedMs = performance.now() - requestedAt;
   installed(artifacts.next);
   report.stage = "observe-and-stop-from-B";
   const b = foreground("embedded-B", session);
   await b.rpc("get_state");
   report.b = { pid: b.child.pid, startupMs: performance.now() - b.start };
+  report.originalModelGate.bReadyElapsedMs = performance.now() - requestedAt;
   report.b.doctor = await doctor(b, artifacts.next, a.child.pid);
   const generationB = windows ? generationRoot(report.b.doctor, artifacts.next["pi-better-harness"]) : undefined;
   if (windows) {
@@ -510,7 +520,8 @@ try {
     }
     report.stage = "ordinary-subagent-cross-generation";
     await a.rpc("new_session");
-    writeFileSync(join(root, `release-${gateKey}`), "");
+    offline.release(prompt);
+    report.originalModelGate.releasedElapsedMs = performance.now() - requestedAt;
     const receipt = await until("Ordinary owner completion was not persisted and receipted", () => notification(subagentId)?.entry);
     const transcriptCallbacks = () => readFileSync(session, "utf8").trimEnd().split("\n").map(JSON.parse).filter(entry =>
       entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`));
