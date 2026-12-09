@@ -1026,6 +1026,10 @@ function sameOpenCalls(a, b) {
  * intentional suppression), so reloads and later ticks never repeat it.
  */
 function deliverTimingWake(pi, meta, kind, key, content, isHandled, markHandled) {
+    if (meta.purpose === "supervision") {
+        markHandled(Date.now());
+        return;
+    }
     if (managementPort) {
         foldTimingWakeReceipts(readMeta(meta.id) ?? meta);
         if (isHandled(readMeta(meta.id) ?? meta))
@@ -2386,6 +2390,8 @@ function continuationPlanFor(sessionId, origin, authorize) {
     const current = readMeta(latest.id);
     if (!current)
         throw new ContinuationError(`Cannot continue ${latest.id}: its saved run record is unavailable.`);
+    if (current.purpose === "supervision")
+        throw new ContinuationError("Runtime supervision conversations cannot be continued by delegation.");
     authorize?.(current);
     return planContinuation({ id: latest.id, prior: current, origin, others });
 }
@@ -3105,10 +3111,12 @@ function installSubagents(pi, managed, generationFd) {
                     forgetRunCaches(removed);
             }
         }
-        const callbackOrigin = internal?.parkOwner
+        const supervision = managed?.supervision === true;
+        const callbackOrigin = supervision ? undefined : internal?.parkOwner
             ? { cwd: internal.parkOwner.workspace, sessionId: internal.parkOwner.sessionId }
             : callbackOriginFromContext(ctx);
-        activeCallbackOrigin = callbackOriginFromContext(ctx);
+        if (!supervision)
+            activeCallbackOrigin = callbackOriginFromContext(ctx);
         // Sandbox is opt-in. sandbox_dir moves the confinement + working
         // dir elsewhere. git_clone_workspace prepares a disposable clone with
         // .git/ inside the writable root for Git-mutating sandboxed subagents.
@@ -3240,7 +3248,7 @@ function installSubagents(pi, managed, generationFd) {
             const allowNested = resume ? resume.recipe.allowNested : p.allow_nested === true;
             const approve = resume ? resume.recipe.approve : p.approve === true;
             const gitCloneWorkspace = isolated ? isolated.mode === "clone" : resume ? resume.recipe.gitCloneWorkspace : p.git_clone_workspace === true;
-            const callbackEnabled = resume ? p.callback ?? resume.recipe.callback : p.callback !== false;
+            const callbackEnabled = !supervision && (resume ? p.callback ?? resume.recipe.callback : p.callback !== false);
             const launchName = resume ? resume.recipe.name : p.name;
             // The frozen launch snapshot is the same shape a fresh spawn freezes.
             const launchCatalog = resume
@@ -3279,8 +3287,8 @@ function installSubagents(pi, managed, generationFd) {
                 const has = (name) => bridgePlan.tools.includes(name);
                 bridgePlan.capabilities = { background: { spawn: has("bg_task_spawn"), watch: has("bg_task_watch"), status: has("bg_task_status"), log: has("bg_task_log") }, wait: has("wait_for_operations"), acknowledge: has("acknowledge_operation_result"), parking: has("wait_for_operations") };
             }
-            const parent = ownerBindingFromContext(ctx);
-            const assignment = direct || managed?.shared ? undefined : internal?.resumeWait && resume?.prior.assignment
+            const parent = supervision ? undefined : ownerBindingFromContext(ctx);
+            const assignment = direct || managed?.shared || !parent ? undefined : internal?.resumeWait && resume?.prior.assignment
                 ? resume.prior.assignment
                 : parent.sessionId && typeof ctx.sessionManager?.getBranch === "function" ? { version: 1, assignmentId: id,
                     owner: { kind: "worker-conversation", sessionId, workspace: cwd, branchId: parent.branchId, goalId: parent.goalId },
@@ -3399,6 +3407,9 @@ function installSubagents(pi, managed, generationFd) {
                     tools: sandboxEnabled ? allow.split(",").filter((name) => SDK_BUILTIN_TOOLS.includes(name)).join(",") : extensionAllowlist(),
                     model, clean, allowNested: sandboxEnabled ? false : allowNested, config: extensionConfig,
                 }) }, taskTools?.trusted.map(tool => tool.loadPath) ?? []);
+            if (supervision && (resolution.mode !== "isolated" || resolution.unmapped.length)) {
+                throw new Error("Supervision requires an isolated, explicitly mapped evidence tool.");
+            }
             if (!sandboxEnabled && resolution.mode === "isolated" &&
                 fullResolution.specs.every((spec) => Object.values(ORDINARY_TOOL_PROVIDERS).includes(spec))) {
                 const missingTools = resolution.unmapped.filter((name) => requiredToolNames.has(name));
@@ -3670,10 +3681,12 @@ function installSubagents(pi, managed, generationFd) {
                 timing.ceilingAt = Math.min(timing.lifetimeAt, resume.prior.timing?.ceilingAt ?? Infinity, timing.ceilingAt);
             }
             const meta = {
+                ...(supervision && { purpose: "supervision" }),
                 assignment,
                 outcomeSupport: { version: 1, available: Boolean(assignment), ...(!assignment ? { reason: direct
                             ? "Direct execution delivers completion only to its live foreground parent."
-                            : "Legacy host has no verified parent session/transcript; durable assignment delivery is unavailable." } : {}) },
+                            : supervision ? "Runtime supervision owns this result."
+                                : "Legacy host has no verified parent session/transcript; durable assignment delivery is unavailable." } : {}) },
                 id, name: launchName, status: "running",
                 pid: 0, spawnPid: managed?.owner.pid ?? process.pid, spawnPidStartTime: managed?.owner.start ?? parentStartToken(), model,
                 effort: thinking, cwd,
