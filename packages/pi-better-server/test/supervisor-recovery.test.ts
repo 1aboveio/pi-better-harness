@@ -56,6 +56,50 @@ test("recovery lists and schedules only the current Assignment attempt's commitm
   assert.deepEqual((await recovery.list(owner)).commitments[0]?.reminder, { due: 61_000, status: "scheduled" });
 });
 
+test("scheduling rejects a commitment verified while the recipient checks its scope", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-recovery-scope-race-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["commitment-followup"] } } }));
+  const owner = { workspace: root, sessionId: "worker" };
+  const scopedOwner = { ...owner, agentDir: root };
+  const assignment = { assignmentId: "delegated-task", attemptId: "first" };
+  const path = join(root, "worker.jsonl");
+  const timestamp = new Date(1_000).toISOString();
+  const user = { type: "message", id: "task", parentId: null, timestamp,
+    message: { role: "user", content: "Review checklist", timestamp: 1_000 } } satisfies SessionEntry;
+  const item = { id: "commitment", outcome: supervisorSubject(scopedOwner, [user], assignment)!.revision,
+    action: "Check staging", verification: "Read checklist", status: "accepted" };
+  const accepted = { type: "custom", id: "accepted", parentId: user.id, timestamp,
+    customType: "pi-better-harness:supervisor-commitment", data: item };
+  writeFileSync(path, [
+    { type: "session", version: 3, id: owner.sessionId, timestamp, cwd: root }, user, accepted,
+  ].map(entry => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+
+  let signalChecking!: () => void;
+  const checking = new Promise<void>(resolve => { signalChecking = resolve; });
+  let resumeCheck!: () => void;
+  const resume = new Promise<void>(resolve => { resumeCheck = resolve; });
+  t.after(resumeCheck);
+  const recovery = createSupervisorRecovery(root, {
+    allowed: () => true, branch: (owner, path) => readOwnerBranch(path, owner), now: () => 1_000,
+    async current(current, branchId, outcomeId) {
+      signalChecking();
+      await resume;
+      const branch = await readOwnerBranch(path, current);
+      return !!branch && matchesSupervisorScope(scopedOwner, branch, { branchId, outcomeId }, assignment);
+    },
+  });
+  recovery.attach(owner, path);
+  const pending = recovery.schedule(owner, { commitmentId: item.id, commitmentEntry: accepted.id, minutes: 1 });
+  await Promise.race([checking, pending]);
+  appendFileSync(path, JSON.stringify({ ...accepted, id: "verified", parentId: accepted.id, data: { ...item, status: "verified" } }) + "\n");
+  resumeCheck();
+  await assert.rejects(pending, /commitment changed/);
+  const [current] = (await recovery.list(owner)).commitments;
+  assert.equal(current?.status, "verified");
+  assert.equal(current?.reminder, undefined);
+});
+
 test("a one-time reminder survives reopen and reads only the changed owner's transcript", async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-recovery-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));

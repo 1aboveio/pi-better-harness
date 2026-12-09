@@ -116,11 +116,11 @@ export function createSupervisorRecovery(root: string, sources: {
       if (!view || !item || item.status === "verified") throw stale();
       const scoped = isSupervisorScopeRevision(item.outcome);
       if (!scoped && item.outcome !== view.outcome) throw stale();
-      const legacyCheck = scoped ? undefined : sources.current(owner, item.entry, item.outcome);
-      if (legacyCheck && !await legacyCheck) throw stale();
+      const scopeCheck = sources.current(owner, item.entry, item.outcome);
+      if (scopeCheck ? await scopeCheck !== true : scoped) throw stale();
+      // The entry may still be in scope after a newer update has resolved the commitment.
       const current = await load(owner);
       if (!current || current.records.get(commitmentKey(item))?.at(-1)?.entry !== item.entry || !scoped && item.outcome !== current.outcome) throw stale();
-      if (scoped && await sources.current(owner, item.entry, item.outcome) !== true) throw stale();
       if (!sources.allowed(owner.sessionId) || setting(owner) !== revision) throw stale();
       return withRecovery(db => {
         const due = now() + minutes * 60_000;
