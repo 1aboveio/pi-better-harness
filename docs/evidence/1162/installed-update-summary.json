@@ -1,0 +1,47 @@
+{
+  "run": "bgs_d27879befdfd714da65d",
+  "checkout": "b148ed31eca350d9520b49169fd76de53a6abdcd",
+  "status": "passed",
+  "stage": "done",
+  "mode": "embedded",
+  "pi": "1.7.0",
+  "node": "24.14.1",
+  "fd": "10.4.2",
+  "transport": "short private Unix socket path",
+  "foregroundExits": { "total": 13, "clean": 13 },
+  "cleanupFailure": false,
+  "packages": {
+    "beforeUpdate": {
+      "pi-better-harness": "0.73.0",
+      "pi-better-background-tasks": "0.23.4",
+      "pi-better-subagents": "0.44.4",
+      "pi-better-server": "0.16.0"
+    },
+    "afterUpdate": {
+      "pi-better-harness": "0.73.1-coexistence.2",
+      "pi-better-background-tasks": "0.23.5-coexistence.2",
+      "pi-better-subagents": "0.44.5-coexistence.2",
+      "pi-better-server": "0.16.1-coexistence.2"
+    }
+  },
+  "tarballIntegrity": {
+    "pi-better-harness@0.73.0": "sha512-ju68KkOr762Hu+344uvchpyUPCqVKZagXdsIdbuUUCIQJUgR5f8oJBJrNQPbk24ohFWLnYR4ImuxHKCpLRLylw==",
+    "pi-better-harness@0.73.1-coexistence.2": "sha512-1cjY67pkDIlZkUM+xS1hNKDR2f8r7zkptX2iHZWNLPc7591wzORb/jWFzReXFSvmEOXqvOHa/QNTQOuyAOisDQ==",
+    "pi-better-server@0.16.0": "sha512-qqRofNDSCA1i3B1EApohDmkff2iwws622VsaRwDuKi9/6LkDQhC2kUphpRduOmkAtb51Z4Ai2Ri6xq9tHN/Vzg==",
+    "pi-better-server@0.16.1-coexistence.2": "sha512-mIOPDuiiNI+Q7kZlbYljTXaGnr1QYsbtWotc+j95KUWDdq5vtzcgAaEzrRROuTqP56Q5jycVBpJZq1Gm5SNTug=="
+  },
+  "observations": {
+    "crossGenerationBackgroundStop": true,
+    "subagentReceiptReplay": true,
+    "subagentContinuationReplay": true,
+    "backgroundCompletionObserved": true,
+    "detachedRunnerFinished": true,
+    "backgroundTerminalResultObservedOnResume": true,
+    "sessionLifecycle": ["reload", "fork", "new", "resume"],
+    "incompatibleDatabaseUnchanged": true,
+    "incompatibleSubagentLaunchRefused": true,
+    "supervisorDeliveryAttempts": 1,
+    "navigatorHeldWriteRefused": true,
+    "navigatorTerminal": "cancelled"
+  }
+}
