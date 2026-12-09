@@ -57,6 +57,7 @@ const probe = new URL("./installed-runtime-probe.mjs", import.meta.url).href;
 const home = join(root, "home"), temp = join(root, "tmp");
 for (const path of [root, home, temp, samples, ...(reopenFrom ? [] : [agent, project])]) mkdirSync(path, { mode: 0o700 });
 const report = { mode, count, scenario, windowMs, shutdownBatch, source: artifact.source, packages: artifact.packages, pi: artifact.pi,
+  embeddedServerIdentity: artifact.embeddedServerIdentity,
   machine: { platform: process.platform, arch: arch(), release: release(), cpu: cpus()[0]?.model, logicalCpus: cpus().length, totalMemory: totalmem(), node: process.version },
   setup: "fresh disposable agent and runtime state, offline model, npm tarballs prepared before startup",
   provision: { nodeArchive: nodeArchive ?? null, daemonManifest: daemonManifest ?? null,
@@ -524,6 +525,10 @@ function foreground(index, label = String(index)) {
       const embedded = proof.doctor.find(row => row.includes("execution.embedded (embedded-shared)"));
       assert.match(embedded ?? "", new RegExp(`\\bpid=${child.pid}\\b`), data.message);
       assert.match(embedded, new RegExp(`\\bserverVersion=${artifact.packages["pi-better-server"].version}\\b`));
+      if (artifact.embeddedServerIdentity !== undefined) {
+        assert.equal(embedded.match(/\bserverIdentity=(\S+)/)?.[1], artifact.embeddedServerIdentity,
+          `Runtime Doctor must identify the prepared Embedded Server package. See ${log}`);
+      }
     }
   }
   const host = { child, proof, verify, tool, agentStarts: () => events.filter(({ data }) => data.type === "agent_start").length,
