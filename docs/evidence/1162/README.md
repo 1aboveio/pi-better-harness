@@ -36,10 +36,24 @@ node "$run" "$fixture/scratch/prepared" "$fixture/scratch/direct-1" direct 1 300
 
 `checkpoint.tar.gz` preserves per-run reports, raw RPC streams and sampler JSONL. It includes the fixture's failed attempts. The first Embedded run copied an npm tree and `bg_task_list` returned `No existing runtime registration`. The runner now installs directly into the disposable agent with `npm ci` so Embedded can validate the installed tree. The first Daemon mode check saw `execution.profile (pending)`. The runner now waits for the verified daemon. A later cold Daemon and a warm-cache experiment both failed at `daemon-startup` with `verified daemon transport: timed out after 40000 ms`. The failed warm experiment is excluded from the fixture interface and the numbers above.
 
+## Idle scale on macOS
+
+These runs used the same package artifact and one shared private agent directory per run. The table separates proof of runtime mode and first tool from graceful cleanup. The runner stops its own foregrounds after a 5-second grace period and treats escalation as a cleanup failure. The `settled-*` runs wait for Pi's RPC `agent_settled` event before closing stdin and save the report after each phase.
+
+| Mode | Foregrounds | RPC startup range (ms) | First tool range (ms) | End-window RSS sum (MiB) | Graceful exits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Embedded | 4 | 10,203–10,239 | 253–302 | 2,634 | 4/4 |
+| Direct | 4 | 7,823–7,864 | 78–91 | 1,375 | 4/4 |
+| Embedded | 16 | 21,005–22,692 | 232–315 | 13,136 | 7/16 |
+| Direct | 16 | 13,157–13,295 | 36–77 | 10,722 | 16/16 |
+| Direct | 32 | 14,928–15,375 | 57–162 | 18,109 | 0/32 |
+
+Every foreground in the table passed the effective backend and tool checks. Each used a 3,000 ms idle window. Run with the replay environment above and substitute the output name, mode and process count from `idle-scale.tar.gz`. That archive also retains the first 16-process Embedded shutdown failure (16 forced stops) and first Direct attempt (95-second outer timeout with RPC and sampler output but no final phase report). The exit failures measure behavior under this fixture's simultaneous shutdown and fixed grace period. The fixture does not attribute the stalls to a specific product component.
+
 ## Regression comparison
 
 Keep #675's counts as separate Server evidence. Its deterministic empty-store probe recorded 170 running-operation queries and 170 outbox queries for 17 `ObservedWaitHost` instances and 10 manual reconciles each. This used instances in a probe, without 17 independent installed Pi processes. The historical user report had 17 idle sessions, 2,558 terminal records and 11 running records, with task liveness and CPU attribution unverified. On macOS at `4bb393f2`, Background publication for one task read the shared inbox once and sent zero unrelated notifications at either 1 or 16 unrelated sessions. One completion rebuilt one owner snapshot. Legacy index maintenance made 4 and 34 checks respectively when legacy tasks were present. Preserve these measured comparison counts within their original scope. [#675](https://github.com/1aboveio/pi-better-harness/issues/675)
 
 For this checkpoint the numerical correctness criteria are one effective backend report and one successful tool result per foreground, zero unintended daemon owners for Embedded or Direct, and zero leftover fixture servers. Representative resource budgets require repeated comparable captures. The one-process samples above do not set CPU, memory or latency limits for #1161.
 
-Remaining #1162 coverage includes 4, 16 and 32 independent foregrounds, the 17-session history replay, retained history, active task ownership, selected Supervisor recipients, unrelated writes, completion bursts, update/exit/recovery, and repeat runs for comparison budgets. Still unmeasured are private/PSS memory, SQLite wait durations, owner verification calls, WAL/event wakeups, review-list calls, cancellation and notification latency, and duplicate or lost durable results. This checkpoint ran on macOS only. Linux and ordinary-user Windows measurements need native test hosts. In this revision the installed shared Embedded path selects macOS/Linux, so compare Daemon and Direct on Windows where supported. The external corporate-device gate remains with #1107.
+Remaining #1162 coverage includes Daemon at 4, 16 and 32 independent foregrounds, Embedded at 32, the 17-session history replay, retained history, active task ownership, selected Supervisor recipients, unrelated writes, completion bursts, update and recovery, and repeat runs for comparison budgets. Still unmeasured are private/PSS memory, SQLite wait durations, owner verification calls, WAL/event wakeups, review-list calls, cancellation and notification latency, and duplicate or lost durable results. This checkpoint ran on macOS only. Linux and ordinary-user Windows measurements need native test hosts. In this revision the installed shared Embedded path selects macOS/Linux, so compare Daemon and Direct on Windows where supported. The external corporate-device gate remains with #1107.

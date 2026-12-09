@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { arch, cpus, release, totalmem } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -36,7 +36,11 @@ const env = { PATH: `${join(prepared, "pi", "node_modules", ".bin")}${delimiter}
   npm_config_cache: process.env.npm_config_cache, npm_config_registry: "https://registry.npmjs.org", npm_config_ignore_scripts: "true" };
 const hosts = [];
 let stage = "setup", ownsTransport = false;
-const save = () => writeFileSync(join(root, "report.json"), JSON.stringify(report, null, 2) + "\n");
+function save() {
+  const temporary = join(root, "report.tmp");
+  writeFileSync(temporary, JSON.stringify({ ...report, stage }, null, 2) + "\n");
+  renameSync(temporary, join(root, "report.json"));
+}
 async function until(label, get, ms = 25000) {
   const deadline = performance.now() + ms;
   while (performance.now() < deadline) {
@@ -82,7 +86,7 @@ function foreground(index) {
     await rpc("prompt", { message: `background fixture ${JSON.stringify({ name, params })}` });
     const result = await find(name, event => event.type === "tool_execution_end" && event.toolName === name, after);
     assert.equal(result.data.isError, false, JSON.stringify(result.data));
-    await find("agent_end", event => event.type === "agent_end", after);
+    await find("agent_settled", event => event.type === "agent_settled", after);
     return { result: result.data.result, ms: result.at - start };
   }
   async function verify(deadline = performance.now() + 15000) {
@@ -98,6 +102,8 @@ function foreground(index) {
       return verify(deadline);
     }
     assert.match(observed ?? "", new RegExp(`\\bbackend=${expected}\\b`), data.message);
+    const subagents = proof.doctor.find(row => row.includes("execution.process (process-mode)"));
+    assert.match(subagents ?? "", new RegExp(`\\bbackend=${expected}\\b`), data.message);
     if (mode === "embedded") {
       const embedded = proof.doctor.find(row => row.includes("execution.embedded (embedded-shared)"));
       assert.match(embedded ?? "", new RegExp(`\\bpid=${child.pid}\\b`), data.message);
@@ -106,9 +112,14 @@ function foreground(index) {
   }
   const host = { child, proof, verify, tool, get ready() { return rpc("get_state", {}, 105000).then(reply => { proof.startupMs = reply.at - started; }); },
     async close() {
+      const closing = performance.now();
       child.stdin.end();
       const kill = setTimeout(() => child.kill("SIGKILL"), 5000);
-      try { proof.exit = await exited; assert.deepEqual(proof.exit, { code: 0, signal: null }); }
+      try {
+        proof.exit = await exited;
+        proof.exitMs = performance.now() - closing;
+        assert.deepEqual(proof.exit, { code: 0, signal: null }, `PID ${child.pid} exceeded graceful shutdown or failed. See ${stderr} and ${log}`);
+      }
       finally { clearTimeout(kill); }
     } };
   hosts.push(host);
@@ -163,17 +174,24 @@ try {
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: ["npm:pi-better-harness"],
     piBetterHarness: { runtime: { executionMode: { embedded: "auto", daemon: "managed", direct: "direct" }[mode] } } }));
   stage = "startup";
-  await Promise.all(Array.from({ length: count }, (_, index) => foreground(index).ready));
+  const ready = Array.from({ length: count }, (_, index) => foreground(index).ready);
+  save();
+  await Promise.all(ready);
   if (mode === "daemon") {
     stage = "daemon-startup";
+    save();
     await until("verified daemon transport", () => {
       const owner = inspectDaemonOwner(transport);
       return owner.status === "live" && ownerIdentityVerified(owner.owner);
     }, 40000);
   }
   stage = "effective-mode";
-  // Runtime Doctor performs deliberate diagnostics, outside the measured window.
-  for (const host of hosts) await host.verify();
+  save();
+  // Bound concurrent diagnostics and keep them outside the measured window.
+  for (let index = 0; index < hosts.length; index += 4) {
+    await Promise.all(hosts.slice(index, index + 4).map(host => host.verify()));
+    save();
+  }
   if (mode === "daemon") {
     const daemon = inspectDaemonOwner(transport);
     assert.equal(daemon.status, "live", JSON.stringify(daemon));
@@ -185,14 +203,18 @@ try {
   }
   stage = "idle-sample";
   report.windows.idle = { start: capture() };
+  save();
   await delay(windowMs);
   report.windows.idle.end = capture();
   stage = "first-tool";
+  save();
   await Promise.all(hosts.map(async host => { host.proof.firstToolMs = (await host.tool("bg_task_list", {})).ms; }));
   report.verified = true;
 } catch (error) {
   report.firstFailure = { stage, error: String(error.stack ?? error), evidence: root };
 } finally {
+  stage = "cleanup";
+  save();
   for (const result of await Promise.allSettled(hosts.map(host => host.close()))) {
     if (result.status === "rejected") report.cleanupFailures.push(String(result.reason));
   }
@@ -210,6 +232,7 @@ try {
       rmSync(transport, { recursive: true });
     } catch (error) { report.cleanupFailures.push(String(error.stack ?? error)); }
   }
+  stage = "finished";
   save();
 }
 if (report.firstFailure || report.cleanupFailures.length) {
