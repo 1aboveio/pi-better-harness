@@ -155,6 +155,7 @@ export interface LaunchRecipe {
 }
 
 export interface RunMeta {
+    purpose?: "supervision";
     outcomeSupport?: { version: 1; available: boolean; reason?: string };
     assignment?: import("./assignment-outcomes.ts").AssignmentBinding;
     id: string;
@@ -1402,7 +1403,10 @@ export function removeMetaArtifacts(meta: RunMeta, options: RemoveMetaArtifactsO
         if (assignmentRetainsEvidence(meta)) throw new Error("Assignment outcome or uncertain writer still retains this run's evidence.");
         const scratch = meta.taskRuntime && meta.taskScratch && dirname(meta.taskScratch) === realpathSync(tmpdir()) &&
             /^pi-task-scratch-[a-z0-9]{6}$/i.test(basename(meta.taskScratch)) ? meta.taskScratch : undefined;
-        if (meta.timing?.stopReason || meta.recipe?.workspace || scratch) retainResult(meta, logPathFor(meta.id), scratch);
+        // The runtime reads supervision outcomes by run ID after retirement, even without a timing stop or owned workspace.
+        if (meta.purpose === "supervision" || meta.timing?.stopReason || meta.recipe?.workspace || scratch) {
+            retainResult(meta, logPathFor(meta.id), scratch);
+        }
         const workspace = meta.recipe?.workspace;
         if (workspace) reclaimWorkspace(workspace, meta.id);
         recordArchiveStatusTombstone(meta);
