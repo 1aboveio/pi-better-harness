@@ -1,5 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-subagents/supervisor-evidence.ts. Do not edit directly.
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -103,6 +103,7 @@ export async function openSupervisorEvidence(scope, selection, permissions, asse
     const agentDir = await realpath(getAgentDir());
     async function read(tool, input) {
         assertCurrent();
+        scope.assertCurrent?.();
         if (abort.signal.aborted || !allowed.has(tool))
             throw new Error("supervisor-tool-refused");
         if (tool === "supervisor_read_session") {
@@ -163,9 +164,12 @@ export async function openSupervisorEvidence(scope, selection, permissions, asse
             }
             const result = JSON.stringify(await read(tool, input));
             assertCurrent();
+            scope.assertCurrent?.();
             if (abort.signal.aborted || !result || Buffer.byteLength(result) > OUTPUT_LIMIT)
                 throw new Error("supervisor-evidence-unavailable");
-            response.end(JSON.stringify({ evidence: JSON.parse(result) }));
+            const reference = { id: `read:${randomUUID()}`, source: tool.slice("supervisor_read_".length),
+                target: (input.path ?? input.resource ?? scope.sessionId).slice(0, 256) };
+            response.end(JSON.stringify({ reference, evidence: JSON.parse(result) }));
         }
         catch (error) {
             const reason = error instanceof Error && /^supervisor-(?:tool|session|path|adapter|input)-refused$/.test(error.message)

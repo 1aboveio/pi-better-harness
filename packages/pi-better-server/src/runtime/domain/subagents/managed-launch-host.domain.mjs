@@ -28,7 +28,7 @@ import { stopRun } from "./stop.domain.mjs";
 import { sharedProcessStartToken } from "./process-identity.mjs";
 import { resolveSharedSdkMain } from "./shared-sdk-main.domain.mjs";
 import { loadRunRecord } from "./output-payload.domain.mjs";
-import { parseRun } from "./parse.domain.mjs";
+import { parseRun, readRunTranscript } from "./parse.domain.mjs";
 import { readBoundedTail } from "./shared-log-utils.domain.mjs";
 import { readSupervisionDecision } from "./supervision-decision.mjs";
 import { loadConfig, normalizeConcurrencyCap } from "./config.domain.mjs";
@@ -705,12 +705,14 @@ export class ManagedSubagentHost {
             || !Number.isSafeInteger(budget.toolCalls) || budget.toolCalls < 0 || budget.toolCalls > supervisionBudget.toolCalls) {
             throw new Error("Runtime supervision limits exceed the admitted budget.");
         }
-        const subject = { workspace, sessionId, branchId, sessionFile, sources: sources?.map(source => ({ ...source })) };
+        const subject = { workspace, sessionId, branchId, sessionFile, sources: sources?.map(source => ({ ...source })),
+            assertCurrent: input.subject.assertCurrent };
         const grant = {
             purpose: "supervision", requestId, subject: { workspace, sessionId, branchId, sessionFile },
             sources: subject.sources?.map(({ tool, adapter, resource, requiresNetwork }) => ({ tool, adapter, resource, requiresNetwork })),
         };
         return this.dispatch(() => {
+            subject.assertCurrent?.();
             const start = processStartToken(process.pid);
             if (this.shared || this.sharedClosed || !start || !sessionId || !branchId || !requestId || !prompt || !sessionFile
                 || workspace !== realpathSync(workspace) || !statSync(workspace).isDirectory()) {
@@ -768,13 +770,22 @@ export class ManagedSubagentHost {
         }
         return { attempt, meta };
     }
+    readSupervisionStatus(scope, id) {
+        return this.supervisionRun(scope, id, true).meta.status;
+    }
     readSupervisionResult(scope, id) {
         const { attempt, meta } = this.supervisionRun(scope, id, true);
         const answer = meta.status === "completed" && !meta.timing?.stopReason ? parseRun(id).finalText : undefined;
         const log = readBoundedTail(meta.logPath, 64 * 1024);
         const budgetStop = meta.status === "failed" ? /^Supervisor budget exhausted: (model-rounds|tool-calls)$/m.exec(log.text)?.[1] : undefined;
+        const evidence = answer === undefined ? [] : readRunTranscript(id, { maxBytes: 16 * 1024 * 1024, maxEntries: 128 }).entries.flatMap(entry => {
+            if (entry.type !== "tool" || entry.isError || entry.state !== "completed" || !entry.name.startsWith("supervisor_read_"))
+                return [];
+            const reference = entry.result?.details?.reference;
+            return reference && /^read:[a-f0-9-]{36}$/.test(reference.id) ? [reference] : [];
+        });
         return { attempt, status: meta.status, timingStop: meta.timing?.stopReason, classification: meta.lifecycleClassification,
-            budgetStop, answer, ...(answer !== undefined && readSupervisionDecision(answer)), log };
+            budgetStop, answer, ...(answer !== undefined && readSupervisionDecision(answer)), evidence, log };
     }
     stopSupervision(scope, id) {
         const { meta } = this.supervisionRun(scope, id, false);

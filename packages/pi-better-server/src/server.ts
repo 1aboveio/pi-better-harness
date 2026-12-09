@@ -30,6 +30,7 @@ import { SharedCatalog } from "./runtime/catalog.ts";
 import { acquireMutationStore, mutationStoreMetrics } from "./runtime/mutation-store.ts";
 import { WorkQueryExecutor, type ReadRequestTrace } from "./runtime/query-executor.ts";
 import { createSubagentLaunch } from "./runtime/subagent-launch.ts";
+import { supervisorInvestigationRuntime } from "./runtime/supervisor-investigation.ts";
 import { supervisorReviewControl } from "./runtime/supervisor-review-control.ts";
 import { acceptSupervisorConsoleGrant } from "./runtime/supervisor-console-admission.ts";
 import { createDeliveryProgressControl, createDeliveryReviewVerifier, readOwnerBranch } from "./runtime/supervisor-delivery-verifier.ts";
@@ -243,8 +244,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     const recovery = createSupervisorRecovery(resultRoot, { allowed, branch: readSupervisorBranch, current: currentScope });
     const recipients: SupervisorRecipientRuntime = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => reviews, currentReview, recovery.attach);
     const progress = createDeliveryProgressControl(resultRoot, { allowed, branch: readSupervisorBranch, current: currentScope });
-    const events = supervisorEventRuntime(resultRoot, controlStore.store.supervisorEvents(), recipients,
+    const eventJournal = controlStore.store.supervisorEvents();
+    const events = supervisorEventRuntime(resultRoot, eventJournal, recipients,
       id => reviews.getById(id), id => !upgradeFenced && !registry.ownership.blockedReason(id));
+    const investigations = supervisorInvestigationRuntime(resultRoot, eventJournal, recipients, catalog.supervisor,
+      { launch: initializeLaunch, branch: readSupervisorBranch, allowed, log });
     const reviewControl = supervisorReviewControl(reviews, {
       current: currentReview, event: options.supervisorReviewSources?.event ?? (sessionId => deliveryDriftEvent(resultRoot, sessionId)),
       queueObserved: (owner, deliveryId) => recipients.queueObserved(owner, deliveryId),
@@ -528,6 +532,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           if (type === SUPERVISOR_RECIPIENT_COMMAND) {
             if (!greeted) throw new Error("Supervisor recipient requires hello.");
             if (runtimeInFlight >= 32 || socket.writableLength > 4 * 1024 * 1024) throw new Error("runtime-overloaded");
+            if (command.action === "event-investigate" || command.action === "event-cancel-investigation") {
+              runtimeInFlight++;
+              try { return reply({ data: await investigations.handle(socket, command) }); }
+              finally { runtimeInFlight--; }
+            }
             const releaseControl = controlStore.budget.enter("control");
             if (!releaseControl) throw new Error("runtime-overloaded: control source capacity");
             runtimeInFlight++;
@@ -799,6 +808,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       socket.on("error", () => undefined);
       socket.on("close", () => {
         catalogSubscription?.close();
+        investigations.close(socket);
         recipients.close(socket);
         catalog.admission.close(socket);
         workQueries?.close();
