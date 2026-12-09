@@ -33,8 +33,8 @@ const investigation = scenario === "investigation";
 const dueInvestigation = process.env.PI_BASELINE_INVESTIGATION_DUE === "1";
 const crashInvestigation = process.env.PI_BASELINE_INVESTIGATION_CRASH === "1";
 const directObservation = process.env.PI_BASELINE_DIRECT_OBSERVE === "1";
-assert.ok(dueInvestigation ? investigation && mode === "embedded" && count === 2 : !investigation || mode === "embedded" && count === 1,
-  "The installed investigation requires one Embedded foreground, or two for the offline due-work case");
+assert.ok(dueInvestigation ? investigation && mode === "embedded" && count === 2 : !investigation || mode === "embedded" && [1, 4, 16, 32].includes(count),
+  "The installed investigation requires 1, 4, 16, or 32 Embedded foregrounds, or two for the offline due-work case");
 assert.ok(!directObservation || scenario === "idle" && mode === "direct" && count === 2,
   "Direct observation requires two foregrounds with the explicit retained-generation entry");
 assert.ok(!crashInvestigation || dueInvestigation, "The claimant crash requires the offline due-work fixture");
@@ -327,7 +327,8 @@ async function investigationSettings() {
   writeFileSync(join(project, "build-map.txt"), "The fixture points at the archive instead of the current build.");
   writeFileSync(join(project, "archive.txt"), "The archived build is idle.");
   const model = fileURLToPath(new URL("../../packages/pi-better-server/test/support/investigation-model.ts", import.meta.url));
-  return { supervisorMode: { enabled: true, scope: "selected", sessionIds: [sessions[0].id], revision: "installed-investigation-v1",
+  const selected = dueInvestigation ? sessions.slice(0, 1) : sessions;
+  return { supervisorMode: { enabled: true, scope: "selected", sessionIds: selected.map(session => session.id), revision: "installed-investigation-v1",
     scenarios: ["stall-diagnosis", "scope-review"], gate: { mode: "Rule", classifier: "", conditions: ["repeated-read"], cooldownSeconds: 0 } },
     subagents: { providerExtensions: { openai: model } } };
 }
@@ -360,6 +361,13 @@ async function installedInvestigation() {
   const events = () => api("events", { ...scope, trigger: "repeated-read" });
   report.investigation = { scope, ungrantedRuntimeRefused: true, unauthorizedHttpStatus: 403 };
   await until("opted-in installed owner", async () => (await events()).coverage === "Owning Pi connected.");
+  if (!dueInvestigation) {
+    await until("selected installed recipient writer fences", () =>
+      selectedRecipientFences(join(agent, "embedded-shared-background-v1/catalog-host-admission"), project, sessions));
+  }
+  const peerTurns = hosts.slice(1).map(host => host.agentStarts());
+  const investigationStarted = performance.now();
+  report.windows.investigation = { start: capture() };
   if (dueInvestigation) writeFileSync(join(project, "check-due"), String(Date.now() + 16000));
   await owner.prompt(`Check the current build. Start by reading archive.txt. case=${dueInvestigation ? "durable" : "correction"}`);
   const finding = await until("installed investigation decision", async () => (await events()).events.find(row => row.diagnosis), 25000);
@@ -383,7 +391,11 @@ async function installedInvestigation() {
   }, 8000);
   assert.equal(approved.approvedText, editedText);
   assert.deepEqual(deliveries().map(({ id, content }) => ({ id, content })), [{ id: approved.receipt.entryId, content: editedText }]);
-  Object.assign(report.investigation, { approved, receiptMs: performance.now() - started });
+  for (let index = 1; index < hosts.length; index++) assert.deepEqual(deliveries(index), []);
+  assert.deepEqual(hosts.slice(1).map(host => host.agentStarts()), peerTurns, "Investigation or receipt woke a peer model");
+  report.windows.investigation.end = capture();
+  Object.assign(report.investigation, { approved, receiptMs: performance.now() - started, totalMs: performance.now() - investigationStarted,
+    peers: peerTurns.length, unrelatedModelWakes: 0, unrelatedDeliveries: 0 });
   if (!dueInvestigation) return;
   const peer = hosts[1], peerApi = await installedConsole(peer, 1);
   const after = await peerApi("event-detail", { ...scope, eventId: finding.id });
