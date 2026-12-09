@@ -8,8 +8,9 @@ import { test } from "node:test";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { reconcileSupervisorDelivery, SUPERVISOR_DELIVERY } from "../extensions/supervisor/delivery.ts";
-import { ENTRY as REVIEW_ENTRY } from "../extensions/supervisor/evidence.ts";
+import { ENTRY as REVIEW_ENTRY, observeSupervisorSubject, scopeEvidence } from "../extensions/supervisor/evidence.ts";
 import { OUTCOME_ENTRY } from "../extensions/task-context/outcome-state.ts";
+import { EXTENSION_NAME as PLAN_ENTRY } from "../extensions/task-context/types.ts";
 import { registerSupervisorRecipient } from "../extensions/supervisor/recipient.ts";
 import { openStore } from "../../operation-coordinator/src/store.ts";
 import { DaemonClient } from "../../pi-better-server/src/client.ts";
@@ -270,6 +271,7 @@ test("the real daemon queues Console confirmations and delivers after restart to
   });
   const owner = await fixture(t, { workspace: root });
   const sibling = await fixture(t, { workspace: root });
+  const instructionOwner = await fixture(t, { workspace: root, instructionOnly: true });
   const ownerFile = owner.manager.getSessionFile();
   const siblingFile = sibling.manager.getSessionFile();
   const recipient = { kind: "parent-session", ...owner.delivery.owner };
@@ -321,6 +323,12 @@ test("the real daemon queues Console confirmations and delivers after restart to
   superseded = false;
   assert.deepEqual(journal.listPendingDeliveries().map(item => item.id), [original.id, edited.id]);
   assert.deepEqual(messages(owner.manager), []);
+  const instructionScope = { workspace: root, sessionId: instructionOwner.manager.getSessionId(), includeSubject: true };
+  assert.equal((await api("events", instructionScope)).subjectObservation.coverage, "unknown");
+  writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: {
+    enabled: true, scenarios: ["delivery-drift", "stall-diagnosis"], scope: "selected",
+    sessionIds: [recipient.sessionId, instructionScope.sessionId],
+  } } }));
   await daemon.stop();
   daemon = await startDaemon(options);
   function registerOwner(pi) {
@@ -333,6 +341,25 @@ test("the real daemon queues Console confirmations and delivers after restart to
   }
   const attachedOwner = await fixture(t, { reopen: SessionManager.open(ownerFile), register: registerOwner, mode: "tui" });
   const attachedSibling = await fixture(t, { reopen: SessionManager.open(siblingFile), register: registerSupervisorRecipient, mode: "rpc" });
+  const instructionFile = instructionOwner.manager.getSessionFile();
+  const instructionReloaded = await fixture(t, { reopen: SessionManager.open(instructionFile), register: registerOwner, mode: "rpc" });
+  const observed = await waitFor("the reloaded instruction-only subject is observed", async () => {
+    const page = await api("events", instructionScope);
+    return page.subjectObservation?.coverage === "observed" && page.subjectObservation;
+  }, 5000);
+  assert.deepEqual(observed.subject, JSON.parse(JSON.stringify(observeSupervisorSubject(instructionOwner.ctx, root).subject)));
+  assert.equal(observed.subject.instruction, "Create an isolated transcript.");
+  assert.equal(observed.subject.outcomeId, undefined);
+  assert.equal(observed.subject.goalId, undefined);
+  assert.equal(instructionReloaded.calls, 0);
+  const waitDetails = { waitId: "instruction-owner-wait", generation: 1, phase: "waiting", ownerKind: "parent-session", settled: false };
+  const waitEntry = instructionReloaded.manager.appendMessage({ role: "toolResult", toolName: "wait_for_operations",
+    toolCallId: "instruction-owner-wait-call", details: waitDetails, isError: false, content: [], timestamp: 1 });
+  const waiting = (await api("events", instructionScope)).subjectObservation;
+  assert.deepEqual(waiting.subject, observed.subject);
+  assert.equal(waiting.state, "waiting");
+  assert.equal(waiting.coverage, "observed");
+  assert.equal(waiting.evidenceCursor, waitEntry);
   await waitFor("both confirmed reviews have receipts", () => [original, edited].every(review => journal.get(review)?.deliveryStatus === "delivered"));
   assert.deepEqual(messages(SessionManager.open(ownerFile)).map(entry => entry.content), [original.originalText, approved]);
   assert.deepEqual(messages(SessionManager.open(siblingFile)), []);
@@ -358,7 +385,7 @@ test("the real daemon queues Console confirmations and delivers after restart to
   assert.equal((await api("event-detail", scope)).requested, false);
 });
 
-async function fixture(t, { seed = true, reopen, workspace, register, mode = "print" } = {}) {
+async function fixture(t, { seed = true, reopen, workspace, register, mode = "print", instructionOnly = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), "pi-supervisor-delivery-"));
   const manager = reopen ?? SessionManager.create(workspace ?? root, root);
   const cwd = manager.getCwd();
@@ -411,7 +438,7 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
   const errors = [];
   await session.bindExtensions({ mode, onError: error => errors.push(error) });
   if (seed && !reopen) await session.prompt("Create an isolated transcript.");
-  const outcomeId = reopen ? undefined : outcome(manager);
+  const outcomeId = reopen ? undefined : instructionOnly ? scopeEvidence(ctx, manager.getBranch(), root).revision : outcome(manager);
   const branchId = reopen ? undefined : manager.appendCustomEntry("fixture:branch", {});
   const delivery = {
     deliveryId: "approved-1", owner: { workspace: cwd, sessionId: manager.getSessionId(), branchId },
@@ -419,13 +446,14 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
   };
   let claims = 0, sends = 0;
   const recipient = {
+    agentDir: root,
     currentContext: () => ctx, allowsNoTurnAppend: () => true,
     async claimPending() { return ++claims === 1; },
     appendAsCurrentWriter(append) { append(); return true; },
   };
   const sender = { sendMessage(...args) { sends++; pi.sendMessage(...args); } };
   return {
-    pi, manager, delivery, errors, recipient, get calls() { return calls; }, get claims() { return claims; }, get sends() { return sends; },
+    pi, manager, delivery, errors, recipient, ctx, get calls() { return calls; }, get claims() { return claims; }, get sends() { return sends; },
     reconcile: (state = "pending", request = delivery) => reconcileSupervisorDelivery(sender, recipient, request, state),
     async startStreaming() {
       block = { call: calls + 1, started: Promise.withResolvers(), release: Promise.withResolvers() };
@@ -435,6 +463,124 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
     },
   };
 }
+
+test("an instruction-only approval survives reload and is confined to its task, directory and branch", { timeout: 8000 }, async t => {
+  const f = await fixture(t, { instructionOnly: true });
+  const agentDir = f.recipient.agentDir;
+  const before = observeSupervisorSubject(f.ctx, agentDir);
+  assert.equal(before.subject.instruction, "Create an isolated transcript.");
+  assert.equal(before.subject.outcomeId, undefined);
+  assert.equal(before.subject.goalId, undefined);
+
+  const reopened = await fixture(t, { reopen: SessionManager.open(f.manager.getSessionFile()) });
+  assert.deepEqual(observeSupervisorSubject(reopened.ctx, agentDir).subject, before.subject);
+  assert.deepEqual(await reopened.reconcile("pending", f.delivery), { status: "pending", reason: "scope-changed" });
+  reopened.recipient.agentDir = agentDir;
+
+  const forkFile = f.manager.createBranchedSession(f.delivery.owner.branchId);
+  const forked = await fixture(t, { reopen: SessionManager.open(forkFile) });
+  forked.recipient.agentDir = agentDir;
+  assert.notEqual(observeSupervisorSubject(forked.ctx, agentDir).subject.id, before.subject.id);
+  assert.deepEqual(await forked.reconcile("pending", f.delivery), { status: "pending", reason: "recipient-unavailable" });
+
+  const branch = reopened.manager.getBranch();
+  reopened.manager.branch(before.subject.branchAnchor);
+  reopened.manager.appendCustomEntry("fixture:fork", {});
+  assert.deepEqual(await reopened.reconcile("pending", f.delivery), { status: "pending", reason: "scope-changed" });
+  reopened.manager.branch(branch.at(-1).id);
+  reopened.manager.appendMessage({ role: "user", content: "Start a different task", timestamp: 1 });
+  assert.deepEqual(await reopened.reconcile("pending", f.delivery), { status: "pending", reason: "scope-changed" });
+  reopened.manager.branch(branch.at(-1).id);
+  assert.equal(reopened.claims, 0);
+  const receipt = await reopened.reconcile("pending", f.delivery);
+  assert.equal(receipt.status, "receipt");
+  assert.deepEqual(messages(reopened.manager).map(entry => entry.content), [f.delivery.approvedText]);
+  assert.equal(reopened.calls, 0);
+});
+
+test("a healthy wait and later progress refresh the observation of the same subject", { timeout: 5000 }, async t => {
+  const f = await fixture(t, { instructionOnly: true });
+  const observe = () => observeSupervisorSubject(f.ctx, f.recipient.agentDir);
+  const start = observe();
+  const evidence = () => scopeEvidence(f.ctx, f.manager.getBranch(), f.recipient.agentDir);
+  const original = evidence();
+  const planRevision = f.manager.appendCustomEntry(PLAN_ENTRY, { kind: "set", plan: { planId: "test-plan",
+    steps: [{ id: "check", step: "Inspect the failing test", status: "pending" }] } });
+  assert.equal(evidence().revision, original.revision);
+  assert.equal(evidence().planRevision, planRevision);
+  assert.notEqual(evidence().evidenceCursor, original.evidenceCursor);
+  const planned = observe();
+  const waitId = "fixture-owned-worker";
+  const result = (toolName, details) => f.manager.appendMessage({
+    role: "toolResult", toolCallId: toolName, toolName, content: [], details, isError: false, timestamp: 1,
+  });
+  const waitEntry = result("wait_for_operations", { waitId, generation: 1, phase: "waiting", ownerKind: "parent-session", settled: false });
+  const waiting = observe();
+  assert.equal(waiting.state, "waiting");
+  assert.deepEqual(waiting.dependency, { waitId, generation: 1 });
+  assert.equal(waiting.lastProgress, planned.lastProgress);
+  assert.equal(waiting.evidenceCursor, waitEntry);
+  result("acknowledge_operation_result", { waitId, generation: 2 });
+  assert.deepEqual(observe().dependency, waiting.dependency);
+  result("acknowledge_operation_result", { waitId, generation: 1 });
+  const progress = result("edit", {});
+  const updated = observe();
+  assert.equal(updated.subject.id, start.subject.id);
+  assert.equal(updated.subject.revision, start.subject.revision);
+  assert.equal(updated.evidenceCursor, progress);
+  assert.equal(updated.state, "idle");
+  assert.equal(updated.dependency, null);
+  assert.equal(updated.lastActivity, updated.lastProgress);
+  assert.ok(Number.isFinite(updated.lastProgress));
+  const unknown = observeSupervisorSubject({ ...f.ctx, sessionManager: SessionManager.inMemory() }, f.recipient.agentDir);
+  assert.equal(unknown.coverage, "unknown");
+  assert.equal(unknown.state, "unknown");
+});
+
+test("explicit same-task clarification fences prior approval and a summarized branch rolls over its evidence", { timeout: 5000 }, async t => {
+  const f = await fixture(t, { instructionOnly: true });
+  const agentDir = f.recipient.agentDir;
+  const scope = () => scopeEvidence(f.ctx, f.manager.getBranch(), agentDir);
+  const user = content => f.manager.appendMessage({ role: "user", content, timestamp: 1 });
+  const task = "Review the deployment checklist.";
+  user(task);
+  const original = scope();
+  const plan = f.manager.appendCustomEntry(PLAN_ENTRY, { kind: "set", plan: { planId: "old", steps: [
+    { id: "old-step", step: "Read the deployment checklist", status: "pending" },
+  ] } });
+  const approval = { ...f.delivery, owner: { ...f.delivery.owner, branchId: plan }, outcomeId: original.revision };
+  let lastRevision = original.revision;
+  for (const punctuation of [",", "", ":"]) {
+    const clarification = `For that same review${punctuation} only inspect the staging checklist.`;
+    user(clarification);
+    const clarified = scope();
+    assert.equal(clarified.id, original.id, clarification);
+    assert.notEqual(clarified.revision, lastRevision);
+    assert.equal(clarified.objective, task);
+    assert.equal(clarified.lastInstruction, clarification);
+    assert.equal(clarified.planId, "old");
+    assert.deepEqual(await f.reconcile("pending", approval), { status: "pending", reason: "scope-changed" });
+    assert.equal(f.claims, 0);
+    const observed = observeSupervisorSubject(f.ctx, agentDir);
+    assert.equal(observed.subject.id, original.id);
+    assert.equal(observed.subject.revision, clarified.revision);
+    lastRevision = clarified.revision;
+  }
+
+  f.manager.branchWithSummary(f.manager.getLeafId(), "Prior investigation");
+  f.manager.appendCustomEntry(PLAN_ENTRY, { kind: "set", plan: { planId: "summarized-branch-plan", steps: [] } });
+  f.manager.appendMessage({ role: "toolResult", toolName: "read", toolCallId: "old-read", content: [], isError: false, timestamp: 1 });
+  assert.equal(scope().planId, "summarized-branch-plan");
+  const replacement = user("Start an unrelated task: review the release notes.");
+  const next = scope();
+  assert.notEqual(next.id, original.id);
+  assert.equal(next.branchAnchor, replacement);
+  assert.equal(next.planId, undefined);
+  assert.deepEqual(next.steps, []);
+  const observed = observeSupervisorSubject(f.ctx, agentDir);
+  assert.equal(observed.evidenceCursor, replacement);
+  assert.equal(observed.lastProgress, null);
+});
 
 test("idle handoff records the exact approval once, without a model turn, and survives a lost receipt", { timeout: 5000 }, async t => {
   const f = await fixture(t);

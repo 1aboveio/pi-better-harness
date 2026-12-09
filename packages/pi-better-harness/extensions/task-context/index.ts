@@ -199,10 +199,10 @@ function taskContextExtension(pi: ExtensionAPI): void {
     if (dynamic.available()) active.push("dynamic_workflow");
     pi.setActiveTools(active);
   };
-  const saveOutcome = (next: Outcome): void => {
+  const saveOutcome = (next: Outcome, newTask?: boolean): void => {
     if (next.goalId) delete next.reopenedGoalId;
     outcome = next;
-    pi.appendEntry(OUTCOME_ENTRY, { version: 1, outcome: next });
+    pi.appendEntry(OUTCOME_ENTRY, { version: 1, outcome: next, ...(newTask && { newTask }) });
     refresh(true);
   };
   let currentPlan: PlanSnapshot | null = null;
@@ -735,7 +735,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
           if (!input.workflow) clearWorkflowPlan();
           if (currentPlan) clearPlan();
         }
-        saveOutcome(nextOutcome);
+        saveOutcome(nextOutcome, input.newTask);
         const sessionId = ctx.sessionManager.getSessionId?.();
         let feedback = "Goal saved.";
         if (typeof sessionId === "string") {
