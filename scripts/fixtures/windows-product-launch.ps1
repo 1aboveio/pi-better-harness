@@ -129,6 +129,7 @@ function Invoke-WindowsProductProfileOwner([string] $Root, [string] $Sid, [int] 
     $cleanupErrors = @()
     # Preserve the fixture workload deadline and the existing 60-second cleanup allowance.
     $cleanupSeconds = 60
+    $taskReady = 3 # TASK_STATE_READY
     # The outer watchdog must leave time for the owner to drain its job and release the profile.
     $ownerDeadline = $TimeoutSeconds + 2*$cleanupSeconds
     try {
@@ -154,13 +155,14 @@ function Invoke-WindowsProductProfileOwner([string] $Root, [string] $Sid, [int] 
         $watch = [Diagnostics.Stopwatch]::StartNew()
         do {
             Start-Sleep -Milliseconds 300
-            $state = Get-ScheduledTask -TaskName $name
-            $info = $state | Get-ScheduledTaskInfo
-            if ($state.State -eq 'Ready' -and $info.LastRunTime.Year -gt 2000) { break }
+            # Query the exact registered task directly. A CIM lookup failure
+            # here would stop the live owner before it can unload the profile.
+            if ($task.State -eq $taskReady -and $task.LastRunTime.Year -gt 2000) { break }
             if ($watch.Elapsed.TotalSeconds -ge $ownerDeadline) { throw 'Windows product profile owner exceeded the fixture deadline.' }
         } while ($true)
-        if ($info.LastTaskResult -ne 0 -or !(Test-Path -LiteralPath "$private/result.json")) {
-            throw ('Profile owner did not return a result (task status 0x{0:x8}).' -f $info.LastTaskResult)
+        $lastTaskResult = $task.LastTaskResult
+        if ($lastTaskResult -ne 0 -or !(Test-Path -LiteralPath "$private/result.json")) {
+            throw ('Profile owner did not return a result (task status 0x{0:x8}).' -f $lastTaskResult)
         }
         $result = Get-Content -LiteralPath "$private/result.json" -Raw | ConvertFrom-Json
     } catch { $failure = $_.Exception.Message }
@@ -168,7 +170,7 @@ function Invoke-WindowsProductProfileOwner([string] $Root, [string] $Sid, [int] 
         try {
             if ($registered) {
                 try {
-                    if ((Get-ScheduledTask -TaskName $name).State -ne 'Ready') { Stop-ScheduledTask -TaskName $name }
+                    if ($task.State -ne $taskReady) { $null = $task.Stop(0) }
                 } catch { $cleanupErrors += $_.Exception.Message }
                 Unregister-ScheduledTask -TaskName $name -Confirm:$false
                 if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) { throw 'Profile owner task survived cleanup.' }
