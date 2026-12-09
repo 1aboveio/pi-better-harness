@@ -21,7 +21,7 @@ test("managed runtime launches parentless Supervisor and recovers scoped evidenc
   writeFileSync(join(workspace, "..", "foreign.txt"), "Foreign synthetic evidence");
   writeFileSync(join(agent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline-fixture" } }));
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { subagents: {
-    providerExtensions: { openai: fixture }, toolExtensions: { supervisor_evidence_read: fixture }, maxConcurrent: 1,
+    providerExtensions: { openai: fixture }, maxConcurrent: 1,
   } } }));
   writeFileSync(join(agent, "agents", "settings.json"), JSON.stringify({ version: 1,
     defaults: { "role.supervisor": { model: "openai/gpt-4.1", effort: "off" } } }));
@@ -32,7 +32,13 @@ test("managed runtime launches parentless Supervisor and recovers scoped evidenc
       for (const [id, scope] of live) if (readMeta(id)?.status === "running") host.stopSupervision(scope, id);
     } finally { await host.close(); }
   });
-  const subject = { workspace, sessionId: "unattached-subject", branchId: "instruction-anchor" };
+  const sessionFile = join(workspace, "subject.jsonl");
+  const subject = { workspace, sessionId: "unattached-subject", branchId: "instruction-anchor", sessionFile };
+  const timestamp = "2026-01-01T00:00:00Z";
+  writeFileSync(sessionFile, [
+    { type: "session", version: 3, id: subject.sessionId, cwd: workspace, timestamp },
+    { type: "message", id: subject.branchId, parentId: null, timestamp, message: { role: "user", content: "Inspect the synthetic job.", timestamp: 0 } },
+  ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
   const scope = { subject, requestId: "decision" };
   const launch = async (request: typeof scope, prompt: string, maxMinutes?: number) => {
     const receipt = await host.launchSupervision({ ...request, prompt, maxMinutes });
@@ -78,7 +84,7 @@ test("managed runtime launches parentless Supervisor and recovers scoped evidenc
   assert.equal(result.status, "completed", result.log.text.slice(-4000));
   const decision = JSON.parse(result.answer);
   assert.deepEqual(decision, { disposition: "no-action", summary: "The synthetic job is healthy.", evidence: ["observation"] });
-  assert.match(result.log.text, /outside the authorized scope/);
+  assert.match(result.log.text, /supervisor-path-refused/);
   assert.doesNotMatch(result.log.text, /Foreign synthetic evidence/);
   assert.throws(() => host.readSupervisionResult(held, id), /attempt unavailable for this subject/);
 
@@ -94,7 +100,7 @@ test("managed runtime launches parentless Supervisor and recovers scoped evidenc
   assert.equal(meta.catalog?.id, "role.supervisor");
   assert.equal(meta.model, "openai/gpt-4.1");
   assert.equal(meta.effort, "off");
-  assert.deepEqual(meta.recipe?.tools, "supervisor_evidence_read");
+  assert.equal(meta.recipe?.tools, "supervisor_read_session,supervisor_read_file");
   for (const runId of [heldId, id, timeoutId]) {
     const run = readMeta(runId)!;
     assert.equal(run.spawnPid, process.pid);
@@ -111,7 +117,7 @@ test("managed runtime launches parentless Supervisor and recovers scoped evidenc
   assert.equal(session.getSessionId(), id);
   const messages = session.getBranch().flatMap(entry => entry.type === "message" ? [entry.message] : []);
   assert.deepEqual(messages.filter(message => message.role === "toolResult").map(message => [message.toolName, message.isError]).sort(),
-    [["supervisor_evidence_read", false], ["supervisor_evidence_read", true]]);
+    [["supervisor_read_file", false], ["supervisor_read_file", true]]);
   assert.ok(messages.some(message => message.role === "user" && JSON.stringify(message).includes("original run ID")), "bundled catalog instructions reached the worker");
   assert.doesNotMatch(JSON.stringify(session.getBranch()), /pi-better-goal|Foreign synthetic evidence/);
 

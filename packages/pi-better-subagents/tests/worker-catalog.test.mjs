@@ -144,7 +144,7 @@ test('standalone CLI resolves shared roles without any Pi runtime installed', (t
     const { request, root } = fixture(t);
     const portable = join(root, 'portable');
     mkdirSync(portable);
-    for (const name of ['agent-catalog.mjs', 'worker-catalog.ts', 'model-resolution-core.ts', 'catalog-schema.ts', 'catalog-store.ts', 'catalog-resolver.ts', 'catalog-preferences.ts', 'agent-session-settings.ts', 'thinking.ts', 'tier-policy.ts', 'roles']) {
+    for (const name of ['agent-catalog.mjs', 'worker-catalog.ts', 'model-resolution-core.ts', 'catalog-schema.ts', 'catalog-store.ts', 'catalog-resolver.ts', 'catalog-preferences.ts', 'agent-session-settings.ts', 'thinking.ts', 'tier-policy.ts', 'supervisor-tool-policy.ts', 'roles']) {
         cpSync(join(packageRoot, name), join(portable, name), { recursive: true });
     }
     writeFileSync(join(portable, 'package.json'), '{"type":"module"}');
