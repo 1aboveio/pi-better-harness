@@ -5,6 +5,7 @@ import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { isMainThread, threadId } from "node:worker_threads";
+import { recipientReviewRead } from "./installed-runtime-observations.mjs";
 
 const counters = { opened: 0, closed: 0, statements: {}, exec: 0, busy: 0 };
 const detail = process.env.PI_BASELINE_DETAIL === "1" ? { fullReviewList: {}, targetedReviewRead: {}, sharedDirectoryEvents: {}, walCallbacks: 0, executionOwnerProbes: 0 } : undefined;
@@ -33,16 +34,16 @@ sqlite.DatabaseSync = class extends DatabaseSync {
   prepare(sql) {
     const statement = measure(() => super.prepare(sql));
     const verb = sql.trimStart().match(/^\w+/)?.[0].toUpperCase() ?? "OTHER";
-    const recipient = detail && sql.includes("FROM supervisor_reviews r LEFT JOIN supervisor_review_deliveries") &&
-      sql.includes("json_extract(r.owner_json, '$.sessionId') = ?") && sql.includes("d.status = 'pending'");
+    const reviewRead = detail && verb === "SELECT" && recipientReviewRead(statement, sql);
     for (const method of ["get", "all", "run", "iterate"]) {
       const original = statement[method].bind(statement);
       statement[method] = (...args) => {
         const key = `${verb}.${method}`;
         counters.statements[key] = (counters.statements[key] ?? 0) + 1;
-        if (recipient && method === "all" && typeof args[1] === "string") {
-          const scope = sql.includes("r.seq > ?") ? detail.fullReviewList : detail.targetedReviewRead;
-          scope[args[1]] = (scope[args[1]] ?? 0) + 1;
+        // Recipient review reads bind workspace and session ID in that order.
+        if (reviewRead && method !== "run" && typeof args[1] === "string") {
+          const counts = detail[reviewRead];
+          counts[args[1]] = (counts[args[1]] ?? 0) + 1;
         }
         return measure(() => original(...args));
       };
