@@ -246,7 +246,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     const progress = createDeliveryProgressControl(resultRoot, { allowed, branch: readSupervisorBranch, current: currentScope });
     const eventJournal = controlStore.store.supervisorEvents();
     const events = supervisorEventRuntime(resultRoot, eventJournal, recipients,
-      id => reviews.getById(id), id => !upgradeFenced && !registry.ownership.blockedReason(id));
+      id => reviews.getById(id), allowed, row => recovery.list(row, row));
     const investigations = supervisorInvestigationRuntime(resultRoot, eventJournal, recipients, catalog.supervisor,
       { launch: initializeLaunch, branch: readSupervisorBranch, allowed, log });
     const reviewControl = supervisorReviewControl(reviews, {
@@ -259,6 +259,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     };
     // Startup ownership has proved the preceding manager exited.
     setUpgradeFence(null);
+    // A crash can land between accepting the decision and publishing its review.
+    // Only the persisted intent can publish. Approval still requires live scope validation.
+    await eventJournal.recoverInvestigationReviews((id: string, error: unknown) => log(`Supervisor review recovery failed for ${id}: ${String(error)}`));
     let upgradeCommitted = false;
     let restartOperationId: string | undefined;
     let upgradeBlockers: unknown[] = [];
@@ -421,7 +424,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             runtimeInFlight++;
             try {
               const request = acceptSupervisorConsoleGrant(resultRoot, instanceId, command.authority, command.payload);
-              if (["events", "event-detail", "event-review", "event-missed"].includes(String(request.op))) return reply({ data: await events.console(request) });
+              if (["events", "event-history", "event-detail", "event-evidence", "event-recovery", "event-review", "event-missed"].includes(String(request.op))) {
+                return reply({ data: await events.console(request) });
+              }
               if (["recovery-list", "recovery-remind", "progress-open", "progress-record"].includes(String(request.op))) {
                 if (typeof request.workspace !== "string" || !request.workspace || request.workspace.length > 4096 ||
                     typeof request.sessionId !== "string" || !request.sessionId || request.sessionId.length > 256) throw new Error("Select an owner in Events.");
