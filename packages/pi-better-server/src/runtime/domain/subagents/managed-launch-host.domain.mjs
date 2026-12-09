@@ -781,8 +781,15 @@ export class ManagedSubagentHost {
         const evidence = answer === undefined ? [] : readRunTranscript(id, { maxBytes: 16 * 1024 * 1024, maxEntries: 128 }).entries.flatMap(entry => {
             if (entry.type !== "tool" || entry.isError || entry.state !== "completed" || !entry.name.startsWith("supervisor_read_"))
                 return [];
-            const reference = entry.result?.details?.reference;
-            return reference && /^read:[a-f0-9-]{36}$/.test(reference.id) ? [reference] : [];
+            const details = entry.result?.details;
+            const reference = details?.reference;
+            if (!reference || !/^read:[a-f0-9-]{36}$/.test(reference.id) || typeof reference.source !== "string" || typeof reference.target !== "string")
+                return [];
+            const file = reference.source === "file" ? details?.evidence : undefined;
+            const source = typeof file?.text === "string" ? file.text : JSON.stringify(details?.evidence);
+            return [{ ...reference, toolCallId: entry.id, ...(source !== undefined && {
+                        excerpt: source.slice(0, 1024), truncated: source.length > 1024 || file?.truncated === true,
+                    }) }];
         });
         return { attempt, status: meta.status, timingStop: meta.timing?.stopReason, classification: meta.lifecycleClassification,
             budgetStop, answer, ...(answer !== undefined && readSupervisionDecision(answer)), evidence, log };
