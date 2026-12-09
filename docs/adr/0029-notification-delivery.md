@@ -31,6 +31,22 @@ If the recorded session and branch are attached but Goal prevents a new model tu
 
 For a registered all-settled wait, the wait owns completion delivery. Individual results remain inspectable while other dependencies run. Health alerts and periodic reviews can reach the owner during that wait. The owner interprets the exact terminal revisions before acknowledging the wait. [Background task policy](0028-background-task-policy.md#waits-and-callbacks)
 
+### Human-approved Supervisor steering
+
+For [Investigative Supervisor](0037-investigative-supervisor.md), the Web Console records the operator's exact approved text. Bind the delivery ID to that approval, canonical agent directory, workspace, session, eligible branch, instruction and scope revision. Preserve any original Outcome constraint on existing records. Before handoff, the owning frontend rechecks the current attachment and writer, scope, opt-in, and wake authority. A detached owner leaves the delivery pending. A changed target retires the old authorization.
+
+| Recipient state | Handoff |
+| --- | --- |
+| Running | Use Pi native steering at the safe boundary tracked by the callback batcher. Wait through active tool calls. Use the SDK's active-run continuation semantics only while the same run remains eligible. |
+| Idle | Preserve the existing visible append without a new turn. A wake needs independent authorization under the owner's current policy. |
+| Paused or unavailable | Hold pending while eligible. User pause takes precedence over a wake. Recheck the original subject on reattachment. |
+
+Claim once before enqueueing. Only the owning session sends the visible `pi-better-harness:supervisor-delivery` custom message with the approved text and delivery ID, using its own session writer. Keep the Supervisor identity and receipt even when sharing the batcher's boundary logic. The notification for the operator and ordinary completion batches have different recipients and payloads. [Current delivery path](../../packages/pi-better-harness/extensions/supervisor/delivery.ts) · [Pi callback boundary](../../packages/callback-batcher/index.ts)
+
+An accepted enqueue leaves the handoff in flight. Reconcile asynchronously against a persisted, matching custom message on the authorized branch. Record the entry ID, time, exact text and delivery ID as the receipt. If scope changes while queued, withdraw when supported. Otherwise record the race and reconcile what was actually appended on the original branch. Prevent a stale queued item from being routed onto a replacement branch or session; use the idle path if the host cannot confine an active handoff to its recipient. After a crash, retry a proven unsent handoff under its original ID. A possibly sent handoff with missing or conflicting evidence stays indeterminate and visible for reconciliation. Elapsed time alone cannot authorize a resend.
+
+The Web Console reports approval, queue/handoff and transcript persistence separately. Report inclusion in a model request only when the SDK supplies evidence for that message and request. Otherwise show consumption as unknown. Session history identifies the source and exact text. Understanding, action and verified progress require separate evidence.
+
 ## Acceptance
 
 - Keep a subscribed client open during an upgrade. Delay the replacement beyond the previous reconnect deadline and across multiple failed attempts. Verify the retry intervals grow, then start the compatible replacement. The same client must receive a fresh snapshot and the next update for its original session without a manual reconnect or a duplicate execution. Repeat with an explicit disconnect during backoff and verify that retries stop.

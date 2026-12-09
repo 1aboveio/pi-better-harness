@@ -7,6 +7,7 @@
 | Which tools a task loads, which provider supplies them, and whether an operation is allowed | [Harness 0027 · Sandbox](0027-sandbox-tools-and-permissions.md) |
 | Who owns a Background task, what counts as progress, and when a stall, wait or completion produces an event | [Harness 0028 · Background tasks](0028-background-task-policy.md) |
 | When a frontend connects, how the shared server recovers work, and how a notification reaches its session after a disconnect | [Harness 0029 · Server and notifications](0029-notification-delivery.md) |
+| How an opted-in session gets a read-only investigation, a durable follow-up and human-approved steering | [Harness 0037 · Investigative Supervisor](0037-investigative-supervisor.md) |
 | When the foreground continues, waits, pauses or completes, and how Todo and acceptance evidence affect that decision | [Harness 0030 · Goal and Todo](0030-goal-and-todo-lifecycle.md) |
 | How Recap summarizes a settled run and preserves foreground context and cache identity | [Harness 0031 · Session recaps](0031-isolated-session-recaps.md) |
 | What survives a subagent attempt, which limits apply, what the parent receives, and when a workspace can be reclaimed | [Subagents 0007 · Subagent lifecycle](../../packages/pi-better-subagents/docs/adr/0007-subagent-lifecycle.md) |

@@ -37,6 +37,10 @@ catalog or Agentier integration is implemented.
   agents used within a project. Invalid higher-priority definitions and missing
   roles block affected launches instead of silently selecting a different source.
 
+### Tool allowlists for investigative runs
+
+[Harness 0037](../../../../docs/adr/0037-investigative-supervisor.md) extends the definition contract with a versioned, restrictive tool allowlist for roles, first consumed by `role.supervisor`. Resolve the effective list with the role, capture it in the immutable launch snapshot and apply it in the host's actual tool loadout. The invocation policy caps every Supervisor run at scoped, read-only capabilities. An absent list uses the safe Supervisor defaults. An explicit empty list exposes no tools. Unsupported restrictions must block the affected launch. Existing definitions keep their ordinary launch behavior and existing unsupported execution-control fields stay blocked until a host can enforce them. [Tool loading and permission](../../../../docs/adr/0027-sandbox-tools-and-permissions.md)
+
 ## Freshness and provenance
 
 Check definitions before every launch. Refresh once at admission for a batch and
