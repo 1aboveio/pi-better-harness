@@ -41,3 +41,10 @@ budget: for example, no foreign outbox claims during idle reconciliation, no
 unchanged-state database writes, or bounded work per timer tick. CPU-only regressions
 need repeatable profiling and comparison on a controlled runner; passing an I/O
 budget alone cannot rule them out.
+
+## Installed Pi baseline
+
+The [#1162 checkpoint](../../docs/evidence/1162/README.md) records the first
+actual packaged Pi startup and idle samples for Embedded, Daemon and Direct.
+It links the runnable fixture, exact commands, raw counters and outstanding
+comparisons. Run this fixture locally with private state.

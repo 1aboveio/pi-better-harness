@@ -144,6 +144,7 @@ export interface OperationView {
     preferenceSources?: Partial<Record<"model" | "effort", { scope: "user" | "project"; path: string; bundled?: boolean }>>;
     instructions?: string;
     fields?: { model: OperationField; effort: OperationField; tier: OperationField };
+    toolAllowlist?: CatalogInspection["toolAllowlist"];
     /** Skill exposure the definition resolves to; absent is discovery. */
     skills?: {
         value: string[] | null;
@@ -379,6 +380,7 @@ export function presentCatalogEntry(
         })),
         instructions: inspection.instructions,
         fields,
+        toolAllowlist: inspection.toolAllowlist,
         skills: inspection.skills ? {
             value: inspection.skills.value ? [...inspection.skills.value] : null,
             source: inspection.skills.source,
@@ -481,6 +483,7 @@ export function renderOperationView(view: OperationView): string {
     lines.push("capabilities.grantedByCatalog=false");
     lines.push("capabilities.extraGrants=[]");
     lines.push(`tool allowlist: ${JSON.stringify(view.capabilities.effective.toolAllowlist)}`);
+    if (view.toolAllowlist) lines.push(`scoped role tool allowlist: ${JSON.stringify(view.toolAllowlist)}`);
     lines.push(`extensions: ${JSON.stringify(view.capabilities.effective.extensions)}`);
     lines.push(`sandbox: ${JSON.stringify(view.capabilities.effective.sandbox)}`);
     lines.push(`workspace: ${JSON.stringify(view.capabilities.effective.workspace)}`);

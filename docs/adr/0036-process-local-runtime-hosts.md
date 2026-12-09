@@ -36,6 +36,12 @@ The test records one main-thread mutation connection with shared leases and one 
 
 The daemon CLI and Windows root verification can change process environment, including normalizing Temp. Other dependencies on the process include `getAgentDir()`, cwd, environment inheritance, SDK module aliases, Pi extension event buses, PATH, temp worker registries, and root-keyed in-process result and mutation ports. The probe uses dedicated startup directories without rewriting these globals inside Pi. Pi's `session_shutdown` fires on quit and session replacement. The supported probe lifecycle explicitly stops after terminal work, drains requests and disposes its SDK session and worker. Host death, in-flight shutdown and surviving children remain release tests. The host refuses native Windows before opening state. [Windows managed directory ACLs](0034-windows-managed-runtime-directory.md)
 
+## Investigative Supervisor hosts
+
+Daemon and Embedded share the [Supervisor subject, investigation and follow-up contract](0037-investigative-supervisor.md). A compatible host may claim due work from the Coordinator under a shared budget. The recorded execution session remains the steering recipient. The Daemon can run the first end-to-end investigation while Embedded admission and release gates are qualified. When the last Embedded host exits, persist due work and resume eligible checks on the next compatible startup. Refuse incompatible writers before claims or mutations. Direct retains foreground mechanical observation. Unattended investigation requires an authorized live host.
+
+Reuse scoped notifications, bounded recovery and the installed performance workload in [#1159](https://github.com/1aboveio/pi-better-harness/issues/1159). Measure whether one subject change causes extra queries, scans or model wakes as unrelated sessions increase. Count all host and worker costs, including frontend latency. Adding Supervisor does not authorize a dedicated daemon or a change in startup defaults.
+
 ## Remaining gates
 
 1. Keep product version, build identity, coordination protocol, storage schema and record capabilities distinct. Before shared writers, prove at least adjacent generations can preserve new semantics and reject unknown capabilities without acting. Current transport version 1, coordinator schema 4 and Wave 0 record version 1 convey no mixed-writer guarantee.

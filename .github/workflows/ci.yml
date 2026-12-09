@@ -307,7 +307,7 @@ jobs:
         run: |
           node --import tsx --import ./tests/isolate-registry.mjs --test tests/permission-policy.test.mjs tests/direct-owner.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --import tsx --import ./tests/isolate-registry.mjs --test --test-name-pattern="required task confinement|launcher spawn errors|standalone client reports the missing runtime artifact" tests/task_runtime.test.mjs tests/child-runtime.test.mjs tests/native-bootstrap-installed.test.mjs
+          node --import tsx --import ./tests/isolate-registry.mjs --test --test-name-pattern="required task confinement|launcher spawn errors|standalone client reports the missing runtime artifact|installed native bootstrap loads" tests/task_runtime.test.mjs tests/child-runtime.test.mjs tests/native-bootstrap-installed.test.mjs
 
   windows-installed:
     name: windows-installed (${{ matrix.suite }})
@@ -593,6 +593,18 @@ jobs:
         env:
           PI_CODING_AGENT_DIR: ${{ runner.temp }}/pi-sdk-compat-agent
         run: npm test -w pi-better-background-tasks -w navigator -w ssh-core -w pi-better-ssh
+
+      - name: Set up Pi's minimum Node version
+        if: matrix.pi-version == '1.0.0'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+
+      - name: Verify Pi and Harness installation on the minimum Node version
+        if: matrix.pi-version == '1.0.0'
+        run: |
+          node_modules/.bin/pi --version
+          node --test packages/pi-better-harness/test/cli.test.mjs packages/pi-better-harness/test/install-settings.test.mjs
 
   workspace-ci:
     name: workspace-ci (${{ matrix.lane }})
@@ -1149,6 +1161,9 @@ jobs:
           exit "$status"
       - name: Run local background-task confinement checks
         run: npm run test:sandbox -w packages/pi-better-background-tasks
+      - name: Verify scoped Supervisor worker tools with Seatbelt available
+        working-directory: packages/pi-better-server
+        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-supervisor-tools.test.ts
       # Keep running the harness checks if a package check fails, as the
       # independent job did. Both groups require the same Seatbelt preflight.
       - name: Run the whole-session harness demonstration
@@ -1284,6 +1299,11 @@ jobs:
       - name: Run local background-task confinement checks
         if: env.AFFECTED == 'true'
         run: npm run test:sandbox -w packages/pi-better-background-tasks
+
+      - name: Verify scoped Supervisor worker tools with Bubblewrap available
+        if: env.AFFECTED == 'true'
+        working-directory: packages/pi-better-server
+        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-supervisor-tools.test.ts
 
       # The whole-session demonstration gates itself on a real backend, and the
       # only job that runs the root suite is `ci`, which has none — so without

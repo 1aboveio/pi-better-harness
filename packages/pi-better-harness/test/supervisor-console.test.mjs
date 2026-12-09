@@ -435,7 +435,7 @@ test("late Supervisor event actions leave the newly selected filter and cursor i
     })()`));
     assert.deepEqual(result, {
       action:{op, fields:{workspace:"/workspace", sessionId:"A", eventId:"event-A"}},
-      refresh:{sessionId:"B", after:20}, filter:"?sessionId=B", rows:0, notice:"",
+      refresh:{sessionId:"B", includeSubject:true, after:20}, filter:"?sessionId=B", rows:0, notice:"",
     }, label);
   }
 });
