@@ -255,10 +255,55 @@ export class SupervisorReviews {
         return this.startAttempt(ref, input, false);
     }
     /** An earlier attempt consumes the send grant. Only a fenced claim can be released before send. */
-    claimDelivery(ref, current, writerId) {
-        const fence = writerId === undefined ? undefined : { claimId: randomUUID(), writerId: requireId("writerId", writerId) };
+    claimDelivery(ref, current, writerId, reserve = false) {
+        const fence = writerId === undefined ? undefined : { claimId: `${reserve ? "reserved:" : ""}${randomUUID()}`, writerId: requireId("writerId", writerId) };
         const attempt = this.startAttempt(ref, { attemptId: ref.deliveryId, current }, true, fence);
         return attempt.started && fence ? { ...attempt, claimId: fence.claimId } : attempt;
+    }
+    /** A reserved claim cannot send until this transition has committed. Legacy claims are already armed. */
+    armSteeringClaim(ref, claim) {
+        const claimId = requireId("claimId", claim.claimId);
+        const writerId = requireId("writerId", claim.writerId);
+        if (!claimId.startsWith("reserved:"))
+            return;
+        const armedId = claimId.slice("reserved:".length);
+        let armed = false;
+        this.update(ref, record => {
+            const delivery = this.requireDelivery(record, ref.deliveryId);
+            if (delivery.status !== "pending" || delivery.attempts !== 1)
+                return;
+            armed = run(this.ctx, `UPDATE supervisor_delivery_claims SET claim_id = ?
+                WHERE review_seq = ? AND claim_id = ? AND writer_id = ?`, armedId, record.sequence, claimId, writerId) > 0;
+        });
+        if (armed)
+            return armedId;
+    }
+    hasArmedDeliveryClaim(ref, claim) {
+        const claimId = requireId("claimId", claim.claimId);
+        const writerId = requireId("writerId", claim.writerId);
+        if (claimId.startsWith("reserved:"))
+            return false;
+        const record = readRecord(this.requireRow(ref));
+        const delivery = this.requireDelivery(record, ref.deliveryId);
+        return delivery.attempts === 1 && !!getRow(this.ctx, `SELECT 1 FROM supervisor_delivery_claims
+            WHERE review_seq = ? AND claim_id = ? AND writer_id = ?`, record.sequence, claimId, writerId);
+    }
+    /** The recipient holds the current writer fence. Only an unarmed reservation can be recovered from an older writer. */
+    recoverSteeringReservation(ref, currentWriter) {
+        const writerId = requireId("writerId", currentWriter);
+        return this.update(ref, record => {
+            const delivery = this.requireDelivery(record, ref.deliveryId);
+            if (delivery.status !== "pending" || delivery.attempts !== 1)
+                return;
+            const removed = run(this.ctx, `DELETE FROM supervisor_delivery_claims
+                WHERE review_seq = ? AND writer_id != ? AND claim_id GLOB 'reserved:*'`, record.sequence, writerId);
+            if (removed)
+                this.clearDeliveryAttempt(record.sequence, delivery.deliveryId);
+        });
+    }
+    clearDeliveryAttempt(sequence, deliveryId) {
+        run(this.ctx, "DELETE FROM supervisor_review_attempts WHERE review_seq = ? AND attempt_id = ?", sequence, deliveryId);
+        run(this.ctx, "UPDATE supervisor_review_deliveries SET attempts = 0, last_attempt_at = NULL WHERE review_seq = ?", sequence);
     }
     startAttempt(ref, input, once, fence) {
         const attemptId = requireId("attemptId", input.attemptId);

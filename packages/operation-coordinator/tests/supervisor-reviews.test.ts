@@ -408,6 +408,28 @@ test("only the exact unreceipted claim can be released by the claiming writer", 
     assert.equal(h.store.supervisorReviews().get(dispatch)?.delivery?.receipt?.entryId, "native-entry");
 });
 
+test("a replacement writer recovers only an unarmed steering reservation", t => {
+    const { reviews, reopen } = setup(t);
+    const dispatch = reviews.decide(reviews.recordReview(draft).record, confirm).delivery!;
+    const original = reviews.claimDelivery(dispatch, current, "first-writer", true);
+    assert.ok(original.claimId);
+    assert.equal(reviews.recoverSteeringReservation(dispatch, "first-writer").delivery?.attempts, 1);
+
+    const replacement = reopen();
+    assert.deepEqual(replacement.recoverSteeringReservation(dispatch, "replacement-writer").delivery, dispatch);
+    assert.equal(replacement.armSteeringClaim(dispatch, { claimId: original.claimId, writerId: "first-writer" }), undefined);
+    const reserved = replacement.claimDelivery(dispatch, current, "replacement-writer", true);
+    assert.ok(reserved.claimId);
+    assert.ok(replacement.armSteeringClaim(dispatch, { claimId: reserved.claimId, writerId: "replacement-writer" }));
+
+    const afterHandoff = reopen();
+    const unresolved = afterHandoff.recoverSteeringReservation(dispatch, "third-writer").delivery;
+    assert.equal(unresolved?.deliveryId, dispatch.deliveryId);
+    assert.equal(unresolved?.attempts, 1);
+    assert.equal(unresolved?.receipt, null);
+    assert.equal(afterHandoff.claimDelivery(dispatch, current, "third-writer").started, false);
+});
+
 test("superseding evidence stops retries and preserves a verified prior handoff", (t) => {
     const { reviews } = setup(t);
     const dispatch = reviews.decide(reviews.recordReview(draft).record, confirm).delivery!;

@@ -19,7 +19,7 @@ import { verifyRuntimeOwner, type EmbeddedHost, type RuntimeOwner } from "../sha
 
 type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery; eventId?: string };
 type RecipientClient = Pick<DaemonClient, "call" | "close">;
-type Attachment = { client: RecipientClient; agentDir: string; writerId: string };
+type Attachment = { client: RecipientClient; agentDir: string; writerId: string; steeringReservations?: boolean };
 const scenario = "delivery-drift";
 
 export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: RuntimeOwner, events?: {
@@ -188,7 +188,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         if (data?.status !== "attached" || typeof data.writerId !== "string") throw new Error("Missing Supervisor recipient writer fence");
         signal.throwIfAborted();
         if (ctx !== active) throw new Error("Pi recipient session changed");
-        connection = { client: attached, agentDir, writerId: data.writerId };
+        connection = { client: attached, agentDir, writerId: data.writerId, steeringReservations: data.steeringReservations === true };
         for (const finish of waiting) finish(connection);
         eventWake = !!events?.requested && !!scenarioRevision("stall-diagnosis", active.sessionManager.getSessionId());
         stopRuntimeWatch?.();
@@ -262,7 +262,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     const steering = () => current() && signal && !signal.aborted && !active.isIdle() && run.canSteer() && !treeChanging && !live;
     const eligibleBoundary = signal ? steering : idle;
     const request = async (action: string, fields: Record<string, unknown>) => {
-      const timeout = setTimeout(() => client.close(), action === "check" || action === "claim" ? 16_000 : 5000);
+      const timeout = setTimeout(() => client.close(), action === "check" || action === "claim" || action === "reserve" ? 16_000 : 5000);
       timeout.unref();
       try { return (await client.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action, ...fields })).data; }
       finally { clearTimeout(timeout); }
@@ -276,41 +276,55 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       const generation = boundaryGeneration;
       const binding = { reviewId, deliveryId };
       const eventFresh = () => !isEventScenario(scenario) || !!eventId && events?.verify(active, eventId, branch) === true;
-      const eligible = () => !treeChanging && generation === boundaryGeneration && !!revision && scenarioRevision(scenario, owner.sessionId) === revision &&
+      const eligible = () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario, owner.sessionId) === revision &&
         eventFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId);
       let claimId: string | undefined;
+      let refusedBeforeSend = false;
+      async function releaseUnsentClaim() {
+        if (!claimId || !current()) return;
+        const { status } = await request("release-unsent", { ...binding, claimId });
+        if (status !== "released" || !current()) return;
+        wakes.delete(reviewId);
+        defer(generation);
+      }
       const result = await reconcileSupervisorDelivery(pi, {
         currentContext: current,
         allowsNoTurnAppend: () => !signal && eligible(),
         allowsSteer: () => !!steering() && eligible(),
         async claimPending() {
           if (!eligibleBoundary()) return false;
-          const reply = await request("claim", binding);
+          const reply = await request(signal ? "reserve" : "claim", binding);
           if (reply.status !== "claimed") return false;
           if (typeof reply.claimId !== "string") throw new Error("Missing Supervisor recipient claim ID");
           claimId = reply.claimId;
           return true;
         },
+        async armSteering() {
+          if (!claimId || !steering()) return false;
+          const reply = await request("arm", { ...binding, claimId });
+          if (reply.status !== "armed" || typeof reply.claimId !== "string") return false;
+          claimId = reply.claimId;
+          return true;
+        },
         appendAsCurrentWriter(append) {
           return withSupervisorRecipientWriter(agentDir, owner, writerId, () => {
+            if (signal && (!steering() || !eligible())) {
+              refusedBeforeSend = true;
+              return false;
+            }
             append();
             return true;
           }) === true;
         },
         steeringInvoked() { live = item; },
-        async releaseUnsentClaim() {
-          if (!claimId || !current()) return;
-          const { status } = await request("release-unsent", { ...binding, claimId });
-          if (status !== "released" || !current()) return;
-          wakes.delete(reviewId);
-          defer(generation);
-        },
+        releaseUnsentClaim,
       }, { deliveryId, owner: { workspace: owner.workspace, sessionId: owner.sessionId, branchId: branch }, outcomeId: outcomeRevision, approvedText,
         eventId: scenario === handoffScenario ? eventId : undefined },
       receiptOnly ? "in-flight" : attempts ? "indeterminate" : "pending");
+      if (refusedBeforeSend) await releaseUnsentClaim();
       if (!receiptOnly && result.status === "in-flight" && claimId && current()) {
-        // The claim survives older Daemons and an interrupted observation report.
-        void request("queued", binding).catch(() => {});
+        // A lost observation report leaves the armed claim available for reconciliation.
+        void request("queued", { ...binding, claimId }).catch(() => {});
       }
       if (result.status === "receipt" && current() && (receiptOnly || claimId || attempts > 0)) {
         await request("receipt", { ...binding, entryId: result.entryId, deliveredAt: result.deliveredAt });
@@ -328,7 +342,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         receiptReady = false;
         await process(live, true);
       }
-      if (full && eligibleBoundary()) {
+      if (!signal && full && idle()) {
         full = false;
         deferred = false;
         wakes.clear();
@@ -348,6 +362,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         wakes.delete(reviewId);
         const { reviews } = await request("list", { reviewId }) as { reviews: Dispatch[] };
         for (const item of reviews) await process(item);
+        if (signal) break;
       }
       reconnects = 0;
     } catch { client.close(); }
@@ -387,13 +402,13 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   };
   pi.on("session_start", (_event, active) => start(active));
   pi.on("agent_start", () => run.setForegroundRunning(true));
-  pi.on("agent_end", () => run.setForegroundRunning(false));
+  pi.on("agent_end", () => run.reset());
   pi.on("tool_execution_start", event => run.toolStarted(event.toolCallId));
   pi.on("tool_execution_end", event => { run.toolEnded(event.toolCallId); });
   // Pi polls native steering after turn_end. Waiting here covers the whole tool
   // batch, including tools that run sequentially with no overlapping lifetimes.
   pi.on("turn_end", (event, active) => {
-    if (!embedded && !draining && ctx && connection && (full || wakes.size) && !live && run.canSteer() && available() &&
+    if (!embedded && !draining && ctx && connection?.steeringReservations && wakes.size && !live && run.canSteer() && available() &&
         event.message.role === "assistant" && event.message.stopReason !== "aborted" && event.message.stopReason !== "error" && active.signal) {
       return drain(ctx, connection, active.signal);
     }
@@ -421,7 +436,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   pi.on("session_compact", boundary);
   pi.on("session_shutdown", () => {
     ctx = undefined;
-    run.setForegroundRunning(false);
+    run.reset();
     live = undefined;
     receiptReady = treeChanging = false;
     clearTimeout(retry);

@@ -28,6 +28,8 @@ type DeliveryRecipient = {
   allowsSteer?(ctx: RecipientContext): boolean;
   /** Atomically and durably move this exact delivery from never-attempted pending to in-flight. */
   claimPending(delivery: ApprovedSupervisorDelivery): Promise<boolean>;
+  /** Commit the send authority of an initially recoverable steering reservation. */
+  armSteering?(): Promise<boolean>;
   /** Invoke append synchronously only while the claiming attachment is still the writer. */
   appendAsCurrentWriter(append: () => void): boolean;
   steeringInvoked?(): void;
@@ -122,13 +124,26 @@ export async function reconcileSupervisorDelivery(
     return { status: "indeterminate", reason: "claim-failed", error };
   }
 
-  const current = observe(true);
-  if (current.status !== "ready" || current.steer !== initial.steer) {
-    if ((current.status === "ready" || current.status === "pending" && current.reason !== "recipient-unavailable")
+  const refuse = async (result: ReturnType<typeof observe>): Promise<SupervisorDeliveryResult> => {
+    if ((result.status === "ready" || result.status === "pending" && result.reason !== "recipient-unavailable")
       && recipient.currentContext() === initial.ctx && initial.ctx.sessionManager === manager) {
       await recipient.releaseUnsentClaim?.(delivery);
     }
-    return current.status === "ready" ? { status: "pending", reason: "boundary-unavailable" } : current;
+    return result.status === "ready" ? { status: "pending", reason: "boundary-unavailable" } : result;
+  };
+  let current = observe(true);
+  if (current.status !== "ready" || current.steer !== initial.steer) return refuse(current);
+  if (current.steer && recipient.armSteering) {
+    try {
+      if (!await recipient.armSteering()) {
+        await recipient.releaseUnsentClaim?.(delivery);
+        return { status: "pending", reason: "claim-unavailable" };
+      }
+    } catch (error) {
+      return { status: "indeterminate", reason: "claim-failed", error };
+    }
+    current = observe(true);
+    if (current.status !== "ready" || !current.steer) return refuse(current);
   }
   if (current.ctx !== initial.ctx || current.ctx.sessionManager !== manager)
     return { status: "pending", reason: "recipient-unavailable" };

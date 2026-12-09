@@ -21,7 +21,8 @@ export type SupervisorWake = { type: typeof SUPERVISOR_RECIPIENT_EVENT; reviewId
 type Attachment = { authority: unknown; scope: RecipientScope; wake: (event: SupervisorWake) => void; writerId: string; events: boolean;
   queued?: string;
   checks: Map<string, (fresh: boolean | undefined) => void> };
-type Journal = Pick<SupervisorReviews, "recipientDeliveries" | "claimDelivery" | "releaseUnsentDeliveryClaim" | "recordDeliveryReceipt" | "invalidate">;
+type Journal = Pick<SupervisorReviews, "recipientDeliveries" | "claimDelivery" | "armSteeringClaim" | "hasArmedDeliveryClaim" | "recoverSteeringReservation" |
+  "releaseUnsentDeliveryClaim" | "recordDeliveryReceipt" | "invalidate">;
 
 function recipientKey({ workspace, sessionId }: RecipientScope) {
   return JSON.stringify([workspace, sessionId]);
@@ -159,7 +160,7 @@ export class SupervisorRecipientRuntime {
       this.sockets.set(socket, attachment);
       this.recipients.set(recipientKey(scope), attachment);
       this.attached?.(scope, grant.supervisorSessionFile);
-      return { status: "attached", writerId: attachment.writerId };
+      return { status: "attached", writerId: attachment.writerId, steeringReservations: true };
     }
     if (action === "verify-event" || action === "verify-scope") {
       const attachment = this.sockets.get(socket);
@@ -176,11 +177,18 @@ export class SupervisorRecipientRuntime {
     if (action === "list") {
       if (after !== undefined && (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0)) throw new Error("Invalid recipient cursor");
       if (reviewId !== undefined && typeof reviewId !== "string") throw new Error("Invalid Supervisor review ID");
-      return { reviews: reviews.recipientDeliveries(attachment.scope, { after, id: reviewId }).map(review => ({
-        scenario: review.scenario, delivery: review.delivery!, ...(isEventScenario(review.scenario) && { eventId: review.subject }),
-      })) };
+      const listed = reviews.recipientDeliveries(attachment.scope, { after, id: reviewId });
+      return { reviews: listed.map(row => {
+        const delivery = row.delivery!;
+        const review = delivery.attempts === 1 && delivery.status === "pending" && this.recipients.get(recipientKey(attachment.scope)) === attachment
+          ? withSupervisorRecipientWriter(this.agentDir, attachment.scope, attachment.writerId,
+            () => reviews.recoverSteeringReservation(delivery, attachment.writerId)) ?? row : row;
+        return {
+          scenario: review.scenario, delivery: review.delivery!, ...(isEventScenario(review.scenario) && { eventId: review.subject }),
+        };
+      }) };
     }
-    if (action !== "claim" && action !== "release-unsent" && action !== "receipt" && action !== "check" && action !== "queued") throw new Error("Unknown Supervisor recipient action");
+    if (action !== "claim" && action !== "reserve" && action !== "arm" && action !== "release-unsent" && action !== "receipt" && action !== "check" && action !== "queued") throw new Error("Unknown Supervisor recipient action");
     if (typeof reviewId !== "string" || typeof deliveryId !== "string") throw new Error("Invalid Supervisor delivery reference");
     const key = recipientKey(attachment.scope);
     if (action !== "receipt" && this.recipients.get(key) !== attachment) return { status: "unavailable" };
@@ -188,7 +196,8 @@ export class SupervisorRecipientRuntime {
     const delivery = review?.delivery;
     if (!delivery || delivery.deliveryId !== deliveryId) return { status: "unavailable" };
     if (action === "queued") {
-      if (delivery.attempts === 0) return { status: "unavailable" };
+      if (typeof claimId !== "string" || !reviews.hasArmedDeliveryClaim(delivery, { claimId, writerId: attachment.writerId }))
+        return { status: "unavailable" };
       attachment.queued = deliveryId;
       return { status: "observed" };
     }
@@ -206,6 +215,12 @@ export class SupervisorRecipientRuntime {
     }
     const setting = () => reviewRevision(this.settingsRoot, review.scenario, attachment.scope.sessionId);
     const revision = setting();
+    if (action === "arm") {
+      if (typeof claimId !== "string") throw new Error("Invalid Supervisor delivery claim");
+      const armed = revision && withSupervisorRecipientWriter(this.agentDir, attachment.scope, attachment.writerId,
+        () => setting() === revision && reviews.armSteeringClaim(delivery, { claimId, writerId: attachment.writerId }));
+      return armed ? { status: "armed", claimId: armed } : { status: "unavailable" };
+    }
     // Event checks can retire stale deliveries after their owner loses eligibility.
     if ((!revision && (action !== "check" || !isEventScenario(review.scenario))) || delivery.status !== "pending" || delivery.attempts)
       return { status: "unavailable" };
@@ -216,7 +231,7 @@ export class SupervisorRecipientRuntime {
     return withSupervisorRecipientWriter(this.agentDir, attachment.scope, attachment.writerId, () => {
       if (setting() !== revision) return { status: "unavailable" };
       if (action === "check") return { status: reviews.invalidate(delivery, current).delivery?.status };
-      const claim = reviews.claimDelivery(delivery, current, attachment.writerId);
+      const claim = reviews.claimDelivery(delivery, current, attachment.writerId, action === "reserve");
       return claim.started ? { status: "claimed", claimId: claim.claimId } : { status: "unavailable" };
     }) ?? { status: "unavailable" };
   }

@@ -564,10 +564,8 @@ export function createCallbackRunBoundary() {
   const activeTools = new Set<string>();
   let running = false;
   return {
-    setForegroundRunning(value: boolean) {
-      running = value;
-      if (!value) activeTools.clear();
-    },
+    setForegroundRunning(value: boolean) { running = value; },
+    reset() { running = false; activeTools.clear(); },
     canSteer: () => running && activeTools.size === 0,
     toolStarted: (id: string) => { activeTools.add(id); },
     toolEnded: (id: string) => activeTools.delete(id),
@@ -843,7 +841,7 @@ export function createCallbackBatcher(
       cancelTimer();
       pending.clear();
       awaitingRun = false;
-      boundary.setForegroundRunning(false);
+      boundary.reset();
       cancelled = true;
     },
     pendingCount() {

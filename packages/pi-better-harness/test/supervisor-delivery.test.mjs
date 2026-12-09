@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { once } from "node:events";
@@ -8,6 +9,7 @@ import { test } from "node:test";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { EXTENSION_NAME as GOAL_ENTRY } from "pi-better-goal/src/types.ts";
 import { reconcileSupervisorDelivery, SUPERVISOR_DELIVERY } from "../extensions/supervisor/delivery.ts";
 import { ENTRY as REVIEW_ENTRY } from "../extensions/supervisor/evidence.ts";
 import { OUTCOME_ENTRY } from "../extensions/task-context/outcome-state.ts";
@@ -274,6 +276,7 @@ test("the real daemon queues Console confirmations and delivers after restart to
   const ownerFile = owner.manager.getSessionFile();
   const siblingFile = sibling.manager.getSessionFile();
   const recipient = { kind: "parent-session", ...owner.delivery.owner };
+  const outcomes = new Map([[recipient.sessionId, owner.delivery.outcomeId]]);
   let superseded = false;
   let handoff;
   const options = { serverDir, supervisorReviewSources: {
@@ -282,14 +285,18 @@ test("the real daemon queues Console confirmations and delivers after restart to
         handoff.started.resolve();
         await handoff.release.promise;
       }
-      return { outcomeRevision: owner.delivery.outcomeId, evidenceRevision: superseded ? "superseded" : review.evidenceRevision };
+      const outcomeRevision = outcomes.get(review.owner.sessionId);
+      return outcomeRevision && { outcomeRevision, evidenceRevision: superseded ? "superseded" : review.evidenceRevision };
     },
     event: () => undefined,
   } };
   t.after(() => handoff?.release.resolve());
   daemon = await startDaemon(options);
   writeFileSync(join(root, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: root, serverDir }));
-  writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["delivery-drift", "stall-diagnosis"] } } }));
+  const settings = enabled => writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: {
+    supervisorMode: { enabled, scenarios: ["delivery-drift", "stall-diagnosis"] },
+  } }));
+  settings(true);
   web = await startPromptWeb(root);
   const origin = new URL(web.url).origin;
   const api = async (op, fields) => {
@@ -301,8 +308,8 @@ test("the real daemon queues Console confirmations and delivers after restart to
   };
   db = openStore({ path: join(root, "operation-coordinator.sqlite") });
   const journal = db.supervisorReviews();
-  const record = n => journal.recordReview({ owner: recipient, scenario: "delivery-drift", subject: `example/repo#${n}`,
-    outcomeRevision: owner.delivery.outcomeId, reason: "Repeated queue failures", originalText: `Original steering ${n}.`,
+  const record = (n, owner = recipient) => journal.recordReview({ owner, scenario: "delivery-drift", subject: `example/repo#${n}`,
+    outcomeRevision: outcomes.get(owner.sessionId), reason: "Repeated queue failures", originalText: `Original steering ${n}.`,
     evidence: { revision: `observed-${n}`, capturedAt: Date.now(), summary: "Two failed checks.", links: [] },
     verification: "Compare the failed job." }).record;
   const reviewRequest = row => ({ id: row.id, expectedRevision: row.revision, evidenceRevision: row.evidenceRevision });
@@ -369,6 +376,22 @@ test("the real daemon queues Console confirmations and delivers after restart to
   await waitFor("a review queued during delivery to reach a diagnosis", async () => (await api("event-detail", scope)).diagnosis === "No advice", 5000);
   assert.equal((await api("event-detail", scope)).requested, false);
 
+  const paused = record("paused");
+  const goal = status => attachedOwner.manager.appendCustomEntry(GOAL_ENTRY, { version: 1, kind: "set", source: "command", at: Date.now(),
+    goal: { goalId: "goal-fixture", objective: "Restore CI", status } });
+  goal("paused");
+  const pausedCalls = attachedOwner.calls;
+  const finishPausedTool = await attachedOwner.startTool();
+  assert.equal((await api("confirm", reviewRequest(paused))).handoff, "awaiting-boundary");
+  await finishPausedTool();
+  assert.equal(attachedOwner.calls - pausedCalls, 2, "only the explicit foreground run and its tool continuation used the provider");
+  assert.equal(journal.get(paused).delivery.attempts, 0);
+  assert.ok(!messages(SessionManager.open(ownerFile)).some(entry => entry.details.deliveryId === `supervisor:${paused.id}`));
+  goal("active");
+  await attachedOwner.session.extensionRunner.emit({ type: "agent_settled" });
+  await waitFor("the original pending review after the user resumed their Goal", () => journal.get(paused).delivery.receipt);
+  assert.equal(attachedOwner.calls - pausedCalls, 2, "resuming permits only the idle append under this policy");
+
   const live = record(6);
   liveDeliveryId = `supervisor:${live.id}`;
   const finish = await attachedOwner.startTool();
@@ -389,7 +412,7 @@ test("the real daemon queues Console confirmations and delivers after restart to
     assert.equal(journal.get(live).delivery.status, "pending");
     assert.ok(!messages(SessionManager.open(ownerFile)).some(entry => entry.details.deliveryId === liveDeliveryId));
     assert.equal((await attachedOwner.session.navigateTree(owner.delivery.outcomeId)).cancelled, true);
-    writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: false } } }));
+    settings(false);
     holdPersistence.release.resolve();
     await finished;
     const delivered = await waitFor("the original receipt after opt-out", async () => {
@@ -398,10 +421,90 @@ test("the real daemon queues Console confirmations and delivers after restart to
     });
     const durable = messages(SessionManager.open(ownerFile)).filter(entry => entry.details.deliveryId === liveDeliveryId);
     assert.deepEqual(durable.map(entry => [entry.id, entry.content, entry.display]), [[delivered.receipt.entryId, liveText, true]]);
+    assert.ok(SessionManager.open(ownerFile).getBranch(durable[0].parentId).some(entry => entry.id === recipient.branchId));
     assert.equal(delivered.transcript, "verified");
     assert.equal(delivered.modelInclusion, "unknown");
     assert.deepEqual(messages(SessionManager.open(siblingFile)), []);
   } finally { holdPersistence.release.resolve(); }
+
+  settings(true);
+  const crash = await fixture(t, { workspace: root });
+  const crashFile = crash.manager.getSessionFile();
+  const crashOwner = { kind: "parent-session", ...crash.delivery.owner };
+  outcomes.set(crashOwner.sessionId, crash.delivery.outcomeId);
+  const lost = record("crash", crashOwner);
+  const lostId = `supervisor:${lost.id}`;
+  const crashScope = { workspace: crashOwner.workspace, sessionId: crashOwner.sessionId };
+  const covered = async () => (await api("events", crashScope)).coverage === "Owning Pi connected.";
+  async function launchOwner(crashPhase) {
+    const phases = new Map(["bound", "tool", crashPhase].map(phase => [phase, Promise.withResolvers()]));
+    const child = fork(new URL("./fixtures/supervisor-delivery-owner.mjs", import.meta.url), [crashFile, root, crashPhase], {
+      execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "inherit", "ipc"],
+    });
+    const exited = once(child, "exit");
+    t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await exited; });
+    const failed = Promise.withResolvers();
+    child.on("message", event => {
+      const phase = phases.get(event.phase);
+      if (phase) phase.resolve(event);
+      else failed.resolve(event);
+    });
+    const phase = async name => {
+      const event = await Promise.race([phases.get(name).promise, exited.then(result => ({ exit: result })), failed.promise]);
+      assert.equal(event.phase, name, JSON.stringify(event));
+      return event;
+    };
+    await phase("bound");
+    await waitFor("the child owns the recipient attachment", covered);
+    child.send("start");
+    await phase("tool");
+    return {
+      finishTool: () => { child.send("release"); return phase(crashPhase); },
+      async crash() {
+        assert.ok(child.kill("SIGKILL"));
+        const [exitCode, signal] = await exited;
+        assert.ok(signal === "SIGKILL" || process.platform === "win32" && exitCode !== 0);
+        await waitFor("the crashed writer is detached", async () => !await covered());
+      },
+    };
+  }
+
+  const firstWriter = await launchOwner("before-persistence");
+  const crashText = "  Inspect the crash fixture.\nKeep this exact text.\n";
+  assert.equal((await api("confirm", { ...reviewRequest(lost), editedText: crashText })).handoff, "awaiting-boundary");
+  assert.deepEqual(await firstWriter.finishTool(), { phase: "before-persistence", text: crashText, id: lostId });
+  await waitFor("the in-memory handoff is observed", async () => (await api("open", { id: lost.id })).handoff === "queued");
+  assert.ok(!messages(SessionManager.open(crashFile)).some(entry => entry.details.deliveryId === lostId));
+  await firstWriter.crash();
+  await waitFor("the crashed writer's queue observation is gone", async () => (await api("open", { id: lost.id })).handoff === "unverified");
+
+  const secondWriter = await launchOwner("before-arm");
+  const unsent = record("unsent", crashOwner);
+  const unsentId = `supervisor:${unsent.id}`;
+  const recoveredText = "  This approval survived the pre-send crash.\n";
+  await api("confirm", { ...reviewRequest(unsent), editedText: recoveredText });
+  assert.deepEqual(await secondWriter.finishTool(), { phase: "before-arm", id: unsentId });
+  assert.equal(journal.get(unsent).delivery.attempts, 1);
+  assert.deepEqual(messages(SessionManager.open(crashFile)), []);
+  await secondWriter.crash();
+
+  const replacement = await fixture(t, { reopen: SessionManager.open(crashFile), register: registerSupervisorRecipient, mode: "rpc" });
+  const receipt = await waitFor("the replacement retries the proven unsent approval", () => journal.get(unsent).delivery.receipt);
+  const unknown = await api("open", { id: lost.id });
+  assert.equal(unknown.approvedText, crashText);
+  assert.equal(unknown.branch, crashOwner.branchId);
+  assert.equal(unknown.attempts.count, 1);
+  assert.equal(unknown.handoff, "unverified");
+  assert.equal(unknown.transcript, "unverified");
+  assert.equal(unknown.modelInclusion, "unknown");
+  assert.equal(unknown.receipt, null);
+  assert.equal(replacement.calls, 0);
+  const history = SessionManager.open(crashFile);
+  const [steering] = messages(history);
+  assert.deepEqual(messages(history).map(entry => [entry.id, entry.details.deliveryId, entry.content, entry.display]),
+    [[receipt.entryId, unsentId, recoveredText, true]]);
+  assert.ok(history.getBranch(steering.parentId).some(entry => entry.id === crashOwner.branchId));
+  assert.deepEqual(messages(SessionManager.open(siblingFile)), []);
 });
 
 async function fixture(t, { seed = true, reopen, workspace, register, mode = "print" } = {}) {
