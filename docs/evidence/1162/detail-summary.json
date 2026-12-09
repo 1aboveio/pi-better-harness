@@ -1,0 +1,153 @@
+[
+  {
+    "run": "supervisor-embedded-4c",
+    "threads": 14,
+    "opened": 25,
+    "closed": 21,
+    "select": 4423,
+    "writes": 324,
+    "exec": 1370,
+    "busy": 0,
+    "ownerProbesByPid": [
+      {
+        "pid": 31267,
+        "count": 11
+      },
+      {
+        "pid": 31268,
+        "count": 11
+      },
+      {
+        "pid": 31269,
+        "count": 10
+      }
+    ]
+  },
+  {
+    "run": "supervisor-embedded-4d",
+    "threads": 15,
+    "opened": 25,
+    "closed": 18,
+    "select": 6448,
+    "writes": 384,
+    "exec": 1886,
+    "busy": 0,
+    "ownerProbesByPid": [
+      {
+        "pid": 18674,
+        "count": 6
+      },
+      {
+        "pid": 18675,
+        "count": 9
+      },
+      {
+        "pid": 18676,
+        "count": 6
+      }
+    ]
+  },
+  {
+    "run": "supervisor-reopen-4d",
+    "threads": 2,
+    "opened": 5,
+    "closed": 4,
+    "select": 157,
+    "writes": 16,
+    "exec": 121,
+    "busy": 0,
+    "ownerProbesByPid": []
+  },
+  {
+    "run": "supervisor-daemon-4a",
+    "threads": 19,
+    "opened": 25,
+    "closed": 24,
+    "select": 2352,
+    "writes": 137,
+    "exec": 659,
+    "busy": 0,
+    "ownerProbesByPid": []
+  },
+  {
+    "run": "lifecycle-embedded-4b",
+    "threads": 16,
+    "opened": 33,
+    "closed": 29,
+    "select": 3753,
+    "writes": 398,
+    "exec": 1329,
+    "busy": 0,
+    "ownerProbesByPid": [
+      {
+        "pid": 49994,
+        "count": 16
+      },
+      {
+        "pid": 49995,
+        "count": 12
+      },
+      {
+        "pid": 49996,
+        "count": 12
+      }
+    ]
+  },
+  {
+    "run": "lifecycle-daemon-1a",
+    "threads": 13,
+    "opened": 22,
+    "closed": 21,
+    "select": 2225,
+    "writes": 181,
+    "exec": 674,
+    "busy": 0,
+    "ownerProbesByPid": []
+  },
+  {
+    "run": "linux-supervisor-4a",
+    "threads": 14,
+    "opened": 27,
+    "closed": 23,
+    "select": 5170,
+    "writes": 260,
+    "exec": 1094,
+    "busy": 0,
+    "ownerProbesByPid": [
+      {
+        "pid": 31,
+        "count": 15
+      },
+      {
+        "pid": 32,
+        "count": 24
+      },
+      {
+        "pid": 34,
+        "count": 14
+      }
+    ]
+  },
+  {
+    "run": "linux-embedded-native-deps-1",
+    "threads": 2,
+    "opened": 2,
+    "closed": 1,
+    "select": 163,
+    "writes": 17,
+    "exec": 299,
+    "busy": 0,
+    "ownerProbesByPid": []
+  },
+  {
+    "run": "linux-direct-pss-1",
+    "threads": 1,
+    "opened": 0,
+    "closed": 0,
+    "select": 0,
+    "writes": 0,
+    "exec": 0,
+    "busy": 0,
+    "ownerProbesByPid": []
+  }
+]

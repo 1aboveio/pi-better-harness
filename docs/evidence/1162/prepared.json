@@ -1,0 +1,155 @@
+{
+  "commands": [
+    {
+      "stage": "source",
+      "command": "git",
+      "args": [
+        "rev-parse",
+        "HEAD"
+      ],
+      "cwd": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/units/1162/",
+      "log": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/source.log"
+    },
+    {
+      "stage": "source-diff",
+      "command": "git",
+      "args": [
+        "status",
+        "--short"
+      ],
+      "cwd": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/units/1162/",
+      "log": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/source-diff.log"
+    },
+    {
+      "stage": "sync-runtime",
+      "command": "/opt/homebrew/Cellar/node@24/24.21.0_2/bin/node",
+      "args": [
+        "scripts/sync-runtime-client.mjs"
+      ],
+      "cwd": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/units/1162/",
+      "log": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/sync-runtime.log"
+    },
+    {
+      "stage": "build-installer",
+      "command": "npm",
+      "args": [
+        "run",
+        "build:installer",
+        "-w",
+        "pi-better-server"
+      ],
+      "cwd": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/units/1162/",
+      "log": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/build-installer.log"
+    },
+    {
+      "stage": "build-doctor",
+      "command": "npm",
+      "args": [
+        "run",
+        "build:doctor",
+        "-w",
+        "pi-better-server"
+      ],
+      "cwd": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/units/1162/",
+      "log": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/build-doctor.log"
+    },
+    {
+      "stage": "build-web",
+      "command": "npm",
+      "args": [
+        "run",
+        "build:web",
+        "-w",
+        "pi-better-harness"
+      ],
+      "cwd": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/units/1162/",
+      "log": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/build-web.log"
+    },
+    {
+      "stage": "bundle-harness",
+      "command": "stageHarnessDependencies",
+      "args": [
+        {
+          "harnessRoot": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/pack-harness",
+          "ignoreScripts": true
+        }
+      ],
+      "cwd": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/units/1162/"
+    },
+    {
+      "stage": "pack-0",
+      "command": "npm",
+      "args": [
+        "pack",
+        "--json",
+        "--ignore-scripts",
+        "--pack-destination",
+        "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/tarballs",
+        "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/units/1162/packages/pi-better-server"
+      ],
+      "cwd": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/units/1162/",
+      "log": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/pack-0.log"
+    },
+    {
+      "stage": "pack-1",
+      "command": "npm",
+      "args": [
+        "pack",
+        "--json",
+        "--ignore-scripts",
+        "--pack-destination",
+        "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/tarballs",
+        "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/pack-harness"
+      ],
+      "cwd": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/units/1162/",
+      "log": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/pack-1.log"
+    },
+    {
+      "stage": "install-pi",
+      "command": "npm",
+      "args": [
+        "install",
+        "--no-audit",
+        "--no-fund",
+        "--prefer-offline",
+        "--fetch-retries=0",
+        "--fetch-timeout=25000"
+      ],
+      "cwd": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/pi",
+      "log": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/install-pi.log"
+    },
+    {
+      "stage": "install-harness",
+      "command": "npm",
+      "args": [
+        "install",
+        "--no-audit",
+        "--no-fund",
+        "--prefer-offline",
+        "--fetch-retries=0",
+        "--fetch-timeout=25000",
+        "--legacy-peer-deps",
+        "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/tarballs/pi-better-server-0.16.0.tgz",
+        "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/tarballs/pi-better-harness-0.73.0.tgz"
+      ],
+      "cwd": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/npm",
+      "log": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/prepared/install-harness.log"
+    }
+  ],
+  "packages": {
+    "pi-better-server": {
+      "version": "0.16.0",
+      "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+    },
+    "pi-better-harness": {
+      "version": "0.73.0",
+      "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+    }
+  },
+  "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+  "pi": {
+    "version": "1.7.0",
+    "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+  },
+  "ready": true
+}
