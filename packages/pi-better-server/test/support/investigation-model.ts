@@ -39,7 +39,7 @@ export default function fixture(pi: ExtensionAPI) {
       }
       if (process.env.PI_BASELINE_INVESTIGATION_MATRIX === "1") {
         const text = typeof userContent === "string" ? userContent : userContent?.find(block => block.type === "text")?.text;
-        assert.ok(text?.includes("\n\n{"), "missing scoped worker input");
+        assert.ok(typeof text === "string" && text.includes("\n\n{"), "missing scoped worker input");
         const input = JSON.parse(text.slice(text.lastIndexOf("\n\n{") + 2));
         if (mode === "burst" && !input.outstandingCheck) {
           decision.followUp.earliestAt = Number(readFileSync(join(process.cwd(), "check-due"), "utf8"));
