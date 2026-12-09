@@ -22,7 +22,7 @@ const WRITER_FENCE_BUSY_MS = 250;
 type RecipientScope = { workspace: string; sessionId: string };
 export type SupervisorWake = { type: typeof SUPERVISOR_RECIPIENT_EVENT; reviewId: string } |
   { type: "runtime_supervisor_event_ready" } |
-  { type: "runtime_supervisor_event_verify"; eventId: string; nonce: string; branch?: string } |
+  { type: "runtime_supervisor_event_verify"; eventId: string; nonce: string; branch?: string; scenario?: string } |
   { type: "runtime_supervisor_subject_observe"; nonce: string } |
   { type: "runtime_supervisor_scope_verify"; branch: string; outcome: string; nonce: string };
 type CheckEvidence = boolean | SupervisorSubjectObservation;
@@ -135,9 +135,9 @@ export class SupervisorRecipientRuntime {
     if (attachment?.events) attachment.wake({ type: "runtime_supervisor_event_ready" });
   }
 
-  verifyEvent(scope: RecipientScope, eventId: string, branch?: string) {
+  verifyEvent(scope: RecipientScope, eventId: string, branch?: string, scenario?: string) {
     if (!this.observing(scope)) return;
-    return this.check(scope, nonce => ({ type: "runtime_supervisor_event_verify", eventId, nonce, branch }))?.then(booleanEvidence);
+    return this.check(scope, nonce => ({ type: "runtime_supervisor_event_verify", eventId, nonce, branch, scenario }))?.then(booleanEvidence);
   }
 
   verifyScope(scope: RecipientScope, branch: string, outcome: string) {

@@ -111,7 +111,7 @@ export async function consoleDaemon(dir,args) {
 
 function supervisorPayload(args) {
   const {op, id:reviewId, cursor, after, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at, workspace, trigger, result, includeSubject,
-    requestId, answer, commitmentId, commitmentEntry, minutes, head, binding, evidenceUrl, subjectId, eventBranch, evidenceId} = args;
+    requestId, answer, commitmentId, commitmentEntry, minutes, head, binding, evidenceUrl, subjectId, eventBranch, evidenceId, behavior, effectEvidence, from, through} = args;
   return {op,reviewId,cursor,after,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at,workspace,trigger,result,includeSubject,
-    requestId,answer,commitmentId,commitmentEntry,minutes,head,binding,evidenceUrl,subjectId,eventBranch,evidenceId};
+    requestId,answer,commitmentId,commitmentEntry,minutes,head,binding,evidenceUrl,subjectId,eventBranch,evidenceId,behavior,effectEvidence,from,through};
 }

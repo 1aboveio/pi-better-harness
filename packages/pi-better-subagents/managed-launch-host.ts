@@ -695,7 +695,8 @@ export class ManagedSubagentHost {
                 excerpt: source.slice(0, 1024), truncated: source.length > 1024 || file?.truncated === true,
             }) }];
         });
-        return { attempt, status, timingStop: meta.timing?.stopReason, classification: meta.lifecycleClassification,
+        const elapsedMs = meta.endedAt === undefined ? undefined : Math.max(0, meta.endedAt - meta.startedAt);
+        return { attempt, status, elapsedMs, timingStop: meta.timing?.stopReason, classification: meta.lifecycleClassification,
             interrupted: interrupted || meta.supervisionInterruptedAt !== undefined,
             budgetStop, answer, ...(answer !== undefined && readSupervisionDecision(answer)), evidence, log };
     }

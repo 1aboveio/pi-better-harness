@@ -955,7 +955,9 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
         const stream = createAssistantMessageEventStream();
         const handoff = JSON.stringify(context).includes("Classify a terminal report about an unfinished Outcome.");
         if (handoff) handoffDiagnoses++;
+        const prompt = JSON.stringify(context.messages.at(-1));
         const answer = handoff ? {disposition:"unverified blocker or premature delegation"} :
+          prompt.includes("1175 scope fixture") ? { advice:"Keep the build check scoped to the owner.", evidence:["step:unrelated"], expected:"The unrelated step is removed.", steps:["unrelated"] } :
           answerAdvice ? {advice:"Inspect the build state.", evidence:["observation"], expected:"See a new stage.", steps:[]} : {advice:null};
         const fixtureTurn = steeringFixture && steeringFixture.manager === sessionManager &&
           JSON.stringify(context.messages.at(-1)).includes("Run the foreground fixture tool.");
@@ -1175,11 +1177,12 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const scope = {workspace:root, sessionId:manager.getSessionId()};
   let observed;
   for (let i = 0; i < 30; i++) {
-    observed = await api("events", scope);
+    observed = await api("events", {...scope, trigger:"healthy-wait"});
     if (observed.events.length) break;
     await delay(100);
   }
   assert.equal(observed.events[0]?.gate.result, "skip", JSON.stringify(observed));
+  const waitAt = observed.events[0].at;
   const steering = session => session.getEntries().filter(entry => entry.customType === "pi-better-harness:supervisor-delivery");
   await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
   await browser("wait", "--text", "Rule Skip").catch(async error => {
@@ -1785,9 +1788,13 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const ids = Array.from({length:17}, (_, index) => `reconnect-${index}`);
   const history = openStore({path:join(ownerDir, "operation-coordinator.sqlite")});
   try {
-    for (const [ownerScope, eventIds] of [[scope, ids], [foreignScope, ["peer-queued"]]]) {
+    for (const [ownerScope, eventIds, at] of [
+      [scope, ids, 1],
+      [foreignScope, ["peer-queued"], waitAt],
+      [{...scope, workspace:join(root, "other-workspace")}, ["other-workspace-wait"], waitAt],
+    ]) {
       for (const id of eventIds) history.supervisorEvents().record(ownerScope, {
-        id, trigger:"healthy-wait", at:1, branch:"older-branch", outcome:"older-outcome", outcomeRevision:"older-revision",
+        id, trigger:"healthy-wait", at, branch:"older-branch", outcome:"older-outcome", outcomeRevision:"older-revision",
         settingsRevision:"older-setting", evidenceRevision:id, evidence:"An earlier wait", timing:"Registered wait",
         gate:{source:"Rule", result:"skip", reason:"Registered wait"},
       });
@@ -1957,6 +1964,100 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.equal((await api("event-detail", {...handoffScope, eventId:row.id})).delivery.receipt.entryId, delivered.entryId);
   assert.deepEqual([handoffClassifications, handoffDiagnoses], calls);
 
+  const settingsRequest = async (op, fields) => {
+    const origin = new URL(web.url).origin;
+    const response = await fetch(new URL("/api", origin), {method:"POST", headers:{origin, authorization:`Bearer ${web.token}`, "content-type":"application/json"},
+      body:JSON.stringify({action:"supervisor_settings", op, ...fields})});
+    assert.ok(response.ok, (await response.text()));
+  };
+  await t.test("owner scenarios share approval, scoped history, and effect accounting", async () => {
+    const planOwner = SessionManager.create(root), recoveryOwner = SessionManager.create(root);
+    for (const [fixture, objective] of [[planOwner, "1175 scope fixture"], [recoveryOwner, "Restore the fixture watcher"]]) {
+      persist(fixture);
+      fixture.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective, status:"active"}});
+    }
+    const setPlan = text => planOwner.appendCustomEntry("pi-better-plan", {kind:"set", plan:{planId:"1175", steps:[{id:"unrelated", step:text, status:"pending"}]}});
+    setPlan("Open an unrelated issue");
+    const ownerScope = fixture => ({workspace:root, sessionId:fixture.getSessionId()});
+    const plan = ownerScope(planOwner), recoveryScope = ownerScope(recoveryOwner);
+    await settingsRequest("scope", {scope:"selected", sessionIds:[scope.sessionId, plan.sessionId, recoveryScope.sessionId]});
+    const scopePi = await headless(ownerDir, planOwner), recoveryPi = await headless(ownerDir, recoveryOwner);
+    for (const selection of [plan, recoveryScope]) await waitFor("scenario owner attached", async () => (await api("events", selection)).coverage === "Owning Pi connected.");
+    const rows = (selection, trigger) => api("events", {...selection, trigger}).then(value => value.events);
+    const reviewed = (selection, trigger, except) => waitFor(`${trigger} has a review`, async () =>
+      (await rows(selection, trigger)).find(event => event.reviewId && event.id !== except));
+
+    await scopePi.lifecycle("agent_end");
+    const stale = await reviewed(plan, "scope-review");
+    setPlan("Change an unrelated check");
+    assert.equal((await api("confirm", request(await api("open", {id:stale.reviewId})))).decision, "stale");
+    await scopePi.lifecycle("agent_end");
+    const fresh = await reviewed(plan, "scope-review", stale.id);
+    await scopePi.lifecycle("agent_end");
+    assert.equal((await rows(plan, "scope-review")).length, 2);
+    assert.deepEqual(steering(planOwner), []);
+    const approvedText = "Keep the build check in the current scope.";
+    await api("confirm", {...request(await api("open", {id:fresh.reviewId})), editedText:approvedText});
+    const scopeReceipt = await waitFor("scope receipt", async () => (await api("open", {id:fresh.reviewId})).receipt);
+    assert.deepEqual(steering(planOwner).map(entry => [entry.id, entry.content]), [[scopeReceipt.entryId, approvedText]]);
+    assert.deepEqual(steering(recoveryOwner), []);
+    const scoped = (selection, event) => ({...selection, eventId:event.id, subjectId:event.subjectId, eventBranch:event.branch});
+    const planEvent = scoped(plan, fresh);
+    assert.equal((await api("event-detail", planEvent)).effect.behavior, "unknown");
+    await open(web, `/supervisor/events?${new URLSearchParams(planEvent)}`);
+    await browser("wait", "--text", "Observed behavior");
+    await browser("select", 'select[name="behavior"]', "observed");
+    await browser("find", "label", "Observation evidence", "fill", "The owner checked the original build.");
+    await click("Save observation");
+    await browser("wait", "--text", "Observation saved.");
+    const feedback = await api("event-detail", planEvent);
+    assert.deepEqual([feedback.effect.behavior, feedback.effect.verification, feedback.effect.attribution], ["observed", "unverified", "unknown"]);
+    const metrics = await api("pilot-metrics", {...plan, from:0, through:Date.now()});
+    assert.deepEqual(metrics.editedSuggestions, {count:1, confirmations:1});
+    assert.deepEqual(metrics.falseInterruptions, {count:0, ratedDeliveries:0, unratedDeliveries:1});
+    assert.deepEqual(metrics.evidencedRecoveries, {count:0, deliveries:1, otherProgress:"unverified"});
+    await click("Pilot metrics");
+    await browser("wait", "--text", "False interruptions / timing-rated deliveries");
+    await api("rate", {id:fresh.reviewId, timing:"unnecessary"});
+    const rated = await api("pilot-metrics", {...plan, from:0, through:Date.now()});
+    assert.deepEqual(rated.falseInterruptions, {count:1, ratedDeliveries:1, unratedDeliveries:0});
+    if (captures) await browser("screenshot", join(captures, "1175-pilot-metrics.png"), "--full");
+
+    const follow = input => recoveryPi.tool("supervisor_followup", input).then(result => result.content[0].text);
+    const id = (await follow({action:"accept", recovery:"Restart the watcher", verification:"Read the build stage"})).split(" ")[0];
+    const attempt = (toolCallId, isError, observation, action = "attempt") => {
+      toolMessage(recoveryOwner, "read", toolCallId, observation, isError);
+      return follow({id, action, toolCallId, observation});
+    };
+    await attempt("first-failure", true, "Watcher refused the connection");
+    const recommendation = await reviewed(recoveryScope, "commitment-followup");
+    const recovery = await api("event-recovery", scoped(recoveryScope, recommendation));
+    assert.ok(recovery.commitments.some(item => item.history.some(update => update.status === "failed" && update.evidence === "first-failure")));
+    await api("confirm", request(await api("open", {id:recommendation.reviewId})));
+    await waitFor("recovery review receipt", async () => (await api("open", {id:recommendation.reviewId})).receipt);
+    await attempt("second-failure", true, "The watcher closed its connection");
+    await waitFor("the repeated recommendation was suppressed", async () =>
+      (await rows(recoveryScope, "commitment-followup")).some(event => event.repeatedAdvice && !event.reviewId));
+    assert.equal((await rows(recoveryScope, "commitment-followup")).filter(event => event.reviewId).length, 1);
+    assert.equal(steering(recoveryOwner).length, 1);
+    assert.match(await attempt("attempt-recovery", false, "Watcher connected"), /attempted/);
+    assert.match(await attempt("verify-recovery", false, "Build stage received", "verify"), /verified/);
+    const measured = await api("pilot-metrics", {...recoveryScope, from:0, through:Date.now()});
+    assert.deepEqual(measured.repeatedSuggestionsAfterFailure, {count:1, recoveryDiagnoses:2});
+    const absent = await api("events", {...plan, sessionId:"coverage-unavailable", includeSubject:true});
+    assert.equal(absent.subjectObservation.coverage, "unknown");
+    assert.deepEqual(absent.events, []);
+    const verified = await api("event-detail", scoped(handoffScope, row));
+    assert.deepEqual([verified.effect.behavior, verified.effect.verification, verified.effect.attribution], ["observed", "verified", "unknown"]);
+    const handoffMetrics = await api("pilot-metrics", {...handoffScope, from:row.at, through:row.at});
+    assert.deepEqual(handoffMetrics.evidencedRecoveries, {count:1, deliveries:1, otherProgress:"unverified"});
+    const waitMetrics = await api("pilot-metrics", {...scope, from:waitAt, through:waitAt});
+    assert.deepEqual(waitMetrics.missedReports, {count:1, observations:1, unobservedProblems:null});
+    t.diagnostic(JSON.stringify({case:"1175 scenario replay", stale:stale.id, scopeReceipt:scopeReceipt.entryId, recovery:recommendation.id,
+      verifiedHandoff:verified.effect.evidence.entryId, planMetrics:metrics, recoveryMetrics:measured,
+      healthyWaitMetrics:{scope, from:waitAt, through:waitAt, missedReports:waitMetrics.missedReports}, unknownCoverage:absent.subjectObservation.coverage}));
+  });
+
   if (process.env.PI_SUPERVISOR_HANDOFF_PILOT === "1") {
     await changeTriggers({...ruleSettings, mode:"Decision", classifier:"fixture-classifier/handoff-gate", conditions:[]});
     const pilotManager = SessionManager.create(root);
@@ -1978,12 +2079,6 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
         message.content.some(block => block.type === "text" && block.text.includes("three records"))));
       return [{type:"text", text:"The local inventory states that it contains three records."}];
     });
-    const settingsRequest = async (op, fields) => {
-      const origin = new URL(web.url).origin;
-      const response = await fetch(new URL("/api", origin), {method:"POST", headers:{origin, authorization:`Bearer ${web.token}`, "content-type":"application/json"},
-        body:JSON.stringify({action:"supervisor_settings", op, ...fields})});
-      assert.ok(response.ok, (await response.text()));
-    };
     const pilotScope = {...handoffScope, sessionId:pilotManager.getSessionId()};
     await settingsRequest("scope", {scope:"selected", sessionIds:[pilotScope.sessionId, scope.sessionId]});
     await pilot.boundary();

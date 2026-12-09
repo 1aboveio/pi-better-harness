@@ -51,7 +51,7 @@ function trackTreeOperations() {
 }
 
 export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: RuntimeOwner, events?: {
-  verify(ctx: ExtensionContext, id: string, branch?: string): boolean;
+  verify(ctx: ExtensionContext, id: string, branch?: string, scenario?: string): boolean;
   settingsChanged?(ctx: ExtensionContext): void;
   requested?(ctx: ExtensionContext, events: SupervisorEvent[]): Promise<void>;
 }, embedded?: EmbeddedHost) {
@@ -93,7 +93,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     const sessionId = ctx?.sessionManager.getSessionId();
     if (embedded) return !!sessionId && !!events && !!scenarioRevision("stall-diagnosis", sessionId);
     return !!sessionId && !!(scenarioRevision(scenario, sessionId) || scenarioRevision("commitment-followup", sessionId) ||
-      events && (scenarioRevision("stall-diagnosis", sessionId) || scenarioRevision(handoffScenario, sessionId)));
+      events && (scenarioRevision("stall-diagnosis", sessionId) || scenarioRevision("scope-review", sessionId) || scenarioRevision(handoffScenario, sessionId)));
   };
 
   async function eventRequest(action: string, fields: Record<string, unknown>) {
@@ -237,7 +237,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         grant = prepareCatalogHostGrant(agentDir, instanceId, active, {}, true);
         await attached.call({ type: "runtime_bind_catalog_host", authority: grant.authority });
         attached.onEvent(({ event }) => {
-          const wake = event as { type?: string; reviewId?: string; eventId?: string; nonce?: string; branch?: string; outcome?: string } | undefined;
+          const wake = event as { type?: string; reviewId?: string; eventId?: string; nonce?: string; branch?: string; outcome?: string; scenario?: string } | undefined;
           if (wake?.type === "runtime_supervisor_event_ready") { eventWake = true; schedule(); return; }
           if (wake?.type === "runtime_supervisor_subject_observe" && wake.nonce && ctx === active && events) {
             const snapshot = subjectObservation(active, agentDir);
@@ -246,7 +246,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
           }
           if (wake?.type === "runtime_supervisor_event_verify" && wake.eventId && wake.nonce && events && ctx === active) {
             let fresh = false;
-            try { fresh = events.verify(active, wake.eventId, wake.branch); } catch { /* The original scope is unavailable. */ }
+            try { fresh = events.verify(active, wake.eventId, wake.branch, wake.scenario); } catch { /* The original scope is unavailable. */ }
             void attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "verify-event", nonce: wake.nonce, fresh }).catch(() => {});
             return;
           }
@@ -376,7 +376,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       const revision = scenarioRevision(scenario, owner.sessionId);
       const generation = boundaryGeneration;
       const binding = { reviewId, deliveryId };
-      const eventFresh = () => scopeOnly || !isEventScenario(scenario) || !!eventId && events?.verify(active, eventId, branch) === true;
+      const eventFresh = () => scopeOnly || !isEventScenario(scenario) || !!eventId && events?.verify(active, eventId, branch, scenario) === true;
       const eligible = () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario, owner.sessionId) === revision &&
         eventFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId, outcomeRevision);
       let claimId: string | undefined;

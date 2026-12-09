@@ -11,7 +11,7 @@ type Status = "accepted" | "attempted" | "failed" | "verified";
 type Commitment = { id: string; outcome: string; action: string; verification: string; status: Status;
   evidence?: string; observed?: string; reminder?: number; recheckAt?: number };
 type Branch = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
-export type FailureReview = { commitment: string; retry: boolean; stillFailed: (branch: Branch) => boolean };
+export type FailureReview = { commitment: string; action: string; evidence?: string; retry: boolean; stillFailed: (branch: Branch) => boolean };
 function records(ctx: ExtensionContext, branch: Branch, scope = scopeEvidence(ctx, branch)) {
   const items = new Map<string, Commitment>();
   if (!scope) return items;
@@ -21,6 +21,11 @@ function records(ctx: ExtensionContext, branch: Branch, scope = scopeEvidence(ct
     if (item && (item.outcome === scope.revision || item.outcome === scope.outcomeId) && typeof item.id === "string") items.set(item.id, item);
   }
   return items;
+}
+
+export function commitmentStillFailed(ctx: ExtensionContext, branch: Branch, scope: ReturnType<typeof scopeEvidence>, id: string, evidence: string) {
+  const item = records(ctx, branch, scope).get(id);
+  return item?.status === "failed" && item.evidence === evidence;
 }
 const nextStep: Record<Status, string> = {
   accepted: "Record the recovery attempt and its observed result.",
@@ -42,7 +47,7 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
   function reviewFailure(ctx: ExtensionContext, c: Commitment, retry: boolean) {
     const owner = generation;
     onFailure(ctx, JSON.stringify({ commitment: c.id, failedRecovery: c.action, expected: c.verification, observed: c.observed }), {
-      commitment: c.id, retry,
+      commitment: c.id, action: c.action, evidence: c.evidence, retry,
       stillFailed(branch) {
         if (generation !== owner) return false;
         const item = records(ctx, branch).get(c.id);
