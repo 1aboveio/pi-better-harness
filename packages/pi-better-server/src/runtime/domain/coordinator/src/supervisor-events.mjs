@@ -83,6 +83,56 @@ export class SupervisorEvents {
         if (row && row.branch === scope.branch && row.subjectId === scope.subjectId)
             return row;
     }
+    pilotMetrics(scope, from, through) {
+        this.alive();
+        const totals = getRow(this.ctx, `WITH sample AS (
+            SELECT e.trigger_type, e.diagnosis, e.missed_id, e.review_id, r.original_text, r.timing_rating,
+                d.approved_text, d.entry_id AS receipt_entry_id,
+                json_extract(e.observation_json, '$.repeatedAdvice') AS repeated,
+                json_extract(e.observation_json, '$.progress.entryId') AS progress,
+                json_extract(e.observation_json, '$.effectFeedback.behavior') AS behavior,
+                json_extract(e.observation_json, '$.investigation.runId') AS run_id,
+                json_extract(e.observation_json, '$.investigation.elapsedMs') AS elapsed_ms,
+                json_extract(e.observation_json, '$.analysisMs') AS analysis_ms
+            FROM supervisor_events e LEFT JOIN supervisor_reviews r ON r.id = e.review_id
+            LEFT JOIN supervisor_review_deliveries d ON d.review_seq = r.seq
+            WHERE e.workspace = ? AND e.session_id = ? AND json_extract(e.observation_json, '$.at') BETWEEN ? AND ?
+        ) SELECT count(*) AS observations, count(review_id) AS reviews, count(receipt_entry_id) AS deliveries,
+            count(timing_rating) FILTER (WHERE receipt_entry_id IS NOT NULL) AS timing_rated,
+            count(*) FILTER (WHERE receipt_entry_id IS NOT NULL AND timing_rating = 'unnecessary') AS unnecessary,
+            count(approved_text) AS confirmations, count(*) FILTER (WHERE approved_text <> original_text) AS edited,
+            count(*) FILTER (WHERE trigger_type = 'commitment-followup' AND diagnosis IS NOT NULL) AS failure_diagnoses,
+            count(*) FILTER (WHERE trigger_type = 'commitment-followup' AND repeated = 1) AS repeated_after_failure,
+            count(missed_id) AS missed, count(progress) AS verified,
+            count(*) FILTER (WHERE receipt_entry_id IS NOT NULL AND (behavior IN ('observed','unchanged') OR progress IS NOT NULL)) AS observed_outcomes,
+            count(*) FILTER (WHERE receipt_entry_id IS NOT NULL AND (behavior = 'observed' OR progress IS NOT NULL)) AS observed_change,
+            count(run_id) AS managed_attempts, count(elapsed_ms) AS timed_managed_attempts, coalesce(sum(elapsed_ms), 0) AS managed_ms,
+            count(analysis_ms) AS timed_owner_analyses, coalesce(sum(analysis_ms), 0) AS owner_analysis_ms
+            FROM sample`, scope.workspace, scope.sessionId, from, through);
+        return {
+            scope, from, through, observations: totals.observations, reviews: totals.reviews, deliveries: totals.deliveries,
+            falseInterruptions: { count: totals.unnecessary, ratedDeliveries: totals.timing_rated, unratedDeliveries: totals.deliveries - totals.timing_rated },
+            editedSuggestions: { count: totals.edited, confirmations: totals.confirmations },
+            repeatedSuggestionsAfterFailure: { count: totals.repeated_after_failure, recoveryDiagnoses: totals.failure_diagnoses },
+            missedReports: { count: totals.missed, observations: totals.observations, unobservedProblems: null },
+            evidencedRecoveries: { count: totals.verified, deliveries: totals.deliveries, otherProgress: "unverified" },
+            behavior: { changes: totals.observed_change, observedOutcomes: totals.observed_outcomes, unknown: totals.deliveries - totals.observed_outcomes },
+            investigationCost: { managedAttempts: totals.managed_attempts, timedManagedAttempts: totals.timed_managed_attempts,
+                managedElapsedMs: totals.managed_ms, timedOwnerAnalyses: totals.timed_owner_analyses, ownerAnalysisElapsedMs: totals.owner_analysis_ms },
+            foregroundImpact: { deliveredMessages: totals.deliveries, addedForegroundLatencyMs: null },
+        };
+    }
+    recordEffectFeedback(row, feedback) {
+        this.alive();
+        return this.ctx.transaction(() => {
+            const current = this.get(row, row.id);
+            const review = current?.reviewId && new SupervisorReviews(this.ctx, this.alive).getById(current.reviewId);
+            if (!current || !review || !review.delivery?.receipt)
+                return;
+            run(this.ctx, `UPDATE supervisor_events SET observation_json = json_set(observation_json, '$.effectFeedback', json(?)) WHERE seq = ?`, JSON.stringify(feedback), current.sequence);
+            return this.get(row, row.id);
+        });
+    }
     request(row) {
         this.alive();
         run(this.ctx, `UPDATE supervisor_events SET requested = 1 WHERE seq = ? AND requested = 0 AND review_id IS NULL`, row.sequence);
@@ -163,7 +213,7 @@ export class SupervisorEvents {
         return getRows(this.ctx, `SELECT * FROM supervisor_events WHERE workspace = ? AND session_id = ? AND requested = 1 AND seq > ?
             ORDER BY seq LIMIT 16`, scope.workspace, scope.sessionId, after).map(event);
     }
-    diagnose(row, diagnosis, draft, investigation) {
+    diagnose(row, diagnosis, draft, investigation, repeated = false) {
         this.alive();
         return this.ctx.transaction(() => {
             const current = this.get(row, row.id);
@@ -176,7 +226,7 @@ export class SupervisorEvents {
                 return current;
             const review = draft && new SupervisorReviews(this.ctx, this.alive).recordReview({ ...this.source(row), ...draft }).record;
             run(this.ctx, `UPDATE supervisor_events SET diagnosis = ?, requested = 0, review_id = ?,
-                observation_json = CASE WHEN ? IS NULL THEN observation_json ELSE json_set(observation_json, '$.investigation', json(?)) END WHERE seq = ?`, diagnosis, review ? review.id : null, investigation ? investigation.status : null, investigation ? JSON.stringify(investigation) : null, row.sequence);
+                observation_json = json_patch(observation_json, json(?)) WHERE seq = ?`, diagnosis, review ? review.id : null, JSON.stringify({ investigation, ...(repeated && { repeatedAdvice: true }) }), current.sequence);
             return this.get(row, row.id);
         });
     }
@@ -222,7 +272,9 @@ export class SupervisorEvents {
     }
     source(row) {
         const owner = { kind: "parent-session", workspace: row.workspace, sessionId: row.sessionId, branchId: row.branch };
-        return { owner, scenario: row.trigger === "blocker-handoff" ? "unverified-handoff" : "stall-diagnosis", subject: row.id, outcomeRevision: row.outcome,
+        const scenario = row.trigger === "blocker-handoff" ? "unverified-handoff" :
+            row.trigger === "scope-review" || row.trigger === "commitment-followup" ? row.trigger : "stall-diagnosis";
+        return { owner, scenario, subject: row.id, outcomeRevision: row.outcome,
             evidence: { revision: row.evidenceRevision, capturedAt: row.at, summary: row.evidence, links: [] },
             reason: row.trigger === "repeated-read" ? "Repeated-read stall" : `${row.trigger.charAt(0).toUpperCase()}${row.trigger.slice(1).replaceAll("-", " ")}` };
     }
