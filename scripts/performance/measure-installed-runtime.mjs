@@ -15,15 +15,19 @@ const scenario = process.env.PI_BASELINE_SCENARIO ?? "idle";
 const nodeArchive = process.env.PI_BASELINE_DAEMON_NODE_ARCHIVE;
 const daemonManifest = process.env.PI_BASELINE_DAEMON_RUNTIME_MANIFEST;
 const reopenFrom = process.env.PI_BASELINE_REOPEN_REPORT;
+const supervisorPeerCount = process.env.PI_BASELINE_SUPERVISOR_PEERS;
+const dropSupervisorHint = process.env.PI_BASELINE_SUPERVISOR_DROP_HINT === "1";
 const shutdownBatch = Number(process.env.PI_BASELINE_SHUTDOWN_BATCH ?? count);
 const expected = { embedded: "embedded", daemon: "managed", direct: "direct" }[mode];
-assert.ok(input && output && expected && [1, 4, 16, 17, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
-  "Usage: node measure-installed-runtime.mjs PREPARED NEW_OUTPUT embedded|daemon|direct [1|4|16|17|32] [WINDOW_MS] [NEW_TRANSPORT_DIR]");
+assert.ok(input && output && expected && [1, 3, 4, 16, 17, 18, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
+  "Usage: node measure-installed-runtime.mjs PREPARED NEW_OUTPUT embedded|daemon|direct [1|3|4|16|17|18|32] [WINDOW_MS] [NEW_TRANSPORT_DIR]");
 assert.ok(process.env.npm_config_cache && isAbsolute(process.env.npm_config_cache), "Set npm_config_cache to an absolute fixture cache path");
 assert.ok(["idle", "mixed", "historical", "supervisor", "lifecycle"].includes(scenario),
   "PI_BASELINE_SCENARIO must be idle, mixed, historical, supervisor, or lifecycle");
 assert.ok(scenario !== "historical" || count === 17 && mode !== "direct", "The shared historical fixture requires 17 Embedded or Daemon foregrounds");
-assert.ok(scenario !== "supervisor" || count >= 4 && mode !== "direct", "Supervisor requires at least four Embedded or Daemon foregrounds");
+assert.ok(scenario !== "supervisor" || (supervisorPeerCount || count >= 4) && mode !== "direct", "Supervisor requires Embedded or Daemon foregrounds");
+assert.ok(!supervisorPeerCount || scenario === "supervisor" && ["1", "16"].includes(supervisorPeerCount) && count === Number(supervisorPeerCount) + 2,
+  "The scoped Supervisor fixture needs one Background owner, one target, and 1 or 16 selected peers");
 assert.ok(scenario !== "lifecycle" || mode !== "direct", "The lifecycle fixture checks shared cancellation revisions and callback receipts in Embedded or Daemon");
 assert.ok(!reopenFrom || scenario === "supervisor" && mode === "embedded" && isAbsolute(reopenFrom),
   "Reopen requires an absolute report path from a stopped Embedded Supervisor fixture");
@@ -56,6 +60,7 @@ const env = { PATH: `${join(prepared, "pi", "node_modules", ".bin")}${delimiter}
   TMPDIR: temp, TMP: temp, TEMP: temp, NODE_OPTIONS: `--import=${probe}`, PI_BASELINE_SAMPLES: samples, PI_CODING_AGENT_DIR: agent,
   PI_SERVER_DIR: transport, PI_SERVER_AGENT: "pi", PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
   ...(["supervisor", "lifecycle"].includes(scenario) && { PI_BASELINE_DETAIL: "1" }),
+  ...(dropSupervisorHint && { PI_BASELINE_SUPERVISOR_DROP_HINT: "1" }),
   npm_config_cache: process.env.npm_config_cache, npm_config_registry: "https://registry.npmjs.org", npm_config_ignore_scripts: "true" };
 const hosts = [];
 const gate = join(root, "finish-background-fixture");
@@ -217,25 +222,27 @@ async function supervisorSettings() {
       manager.appendCustomEntry("pi-better-harness:supervisor-stall-evidence", { id: observation.id, branch: outcome,
         outcomeRevision: observation.outcomeRevision, settingsRevision: observation.settingsRevision });
     }
-    sessions.push({ id: manager.getSessionId(), path: manager.getSessionFile(), selected: index === 1 || index === 2, observation });
+    sessions.push({ id: manager.getSessionId(), path: manager.getSessionFile(), selected: supervisorPeerCount ? index > 0 : index === 1 || index === 2, observation });
   }
-  report.supervisor = { sessions };
+  report.supervisor = { sessions, ...(supervisorPeerCount && { selectedPeers: Number(supervisorPeerCount), dropSupervisorHint }) };
   return { supervisorMode: { enabled: true, scope: "selected", sessionIds: sessions.filter(session => session.selected).map(({ id }) => id),
     scenarios: ["stall-diagnosis"], revision: "baseline-selected-v1", gate: { mode: "Rule", classifier: "", cooldownSeconds: 45, conditions: ["repeated-read"] } } };
 }
 
 function supervisorCounters() {
-  const result = { fullReviewList: {}, targetedReviewRead: {}, sharedDirectoryEvents: {}, walCallbacks: 0, executionOwnerProbes: 0 };
+  const result = { fullReviewList: {}, targetedReviewRead: {}, recipientRevisionRead: {}, sharedDirectoryEvents: {},
+    walCallbacks: 0, recipientHintCallbacks: 0, executionOwnerProbes: 0 };
   for (const name of readdirSync(samples)) {
     const text = readFileSync(join(samples, name), "utf8");
     const row = text.trimEnd().split("\n").at(-1);
     let detail;
     try { detail = JSON.parse(row).detail; } catch { continue; }
     if (!detail) continue;
-    for (const key of ["fullReviewList", "targetedReviewRead", "sharedDirectoryEvents"]) {
+    for (const key of ["fullReviewList", "targetedReviewRead", "recipientRevisionRead", "sharedDirectoryEvents"]) {
       for (const [id, count] of Object.entries(detail[key])) result[key][id] = (result[key][id] ?? 0) + count;
     }
     result.walCallbacks += detail.walCallbacks;
+    result.recipientHintCallbacks += detail.recipientHintCallbacks;
     result.executionOwnerProbes += detail.executionOwnerProbes;
   }
   return result;
@@ -255,7 +262,12 @@ async function selectedSupervisorWorkload(npm) {
   report.supervisor.modelTurns = hosts.map((host, index) => host.agentStarts() - turns[index]);
   assert.deepEqual(report.supervisor.modelTurns.slice(1), Array(count - 1).fill(0), "Background writes caused an unrelated model turn");
   save();
+  if (supervisorPeerCount) {
+    assert.deepEqual(report.supervisor.after.fullReviewList, report.supervisor.before.fullReviewList, "Unrelated Background writes caused a full review read");
+    assert.equal(report.supervisor.after.recipientHintCallbacks, report.supervisor.before.recipientHintCallbacks, "Unrelated Background writes caused a recipient hint");
+  }
   const target = selected[0], observation = target.observation;
+  const reviewTurns = hosts.map(host => host.agentStarts());
   const { store } = await openFixtureStore(npm);
   try {
     const journal = store.supervisorEvents(), reviews = store.supervisorReviews();
@@ -282,7 +294,18 @@ async function selectedSupervisorWorkload(npm) {
     }
     report.supervisor.liveReceipt.observed = Boolean(result);
     report.supervisor.liveReceipt.delivery = readDelivery();
+    if (supervisorPeerCount) await delay(350);
     report.supervisor.liveReceipt.counters = supervisorCounters();
+    if (supervisorPeerCount && result) {
+      save();
+      const before = report.supervisor.after;
+      const after = report.supervisor.liveReceipt.counters;
+      for (const session of sessions) {
+        assert.equal((after.fullReviewList[session.id] ?? 0) - (before.fullReviewList[session.id] ?? 0), Number(session === target), session.id);
+        if (session !== target) assert.equal(after.targetedReviewRead[session.id], before.targetedReviewRead[session.id], session.id);
+      }
+      assert.deepEqual(hosts.map(host => host.agentStarts()), reviewTurns, "Review synchronization started a model turn");
+    }
     if (!result) {
       save();
       const index = sessions.indexOf(target);

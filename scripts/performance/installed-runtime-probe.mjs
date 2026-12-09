@@ -7,7 +7,8 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import { isMainThread, threadId } from "node:worker_threads";
 
 const counters = { opened: 0, closed: 0, statements: {}, exec: 0, busy: 0 };
-const detail = process.env.PI_BASELINE_DETAIL === "1" ? { fullReviewList: {}, targetedReviewRead: {}, sharedDirectoryEvents: {}, walCallbacks: 0, executionOwnerProbes: 0 } : undefined;
+const detail = process.env.PI_BASELINE_DETAIL === "1" ? { fullReviewList: {}, targetedReviewRead: {}, recipientRevisionRead: {},
+  sharedDirectoryEvents: {}, walCallbacks: 0, recipientHintCallbacks: 0, executionOwnerProbes: 0 } : undefined;
 function measure(operation) {
   try { return operation(); }
   catch (error) {
@@ -44,6 +45,10 @@ sqlite.DatabaseSync = class extends DatabaseSync {
           const scope = sql.includes("r.seq > ?") ? detail.fullReviewList : detail.targetedReviewRead;
           scope[args[1]] = (scope[args[1]] ?? 0) + 1;
         }
+        if (detail && method === "get" && sql.includes("WHERE key = 'supervisor-recipient:'") && typeof args[1] === "string") {
+          const counts = detail.recipientRevisionRead;
+          counts[args[1]] = (counts[args[1]] ?? 0) + 1;
+        }
         return measure(() => original(...args));
       };
     }
@@ -56,6 +61,10 @@ if (detail) {
     const listener = args.at(-1);
     if (typeof listener === "function" && String(path).includes(process.env.PI_CODING_AGENT_DIR)) {
       args[args.length - 1] = function (event, filename) {
+        if (String(path).endsWith(".wake")) {
+          detail.recipientHintCallbacks++;
+          if (process.env.PI_BASELINE_SUPERVISOR_DROP_HINT === "1") return;
+        }
         if (String(filename).endsWith(".sqlite-wal")) detail.walCallbacks++;
         if (String(path).endsWith("/embedded-shared-background-v1")) {
           const key = `${event}:${filename}`;
