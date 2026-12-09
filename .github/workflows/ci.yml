@@ -557,6 +557,18 @@ jobs:
           PI_CODING_AGENT_DIR: ${{ runner.temp }}/pi-sdk-compat-agent
         run: npm test -w pi-better-background-tasks -w navigator -w ssh-core -w pi-better-ssh
 
+      - name: Set up Pi's minimum Node version
+        if: matrix.pi-version == '1.0.0'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+
+      - name: Verify Pi and Harness installation on the minimum Node version
+        if: matrix.pi-version == '1.0.0'
+        run: |
+          node_modules/.bin/pi --version
+          node --test packages/pi-better-harness/test/cli.test.mjs packages/pi-better-harness/test/install-settings.test.mjs
+
   workspace-ci:
     name: workspace-ci (${{ matrix.lane }})
     needs: changes

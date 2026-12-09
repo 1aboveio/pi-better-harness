@@ -70,7 +70,7 @@
     "typescript": "^6.0.0"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.19.0"
   },
   "optionalDependencies": {
     "@koromix/koffi-win32-x64": "3.4.0",

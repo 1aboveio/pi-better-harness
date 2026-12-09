@@ -9,6 +9,8 @@
 - **Verify the execution path.** Before running a confined operation, establish the provider or adapter identity and that the backend can enforce the requested protection. Refuse the operation if either check fails. A retry, continuation or workspace change cannot grant broader access.
 - **Report the actual decision.** Distinguish an unavailable implementation, a confirmed policy denial and an ordinary execution failure. Identify the affected tool, scope and rule when known. The caller can retrieve the diagnostic under the applicable read permissions.
 
+For a runtime-initiated [Supervisor investigation](0037-investigative-supervisor.md), the host also enforces a purpose-specific, read-only ceiling. This admission and per-resource check applies with the Subagent Sandbox On or Off. Catalog selections can narrow the scoped tool set. If a provider cannot enforce a permitted read's scope, the host refuses that capability.
+
 ## Decision
 
 **Tool loading answers “What can this task call, and which implementation supplies it?” Permission answers “May that implementation perform this operation on this resource?”** The sandbox switch controls enforcement for its own scope. Turning it Off restores ordinary tool behavior. Turning it On selects the confined execution path and enforces the active profile. **Loading a tool for a task permits that task to call it. The user selects it once.** Each operation must still satisfy the active resource rules. A permission grant alone cannot supply a missing implementation.
