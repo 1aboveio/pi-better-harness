@@ -184,7 +184,10 @@ test("shared Server previews and applies only verified, unreferenced Background 
       operationId: "late", terminalRevision: 1, kind: "artifact" as const };
     const removedDirectoryRefs = [eligible.path, eligible.path + "/.", join(tasksAlias, eligible.taskId)];
     if (equivalentCase) removedDirectoryRefs.push(dirname(caseAlias));
-    for (const ref of [...removedDirectoryRefs, sidecar(eligible.taskId)]) {
+    const unresolvedRef = `${tasks}/absent-neighbor/../${eligible.taskId}`;
+    const unresolvedRefs = process.platform === "win32" ? [] : [unresolvedRef];
+    if (unresolvedRefs.length) assert.throws(() => realpathSync.native(unresolvedRef), { code: "ENOENT" });
+    for (const ref of [...removedDirectoryRefs, ...unresolvedRefs, sidecar(eligible.taskId)]) {
       assert.ok(store.recordEvidencePin({ ...artifactPin, ref }).recorded);
       assert.deepEqual((await call("preview")).held.find((entry: any) => entry.operationId === "eligible")?.reasons,
         ["evidence-pin-path"], ref);
@@ -199,7 +202,15 @@ test("shared Server previews and applies only verified, unreferenced Background 
     mkdirSync(sameSuffixDirectory, { recursive: true });
     const sameSuffix = join(sameSuffixDirectory, "stdout.log");
     writeFileSync(sameSuffix, "independent registry evidence");
-    assert.ok(store.recordEvidencePin({ ...artifactPin, ref: sameSuffixDirectory }).recorded);
+    const neighbor = join(dirname(sameSuffixDirectory), "neighbor");
+    mkdirSync(neighbor);
+    const neighborAlias = join(tasks, "neighbor-alias");
+    symlinkSync(neighbor, neighborAlias, "junction");
+    // Preserve the parent component so the filesystem can resolve it after the symlink.
+    const independentRef = process.platform === "win32" ? sameSuffixDirectory : `${neighborAlias}/../${eligible.taskId}`;
+    assert.equal(realpathSync.native(independentRef), sameSuffixDirectory);
+    const independentDirectoryPin = store.recordEvidencePin({ ...artifactPin, ref: independentRef });
+    assert.ok(independentDirectoryPin.recorded);
     assert.ok((await call("preview")).eligible.some((entry: any) => entry.operationId === "eligible"));
     store.registerOperation({ operationId: "case-outbox", taskId: "case-outbox", launchToken: "case-outbox", owner, observer });
     store.recordTerminalOutcome({ operationId: "case-outbox", eventId: "case-done", owner, outcome: "succeeded",
@@ -213,6 +224,7 @@ test("shared Server previews and applies only verified, unreferenced Background 
     }
     assert.equal(store.getOperation("eligible"), null);
     assert.ok(existsSync(sameSuffix));
+    assert.equal(realpathSync.native(independentRef), sameSuffixDirectory);
     assert.equal(JSON.parse(db.prepare("SELECT value FROM coordinator_state WHERE key='shared-background-callback-v1:delivered'").get()!.value as string).writer, "exact-writer");
     for (const fixture of [late, pending, claimed, linked]) assert.ok(existsSync(join(fixture.path, "stdout.log")));
     assert.ok(existsSync(join(origin, "sentinel")));
@@ -293,11 +305,14 @@ test("shared Server previews and applies only verified, unreferenced Background 
       assert.equal(db.prepare("SELECT count(*) AS count FROM evidence_pins WHERE released_at IS NULL AND ref=?").get(aliasedLog)?.count, 0);
       const independent = reopened.recordEvidencePin({ ...pin, ref: late.path + "/./stdout.log" });
       assert.ok(independent.recorded);
+      assert.ok(reopened.listEvidencePins(directoryWait).some(pin => pin.pinId === independentDirectoryPin.pin.pinId));
+      assert.ok(reopened.recordEvidencePin({ ...pin, kind: "artifact", ref: independentRef }).recorded);
       assert.ok(reopened.recordEvidencePin({ ...pin, ref: sameSuffix }).recorded);
       const updated = db.prepare("UPDATE evidence_pins SET ref=? WHERE pin_id=?");
-      assert.equal(updated.run(dirname(sameSuffix) + "/./stdout.log", independent.pin.pinId).changes, 1);
+      assert.equal(updated.run(independentRef + "/./stdout.log", independent.pin.pinId).changes, 1);
       const fullRemovalRefs = [join(eligible.path, "stdout.log"), eligible.path + "/./stdout.log",
-        join(tasksAlias, eligible.taskId, "stdout.log"), sidecar(eligible.taskId), ...removedDirectoryRefs];
+        join(tasksAlias, eligible.taskId, "stdout.log"), sidecar(eligible.taskId), ...removedDirectoryRefs, ...unresolvedRefs];
+      if (process.platform !== "win32") fullRemovalRefs.push(independentRef + "/missing.log");
       for (const ref of fullRemovalRefs) {
         assert.equal(existsSync(ref), false);
         assert.throws(() => reopened.recordEvidencePin({ ...pin, ref }), /background-history-retention/);

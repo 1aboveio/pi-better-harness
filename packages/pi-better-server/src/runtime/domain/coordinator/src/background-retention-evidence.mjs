@@ -12,7 +12,7 @@ function pathKey(path) {
 function physicalPath(path, links = 0) {
     try {
         const existing = realpathSync.native(path);
-        return { path: existing, existing };
+        return { path: existing, existing, verified: true };
     }
     catch (error) {
         if (error.code !== "ENOENT")
@@ -20,7 +20,7 @@ function physicalPath(path, links = 0) {
     }
     const parent = dirname(path);
     if (parent === path)
-        return { path, existing: null };
+        return { path, existing: null, verified: false };
     if (links >= 40)
         throw new Error("Evidence path has too many symbolic links");
     let target;
@@ -31,10 +31,27 @@ function physicalPath(path, links = 0) {
         if (!["ENOENT", "EINVAL", "UNKNOWN"].includes(error.code ?? ""))
             throw error;
         const resolved = physicalPath(parent, links);
-        return { ...resolved, path: join(resolved.path, basename(path)) };
+        return { ...resolved, path: join(resolved.path, basename(path)), verified: false };
     }
     // A relative link target is interpreted from its physical containing directory.
-    return physicalPath(isAbsolute(target) ? target : `${physicalPath(parent, links).path}/${target}`, links + 1);
+    const resolved = physicalPath(isAbsolute(target) ? target : `${physicalPath(parent, links).path}/${target}`, links + 1);
+    return { ...resolved, verified: false };
+}
+function evidencePaths(ref) {
+    const resolved = physicalPath(ref);
+    // A symlink followed by `..` can make the lexical path name a different file.
+    if (resolved.verified)
+        return new Set([resolved.path]);
+    const paths = new Set([resolved.path, normalize(ref)]);
+    // Preserve the spelling of the existing ancestor when checking missing paths
+    // whose case can no longer be resolved from the filesystem.
+    if (resolved.existing) {
+        const missing = relative(resolved.existing, resolved.path);
+        if (missing && !isAbsolute(missing) && missing !== ".." && !missing.startsWith(`..${sep}`)) {
+            paths.add(join(resolved.existing, missing.toLowerCase()));
+        }
+    }
+    return paths;
 }
 /** Resolve each active path at most once for this preview or deletion check. */
 export function pinnedArtifactPaths(ctx) {
@@ -46,14 +63,14 @@ export function pinnedArtifactPaths(ctx) {
                 const ref = row.ref;
                 if (typeof ref !== "string" || !isAbsolute(ref))
                     continue;
-                resolved.add(pathKey(normalize(ref)));
                 try {
-                    resolved.add(pathKey(physicalPath(ref).path));
+                    for (const path of evidencePaths(ref))
+                        resolved.add(pathKey(path));
                 }
                 catch (error) {
-                    // Unresolvable aliases make physical ownership of a pin uncertain.
                     if (!["ELOOP", "ENOTDIR"].includes(error.code ?? ""))
                         throw error;
+                    resolved.add(pathKey(normalize(ref)));
                 }
             }
             pinned = resolved;
@@ -68,16 +85,7 @@ export function registerEvidencePathKeys(db) {
 function evidencePathKeys(ref) {
     if (typeof ref !== "string" || !isAbsolute(ref))
         return null;
-    const resolved = physicalPath(ref);
-    const paths = new Set([resolved.path]);
-    // Preserve native spelling for existing components. Only missing ASCII
-    // names need a case-equivalent candidate after the directory is removed.
-    if (resolved.existing) {
-        const missing = relative(resolved.existing, resolved.path);
-        if (missing && !isAbsolute(missing) && missing !== ".." && !missing.startsWith(`..${sep}`)) {
-            paths.add(join(resolved.existing, missing.toLowerCase()));
-        }
-    }
+    const paths = evidencePaths(ref);
     const directories = new Set();
     for (const path of paths) {
         for (let parent = dirname(path); parent !== dirname(parent); parent = dirname(parent))
@@ -87,7 +95,7 @@ function evidencePathKeys(ref) {
     // safely after deletion. Keep their original task-ID fence.
     const legacy = new Set();
     const registry = /(?:^|\/)pi-better-background-tasks[^/]*\/supervisor\/(?:tasks\/(bgs_[0-9a-f]{20})(?:\/|$)|observed\/(bgs_[0-9a-f]{20})\.json$)/;
-    for (const path of [...paths, normalize(ref)]) {
+    for (const path of paths) {
         const match = registry.exec(path.replaceAll(sep, "/").toLowerCase());
         if (match)
             legacy.add(match[1] ?? match[2]);
