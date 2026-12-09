@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { getAgentDir, parseSessionEntries, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { matchesSupervisorScope, supervisorSubjectOwner, type SupervisorSubjectOwner } from "pi-better-server/src/runtime/supervisor-scope.ts";
+import { supervisorAssignment } from "pi-better-subagents/supervisor-client.mjs";
 
 export const SUPERVISOR_DELIVERY = "pi-better-harness:supervisor-delivery";
 
@@ -42,7 +43,7 @@ function inScope(leaf: string | null, entries: Map<string, SessionEntry>, delive
     branch.push(entry);
     leaf = entry.parentId;
   }
-  return leaf === null && matchesSupervisorScope(owner, branch.reverse(), { branchId: delivery.owner.branchId, outcomeId: delivery.outcomeId });
+  return leaf === null && matchesSupervisorScope(owner, branch.reverse(), { branchId: delivery.owner.branchId, outcomeId: delivery.outcomeId }, supervisorAssignment(owner));
 }
 
 function inspectTranscript(ctx: RecipientContext, delivery: ApprovedSupervisorDelivery, owner: SupervisorSubjectOwner) {

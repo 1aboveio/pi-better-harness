@@ -14,6 +14,7 @@ import { scenarioRevision } from "../settings/supervisor.ts";
 import { handoffScenario, isEventScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 import { isSupervisorScopeRevision, matchesSupervisorScope, supervisorSubjectOwner } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { reconcileSupervisorDelivery } from "./delivery.ts";
+import { supervisorAssignment } from "pi-better-subagents/supervisor-client.mjs";
 import { observeSupervisorSubject } from "./evidence.ts";
 import { verifyRuntimeOwner, type EmbeddedHost, type RuntimeOwner } from "../shared-runtime-profile.ts";
 
@@ -44,6 +45,17 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   const waiting = new Set<(value?: Attachment) => void>();
   let eventWake = false;
   let readingEvents = false;
+  let lastObservation: { active: ExtensionContext; leaf: string | null; idle: boolean; snapshot: ReturnType<typeof observeSupervisorSubject> } | undefined;
+  function subjectObservation(active: ExtensionContext, agentDir?: string) {
+    const file = active.sessionManager.getSessionFile();
+    const leaf = active.sessionManager.getLeafId();
+    const idle = active.isIdle();
+    if (file && existsSync(file) && lastObservation?.active === active && lastObservation.leaf === leaf && lastObservation.idle === idle)
+      return lastObservation.snapshot;
+    const snapshot = observeSupervisorSubject(active, agentDir);
+    lastObservation = snapshot.coverage === "observed" ? { active, leaf, idle, snapshot } : undefined;
+    return snapshot;
+  }
   const available = () => {
     const sessionId = ctx?.sessionManager.getSessionId();
     if (embedded) return !!sessionId && !!events && !!scenarioRevision("stall-diagnosis", sessionId);
@@ -164,7 +176,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
           const wake = event as { type?: string; reviewId?: string; eventId?: string; nonce?: string; branch?: string; outcome?: string } | undefined;
           if (wake?.type === "runtime_supervisor_event_ready") { eventWake = true; schedule(); return; }
           if (wake?.type === "runtime_supervisor_subject_observe" && wake.nonce && ctx === active && events) {
-            const snapshot = observeSupervisorSubject(active, agentDir);
+            const snapshot = subjectObservation(active, agentDir);
             void attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "observe-subject", nonce: wake.nonce, snapshot }).catch(() => {});
             return;
           }
@@ -176,8 +188,9 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
           }
           if (wake?.type === "runtime_supervisor_scope_verify" && wake.nonce && ctx === active) {
             const branch = active.sessionManager.getBranch();
-            const fresh = typeof wake.branch === "string" && typeof wake.outcome === "string" && matchesSupervisorScope(
-              supervisorSubjectOwner(agentDir, active.cwd, active.sessionManager.getSessionId()), branch, { branchId: wake.branch, outcomeId: wake.outcome });
+            const owner = supervisorSubjectOwner(agentDir, active.cwd, active.sessionManager.getSessionId());
+            const fresh = !!owner && typeof wake.branch === "string" && typeof wake.outcome === "string" && matchesSupervisorScope(
+              owner, branch, { branchId: wake.branch, outcomeId: wake.outcome }, supervisorAssignment(owner));
             void attached.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action: "verify-scope", nonce: wake.nonce, fresh }).catch(() => {});
             return;
           }
@@ -228,7 +241,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
           void connected.request(SUPERVISOR_RECIPIENT_COMMAND, { action: "verify-event", nonce: wake.nonce, fresh }).catch(() => {});
         }
         if (wake.type === "runtime_supervisor_subject_observe" && events) {
-          const snapshot = observeSupervisorSubject(active);
+          const snapshot = subjectObservation(active);
           void connected.request(SUPERVISOR_RECIPIENT_COMMAND, { action: "observe-subject", nonce: wake.nonce, snapshot }).catch(() => {});
         }
       });
@@ -382,6 +395,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   pi.on("session_compact", boundary);
   pi.on("session_shutdown", () => {
     ctx = undefined;
+    lastObservation = undefined;
     clearTimeout(retry);
     retry = undefined;
     opening?.abort();

@@ -580,7 +580,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     try {
       const initial = mode !== "older" && after === undefined;
       const [page, selected] = await Promise.all([
-        request("events", {...scope, ...(mode === "older" ? {cursor:before} : after !== undefined ? {after} : {})}),
+        request("events", {...scope, ...(mode === "older" ? {cursor:before} : {includeSubject:true, ...(after !== undefined && {after})})}),
         initial && params.has("eventId") ? request("event-detail", {...scope, eventId:params.get("eventId")}).catch(error => {
           if (version === generation) status.textContent = error.message;
         }) : undefined,
@@ -591,7 +591,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
       for (const row of page.events) put(row);
       if (selected && !rows.has(selected.id)) put(selected);
       coverage.textContent = page.coverage;
-      showSubject(page.subjectObservation);
+      if (mode !== "older") showSubject(page.subjectObservation);
       empty.hidden = rows.size > 0;
       footer.hidden = before === undefined;
       if (page.hasMore) retryDelay = 100;

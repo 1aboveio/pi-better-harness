@@ -7,6 +7,7 @@ const scopePrefix = "subject-v1:";
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 export type SupervisorSubjectOwner = { agentDir: string; workspace: string; sessionId: string };
+export type SupervisorAssignmentRef = { assignmentId: string; attemptId?: string };
 
 export function supervisorSubjectOwner(agentDir: string, workspace: string, sessionId: string): SupervisorSubjectOwner | undefined {
   try { return { agentDir: realpathSync(agentDir), workspace: realpathSync(workspace), sessionId }; }
@@ -29,7 +30,7 @@ function instructionText(content: unknown): string {
 }
 
 /** Pi records ordered ancestry, without a semantic task/clarification flag on ordinary prompts. */
-export function supervisorSubject(owner: SupervisorSubjectOwner, branch: readonly SessionEntry[], assignmentId?: string) {
+export function supervisorSubject(owner: SupervisorSubjectOwner, branch: readonly SessionEntry[], assignment?: SupervisorAssignmentRef) {
   let instruction: { id: string; content: unknown } | undefined;
   let task: typeof instruction;
   let anchor: string | undefined;
@@ -45,10 +46,10 @@ export function supervisorSubject(owner: SupervisorSubjectOwner, branch: readonl
     if (entry.type === "message" && entry.message.role === "user") {
       instruction = { id: entry.id, content: entry.message.content };
       instructionEdit = undefined;
-      if (!task || (!outcomeId && !goal && !assignmentId)) {
+      if (!anchor || (!outcomeId && !goal && !assignment)) {
         task = instruction;
         anchor = entry.id;
-      }
+      } else task ??= instruction;
     } else if (entry.type === "custom" && entry.customType === outcomeType) {
       const data = activeOutcome(entry);
       if (data && (!anchor || data.newTask)) {
@@ -83,9 +84,10 @@ export function supervisorSubject(owner: SupervisorSubjectOwner, branch: readonl
     }
   }
   if (!anchor || (!outcomeId && !goal && !instructionText(instruction?.content).trim())) return;
-  const id = hash([owner.agentDir, owner.workspace, owner.sessionId, anchor, task?.id, summary]);
+  const id = hash([owner.agentDir, owner.workspace, owner.sessionId, anchor, summary, assignment?.assignmentId]);
   return { id, ...owner, branchAnchor: summary ?? anchor, instructionId: task?.id, outcomeId, goalId: goal?.goalId ?? outcome?.goalId,
-    assignmentId, revision: scopePrefix + hash([id, instruction?.id, instructionEdit, outcomeRevision, goalRevision, assignmentId]),
+    assignmentId: assignment?.assignmentId, attemptId: assignment?.attemptId,
+    revision: scopePrefix + hash([id, instruction?.id, instructionEdit, outcomeRevision, goalRevision, assignment?.attemptId]),
     instruction: instructionText(instruction?.content).slice(-2000) };
 }
 
@@ -95,9 +97,9 @@ export function isSupervisorScopeRevision(value: unknown): value is string {
 
 /** Shared by pre-send eligibility and transcript replay. The latter supplies the receipt's parent path. */
 export function matchesSupervisorScope(owner: SupervisorSubjectOwner | undefined, branch: readonly SessionEntry[],
-  approval: { branchId: string; outcomeId: string }) {
+  approval: { branchId: string; outcomeId: string }, assignment?: SupervisorAssignmentRef) {
   if (!branch.some(entry => entry.id === approval.branchId)) return false;
-  if (isSupervisorScopeRevision(approval.outcomeId)) return !!owner && supervisorSubject(owner, branch)?.revision === approval.outcomeId;
+  if (isSupervisorScopeRevision(approval.outcomeId)) return !!owner && supervisorSubject(owner, branch, assignment)?.revision === approval.outcomeId;
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i]!;
     if (entry.type === "custom" && entry.customType === outcomeType) return entry.id === approval.outcomeId && !!activeOutcome(entry);

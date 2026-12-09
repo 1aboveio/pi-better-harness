@@ -42,6 +42,11 @@ test("a diagnostic lease and an approval both bind to the current task authority
   assert.equal(matchesSupervisorScope(owner, branch, approval), true);
   assert.equal(matchesSupervisorScope({ ...owner, workspace: "/another-workspace" }, branch, approval), false);
   assert.equal(matchesSupervisorScope({ ...owner, sessionId: "fork" }, branch, approval), false);
+  const firstAttempt = { assignmentId: "delegated-task", attemptId: "first" };
+  const nextAttempt = { ...firstAttempt, attemptId: "retry" };
+  const assigned = supervisorSubject(owner, branch, firstAttempt)!;
+  assert.equal(supervisorSubject(owner, branch, nextAttempt)?.id, assigned.id);
+  assert.equal(matchesSupervisorScope(owner, branch, { ...approval, outcomeId: assigned.revision }, nextAttempt), false);
 
   const service = new SupervisorAdmission(() => ({ revision: "enabled", scenarios: ["scope-review"] }));
   const ask = (action: string, scopeRevision: string, token?: string) => service.request(

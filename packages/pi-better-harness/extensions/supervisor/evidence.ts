@@ -4,7 +4,9 @@ import { getAgentDir, type ExtensionContext, type ToolResultEvent } from "@earen
 import { OUTCOME_ENTRY, type Outcome } from "../task-context/outcome-state.ts";
 import { EXTENSION_NAME, type PlanEntry } from "../task-context/types.ts";
 import type { handoffScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
-import { supervisorSubject, supervisorSubjectOwner, supervisorWait, unknownSupervisorObservation, type SupervisorSubjectObservation } from "pi-better-server/src/runtime/supervisor-scope.ts";
+import { supervisorAssignment } from "pi-better-subagents/supervisor-client.mjs";
+import { supervisorSubject, supervisorSubjectOwner, supervisorWait, unknownSupervisorObservation,
+  type SupervisorSubjectObservation } from "pi-better-server/src/runtime/supervisor-scope.ts";
 
 export type Scenario = "stall-diagnosis" | "scope-review" | "commitment-followup" | typeof handoffScenario;
 export const ENTRY = "pi-better-harness:supervisor-review";
@@ -33,11 +35,11 @@ export class RepeatedRead {
 
 export function scopeEvidence(ctx: Pick<ExtensionContext, "cwd" | "sessionManager">, branch = ctx.sessionManager.getBranch(), agentDir = getAgentDir()) {
   const owner = supervisorSubjectOwner(agentDir, ctx.cwd, ctx.sessionManager.getSessionId());
-  const subject = owner && supervisorSubject(owner, branch);
+  const subject = owner && supervisorSubject(owner, branch, supervisorAssignment(owner));
   if (!subject) return;
   const newest = [...branch].reverse();
   const outcomeEntry = newest.find(entry => entry.type === "custom" && entry.customType === OUTCOME_ENTRY && entry.id === subject.outcomeId);
-  const outcome = outcomeEntry?.type === "custom" && (outcomeEntry.data as { outcome?: Outcome })?.outcome;
+  const outcome = outcomeEntry?.type === "custom" ? (outcomeEntry.data as { outcome?: Outcome })?.outcome : undefined;
   const user = newest.find(entry => entry.type === "message" && entry.message.role === "user");
   const taskEntries = subject.outcomeId || subject.goalId ? newest : newest.slice(0, newest.findIndex(entry => entry.id === subject.branchAnchor) + 1);
   const plan = taskEntries.find(entry => entry.type === "custom" && entry.customType === EXTENSION_NAME &&
@@ -70,7 +72,7 @@ export function observeSupervisorSubject(ctx: Pick<ExtensionContext, "cwd" | "se
   if (!file || !existsSync(file)) return unknownSupervisorObservation();
   const branch = ctx.sessionManager.getBranch();
   const owner = supervisorSubjectOwner(agentDir, ctx.cwd, ctx.sessionManager.getSessionId());
-  const subject = owner && supervisorSubject(owner, branch);
+  const subject = owner && supervisorSubject(owner, branch, supervisorAssignment(owner));
   if (!subject) return unknownSupervisorObservation();
   let evidenceCursor: string | null = null;
   let lastActivity: number | null = null;
@@ -93,7 +95,10 @@ export function observeSupervisorSubject(ctx: Pick<ExtensionContext, "cwd" | "se
     if (plan || tool && !tool.isError && ["edit", "write"].includes(tool.toolName)) lastProgress = at;
     if (message && message.role === "user") dependency = null;
     if (tool?.toolName === "wait_for_operations" && !tool.isError) dependency = supervisorWait(tool.details) ?? null;
-    if (tool?.toolName === "acknowledge_operation_result" && !tool.isError) dependency = null;
+    if (tool && !tool.isError && dependency && ["acknowledge_operation_result", "bg_task_wait_cancel"].includes(tool.toolName)) {
+      const result = tool.details as { waitId?: string; generation?: number } | undefined;
+      if (result?.waitId === dependency.waitId && result.generation === dependency.generation) dependency = null;
+    }
   }
   return { subject, evidenceCursor: evidenceCursor ?? subject.branchAnchor, lastActivity, lastProgress,
     state: dependency ? "waiting" : ctx.isIdle() ? "idle" : "running", dependency, coverage: "observed" };

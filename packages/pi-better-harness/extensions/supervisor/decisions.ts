@@ -72,7 +72,7 @@ export function registerDecisionTool(pi: ExtensionAPI, connect: typeof openSuper
           const entry = latest[receiptIndex(latest)];
           const last = entry?.type === "custom" ? entry.data as DecisionRecord : undefined;
           if (last?.status !== result.status || last.expires !== result.expires)
-            pi.appendEntry(ENTRY, { owner: session, proposal: key, outcome: scope.outcomeId, status: result.status, expires: result.expires } satisfies DecisionRecord);
+            pi.appendEntry(ENTRY, { owner: session, proposal: key, outcome, status: result.status, expires: result.expires } satisfies DecisionRecord);
           else if (last.result) return reply(`${result.status} · ${last.successful ? "verified" : "verification failed"}`);
         }
         return reply(result.status);

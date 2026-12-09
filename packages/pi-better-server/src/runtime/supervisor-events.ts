@@ -112,7 +112,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
         const enabled = settings?.scenarios.some(scenario => filters.trigger ? scenario === eventScenario(filters.trigger) : scenario === "stall-diagnosis" || scenario === handoffScenario) && (settings.sessionIds === undefined ||
           (filters.sessionId === undefined ? settings.sessionIds.size > 0 : settings.sessionIds.has(filters.sessionId)));
         const covered = filters.workspace && filters.sessionId ? recipients.observing({ workspace: filters.workspace, sessionId: filters.sessionId }) : null;
-        const subjectObservation = filters.workspace && filters.sessionId ? enabled && allowed(filters.sessionId) && covered
+        const subjectObservation = command.includeSubject === true && filters.workspace && filters.sessionId ? enabled && allowed(filters.sessionId) && covered
           ? await recipients.observeSubject({ workspace: filters.workspace, sessionId: filters.sessionId }) : unknownSupervisorObservation() : undefined;
         return { ...page, events: page.events.map(publicEvent), subjectObservation, coverage: !enabled ? "Supervisor observations are off." :
           covered === null ? "Observation coverage depends on the owning Pi connection." : !covered ? "Owning Pi disconnected. Showing saved observations." :
