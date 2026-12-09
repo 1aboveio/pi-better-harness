@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { SupervisorEvent, SupervisorEvents, SupervisorInvestigation } from "../../../operation-coordinator/src/supervisor-events.ts";
-import { supervisorLaunchBudget, supervisorWorkBatch, type SupervisorWork, type SupervisorWorkClaim } from "../../../operation-coordinator/src/supervisor-work.ts";
+import type { SupervisorWork, SupervisorWorkClaim } from "../../../operation-coordinator/src/supervisor-work.ts";
+// @ts-expect-error Generated canonical coordinator.
+import { supervisorLaunchBudget, supervisorWorkBatch } from "./domain/coordinator/src/supervisor-work.mjs";
 import { readSupervisorSettings, type SupervisorAdmission } from "./supervisor-admission.ts";
 import { canonicalSupervisorSessionFile, investigationPrompt, readInvestigationDecision, type InvestigationSources, type SupervisionRequest } from "./supervisor-investigation.ts";
 import type { SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
