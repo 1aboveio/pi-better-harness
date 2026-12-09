@@ -1,0 +1,26 @@
+{
+  "piLock": "7ef84a28b64e93d4d5b9629229a867c8dda879103a2e908fd5697d445fd1f151",
+  "piCli": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+  "privateLock": "a73c77db3b9069efbd71e39eeae0decd0f413f5578556a0297e458f31454a586",
+  "embeddedServerIdentity": "89eb32090cfaf82e45127dd78c7e4ae543bdb6f119099be8a19d597ac07531ea",
+  "baseline": {
+    "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+    "checkout": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+    "clientLock": "5f45ebee7b447c2bb4fa7a82ad4026908cdbeee34969013c85c2538bd942c431",
+    "linuxArchive": "089eaadba84bc087cff329d3cdf38e9bba3fda758a449483ccb7346d060f5dbc",
+    "payloads": {
+      "pi-better-server": "80a6cfd0d3da57f06b33d9c6c373ec4ed1e4ef247d6f59b7286a2375366f006c",
+      "pi-better-harness": "f567ff147f290567755371d6d8ef84c1f1cb7b5d2b78b40783810f49b49b04ba"
+    }
+  },
+  "candidate": {
+    "source": "01f92a0245ef1b0056bd35bc939a46e3f9e61ebf",
+    "checkout": "03e744aaea02d73e396ff93981ac5fb731e27dc6",
+    "clientLock": "a9a6534ae574f259e47aa6f34583a2dad0835427a687bef3456306494097b5cb",
+    "linuxArchive": "5e7ebca0711c1fe8775d01579c9228d48c1bc925cfdd8152a541e93346a13b54",
+    "payloads": {
+      "pi-better-server": "3e82ca0a619438375ca3ad834c8fb9ff06a1f55d481ba5410f504cdd7f4ff4f9",
+      "pi-better-harness": "6f3466773776b934fc84b410615cd8a73337156f4086a04bcb44ac73ad3619d0"
+    }
+  }
+}
