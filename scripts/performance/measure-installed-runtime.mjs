@@ -14,6 +14,7 @@ const count = Number(countArg), windowMs = Number(windowArg);
 const scenario = process.env.PI_BASELINE_SCENARIO ?? "idle";
 const nodeArchive = process.env.PI_BASELINE_DAEMON_NODE_ARCHIVE;
 const daemonManifest = process.env.PI_BASELINE_DAEMON_RUNTIME_MANIFEST;
+const shutdownBatch = Number(process.env.PI_BASELINE_SHUTDOWN_BATCH ?? count);
 const expected = { embedded: "embedded", daemon: "managed", direct: "direct" }[mode];
 assert.ok(input && output && expected && [1, 4, 16, 17, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
   "Usage: node measure-installed-runtime.mjs PREPARED NEW_OUTPUT embedded|daemon|direct [1|4|16|17|32] [WINDOW_MS] [NEW_TRANSPORT_DIR]");
@@ -23,6 +24,7 @@ assert.ok(scenario !== "historical" || count === 17 && mode !== "direct", "The s
 assert.ok(!nodeArchive || mode === "daemon" && isAbsolute(nodeArchive), "A private absolute Node archive path requires Daemon mode");
 assert.ok(!daemonManifest || mode === "daemon" && isAbsolute(daemonManifest) && !nodeArchive,
   "An absolute staged runtime manifest requires Daemon mode and excludes a Node archive input");
+assert.ok(Number.isSafeInteger(shutdownBatch) && shutdownBatch > 0, "Shutdown batch size must be a positive integer");
 const prepared = realpathSync(input), root = resolve(output);
 const agent = join(root, "agent"), samples = join(root, "samples"), project = join(root, "project");
 const transport = resolve(transportArg ?? join(agent, "server"));
@@ -36,7 +38,7 @@ const modeProbe = fileURLToPath(new URL("./installed-runtime-mode.ts", import.me
 const probe = new URL("./installed-runtime-probe.mjs", import.meta.url).href;
 const home = join(root, "home"), temp = join(root, "tmp");
 for (const path of [root, agent, home, temp, samples, project]) mkdirSync(path, { mode: 0o700 });
-const report = { mode, count, scenario, windowMs, source: artifact.source, packages: artifact.packages, pi: artifact.pi,
+const report = { mode, count, scenario, windowMs, shutdownBatch, source: artifact.source, packages: artifact.packages, pi: artifact.pi,
   machine: { platform: process.platform, arch: arch(), release: release(), cpu: cpus()[0]?.model, logicalCpus: cpus().length, totalMemory: totalmem(), node: process.version },
   setup: "fresh disposable agent and runtime state, offline model, npm tarballs prepared before startup",
   provision: { nodeArchive: nodeArchive ?? null, daemonManifest: daemonManifest ?? null,
@@ -140,7 +142,7 @@ async function mixedWorkload(taskCount) {
 
 function foreground(index) {
   const args = [pi, "--mode", "rpc", "--provider", "fake", "--model", "fake-1", "-e", fake];
-  const lightweight = scenario === "historical" && index !== 0;
+  const lightweight = (mode === "daemon" || count >= 16) && index !== 0;
   if (lightweight) args.push("-e", modeProbe);
   const log = join(root, `pi-${index}.jsonl`), stderr = join(root, `pi-${index}.stderr`);
   const started = performance.now();
@@ -377,8 +379,12 @@ try {
     try { writeFileSync(gate, "release", { mode: 0o600 }); }
     catch (error) { report.cleanupFailures.push(String(error)); }
   }
-  for (const result of await Promise.allSettled(hosts.map(host => host.close()))) {
-    if (result.status === "rejected") report.cleanupFailures.push(String(result.reason));
+  for (let index = 0; index < hosts.length; index += shutdownBatch) {
+    const results = await Promise.allSettled(hosts.slice(index, index + shutdownBatch).map(host => host.close()));
+    for (const result of results) {
+      if (result.status === "rejected") report.cleanupFailures.push(String(result.reason));
+    }
+    save();
   }
   if (ownsTransport) {
     try {
