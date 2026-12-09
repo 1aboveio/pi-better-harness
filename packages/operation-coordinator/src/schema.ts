@@ -17,6 +17,7 @@ import { SCHEMA_VERSION } from "./types.ts";
 import { StoreError } from "./errors.ts";
 import { columnText, getRow, getRows, run, type StoreContext } from "./sqlite.ts";
 import { SUPERVISOR_DELIVERY_CLAIMS_DDL, SUPERVISOR_EVENT_DDL, SUPERVISOR_HANDOFF_CHANGES, SUPERVISOR_MEMORY_DDL, SUPERVISOR_RECIPIENT_INDEX, SUPERVISOR_RECIPIENT_REVISION_DDL, SUPERVISOR_REVIEW_DDL } from "./supervisor-review-schema.ts";
+import { SUPERVISOR_WORK_DDL } from "./supervisor-work.ts";
 
 // Enforce the handoff even for an older process still using its bundled store.
 // Unknown legacy scopes conservatively conflict with any managed root scope.
@@ -342,6 +343,7 @@ const DDL: readonly string[] = [
     ...PENDING_CLEANUP_DDL,
     ...SUPERVISOR_REVIEW_DDL,
     ...SUPERVISOR_EVENT_DDL,
+    ...SUPERVISOR_WORK_DDL,
 ];
 
 const SCHEMA_VERSION_KEY = "schema_version";
@@ -418,6 +420,7 @@ export function ensureSchema(ctx: StoreContext, initialSchema = SCHEMA_VERSION):
             ensureAssignmentCleanupSchema(ctx);
             for (const statement of SUPERVISOR_REVIEW_DDL) ctx.db.exec(statement);
             for (const statement of SUPERVISOR_EVENT_DDL) ctx.db.exec(statement);
+            for (const statement of SUPERVISOR_WORK_DDL) ctx.db.exec(statement);
             run(ctx, "UPDATE schema_meta SET value = ? WHERE key = ?", String(SCHEMA_VERSION), SCHEMA_VERSION_KEY);
         });
         return;
@@ -438,6 +441,9 @@ export function ensureSchema(ctx: StoreContext, initialSchema = SCHEMA_VERSION):
         for (const [name, statement] of Object.entries(SUPERVISOR_HANDOFF_CHANGES)) {
             if (!getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", name)) ctx.db.exec(statement);
         }
+    }
+    if (!tables.includes("supervisor_work")) {
+        ctx.transaction(() => { for (const statement of SUPERVISOR_WORK_DDL) ctx.db.exec(statement); });
     }
 }
 

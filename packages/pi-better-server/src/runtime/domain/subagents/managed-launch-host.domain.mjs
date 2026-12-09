@@ -747,6 +747,7 @@ export class ManagedSubagentHost {
             || frozen.management?.root !== this.root || !frozen.catalog || !frozen.recipe || !subject
             || frozen.recipe.attemptId !== attempt.id || frozen.recipe.sessionId !== attempt.sessionId
             || supervisionOwner({ subject, requestId: scope.requestId }) !== intent.owner
+            || (authority?.subject !== undefined && supervisionOwner({ subject: authority.subject, requestId: scope.requestId }) !== intent.owner)
             || (authority?.initiator !== undefined && (authority.initiator.kind !== initiator.kind || authority.initiator.root !== initiator.root))
             || (authority?.consumer !== undefined && authority.consumer !== supervisionConsumer)) {
             throw new Error("Runtime supervision attempt identity unavailable.");
@@ -754,7 +755,7 @@ export class ManagedSubagentHost {
         return {
             state: "attempt", runId: attempt.id, attemptId: frozen.recipe.attemptId, sessionId: attempt.sessionId,
             launchEpoch: intent.epoch, launchState: attempt.state, bootstrapped: attempt.bootstrapped === true,
-            initiator, subject, consumer: supervisionConsumer, catalog: frozen.catalog,
+            initiator, subject, sessionFile: authority?.subject?.sessionFile, consumer: supervisionConsumer, catalog: frozen.catalog,
             model: frozen.model, effort: frozen.effort, tools: frozen.recipe.tools, budget: authority?.budget,
         };
     }
@@ -792,6 +793,7 @@ export class ManagedSubagentHost {
                     }) }];
         });
         return { attempt, status: meta.status, timingStop: meta.timing?.stopReason, classification: meta.lifecycleClassification,
+            interrupted: meta.supervisionInterruptedAt !== undefined,
             budgetStop, answer, ...(answer !== undefined && readSupervisionDecision(answer)), evidence, log };
     }
     stopSupervision(scope, id) {

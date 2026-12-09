@@ -80,7 +80,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       const enabled = () => setting(row.sessionId, row.trigger) === row.settingsRevision &&
         (!intervention || reviewRevision(root, intervention, row.sessionId) === row.settingsRevision);
       if (!enabled()) return stale;
-      const fresh = await recipients.verifyEvent(row, row.id, row.branch);
+      const fresh = await (row.trigger === "follow-up" ? recipients.verifyScope(row, row.branch, row.outcomeRevision) : recipients.verifyEvent(row, row.id, row.branch));
       if (!allowed(row.sessionId)) return;
       if (!enabled() || fresh === false) return stale;
       if (fresh) return { outcomeRevision: row.outcome, evidenceRevision: row.evidenceRevision };
@@ -179,6 +179,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       if (command.op === "event-missed") return publicEvent(journal.reportMissed(row));
       if (command.op !== "event-review") throw new Error("Unknown Supervisor event operation.");
       if (row.trigger === handoffTrigger) throw new Error("A new owner observation is required to reconsider this handoff.");
+      if (row.work && row.investigation?.status !== "accepted") return publicEvent(row);
       if (row.investigation) return publicEvent(row.investigation.status === "accepted" && !row.reviewId
         ? journal.publishInvestigationReview(row, row.id) ?? row : row);
       if (!setting(row.sessionId, row.trigger) || !allowed(row.sessionId)) throw new Error("Supervisor observations are off for this session.");

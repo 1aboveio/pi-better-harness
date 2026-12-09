@@ -170,6 +170,8 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   assert.deepEqual(find.investigation.evidence.map(({source,target}) => [source,target]), [["file", "build-map.txt"]]);
   assert.equal(find.investigation.decision.steering.expectedResult, "The current build identifier is visible.");
   assert.equal(find.investigation.decision.steering.verification, "Compare the identifier with the owner instruction.");
+  assert.equal(find.work.status, "ran");
+  assert.equal(find.nextCheck.status, "expired");
   assert.ok(find.reviewId);
   const replay = await api("event-review", {...scope, eventId:find.id});
   assert.equal(replay.reviewId, find.reviewId);
@@ -185,6 +187,7 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
     await browser("wait", "--text", "Repeated read");
     await browser("wait", "--text", find.investigation.runId);
     await browser("wait", "--text", "Propose steering");
+    await browser("wait", "--text", "Check falls outside the investigation expiry");
     await browser("find", "text", "Investigation evidence", "click", "--exact");
     await browser("wait", "--text", "build-map.txt");
     const captures = process.env.PI_SUPERVISOR_SCREENSHOTS;
@@ -222,15 +225,32 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   assert.equal(rounds, 4, "consultation does not wake the owner");
 
   for (const disposition of ["no-action", "insufficient-evidence", "escalate"]) {
-    const row = await completed(await start(disposition));
+    const cursor = await start(disposition);
+    const row = await completed(cursor).catch(async error => {
+      t.diagnostic(JSON.stringify({ disposition, events: (await api("events", {...scope, after:cursor})).events }));
+      throw error;
+    });
     assert.equal(row.investigation?.decision?.disposition, disposition, JSON.stringify(row));
     assert.equal(row.investigation.decision.followUp.question, "Has the build identifier changed?");
     assert.deepEqual(row.investigation.decision.followUp.evidence, row.investigation.decision.evidence);
     assert.equal(row.reviewId, null);
+    if (disposition === "escalate") {
+      assert.equal(row.nextCheck.status, "queued");
+      if (browser) {
+        await browser("open", eventUrl(row.id));
+        await browser("wait", "--text", "Scheduled");
+        await browser("wait", "--text", "Recheck when a newer fixture is available.");
+      }
+    }
   }
   const invalid = await completed(await start("invalid"));
   assert.equal(invalid.investigation?.status, "invalid", JSON.stringify(invalid));
   assert.equal(invalid.reviewId, null);
+  assert.equal(invalid.work.status, "failed");
+  if (browser) {
+    await browser("open", eventUrl(invalid.id));
+    await browser("wait", "--text", "Investigation returned an invalid decision or unverified evidence");
+  }
   saveSettings({correction:false, revision:"no-scope-corrections"});
   const filtered = await completed(await start("correction"));
   assert.equal(filtered.investigation?.decision?.disposition, "propose-steering", JSON.stringify(filtered));
@@ -250,6 +270,11 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   const cancelled = await completed(cancelledCursor);
   assert.equal(cancelled.investigation?.status, "cancelled", JSON.stringify(cancelled));
   assert.equal(cancelled.reviewId, null);
+  assert.equal(cancelled.work.status, "cancelled");
+  if (browser) {
+    await browser("open", eventUrl(cancelled.id));
+    await browser("wait", "--text", "Investigation cancelled by the owner");
+  }
 
   const disabledCursor = await start("disabled");
   await waitFor("worker read additional evidence", () => existsSync(join(workspace, "entered-disabled")));
@@ -370,8 +395,10 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   const second = await api("event-history", {...selection, cursor:first.nextCursor});
   assert.equal(first.events.length, 32);
   assert.deepEqual([...first.events, ...second.events].map(row => row.id), [pendingId,
-    ...Array.from({length:32}, (_, index) => `other-history-${31-index}`), find.id]);
+    ...Array.from({length:32}, (_, index) => `other-history-${31-index}`), find.nextCheck.id, find.id]);
   assert.equal(second.nextCursor, undefined);
+  const check = await api("event-detail", {...selection, eventId:find.nextCheck.id});
+  assert.deepEqual(check.work, find.nextCheck);
   const restored = await api("event-detail", {...selection, eventId:find.id});
   assert.deepEqual([restored.outcomeRevision, restored.evidenceRevision, restored.investigation, restored.reviewId],
     [find.outcomeRevision, find.evidenceRevision, find.investigation, find.reviewId]);

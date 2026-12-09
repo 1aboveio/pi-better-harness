@@ -2,6 +2,7 @@
 import { columnJson, getRow, getRows, run, type StoreContext } from "./sqlite.ts";
 import { SUPERVISOR_EVENT_BRANCH, SUPERVISOR_EVENT_SUBJECT, SUPERVISOR_PENDING_PUBLICATION } from "./supervisor-review-schema.ts";
 import { SupervisorReviews, type SupervisorReviewOwner } from "./supervisor-reviews.ts";
+import type { SupervisorWorkView } from "./supervisor-work.ts";
 
 export type SupervisorEventScope = { workspace: string; sessionId: string };
 export type SupervisorHistoryScope = SupervisorEventScope & { subjectId: string; branch?: string };
@@ -44,6 +45,8 @@ export type SupervisorObservation = {
     verificationPath?: string;
     progress?: { entryId: string; at: number };
     investigation?: SupervisorInvestigation;
+    work?: SupervisorWorkView;
+    nextCheck?: SupervisorWorkView;
 };
 
 function event(row: Record<string, unknown>) {
@@ -197,6 +200,7 @@ export class SupervisorEvents {
         this.alive();
         return this.ctx.transaction(() => {
             const current = this.get(row, row.id)!;
+            if (current.work) return current;
             if (current.investigation && (!investigation || current.investigation.attemptId !== investigation.attemptId ||
                 current.investigation.status !== "running")) return current;
             if (current.reviewId || current.diagnosis !== null && !current.requested) return current;
