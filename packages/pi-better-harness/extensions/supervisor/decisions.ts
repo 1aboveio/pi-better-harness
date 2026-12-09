@@ -26,19 +26,20 @@ export function registerDecisionTool(pi: ExtensionAPI, connect: typeof openSuper
       const setting = scenarioRevision("shared-decisions", session);
       if (!setting) return reply("disabled");
       const branch = ctx.sessionManager.getBranch();
-      const scope = scopeEvidence(branch);
+      const scope = scopeEvidence(ctx, branch);
       const revision = scope?.revision;
-      if (!scope || !revision || !ctx.isProjectTrusted()) return reply("requires an active Goal in a trusted workspace");
-      const outcome = scope.outcomeId;
+      if (!scope || !revision || !ctx.isProjectTrusted()) return reply("requires a task instruction in a trusted workspace");
+      const outcome = scope.revision;
+      const legacyOutcome = scope.outcomeId;
       const current = () => ctx.isProjectTrusted() && ctx.sessionManager.getSessionId() === session &&
-        scopeEvidence(ctx.sessionManager.getBranch())?.revision === revision && scenarioRevision("shared-decisions", session) === setting;
+        scopeEvidence(ctx)?.revision === revision && scenarioRevision("shared-decisions", session) === setting;
       const key = digest(JSON.stringify([proposal.reference, proposal.operation, proposal.host, proposal.resource, proposal.effect]));
       function receiptIndex(entries: typeof branch) {
         for (let i = entries.length - 1; i >= 0; i--) {
           const entry = entries[i];
           if (entry?.type !== "custom" || entry.customType !== ENTRY) continue;
           const record = entry.data as DecisionRecord;
-          if (record.proposal === key && record.outcome === outcome && record.owner === session) return i;
+          if (record.proposal === key && (record.outcome === outcome || record.outcome === legacyOutcome) && record.owner === session) return i;
         }
         return -1;
       }

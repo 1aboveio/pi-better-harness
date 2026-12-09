@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { reconcileSupervisorDelivery, SUPERVISOR_DELIVERY } from "../extensions/supervisor/delivery.ts";
-import { ENTRY as REVIEW_ENTRY } from "../extensions/supervisor/evidence.ts";
+import { ENTRY as REVIEW_ENTRY, observeSupervisorSubject, scopeEvidence } from "../extensions/supervisor/evidence.ts";
 import { OUTCOME_ENTRY } from "../extensions/task-context/outcome-state.ts";
 import { registerSupervisorRecipient } from "../extensions/supervisor/recipient.ts";
 import { openStore } from "../../operation-coordinator/src/store.ts";
@@ -358,7 +358,7 @@ test("the real daemon queues Console confirmations and delivers after restart to
   assert.equal((await api("event-detail", scope)).requested, false);
 });
 
-async function fixture(t, { seed = true, reopen, workspace, register, mode = "print" } = {}) {
+async function fixture(t, { seed = true, reopen, workspace, register, mode = "print", instructionOnly = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), "pi-supervisor-delivery-"));
   const manager = reopen ?? SessionManager.create(workspace ?? root, root);
   const cwd = manager.getCwd();
@@ -411,7 +411,7 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
   const errors = [];
   await session.bindExtensions({ mode, onError: error => errors.push(error) });
   if (seed && !reopen) await session.prompt("Create an isolated transcript.");
-  const outcomeId = reopen ? undefined : outcome(manager);
+  const outcomeId = reopen ? undefined : instructionOnly ? scopeEvidence(ctx, manager.getBranch(), root).revision : outcome(manager);
   const branchId = reopen ? undefined : manager.appendCustomEntry("fixture:branch", {});
   const delivery = {
     deliveryId: "approved-1", owner: { workspace: cwd, sessionId: manager.getSessionId(), branchId },
@@ -419,13 +419,14 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
   };
   let claims = 0, sends = 0;
   const recipient = {
+    agentDir: root,
     currentContext: () => ctx, allowsNoTurnAppend: () => true,
     async claimPending() { return ++claims === 1; },
     appendAsCurrentWriter(append) { append(); return true; },
   };
   const sender = { sendMessage(...args) { sends++; pi.sendMessage(...args); } };
   return {
-    pi, manager, delivery, errors, recipient, get calls() { return calls; }, get claims() { return claims; }, get sends() { return sends; },
+    pi, manager, delivery, errors, recipient, ctx, get calls() { return calls; }, get claims() { return claims; }, get sends() { return sends; },
     reconcile: (state = "pending", request = delivery) => reconcileSupervisorDelivery(sender, recipient, request, state),
     async startStreaming() {
       block = { call: calls + 1, started: Promise.withResolvers(), release: Promise.withResolvers() };
@@ -435,6 +436,63 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
     },
   };
 }
+
+test("an instruction-only approval survives reload and is confined to its task, directory and branch", { timeout: 8000 }, async t => {
+  const f = await fixture(t, { instructionOnly: true });
+  const agentDir = f.recipient.agentDir;
+  const before = observeSupervisorSubject(f.ctx, agentDir);
+  assert.equal(before.subject.instruction, "Create an isolated transcript.");
+  assert.equal(before.subject.outcomeId, undefined);
+  assert.equal(before.subject.goalId, undefined);
+
+  const reopened = await fixture(t, { reopen: SessionManager.open(f.manager.getSessionFile()) });
+  assert.deepEqual(observeSupervisorSubject(reopened.ctx, agentDir).subject, before.subject);
+  assert.deepEqual(await reopened.reconcile("pending", f.delivery), { status: "pending", reason: "scope-changed" });
+  reopened.recipient.agentDir = agentDir;
+
+  const branch = reopened.manager.getBranch();
+  reopened.manager.branch(before.subject.branchAnchor);
+  reopened.manager.appendCustomEntry("fixture:fork", {});
+  assert.deepEqual(await reopened.reconcile("pending", f.delivery), { status: "pending", reason: "scope-changed" });
+  reopened.manager.branch(branch.at(-1).id);
+  reopened.manager.appendMessage({ role: "user", content: "Start a different task", timestamp: 1 });
+  assert.deepEqual(await reopened.reconcile("pending", f.delivery), { status: "pending", reason: "scope-changed" });
+  reopened.manager.branch(branch.at(-1).id);
+  assert.equal(reopened.claims, 0);
+  const receipt = await reopened.reconcile("pending", f.delivery);
+  assert.equal(receipt.status, "receipt");
+  assert.deepEqual(messages(reopened.manager).map(entry => entry.content), [f.delivery.approvedText]);
+  assert.equal(reopened.calls, 0);
+});
+
+test("a healthy wait and later progress refresh the observation of the same subject", { timeout: 5000 }, async t => {
+  const f = await fixture(t, { instructionOnly: true });
+  const observe = () => observeSupervisorSubject(f.ctx, f.recipient.agentDir);
+  const start = observe();
+  const waitId = "fixture-owned-worker";
+  const result = (toolName, details) => f.manager.appendMessage({
+    role: "toolResult", toolCallId: toolName, toolName, content: [], details, isError: false, timestamp: 1,
+  });
+  const waitEntry = result("wait_for_operations", { waitId, generation: 1, phase: "waiting", ownerKind: "parent-session", settled: false });
+  const waiting = observe();
+  assert.equal(waiting.state, "waiting");
+  assert.deepEqual(waiting.dependency, { waitId, generation: 1 });
+  assert.equal(waiting.lastProgress, start.lastProgress);
+  assert.equal(waiting.evidenceCursor, waitEntry);
+  result("acknowledge_operation_result", { waitId, generation: 1 });
+  const progress = result("edit", {});
+  const updated = observe();
+  assert.equal(updated.subject.id, start.subject.id);
+  assert.equal(updated.subject.revision, start.subject.revision);
+  assert.equal(updated.evidenceCursor, progress);
+  assert.equal(updated.state, "idle");
+  assert.equal(updated.dependency, null);
+  assert.equal(updated.lastActivity, updated.lastProgress);
+  assert.ok(Number.isFinite(updated.lastProgress));
+  const unknown = observeSupervisorSubject({ ...f.ctx, sessionManager: SessionManager.inMemory() }, f.recipient.agentDir);
+  assert.equal(unknown.coverage, "unknown");
+  assert.equal(unknown.state, "unknown");
+});
 
 test("idle handoff records the exact approval once, without a model turn, and survives a lost receipt", { timeout: 5000 }, async t => {
   const f = await fixture(t);

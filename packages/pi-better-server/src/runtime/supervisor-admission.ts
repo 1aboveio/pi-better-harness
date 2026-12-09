@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { handoffScenario } from "./supervisor-scenarios.ts";
+import { isSupervisorScopeRevision } from "./supervisor-scope.ts";
 
 export type ReviewScenario = "stall-diagnosis" | "scope-review" | "commitment-followup" | typeof handoffScenario;
 type SupervisorSettings = { revision: string; scenarios: readonly unknown[]; sessionIds?: ReadonlySet<string> };
@@ -30,7 +31,7 @@ type Owner = { cwd: string; sessionId: string };
 
 /** One model analysis per daemon. Leases are short and disappear on daemon replacement. */
 export class SupervisorAdmission {
-  private lease?: { token: string; owner: Owner; scenario: ReviewScenario; revision: string; expires: number };
+  private lease?: { token: string; owner: Owner; scenario: ReviewScenario; revision: string; scopeRevision?: string; expires: number };
   private readonly settings: () => SupervisorSettings | undefined;
   private readonly now: () => number;
   constructor(settings: () => SupervisorSettings | undefined, now = Date.now) {
@@ -39,6 +40,8 @@ export class SupervisorAdmission {
   }
   request(owner: Owner, command: Record<string, unknown>) {
     const scenario = command.scenario;
+    const scopeRevision = command.scopeRevision;
+    if (scopeRevision !== undefined && !isSupervisorScopeRevision(scopeRevision)) throw new Error("Invalid Supervisor scope revision");
     if (scenario !== "stall-diagnosis" && scenario !== "scope-review" && scenario !== "commitment-followup" && scenario !== handoffScenario) throw new Error("Unsupported Supervisor scenario");
     const lease = this.lease;
     const settings = this.settings();
@@ -48,12 +51,12 @@ export class SupervisorAdmission {
     if (command.action === "begin") {
       if (this.lease) return { status: "busy" };
       const token = randomUUID();
-      this.lease = { owner, scenario, token, revision, expires: this.now() + 45_000 };
+      this.lease = { owner, scenario, token, revision, scopeRevision, expires: this.now() + 45_000 };
       return { status: "admitted", token };
     }
     if (command.action !== "finish" && command.action !== "release") throw new Error("Unsupported Supervisor action");
     if (!this.lease || this.lease.owner.cwd !== owner.cwd || this.lease.owner.sessionId !== owner.sessionId
-      || this.lease.scenario !== scenario || this.lease.token !== command.token)
+      || this.lease.scenario !== scenario || this.lease.token !== command.token || this.lease.scopeRevision !== scopeRevision)
       return { status: "stale" };
     this.lease = undefined;
     return { status: command.action === "finish" ? "admitted" : "released" };

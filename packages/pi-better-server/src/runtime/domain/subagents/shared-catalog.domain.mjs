@@ -73,9 +73,9 @@ export async function openSharedCatalog(cwd, userRoot = defaultUserRoot(), sessi
             await register();
             return client.request("runtime_supervisor_review", { action: "read-health", verifiedIncident });
         },
-        async review(scenario, action, token) {
+        async review(scenario, action, token, scopeRevision) {
             await register();
-            return client.request("runtime_supervisor_review", { scenario, action, token });
+            return client.request("runtime_supervisor_review", { scenario, action, token, scopeRevision });
         },
         async edit(edit) { await register(); return client.request("runtime_edit_catalog", edit); },
         async scopedAgents(scope) { await register(); return client.request("runtime_get_catalog_scope", { scope }); },

@@ -3,6 +3,7 @@ import type { SupervisorReviewRecord } from "../../../operation-coordinator/src/
 import { readSupervisorSettings, reviewRevision } from "./supervisor-admission.ts";
 import type { SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
 import { eventScenario, handoffScenario, handoffTrigger } from "./supervisor-scenarios.ts";
+import { unknownSupervisorObservation } from "./supervisor-scope.ts";
 
 const triggers = ["healthy-wait", "repeated-read", "commit-change", "tool-outcome", "no-progress", handoffTrigger];
 function text(value: unknown, name: string, max = 256) {
@@ -99,7 +100,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
         return journal.diagnose(row, "Evidence or settings changed");
       return journal.diagnose(row, diagnosis, draft);
     },
-    console(command: Record<string, unknown>) {
+    async console(command: Record<string, unknown>) {
       const filters: SupervisorEventFilters = {};
       if (command.workspace !== undefined) filters.workspace = text(command.workspace, "workspace", 4096);
       if (command.sessionId !== undefined) filters.sessionId = text(command.sessionId, "session ID");
@@ -111,8 +112,11 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
         const enabled = settings?.scenarios.some(scenario => filters.trigger ? scenario === eventScenario(filters.trigger) : scenario === "stall-diagnosis" || scenario === handoffScenario) && (settings.sessionIds === undefined ||
           (filters.sessionId === undefined ? settings.sessionIds.size > 0 : settings.sessionIds.has(filters.sessionId)));
         const covered = filters.workspace && filters.sessionId ? recipients.observing({ workspace: filters.workspace, sessionId: filters.sessionId }) : null;
-        return { ...page, events: page.events.map(publicEvent), coverage: !enabled ? "Supervisor observations are off." :
-          covered === null ? "Observation coverage depends on the owning Pi connection." : covered ? "Owning Pi connected." : "Owning Pi disconnected. Showing saved observations." };
+        const subjectObservation = filters.workspace && filters.sessionId ? enabled && allowed(filters.sessionId) && covered
+          ? await recipients.observeSubject({ workspace: filters.workspace, sessionId: filters.sessionId }) : unknownSupervisorObservation() : undefined;
+        return { ...page, events: page.events.map(publicEvent), subjectObservation, coverage: !enabled ? "Supervisor observations are off." :
+          covered === null ? "Observation coverage depends on the owning Pi connection." : !covered ? "Owning Pi disconnected. Showing saved observations." :
+          subjectObservation?.coverage === "unknown" ? "Current subject observation unavailable. Showing saved observations." : "Owning Pi connected." };
       }
       if (!filters.workspace || !filters.sessionId) throw new Error("Select a workspace and session for this event.");
       const row = journal.get(filters, text(command.eventId, "event ID"));

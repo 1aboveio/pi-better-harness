@@ -6,6 +6,6 @@ export function openSupervisorClient(pi: ExtensionAPI, ctx: ExtensionContext, si
         status: string; token?: string; workspace?: string; expires?: number; timeoutMs?: number; durationMinutes?: number;
     }>;
     sharedReadDiagnosis(verifiedIncident?: string): Promise<{ status: string; incident?: { id: string; recommendation: string } }>;
-    review(scenario: string, action: "begin" | "finish" | "release", token?: string): Promise<{ status: string; token?: string }>;
+    review(scenario: string, action: "begin" | "finish" | "release", token?: string, scopeRevision?: string): Promise<{ status: string; token?: string }>;
     role(): Promise<{ revision: string; instructions: string; model?: string | null; effort?: ThinkingLevel | "off" | null } | undefined>;
 }>;

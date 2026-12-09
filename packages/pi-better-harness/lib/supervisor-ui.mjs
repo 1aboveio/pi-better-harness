@@ -481,8 +481,9 @@ export function mountSupervisorEvents({request, content, actions, status}) {
   footer.append(more); footer.hidden = true;
   panel.append(empty, list, footer);
   const ownerPanel = element("section", undefined, "panel supervisor-owner-actions");
+  const observation = element("div", undefined, "supervisor-subject-observation");
   const loadOwner = ownerActions(request, ownerPanel, status);
-  content.replaceChildren(filters, coverage, ownerPanel, panel);
+  content.replaceChildren(filters, coverage, observation, ownerPanel, panel);
   const refresh = button("Refresh", () => { void loadOwner(scope); void load("live"); });
   refresh.prepend(icon("refresh-cw")); actions.replaceChildren(refresh);
 
@@ -507,7 +508,8 @@ export function mountSupervisorEvents({request, content, actions, status}) {
       ...(row.gate.failure && { [row.gate.mode === "Auto" ? "Fallback reason" : "Classifier failure"]: row.gate.failure }),
       ...(row.gate.circuit && { "Classifier circuit at decision": row.gate.circuit.state === "open" ? `Open until ${new Date(row.gate.circuit.until).toLocaleString()}` : "Closed" }),
     });
-    appendRecord(details, "Scope", { Workspace: row.workspace, Session: row.sessionId, Branch: row.branch, "Outcome revision": row.outcomeRevision });
+    appendRecord(details, "Scope", { Workspace: row.workspace, Session: row.sessionId, Branch: row.branch,
+      [row.outcomeRevision?.startsWith("subject-v1:") ? "Scope revision" : "Outcome revision"]: row.outcomeRevision });
     appendRecord(details, "Evidence", row.evidence);
     appendRecord(details, "Timing", row.timing);
     appendRecord(details, "Diagnosis", row.requested ? "Review requested" : row.diagnosis ?? (row.gate.result === "review" ? "Awaiting diagnosis" : "No diagnosis requested"));
@@ -553,6 +555,22 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     clearTimeout(timer);
     if (!document.hidden) timer = setTimeout(() => load("live"), delay);
   }
+  let subjectSnapshot;
+  function showSubject(snapshot) {
+    const value = JSON.stringify(snapshot);
+    if (subjectSnapshot === value) return;
+    subjectSnapshot = value;
+    observation.replaceChildren();
+    if (snapshot?.coverage !== "observed") return;
+    const { subject, state: currentState, dependency, evidenceCursor, lastActivity, lastProgress } = snapshot;
+    appendRecord(observation, "Current subject", {
+      Instruction: subject.instruction || undefined, State: state(currentState),
+      Dependency: dependency ? `${dependency.waitId} · generation ${dependency.generation}` : "None observed",
+      "Last activity": lastActivity === null ? "Unknown" : new Date(lastActivity).toLocaleString(),
+      "Last progress": lastProgress === null ? "Unknown" : new Date(lastProgress).toLocaleString(),
+      "Evidence cursor": evidenceCursor,
+    });
+  }
   async function load(mode) {
     if (busy) return;
     busy = true;
@@ -573,11 +591,15 @@ export function mountSupervisorEvents({request, content, actions, status}) {
       for (const row of page.events) put(row);
       if (selected && !rows.has(selected.id)) put(selected);
       coverage.textContent = page.coverage;
+      showSubject(page.subjectObservation);
       empty.hidden = rows.size > 0;
       footer.hidden = before === undefined;
       if (page.hasMore) retryDelay = 100;
     } catch {
-      if (version === generation) coverage.textContent = "Events disconnected. Reconnecting from the last saved cursor.";
+      if (version === generation) {
+        coverage.textContent = "Events disconnected. Reconnecting from the last saved cursor.";
+        showSubject(undefined);
+      }
     } finally {
       busy = false;
       refresh.disabled = more.disabled = false;
@@ -593,6 +615,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     history.replaceState(null, "", location.pathname + "?" + new URLSearchParams(scope));
     before = after = undefined;
     rows.clear(); list.replaceChildren(); footer.hidden = empty.hidden = true;
+    showSubject(undefined);
     coverage.textContent = "Checking observation coverage…";
     status.textContent = "";
     void loadOwner(scope);

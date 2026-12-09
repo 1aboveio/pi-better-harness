@@ -20,7 +20,7 @@ export function registerSharedFault(pi: ExtensionAPI, connect: typeof openSuperv
     const setting = scenarioRevision("shared-fault", ctx.sessionManager.getSessionId());
     if (!setting) return;
     const branch = ctx.sessionManager.getBranch();
-    const scope = scopeEvidence(branch);
+    const scope = scopeEvidence(ctx, branch);
     if (!scope) return;
     const operation = digest(JSON.stringify([event.toolName, event.input]));
     const last = [...branch].reverse().find(e => e.type === "custom" && e.customType === ENTRY &&
@@ -48,7 +48,7 @@ export function registerSharedFault(pi: ExtensionAPI, connect: typeof openSuperv
       client = await connect(pi, ctx, signal);
       const { incident } = await client.sharedReadDiagnosis();
       if (!incident || signal.aborted || scenarioRevision("shared-fault", ctx.sessionManager.getSessionId()) !== setting ||
-          ctx.sessionManager.getSessionId() !== session || scopeEvidence(ctx.sessionManager.getBranch())?.revision !== scope.revision ||
+          ctx.sessionManager.getSessionId() !== session || scopeEvidence(ctx)?.revision !== scope.revision ||
           row?.state === "open" && row.incident === incident.id) return;
       const text = `${event.toolName}: ${incident.recommendation}`;
       pi.appendEntry(ENTRY, { operation, revision: scope.revision, incident: incident.id, state: "open", text } satisfies Row);
