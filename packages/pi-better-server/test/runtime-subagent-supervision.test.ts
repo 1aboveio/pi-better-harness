@@ -6,9 +6,10 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createSubagentLaunch } from "../src/runtime/subagent-launch.ts";
-import { findSavedConversation } from "../../pi-better-subagents/continuation.ts";
-import { readMeta, processStartToken } from "../../pi-better-subagents/registry.ts";
 import { processMatchesStart } from "../src/daemon-owner.ts";
+
+const { findSavedConversation } = await import(String("../src/runtime/domain/subagents/continuation.domain.mjs"));
+const { readMeta, processStartToken } = await import(String("../src/runtime/domain/subagents/registry.domain.mjs"));
 
 test("managed runtime launches parentless Supervisor and recovers scoped evidence by run ID", { timeout: 35000 }, async t => {
   const agent = process.env.PI_CODING_AGENT_DIR!;
@@ -109,7 +110,7 @@ test("managed runtime launches parentless Supervisor and recovers scoped evidenc
   const messages = session.getBranch().flatMap(entry => entry.type === "message" ? [entry.message] : []);
   assert.deepEqual(messages.filter(message => message.role === "toolResult").map(message => [message.toolName, message.isError]).sort(),
     [["supervisor_evidence_read", false], ["supervisor_evidence_read", true]]);
-  assert.ok(messages.some(message => message.role === "system" && JSON.stringify(message).includes("original run ID")), "bundled catalog instructions reached the worker");
+  assert.ok(messages.some(message => message.role === "user" && JSON.stringify(message).includes("original run ID")), "bundled catalog instructions reached the worker");
   assert.doesNotMatch(JSON.stringify(session.getBranch()), /pi-better-goal|Foreign synthetic evidence/);
 
   const db = new DatabaseSync(join(agent, "operation-coordinator.sqlite"), { readOnly: true });

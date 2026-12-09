@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { readFileSync, realpathSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
@@ -22,6 +23,7 @@ export default function fixture(pi: ExtensionAPI) {
     models: [{ id: "gpt-4.1", name: "Offline Supervisor", input: ["text"], reasoning: false,
       contextWindow: 128000, maxTokens: 2048, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
     streamSimple(model, context, options) {
+      assert.deepEqual(pi.getActiveTools(), ["supervisor_evidence_read"]);
       const stream = createAssistantMessageEventStream();
       const user = context.messages.find(message => message.role === "user");
       if (JSON.stringify(user?.content).includes("fixture: hold")) {
@@ -31,7 +33,7 @@ export default function fixture(pi: ExtensionAPI) {
         return stream;
       }
       const observed = context.messages.find(message => message.role === "toolResult" && message.toolCallId === "call-observation");
-      const decision = observed?.content.find(part => part.type === "text")?.text;
+      const decision = observed?.role === "toolResult" ? observed.content.find(part => part.type === "text")?.text : undefined;
       const reason = observed ? "stop" : "toolUse";
       const response: AssistantMessage = {
         role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),

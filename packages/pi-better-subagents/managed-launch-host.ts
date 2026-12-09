@@ -435,7 +435,10 @@ export class ManagedSubagentHost {
                         host.current.key = `${host.current.baseKey}:${input.id}`;
                         host.current.digest = launchDigest({ key: host.current.key, runId: host.current.priorRunId });
                         host.journal.accept(host.current.ownerKey, host.current.key, host.current.digest, host.epoch);
-                    } else if (!host.current.supervision) {
+                    } else if (host.current.supervision) {
+                        const permissions = intersectContinuationPermissions({}, host.readPermissions?.());
+                        if (launchDigest(permissions) !== launchDigest(host.current.permissions)) throw new Error("supervision-permissions-changed");
+                    } else {
                         const fresh = host.grant(host.current.authority);
                         if (launchDigest(fresh) !== host.current.grantDigest) throw new Error("launch-authority-changed");
                     }
@@ -563,7 +566,7 @@ export class ManagedSubagentHost {
             return {
                 key: requestId, tool: "subagent_spawn", supervision: true,
                 owner: { workspace }, ownerKey: supervisionOwner(scope), pid: process.pid, start,
-                permissions: this.readPermissions?.() ?? {},
+                permissions: intersectContinuationPermissions({}, this.readPermissions?.()),
                 launchAuthority: { purpose: "supervision", ...scope },
                 params: { prompt, role: "role.supervisor", tools: "supervisor_evidence_read", skills: [],
                     max_minutes: maxMinutes, callback: false, isolation: false, sandbox: false },
