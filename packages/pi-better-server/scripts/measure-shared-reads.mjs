@@ -203,7 +203,11 @@ try {
         taskId: 'sa_resource_active_0', subscribers: count, phase: { history, clients: count },
         diagnostics: async () => {
           const recipientEventLoop = { samples: clientLag.count, maxMs: clientLag.max / 1e6 };
-          return { ...await control.request('runtime_get_metrics'), recipientEventLoop };
+          const id = ++requestId;
+          const trace = waitMessage(server, value => value.type === 'publication-phases' && value.id === id);
+          server.send({ type: 'publication-phases', id });
+          const [phases, component] = await Promise.all([trace, control.request('runtime_get_metrics')]);
+          return { publicationPhases: { watchHints: phases.watchHints, socketWrites: phases.socketWrites }, ...component, recipientEventLoop };
         } });
       assert.ok(entry.eventPublication.ms.max <= 1000, `Committed changes must reach healthy subscribers within 1s: ${JSON.stringify(entry.eventPublication.ms)}`);
       assert.ok(entry.eventPublication.ms.p50 >= 0, 'Event visibility must follow the source commit');

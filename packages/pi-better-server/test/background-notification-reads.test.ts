@@ -399,6 +399,12 @@ for (const count of [1, 16]) {
     const owner = { kind: "parent-session", workspace: root, sessionId: "owner" };
     const scope = { background: true, cwd: root, sessionId: owner.sessionId };
     const legacy = Array.from({ length: count + 1 }, () => legacyTask(root, owner.sessionId));
+    let phase = "seed", started = performance.now();
+    const read = <T>(label: string, run: () => Promise<T>) => {
+      phase = label;
+      started = performance.now();
+      return run();
+    };
     try {
       mkdirSync(join(directory, "observed"), { recursive: true });
       legacy.forEach(task => legacyRegistry.writeMeta(task));
@@ -407,27 +413,35 @@ for (const count of [1, 16]) {
         store.registerOperation({ operationId: id, taskId: id, launchToken: id, owner, observer });
         store.recordTerminalOutcome({ operationId: id, eventId: id, owner, outcome: "succeeded", evidence: [{ kind: "terminal-record", ref: id }] });
       }
-      await executor.livenessReasons();
-      await client.get(scope);
-      const before = await client.request("runtime_get_metrics");
-      const result = await client.get({ ...scope, id: taskId(0) });
+      await read("initial-liveness", () => executor.livenessReasons());
+      await read("warm-scope", () => client.get(scope));
+      const before = await read("baseline-metrics", () => client.request("runtime_get_metrics"));
+      const result = await read("exact-durable", () => client.get({ ...scope, id: taskId(0) }));
       assert.deepEqual(result.rows.map(row => row.meta.terminalOutcome), ["succeeded"]);
       const task = legacy[0]!;
       writeFileSync(legacyRegistry.metaPathFor(task.id), JSON.stringify({ ...task, name: "fresh" }));
-      const exact = await client.get({ ...scope, id: task.id });
+      const exact = await read("exact-legacy-after-edit", () => client.get({ ...scope, id: task.id }));
       assert.deepEqual(exact.rows.map(row => row.meta.name), ["fresh"]);
-      const after = await client.request("runtime_get_metrics");
+      const after = await read("post-read-metrics", () => client.request("runtime_get_metrics"));
       assert.equal(after.background.inputStats - before.background.inputStats, 8);
       assert.equal(after.background.registry.metadataFileReads - before.background.registry.metadataFileReads, 1);
       assert.equal(after.background.registry.indexDirectoryReads, before.background.registry.indexDirectoryReads);
       assert.equal(after.background.registry.indexRevisionChecks - before.background.registry.indexRevisionChecks, 8, "two origin pointers per scope and requested ID");
       for (const id of [taskId(0), task.id]) {
-        assert.deepEqual((await client.get({ ...scope, id, sessionId: "other" })).rows, []);
-        assert.deepEqual((await client.get({ ...scope, id, cwd: root + "-other" })).rows, []);
+        assert.deepEqual((await read(`wrong-session:${id}`, () => client.get({ ...scope, id, sessionId: "other" }))).rows, []);
+        assert.deepEqual((await read(`wrong-workspace:${id}`, () => client.get({ ...scope, id, cwd: root + "-other" }))).rows, []);
       }
       writeFileSync(join(directory, "observed", taskId(0) + ".json"), JSON.stringify({ dismissedAt: Date.now() }));
       writeFileSync(legacyRegistry.metaPathFor(task.id), JSON.stringify({ ...task, dismissedAt: Date.now() }));
-      for (const id of [taskId(0), task.id]) assert.deepEqual((await client.get({ ...scope, id })).rows, []);
+      for (const id of [taskId(0), task.id]) {
+        assert.deepEqual((await read(`dismissed:${id}`, () => client.get({ ...scope, id }))).rows, []);
+      }
+    } catch (error) {
+      const metrics = executor.metrics();
+      console.error(`Exact worker read failure: ${JSON.stringify({ count, phase, elapsedMs: performance.now() - started,
+        observation: executor.observation(), requests: executor.requestReasons(), executor: metrics.executor,
+        background: metrics.background, sourceSubscriptions: metrics.sourceSubscriptions }).slice(0, 8192)}`);
+      throw error;
     } finally {
       client.close(); await executor.close(); store.close(); legacy.forEach(task => legacyRegistry.removeMeta(task));
       rmSync(root, { recursive: true, force: true });
