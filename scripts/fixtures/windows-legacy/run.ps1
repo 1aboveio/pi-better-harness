@@ -1,5 +1,7 @@
 # Run on a fresh disposable x64 VM. Codex setup provisions machine-wide state.
-param([Parameter(Mandatory)][string]$ArchivedLauncher)
+[CmdletBinding(DefaultParameterSetName='Compare')]
+param([Parameter(Mandatory,ParameterSetName='Compare')][string]$ArchivedLauncher,
+      [Parameter(Mandatory,ParameterSetName='Policy')][switch]$Policy)
 $ErrorActionPreference = 'Stop'
 $os = Get-CimInstance Win32_OperatingSystem
 Write-Output "$($os.Caption) $($os.Version).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR) ProductType=$($os.ProductType) $($os.OSArchitecture)"
@@ -26,10 +28,21 @@ try {
     icacls.exe $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
     if ($LASTEXITCODE) { throw 'Cannot protect fixture tree' }
     New-Item -ItemType Directory $bin,$projects,$outside | Out-Null
+    if ($Policy) {
+        $shared = New-Item -ItemType Directory "$root\shared"
+        Grant $shared.FullName '*S-1-1-0:(OI)(CI)M'
+    }
     Copy-Item "$PSScriptRoot\*.cjs" $bin
-    Copy-Item $ArchivedLauncher "$bin\launch.mjs"
+    if ($Policy) {
+        $package = Join-Path $PSScriptRoot '..\..\..\packages\pi-better-sandbox'
+        $harness = New-Item -ItemType Directory "$bin\harness"
+        Copy-Item "$package\*.ts","$package\package.json" $harness.FullName
+    }
+    if (!$Policy) { Copy-Item $ArchivedLauncher "$bin\launch.mjs" }
     Copy-Item (Get-Command node.exe).Source "$bin\node.exe"
-    npm.cmd install --prefix $bin --ignore-scripts --no-audit --no-fund --no-save koffi@3.3.1 '@openai/codex@0.173.0'
+    $dependencies = @('koffi@3.3.1', '@openai/codex@0.173.0')
+    if ($Policy) { $dependencies += @('@earendil-works/pi-coding-agent@1.7.0', 'proper-lockfile@4.1.2') }
+    npm.cmd install --prefix $bin --ignore-scripts --no-audit --no-fund --no-save @dependencies
     if ($LASTEXITCODE) { throw 'Cannot install pinned reference and fixture dependency' }
     $codex = @(Get-ChildItem "$bin\node_modules" -Filter codex.exe -File -Recurse)
     if ($codex.Count -ne 1) { throw 'Expected one native Codex executable' }
@@ -39,8 +52,10 @@ try {
     Write-Output "codex.exe SHA256=$((Get-FileHash $codex).Hash)"
     $owner = Account 'PiOwner'
     $accounts += $owner
-    $runner = Account 'PiRunner'
-    $accounts += $runner
+    if (!$Policy) {
+        $runner = Account 'PiRunner'
+        $accounts += $runner
+    }
     Grant $projects ('*{0}:(OI)(CI)M' -f $owner.User.SID.Value)
     $init = Start-Process "$env:SystemRoot\system32\cmd.exe" -ArgumentList '/d /c mkdir work' -Credential $owner.Cred -LoadUserProfile -WorkingDirectory $projects -Wait -PassThru
     if (!(Test-Path $work) -or (Get-Acl $work).GetOwner([Security.Principal.SecurityIdentifier]) -ne $owner.User.SID) { throw 'Caller must own the workspace' }
@@ -53,8 +68,9 @@ try {
     $profilePath = (Get-CimInstance Win32_UserProfile | Where-Object SID -eq $owner.User.SID.Value).LocalPath
     if (!$profilePath) { throw 'Missing caller profile' }
     $codexHome = Join-Path $profilePath '.codex'
-    foreach ($mode in @('ordinary','codex','candidate')) {
-        if ($mode -eq 'codex') {
+    $modes = if ($Policy) { @('policy') } else { @('ordinary','codex','candidate') }
+    foreach ($mode in $modes) {
+        if ($mode -in @('codex','policy')) {
             Push-Location $work
             try {
                 & $codex sandbox setup --elevated --user $owner.Cred.UserName --codex-home $codexHome
@@ -66,6 +82,7 @@ try {
         [IO.File]::WriteAllText("$outside\marker.txt",'outside-control')
         $credential = if ($mode -eq 'candidate') { $runner.Cred } else { $owner.Cred }
         $argsForNode = '"{0}\observe.cjs" {1} "{2}" "{3}"' -f $bin,$mode,$codex,$codexHome
+        if ($Policy) { $argsForNode = '"{0}\policy.cjs" "{1}" "{2}"' -f $bin,$codex,$codexHome }
         $p = Start-Process "$bin\node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $work -ArgumentList $argsForNode -PassThru -RedirectStandardOutput "$root\$mode.out" -RedirectStandardError "$root\$mode.err"
         $null = $p.Handle
         if (!$p.WaitForExit(155000)) { throw "Observer timed out for $mode" }

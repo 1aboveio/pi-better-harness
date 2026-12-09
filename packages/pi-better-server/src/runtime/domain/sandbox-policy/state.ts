@@ -60,6 +60,7 @@ export type ForegroundSandboxStatus = {
     readonly platform: string;
     readonly backend: SandboxBackendId | undefined;
     readonly executable: string | undefined;
+    readonly windowsWorkspaceAccepted?: boolean;
     /** Reads are never restricted by this sandbox. */
     readonly readPolicy: "unrestricted" | "restricted";
     /** Network policy for confined commands (not the parent Pi provider connection). */
@@ -119,6 +120,7 @@ export class ForegroundSandboxController {
     #denyTemplates: readonly string[] = PACKAGED_DENY_WRITE_TEMPLATES;
     #defaultEnabled = false;
     #sessionOverride: boolean | undefined;
+    #windowsWorkspace = { accepted: false };
     #profileDir: string | undefined;
     #permissions: SandboxPermissionSettings | undefined;
     #policyProblem: string | undefined;
@@ -143,6 +145,7 @@ export class ForegroundSandboxController {
                 : resolveDenyWriteTemplates(this.#denyTemplates, projectRoot, this.#seams),
         );
         this.#defaultEnabled = defaultEnabled;
+        this.#windowsWorkspace = { accepted: false };
         this.#sessionOverride = undefined;
         this.#permissions = undefined;
         this.#policyProblem = undefined;
@@ -157,6 +160,7 @@ export class ForegroundSandboxController {
 
     /** Turn protection off for this session; persistence belongs to the extension. */
     disable(): ForegroundSandboxStatus {
+        this.#windowsWorkspace = { accepted: false };
         this.#sessionOverride = false;
         this.#policyProblem = undefined;
         return this.status();
@@ -164,6 +168,7 @@ export class ForegroundSandboxController {
 
     /** Apply a newly persisted default immediately and clear the session override. */
     applyDefault(defaultEnabled: boolean): ForegroundSandboxStatus {
+        this.selectStrictWorkspace();
         this.#defaultEnabled = defaultEnabled;
         this.#sessionOverride = undefined;
         return this.status();
@@ -174,9 +179,27 @@ export class ForegroundSandboxController {
         return this.#sessionOverride ?? this.#defaultEnabled;
     }
 
+    async selectWindowsWorkspace(confirm: (root: string) => Promise<boolean>): Promise<boolean> {
+        const root = this.#projectRoot;
+        const scope = this.#windowsWorkspace;
+        if (!root || this.#unsafeRootReason || !this.isUserEnabled() || this.status().platform !== "win32") return false;
+        if (!await confirm(root) || scope !== this.#windowsWorkspace || !this.isUserEnabled()) return false;
+        scope.accepted = true;
+        return true;
+    }
+
+    acceptsWindowsWorkspace(root: string): boolean {
+        return this.#windowsWorkspace.accepted && this.#projectRoot === root && this.isUserEnabled();
+    }
+
+    selectStrictWorkspace(): void {
+        this.#windowsWorkspace = { accepted: false };
+    }
+
     /** Apply human-selected profiles. Disabled profiles keep their detail values. */
     setPermissionSettings(settings: SandboxPermissionSettings): ForegroundSandboxStatus {
         this.#permissions = parseSandboxPermissions(settings);
+        this.selectStrictWorkspace();
         this.#policyProblem = undefined;
         this.#sessionOverride = settings.main.enabled;
         return this.status();
@@ -243,6 +266,7 @@ export class ForegroundSandboxController {
                     ...(this.#projectRoot ? [join(this.#projectRoot, ".pi")] : []), ...this.#runtimePaths])
                 : this.#denyWrite,
             platform: support.platform,
+            ...(profile === "main" && support.platform === "win32" ? { windowsWorkspaceAccepted: this.#windowsWorkspace.accepted } : {}),
             readPolicy: enabled && permissions && (permissions.projectFiles === "off" || permissions.outsideProject === "off" || permissions.storedCredentials === "off") ? "restricted" as const : "unrestricted" as const,
             networkPolicy: enabled && permissions?.network === false ? "blocked" as const : "unrestricted" as const,
             ...(this.#permissions ? {
@@ -372,6 +396,7 @@ export class ForegroundSandboxController {
 
     /** Drop the generated profiles this session created. */
     dispose(): void {
+        this.selectStrictWorkspace();
         if (this.#taskScratch) {
             rmSync(this.#taskScratch.path, { recursive: true, force: true });
             this.#taskScratch = undefined;
