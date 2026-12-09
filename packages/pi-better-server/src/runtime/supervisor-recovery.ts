@@ -2,6 +2,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { DatabaseSync } from "node:sqlite";
 import { reviewRevision } from "./supervisor-admission.ts";
 import { openSupervisorDatabase } from "./supervisor-database.ts";
+import { isSupervisorScopeRevision, supervisorSubject, supervisorSubjectOwner } from "./supervisor-scope.ts";
 // @ts-expect-error Generated canonical native grant validation.
 import { canonicalSupervisorSessionFile } from "./domain/background-service/managed-authority.domain.mjs";
 
@@ -9,8 +10,9 @@ type Owner = { workspace: string; sessionId: string };
 type Commitment = { id: string; outcome: string; action: string; verification: string;
   status: "accepted" | "attempted" | "failed" | "verified"; observed?: string; evidence?: string };
 type Update = Commitment & { entry: string; at: string };
+const commitmentKey = (item: Commitment) => JSON.stringify([item.outcome, item.id]);
 
-function readCommitments(branch: SessionEntry[]) {
+function readCommitments(branch: SessionEntry[], scopeRevision: string | undefined) {
   let outcome: string | undefined;
   const records = new Map<string, Update[]>();
   for (const entry of branch) {
@@ -19,20 +21,22 @@ function readCommitments(branch: SessionEntry[]) {
       outcome = (entry.data as { outcome?: { status?: string } } | null)?.outcome?.status === "active" ? entry.id : undefined;
     } else if (entry.customType === "pi-better-harness:supervisor-commitment") {
       const item = entry.data as Commitment | null;
-      if (!item || typeof item.id !== "string" || item.outcome !== outcome || typeof item.action !== "string" ||
+      if (!item || typeof item.id !== "string" || typeof item.outcome !== "string" ||
+          (!isSupervisorScopeRevision(item.outcome) && item.outcome !== outcome) || typeof item.action !== "string" ||
           typeof item.verification !== "string" || !["accepted", "attempted", "failed", "verified"].includes(item.status)) continue;
-      const history = records.get(item.id) ?? [];
+      const key = commitmentKey(item);
+      const history = records.get(key) ?? [];
       const last = history.at(-1);
       if (last?.status === item.status && last.evidence === item.evidence) continue;
       history.push({ id: item.id, outcome: item.outcome, action: item.action.slice(0, 500), verification: item.verification.slice(0, 500),
         status: item.status, observed: typeof item.observed === "string" ? item.observed.slice(0, 500) : undefined,
         evidence: typeof item.evidence === "string" ? item.evidence.slice(0, 256) : undefined, entry: entry.id, at: entry.timestamp });
       if (history.length > 16) history.splice(0, history.length - 16);
-      records.delete(item.id);
-      records.set(item.id, history);
+      records.delete(key);
+      records.set(key, history);
     }
   }
-  return { outcome, records };
+  return { outcome, scopeRevision, records };
 }
 
 export function createSupervisorRecovery(root: string, sources: {
@@ -57,7 +61,11 @@ export function createSupervisorRecovery(root: string, sources: {
     const file = withRecovery(db => db.prepare("SELECT file FROM owners WHERE workspace=? AND session=?").get(owner.workspace, owner.sessionId)?.file);
     if (typeof file !== "string" || canonicalSupervisorSessionFile(file) !== file) return;
     const branch = await sources.branch(owner, file);
-    if (branch && sources.allowed(owner.sessionId)) return readCommitments(branch);
+    if (branch && sources.allowed(owner.sessionId)) {
+      const scopedOwner = supervisorSubjectOwner(root, owner.workspace, owner.sessionId);
+      const subject = scopedOwner && supervisorSubject(scopedOwner, branch);
+      return readCommitments(branch, subject?.revision);
+    }
   }
   return {
     attach(owner: Owner, file: unknown) {
@@ -69,15 +77,31 @@ export function createSupervisorRecovery(root: string, sources: {
     async list(owner: Owner) {
       const view = await load(owner);
       if (!view) return { commitments: [], available: false };
+      const histories = [...view.records.values()].reverse().slice(0, 32);
+      // The live recipient knows the Assignment and attempt. One check of the newest
+      // entry per revision also verifies earlier entries on the same persisted branch.
+      const checks = new Map<string, Promise<boolean | undefined> | undefined>();
+      for (const history of histories) {
+        const item = history.at(-1)!;
+        if (isSupervisorScopeRevision(item.outcome) && !checks.has(item.outcome) && checks.size < 16) {
+          checks.set(item.outcome, sources.current(owner, item.entry, item.outcome));
+        }
+      }
+      const verified = new Map(await Promise.all([...checks].map(async ([binding, check]) => [binding, await check] as const)));
+      if (!sources.allowed(owner.sessionId)) return { commitments: [], available: false };
       const revision = setting(owner);
       return withRecovery(db => {
         const reminder = db.prepare("SELECT due FROM reminders WHERE workspace=? AND session=? AND outcome=? AND commitment=?");
-        return { available: true, commitments: [...view.records.values()].reverse().slice(0, 32).map(history => {
+        return { available: true, commitments: histories.flatMap(history => {
           const item = history.at(-1)!;
+          const scoped = isSupervisorScopeRevision(item.outcome);
+          const live = verified.get(item.outcome) === true;
+          const detached = checks.has(item.outcome) && checks.get(item.outcome) === undefined;
+          if (scoped && !live && !(detached && item.outcome === view.scopeRevision)) return [];
           const due = reminder.get(owner.workspace, owner.sessionId, item.outcome, item.id)?.due;
-          const active = item.outcome === view.outcome && item.status !== "verified";
-          return { ...item, history, canRemind: !!revision && active && due === undefined,
-            ...(typeof due === "number" && { reminder: { due, status: !active ? "retired" : due <= now() ? "due" : "scheduled" } }) };
+          const active = (scoped ? live : item.outcome === view.outcome) && item.status !== "verified";
+          return [{ ...item, history, canRemind: !!revision && active && due === undefined,
+            ...(typeof due === "number" && { reminder: { due, status: !active ? "retired" : due <= now() ? "due" : "scheduled" } }) }];
         }) };
       });
     },
@@ -88,12 +112,16 @@ export function createSupervisorRecovery(root: string, sources: {
       if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > 1440) throw new Error("Enter 1–1440 minutes.");
       if (!revision || typeof commitmentId !== "string" || commitmentId.length > 256) throw stale();
       const view = await load(owner);
-      const item = view?.records.get(commitmentId)?.at(-1);
-      if (!item || item.status === "verified" || item.outcome !== view?.outcome || item.entry !== commitmentEntry) throw stale();
-      const verified = sources.current(owner, item.entry, item.outcome);
-      if (verified && !await verified) throw stale();
+      const item = view && [...view.records.values()].map(history => history.at(-1)!).find(row => row.id === commitmentId && row.entry === commitmentEntry);
+      if (!view || !item || item.status === "verified") throw stale();
+      const scoped = isSupervisorScopeRevision(item.outcome);
+      if (!scoped && item.outcome !== view.outcome) throw stale();
+      const legacyCheck = scoped ? undefined : sources.current(owner, item.entry, item.outcome);
+      if (legacyCheck && !await legacyCheck) throw stale();
       const current = await load(owner);
-      if (current?.outcome !== item.outcome || current.records.get(item.id)?.at(-1)?.entry !== item.entry || setting(owner) !== revision) throw stale();
+      if (!current || current.records.get(commitmentKey(item))?.at(-1)?.entry !== item.entry || !scoped && item.outcome !== current.outcome) throw stale();
+      if (scoped && await sources.current(owner, item.entry, item.outcome) !== true) throw stale();
+      if (!sources.allowed(owner.sessionId) || setting(owner) !== revision) throw stale();
       return withRecovery(db => {
         const due = now() + minutes * 60_000;
         const result = db.prepare("INSERT OR IGNORE INTO reminders VALUES(?, ?, ?, ?, ?)").run(owner.workspace, owner.sessionId, item.outcome, item.id, due);
