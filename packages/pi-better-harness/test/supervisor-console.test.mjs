@@ -874,6 +874,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const { captureDeliveryWatch, consumeDeliveryWatchTerminal } = await import("../../pi-better-server/src/runtime/delivery-drift-intake.ts");
   const { waitFor } = await import("../../pi-better-server/test/helpers.ts");
   const { openStore } = await import("../../operation-coordinator/src/store.ts");
+  const { Type } = await import("typebox");
   const root = realpathSync(mkdtempSync(join(tmpdir(), "sv-")));
   const ownerDir = join(root, "owner"), otherDir = join(root, "other");
   for (const agentDir of [ownerDir, otherDir]) mkdirSync(agentDir);
@@ -886,8 +887,12 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.ok(serverDir, "a private daemon socket directory is available");
   writeFileSync(join(ownerDir, "server-registration-v1.json"), JSON.stringify({version:1, agentDir:ownerDir, serverDir}));
   writeFileSync(join(ownerDir, "models.json"), JSON.stringify({providers:{"fixture-diagnosis":{
-    baseUrl:"https://example.invalid", api:"openai-completions", apiKey:"fixture-token", models:[{id:"fixture-model"}],
+    baseUrl:"http://127.0.0.1:1", api:"openai-completions", apiKey:"fixture-token", models:[{id:"fixture-model"}],
   }}}));
+  // The foreground registry serves legacy Outcome diagnoses. The Daemon's investigation has its own Pi process.
+  writeFileSync(join(ownerDir, "settings.json"), JSON.stringify({piBetterHarness:{subagents:{providerExtensions:{
+    "fixture-diagnosis": new URL("./fixtures/supervisor-inventory-model.ts", import.meta.url).pathname,
+  }}}}));
   const oldDir = process.env.PI_CODING_AGENT_DIR;
   const oldStall = process.env.PI_BETTER_STALL_MS;
   const oldWake = process.env.PI_BETTER_GOAL_DISABLE_WAKE;
@@ -935,6 +940,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     await Promise.race([once(daemon, "message"), once(daemon, "exit").then(([code, signal]) => { throw Error(`Supervisor daemon exited before ready (${code ?? signal})`); })]);
   }
   let diagnosisCalls = 0, classifierCalls = 0, handoffDiagnoses = 0, handoffClassifications = 0, answerAdvice = true, decision = "skip", deferred;
+  let steeringFixture;
   const classifierModel = { provider:"fixture-classifier", id:"gate" };
   async function headless(agentDir, sessionManager = SessionManager.inMemory(root), withBackground = false, executionReply) {
     const settingsManager = SettingsManager.inMemory({});
@@ -951,7 +957,10 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
         if (handoff) handoffDiagnoses++;
         const answer = handoff ? {disposition:"unverified blocker or premature delegation"} :
           answerAdvice ? {advice:"Inspect the build state.", evidence:["observation"], expected:"See a new stage.", steps:[]} : {advice:null};
-        const content = !handoff && executionReply ? executionReply(context.messages) : [{type:"text", text:JSON.stringify(answer)}];
+        const fixtureTurn = steeringFixture && steeringFixture.manager === sessionManager &&
+          JSON.stringify(context.messages.at(-1)).includes("Run the foreground fixture tool.");
+        const content = fixtureTurn ? [{type:"toolCall", id:"supervisor-live-fixture", name:"supervisor_live_fixture", arguments:{}}] :
+          !handoff && executionReply ? executionReply(context.messages) : [{type:"text", text:JSON.stringify(answer)}];
         const stopReason = content.some(block => block.type === "toolCall") ? "toolUse" : "stop";
         const message = {role:"assistant", api:model.api, provider:model.provider, model:model.id, stopReason, timestamp:Date.now(),
           content, usage:{...cost, totalTokens:0, cost:{...cost, total:0}}};
@@ -962,7 +971,24 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     });
     const resourceLoader = new DefaultResourceLoader({cwd:root, agentDir, settingsManager,
       noExtensions:true, noSkills:true, noContextFiles:true, noPromptTemplates:true, noThemes:true,
-      extensionFactories:[...(withBackground ? [background] : []), pi => { extension = pi; installSupervisor(pi, openSupervisorClient); }],
+      extensionFactories:[...(withBackground ? [background] : []), pi => {
+        extension = pi;
+        installSupervisor(pi, openSupervisorClient);
+        if (!withBackground) return;
+        pi.registerTool({ name:"supervisor_live_fixture", label:"Fixture tool", description:"Hold a foreground tool open", parameters:Type.Object({}),
+          async execute() {
+            steeringFixture.toolStarted.resolve();
+            await steeringFixture.toolRelease.promise;
+            return { content:[{type:"text", text:"Fixture tool finished."}], details:{} };
+          },
+        });
+        pi.on("message_end", ({ message }) => {
+          if (steeringFixture && message.role === "custom" && message.details?.deliveryId === steeringFixture.deliveryId) {
+            steeringFixture.writeStarted.resolve();
+            return steeringFixture.writeRelease.promise;
+          }
+        });
+      }],
     });
     await resourceLoader.reload();
     settingsManager.setProjectTrusted(true);
@@ -1012,7 +1038,8 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   }
 
   await startRuntime();
-  const manager = SessionManager.create(root, ownerDir);
+  // Use the normal session directory so the investigator's Pi CLI does not migrate live transcripts.
+  const manager = SessionManager.create(root);
   const seed = { input:0, output:0, cacheRead:0, cacheWrite:0 };
   const persist = manager => manager.appendMessage({role:"assistant", api:"openai-completions", provider:"fixture-diagnosis", model:"fixture-model",
     stopReason:"stop", timestamp:Date.now(), content:[{type:"text", text:"Prepared fixture."}], usage:{...seed, totalTokens:0, cost:{...seed,total:0}}});
@@ -1028,7 +1055,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   registerLocalSessions({on:(name, callback) => localHooks.set(name, callback)}, ownerDir);
   localHooks.get("session_start")({}, {hasUI:true, mode:"tui", isIdle:() => true, cwd:root, sessionManager:manager});
   t.after(() => localHooks.get("session_shutdown")());
-  const peerManager = SessionManager.create(root, ownerDir);
+  const peerManager = SessionManager.create(root);
   persist(peerManager);
   peerManager.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Check the same build", status:"active"}});
   peerManager.appendCustomEntry("fixture-branch", {});
@@ -1275,7 +1302,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const user = (manager, content) => manager.appendMessage({role:"user", content, timestamp:Date.now()});
   const toolMessage = (manager, toolName, toolCallId, text, isError = false) => manager.appendMessage({role:"toolResult", toolName, toolCallId,
     timestamp:Date.now(), isError, content:[{type:"text", text}]});
-  const perfManager = SessionManager.create(root, ownerDir);
+  const perfManager = SessionManager.create(root);
   persist(perfManager);
   perfManager.appendCustomEntry(OUTCOME_ENTRY, {version:1, outcome:{objective:"Run a local check", status:"active"}});
   const perfOwner = await headless(ownerDir, perfManager);
@@ -1284,7 +1311,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const peerReads = [];
   for (const count of [1, 16]) {
     while (peerManagers.length < count) {
-      const neighbor = SessionManager.create(root, ownerDir);
+      const neighbor = SessionManager.create(root);
       persist(neighbor);
       neighbor.appendCustomEntry("fixture-branch", {});
       await headless(ownerDir, neighbor);
@@ -1355,11 +1382,11 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
 
   let readCount = 0;
   const read = path => owner.result("read", {path}, {toolCallId:`read-${++readCount}`, content:[{type:"text", text:"Same bounded fixture"}]});
-  const matchReads = async path => {
-    await read(path);
+  const matchReads = async (path, readFixture = read) => {
+    await readFixture(path);
     await delay(5); // Cross the production detector's positive minimum interval.
-    await read(path);
-    await read(path);
+    await readFixture(path);
+    await readFixture(path);
   };
   await changeTriggers({...ruleSettings, conditions:["tool-success", "repeated-read"]});
   const overlapCursor = (await api("events", scope)).cursor;
@@ -1441,6 +1468,115 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
   assert.deepEqual(steering(peerManager), []);
 
+  const startForegroundFixture = async (recipient, reviewId) => {
+    const tools = { manager:recipient.manager, deliveryId:`supervisor:${reviewId}`,
+      toolStarted:Promise.withResolvers(), toolRelease:Promise.withResolvers(),
+      writeStarted:Promise.withResolvers(), writeRelease:Promise.withResolvers() };
+    steeringFixture = tools;
+    const foreground = recipient.session.sendCustomMessage({customType:"fixture", content:"Run the foreground fixture tool.", display:false}, {triggerTurn:true});
+    foreground.catch(() => {});
+    t.after(async () => { tools.toolRelease.resolve(); tools.writeRelease.resolve(); await foreground; });
+    await Promise.race([tools.toolStarted.promise, foreground.then(() => assert.fail("Pi settled before the fixture tool"))]);
+    return {tools, foreground};
+  };
+  const fact = label => browser("eval", `[...document.querySelectorAll('dt')].find(item => item.textContent === ${JSON.stringify(label)})?.nextElementSibling.textContent`);
+  await changeTriggers({...ruleSettings, conditions:["repeated-read"]});
+  // Arm the crash fixture only for the Outcome delivery below.
+  writeFileSync(droppedReceipt, "disabled for instruction-only delivery");
+  const instructionManager = SessionManager.create(root);
+  persist(instructionManager);
+  const instructionOwner = await headless(ownerDir, instructionManager, true);
+  const instruction = "Check the local inventory and identify its current stage.";
+  await instructionOwner.session.prompt(instruction);
+  const instructionScope = {workspace:root, sessionId:instructionManager.getSessionId(), includeSubject:true};
+  const instructionView = await waitFor("the instruction-only owner is attached", async () => {
+    const {subjectObservation} = await api("events", instructionScope);
+    return subjectObservation?.coverage === "observed" && subjectObservation;
+  });
+  assert.equal(instructionView.subject.instruction, instruction);
+  assert.equal(instructionView.subject.outcomeId, undefined);
+  assert.equal(instructionView.subject.goalId, undefined);
+  const beforeInstructionDiagnosis = diagnosisCalls;
+  writeFileSync(join(root, "inventory-stage"), "The inventory is staged for inspection.");
+  await matchReads("inventory-stage", path => instructionOwner.result("read", {path}, {content:[{type:"text", text:"Same bounded fixture"}]}));
+  const instructionEvent = await waitFor("the instruction-only stall has a review", async () => {
+    const [event] = (await api("events", {...instructionScope, trigger:"repeated-read"})).events;
+    if (event && (event.gate.result !== "review" || event.diagnosis && !event.reviewId))
+      assert.fail(JSON.stringify({event, providerCalls:diagnosisCalls - beforeInstructionDiagnosis}));
+    return event?.reviewId && event;
+  });
+  const { reviewId:instructionReviewId, investigation } = instructionEvent;
+  assert.equal(instructionEvent.sessionId, instructionScope.sessionId);
+  assert.equal(investigation?.status, "accepted", JSON.stringify(instructionEvent));
+  assert.deepEqual(investigation.evidence.map(({source, target}) => [source, target]), [["file", "inventory-stage"]]);
+  assert.equal(diagnosisCalls, beforeInstructionDiagnosis);
+  const instructionDraft = await api("open", {id:instructionReviewId});
+  assert.equal(instructionDraft.outcomeRevision, instructionView.subject.revision);
+  await open(web, "/supervisor/pending");
+  await browser("find", "role", "link", "click", "--name", "Send steering · Repeated-read stall", "--exact");
+  await browser("wait", "--text", "Inspect the build state.");
+  const instructionRun = await startForegroundFixture(instructionOwner, instructionReviewId);
+  const instructionApproved = "Inspect the inventory stage.\nUse only the local records.";
+  await browser("find", "role", "button", "click", "--name", "Edit & send", "--exact");
+  await browser("fill", ".supervisor-confirmation textarea", instructionApproved);
+  await browser("find", "role", "button", "click", "--name", "Send to session", "--exact");
+  await browser("wait", "--text", "Approved text");
+  assert.equal(await fact("Handoff"), '"Awaiting boundary"');
+  const instructionFile = instructionManager.getSessionFile();
+  assert.deepEqual(steering(SessionManager.open(instructionFile)), []);
+  instructionRun.tools.toolRelease.resolve();
+  await Promise.race([instructionRun.tools.writeStarted.promise, instructionRun.foreground.then(() => assert.fail("Pi settled before instruction-only steering"))]);
+  const queued = await waitFor("the instruction-only handoff is queued before persistence", async () => {
+    const row = await api("open", {id:instructionReviewId});
+    return row.handoff === "queued" && row;
+  });
+  assert.equal(queued.transcript, "unverified");
+  assert.equal(queued.receipt, null);
+  assert.deepEqual(steering(SessionManager.open(instructionFile)), []);
+  instructionRun.tools.writeRelease.resolve();
+  await instructionRun.foreground;
+  steeringFixture = undefined;
+  const deliveredReview = await waitFor("the instruction-only receipt is durable", async () => {
+    const row = await api("open", {id:instructionReviewId});
+    return row.receipt && row;
+  });
+  const instructionLog = SessionManager.open(instructionFile);
+  const [instructionMessage] = steering(instructionLog);
+  assert.deepEqual(steering(instructionLog).map(entry => [entry.content, entry.display, entry.details.deliveryId]),
+    [[instructionApproved, true, instructionRun.tools.deliveryId]]);
+  const instructionBranch = instructionLog.getBranch();
+  const messageIndex = instructionBranch.findIndex(entry => entry.id === instructionMessage.id);
+  assert.ok(messageIndex > 0 && instructionBranch.slice(0, messageIndex).some(entry => entry.id === instructionDraft.branch));
+  assert.equal(deliveredReview.approvedText, instructionApproved);
+  assert.equal(deliveredReview.receipt.entryId, instructionMessage.id);
+  assert.equal(deliveredReview.attempts.count, 1);
+  const receiptStore = openStore({path:join(ownerDir, "operation-coordinator.sqlite")});
+  try {
+    const {delivery} = receiptStore.supervisorReviews().getById(instructionReviewId);
+    assert.equal(delivery.status, "delivered");
+    assert.equal(delivery.deliveryId, instructionRun.tools.deliveryId);
+    assert.equal(delivery.approvedText, instructionApproved);
+    assert.equal(delivery.owner.sessionId, instructionScope.sessionId);
+    assert.equal(delivery.owner.branchId, instructionDraft.branch);
+    assert.deepEqual(delivery.receipt, deliveredReview.receipt);
+  } finally { receiptStore.close(); }
+  assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
+  assert.deepEqual(steering(peerManager), []);
+  await browser("find", "role", "button", "click", "--name", "Refresh", "--exact");
+  await browser("wait", "--text", "Recipient receipt", "--timeout", "6500").catch(async error => {
+    t.diagnostic(await browser("snapshot"));
+    throw error;
+  });
+  await browser("find", "text", "Recipient receipt", "click", "--exact");
+  await browser("wait", "--text", instructionMessage.id);
+  assert.equal(await fact("Model request inclusion"), '"Unknown"');
+  if (captures) await browser("screenshot", join(captures, "1172-instruction-receipt.png"), "--full");
+  t.diagnostic(JSON.stringify({case:"instruction-only native steering", reviewId:instructionReviewId, sessionId:instructionScope.sessionId,
+    investigationRunId:investigation.runId, branchId:instructionDraft.branch, deliveryId:instructionRun.tools.deliveryId, entryId:instructionMessage.id,
+    approvedText:instructionApproved, visibleEntries:1, modelInclusion:"unknown"}));
+
+  rmSync(droppedReceipt);
+  await changeTriggers(ruleSettings);
   await settingsLink();
   const scopePicker = "#supervisor-scope";
   const ownerCheckbox = `input[type="checkbox"][value=${JSON.stringify(manager.getSessionId())}]`;
@@ -1479,6 +1615,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     (await api("open", {id:removed.id})).delivery === "stale");
   assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
 
+  await changeTriggers({...ruleSettings, conditions:["repeated-read"]});
   const callsBeforeDraft = diagnosisCalls;
   const draft = await draftFor("removed-scope", removed.id);
   await read("removed-scope");
@@ -1518,6 +1655,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await browser("find", "role", "link", "click", "--name", "Send steering · Repeated-read stall", "--exact");
   await browser("wait", "--text", "Inspect the build state.");
   assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
+  const {tools, foreground} = await startForegroundFixture(owner, draft.id);
   await browser("find", "role", "button", "click", "--name", "Edit & send", "--exact");
   const approved = "Check the current build stage.\nKeep the original scope.";
   await browser("fill", ".supervisor-confirmation textarea", approved);
@@ -1530,6 +1668,26 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await browser("find", "role", "button", "click", "--name", "Edit & send", "--exact");
   await browser("fill", ".supervisor-confirmation textarea", approved);
   await browser("eval", `new BroadcastChannel('steer-race').postMessage(true); ${clickSend}`);
+  await waitFor("browser confirmation while the foreground tool is active", async () => (await api("open", { id:draft.id })).decision === "confirmed").catch(async error => {
+    t.diagnostic(await browser("snapshot"));
+    t.diagnostic(JSON.stringify(await api("open", { id:draft.id })));
+    throw error;
+  });
+  await browser("wait", "--text", "Approved text");
+  assert.equal(await fact("Handoff"), '"Awaiting boundary"');
+  assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
+  tools.toolRelease.resolve();
+  await Promise.race([tools.writeStarted.promise, foreground.then(() => assert.fail("Pi settled before native steering"))]);
+  await waitFor("native steering queue observed before persistence", async () => (await api("open", { id:draft.id })).handoff === "queued");
+  await browser("find", "role", "button", "click", "--name", "Refresh", "--exact");
+  await browser("wait", "--text", "Model request inclusion");
+  assert.equal(await fact("Handoff"), '"Queued"');
+  assert.equal(await fact("Transcript"), '"Unverified"');
+  assert.equal(await fact("Model request inclusion"), '"Unknown"');
+  assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
+  tools.writeRelease.resolve();
+  await foreground;
+  steeringFixture = undefined;
   assert.deepEqual(await lost, [null, "SIGKILL"]);
   await browser("tab", "close", "steering-race");
   assert.ok(existsSync(droppedReceipt));
@@ -1801,7 +1959,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
 
   if (process.env.PI_SUPERVISOR_HANDOFF_PILOT === "1") {
     await changeTriggers({...ruleSettings, mode:"Decision", classifier:"fixture-classifier/handoff-gate", conditions:[]});
-    const pilotManager = SessionManager.create(root, ownerDir);
+    const pilotManager = SessionManager.create(root);
     persist(pilotManager);
     const pilotPath = "docs/local-inventory.md";
     writeFileSync(join(root, pilotPath), "Local inventory fixture contains three records.\n");

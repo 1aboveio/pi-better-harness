@@ -129,6 +129,9 @@ function reviewDetail(review, request, refresh, refreshButton, status) {
     ["Delivery", state(review.delivery, "No delivery recorded")],
     ["Read", review.readAt == null ? "Unread" : instant(review.readAt)]
   ];
+  if (review.handoff) fields.push(
+    ["Handoff", state(review.handoff)], ["Transcript", state(review.transcript)], ["Model request inclusion", state(review.modelInclusion)],
+  );
   for (const [label, value] of fields) {
     const detail = element("dd"); detail.append(value || "Unavailable"); facts.append(element("dt", label), detail);
   }

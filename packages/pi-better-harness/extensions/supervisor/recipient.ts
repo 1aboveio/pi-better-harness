@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DaemonClient } from "pi-better-server/src/client.ts";
 import { socketPathFor } from "pi-better-server/src/runtime/socket.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SUPERVISOR_RECIPIENT_PAGE_SIZE, supervisorRecipientHintPath, withSupervisorRecipientWriter, type SupervisorWake } from "pi-better-server/src/runtime/supervisor-recipient.ts";
@@ -9,20 +9,46 @@ import type { SupervisorEvent } from "../../../operation-coordinator/src/supervi
 import { prepareCatalogHostGrant } from "pi-better-subagents/catalog-host-admission.ts";
 import { reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
 import { readGoalPreferences } from "pi-better-goal/src/preferences.ts";
+import { createCallbackRunBoundary } from "pi-better-background-tasks/src/shared-callback-batcher.ts";
 import { restoreOutcome } from "../task-context/outcome-state.ts";
 import { scenarioRevision } from "../settings/supervisor.ts";
 import { handoffScenario, isEventScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 import { isSupervisorScopeRevision, matchesSupervisorScope, supervisorSubjectOwner } from "pi-better-server/src/runtime/supervisor-scope.ts";
-import { reconcileSupervisorDelivery } from "./delivery.ts";
 import { supervisorAssignment } from "pi-better-subagents/supervisor-client.mjs";
+import { reconcileSupervisorDelivery, SUPERVISOR_DELIVERY } from "./delivery.ts";
 import { observeSupervisorSubject } from "./evidence.ts";
 import { verifyRuntimeOwner, type EmbeddedHost, type RuntimeOwner } from "../shared-runtime-profile.ts";
 
-type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery };
+type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery; eventId?: string; scopeOnly?: boolean };
 type RecipientClient = Pick<DaemonClient, "call" | "close">;
-type Attachment = { client: RecipientClient; agentDir: string; writerId: string; revision?: number; probe?: boolean; stopWake?(): void };
+type Attachment = {
+  client: RecipientClient; agentDir: string; writerId: string; steeringReservations?: boolean;
+  revision?: number; probe?: boolean; stopWake?(): void;
+};
 const scenario = "delivery-drift";
 const RECIPIENT_REPAIR_MS = 4500;
+const treeOperationsKey = Symbol.for("pi-better-harness:supervisor-tree-operations");
+
+function trackTreeOperations() {
+  type TreeOperations = WeakMap<ExtensionContext["sessionManager"], number>;
+  const prototype = AgentSession.prototype;
+  const navigate = prototype.navigateTree as AgentSession["navigateTree"] & { [treeOperationsKey]?: TreeOperations };
+  if (navigate?.[treeOperationsKey]) return navigate[treeOperationsKey];
+  if (typeof navigate !== "function" || !Object.getOwnPropertyDescriptor(prototype, "navigateTree")?.writable) return;
+  const active: TreeOperations = new WeakMap();
+  // Pi 0.82.1 emits session_tree only on success. The SDK call settles on every exit.
+  prototype.navigateTree = Object.assign(async function (this: AgentSession, ...args: Parameters<AgentSession["navigateTree"]>) {
+    const manager = this.sessionManager;
+    active.set(manager, (active.get(manager) ?? 0) + 1);
+    try { return await navigate.apply(this, args); }
+    finally {
+      const remaining = active.get(manager)! - 1;
+      if (remaining) active.set(manager, remaining);
+      else active.delete(manager);
+    }
+  }, { [treeOperationsKey]: active });
+  return active;
+}
 
 export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: RuntimeOwner, events?: {
   verify(ctx: ExtensionContext, id: string, branch?: string): boolean;
@@ -45,6 +71,13 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   const waiting = new Set<(value?: Attachment) => void>();
   let eventWake = false;
   let readingEvents = false;
+  const run = createCallbackRunBoundary();
+  const treeOperations = embedded ? undefined : trackTreeOperations();
+  let live: Dispatch | undefined;
+  let receiptReady = false;
+  let untrackedTree = false;
+  const canConfineSteering = (active: ExtensionContext) => !!treeOperations && !untrackedTree && !treeOperations.has(active.sessionManager);
+
   let lastObservation: { active: ExtensionContext; leaf: string | null; idle: boolean; snapshot: ReturnType<typeof observeSupervisorSubject> } | undefined;
   function subjectObservation(active: ExtensionContext, agentDir?: string) {
     const file = active.sessionManager.getSessionFile();
@@ -113,17 +146,17 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       scheduled = false;
       const active = ctx;
       if (!active) return;
-      if (!available()) { opening?.abort(); connection?.client.close(); return; }
-      if (!connection && (active.isIdle() || events && scenarioRevision("stall-diagnosis", active.sessionManager.getSessionId()))) void attach(active);
-      else if (connection && active.isIdle()) {
-        if (eventWake && !readingEvents) void readRequests(active, connection);
-        if (full || wakes.size || connection.probe) void drain(active, connection);
+      if (!available() && !live) { opening?.abort(); connection?.client.close(); return; }
+      if (!connection) void attach(active);
+      else {
+        if (active.isIdle() && eventWake && !readingEvents) void readRequests(active, connection);
+        if (receiptReady || active.isIdle() && (full || wakes.size || connection.probe)) void drain(active, connection);
       }
     });
   }
 
   function reconnect(active: ExtensionContext) {
-    if (ctx !== active || retry || reconnects >= 7 || !available()) return;
+    if (ctx !== active || retry || reconnects >= 7 || !(available() || live)) return;
     const delay = 250 * 2 ** reconnects++;
     retry = setTimeout(() => { retry = undefined; schedule(); }, delay);
     retry.unref();
@@ -174,7 +207,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     let grant: ReturnType<typeof prepareCatalogHostGrant> | undefined;
     let serverDir: string | undefined;
     const observeRestart = () => {
-      if (serverDir && ctx === active && available()) {
+      if (serverDir && ctx === active && (available() || live)) {
         stopRuntimeWatch ??= observeNames(serverDir, ["pi-server.sock", "daemon-owner"], runtimeChanged);
       }
     };
@@ -234,7 +267,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         if (data?.status !== "attached" || typeof data.writerId !== "string") throw new Error("Missing Supervisor recipient writer fence");
         signal.throwIfAborted();
         if (ctx !== active) throw new Error("Pi recipient session changed");
-        connection = { client: attached, agentDir, writerId: data.writerId };
+        connection = { client: attached, agentDir, writerId: data.writerId, steeringReservations: data.steeringReservations === true };
         attachWake(connection, grant.authority, data.recipientRevision);
         for (const finish of waiting) finish(connection);
         eventWake = !!events?.requested && !!scenarioRevision("stall-diagnosis", active.sessionManager.getSessionId());
@@ -306,18 +339,21 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     }
   }
 
-  async function drain(active: ExtensionContext, attachment: Attachment) {
+  async function drain(active: ExtensionContext, attachment: Attachment, signal?: AbortSignal) {
     const { client, agentDir, writerId } = attachment;
     draining = true;
     const current = () => ctx === active && connection === attachment ? active : undefined;
     const idle = () => current() && active.isIdle();
+    const steering = () => current() && signal && !signal.aborted && !active.isIdle() && run.canSteer() && canConfineSteering(active) && !live;
+    const eligibleBoundary = signal ? steering : idle;
     const request = async (action: string, fields: Record<string, unknown>) => {
-      const timeout = setTimeout(() => client.close(), action === "check" || action === "claim" ? 16_000 : 5000);
+      const timeout = setTimeout(() => client.close(), action === "check" || action === "claim" || action === "reserve" ? 16_000 : 5000);
       timeout.unref();
       try { return (await client.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action, ...fields })).data; }
       finally { clearTimeout(timeout); }
     };
-    const process = async ({ scenario, delivery, eventId, scopeOnly }: Dispatch & { eventId?: string; scopeOnly?: boolean }) => {
+    const process = async (item: Dispatch, receiptOnly = false) => {
+      const { scenario, delivery, eventId, scopeOnly } = item;
       const { id: reviewId, deliveryId, owner, outcomeRevision, approvedText, attempts } = delivery;
       const branch = owner.branchId;
       if (!branch || !current()) return;
@@ -325,39 +361,62 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       const generation = boundaryGeneration;
       const binding = { reviewId, deliveryId };
       const eventFresh = () => scopeOnly || !isEventScenario(scenario) || !!eventId && events?.verify(active, eventId, branch) === true;
+      const eligible = () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario, owner.sessionId) === revision &&
+        eventFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId, outcomeRevision);
       let claimId: string | undefined;
+      let refusedBeforeSend = false;
+      async function releaseUnsentClaim() {
+        if (!claimId || !current()) return;
+        const { status } = await request("release-unsent", { ...binding, claimId });
+        if (status !== "released" || !current()) return;
+        wakes.delete(reviewId);
+        defer(generation);
+      }
       const result = await reconcileSupervisorDelivery(pi, {
         agentDir: getAgentDir(),
         currentContext: current,
-        allowsNoTurnAppend: () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario, owner.sessionId) === revision &&
-          eventFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId, outcomeRevision),
+        allowsNoTurnAppend: () => !signal && eligible(),
+        allowsSteer: () => !!steering() && eligible(),
         async claimPending() {
-          if (!idle()) return false;
-          const reply = await request("claim", binding);
+          if (!eligibleBoundary()) return false;
+          const reply = await request(signal ? "reserve" : "claim", binding);
           if (reply.status !== "claimed") return false;
           if (typeof reply.claimId !== "string") throw new Error("Missing Supervisor recipient claim ID");
           claimId = reply.claimId;
           return true;
         },
+        async armSteering() {
+          if (!claimId || !steering()) return false;
+          const reply = await request("arm", { ...binding, claimId });
+          if (reply.status !== "armed" || typeof reply.claimId !== "string") return false;
+          claimId = reply.claimId;
+          return true;
+        },
         appendAsCurrentWriter(append) {
           return withSupervisorRecipientWriter(agentDir, owner, writerId, () => {
+            if (signal && (!steering() || !eligible())) {
+              refusedBeforeSend = true;
+              return false;
+            }
             append();
             return true;
           }) === true;
         },
-        async releaseUnsentClaim() {
-          if (!claimId || !current()) return;
-          const { status } = await request("release-unsent", { ...binding, claimId });
-          if (status !== "released" || !current()) return;
-          wakes.delete(reviewId);
-          defer(generation);
-        },
+        steeringInvoked() { live = item; },
+        releaseUnsentClaim,
       }, { deliveryId, owner: { workspace: owner.workspace, sessionId: owner.sessionId, branchId: branch }, outcomeId: outcomeRevision, approvedText,
         eventId: scenario === handoffScenario ? eventId : undefined },
-      attempts ? "indeterminate" : "pending");
-      if (result.status === "receipt" && current() && (claimId || attempts > 0)) {
-        await request("receipt", { ...binding, entryId: result.entryId, deliveredAt: result.deliveredAt });
+      receiptOnly ? "in-flight" : attempts ? "indeterminate" : "pending");
+      if (refusedBeforeSend) await releaseUnsentClaim();
+      if (!receiptOnly && result.status === "in-flight" && claimId && current()) {
+        // A lost observation report leaves the armed claim available for reconciliation.
+        void request("queued", { ...binding, claimId }).catch(() => {});
       }
+      if (result.status === "receipt" && current() && (receiptOnly || claimId || attempts > 0)) {
+        await request("receipt", { ...binding, entryId: result.entryId, deliveredAt: result.deliveredAt });
+        if (live?.delivery.deliveryId === deliveryId) live = undefined;
+      }
+      if (receiptOnly) return;
       if (result.status === "pending" && current()) {
         const status = !claimId && (result.reason === "scope-changed" || !eventFresh() || !revision && isEventScenario(scenario))
           ? (await request("check", binding)).status : undefined;
@@ -365,7 +424,11 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       }
     };
     try {
-      if (attachment.probe && idle()) {
+      if (receiptReady && live) {
+        receiptReady = false;
+        await process(live, true);
+      }
+      if (!signal && attachment.probe && idle()) {
         attachment.probe = false;
         const { revision } = await request("revision", {});
         if (revision !== attachment.revision && current()) {
@@ -373,15 +436,15 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
           full = true;
         }
       }
-      if (full && idle()) {
+      if (!signal && full && idle()) {
         full = false;
         wakes.clear();
         deferred = false;
         let after = 0;
-        while (idle()) {
+        while (eligibleBoundary()) {
           const { reviews } = await request("list", { after }) as { reviews: Dispatch[] };
           for (const item of reviews) {
-            if (!idle()) { deferred = true; break; }
+            if (!eligibleBoundary()) { deferred = true; break; }
             await process(item);
           }
           if (reviews.length < SUPERVISOR_RECIPIENT_PAGE_SIZE) break;
@@ -390,14 +453,15 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         }
       }
       for (const reviewId of [...wakes]) {
-        if (!idle()) break;
+        if (!eligibleBoundary()) break;
         wakes.delete(reviewId);
         const { reviews } = await request("list", { reviewId }) as { reviews: Dispatch[] };
         for (const item of reviews) await process(item);
+        if (signal) break;
       }
       reconnects = 0;
     } catch { client.close(); }
-    finally { draining = false; if (full || wakes.size || eventWake || connection?.probe) schedule(); }
+    finally { draining = false; if (receiptReady || full || wakes.size || eventWake || connection?.probe) schedule(); }
   }
 
   function defer(generation: number) {
@@ -424,11 +488,44 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     boundary();
   };
   pi.on("session_start", (_event, active) => start(active));
-  pi.on("agent_settled", boundary);
-  pi.on("session_tree", boundary);
+  pi.on("agent_start", () => run.setForegroundRunning(true));
+  pi.on("agent_end", () => run.reset());
+  pi.on("tool_execution_start", event => run.toolStarted(event.toolCallId));
+  pi.on("tool_execution_end", event => { run.toolEnded(event.toolCallId); });
+  // Pi polls native steering after turn_end. Waiting here covers the whole tool
+  // batch, including tools that run sequentially with no overlapping lifetimes.
+  pi.on("turn_end", (event, active) => {
+    if (!draining && ctx && connection?.steeringReservations && wakes.size && !live && run.canSteer() && canConfineSteering(ctx) && available() &&
+        event.message.role === "assistant" && event.message.stopReason !== "aborted" && event.message.stopReason !== "error" && active.signal) {
+      return drain(ctx, connection, active.signal);
+    }
+  });
+  pi.on("message_end", ({ message }) => {
+    if (live && message.role === "custom" && message.customType === SUPERVISOR_DELIVERY &&
+        (message.details as { deliveryId?: string } | undefined)?.deliveryId === live.delivery.deliveryId) {
+      receiptReady = true;
+      schedule();
+    }
+  });
+  pi.on("agent_settled", () => {
+    if (live) receiptReady = true;
+    boundary();
+  });
+  pi.on("session_before_tree", () => {
+    if (!ctx) return;
+    // Pi 0.82.1 permits this operation during an active run. Keep its queue
+    // bound to the original branch until Pi finishes writing the message.
+    if (live && !ctx.isIdle()) return { cancel: true };
+    untrackedTree = !treeOperations?.has(ctx.sessionManager);
+    boundaryGeneration++;
+  });
+  pi.on("session_tree", () => { untrackedTree = false; boundary(); });
   pi.on("session_compact", boundary);
   pi.on("session_shutdown", () => {
     ctx = undefined;
+    run.reset();
+    live = undefined;
+    receiptReady = untrackedTree = false;
     lastObservation = undefined;
     clearTimeout(retry);
     retry = undefined;
