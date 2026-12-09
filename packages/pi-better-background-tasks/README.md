@@ -478,7 +478,7 @@ Do not use it for short commands where the foreground session should wait for th
 | Pi | Required |
 | Install method | `pi install npm:pi-better-background-tasks` |
 | Managed background task execution | macOS and Linux on x64 or arm64. Windows x64 support starts with Background Tasks 0.21.16 for tasks that can run without kernel sandboxing. [Windows Server 2022 acceptance (#917)](https://github.com/1aboveio/pi-better-harness/issues/917) |
-| Development runtime | Node.js 22+ |
+| Pi host and development runtime | Node.js 22.19.0 or newer, matching Pi |
 
 ## Update Or Remove
 
