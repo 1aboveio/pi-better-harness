@@ -348,7 +348,9 @@ try {
   const prompt = "Ordinary installed worker held across the update";
   const gateKey = createHash("sha256").update(prompt).digest("hex");
   const answer = "BEGIN ORDINARY ANSWER\n" + Array.from({ length: 25 }, (_, index) => `Line ${index} from the original worker`).join("\n") + "\nEND ORDINARY ANSWER";
-  writeFileSync(join(root, `control-${gateKey}.json`), JSON.stringify({ holdForForegroundExit: true, answer }));
+  writeFileSync(join(root, `control-${gateKey}.json`), JSON.stringify({
+    holdForForegroundExit: true, ...(!mixed && { holdLifetime: "driver" }), answer,
+  }));
   const ordinaryParams = { ...workerParams, clean: !mixed, prompt };
   const firstLaunch = await a.tool("subagent_spawn", ordinaryParams, "fixture-cross-generation");
   assert.equal(firstLaunch.isError, false, JSON.stringify(firstLaunch));
@@ -372,6 +374,7 @@ try {
     entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`));
   const completion = report.originalSubagent = {
     id: subagentId, owner: originalWorker.launchAuthority.owner, writerPid: originalWorker.writerPid, session,
+    holdLifetime: mixed ? "timed" : "driver",
   };
   const snapshotCompletion = () => ({ at: Date.now(), ...originalCompletion.get(subagentId), gate: { ...offline.gate(gateKey) } });
   const assertHeld = (phase) => {

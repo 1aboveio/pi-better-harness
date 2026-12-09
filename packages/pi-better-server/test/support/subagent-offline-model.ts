@@ -47,21 +47,25 @@ export async function startContinuationModel(artifacts: string, onRequest?: (pro
       const released = join(artifacts, `release-${key}`);
       const gate: HoldObservation = { openedAt: Date.now(), state: "waiting" };
       gates.set(key, gate);
-      await new Promise<void>((resolve, reject) => {
+      const state = await new Promise<Exclude<HoldState, "waiting">>(resolve => {
         const watcher = watch(artifacts, () => { if (existsSync(released)) done("released"); });
-        const timeout = setTimeout(() => done("expired"), 60000);
+        // This server lives in the acceptance driver. A driver-owned hold is
+        // bounded by the existing driver deadline and cannot outlive its socket.
+        const timeout = control.holdLifetime === "driver" ? undefined : setTimeout(() => done("expired"), 60000);
         const closed = () => done("closed");
         function done(state: Exclude<HoldState, "waiting">) {
           if (gate.state !== "waiting") return;
           gate.state = state;
           gate.settledAt = Date.now();
           watcher.close(); clearTimeout(timeout); response.off("close", closed);
-          if (state === "expired") reject(new Error("Foreground never released the child"));
-          else resolve();
+          resolve(state);
         }
         response.once("close", closed);
-        if (existsSync(released)) done("released");
+        if (response.destroyed) done("closed");
+        else if (existsSync(released)) done("released");
       });
+      if (state === "expired") throw new Error("Foreground never released the child");
+      if (state === "closed") return;
     }
     const pause = control.sleepMs;
     if (pause) await new Promise<void>(resolve => { const timer = setTimeout(() => { timers.delete(timer); resolve(); }, pause); timers.add(timer); });
