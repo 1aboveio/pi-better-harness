@@ -13,11 +13,11 @@ import { SharedCatalog } from "../src/runtime/catalog.ts";
 import { processMatchesStart } from "../src/daemon-owner.ts";
 
 const { findSavedConversation } = await import(String("../src/runtime/domain/subagents/continuation.domain.mjs"));
-const { readMeta, processStartToken } = await import(String("../src/runtime/domain/subagents/registry.domain.mjs"));
+const { evidenceLogPath, processStartToken, readMeta, removeMetaArtifacts, runDir } = await import(String("../src/runtime/domain/subagents/registry.domain.mjs"));
 const { prepareCatalogHostGrant } = await import(String("../src/runtime/domain/subagents/catalog-host-admission.domain.mjs"));
 const { stopRun } = await import(String("../src/runtime/domain/subagents/stop.domain.mjs"));
 
-test("managed runtime reconciles a lost Supervisor launch reply before retrying", { timeout: 90000 }, async t => {
+test("managed runtime reconciles a lost Supervisor launch reply and reads outcomes after retirement", { timeout: 90000 }, async t => {
   const agent = process.env.PI_CODING_AGENT_DIR!;
   const workspace = join(realpathSync(process.env.TMPDIR!), "subject");
   const fixture = new URL("./support/supervision-fixture.ts", import.meta.url).pathname;
@@ -124,6 +124,7 @@ test("managed runtime reconciles a lost Supervisor launch reply before retrying"
   const cancelled = host.readSupervisionResult(held, heldId);
   assert.equal(cancelled.status, "killed");
   assert.equal(cancelled.classification, "killed");
+  assert.equal(cancelled.timingStop, undefined);
   assert.match(cancelled.log.text, /fixture: hold/);
   assert.equal(cancelled.answer, undefined);
 
@@ -136,6 +137,7 @@ test("managed runtime reconciles a lost Supervisor launch reply before retrying"
   await until(() => existsSync(join(workspace, `entered-${readMeta(timeoutId)?.pid}`)), "Timeout worker never entered the provider");
   await terminal(timeoutId);
   const timeoutResult = host.readSupervisionResult(timeout, timeoutId);
+  assert.equal(timeoutResult.status, "killed");
   assert.equal(timeoutResult.timingStop, "ceiling");
   assert.equal(timeoutResult.answer, undefined);
   assert.match(timeoutResult.log.text, /fixture: hold/);
@@ -226,12 +228,30 @@ test("managed runtime reconciles a lost Supervisor launch reply before retrying"
   assert.equal(host.stopSupervision(mixed, mixedId).action, "stopped");
   await terminal(mixedId);
 
+  const retired = [];
+  for (const [request, runId, before] of [
+    [timeout, timeoutId, timeoutResult],
+    [held, heldId, cancelled],
+    [scope, id, result],
+  ] as const) {
+    assert.equal(before.log.error, undefined, request.requestId);
+    assert.ok(before.log.text.length > 0, `${request.requestId} has worker log evidence`);
+    const errors: string[] = [];
+    assert.equal(removeMetaArtifacts(readMeta(runId), { errors }), true, `${request.requestId}: ${errors.join("; ")}`);
+    assert.equal(existsSync(runDir(runId)), false, `${request.requestId} volatile run directory retired`);
+    const after = host.readSupervisionResult(request, runId);
+    assert.deepEqual(after, before, `${request.requestId} result after retirement`);
+    retired.push({ requestId: request.requestId, runId, status: after.status, classification: after.classification,
+      timingStop: after.timingStop, decision: after.decision, logBytes: after.log.totalBytes });
+  }
+  assert.throws(() => host.readSupervisionResult(held, id), /attempt unavailable for this subject/);
+
   const evidence = process.env.PI_TEST_SUPERVISION_EVIDENCE;
   if (evidence) {
     mkdirSync(evidence, { recursive: true });
     copyFileSync(saved.conversation.path, join(evidence, `${id}-session.jsonl`));
-    for (const runId of [heldId, id, timeoutId, ...budgetIds, ordinaryId, mixedId]) copyFileSync(readMeta(runId)!.logPath, join(evidence, `${runId}-worker.jsonl`));
-    writeFileSync(join(evidence, `${id}-result.json`), JSON.stringify({ originalAttempt, heldId, timeoutId, budgetIds, ordinaryId, mixedId, decision }));
+    for (const runId of [heldId, id, timeoutId, ...budgetIds, ordinaryId, mixedId]) copyFileSync(evidenceLogPath(runId), join(evidence, `${runId}-worker.jsonl`));
+    writeFileSync(join(evidence, `${id}-result.json`), JSON.stringify({ originalAttempt, heldId, timeoutId, budgetIds, ordinaryId, mixedId, decision, retired }));
   }
   t.diagnostic(JSON.stringify({ id, heldId, timeoutId, decision, model: meta.model, effort: meta.effort }));
 });
