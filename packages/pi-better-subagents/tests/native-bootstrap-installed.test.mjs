@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -21,9 +21,20 @@ function installed(t) {
     const env = { ...process.env };
     delete env.NODE_OPTIONS;
     delete env.PI_MANAGED_SUBAGENT;
-    const run = (entry, proof) => spawnSync(process.execPath, [join(pkg, entry)], {
-        env: proof ? { ...env, PI_MANAGED_SUBAGENT: JSON.stringify(proof) } : env,
-        encoding: "utf8", timeout: 5000,
+    // The enclosing checkout may have dependencies that a standalone install lacks.
+    const isolatedImports = `import { registerHooks } from 'node:module';
+registerHooks({ resolve(specifier, context, next) {
+    if (context.parentURL?.startsWith(${JSON.stringify(pathToFileURL(pkg + "/").href)})
+        && !specifier.startsWith('node:') && !specifier.startsWith('.') && !specifier.startsWith('file:')) {
+        throw Object.assign(new Error('Unbundled bootstrap dependency: ' + specifier), { code: 'ERR_MODULE_NOT_FOUND' });
+    }
+    return next(specifier, context);
+} });`;
+    const run = (entry, proof, args = [], extraEnv = {}) => spawnSync(process.execPath, [
+        "--import", `data:text/javascript,${encodeURIComponent(isolatedImports)}`, join(pkg, entry), ...args,
+    ], {
+        cwd: root, env: { ...env, ...(proof && { PI_MANAGED_SUBAGENT: JSON.stringify(proof) }), ...extraEnv },
+        encoding: "utf8", timeout: 10000,
     });
     return { root, pkg, run };
 }
@@ -70,7 +81,7 @@ test("installed native bootstrap loads without a TypeScript loader, including un
     assert.equal(result.status, 0, result.stderr);
     const task = run("task-runtime.mjs");
     assert.equal(task.status, 1);
-    assert.match(task.stderr, /Missing trusted runtime paths/);
+    assert.match(task.stderr, /Missing trusted runtime paths/, task.stderr);
     const worker = run("managed-worker.mjs");
     assert.equal(worker.status, 1);
     const [major, minor] = process.versions.node.split(".").map(Number);
@@ -78,6 +89,29 @@ test("installed native bootstrap loads without a TypeScript loader, including un
     assert.match(worker.stderr, supported
         ? /Managed worker has no admitted launch intent/
         : /Managed subagents require Node 22\.19\.0/);
+});
+
+test("installed Direct wrapper reaches the model without borrowing checkout dependencies", { skip: process.platform === "win32" }, t => {
+    const { root, run } = installed(t);
+    const piCli = process.env.PI_TEST_DIRECT_BOOTSTRAP_PI ?? fileURLToPath(new URL("../../../node_modules/.bin/pi", import.meta.url));
+    const plan = join(root, "preflight.json"), provider = join(root, "provider.mjs"), evidence = join(root, "provider-entered");
+    writeFileSync(plan, JSON.stringify({ model: "native-test/test", tools: ["read"], providers: [], modelGroups: [], declarations: [], fingerprints: [] }));
+    writeFileSync(provider, `import { writeFileSync } from 'node:fs';
+export default pi => pi.registerProvider('native-test', {
+    baseUrl: 'http://127.0.0.1:1', apiKey: 'fixture', api: 'native-bootstrap-test',
+    models: [{ id: 'test', name: 'Test', reasoning: false, input: ['text'],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100 }],
+    streamSimple(model) {
+        writeFileSync(${JSON.stringify(evidence)}, JSON.stringify({ model: model.id, tools: pi.getActiveTools() }));
+        throw new Error('FIXTURE_MODEL_REACHED');
+    }
+});`);
+    const result = run("child-runtime.mjs", undefined, [piCli, "--no-extensions", "--extension", provider, "--no-skills",
+        "--no-prompt-templates", "--no-context-files", "--no-session", "--tools", "read", "--model", "native-test/test", "--print", "fixture"],
+    { PI_CODING_AGENT_DIR: join(root, "agent"), PI_SUBAGENT_PREFLIGHT: plan, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" });
+    assert.equal(result.error, undefined, result.stderr);
+    assert.match(result.stderr + result.stdout, /FIXTURE_MODEL_REACHED/);
+    assert.deepEqual(JSON.parse(readFileSync(evidence, "utf8")), { model: "test", tools: ["read"] });
 });
 
 test("installed native bootstrap verifies admission and records exactly one writer", async t => {

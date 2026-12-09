@@ -26,6 +26,7 @@ import { canonicalAgentId, canonicalRoleId, shortRoleName, type Diagnostic, type
 import { withAgentSessionSettings, type AgentSessionOverrides } from "./agent-session-settings.ts";
 import { currentSandboxPermissions } from "./permission-policy.ts";
 import { openSharedCatalog } from "./shared-catalog.ts";
+import type { SupervisorToolAllowlist } from "./supervisor-tool-policy.ts";
 
 export interface CatalogHost {
     cwd: string;
@@ -80,6 +81,7 @@ export interface CatalogRunRecord {
         alias?: string;
     };
     instructionMode: string;
+    toolAllowlist?: SupervisorToolAllowlist;
     source?: { scope: string; path: string; contentDigest: string; id: string };
     roleSource?: { scope: string; path: string; contentDigest: string; id: string };
     effective: {
@@ -395,6 +397,7 @@ export async function prepareCatalogJob(snapshot: CatalogSnapshot, job: CatalogJ
             ...(alias ? { alias } : {}),
         },
         instructionMode: resolved.effective.instructionMode,
+        toolAllowlist: resolved.effective.toolAllowlist,
         ...(origin(resolved.effective.source) ? { source: origin(resolved.effective.source) } : {}),
         ...(origin(resolved.effective.roleSource) ? { roleSource: origin(resolved.effective.roleSource) } : {}),
         effective: {
