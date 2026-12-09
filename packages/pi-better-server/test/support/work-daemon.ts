@@ -32,6 +32,13 @@ sqlite.DatabaseSync = class extends OriginalDatabase {
     const statement = super.prepare(sql);
     const run = statement.run.bind(statement);
     statement.run = (...args: any[]) => {
+      const crash = process.env.PI_TEST_SUPERVISOR_WORK_CRASH;
+      const crashMarker = process.env.PI_TEST_SUPERVISOR_WORK_CRASH_MARKER;
+      if (crash === "decision" && crashMarker && !existsSync(crashMarker) && sql.includes("UPDATE supervisor_events SET diagnosis = ?") &&
+          typeof args[1] === "string" && JSON.parse(args[1]).status === "accepted") {
+        writeFileSync(crashMarker, args[1], { flag: "wx" });
+        process.kill(process.pid, "SIGKILL");
+      }
       const lostReceipt = process.env.PI_TEST_SUPERVISOR_LOST_RECEIPT;
       if (lostReceipt && sql.includes("UPDATE supervisor_review_deliveries SET status = 'delivered'") && !existsSync(lostReceipt)) {
         writeFileSync(lostReceipt, String(args[0]), { flag: "wx" });
@@ -39,6 +46,7 @@ sqlite.DatabaseSync = class extends OriginalDatabase {
         throw new Error("Fixture dropped the recipient receipt before SQLite recorded it");
       }
       const result = run(...args);
+      if (crash === "claim" && sql.includes("UPDATE supervisor_work SET owner=?, fence=?")) this.crashAfterCommit = true;
       if (process.env.CONTINUATION_CRASH_POINT === "claim" && /INSERT INTO resume_claims/.test(sql)) this.crashAfterCommit = true;
       if (process.env.CONTINUATION_CRASH_POINT === "spawn" && /UPDATE subagent_launch_intents SET attempts/.test(sql)
           && JSON.parse(String(args[0])).some((attempt: any) => attempt.state === "spawned" && attempt.recoveryMeta?.resumedFrom)) this.crashAfterCommit = true;
@@ -50,7 +58,7 @@ sqlite.DatabaseSync = class extends OriginalDatabase {
   }
   exec(sql: string) {
     const result = super.exec(sql);
-    const marker = process.env.CONTINUATION_CRASH_MARKER;
+    const marker = process.env.CONTINUATION_CRASH_MARKER ?? process.env.PI_TEST_SUPERVISOR_WORK_CRASH_MARKER;
     if (this.crashAfterCommit && /^COMMIT/i.test(sql.trim()) && marker && !existsSync(marker)) {
       writeFileSync(marker, "claim committed");
       process.kill(process.pid, "SIGKILL");
@@ -73,7 +81,8 @@ CatalogSources.prototype.load = function (...args) {
   return loadCatalog.apply(this, args);
 };
 
-const daemon = await startSourceRuntime({ serverDir: process.env.PI_SERVER_DIR, sessionIdleMs: 0, daemonIdleMs: 0, rpcEvidence: evidence });
+const log = process.env.PI_TEST_SUPERVISOR_WORK_LOG ? (message: string) => console.error(message) : undefined;
+const daemon = await startSourceRuntime({ serverDir: process.env.PI_SERVER_DIR, sessionIdleMs: 0, daemonIdleMs: 0, rpcEvidence: evidence, log });
 process.send?.({ ready: daemon.socketPath });
 process.on("message", async command => {
   if (command && typeof command === 'object' && 'rpcEvidence' in command) {

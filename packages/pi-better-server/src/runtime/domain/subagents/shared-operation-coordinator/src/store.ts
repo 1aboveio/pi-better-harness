@@ -33,6 +33,7 @@ import { randomUUID } from "node:crypto";
 import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, contractCoordination, installCoordination, installManagedLaunchAuthority, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination, type CoordinationStatus } from "./compatibility.ts";
 import { assertSharedBackgroundSupervisorState, prepareEnrolledPath, prepareSharedBackgroundPath } from "./private-state.ts";
 import { SupervisorEvents } from "./supervisor-events.ts";
+import { SupervisorWork } from "./supervisor-work.ts";
 import { ensureAssignmentChanges } from "./assignment-changes.ts";
 import { columnNumber, createContext, getRow, openDatabase, run, type DatabaseLike, type StoreContext } from "./sqlite.ts";
 import {
@@ -144,6 +145,7 @@ export interface Store {
     sharedSubagentLaunchJournal(): SharedSubagentLaunchJournal;
     supervisorReviews(): SupervisorReviews;
     supervisorEvents(): SupervisorEvents;
+    supervisorWork(): SupervisorWork;
     resultScopeManaged(scope: string): boolean;
     handoffResultScope(input: Parameters<typeof handoffResultScope>[1]): ReturnType<typeof handoffResultScope>;
     resultSupervision(operationId: string): ReturnType<typeof resultSupervision>;
@@ -484,6 +486,7 @@ export function openStore(options: StoreOptions): Store {
         },
         supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive, path); },
         supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },
+        supervisorWork() { alive(); return new SupervisorWork(ctx, alive); },
         resultScopeManaged(scope) { alive(); return resultScopeManaged(ctx, scope); },
         handoffResultScope(input) { alive(); return handoffResultScope(ctx, input); },
         resultSupervision(id) { alive(); return resultSupervision(ctx, id); },
