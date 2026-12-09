@@ -3012,12 +3012,16 @@ describe("callback origin and delivery receipt", () => {
       pollMs: 0,
     };
     const ctx = createCtx(root, "watched-owner", "watched-branch");
+    const finish = join(root, "finish");
     const launcherHarness = createHarness();
     const launcher = createObservedWaitHost(launcherHarness.pi, { ...options, notifyParent: () => {} });
+    cleanups.push(() => launcher.close());
     launcher.start(ctx);
     const launch = await launcher.launchParent({
       kind: "process",
-      params: { argv: nodeCommand("setTimeout(() => {}, 500)"), shell: false, callback: true },
+      params: { argv: [...nodeCommand(`const { existsSync } = require('node:fs');
+        const timer = setInterval(() => { if (existsSync(process.argv[1])) clearInterval(timer); }, 25);`), finish],
+        shell: false, callback: true, timeout_seconds: 15 },
       ctx,
     });
     launcher.close();
@@ -3030,8 +3034,38 @@ describe("callback origin and delivery receipt", () => {
     watcher.start(ctx);
     await watcher.reconcileNow();
 
-    // A different process records the terminal revision.
-    recordTerminalFromChild(root, launch.operationId, launch.owner, "watched-terminal");
+    const store = openStore({ path: options.storePath });
+    cleanups.push(() => store.close());
+    expect(store.getOperation(launch.operationId)?.terminalRevision).toBe(0);
+
+    // Keep the watching host's event loop idle while the other process releases
+    // the runner and records its actual terminal publication.
+    const child = spawnSync(process.execPath, ["--import", "tsx", "-e", `
+      import { writeFileSync } from 'node:fs';
+      import { setTimeout as delay } from 'node:timers/promises';
+      import { openStore } from ${JSON.stringify(new URL("./shared-operation-coordinator/index.ts", import.meta.url).href)};
+      import { createLocalSupervisor } from ${JSON.stringify(new URL("./supervisor/index.ts", import.meta.url).href)};
+      import { supervisorTerminalPublication } from ${JSON.stringify(new URL("./observed-waits.ts", import.meta.url).href)};
+      const store = openStore({ path: ${JSON.stringify(options.storePath)} });
+      try {
+        const supervisor = createLocalSupervisor({ directory: ${JSON.stringify(options.supervisorDirectory)} });
+        const operation = store.getOperation(${JSON.stringify(launch.operationId)});
+        writeFileSync(${JSON.stringify(finish)}, '');
+        const deadline = Date.now() + 10000;
+        let inspection;
+        while (!(inspection = supervisor.snapshot(operation.taskId))?.terminal && Date.now() < deadline) await delay(25);
+        if (inspection?.status !== 'succeeded' || !inspection.result) throw new Error('Fixture runner did not publish a successful result');
+        const publication = supervisorTerminalPublication(operation, inspection);
+        if (!store.recordTerminalOutcome(publication).recorded) throw new Error('Fixture child must publish the first terminal revision');
+        console.log(JSON.stringify({ eventId: publication.eventId, endedAt: inspection.result.endedAt }));
+      } finally { store.close(); }
+    `], { cwd: process.cwd(), encoding: "utf8", timeout: 15_000 });
+    expect(child.status, child.stderr || child.stdout || String(child.error)).toBe(0);
+    const { eventId, endedAt } = JSON.parse(child.stdout);
+    expect(eventId).toBe(`${launch.id}:${endedAt}:succeeded`);
+    expect(() => store.recordTerminalOutcome({ operationId: launch.operationId, owner: launch.owner, eventId: "watched-terminal",
+      outcome: "succeeded", evidence: [{ kind: "terminal-record", ref: "cross/result.json" }] }))
+      .toThrow(expect.objectContaining({ code: "terminal-conflict" }));
     expect(notifier.calls).toHaveLength(0);
 
     // The active watcher sees the task leave the running set and recovers the
@@ -3040,6 +3074,7 @@ describe("callback origin and delivery receipt", () => {
     notifier.deliver(notifier.calls[0]!);
     await watcher.reconcileNow();
     expect(notifier.calls).toHaveLength(1);
+    expect(store.getOperation(launch.operationId)).toMatchObject({ terminalEventId: eventId, terminalRevision: 1, terminalOutcome: "succeeded" });
   });
 
   it("keeps a callback pending while the active context has no session identity, then delivers", async () => {
