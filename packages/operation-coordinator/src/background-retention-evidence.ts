@@ -35,19 +35,33 @@ function physicalPath(path: string, links = 0): { path: string; existing: string
     return { ...resolved, verified: false };
 }
 
+function addPathKeys(paths: Set<string>, resolved: ReturnType<typeof physicalPath>) {
+    paths.add(resolved.path);
+    if (resolved.verified || !resolved.existing) return;
+    const missing = relative(resolved.existing, resolved.path);
+    if (missing && !isAbsolute(missing) && missing !== ".." && !missing.startsWith(`..${sep}`)) {
+        paths.add(join(resolved.existing, missing.toLowerCase()));
+    }
+}
+
+function unresolvedPath(error: unknown) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ELOOP" || code === "ENOTDIR";
+}
+
 function evidencePaths(ref: string): Set<string> {
     const resolved = physicalPath(ref);
     // A symlink followed by `..` can make the lexical path name a different file.
     if (resolved.verified) return new Set([resolved.path]);
 
-    const paths = new Set([resolved.path, normalize(ref)]);
-    // Preserve the spelling of the existing ancestor when checking missing paths
-    // whose case can no longer be resolved from the filesystem.
-    if (resolved.existing) {
-        const missing = relative(resolved.existing, resolved.path);
-        if (missing && !isAbsolute(missing) && missing !== ".." && !missing.startsWith(`..${sep}`)) {
-            paths.add(join(resolved.existing, missing.toLowerCase()));
-        }
+    const lexical = normalize(ref);
+    const paths = new Set([lexical]);
+    addPathKeys(paths, resolved);
+    if (lexical !== ref && lexical !== resolved.path) {
+        // The lexical candidate can have a different existing ancestor. Resolve it
+        // separately so case fallback never folds either candidate's verified prefix.
+        try { addPathKeys(paths, physicalPath(lexical)); }
+        catch (error) { if (!unresolvedPath(error)) throw error; }
     }
     return paths;
 }
@@ -65,7 +79,7 @@ export function pinnedArtifactPaths(ctx: StoreContext): (paths: string[]) => boo
                     for (const path of evidencePaths(ref)) resolved.add(pathKey(path));
                 }
                 catch (error) {
-                    if (!["ELOOP", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+                    if (!unresolvedPath(error)) throw error;
                     resolved.add(pathKey(normalize(ref)));
                 }
             }

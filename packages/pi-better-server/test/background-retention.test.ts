@@ -212,9 +212,19 @@ test("shared Server previews and applies only verified, unreferenced Background 
     const independentDirectoryPin = store.recordEvidencePin({ ...artifactPin, ref: independentRef });
     assert.ok(independentDirectoryPin.recorded);
     assert.ok((await call("preview")).eligible.some((entry: any) => entry.operationId === "eligible"));
-    store.registerOperation({ operationId: "case-outbox", taskId: "case-outbox", launchToken: "case-outbox", owner, observer });
-    store.recordTerminalOutcome({ operationId: "case-outbox", eventId: "case-done", owner, outcome: "succeeded",
-      evidence: [{ kind: "log", ref: caseAlias }] });
+    const ambiguousRefs = process.platform === "win32" ? [] : [independentRef + "/stderr.log"];
+    if (equivalentCase && process.platform !== "win32") ambiguousRefs.push(`${neighborAlias}/../${eligible.taskId.toUpperCase()}/stderr.log`);
+    for (const ref of ambiguousRefs) {
+      assert.equal(realpathSync.native(dirname(ref)), sameSuffixDirectory);
+      assert.equal(existsSync(ref), false);
+    }
+    const blockedEvidence = [...ambiguousRefs, ...(equivalentCase ? [caseAlias] : [])];
+    for (const [index, ref] of blockedEvidence.entries()) {
+      const operationId = `case-outbox-${index}`;
+      store.registerOperation({ operationId, taskId: operationId, launchToken: operationId, owner, observer });
+      store.recordTerminalOutcome({ operationId, eventId: `${operationId}-done`, owner, outcome: "succeeded",
+        evidence: [{ kind: "log", ref }] });
+    }
     const applied = await call("apply", { operationIds: ["eligible", "late", "delivered", "linked"] });
     assert.deepEqual(applied.removed, ["eligible", "delivered"]);
     assert.deepEqual(applied.held.map((entry: any) => entry.operationId), ["late", "linked"]);
@@ -311,8 +321,7 @@ test("shared Server previews and applies only verified, unreferenced Background 
       const updated = db.prepare("UPDATE evidence_pins SET ref=? WHERE pin_id=?");
       assert.equal(updated.run(independentRef + "/./stdout.log", independent.pin.pinId).changes, 1);
       const fullRemovalRefs = [join(eligible.path, "stdout.log"), eligible.path + "/./stdout.log",
-        join(tasksAlias, eligible.taskId, "stdout.log"), sidecar(eligible.taskId), ...removedDirectoryRefs, ...unresolvedRefs];
-      if (process.platform !== "win32") fullRemovalRefs.push(independentRef + "/missing.log");
+        join(tasksAlias, eligible.taskId, "stdout.log"), sidecar(eligible.taskId), ...removedDirectoryRefs, ...unresolvedRefs, ...blockedEvidence];
       for (const ref of fullRemovalRefs) {
         assert.equal(existsSync(ref), false);
         assert.throws(() => reopened.recordEvidencePin({ ...pin, ref }), /background-history-retention/);
@@ -324,21 +333,19 @@ test("shared Server previews and applies only verified, unreferenced Background 
       for (const ref of [unrelated, "relative-evidence-label"]) {
         assert.ok(reopened.recordEvidencePin({ ...pin, ref }).recorded);
       }
-      assert.equal(existsSync(caseAlias), false);
-      if (equivalentCase) {
-        assert.throws(() => reopened.recordEvidencePin({ ...pin, ref: caseAlias }), /background-history-retention/);
-        assert.throws(() => updated.run(caseAlias, independent.pin.pinId), /background-history-retention/);
+      for (const [index, ref] of blockedEvidence.entries()) {
         assert.throws(() => reopened.recordTerminalOutcome({ operationId: "active", eventId: "case-terminal", owner, outcome: "succeeded",
-          evidence: [{ kind: "log", ref: caseAlias }] }), /background-history-retention/);
+          evidence: [{ kind: "log", ref }] }), /background-history-retention/);
         assert.equal(reopened.getOperation("active")?.terminalRevision, 0);
         assert.throws(() => reopened.registerWait({ owner: { ...owner, branchId: "case-outbox" }, waitId: "case-wait",
-          dependencies: [{ operationId: "case-outbox", link: "explicit" }], continuationNote: "Do not promote deleted evidence" }), /background-history-retention/);
+          dependencies: [{ operationId: `case-outbox-${index}`, link: "explicit" }], continuationNote: "Do not promote deleted evidence" }), /background-history-retention/);
         assert.equal(reopened.getWait({ waitId: "case-wait", generation: 1 }), null);
         assert.throws(() => reopened.recordAssignmentOutcome({ ...assignment, revision: 1, outcome: "failed",
-          reason: "Fixture assignment", evidence: [{ kind: "log", ref: caseAlias }], waits: [], processUncertain: false }), /background-history-retention/);
+          reason: "Fixture assignment", evidence: [{ kind: "log", ref }], waits: [], processUncertain: false }), /background-history-retention/);
         assert.equal(reopened.getAssignmentOutcome(assignment.assignmentId), null);
-        assert.equal(db.prepare("SELECT count(*) AS count FROM evidence_pins WHERE released_at IS NULL AND ref=?").get(caseAlias)?.count, 0);
-      } else {
+        assert.equal(db.prepare("SELECT count(*) AS count FROM evidence_pins WHERE released_at IS NULL AND ref=?").get(ref)?.count, 0);
+      }
+      if (!equivalentCase) {
         mkdirSync(join(tasksAlias, eligible.taskId.toUpperCase()));
         writeFileSync(caseAlias, "distinct case-sensitive path");
         assert.ok(reopened.recordEvidencePin({ ...pin, ref: caseAlias }).recorded);
@@ -355,7 +362,9 @@ test("shared Server previews and applies only verified, unreferenced Background 
       assert.deepEqual(reopened.listEvidencePins(outboxWait).map(pin => pin.ref), [sameSuffix]);
       const updateEvidence = db.prepare("UPDATE operation_evidence SET ref=? WHERE operation_id='active'");
       assert.equal(updateEvidence.run(dirname(sameSuffix) + "/./stdout.log").changes, 1);
-      assert.throws(() => updateEvidence.run(fullRemovalRefs[2]!), /background-history-retention/);
+      for (const ref of [join(tasksAlias, eligible.taskId, "stdout.log"), ...blockedEvidence]) {
+        assert.throws(() => updateEvidence.run(ref), /background-history-retention/);
+      }
       assert.throws(() => db.prepare("UPDATE evidence_pins SET ref=? WHERE pin_id=?").run(removedLog, independent.pin.pinId), /background-history-retention/);
       assert.throws(() => db.prepare(`INSERT INTO evidence_pins (pin_id, wait_id, generation, operation_id, terminal_revision, kind, ref, pinned_at)
         VALUES ('direct-pin', ?, ?, 'late', 1, 'log', ?, ?)`).run(next.waitId, next.generation, removedLog, cutoff), /background-history-retention/);
