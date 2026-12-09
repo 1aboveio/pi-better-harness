@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import ts from "typescript";
+import { build } from "esbuild";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 // Refresh client sources before embedding them in the fixed launch domain.
@@ -153,3 +154,17 @@ const processFunctions = [
   ...registry.statements.filter(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === "effectiveStatus").map(statement => printer.printNode(ts.EmitHint.Unspecified, statement, registry)),
 ];
 writeFileSync(join(target, "process-status.mjs"), "// Generated canonical read-only process observation.\n" + ts.transpileModule(processFunctions.join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText);
+
+// Keep Embedded's first read off the installed TypeScript loader path.
+const runtime = join(target, "..");
+await build({
+  stdin: { resolveDir: runtime, sourcefile: "query-model.ts", contents: `
+    export { WorkReadModel } from "./read-model.ts";
+    export { createWorkBudget } from "./work-budget.ts";
+    export { workerSourceWatch } from "./source-watch.ts";
+    export { WorkQueries, workScope, queryEncodingMetrics, snapshotJSON } from "./queries.ts";
+    export { executionPhases, inventoryPhases } from "./read-watchdog-probe.ts";
+  ` },
+  bundle: true, packages: "external", format: "esm", platform: "node", target: "node22",
+  outfile: join(runtime, "query-model.generated.mjs"),
+});

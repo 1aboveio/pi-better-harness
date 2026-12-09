@@ -32,11 +32,11 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
   const scope = { background: true, cwd: record.owner.workspace, sessionId: record.owner.sessionId };
   if (list) return (async () => {
     const permissionsPath = "./domain/sandbox-policy/permission-settings.domain.mjs";
-    const { readPermissionSettings } = await import(permissionsPath);
-    const policy = () => backgroundDigest(effectiveBackgroundPolicy(record.policy,
-      readPermissionSettings({ agentDir: () => shared.agentDir }).background, scope.cwd) ?? null);
-    const capturedPolicy = policy();
-    verify();
+    const permissions = import(permissionsPath).then(({ readPermissionSettings }) => {
+      const policy = () => backgroundDigest(effectiveBackgroundPolicy(record.policy,
+        readPermissionSettings({ agentDir: () => shared.agentDir }).background, scope.cwd) ?? null);
+      return { policy, capturedPolicy: policy() };
+    });
     const outputPath = "./domain/background-service/output.domain.mjs";
     const projection = async () => {
       const deadline = performance.now() + 3000;
@@ -48,7 +48,7 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
         verify();
       }
     };
-    const [{ formatObservedList }, snapshot] = await Promise.all([import(outputPath), projection()]);
+    const [{ formatObservedList }, snapshot, { policy, capturedPolicy }] = await Promise.all([import(outputPath), projection(), permissions]);
     verify();
     if (policy() !== capturedPolicy) throw new Error("background-authority-changed");
     return { content: [{ type: "text", text: formatObservedList({ origin: { cwd: scope.cwd, sessionId: scope.sessionId } }, snapshot) }] };

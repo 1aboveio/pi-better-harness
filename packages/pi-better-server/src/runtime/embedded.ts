@@ -133,6 +133,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     if (readFailure && readsUsedAt < readFailure.retryAt) throw readFailure.error;
     try {
       work = new WorkQueryExecutor(root, readsEpoch ? `${instance}:embedded-reads:${readsEpoch}` : instance, { logWatchdog: log, budgetBuffer: lease.budget.buffer,
+        compiledReadModel: Boolean(shared),
         modelOptions: shared && { coordinatorPath: shared.database, processLocalIndexes: true, supervisorDirectory: shared.supervisorDirectory,
           baseDir: join(root, "subagents"), durableDir: join(root, "durable") } });
       readFailure = undefined;
