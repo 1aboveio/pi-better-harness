@@ -175,9 +175,12 @@ export class SupervisorRecipientRuntime {
     }
     const attachment = this.sockets.get(socket);
     if (!attachment) throw new Error("Supervisor recipient requires an authenticated Pi attachment");
+    if (action === "revision") {
+      this.admission.verifyRevisionGrant(attachment.authority, socket);
+      return { revision: this.reviews().recipientRevision(attachment.scope) };
+    }
     this.admission.verify(attachment.authority, socket);
     const reviews = this.reviews();
-    if (action === "revision") return { revision: reviews.recipientRevision(attachment.scope) };
     if (action === "list") {
       if (after !== undefined && (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0)) throw new Error("Invalid recipient cursor");
       if (reviewId !== undefined && typeof reviewId !== "string") throw new Error("Invalid Supervisor review ID");
