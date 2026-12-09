@@ -79,6 +79,8 @@ const AREA_PATTERNS = {
     "packages/pi-better-harness/test/runtime-doctor-cli.test.ts",
     "packages/pi-better-server/test/runtime-doctor.test.ts",
     "scripts/fixtures/windows-doctor-policy.*",
+    "scripts/fixtures/windows-product-*.ps1",
+    "scripts/fixtures/windows-product-account.cs",
     "scripts/fixtures/direct-background-tools.mjs",
     "scripts/fixtures/windows-auto-subagents.mjs",
     "scripts/fixtures/windows-runtime-generation.mjs",

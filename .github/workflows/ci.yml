@@ -349,6 +349,7 @@ jobs:
           SUITE: ${{ matrix.suite }}
 
       - name: Verify installed startup profiles as an ordinary Windows user
+        shell: powershell
         env:
           SUITE: ${{ matrix.suite }}
         run: ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly -DirectSuite $env:SUITE -SeedNpmCache
