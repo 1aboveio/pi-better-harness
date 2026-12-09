@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -30,6 +30,12 @@ export default function fixture(pi: ExtensionAPI) {
         followUp: { earliestAt: 1_900_000_000_000, reason: "Recheck when a newer fixture is available.", question: "Has the build identifier changed?", evidence },
       };
       const stopReason = observed ? "stop" : "toolUse";
+      if (mode === "escalate") decision.followUp.earliestAt = Date.now() + 20 * 60_000;
+      if (mode === "durable") {
+        const followUp = prompt.includes("outstandingCheck");
+        decision.followUp.earliestAt = followUp ? Date.now() + 20 * 60_000 : Number(readFileSync(join(process.cwd(), "check-due"), "utf8"));
+        if (observed) appendFileSync(join(process.cwd(), "model-runs"), `${followUp ? "follow-up" : "immediate"}\n`);
+      }
       const response: AssistantMessage = {
         role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason,
         usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },

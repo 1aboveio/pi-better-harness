@@ -168,6 +168,8 @@ export class SupervisorEvents {
         this.alive();
         return this.ctx.transaction(() => {
             const current = this.get(row, row.id);
+            if (current.work)
+                return current;
             if (current.investigation && (!investigation || current.investigation.attemptId !== investigation.attemptId ||
                 current.investigation.status !== "running"))
                 return current;

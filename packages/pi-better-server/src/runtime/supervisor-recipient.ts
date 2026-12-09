@@ -62,6 +62,11 @@ export function withSupervisorRecipientWriter<T>(agentDir: string, scope: Recipi
   });
 }
 
+function writerIdentity(db: DatabaseSync): string | null {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='writer'").get()) return null;
+  return db.prepare("SELECT id FROM writer").get()?.id as string | undefined ?? null;
+}
+
 /** Daemon authority only. Supply fresh revisions from the same authoritative sources used by
  * confirmation. An absent observation leaves delivery pending. Never echo the review's revisions. */
 export type CurrentSupervisorReview = (review: SupervisorReviewRecord) =>
@@ -76,15 +81,18 @@ export class SupervisorRecipientRuntime {
   private readonly reviews: () => Journal;
   private readonly current: CurrentSupervisorReview;
   private readonly attached?: (scope: RecipientScope, path: unknown) => void;
+  private readonly scopeOnlyReview?: (review: SupervisorReviewRecord) => boolean;
 
   constructor(agentDir: string, admission: CatalogAdmission, reviews: () => Journal, current: CurrentSupervisorReview,
-    attached?: (scope: RecipientScope, path: unknown) => void, settingsRoot = agentDir) {
+    attached?: (scope: RecipientScope, path: unknown) => void, settingsRoot = agentDir,
+    scopeOnlyReview?: (review: SupervisorReviewRecord) => boolean) {
     this.agentDir = agentDir;
     this.settingsRoot = settingsRoot;
     this.admission = admission;
     this.reviews = reviews;
     this.current = current;
     this.attached = attached;
+    this.scopeOnlyReview = scopeOnlyReview;
   }
 
   /** Invoke after confirmation commits. The wake contains an ID only. */
@@ -106,6 +114,12 @@ export class SupervisorRecipientRuntime {
   }
 
   observing(scope: RecipientScope) { return this.recipients.get(recipientKey(scope))?.events === true; }
+
+  scopeWriter(scope: RecipientScope) { return withWriterFence(this.agentDir, scope, writerIdentity); }
+
+  withScopeWriter<T>(scope: RecipientScope, run: () => T, expected: string | null) {
+    return withWriterFence(this.agentDir, scope, db => writerIdentity(db) === expected ? run() : undefined);
+  }
 
   notifyEvent(scope: RecipientScope) {
     const attachment = this.recipients.get(recipientKey(scope));
@@ -206,7 +220,9 @@ export class SupervisorRecipientRuntime {
       if (after !== undefined && (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0)) throw new Error("Invalid recipient cursor");
       if (reviewId !== undefined && typeof reviewId !== "string") throw new Error("Invalid Supervisor review ID");
       return { reviews: reviews.recipientDeliveries(attachment.scope, { after, id: reviewId }).map(review => ({
-        scenario: review.scenario, delivery: review.delivery!, ...(isEventScenario(review.scenario) && { eventId: review.subject }),
+        scenario: review.scenario, delivery: review.delivery!, ...(isEventScenario(review.scenario) && {
+          eventId: review.subject, ...(this.scopeOnlyReview?.(review) && { scopeOnly: true }),
+        }),
       })) };
     }
     if (action !== "claim" && action !== "release-unsent" && action !== "receipt" && action !== "check") throw new Error("Unknown Supervisor recipient action");

@@ -466,6 +466,12 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       stallEvidence = observation.evidence;
       activeMarker = { id, branch, outcomeRevision: observation.outcomeRevision, settingsRevision: setting.revision, fingerprint: candidate.fingerprint, tool: candidate.tool };
       if (candidate.fingerprint) pi.appendEntry(STALL, activeMarker);
+      // At this point managed work is governed by the investigation request.
+      if (controller && activeGate === controller && row.trigger === "repeated-read" && scope && !scope.outcomeId && !scope.goalId && !scope.assignmentId) {
+        activeGate = undefined;
+        gateTool = undefined;
+        classifying = false;
+      }
       await runStall(ctx, row);
     } catch { /* A disconnected owner cannot create a steering review. */ }
     finally {
@@ -573,6 +579,8 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       const scope = scenario === stall ? scopeEvidence(ctx) : undefined;
       if (scope && !scope.outcomeId && !scope.goalId && !scope.assignmentId) {
         const eventId = stallEvent?.trigger === "repeated-read" && stallFresh(ctx, stallEvent.id) ? stallEvent.id : undefined;
+        if (eventId && diagnosing.has(eventId)) await available;
+        if (signal?.aborted) return reply("No completed investigation available for the current evidence.");
         const result = await investigate(scope.revision, eventId, true, signal);
         const decision = result?.decision;
         return decision ? { ...reply(`${decision.disposition}: ${decision.summary}`), details: { investigation: result } }
