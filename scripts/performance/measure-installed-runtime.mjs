@@ -31,11 +31,13 @@ assert.ok(["idle", "mixed", "historical", "supervisor", "investigation", "lifecy
   "PI_BASELINE_SCENARIO must be idle, mixed, historical, supervisor, investigation, lifecycle, or owner-observation");
 const investigation = scenario === "investigation";
 const dueInvestigation = process.env.PI_BASELINE_INVESTIGATION_DUE === "1";
+const crashInvestigation = process.env.PI_BASELINE_INVESTIGATION_CRASH === "1";
 const directObservation = process.env.PI_BASELINE_DIRECT_OBSERVE === "1";
 assert.ok(dueInvestigation ? investigation && mode === "embedded" && count === 2 : !investigation || mode === "embedded" && count === 1,
   "The installed investigation requires one Embedded foreground, or two for the offline due-work case");
 assert.ok(!directObservation || scenario === "idle" && mode === "direct" && count === 2,
   "Direct observation requires two foregrounds with the explicit retained-generation entry");
+assert.ok(!crashInvestigation || dueInvestigation, "The claimant crash requires the offline due-work fixture");
 assert.ok(scenario !== "owner-observation" || mode === "embedded" && [2, 17].includes(count),
   "Owner observation requires an Embedded owner and 1 or 16 unrelated Pi sessions");
 assert.ok(!process.env.PI_BASELINE_OWNER_OBSERVATION || scenario === "owner-observation" && ["baseline", "candidate"].includes(ownerObservationMode),
@@ -404,9 +406,37 @@ async function installedInvestigation() {
   } finally { db.close(); }
   assert.equal(readFileSync(join(project, "model-runs"), "utf8"), "immediate\n");
   save();
-  const reopened = foreground(0, "owner-reopened");
+  if (crashInvestigation) writeFileSync(join(project, "hold-first-claimant"), "hold");
+  let reopened = foreground(0, "owner-reopened");
   await reopened.ready;
   await reopened.verify();
+  if (crashInvestigation) {
+    stage = "investigation-claimant-crash";
+    const entered = join(project, "entered-crash");
+    await until("first claimant worker reached the scripted model gate", () => existsSync(entered));
+    function claim() {
+      const reader = new DatabaseSync(database, { readOnly: true });
+      try { return reader.prepare("SELECT fence, owner, status FROM supervisor_work WHERE id=?").get(id); }
+      finally { reader.close(); }
+    }
+    const before = claim();
+    assert.equal(before.status, "running");
+    const crashedPid = reopened.child.pid;
+    const workerPid = Number(readFileSync(entered, "utf8"));
+    report.investigation.offline.crash = { crashedPid, workerPid, before };
+    await reopened.crash();
+    save();
+    reopened = foreground(0, "owner-successor");
+    await reopened.ready;
+    await reopened.verify();
+    const successor = await until("successor fenced the original claim", () => {
+      const after = claim();
+      return after.fence > before.fence && after.owner !== before.owner && after;
+    }, 20000);
+    Object.assign(report.investigation.offline.crash, { successorPid: reopened.child.pid, successor });
+    save();
+    writeFileSync(join(project, "release-crash"), "release");
+  }
   const reopenedApi = await installedConsole(reopened, 0);
   const followUp = await until("installed follow-up after every host was offline", async () => {
     const row = await reopenedApi("event-detail", { ...scope, eventId: id });
@@ -415,7 +445,11 @@ async function installedInvestigation() {
   report.investigation.offline.followUp = followUp;
   assert.equal(followUp.work.status, "ran", JSON.stringify(followUp));
   assert.equal(followUp.investigation?.status, "accepted");
-  assert.equal(readFileSync(join(project, "model-runs"), "utf8"), "immediate\nfollow-up\n");
+  const executions = readFileSync(join(project, "model-runs"), "utf8");
+  if (crashInvestigation) {
+    assert.match(executions, /^immediate\nfollow-up\n(?:follow-up\n)?$/);
+    report.investigation.offline.crash.executions = executions;
+  } else assert.equal(executions, "immediate\nfollow-up\n");
   assert.equal(deliveries().length, 1);
   save();
   stage = "investigation-incompatible";
@@ -432,7 +466,7 @@ async function installedInvestigation() {
   assert.match(doctor, /execution\.profile[^\n]*unavailable=Supervisor\b/);
   await incompatible.close();
   assert.equal(digest(), before);
-  assert.equal(readFileSync(join(project, "model-runs"), "utf8"), "immediate\nfollow-up\n");
+  assert.equal(readFileSync(join(project, "model-runs"), "utf8"), executions);
   report.investigation.incompatible = { refusedSchema: 99, databaseUnchanged: true, doctor };
 }
 
@@ -698,6 +732,11 @@ function foreground(index, label = String(index)) {
       if (directObservation) proof.sessionId = reply.data.data.sessionId;
       if (sessions[index]) assert.equal(reply.data.data.sessionId, sessions[index].id);
     }); },
+    crash() { return closing ??= (async () => {
+      assert.ok(child.kill("SIGKILL"), `Failed to crash fixture PID ${child.pid}`);
+      proof.exit = await exited;
+      assert.deepEqual(proof.exit, { code: null, signal: "SIGKILL" });
+    })(); },
     close() { return closing ??= (async () => {
       const began = performance.now();
       child.stdin.end();
@@ -903,6 +942,7 @@ try {
   stage = "cleanup";
   save();
   if (investigation) for (const [index] of sessions.entries()) rmSync(consoleFile(index), { force: true });
+  if (crashInvestigation && !existsSync(join(project, "release-crash"))) writeFileSync(join(project, "release-crash"), "cleanup");
   if (scenario !== "idle" && !reopenFrom && !existsSync(gate)) {
     try { writeFileSync(gate, "release", { mode: 0o600 }); }
     catch (error) { report.cleanupFailures.push(String(error)); }

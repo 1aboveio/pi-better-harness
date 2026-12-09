@@ -668,16 +668,20 @@ export class ManagedSubagentHost {
             || meta.management?.root !== this.root) {
             throw new Error("Runtime supervision run evidence unavailable.");
         }
-        return { attempt, meta };
+        // Shared recovery records an unknown outcome only after proving the writer is absent.
+        // A dead supervision writer can no longer replace its running metadata.
+        const interrupted = (meta.status === "running" || meta.status === "orphaned")
+            && this.shared?.journal.lookup(id)?.outcome === "outcome_unknown";
+        return { attempt, meta, status: interrupted ? "failed" : meta.status, interrupted };
     }
 
     readSupervisionStatus(scope: SupervisionRequest, id: string) {
-        return this.supervisionRun(scope, id, true).meta.status;
+        return this.supervisionRun(scope, id, true).status;
     }
 
     readSupervisionResult(scope: SupervisionRequest, id: string) {
-        const { attempt, meta } = this.supervisionRun(scope, id, true);
-        const answer = meta.status === "completed" && !meta.timing?.stopReason ? parseRun(id).finalText : undefined;
+        const { attempt, meta, status, interrupted } = this.supervisionRun(scope, id, true);
+        const answer = status === "completed" && !meta.timing?.stopReason ? parseRun(id).finalText : undefined;
         const log = readBoundedTail(meta.logPath, 64 * 1024);
         const budgetStop = meta.status === "failed" ? /^Supervisor budget exhausted: (model-rounds|tool-calls)$/m.exec(log.text)?.[1] : undefined;
         const evidence = answer === undefined ? [] : readRunTranscript(id, { maxBytes: 16 * 1024 * 1024, maxEntries: 128 }).entries.flatMap(entry => {
@@ -691,8 +695,8 @@ export class ManagedSubagentHost {
                 excerpt: source.slice(0, 1024), truncated: source.length > 1024 || file?.truncated === true,
             }) }];
         });
-        return { attempt, status: meta.status, timingStop: meta.timing?.stopReason, classification: meta.lifecycleClassification,
-            interrupted: meta.supervisionInterruptedAt !== undefined,
+        return { attempt, status, timingStop: meta.timing?.stopReason, classification: meta.lifecycleClassification,
+            interrupted: interrupted || meta.supervisionInterruptedAt !== undefined,
             budgetStop, answer, ...(answer !== undefined && readSupervisionDecision(answer)), evidence, log };
     }
 

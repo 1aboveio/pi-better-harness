@@ -43,12 +43,19 @@ export default function fixture(pi: ExtensionAPI) {
           : [{ type: "toolCall", id: "source", name: "supervisor_read_file", arguments: { path: "build-map.txt" } }],
       };
       const finish = () => { stream.push({ type: "start", partial: response }); stream.push({ type: "done", reason: stopReason, message: response }); stream.end(); };
-      if (observed && ["disabled", "stale", "cancelled"].includes(mode)) {
-        const release = join(process.cwd(), `release-${mode}`);
+      let hold = observed && ["disabled", "stale", "cancelled"].includes(mode) ? mode : undefined;
+      if (observed && mode === "durable" && prompt.includes("outstandingCheck") && existsSync(join(process.cwd(), "hold-first-claimant"))) {
+        try {
+          writeFileSync(join(process.cwd(), "entered-crash"), String(process.pid), { flag: "wx" });
+          hold = "crash";
+        } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      }
+      if (hold) {
+        const release = join(process.cwd(), `release-${hold}`);
         const ready = () => { if (existsSync(release)) { watcher.close(); finish(); } };
         const watcher = watch(process.cwd(), ready);
         options?.signal?.addEventListener("abort", () => { watcher.close(); stream.end(); }, { once: true });
-        writeFileSync(join(process.cwd(), `entered-${mode}`), "evidence read");
+        if (hold !== "crash") writeFileSync(join(process.cwd(), `entered-${hold}`), "evidence read");
         ready();
       } else finish();
       return stream;
