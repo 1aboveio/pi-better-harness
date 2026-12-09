@@ -55,6 +55,13 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
     }
     return cachedOwners;
   };
+  const reconcileRecipient = (current: EmbeddedSubagentRecipient, owners: readonly string[]) => {
+    const branchIds = cachedScope!.branchIds;
+    current.reconcile((id, entry) => journal.receiptNotification(id, owners, entry), (id, entry, commonAncestor) => {
+      const index = branchIds.indexOf(commonAncestor);
+      if (index !== -1) journal.receiptNotification(id, owners.slice(0, index + 1), entry);
+    });
+  };
   let adapter: Promise<{ host: any; inScope<T>(fn: () => T): T }> | undefined;
   let maintenancePasses = 0;
   let activeReads = 0;
@@ -79,7 +86,7 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
       if (current) {
         const owners = recipientOwners(current);
         if (owners.length) {
-          current.reconcile((id, entry) => journal.receiptNotification(id, owners, entry));
+          reconcileRecipient(current, owners);
           for (const { id, label, outcome } of journal.pendingNotifications(owners)) {
             current.enqueue({ id, label, status: outcome, claim() {
               verify();
@@ -97,8 +104,15 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
       recipient = current;
       return () => {
         if (recipient !== current) return;
-        recipient = cachedScope = undefined;
-        cachedOwners = [];
+        try {
+          verify();
+          const owners = recipientOwners(current);
+          if (owners.length) reconcileRecipient(current, owners);
+        } catch { /* The next owner attachment can reconcile persisted evidence. */ }
+        finally {
+          recipient = cachedScope = undefined;
+          cachedOwners = [];
+        }
       };
     },
     async handle(command: Record<string, unknown>) {

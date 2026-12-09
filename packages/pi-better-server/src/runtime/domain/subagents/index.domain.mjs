@@ -85,7 +85,7 @@ import { WIDGET_CLEAR, fmtElapsed, fmtSpend, fmtTokens, shortModel, isSpendCache
 import { executeNavigatorClose, pendingNavigatorPark, buildNavigatorDetail, } from "./navigator.domain.mjs";
 import { enforceRegistrySizeCapOnce, runDailyCleanupOnce } from "./cleanup.domain.mjs";
 import { managedRuntimeRoot, selectContinuationRuntime } from "./continuation-runtime.domain.mjs";
-import { ContinuationError, acquireConversationLease, assertContinuationExtensions, rebindRetainedContinuationExtensions, buildLaunchRecipe, planContinuation, } from "./continuation.domain.mjs";
+import { ContinuationError, acquireConversationLease, assertContinuationExtensions, rebindRetainedContinuationExtensions, buildLaunchRecipe, planContinuation, readSessionHeader, } from "./continuation.domain.mjs";
 import { createHash } from "node:crypto";
 import { assertThinkingLevel, parseModelThinking } from "./thinking.domain.mjs";
 import { absolutizeSkillPaths, configuredSkillExposure, describeSkillExposure, normalizeSkillExposure, resolveSkillExposure, skillLaunchArgs, } from "./skills.domain.mjs";
@@ -5008,6 +5008,7 @@ function installSubagents(pi, managed, generationFd) {
                 let leaf;
                 let scope;
                 let reconciledLeaf;
+                let savedReceipts;
                 const receipted = new Set();
                 const origin = verifiedOriginFromContext(ctx);
                 if (origin?.sessionId)
@@ -5023,25 +5024,69 @@ function installSubagents(pi, managed, generationFd) {
                             }
                             return scope;
                         },
-                        reconcile(receipt) {
-                            if (reconciledLeaf === leaf)
+                        reconcile(receipt, recover) {
+                            if (reconciledLeaf === leaf && (!recover || (savedReceipts && !savedReceipts.length)))
                                 return;
                             const file = ctx.sessionManager.getSessionFile();
-                            let saved;
+                            let transcript;
+                            const openSaved = () => {
+                                if (transcript)
+                                    return transcript;
+                                const header = file && readSessionHeader(file);
+                                if (!file || !header || header.id !== origin.sessionId || header.cwd !== origin.cwd)
+                                    return;
+                                const saved = PiCodingAgent.SessionManager.open(file);
+                                if (saved.getSessionId() === origin.sessionId && saved.getCwd() === origin.cwd)
+                                    return transcript = saved;
+                            };
+                            const completionIds = (entry) => {
+                                const message = entry.type === "custom_message" ? entry : entry.type === "message" && entry.message.role === "custom" ? entry.message : undefined;
+                                if (message?.customType !== "background-completion-batch")
+                                    return [];
+                                const ids = message.details?.completionEventIds;
+                                return Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id.startsWith("shared-subagent:")) : [];
+                            };
+                            if (recover && file) {
+                                if (!savedReceipts) {
+                                    savedReceipts = [];
+                                    const saved = openSaved();
+                                    if (saved) {
+                                        const active = new Map(branch.map(entry => [entry.id, entry.parentId]));
+                                        const ancestors = new Map();
+                                        // Find the shared prefix through persisted parent links. The journal
+                                        // still requires the receipt and the active branch to share the launch anchor.
+                                        for (const entry of saved.getEntries()) {
+                                            const previous = entry.parentId ? ancestors.get(entry.parentId) : undefined;
+                                            if (active.get(entry.id) === entry.parentId && (!entry.parentId || previous === entry.parentId)) {
+                                                ancestors.set(entry.id, entry.id);
+                                            }
+                                            else if (previous) {
+                                                ancestors.set(entry.id, previous);
+                                                for (const id of completionIds(entry)) {
+                                                    savedReceipts.push({ id: id.slice("shared-subagent:".length), entry: entry.id, commonAncestor: previous });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                while (savedReceipts.length) {
+                                    const item = savedReceipts.at(-1);
+                                    recover(item.id, item.entry, item.commonAncestor);
+                                    savedReceipts.pop();
+                                }
+                            }
+                            if (reconciledLeaf === leaf)
+                                return;
                             let awaitingPersistence = false;
                             for (let index = branch.length - 1; index >= 0; index--) {
                                 const entry = branch[index];
                                 if (entry.id === reconciledLeaf)
                                     break;
-                                const message = entry.type === "custom_message" ? entry : entry.type === "message" && entry.message.role === "custom" ? entry.message : undefined;
-                                if (message?.customType !== "background-completion-batch")
-                                    continue;
-                                const ids = message.details?.completionEventIds;
-                                for (const id of ids ?? []) {
-                                    if (typeof id !== "string" || !id.startsWith("shared-subagent:") || receipted.has(id) || !file)
+                                for (const id of completionIds(entry)) {
+                                    if (receipted.has(id) || !file)
                                         continue;
-                                    saved ??= PiCodingAgent.SessionManager.open(file).getEntries();
-                                    if (outcomeTranscriptReceipt(saved, id) !== entry.id) {
+                                    const persisted = openSaved()?.getEntry(entry.id);
+                                    if (!persisted || persisted.parentId !== entry.parentId || !completionIds(persisted).includes(id)) {
                                         awaitingPersistence = true;
                                         continue;
                                     }

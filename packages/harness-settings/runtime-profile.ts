@@ -23,7 +23,8 @@ export type EmbeddedHost = {
 };
 export type EmbeddedSubagentRecipient = {
     scope(): { workspace: string; sessionId: string; branchIds: readonly string[] } | undefined;
-    reconcile(receipt: (id: string, entryId: string) => void): void;
+    reconcile(receipt: (id: string, entryId: string) => void,
+        recover?: (id: string, entryId: string, commonAncestor: string) => void): void;
     enqueue(event: { id: string; label: string; status: string; claim(): boolean }): void;
 };
 export interface EmbeddedConnection {
