@@ -9,7 +9,7 @@ import { createSubagentLaunch } from "../src/runtime/subagent-launch.ts";
 import { processMatchesStart } from "../src/daemon-owner.ts";
 
 const { findSavedConversation } = await import(String("../src/runtime/domain/subagents/continuation.domain.mjs"));
-const { readMeta, processStartToken } = await import(String("../src/runtime/domain/subagents/registry.domain.mjs"));
+const { evidenceLogPath, processStartToken, readMeta, removeMetaArtifacts, runDir } = await import(String("../src/runtime/domain/subagents/registry.domain.mjs"));
 
 test("managed runtime launches parentless Supervisor and recovers scoped evidence by run ID", { timeout: 35000 }, async t => {
   const agent = process.env.PI_CODING_AGENT_DIR!;
@@ -66,6 +66,7 @@ test("managed runtime launches parentless Supervisor and recovers scoped evidenc
   await terminal(heldId);
   const cancelled = host.readSupervisionResult(held, heldId);
   assert.equal(cancelled.status, "killed");
+  assert.equal(cancelled.timingStop, undefined);
   assert.equal(cancelled.answer, undefined);
 
   const id = await launch(scope, "fixture: investigate");
@@ -85,6 +86,7 @@ test("managed runtime launches parentless Supervisor and recovers scoped evidenc
   const timeoutId = await launch(timeout, "fixture: hold", 0.06);
   await terminal(timeoutId);
   const timeoutResult = host.readSupervisionResult(timeout, timeoutId);
+  assert.equal(timeoutResult.status, "killed");
   assert.equal(timeoutResult.timingStop, "ceiling");
   assert.equal(timeoutResult.answer, undefined);
 
@@ -122,11 +124,26 @@ test("managed runtime launches parentless Supervisor and recovers scoped evidenc
       assert.equal(db.prepare(`SELECT count(*) AS count FROM ${table}`).get()?.count, 0, table);
     }
   } finally { db.close(); }
+
+  for (const [request, runId, before] of [
+    [timeout, timeoutId, timeoutResult],
+    [held, heldId, cancelled],
+    [scope, id, result],
+  ] as const) {
+    assert.equal(before.log.error, undefined, request.requestId);
+    assert.ok(before.log.text.length > 0, `${request.requestId} has worker log evidence`);
+    const errors: string[] = [];
+    assert.equal(removeMetaArtifacts(readMeta(runId), { errors }), true, `${request.requestId}: ${errors.join("; ")}`);
+    assert.equal(existsSync(runDir(runId)), false, `${request.requestId} volatile run directory retired`);
+    assert.deepEqual(host.readSupervisionResult(request, runId), before, `${request.requestId} result after retirement`);
+  }
+  assert.throws(() => host.readSupervisionResult(held, id), /attempt unavailable for this subject/);
+
   const evidence = process.env.PI_TEST_SUPERVISION_EVIDENCE;
   if (evidence) {
     mkdirSync(evidence, { recursive: true });
     copyFileSync(saved.conversation.path, join(evidence, `${id}-session.jsonl`));
-    for (const runId of [heldId, id, timeoutId]) copyFileSync(readMeta(runId)!.logPath, join(evidence, `${runId}-worker.jsonl`));
+    for (const runId of [heldId, id, timeoutId]) copyFileSync(evidenceLogPath(runId), join(evidence, `${runId}-worker.jsonl`));
     writeFileSync(join(evidence, `${id}-result.json`), JSON.stringify({ id, heldId, timeoutId, decision, model: meta.model, effort: meta.effort }));
   }
   t.diagnostic(JSON.stringify({ id, heldId, timeoutId, decision, model: meta.model, effort: meta.effort }));
