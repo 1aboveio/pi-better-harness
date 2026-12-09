@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -313,13 +313,23 @@ async function runEmbedded(root, npm, packs) {
   await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${registry.address().port}`;
   async function runChild(stage, args, directory, childEnv, timeout) {
+    const started = performance.now();
     const child = spawn(process.execPath, args, { cwd: directory, env: childEnv, stdio: "inherit", windowsHide: true });
-    const timer = setTimeout(() => child.kill(), timeout);
+    let watchdogFired = false;
+    const timer = setTimeout(() => {
+      watchdogFired = true;
+      const killSent = child.kill("SIGTERM");
+      console.error(JSON.stringify({ check: "installed-embedded-child", event: "watchdog-fired", stage,
+        pid: child.pid, timeoutMs: timeout, elapsedMs: Math.round(performance.now() - started), signal: "SIGTERM", killSent }));
+    }, timeout);
     try {
       const [code, signal] = await once(child, "exit");
+      console.log(JSON.stringify({ check: "installed-embedded-child", event: "exit", stage, pid: child.pid,
+        code, signal, watchdogFired, elapsedMs: Math.round(performance.now() - started) }));
       assert.equal(code, 0, `${stage} exited (${code ?? signal})`);
     } finally { clearTimeout(timer); }
   }
+  let passed = false;
   try {
     const installEnv = { ...env, npm_config_registry: baseUrl };
     await runChild("Generation A reification", [npm, "install", "--save-exact", `${name}@${candidate[name]}`, ...npmOptions], npmRoot, installEnv, 120000);
@@ -332,11 +342,31 @@ async function runEmbedded(root, npm, packs) {
       assert.ok(fetched.has(tarball), `Pi did not fetch ${tarball} during update`);
     }
     assert.equal(json(join(root, "embedded.json")).stage, "done");
+    passed = true;
   } finally {
-    const report = join(root, "embedded.json");
-    if (existsSync(report)) console.log(readFileSync(report, "utf8"));
-    registry.closeAllConnections();
-    await new Promise(resolve => registry.close(resolve));
+    try {
+      if (!passed) {
+        const progress = join(root, "embedded-progress.jsonl");
+        if (existsSync(progress)) {
+          const fd = openSync(progress, "r");
+          try {
+            const size = fstatSync(fd).size;
+            const tail = Buffer.alloc(Math.min(size, 16384));
+            const start = size - tail.length;
+            const bytes = readSync(fd, tail, 0, tail.length, start);
+            const text = tail.toString("utf8", 0, bytes);
+            console.error(text.slice(start ? text.indexOf("\n") + 1 : 0));
+          } finally { closeSync(fd); }
+        }
+      }
+      const report = join(root, "embedded.json");
+      if (existsSync(report)) console.log(readFileSync(report, "utf8"));
+    } catch (error) {
+      console.error("Failed to retain installed Embedded evidence:", error.message);
+    } finally {
+      registry.closeAllConnections();
+      await new Promise(resolve => registry.close(resolve));
+    }
   }
 }
 

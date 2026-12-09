@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync, writeSync } from "node:fs";
 import { findPackageJSON } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { createInterface } from "node:readline";
@@ -43,6 +43,27 @@ writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(offl
 const workerParams = { model: "test/model", clean: true, tools: "read", skills: [], isolation: false };
 const report = { stage: "startup", pi: artifacts.piVersion, node: process.version };
 const saveReport = () => writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
+const progressPath = join(root, "embedded-progress.jsonl");
+let traceProgress = false;
+let stageStartedAt;
+
+function progress(event, details, stdout = false) {
+  if (!traceProgress) return;
+  const line = JSON.stringify({ check: "installed-embedded-progress", event, stage: report.stage,
+    elapsedMs: Math.round(performance.now()), ...details }) + "\n";
+  appendFileSync(progressPath, line);
+  // Windows can terminate the driver without giving it a chance to flush stdout or run finally.
+  if (stdout) writeSync(1, line);
+}
+
+function checkpoint(stage) {
+  const previousStage = report.stage;
+  report.stage = stage;
+  const now = performance.now();
+  const previousStageMs = stageStartedAt === undefined ? undefined : Math.round(now - stageStartedAt);
+  progress("stage", { previousStage, previousStageMs }, true);
+  stageStartedAt = now;
+}
 
 function sdkPathIdentity(path) {
   // Native realpath verifies the file. Compare one Windows namespace spelling
@@ -91,11 +112,19 @@ function foreground(label, session, extraEnv = {}) {
   const child = startPi(args, { cwd, env: { ...env, ...extraEnv }, stdio: ["pipe", "pipe", "pipe"] });
   const exit = opened(child), log = join(root, `${label}.log`), events = [];
   const start = performance.now();
+  const pending = new Map();
   let sequence = 0;
   let toolSequence = 0;
   createInterface({ input: child.stdout }).on("line", line => {
     appendFileSync(log, `${line}\n`);
-    try { events.push(JSON.parse(line)); } catch { /* Startup diagnostics are kept in the log. */ }
+    let event;
+    try { event = JSON.parse(line); } catch { return; }
+    events.push(event);
+    const request = event?.type === "response" && pending.get(event.id);
+    if (request) {
+      pending.delete(event.id);
+      progress("rpc-ack", { ...request, success: event.success });
+    }
   });
   child.stderr.on("data", bytes => appendFileSync(log, bytes));
   child.stdin.on("error", () => { /* Exit is checked by the caller. */ });
@@ -103,8 +132,13 @@ function foreground(label, session, extraEnv = {}) {
     if (child.exitCode !== null || child.signalCode !== null) throw new Error(`${label} exited early, see ${log}`);
     return events.slice(after).find(predicate);
   }, duration);
-  const rpc = async (type, fields = {}) => {
+  const rpc = async (type, fields = {}, toolName) => {
     const id = `${label}-${++sequence}`;
+    if (traceProgress) {
+      const request = { host: label, id, type, toolName };
+      pending.set(id, request);
+      progress("rpc-send", request);
+    }
     child.stdin.write(JSON.stringify({ id, type, ...fields }) + "\n");
     const reply = await find(event => event.id === id && event.type === "response", 0, sequence === 1 ? (windows ? 60000 : 35000) : undefined);
     assert.equal(reply.success, true, JSON.stringify(reply));
@@ -113,7 +147,7 @@ function foreground(label, session, extraEnv = {}) {
   // Foregrounds can resume the same session with the same transcript length.
   const tool = async (name, params, key = `${label}-tool-${++toolSequence}`) => {
     const after = events.length;
-    await rpc("prompt", { message: `background fixture ${JSON.stringify({ name, params, key })}` });
+    await rpc("prompt", { message: `background fixture ${JSON.stringify({ name, params, key })}` }, name);
     const done = await find(event => event.type === "tool_execution_end" && event.toolName === name, after);
     await until(`${label}: turn did not finish`, async () => !(await rpc("get_state")).isStreaming);
     return done;
@@ -598,18 +632,23 @@ try {
       receipt, fullAnswer: true, listAndOutput: true,
       callbackFalse: true, siblingRefused: true, staleOwnerRefused: true, replayedReceipt: true, replayedContinuation: true, rawAnswer: true };
     saveReport();
+    traceProgress = ordinaryOnly;
+    progress("subagent-proof-saved", {}, true);
+    checkpoint("resume-original-owner");
     await a.rpc("switch_session", { sessionPath: session });
   } finally { inspection.close(); }
+  checkpoint("observe-original-background");
   const observed = await b.tool("bg_task_status", { id, verbose: true });
   assert.equal(observed.isError, false, JSON.stringify(observed));
   assert.match(observed.result.content[0].text, /running/);
+  checkpoint("stop-original-background");
   const stopped = await b.tool("bg_task_stop", { id });
   assert.equal(stopped.isError, false, JSON.stringify(stopped));
   assert.match(stopped.result.content[0].text, /stop|cancel/i);
   assert.equal(readFileSync(marker, "utf8"), "started\n");
   report.b.stopped = id;
   if (windows) {
-    report.stage = "windows-stop-and-exit";
+    checkpoint("verify-background-cancellation");
     const stopId = `background-terminal:${original.result.details.operationId}`;
     const repeated = await b.tool("bg_task_stop", { id });
     assert.match(repeated.result.content[0].text, /stop|cancel|not running|terminal/i);
@@ -625,6 +664,7 @@ try {
       const rows = receipts.prepare("SELECT result_json FROM task_cancellation_requests").all();
       assert.equal(rows.filter(row => row.result_json && JSON.parse(row.result_json).status === "cancelled").length, 1);
     } finally { receipts.close(); }
+    checkpoint("launch-final-owned-work");
     const pendingMarker = join(root, "final-background.executions");
     const pending = await launch(b, pendingMarker, true);
     assert.equal(pending.result.details?.executionMode, "embedded", JSON.stringify(pending));
@@ -639,6 +679,7 @@ try {
     let pid;
     try { pid = JSON.parse(db.prepare("SELECT data FROM shared_subagent_attempts_v1 WHERE id=?").get(finalWorker.result.details.runId).data).writerPid; }
     finally { db.close(); }
+    checkpoint("close-last-foregrounds");
     await close(a);
     await close(b);
     await until("Shared Windows worker survived its last foreground", () => {
@@ -648,6 +689,7 @@ try {
     assert.ok(afterExit.owned.some(proc => proc.CommandLine?.includes(generationB)), JSON.stringify(afterExit));
     assert.deepEqual(afterExit.pipes, initialWindows.pipes);
     assert.deepEqual(afterExit.tcp, []);
+    checkpoint("release-detached-background");
     writeFileSync(pendingMarker + ".release", "");
     await until("Detached Background runner did not release its generation", () => afterExit.owned.every(proc => {
       try { process.kill(proc.ProcessId, 0); return false; } catch (error) { if (error.code === "ESRCH") return true; throw error; }
@@ -657,6 +699,7 @@ try {
     assert.deepEqual(ended.tcp, []);
     assert.deepEqual(ended.owned, []);
     for (const path of [join(agent, "server-registration-v1.json"), join(dirname(coordinatorPath), "server-registration-v1.json")]) assert.equal(existsSync(path), false);
+    checkpoint("reclaim-released-generations");
     const resumed = foreground("embedded-reclaim", session);
     await doctor(resumed, artifacts.next);
     assert.equal(existsSync(generationA), false);
@@ -669,6 +712,7 @@ try {
       backgroundCallback: callbacks[0].id, repeatedStop: repeated.result.content[0].text,
       survivingBackgroundTask: pending.result.details.id, afterExit, afterCleanup: ended };
   } else if (ordinaryOnly) {
+    checkpoint("close-last-foregrounds");
     await close(b);
     await close(a);
   } else {
@@ -786,7 +830,7 @@ try {
     } finally { store.close(); }
     await close(hosts.at(-1));
   }
-  report.stage = "strict-direct-and-policy";
+  checkpoint("strict-direct-and-policy");
   config.piBetterHarness.runtime = { executionMode: "direct" };
   writeFileSync(settings, JSON.stringify(config));
   const direct = foreground("explicit-direct");
@@ -819,7 +863,7 @@ try {
   }
   await close(restricted);
   if (windows) {
-    report.stage = "windows-state-acl-refusal";
+    checkpoint("windows-state-acl-refusal");
     delete config.piBetterHarness.sandboxPermissions;
     writeFileSync(settings, JSON.stringify(config));
     const icacls = join(process.env.SystemRoot, "System32", "icacls.exe");
@@ -837,7 +881,7 @@ try {
       execFileSync(icacls, [coordinatorPath, "/remove:g", "*S-1-1-0"], { windowsHide: true });
     }
   }
-  report.stage = "coordination-refusal";
+  checkpoint("coordination-refusal");
   delete config.piBetterHarness.sandboxPermissions;
   writeFileSync(settings, JSON.stringify(config));
   const unsupported = new DatabaseSync(coordinatorPath);
@@ -892,12 +936,13 @@ try {
     report.stage = "navigator-controls";
     report.navigator = await navigator(coordinatorPath);
   }
-  report.stage = "done";
+  checkpoint("done");
 } catch (error) {
   report.firstFailure = String(error.stack ?? error);
   console.error(`Installed Embedded failed at ${report.stage}: ${report.firstFailure}`);
   process.exitCode = 1;
 } finally {
+  progress("cleanup-start", {}, true);
   if (windows) {
     for (const name of ["embedded-A.executions.release", "final-background.executions.release"]) writeFileSync(join(root, name), "");
   }
