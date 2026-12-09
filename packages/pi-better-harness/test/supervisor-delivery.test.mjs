@@ -549,16 +549,23 @@ test("explicit same-task clarification fences prior approval and a summarized br
     { id: "old-step", step: "Read the deployment checklist", status: "pending" },
   ] } });
   const approval = { ...f.delivery, owner: { ...f.delivery.owner, branchId: plan }, outcomeId: original.revision };
-  const clarification = "For that same review, only inspect the staging checklist.";
-  user(clarification);
-  const clarified = scope();
-  assert.equal(clarified.id, original.id);
-  assert.notEqual(clarified.revision, original.revision);
-  assert.equal(clarified.objective, task);
-  assert.equal(clarified.lastInstruction, clarification);
-  assert.equal(clarified.planId, "old");
-  assert.deepEqual(await f.reconcile("pending", approval), { status: "pending", reason: "scope-changed" });
-  assert.equal(f.claims, 0);
+  let lastRevision = original.revision;
+  for (const punctuation of [",", "", ":"]) {
+    const clarification = `For that same review${punctuation} only inspect the staging checklist.`;
+    user(clarification);
+    const clarified = scope();
+    assert.equal(clarified.id, original.id, clarification);
+    assert.notEqual(clarified.revision, lastRevision);
+    assert.equal(clarified.objective, task);
+    assert.equal(clarified.lastInstruction, clarification);
+    assert.equal(clarified.planId, "old");
+    assert.deepEqual(await f.reconcile("pending", approval), { status: "pending", reason: "scope-changed" });
+    assert.equal(f.claims, 0);
+    const observed = observeSupervisorSubject(f.ctx, agentDir);
+    assert.equal(observed.subject.id, original.id);
+    assert.equal(observed.subject.revision, clarified.revision);
+    lastRevision = clarified.revision;
+  }
 
   f.manager.branchWithSummary(f.manager.getLeafId(), "Prior investigation");
   f.manager.appendCustomEntry(PLAN_ENTRY, { kind: "set", plan: { planId: "summarized-branch-plan", steps: [] } });
@@ -566,7 +573,7 @@ test("explicit same-task clarification fences prior approval and a summarized br
   assert.equal(scope().planId, "summarized-branch-plan");
   const replacement = user("Start an unrelated task: review the release notes.");
   const next = scope();
-  assert.notEqual(next.id, clarified.id);
+  assert.notEqual(next.id, original.id);
   assert.equal(next.branchAnchor, replacement);
   assert.equal(next.planId, undefined);
   assert.deepEqual(next.steps, []);
