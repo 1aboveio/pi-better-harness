@@ -161,6 +161,17 @@ test("shared Server previews and applies only verified, unreferenced Background 
     symlinkSync(interrupted.path, alternateDirectory, "junction");
     db.prepare("UPDATE evidence_pins SET ref=? WHERE pin_id=?").run(aliasedLog, pinnedLog.pinId);
     assert.deepEqual((await call("apply", { operationIds: ["interrupted"] })).held[0].reasons, ["evidence-pin-path"]);
+    const tasksAlias = join(root, "task-directory-alias");
+    symlinkSync(tasks, tasksAlias, "junction");
+    const caseAlias = join(tasksAlias, eligible.taskId.toUpperCase(), "stdout.log");
+    const equivalentCase = existsSync(caseAlias);
+    if (equivalentCase) {
+      assert.equal(realpathSync.native(caseAlias), join(eligible.path, "stdout.log"));
+      t.diagnostic("proved uppercase task alias resolves to the eligible log before full removal");
+    }
+    store.registerOperation({ operationId: "case-outbox", taskId: "case-outbox", launchToken: "case-outbox", owner, observer });
+    store.recordTerminalOutcome({ operationId: "case-outbox", eventId: "case-done", owner, outcome: "succeeded",
+      evidence: [{ kind: "log", ref: caseAlias }] });
     const applied = await call("apply", { operationIds: ["eligible", "late", "delivered", "linked"] });
     assert.deepEqual(applied.removed, ["eligible", "delivered"]);
     assert.deepEqual(applied.held.map((entry: any) => entry.operationId), ["late", "linked"]);
@@ -225,6 +236,30 @@ test("shared Server previews and applies only verified, unreferenced Background 
       assert.equal(db.prepare("SELECT count(*) AS count FROM evidence_pins WHERE released_at IS NULL AND ref=?").get(aliasedLog)?.count, 0);
       const independent = reopened.recordEvidencePin({ ...pin, ref: late.path + "/./stdout.log" });
       assert.ok(independent.recorded);
+      const unrelated = join(origin, eligible.taskId.toUpperCase(), "stdout.log");
+      mkdirSync(join(origin, eligible.taskId.toUpperCase()));
+      writeFileSync(unrelated, "independent log");
+      for (const ref of [unrelated, "relative-evidence-label"]) {
+        assert.ok(reopened.recordEvidencePin({ ...pin, ref }).recorded);
+      }
+      assert.equal(existsSync(caseAlias), false);
+      if (equivalentCase) {
+        assert.throws(() => reopened.recordEvidencePin({ ...pin, ref: caseAlias }), /background-history-retention/);
+        assert.throws(() => reopened.recordTerminalOutcome({ operationId: "active", eventId: "case-terminal", owner, outcome: "succeeded",
+          evidence: [{ kind: "log", ref: caseAlias }] }), /background-history-retention/);
+        assert.equal(reopened.getOperation("active")?.terminalRevision, 0);
+        assert.throws(() => reopened.registerWait({ owner: { ...owner, branchId: "case-outbox" }, waitId: "case-wait",
+          dependencies: [{ operationId: "case-outbox", link: "explicit" }], continuationNote: "Do not promote deleted evidence" }), /background-history-retention/);
+        assert.equal(reopened.getWait({ waitId: "case-wait", generation: 1 }), null);
+        assert.throws(() => reopened.recordAssignmentOutcome({ ...assignment, revision: 1, outcome: "failed",
+          reason: "Fixture assignment", evidence: [{ kind: "log", ref: caseAlias }], waits: [], processUncertain: false }), /background-history-retention/);
+        assert.equal(reopened.getAssignmentOutcome(assignment.assignmentId), null);
+        assert.equal(db.prepare("SELECT count(*) AS count FROM evidence_pins WHERE released_at IS NULL AND ref=?").get(caseAlias)?.count, 0);
+      } else {
+        mkdirSync(join(tasksAlias, eligible.taskId.toUpperCase()));
+        writeFileSync(caseAlias, "distinct case-sensitive path");
+        assert.ok(reopened.recordEvidencePin({ ...pin, ref: caseAlias }).recorded);
+      }
       assert.throws(() => db.prepare("UPDATE evidence_pins SET ref=? WHERE pin_id=?").run(removedLog, independent.pin.pinId), /background-history-retention/);
       assert.throws(() => db.prepare(`INSERT INTO evidence_pins (pin_id, wait_id, generation, operation_id, terminal_revision, kind, ref, pinned_at)
         VALUES ('direct-pin', ?, ?, 'late', 1, 'log', ?, ?)`).run(next.waitId, next.generation, removedLog, cutoff), /background-history-retention/);

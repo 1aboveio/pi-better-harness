@@ -1,7 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/background-retention-evidence.ts. Do not edit directly.
 // Generated from packages/operation-coordinator/src/background-retention-evidence.ts. Do not edit directly.
 import { readlinkSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
 import { getRow, getRows } from "./sqlite.domain.mjs";
 export const BACKGROUND_RETENTION_TABLE = "background_history_retention";
 function pathKey(path) {
@@ -10,7 +10,8 @@ function pathKey(path) {
 /** Resolve existing aliases and follow dangling aliases to a removed file. */
 function physicalPath(path, links = 0) {
     try {
-        return realpathSync.native(path);
+        const existing = realpathSync.native(path);
+        return { path: existing, existing };
     }
     catch (error) {
         if (error.code !== "ENOENT")
@@ -18,7 +19,7 @@ function physicalPath(path, links = 0) {
     }
     const parent = dirname(path);
     if (parent === path)
-        return path;
+        return { path, existing: null };
     if (links >= 40)
         throw new Error("Evidence path has too many symbolic links");
     let target;
@@ -28,10 +29,11 @@ function physicalPath(path, links = 0) {
     catch (error) {
         if (!["ENOENT", "EINVAL", "UNKNOWN"].includes(error.code ?? ""))
             throw error;
-        return join(physicalPath(parent, links), basename(path));
+        const resolved = physicalPath(parent, links);
+        return { ...resolved, path: join(resolved.path, basename(path)) };
     }
     // A relative link target is interpreted from its physical containing directory.
-    return physicalPath(isAbsolute(target) ? target : `${physicalPath(parent, links)}/${target}`, links + 1);
+    return physicalPath(isAbsolute(target) ? target : `${physicalPath(parent, links).path}/${target}`, links + 1);
 }
 /** Resolve each active path at most once for this preview or deletion check. */
 export function pinnedArtifactPaths(ctx) {
@@ -45,7 +47,7 @@ export function pinnedArtifactPaths(ctx) {
                     continue;
                 resolved.add(pathKey(normalize(ref)));
                 try {
-                    resolved.add(pathKey(physicalPath(ref)));
+                    resolved.add(pathKey(physicalPath(ref).path));
                 }
                 catch (error) {
                     // Unresolvable aliases make physical ownership of a pin uncertain.
@@ -71,8 +73,21 @@ export function assertEvidencePathAvailable(ctx, ref) {
         const match = registry.exec(process.platform === "win32" ? normalized.replaceAll("\\", "/") : normalized);
         return match && getRow(ctx, `SELECT 1 FROM ${BACKGROUND_RETENTION_TABLE} WHERE task_id=?`, match[1] ?? match[2]);
     };
-    if (fenced(normalize(ref)) || fenced(physicalPath(ref)))
+    if (fenced(normalize(ref)))
         throw new Error("background-history-retention: evidence path is fenced");
+    const resolved = physicalPath(ref);
+    if (fenced(resolved.path))
+        throw new Error("background-history-retention: evidence path is fenced");
+    // A removed task has no directory entry from which realpath can recover
+    // casing. Match the ASCII registry names in that missing tail against the
+    // tombstone, preserving the verified spelling of every existing component.
+    if (!resolved.existing)
+        return;
+    const missing = relative(resolved.existing, resolved.path);
+    if (missing && !isAbsolute(missing) && missing !== ".." && !missing.startsWith(`..${sep}`)
+        && fenced(join(resolved.existing, missing.toLowerCase()))) {
+        throw new Error("background-history-retention: evidence path is fenced");
+    }
 }
 /** Keep canonical absolute file references fenced for older/direct SQLite writers too. */
 export function installEvidencePathFence(ctx) {

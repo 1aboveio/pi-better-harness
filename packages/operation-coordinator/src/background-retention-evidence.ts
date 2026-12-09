@@ -1,5 +1,5 @@
 import { readlinkSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
 import { getRow, getRows, type StoreContext } from "./sqlite.ts";
 
 export const BACKGROUND_RETENTION_TABLE = "background_history_retention";
@@ -9,22 +9,26 @@ function pathKey(path: string): string {
 }
 
 /** Resolve existing aliases and follow dangling aliases to a removed file. */
-function physicalPath(path: string, links = 0): string {
-    try { return realpathSync.native(path); }
+function physicalPath(path: string, links = 0): { path: string; existing: string | null } {
+    try {
+        const existing = realpathSync.native(path);
+        return { path: existing, existing };
+    }
     catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     const parent = dirname(path);
-    if (parent === path) return path;
+    if (parent === path) return { path, existing: null };
     if (links >= 40) throw new Error("Evidence path has too many symbolic links");
     let target: string;
     try { target = readlinkSync(path); }
     catch (error) {
         if (!["ENOENT", "EINVAL", "UNKNOWN"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-        return join(physicalPath(parent, links), basename(path));
+        const resolved = physicalPath(parent, links);
+        return { ...resolved, path: join(resolved.path, basename(path)) };
     }
     // A relative link target is interpreted from its physical containing directory.
-    return physicalPath(isAbsolute(target) ? target : `${physicalPath(parent, links)}/${target}`, links + 1);
+    return physicalPath(isAbsolute(target) ? target : `${physicalPath(parent, links).path}/${target}`, links + 1);
 }
 
 /** Resolve each active path at most once for this preview or deletion check. */
@@ -37,7 +41,7 @@ export function pinnedArtifactPaths(ctx: StoreContext): (paths: string[]) => boo
                 const ref = row.ref;
                 if (typeof ref !== "string" || !isAbsolute(ref)) continue;
                 resolved.add(pathKey(normalize(ref)));
-                try { resolved.add(pathKey(physicalPath(ref))); }
+                try { resolved.add(pathKey(physicalPath(ref).path)); }
                 catch (error) {
                     // Unresolvable aliases make physical ownership of a pin uncertain.
                     if (!["ELOOP", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
@@ -61,7 +65,18 @@ export function assertEvidencePathAvailable(ctx: StoreContext, ref: string) {
         const match = registry.exec(process.platform === "win32" ? normalized.replaceAll("\\", "/") : normalized);
         return match && getRow(ctx, `SELECT 1 FROM ${BACKGROUND_RETENTION_TABLE} WHERE task_id=?`, match[1] ?? match[2]!);
     };
-    if (fenced(normalize(ref)) || fenced(physicalPath(ref))) throw new Error("background-history-retention: evidence path is fenced");
+    if (fenced(normalize(ref))) throw new Error("background-history-retention: evidence path is fenced");
+    const resolved = physicalPath(ref);
+    if (fenced(resolved.path)) throw new Error("background-history-retention: evidence path is fenced");
+    // A removed task has no directory entry from which realpath can recover
+    // casing. Match the ASCII registry names in that missing tail against the
+    // tombstone, preserving the verified spelling of every existing component.
+    if (!resolved.existing) return;
+    const missing = relative(resolved.existing, resolved.path);
+    if (missing && !isAbsolute(missing) && missing !== ".." && !missing.startsWith(`..${sep}`)
+        && fenced(join(resolved.existing, missing.toLowerCase()))) {
+        throw new Error("background-history-retention: evidence path is fenced");
+    }
 }
 
 /** Keep canonical absolute file references fenced for older/direct SQLite writers too. */
