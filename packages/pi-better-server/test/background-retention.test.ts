@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { openStore, type Store } from "../../operation-coordinator/index.ts";
+import { registerEvidencePathKeys } from "../../operation-coordinator/src/background-retention-evidence.ts";
 import { createLocalSupervisor, supervisorTaskIdForToken } from "../../pi-better-background-tasks/src/supervisor/index.ts";
 // @ts-expect-error Generated canonical terminal publication rule.
 import { supervisorTerminalPublication } from "../src/runtime/domain/background/terminal-publication.mjs";
@@ -101,6 +102,13 @@ test("shared Server previews and applies only verified, unreferenced Background 
       } finally { unopted.close(); }
     }
     db.function("background_retention_writer_v1", () => 1);
+    registerEvidencePathKeys(db);
+    const priorV1 = new DatabaseSync(database);
+    try {
+      priorV1.function("background_retention_writer_v1", () => 1);
+      assert.throws(() => priorV1.prepare("INSERT INTO background_history_retention VALUES ('old', 'old-task', 'old-token', 0, NULL)").run(),
+        /background_retention_path_keys_v2/);
+    } finally { priorV1.close(); }
     const [eligible, late, pending, claimed, interrupted, linked, delivered] = await Promise.all([
       completed("eligible"), completed("late"), completed("pending"),
       completed("claimed", { callback: true, callbackClaimToken: "active-claim", callbackPendingAt: cutoff }),
@@ -141,7 +149,7 @@ test("shared Server previews and applies only verified, unreferenced Background 
       active: ["nonterminal"], claimed: ["unsettled-sidecar-callback"], intact: ["wait-reference"], linked: ["unowned-artifact"], parked: ["continuation"],
       pending: ["parent-callback"], unknown: ["unknown-observer"],
     });
-    assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name='background_history_retention'").get(), undefined);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM background_history_retention").get()?.count, 0);
     for (const { taskId, path } of fixtures.values()) {
       assert.ok(existsSync(sidecar(taskId)));
       assert.ok(existsSync(join(path, "stdout.log")));
@@ -189,7 +197,9 @@ test("shared Server previews and applies only verified, unreferenced Background 
     store.registerOperation({ operationId: "linked-result", taskId: supervisorTaskIdForToken("linked-result"), launchToken: "linked-result", owner, observer });
     store.recordTerminalOutcome({ operationId: "linked-result", eventId: "linked-done", owner, outcome: "succeeded",
       evidence: [{ kind: "log", ref: aliasedLog }] });
-    const reservation = store.reserveBackgroundHistory("interrupted", cutoff, () => []);
+    const reservation = store.reserveBackgroundHistory("interrupted", cutoff, () => ({
+      taskDirectory: interrupted.path, sidecar: sidecar(interrupted.taskId),
+    }));
     assert.ok(reservation.token);
     assert.deepEqual(store.removeBackgroundHistory("interrupted", cutoff, "foreign-token", () => assert.fail("foreign reservation entered deletion")),
       ["retention-reservation-changed"]);
@@ -221,10 +231,10 @@ test("shared Server previews and applies only verified, unreferenced Background 
       const pin = { waitId: next.waitId, generation: next.generation, operationId: "late", terminalRevision: 1, kind: "log" as const };
       const removedLog = join(interrupted.path, "stdout.log");
       assert.throws(() => priorRaw.prepare(`INSERT INTO evidence_pins (pin_id, wait_id, generation, operation_id, terminal_revision, kind, ref, pinned_at)
-        VALUES ('old-alias-pin', ?, ?, 'late', 1, 'log', ?, ?)`).run(next.waitId, next.generation, aliasedLog, cutoff), /background_retention_writer_v1/);
+        VALUES ('old-alias-pin', ?, ?, 'late', 1, 'log', ?, ?)`).run(next.waitId, next.generation, aliasedLog, cutoff), /background_retention_(writer_v1|path_keys_v2)/);
       for (const prior of older) {
         assert.ok(prior.getOperation("interrupted"), "retained operations remain readable by the already-open writer");
-        assert.throws(() => prior.recordEvidencePin({ ...pin, ref: aliasedLog }), /background_retention_writer_v1/);
+        assert.throws(() => prior.recordEvidencePin({ ...pin, ref: aliasedLog }), /background_retention_(writer_v1|path_keys_v2)/);
         assert.throws(() => prior.registerWait({ owner: { ...owner, branchId: "prior" },
           dependencies: [{ operationId: "linked-result", link: "explicit" }], continuationNote: "Prior cannot publish a wait" }), /background_retention_writer_v1/);
         assert.throws(() => prior.recordAssignmentOutcome({ ...assignment, revision: 1, outcome: "failed",
@@ -236,6 +246,19 @@ test("shared Server previews and applies only verified, unreferenced Background 
       assert.equal(db.prepare("SELECT count(*) AS count FROM evidence_pins WHERE released_at IS NULL AND ref=?").get(aliasedLog)?.count, 0);
       const independent = reopened.recordEvidencePin({ ...pin, ref: late.path + "/./stdout.log" });
       assert.ok(independent.recorded);
+      const sameSuffix = join(origin, "pi-better-background-tasks", "supervisor", "tasks", eligible.taskId, "stdout.log");
+      mkdirSync(dirname(sameSuffix), { recursive: true });
+      writeFileSync(sameSuffix, "independent registry evidence");
+      assert.ok(reopened.recordEvidencePin({ ...pin, ref: sameSuffix }).recorded);
+      const updated = db.prepare("UPDATE evidence_pins SET ref=? WHERE pin_id=?");
+      assert.equal(updated.run(dirname(sameSuffix) + "/./stdout.log", independent.pin.pinId).changes, 1);
+      const fullRemovalRefs = [join(eligible.path, "stdout.log"), eligible.path + "/./stdout.log",
+        join(tasksAlias, eligible.taskId, "stdout.log"), sidecar(eligible.taskId)];
+      for (const ref of fullRemovalRefs) {
+        assert.equal(existsSync(ref), false);
+        assert.throws(() => reopened.recordEvidencePin({ ...pin, ref }), /background-history-retention/);
+        assert.throws(() => updated.run(ref, independent.pin.pinId), /background-history-retention/);
+      }
       const unrelated = join(origin, eligible.taskId.toUpperCase(), "stdout.log");
       mkdirSync(join(origin, eligible.taskId.toUpperCase()));
       writeFileSync(unrelated, "independent log");
@@ -245,6 +268,7 @@ test("shared Server previews and applies only verified, unreferenced Background 
       assert.equal(existsSync(caseAlias), false);
       if (equivalentCase) {
         assert.throws(() => reopened.recordEvidencePin({ ...pin, ref: caseAlias }), /background-history-retention/);
+        assert.throws(() => updated.run(caseAlias, independent.pin.pinId), /background-history-retention/);
         assert.throws(() => reopened.recordTerminalOutcome({ operationId: "active", eventId: "case-terminal", owner, outcome: "succeeded",
           evidence: [{ kind: "log", ref: caseAlias }] }), /background-history-retention/);
         assert.equal(reopened.getOperation("active")?.terminalRevision, 0);
@@ -260,6 +284,19 @@ test("shared Server previews and applies only verified, unreferenced Background 
         writeFileSync(caseAlias, "distinct case-sensitive path");
         assert.ok(reopened.recordEvidencePin({ ...pin, ref: caseAlias }).recorded);
       }
+      const workerWait = reopened.registerWait({ owner: assignment.owner, dependencies: [{ operationId: "active", link: "explicit" }],
+        continuationNote: "Transfer terminal evidence", origin: { assignmentRef: assignment.assignmentId } }).wait;
+      const outcome = reopened.recordAssignmentOutcome({ ...assignment, revision: 1, outcome: "failed", reason: "Fixture assignment",
+        evidence: [{ kind: "log", ref: sameSuffix }], waits: [workerWait], processUncertain: false });
+      reopened.recordTerminalOutcome({ operationId: "active", eventId: "independent-terminal", owner, outcome: "succeeded",
+        evidence: [{ kind: "log", ref: sameSuffix }] });
+      assert.deepEqual(reopened.listEvidencePins({ waitId: outcome.eventId, generation: 1 }).map(pin => pin.ref), [sameSuffix, sameSuffix]);
+      const outboxWait = reopened.registerWait({ owner: { ...owner, branchId: "independent-outbox" },
+        dependencies: [{ operationId: "active", link: "explicit" }], continuationNote: "Promote independent evidence" }).wait;
+      assert.deepEqual(reopened.listEvidencePins(outboxWait).map(pin => pin.ref), [sameSuffix]);
+      const updateEvidence = db.prepare("UPDATE operation_evidence SET ref=? WHERE operation_id='active'");
+      assert.equal(updateEvidence.run(dirname(sameSuffix) + "/./stdout.log").changes, 1);
+      assert.throws(() => updateEvidence.run(fullRemovalRefs[2]!), /background-history-retention/);
       assert.throws(() => db.prepare("UPDATE evidence_pins SET ref=? WHERE pin_id=?").run(removedLog, independent.pin.pinId), /background-history-retention/);
       assert.throws(() => db.prepare(`INSERT INTO evidence_pins (pin_id, wait_id, generation, operation_id, terminal_revision, kind, ref, pinned_at)
         VALUES ('direct-pin', ?, ?, 'late', 1, 'log', ?, ?)`).run(next.waitId, next.generation, removedLog, cutoff), /background-history-retention/);

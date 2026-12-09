@@ -85,7 +85,7 @@ function inspectArtifacts(defaultDirectory: string, op: OperationRecord, grant: 
 
   files.set(sidecar, sidecarStat);
   const entries = [...files].sort(([left], [right]) => left.localeCompare(right));
-  return { path: paths.dir, files: entries.map(([path]) => path),
+  return { taskDirectory: paths.dir, sidecar, files: entries.map(([path]) => path),
     references: entries.flatMap(([path]) => [path, defaultDirectory + path.slice(directory.length)]),
     identity: JSON.stringify([identity, entries.map(([path, stat]) => [path, stamp(stat)])]) };
 }
@@ -101,19 +101,19 @@ export function backgroundRetention(store: Store, directory: string, command: Re
     return store.enableBackgroundRetention();
   }
   type Inspect = Parameters<Store["previewBackgroundHistory"]>[3];
-  const inspect = (accept?: (artifacts: ReturnType<typeof inspectArtifacts>) => string[]): Inspect => (op, grant, isPinned) => {
+  const inspect = <T>(accept: (artifacts: ReturnType<typeof inspectArtifacts>) => T) => (...[op, grant, isPinned]: Parameters<Inspect>) => {
     let artifacts;
     try { artifacts = inspectArtifacts(directory, op, grant); }
     catch (error) { return [errorText(error)]; }
     if (isPinned(artifacts.references)) return ["evidence-pin-path"];
-    return accept?.(artifacts) ?? [];
+    return accept(artifacts);
   };
   if (command.action === "preview") {
     if (Object.keys(command).some(key => !["id", "type", "action", "cutoff", "limit", "after"].includes(key))) throw new Error("Unsupported history preview field");
     if (command.after !== undefined && typeof command.after !== "string") throw new Error("Expected an operation cursor");
     const limit = command.limit === undefined ? BACKGROUND_RETENTION_BATCH : command.limit;
     if (typeof limit !== "number") throw new Error("Expected a history preview limit");
-    return store.previewBackgroundHistory(cutoff, limit, command.after, inspect());
+    return store.previewBackgroundHistory(cutoff, limit, command.after, inspect(() => []));
   }
   if (command.action !== "apply" || Object.keys(command).some(key => !["id", "type", "action", "cutoff", "operationIds"].includes(key))) {
     throw new Error("Expected history preview or apply");
@@ -129,12 +129,15 @@ export function backgroundRetention(store: Store, directory: string, command: Re
     let identity: string | undefined;
     let fenced = false;
     try {
-      const reservation = store.reserveBackgroundHistory(operationId, cutoff, inspect(artifacts => { identity = artifacts.identity; return []; }));
+      const reservation = store.reserveBackgroundHistory(operationId, cutoff, inspect(artifacts => {
+        identity = artifacts.identity;
+        return { taskDirectory: artifacts.taskDirectory, sidecar: artifacts.sidecar };
+      }));
       fenced = !!reservation.token;
       const reasons = reservation.token ? store.removeBackgroundHistory(operationId, cutoff, reservation.token, inspect(artifacts => {
         if (artifacts.identity !== identity) return ["artifact-changed"];
         for (const path of artifacts.files) unlinkSync(path);
-        rmdirSync(artifacts.path);
+        rmdirSync(artifacts.taskDirectory);
         return [];
       })) : reservation.reasons;
       if (reasons.length) held.push({ operationId, reasons, fenced });

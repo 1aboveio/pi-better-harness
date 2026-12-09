@@ -23,7 +23,6 @@ import { randomUUID } from "node:crypto";
 import { StoreError } from "./errors.mjs";
 import { dependencyState, mapOutbox, ownerFromRow, readOperationEvidence, readOutboxRow, requireWaitRow, } from "./rows.mjs";
 import { columnJson, columnNullableText, columnNumber, columnText, getRows, run } from "./sqlite.mjs";
-import { assertEvidencePathAvailable } from "./background-retention-evidence.mjs";
 import { requireCounter, requireId, requireText } from "./validate.mjs";
 const OUTBOX_STATES = [
     "pending",
@@ -57,7 +56,6 @@ export function enqueueGenerationOutbox(ctx, waitId, generation, recipient, depe
         if (changes === 0)
             continue;
         for (const evidence of readOperationEvidence(ctx, dependency.operationId, dependency.terminalRevision)) {
-            assertEvidencePathAvailable(ctx, evidence.ref);
             run(ctx, `INSERT OR IGNORE INTO evidence_pins (
                     pin_id, wait_id, generation, operation_id, terminal_revision,
                     kind, ref, summary, detail_lost, bytes, pinned_at

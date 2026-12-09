@@ -9,8 +9,12 @@ const guardedTables = ["operations", "operation_evidence", "waits", "wait_depend
     "coordinator_state", "subagent_management", "subagent_launch_intents"];
 const events = ["INSERT", "UPDATE", "DELETE"];
 
+export function backgroundRetentionEnabled(ctx: StoreContext) {
+    return getRow(ctx, "SELECT value FROM schema_meta WHERE key=?", OPT_IN)?.value === "1";
+}
+
 export function requireBackgroundRetentionOptIn(ctx: StoreContext) {
-    if (getRow(ctx, "SELECT value FROM schema_meta WHERE key=?", OPT_IN)?.value !== "1") {
+    if (!backgroundRetentionEnabled(ctx)) {
         throw new Error("background-history-retention: explicit opt-in required");
     }
     const gates = getRow(ctx, "SELECT count(*) AS count FROM sqlite_master WHERE type='trigger' AND name GLOB 'background_retention_writer_gate_*'");
@@ -20,11 +24,12 @@ export function requireBackgroundRetentionOptIn(ctx: StoreContext) {
 }
 
 /** Fence previously open connections before admitting the first removal. */
-export function enableBackgroundRetention(ctx: StoreContext) {
+export function enableBackgroundRetention(ctx: StoreContext, installFence: (ctx: StoreContext) => void) {
     if (ctx.transactionDepth) throw new Error("Background history opt-in requires an independent commit");
     return ctx.transaction(() => {
         if (getRow(ctx, "SELECT 1 FROM schema_meta WHERE key=?", OPT_IN)) {
             requireBackgroundRetentionOptIn(ctx);
+            installFence(ctx);
             return { enabled: true };
         }
         if (getRow(ctx, "SELECT value FROM schema_meta WHERE key='schema_version'")?.value !== String(SCHEMA_VERSION)
@@ -62,6 +67,7 @@ export function enableBackgroundRetention(ctx: StoreContext) {
         }
         run(ctx, "INSERT INTO schema_meta VALUES (?, '1')", OPT_IN);
         requireBackgroundRetentionOptIn(ctx);
+        installFence(ctx);
         return { enabled: true };
     });
 }

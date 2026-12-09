@@ -1,8 +1,11 @@
 import { readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
-import { getRow, getRows, type StoreContext } from "./sqlite.ts";
+import { getRow, getRows, run, type DatabaseLike, type StoreContext } from "./sqlite.ts";
 
 export const BACKGROUND_RETENTION_TABLE = "background_history_retention";
+const PATHS = "background_history_retention_paths";
+const PATH_KEYS = "background_retention_path_keys_v2";
+export type RetainedPaths = { taskDirectory: string; sidecar: string };
 
 function pathKey(path: string): string {
     return process.platform === "win32" ? path.toLowerCase() : path;
@@ -54,47 +57,71 @@ export function pinnedArtifactPaths(ctx: StoreContext): (paths: string[]) => boo
     };
 }
 
-const registry = /(?:^|\/)pi-better-background-tasks(?:-vitest-\d+)?\/supervisor\/(?:tasks\/(bgs_[0-9a-f]{20})\/|observed\/(bgs_[0-9a-f]{20})\.json$)/;
-
-/** Must run in the same write transaction that publishes the evidence or pin. */
-export function assertEvidencePathAvailable(ctx: StoreContext, ref: string) {
-    if (!isAbsolute(ref) || !getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", BACKGROUND_RETENTION_TABLE)) return;
-    if (!getRow(ctx, `SELECT 1 FROM ${BACKGROUND_RETENTION_TABLE} LIMIT 1`)) return;
-    const fenced = (path: string) => {
-        const normalized = pathKey(path);
-        const match = registry.exec(process.platform === "win32" ? normalized.replaceAll("\\", "/") : normalized);
-        return match && getRow(ctx, `SELECT 1 FROM ${BACKGROUND_RETENTION_TABLE} WHERE task_id=?`, match[1] ?? match[2]!);
-    };
-    if (fenced(normalize(ref))) throw new Error("background-history-retention: evidence path is fenced");
-    const resolved = physicalPath(ref);
-    if (fenced(resolved.path)) throw new Error("background-history-retention: evidence path is fenced");
-    // A removed task has no directory entry from which realpath can recover
-    // casing. Match the ASCII registry names in that missing tail against the
-    // tombstone, preserving the verified spelling of every existing component.
-    if (!resolved.existing) return;
-    const missing = relative(resolved.existing, resolved.path);
-    if (missing && !isAbsolute(missing) && missing !== ".." && !missing.startsWith(`..${sep}`)
-        && fenced(join(resolved.existing, missing.toLowerCase()))) {
-        throw new Error("background-history-retention: evidence path is fenced");
-    }
+export function registerEvidencePathKeys(db: DatabaseLike) {
+    db.function?.(PATH_KEYS, evidencePathKeys);
 }
 
-/** Keep canonical absolute file references fenced for older/direct SQLite writers too. */
+function evidencePathKeys(ref: unknown): string | null {
+    if (typeof ref !== "string" || !isAbsolute(ref)) return null;
+    const resolved = physicalPath(ref);
+    const paths = new Set([resolved.path]);
+    // Preserve native spelling for existing components. Only missing ASCII
+    // names need a case-equivalent candidate after the directory is removed.
+    if (resolved.existing) {
+        const missing = relative(resolved.existing, resolved.path);
+        if (missing && !isAbsolute(missing) && missing !== ".." && !missing.startsWith(`..${sep}`)) {
+            paths.add(join(resolved.existing, missing.toLowerCase()));
+        }
+    }
+    const directories = new Set<string>();
+    for (const path of paths) {
+        for (let parent = dirname(path); parent !== dirname(parent); parent = dirname(parent)) directories.add(parent);
+    }
+    // Draft reservations made before paths were persisted cannot be recovered
+    // safely after deletion. Keep their original task-ID fence.
+    const legacy = new Set<string>();
+    const registry = /(?:^|\/)pi-better-background-tasks[^/]*\/supervisor\/(?:tasks\/(bgs_[0-9a-f]{20})(?:\/|$)|observed\/(bgs_[0-9a-f]{20})\.json$)/;
+    for (const path of [...paths, normalize(ref)]) {
+        const match = registry.exec(path.replaceAll(sep, "/").toLowerCase());
+        if (match) legacy.add(match[1] ?? match[2]!);
+    }
+    return JSON.stringify({ paths: [...paths], directories: [...directories], legacy: [...legacy] });
+}
+
+function fenced(ref: string) {
+    return `CASE WHEN EXISTS (SELECT 1 FROM ${BACKGROUND_RETENTION_TABLE}) THEN EXISTS (
+        WITH keys(value) AS MATERIALIZED (SELECT ${PATH_KEYS}(${ref}))
+        SELECT 1 FROM keys, json_each(keys.value, '$.paths') k JOIN ${PATHS} p ON p.path_key=k.value
+        UNION ALL
+        SELECT 1 FROM keys, json_each(keys.value, '$.directories') k JOIN ${PATHS} p ON p.path_key=k.value WHERE p.subtree=1
+        UNION ALL
+        SELECT 1 FROM keys, json_each(keys.value, '$.legacy') k JOIN ${BACKGROUND_RETENTION_TABLE} f ON f.task_id=k.value
+        WHERE NOT EXISTS (SELECT 1 FROM ${PATHS} WHERE operation_id=f.operation_id)
+    ) ELSE 0 END`;
+}
+
+export function recordRetainedPaths(ctx: StoreContext, operationId: string, paths: RetainedPaths) {
+    run(ctx, `INSERT INTO ${PATHS} (path_key, operation_id, subtree) VALUES (?,?,1),(?,?,0)`,
+        paths.taskDirectory, operationId, paths.sidecar, operationId);
+}
+
+/** Fence both Coordinator publication and direct SQLite pin and evidence writes. */
 export function installEvidencePathFence(ctx: StoreContext) {
-    if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='background_retention_path_evidence_pins_insert'")) return;
-    const path = "lower(replace(NEW.ref,char(92),'/'))";
-    const parts = `json_each('[' || replace(json_quote(${path}), '/', '\",\"') || ']')`;
-    const fenced = `EXISTS (SELECT 1 FROM ${parts} part JOIN ${BACKGROUND_RETENTION_TABLE} f
-        ON f.task_id=substr(part.value,1,24) WHERE (
-            part.value=f.task_id AND instr(${path}, '/supervisor/tasks/' || f.task_id || '/')>0
-            OR part.value=f.task_id || '.json' AND substr(${path}, -length(f.task_id)-26)='/supervisor/observed/' || f.task_id || '.json'
-        ))`;
+    if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", PATHS)) return;
+    ctx.db.exec(`CREATE TABLE ${PATHS} (
+        path_key TEXT PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES ${BACKGROUND_RETENTION_TABLE}(operation_id),
+        subtree INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX background_retention_paths_operation ON ${PATHS}(operation_id);
+    CREATE TRIGGER background_retention_path_reservation_insert BEFORE INSERT ON ${BACKGROUND_RETENTION_TABLE}
+        WHEN ${PATH_KEYS}('') IS NOT NULL
+        BEGIN SELECT RAISE(ABORT, 'background-history-retention: unqualified reservation writer'); END;`);
     for (const table of ["evidence_pins", "operation_evidence"]) for (const event of ["INSERT", table === "evidence_pins" ? "UPDATE OF ref, released_at" : "UPDATE OF ref"]) {
         const active = table === "evidence_pins" ? "NEW.released_at IS NULL AND " : "";
         const name = `background_retention_path_${table}_${event === "INSERT" ? "insert" : "update"}`;
-        ctx.db.exec(`CREATE TRIGGER IF NOT EXISTS ${name} BEFORE ${event} ON ${table}
-            WHEN ${active}(${path} GLOB '/*' OR ${path} GLOB '[a-z]:/*')
-                AND ${path} GLOB '*/pi-better-background-tasks*/supervisor/*' AND ${fenced}
+        ctx.db.exec(`DROP TRIGGER IF EXISTS ${name};
+            CREATE TRIGGER ${name} BEFORE ${event} ON ${table}
+            WHEN ${active}${fenced("NEW.ref")}
             BEGIN SELECT RAISE(ABORT, 'background-history-retention: evidence path is fenced'); END`);
     }
 }

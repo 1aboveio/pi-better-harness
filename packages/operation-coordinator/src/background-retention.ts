@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { BACKGROUND_RETENTION_TABLE as TABLE, installEvidencePathFence, pinnedArtifactPaths } from "./background-retention-evidence.ts";
+import { BACKGROUND_RETENTION_TABLE as TABLE, installEvidencePathFence, pinnedArtifactPaths, recordRetainedPaths,
+    type RetainedPaths } from "./background-retention-evidence.ts";
 import { requireBackgroundRetentionOptIn } from "./background-retention-transition.ts";
 import { bumpChangeRevision } from "./discovery.ts";
 import { getOperation } from "./operations.ts";
@@ -10,7 +11,7 @@ import { requireCounter, requireId } from "./validate.ts";
 import type { OperationRecord } from "./types.ts";
 
 export const BACKGROUND_RETENTION_BATCH = 16;
-function installFence(ctx: StoreContext) {
+export function installBackgroundRetentionFence(ctx: StoreContext) {
     if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", TABLE)) {
         installEvidencePathFence(ctx);
         return;
@@ -54,9 +55,9 @@ function references(ctx: StoreContext, op: OperationRecord, cutoff: number, fenc
     return reasons;
 }
 
-type Inspect = (operation: OperationRecord, grant: ReturnType<typeof resultSupervision>, isPinned: (paths: string[]) => boolean) => string[];
+type Inspect<T = string[]> = (operation: OperationRecord, grant: ReturnType<typeof resultSupervision>, isPinned: (paths: string[]) => boolean) => T;
 
-function inspectArtifacts(ctx: StoreContext, op: OperationRecord, inspect: Inspect, isPinned = pinnedArtifactPaths(ctx)): string[] {
+function inspectArtifacts<T>(ctx: StoreContext, op: OperationRecord, inspect: Inspect<T>, isPinned = pinnedArtifactPaths(ctx)): T {
     return inspect(op, resultSupervision(ctx, op.operationId), isPinned);
 }
 
@@ -81,7 +82,7 @@ export function previewBackgroundHistory(ctx: StoreContext, cutoff: number, limi
 }
 
 /** Commit the reservation before the caller can touch any files. */
-export function reserveBackgroundHistory(ctx: StoreContext, operationId: string, cutoff: number, inspect: Inspect) {
+export function reserveBackgroundHistory(ctx: StoreContext, operationId: string, cutoff: number, inspect: Inspect<string[] | RetainedPaths>) {
     requireId("operationId", operationId);
     requireCounter("cutoff", cutoff);
     if (ctx.transactionDepth) throw new Error("History retention requires an independent reservation commit");
@@ -89,12 +90,16 @@ export function reserveBackgroundHistory(ctx: StoreContext, operationId: string,
         requireBackgroundRetentionOptIn(ctx);
         const op = getOperation(ctx, operationId);
         if (!op) return { reasons: ["unknown-or-removed-operation"] };
-        installFence(ctx);
         const reasons = references(ctx, op, cutoff, true);
-        if (!reasons.length) reasons.push(...inspectArtifacts(ctx, op, inspect));
         if (reasons.length) return { reasons };
+        const paths = inspectArtifacts(ctx, op, inspect);
+        if (Array.isArray(paths)) {
+            if (!paths.length) throw new Error("background-history-retention: verified artifact paths required");
+            return { reasons: paths };
+        }
         const token = randomUUID();
         run(ctx, `INSERT INTO ${TABLE} VALUES (?,?,?,?,NULL)`, operationId, op.taskId, token, ctx.now());
+        recordRetainedPaths(ctx, operationId, paths);
         return { token, reasons };
     });
 }

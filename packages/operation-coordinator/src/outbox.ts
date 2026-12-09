@@ -29,7 +29,6 @@ import {
     requireWaitRow,
 } from "./rows.ts";
 import { columnJson, columnNullableText, columnNumber, columnText, getRows, run, type StoreContext } from "./sqlite.ts";
-import { assertEvidencePathAvailable } from "./background-retention-evidence.ts";
 import type {
     ClaimOutboxInput,
     OutboxDispatchClaim,
@@ -97,7 +96,6 @@ export function enqueueGenerationOutbox(
         );
         if (changes === 0) continue;
         for (const evidence of readOperationEvidence(ctx, dependency.operationId, dependency.terminalRevision)) {
-            assertEvidencePathAvailable(ctx, evidence.ref);
             run(
                 ctx,
                 `INSERT OR IGNORE INTO evidence_pins (

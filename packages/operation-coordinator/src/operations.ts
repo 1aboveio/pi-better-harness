@@ -53,7 +53,6 @@ import {
 } from "./validate.ts";
 import { mapOutbox } from "./rows.ts";
 import { settleWaitsForOperation } from "./waits.ts";
-import { assertEvidencePathAvailable } from "./background-retention-evidence.ts";
 import { bumpChangeRevision } from "./discovery.ts";
 
 const HEALTH_VALUES: readonly ObserverHealth[] = ["active", "unmonitored", "lost"];
@@ -386,7 +385,6 @@ export function recordTerminalOutcome(
         }
         const at = ctx.now();
         evidence.forEach((item, ordinal) => {
-            assertEvidencePathAvailable(ctx, item.ref);
             run(
                 ctx,
                 `INSERT INTO operation_evidence (

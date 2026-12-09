@@ -10,9 +10,9 @@ import { expireWaits, overdueOperations } from "./expiry.ts";
 import { setUpgradeFence } from "./upgrade.ts";
 import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback, type ParentCallbackScope, type ParentCallbackPage, type RecentBackgroundTerminalPage } from './background-parent-callbacks.ts';
 import { BackgroundRequests } from "./background-requests.ts";
-import { previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.ts";
-import { enableBackgroundRetention } from "./background-retention-transition.ts";
-import { BACKGROUND_RETENTION_TABLE, installEvidencePathFence } from "./background-retention-evidence.ts";
+import { installBackgroundRetentionFence, previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.ts";
+import { backgroundRetentionEnabled, enableBackgroundRetention } from "./background-retention-transition.ts";
+import { BACKGROUND_RETENTION_TABLE, installEvidencePathFence, registerEvidencePathKeys } from "./background-retention-evidence.ts";
 import { StoreError } from "./errors.ts";
 import { SubagentLaunchJournal } from "./subagent-launch.ts";
 import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.ts";
@@ -425,6 +425,7 @@ export function openStore(options: StoreOptions): Store {
         if (admitted) verifyCoordination(ctx, protocol, options.sharedBackground);
     } });
     try {
+        registerEvidencePathKeys(db);
         ctx.transaction(() => {
             const schema = validate(db);
             const fresh = recordedSchema(db) === undefined;
@@ -432,7 +433,9 @@ export function openStore(options: StoreOptions): Store {
                 ensureSchema(ctx, schema);
                 ensureAssignmentChanges(ctx);
             }
-            if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", BACKGROUND_RETENTION_TABLE)) {
+            if (backgroundRetentionEnabled(ctx)) {
+                installBackgroundRetentionFence(ctx);
+            } else if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", BACKGROUND_RETENTION_TABLE)) {
                 installEvidencePathFence(ctx);
             }
             installCoordination(ctx, schema, protocol);
@@ -472,7 +475,7 @@ export function openStore(options: StoreOptions): Store {
     let sharedSubagentJournal: SharedSubagentLaunchJournal | undefined;
 
     const store: Store = {
-        enableBackgroundRetention() { alive(); return enableBackgroundRetention(ctx); },
+        enableBackgroundRetention() { alive(); return enableBackgroundRetention(ctx, installBackgroundRetentionFence); },
         previewBackgroundHistory(...args) { alive(); return previewBackgroundHistory(ctx, ...args); },
         reserveBackgroundHistory(...args) { alive(); return reserveBackgroundHistory(ctx, ...args); },
         removeBackgroundHistory(...args) { alive(); return removeBackgroundHistory(ctx, ...args); },

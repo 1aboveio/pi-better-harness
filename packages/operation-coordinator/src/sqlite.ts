@@ -25,7 +25,7 @@ export interface StatementLike {
 }
 
 export interface DatabaseLike {
-    function?(name: string, callback: () => number): void;
+    function?(name: string, callback: (...args: unknown[]) => number | string | null): void;
     exec(sql: string): void;
     prepare(sql: string): StatementLike;
     close(): void;

@@ -22,7 +22,6 @@ import {
     releaseGenerationPins,
     voidGenerationOutbox,
 } from "./outbox.ts";
-import { assertEvidencePathAvailable } from "./background-retention-evidence.ts";
 import {
     dependencyState,
     getOperationRow,
@@ -302,11 +301,9 @@ export function settleWaitsForOperation(
                 outcome.inspectedAt = null;
                 run(ctx, "UPDATE assignment_outcomes SET record_json = ? WHERE assignment_id = ?", JSON.stringify(outcome), outcome.assignmentId);
                 for (const evidence of getRows(ctx, "SELECT * FROM operation_evidence WHERE operation_id = ? AND terminal_revision = ?", operation.operationId, operation.terminalRevision)) {
-                    const ref = columnText(evidence, "ref");
-                    assertEvidencePathAvailable(ctx, ref);
                     run(ctx, `INSERT OR IGNORE INTO evidence_pins (pin_id, wait_id, generation, operation_id, terminal_revision, kind, ref, summary, detail_lost, bytes, pinned_at)
                         VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`, `pin_${randomUUID()}`, columnText(terminalAssignment, "event_id"), operation.operationId, operation.terminalRevision,
-                        columnText(evidence, "kind"), ref, columnNullableText(evidence, "summary"), columnNumber(evidence, "detail_lost"), evidence.bytes as number | null, at);
+                        columnText(evidence, "kind"), columnText(evidence, "ref"), columnNullableText(evidence, "summary"), columnNumber(evidence, "detail_lost"), evidence.bytes as number | null, at);
                 }
             }
             continue;
@@ -1168,7 +1165,6 @@ export function recordEvidencePin(
         }
         const at = ctx.now();
         const pinId = `pin_${randomUUID()}`;
-        assertEvidencePathAvailable(ctx, ref);
         const changes = run(
             ctx,
             `INSERT OR IGNORE INTO evidence_pins (

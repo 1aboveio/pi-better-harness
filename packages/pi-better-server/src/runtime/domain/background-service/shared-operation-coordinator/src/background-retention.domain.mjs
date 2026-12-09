@@ -1,7 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/background-retention.ts. Do not edit directly.
 // Generated from packages/operation-coordinator/src/background-retention.ts. Do not edit directly.
 import { randomUUID } from "node:crypto";
-import { BACKGROUND_RETENTION_TABLE as TABLE, installEvidencePathFence, pinnedArtifactPaths } from "./background-retention-evidence.domain.mjs";
+import { BACKGROUND_RETENTION_TABLE as TABLE, installEvidencePathFence, pinnedArtifactPaths, recordRetainedPaths } from "./background-retention-evidence.domain.mjs";
 import { requireBackgroundRetentionOptIn } from "./background-retention-transition.domain.mjs";
 import { bumpChangeRevision } from "./discovery.domain.mjs";
 import { getOperation } from "./operations.domain.mjs";
@@ -10,7 +10,7 @@ import { mapOperation } from "./rows.domain.mjs";
 import { getRow, getRows, run } from "./sqlite.domain.mjs";
 import { requireCounter, requireId } from "./validate.domain.mjs";
 export const BACKGROUND_RETENTION_BATCH = 16;
-function installFence(ctx) {
+export function installBackgroundRetentionFence(ctx) {
     if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", TABLE)) {
         installEvidencePathFence(ctx);
         return;
@@ -102,14 +102,18 @@ export function reserveBackgroundHistory(ctx, operationId, cutoff, inspect) {
         const op = getOperation(ctx, operationId);
         if (!op)
             return { reasons: ["unknown-or-removed-operation"] };
-        installFence(ctx);
         const reasons = references(ctx, op, cutoff, true);
-        if (!reasons.length)
-            reasons.push(...inspectArtifacts(ctx, op, inspect));
         if (reasons.length)
             return { reasons };
+        const paths = inspectArtifacts(ctx, op, inspect);
+        if (Array.isArray(paths)) {
+            if (!paths.length)
+                throw new Error("background-history-retention: verified artifact paths required");
+            return { reasons: paths };
+        }
         const token = randomUUID();
         run(ctx, `INSERT INTO ${TABLE} VALUES (?,?,?,?,NULL)`, operationId, op.taskId, token, ctx.now());
+        recordRetainedPaths(ctx, operationId, paths);
         return { token, reasons };
     });
 }
