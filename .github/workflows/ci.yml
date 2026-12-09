@@ -314,13 +314,18 @@ jobs:
     needs: changes
     if: needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         suite: [harness, standalone]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        if: matrix.suite == 'harness'
+        with:
+          ref: 1268dfad50ad2787820ba21e901206999920ff70
+          path: windows-mixed-a
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -344,14 +349,45 @@ jobs:
           if ($env:SUITE -eq 'harness') {
             npm pack -w pi-better-harness --pack-destination packs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            node scripts/fixtures/windows-runtime-generation.mjs --record-packs packs .
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
         env:
           SUITE: ${{ matrix.suite }}
 
+      - name: Build the pinned Windows Auto baseline packages
+        if: matrix.suite == 'harness'
+        run: |
+          New-Item -ItemType Directory mixed-baseline-packs | Out-Null
+          Push-Location windows-mixed-a
+          try {
+            $revision = git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or $revision -ne '1268dfad50ad2787820ba21e901206999920ff70') { throw "Unexpected mixed baseline $revision" }
+            npm ci --prefer-offline --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm pack --silent --pack-destination ../mixed-baseline-packs -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          node scripts/fixtures/windows-runtime-generation.mjs --record-packs mixed-baseline-packs windows-mixed-a
+
       - name: Verify installed startup profiles as an ordinary Windows user
         env:
           SUITE: ${{ matrix.suite }}
-        run: ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly -DirectSuite $env:SUITE -SeedNpmCache
+        run: |
+          $mixed = @{}
+          if ($env:SUITE -eq 'harness') {
+            $mixed = @{ MixedBaselinePacks = 'mixed-baseline-packs'; RuntimeEvidence = "$env:RUNNER_TEMP/windows-installed-evidence" }
+          }
+          ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly -DirectSuite $env:SUITE -SeedNpmCache @mixed
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && matrix.suite == 'harness' }}
+        with:
+          name: windows-installed-runtime-evidence
+          path: |
+            ${{ runner.temp }}/windows-installed-evidence/
+            packs/source.json
+            mixed-baseline-packs/source.json
 
   windows-verify:
     name: windows-verify

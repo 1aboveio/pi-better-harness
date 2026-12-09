@@ -5,12 +5,22 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { qualifyMixedImplementations } from "./fixtures/windows-runtime-generation.mjs";
 
 const fixture = fileURLToPath(new URL("./fixtures/windows-runtime-generation.mjs", import.meta.url));
 const npm = process.env.npm_execpath ?? (process.platform === "win32"
   ? join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js")
   : realpathSync(process.env.PATH.split(delimiter).map(path => join(path, "npm")).find(existsSync)));
 const json = path => JSON.parse(readFileSync(path, "utf8"));
+
+test("mixed qualification rejects either unchanged implementation even with different package identities", () => {
+  const a = { server: "a".repeat(64), subagent: "b".repeat(64), fixedDomain: "c".repeat(64), version: "1.0.0" };
+  const b = { server: "d".repeat(64), subagent: "e".repeat(64), fixedDomain: "f".repeat(64), version: "2.0.0" };
+  qualifyMixedImplementations(a, b);
+  for (const witness of ["server", "subagent", "fixedDomain"]) {
+    assert.throws(() => qualifyMixedImplementations(a, { ...b, [witness]: a[witness] }), new RegExp(`different ${witness} implementation bytes`));
+  }
+});
 
 test("generation A reifies the Pi package closure and reports bounded npm failure", t => {
   const root = mkdtempSync(join(tmpdir(), "pi-generation-install-"));

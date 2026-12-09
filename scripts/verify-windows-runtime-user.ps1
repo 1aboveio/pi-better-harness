@@ -7,6 +7,8 @@ param(
     [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(ParameterSetName='Provision')][ValidateSet('harness', 'standalone')][string] $DirectSuite,
     [Parameter(ParameterSetName='Provision')][switch] $SeedNpmCache,
+    [Parameter(ParameterSetName='Provision')][string] $MixedBaselinePacks,
+    [Parameter(ParameterSetName='Provision')][string] $RuntimeEvidence,
     [Parameter(ParameterSetName='Provision')][switch] $SealedRuntimeProbe,
     [Parameter(Mandatory,ParameterSetName='Peer')][string] $ObservePipeIn
 )
@@ -15,6 +17,7 @@ if ($CorporateBaseline -and (!$Product -or !$CorporateProfile)) { throw 'Corpora
 if ($SealedRuntimeProbe -and $Product) { throw 'SealedRuntimeProbe requires the packaged staging fixture.' }
 if ($DirectSuite -and (!$Product -or !$DirectOnly -or $CorporateProfile)) { throw 'DirectSuite requires Product and DirectOnly without CorporateProfile.' }
 if ($SeedNpmCache -and !$DirectSuite) { throw 'SeedNpmCache requires DirectSuite.' }
+if (($MixedBaselinePacks -or $RuntimeEvidence) -and $DirectSuite -ne 'harness') { throw 'Runtime evidence and mixed packs require the installed Harness suite.' }
 
 function Test-ForeignPipe([string] $exchange) {
     $endpoint = [IO.File]::ReadAllText("$exchange/pipe.txt")
@@ -51,6 +54,7 @@ try {
     $scripts = New-Item -ItemType Directory -Path "$root/scripts" -Force
     Copy-Item "$PSScriptRoot/verify-windows-managed-artifact.mjs" $scripts.FullName
     Copy-Item $Packs "$root/packs" -Recurse
+    if ($MixedBaselinePacks) { Copy-Item $MixedBaselinePacks "$root/mixed-baseline" -Recurse }
     Copy-Item (Get-Command node.exe).Source "$root/node.exe"
     Copy-Item "$PSScriptRoot/verify-windows-runtime-service.mjs" $scripts.FullName
     $exchange = New-Item -ItemType Directory -Path "$root/exchange"
@@ -149,6 +153,8 @@ try {
         if ($DirectOnly) { $productArgs += '--direct-only' }
         if ($DirectSuite) { $productArgs += "--direct-suite=$DirectSuite" }
         if ($SeedNpmCache) { $productArgs += '--seeded-npm-cache' }
+        if ($MixedBaselinePacks) { $productArgs += '--mixed-baseline=mixed-baseline' }
+        if ($RuntimeEvidence) { $productArgs += '--runtime-evidence=exchange/runtime-evidence' }
         $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
             -ArgumentList $productArgs -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
         if ($CorporateProfile) {
@@ -190,6 +196,12 @@ try {
     }
     if (Test-Path "$root/out.log") { Get-Content "$root/out.log" }
     if (Test-Path "$root/err.log") { Get-Content "$root/err.log" }
+    if ($RuntimeEvidence -and $root) {
+        New-Item -ItemType Directory -Force -Path $RuntimeEvidence | Out-Null
+        foreach ($file in @('out.log', 'err.log', 'exchange/runtime-evidence')) {
+            if (Test-Path "$root/$file") { Copy-Item "$root/$file" $RuntimeEvidence -Recurse -Force }
+        }
+    }
     Remove-LocalUser -SID $user.SID
     if ($image -and (Test-Path -LiteralPath $image)) {
         if ((Get-DiskImage -ImagePath $image).Attached) { Dismount-DiskImage -ImagePath $image }

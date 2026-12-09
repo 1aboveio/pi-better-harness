@@ -17,6 +17,9 @@ const corporate = process.argv.includes("--corporate-profile");
 const baseline = process.argv.includes("--baseline");
 const directOnly = process.argv.includes("--direct-only");
 const directSuite = process.argv.find(arg => arg.startsWith("--direct-suite="))?.slice("--direct-suite=".length);
+const option = name => process.argv.find(arg => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
+const mixedBaseline = option("mixed-baseline"), runtimeEvidence = option("runtime-evidence");
+if (mixedBaseline || runtimeEvidence) assert.equal(directSuite, "harness");
 if (directSuite !== undefined) {
   assert.ok(directOnly && !registry && !corporate && ["harness", "standalone"].includes(directSuite), "Invalid installed Direct suite");
 }
@@ -233,19 +236,35 @@ function verifyGeneration(directory) {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
   });
 }
-function verifyEmbedded(directory) {
+function verifyEmbedded(directory, mixed = false) {
   const tests = join(directory, "test");
-  mkdirSync(tests);
+  mkdirSync(tests, { recursive: true });
   // The staged TypeScript fixtures import the ESM-only Pi SDK packages.
-  writeFileSync(join(tests, "package.json"), '{"type":"module"}', { flag: "wx" });
+  writeFileSync(join(tests, "package.json"), '{"type":"module"}');
   for (const path of ["installed-embedded-windows.acceptance.mjs", "support/subagent-offline-model.ts", "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"]) {
     const dest = join(tests, path);
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(fileURLToPath(new URL(`../packages/pi-better-server/test/${path}`, import.meta.url)), dest);
   }
-  execFileSync(process.execPath, ["windows-runtime-generation.mjs", "--embedded-test", join(root, "embedded"), npm, ...candidates], {
-    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 360000,
-  });
+  const campaign = mixed ? "mixed-runtime" : "same-runtime-package-retention";
+  const runDir = join(root, campaign);
+  const inputs = mixed ? ["--mixed-test", runDir, npm, resolve(mixedBaseline), dirname(candidates[0])]
+    : ["--embedded-test", runDir, npm, ...candidates];
+  try {
+    execFileSync(process.execPath, ["windows-runtime-generation.mjs", ...inputs], {
+      cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: mixed ? 510000 : 360000,
+    });
+  } finally {
+    if (runtimeEvidence && existsSync(runDir)) {
+      const destination = resolve(runtimeEvidence, campaign);
+      mkdirSync(destination, { recursive: true });
+      for (const file of readdirSync(runDir)) {
+        if (/^(?:artifacts\.json|embedded\.json|embedded-.*\.log|embedded-lifecycle\.jsonl|registry-fetches\.json|coordinator-history\.sqlite|transcript-receipts\.json)$/.test(file)) {
+          copyFileSync(join(runDir, file), join(destination, file));
+        }
+      }
+    }
+  }
 }
 try {
   if (directSuite !== "standalone") {
@@ -253,7 +272,9 @@ try {
     npmRun(install, ["install", ...candidates, ...sdk]);
     if (directSuite === "harness") {
       const failures = [];
-      for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration], ["runtime-embedded", verifyEmbedded]]) {
+      const checks = [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration], ["runtime-embedded", verifyEmbedded]];
+      if (mixedBaseline) checks.push(["runtime-embedded-mixed", directory => verifyEmbedded(directory, true)]);
+      for (const [check, verify] of checks) {
         console.log(JSON.stringify({ check, status: "started" }));
         try {
           verify(install);

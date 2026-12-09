@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realp
 import { findPackageJSON } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { createInterface } from "node:readline";
-import { DatabaseSync } from "node:sqlite";
+import { backup, DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
@@ -21,6 +21,10 @@ const reloadProbe = fileURLToPath(new URL("./support/installed-embedded-reload.t
 const lifecyclePath = join(root, "embedded-lifecycle.jsonl");
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const artifacts = json(join(root, "artifacts.json"));
+const mixed = artifacts.campaign === "mixed-runtime";
+const coordinatorPath = join(agent, "embedded-shared-background-v1", "shared-background.sqlite");
+const entries = file => readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
+const digest = file => createHash("sha256").update(readFileSync(file)).digest("hex");
 const env = { ...(windows ? process.env : { HOME: join(root, "home"), LC_ALL: "C", TMPDIR: join(root, "tmp") }),
   PATH: `${dirname(windows ? process.execPath : pi)}${delimiter}${process.env.PATH}`,
   PI_CODING_AGENT_DIR: agent, PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
@@ -37,7 +41,8 @@ const modelRequests = [];
 const offline = await startContinuationModel(root, prompt => modelRequests.push(prompt));
 writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(offline.baseUrl)), { mode: 0o600 });
 const workerParams = { model: "test/model", clean: true, tools: "read", skills: [], isolation: false };
-const report = { stage: "startup", pi: artifacts.piVersion, node: process.version };
+const report = { stage: "startup", campaign: artifacts.campaign, platform: process.platform, arch: process.arch,
+  pi: artifacts.piVersion, node: process.version, provenance: artifacts.provenance };
 const saveReport = () => writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
 
 function sdkPathIdentity(path) {
@@ -146,13 +151,33 @@ async function close(host) {
   finally { clearTimeout(timer); }
 }
 
-const generationStore = join(agent, "runtime-generations-windows-v1");
+const generationStore = join(agent, windows ? "runtime-generations-windows-v1" : "runtime-generations-wave0");
 function generationRoot(doctorRow, version) {
   const generation = doctorRow.match(/\bretainedGeneration=(live-[a-zA-Z0-9-]+)\b/)?.[1];
   assert.ok(generation, doctorRow);
   const retained = join(generationStore, generation);
   assert.equal(json(join(retained, "node_modules", "pi-better-harness", "package.json")).version, version);
   return retained;
+}
+
+function checkImplementation(moduleRoot, generation) {
+  const expected = artifacts.provenance[generation].retainedFiles;
+  const observed = Object.fromEntries(Object.keys(expected).map(file => [file, digest(join(moduleRoot, file))]));
+  assert.deepEqual(observed, expected, `Generation ${generation} implementation at ${moduleRoot}`);
+  return { moduleRoot, files: observed };
+}
+
+function history() {
+  const db = new DatabaseSync(coordinatorPath, { readOnly: true });
+  try {
+    return {
+      background: db.prepare("SELECT operation_id, task_id, terminal_revision, terminal_outcome, terminal_event_id FROM operations ORDER BY operation_id").all(),
+      cancellation: db.prepare("SELECT * FROM task_cancellation_requests ORDER BY owner_key, request_key").all(),
+      subagentIntents: db.prepare("SELECT * FROM shared_subagent_intents_v1 ORDER BY owner, key").all(),
+      subagentAttempts: db.prepare("SELECT * FROM shared_subagent_attempts_v1 ORDER BY id").all(),
+      subagentCallbacks: db.prepare("SELECT * FROM shared_subagent_notifications_v1 ORDER BY id").all(),
+    };
+  } finally { db.close(); }
 }
 
 function windowsInventory(foregroundPids) {
@@ -179,22 +204,26 @@ function windowsInventory(foregroundPids) {
   return { pipes, tcp, owned };
 }
 
-const launch = (host, marker, hold) => host.tool("bg_task_spawn", { shell: false, callback: true, timeout_seconds: hold ? (windows ? 180 : 90) : 30,
+const launch = (host, marker, hold, resource) => host.tool("bg_task_spawn", { shell: false, callback: true, timeout_seconds: hold ? (windows ? 180 : 90) : 30,
   argv: [process.execPath, "-e", `const fs=require('node:fs');fs.appendFileSync(process.argv[1], 'started\\n');console.log('embedded-proof');${hold ?
-    "const timer=setInterval(()=>{if(fs.existsSync(process.argv[1]+'.release'))clearInterval(timer);},100);" : ""}`, marker] });
+    "const timer=setInterval(()=>{if(!fs.existsSync(process.argv[1]+'.release'))return;clearInterval(timer);if(process.argv[2]){const hash=require('node:crypto').createHash('sha256').update(fs.readFileSync(process.argv[2])).digest('hex');fs.writeFileSync(process.argv[1]+'.resource',hash);}},100);" : ""}`,
+    marker, ...(resource ? [resource] : [])] });
 function installed(generation) {
   const lock = json(join(agent, "npm/package-lock.json")).packages;
-  for (const name of ["pi-better-harness", "pi-better-server"]) {
+  return Object.fromEntries(["pi-better-harness", "pi-better-server"].map(name => {
     const version = generation[name];
-    assert.equal(lock[`node_modules/${name}`].version, version);
-    assert.equal(lock[`node_modules/${name}`].integrity, artifacts.integrity[`${name}@${version}`]);
-  }
+    const row = lock[`node_modules/${name}`];
+    assert.ok(row, `Missing top-level ${name}@${version} in Pi's npm lock`);
+    assert.equal(row.version, version);
+    assert.equal(row.integrity, artifacts.integrity[`${name}@${version}`]);
+    return [name, row];
+  }));
 }
 
 try {
   const sdk = installedPiSdk(pi);
   report.sdk = sdk;
-  installed(artifacts.candidate);
+  report.installedA = installed(artifacts.candidate);
   const config = json(settings);
   config.packages = ["npm:pi-better-harness"];
   config.piBetterHarness = { supervisorMode: { enabled: true, scenarios: ["stall-diagnosis"], revision: "installed-embedded" } };
@@ -212,7 +241,8 @@ try {
   assert.ok(id, JSON.stringify(original));
   report.a.task = id;
   report.a.doctor = await doctor(a, artifacts.candidate);
-  const generationA = windows ? generationRoot(report.a.doctor, artifacts.candidate["pi-better-harness"]) : undefined;
+  const generationA = windows || mixed ? generationRoot(report.a.doctor, artifacts.candidate["pi-better-harness"]) : undefined;
+  if (mixed) report.a.implementation = checkImplementation(join(generationA, "node_modules"), "a");
   const timings = [];
   for (let index = 0; index < 12; index++) {
     const at = performance.now();
@@ -235,7 +265,6 @@ try {
   const { runId: subagentId, sessionId: conversation } = firstLaunch.result.details;
   assert.ok(subagentId && conversation, JSON.stringify(firstLaunch));
   await until("Ordinary worker did not reach the offline model", () => modelRequests.includes(prompt));
-  const coordinatorPath = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
   const inspection = new DatabaseSync(coordinatorPath, { readOnly: true });
   const attempt = id => JSON.parse(inspection.prepare("SELECT data FROM shared_subagent_attempts_v1 WHERE id=?").get(id).data);
   const verifiedWorker = id => {
@@ -265,13 +294,21 @@ try {
   const timer = setTimeout(() => update.kill("SIGKILL"), windows ? 60000 : 25000);
   try { assert.deepEqual(await updateExit, { code: 0, signal: null }); }
   finally { clearTimeout(timer); }
-  installed(artifacts.next);
+  report.installedB = installed(artifacts.next);
   report.stage = "observe-and-stop-from-B";
   const b = foreground("embedded-B", session);
   await b.rpc("get_state");
   report.b = { pid: b.child.pid, startupMs: performance.now() - b.start };
   report.b.doctor = await doctor(b, artifacts.next, a.child.pid);
-  const generationB = windows ? generationRoot(report.b.doctor, artifacts.next["pi-better-harness"]) : undefined;
+  const generationB = windows || mixed ? generationRoot(report.b.doctor, artifacts.next["pi-better-harness"]) : undefined;
+  if (mixed) {
+    report.stage = "mixed-installed-implementations";
+    assert.notEqual(generationA, generationB);
+    report.a.retainedAfterUpdate = checkImplementation(join(generationA, "node_modules"), "a");
+    report.b.implementation = checkImplementation(join(generationB, "node_modules"), "b");
+    report.reified = checkImplementation(join(agent, "npm", "node_modules"), "b");
+    saveReport();
+  }
   if (windows) {
     assert.notEqual(generationA, generationB);
     generationRoot(report.a.doctor, artifacts.candidate["pi-better-harness"]);
@@ -318,6 +355,12 @@ try {
     }
     const siblingList = await sibling.tool("subagent_list", { all: true });
     assert.match(siblingList.result.content[0].text, /No subagent runs match filters/);
+    if (mixed && windows) {
+      const denied = await sibling.tool("bg_task_stop", { id });
+      assert.match(denied.result.content[0].text, /not_accepted: task belongs to another (execution owner|branch)/);
+      assert.match((await b.tool("bg_task_status", { id })).result.content[0].text, /running/i);
+      report.backgroundSiblingRefusal = denied.result.content[0].text;
+    }
     report.stage = "ordinary-subagent-cross-generation";
     await a.rpc("new_session");
     writeFileSync(join(root, `release-${gateKey}`), "");
@@ -356,7 +399,7 @@ try {
       assert.equal(modelRequests.filter(prompt => prompt === stopPrompt).length, 1);
       assert.equal(notification(id), undefined);
       await a.rpc("new_session");
-      report.windowsSubagentStop = { id, pid, generation: generationA, initial: stopped.result.details, replay: replay.result.details };
+      report.windowsSubagentStop = { id, pid, generation: generationA, worker, initial: stopped.result.details, replay: replay.result.details };
     }
     const followup = "Ordinary installed conversation continuation";
     const followupGate = createHash("sha256").update(followup).digest("hex");
@@ -372,7 +415,7 @@ try {
       const { writerPid: pid, sdkMain } = verifiedWorker(continuedId);
       const worker = windowsInventory([pid]).owned.find(proc => proc.ProcessId === pid);
       assert.ok(worker?.CommandLine?.includes(generationB), JSON.stringify(worker));
-      report.windowsContinuation = { runId: continuedId, pid, generation: generationB, sdkMain };
+      report.windowsContinuation = { runId: continuedId, pid, generation: generationB, sdkMain, worker };
       writeFileSync(join(root, `release-${followupGate}`), "");
     }
     await until("Continued worker did not settle", () => inspection.prepare("SELECT outcome FROM shared_subagent_attempts_v1 WHERE id=?").get(continuedId)?.outcome === "completed");
@@ -425,7 +468,9 @@ try {
       assert.equal(rows.filter(row => row.result_json && JSON.parse(row.result_json).status === "cancelled").length, 1);
     } finally { receipts.close(); }
     const pendingMarker = join(root, "final-background.executions");
-    const pending = await launch(b, pendingMarker, true);
+    const resourceName = "pi-better-server/src/runtime/background-tools.ts";
+    const resource = mixed ? join(generationB, "node_modules", resourceName) : undefined;
+    const pending = await launch(b, pendingMarker, true, resource);
     assert.equal(pending.result.details?.executionMode, "embedded", JSON.stringify(pending));
     await until("Final Background payload did not run", () => existsSync(pendingMarker));
     const workerPrompt = "Windows final foreground owns this worker";
@@ -463,6 +508,30 @@ try {
     const recovered = await resumed.tool("bg_task_status", { id: pending.result.details.id, verbose: true });
     assert.match(recovered.result.content[0].text, /succeeded/i);
     assert.equal(readFileSync(pendingMarker, "utf8"), "started\n");
+    if (mixed) {
+      report.stage = "mixed-recovery-after-both-foregrounds";
+      const resourceDigest = readFileSync(pendingMarker + ".resource", "utf8");
+      assert.equal(resourceDigest, artifacts.provenance.b.retainedFiles[resourceName]);
+      const run = report.ordinarySubagents;
+      for (const [id, text] of [[run.subagentId, answer], [run.continuationId, "FOLLOWUP:Ordinary installed conversation continuation"]]) {
+        const result = await resumed.tool("subagent_result", { id, max_bytes: 8192 });
+        assert.equal(result.isError, false, JSON.stringify(result));
+        assert.ok(result.result.content[0].text.includes(text), JSON.stringify(result));
+      }
+      const pendingOperation = pending.result.details.operationId;
+      const terminalRows = history().background.filter(row => [original.result.details.operationId, pendingOperation].includes(row.operation_id));
+      assert.equal(terminalRows.length, 2);
+      assert.ok(terminalRows.every(row => row.terminal_revision === 1 && row.terminal_event_id), JSON.stringify(terminalRows));
+      const callback = event => entries(session).filter(entry => entry.details?.completionEventIds?.includes(event)).map(entry => entry.id);
+      const recoveredEvent = `background-terminal:${pendingOperation}`;
+      await until("Recovered Background callback missing", () => callback(recoveredEvent).length);
+      assert.equal(callback(recoveredEvent).length, 1);
+      assert.deepEqual(callback(stopId), [callbacks[0].id]);
+      assert.deepEqual(callback(`shared-subagent:${run.subagentId}`), [run.receipt]);
+      assert.equal(modelRequests.filter(request => request === workerPrompt).length, 1);
+      report.recovery = { terminalRows, resourceDigest, guardedWorker: finalWorker.result.details.runId,
+        recoveredCallback: callback(recoveredEvent)[0], originalSubagent: run.subagentId, continuation: run.continuationId };
+    }
     await close(resumed);
     report.windowsExit = { guardedWorkerPid: pid, ownedWorkerExited: true, releasedGenerationsReclaimed: true,
       backgroundCallback: callbacks[0].id, repeatedStop: repeated.result.content[0].text,
@@ -525,11 +594,15 @@ try {
   report.stage = "coordination-refusal";
   delete config.piBetterHarness.sandboxPermissions;
   writeFileSync(settings, JSON.stringify(config));
+  const historical = mixed ? history() : undefined;
   const unsupported = new DatabaseSync(coordinatorPath);
   try { unsupported.exec("UPDATE schema_meta SET value='99' WHERE key='schema_version'"); }
   finally { unsupported.close(); }
-  const digest = () => createHash("sha256").update(readFileSync(coordinatorPath)).digest("hex");
-  const before = digest();
+  const coordinatorBytes = () => Object.fromEntries(["", "-wal", "-shm", "-journal"].map(suffix => {
+    const file = coordinatorPath + suffix;
+    return [suffix, existsSync(file) ? digest(file) : null];
+  }));
+  const before = coordinatorBytes();
   const degraded = foreground("embedded-degraded");
   const refusedMarker = join(root, "refused-namespace-task.executions");
   const refused = await launch(degraded, refusedMarker, false);
@@ -553,8 +626,9 @@ try {
   await degraded.find(event => event.type === "message_end" && JSON.stringify(event).includes("echo:Independent offline foreground work"));
   assert.equal(existsSync(join(agent, "server-registration-v1.json")), false);
   await close(degraded);
-  assert.equal(digest(), before);
-  report.degraded = { refused: refused.result.content[0].text, doctor: refusal, databaseUnchanged: true, subagentsRefused: true, foregroundUsable: true };
+  assert.deepEqual(coordinatorBytes(), before);
+  report.degraded = { refused: refused.result.content[0].text, doctor: refusal, databaseUnchanged: true, subagentsRefused: true, foregroundUsable: true,
+    ...(mixed ? { incompatibleCoordinator: before } : {}) };
   config.piBetterHarness.subagents = { executionMode: "direct" };
   writeFileSync(settings, JSON.stringify(config));
   const isolated = foreground("embedded-degraded-explicit-direct");
@@ -563,7 +637,7 @@ try {
   assert.equal(isolatedWorker.result.details?.executionMode, "direct", JSON.stringify(isolatedWorker));
   await until("Explicit Direct worker did not reach the model during shared refusal", () => modelRequests.includes(isolatedPrompt));
   await close(isolated);
-  assert.equal(digest(), before);
+  assert.deepEqual(coordinatorBytes(), before);
   report.degraded.explicitDirect = true;
   saveReport();
   delete config.piBetterHarness.subagents;
@@ -571,15 +645,17 @@ try {
   const restore = new DatabaseSync(coordinatorPath);
   try { restore.exec("UPDATE schema_meta SET value='4' WHERE key='schema_version'"); }
   finally { restore.close(); }
+  if (mixed) {
+    assert.deepEqual(history(), historical);
+    report.degraded.historicalRecordsUnchanged = true;
+  }
   report.stage = "done";
 } catch (error) {
   report.firstFailure = String(error.stack ?? error);
   console.error(`Installed Embedded failed at ${report.stage}: ${report.firstFailure}`);
   process.exitCode = 1;
 } finally {
-  if (windows) {
-    for (const name of ["embedded-A.executions.release", "final-background.executions.release"]) writeFileSync(join(root, name), "");
-  }
+  for (const name of ["embedded-A.executions.release", "final-background.executions.release"]) writeFileSync(join(root, name), "");
   for (const host of hosts) host.child.stdin.end();
   // Closing Pi releases its Windows worker ownership channel. Workers held by
   // the offline model are also released when the fixture closes its sockets.
@@ -594,6 +670,20 @@ try {
   if (report.exits.some(exit => exit.code !== 0)) {
     report.cleanupFailure = { stage: "foreground shutdown", exits: report.exits };
     process.exitCode = 1;
+  }
+  if (mixed && existsSync(coordinatorPath)) {
+    try {
+      const source = new DatabaseSync(coordinatorPath, { readOnly: true });
+      try { await backup(source, join(root, "coordinator-history.sqlite")); }
+      finally { source.close(); }
+      if (report.a?.session && existsSync(report.a.session)) {
+        const receipts = entries(report.a.session).filter(entry => entry.details?.completionEventIds?.length);
+        writeFileSync(join(root, "transcript-receipts.json"), JSON.stringify(receipts, null, 2) + "\n");
+      }
+    } catch (error) {
+      report.evidenceFailure = String(error.stack ?? error);
+      process.exitCode = 1;
+    }
   }
   if (windows && report.firstFailure) {
     for (const log of [...hosts.map(host => host.log), join(root, "embedded-update.log")]) {

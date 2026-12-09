@@ -65,7 +65,7 @@ import { canonicalizePath, compileWritePolicy, describeSandboxSupport, takeRecov
 import { TASK_BUILTINS } from "./shared-task-sandbox.domain.mjs";
 import { describeTaskTools, planTaskTools, selectEffectiveTaskTools } from "./subagent-tools.domain.mjs";
 import { announceExecutionAdapter, describeSubagentProcessPolicy, effectiveWorkerProcessAccess, observeSandboxPermissions, resolveCommandSettings, resolveSubagentPermissions, } from "./permission-policy.domain.mjs";
-import { basename, dirname, isAbsolute, join, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { baseDir, taskWorkspaceDir, sessionsDir, runDir, recordTaskRuntimeProvenance, recordLaunchAttempt, clearLaunchAttempt, logPathFor, promptPathFor, nextRunId, writeMeta, readMeta, listMetas, listActiveMetasForParent, listMetasForOrigin, listMetasForParent, onMetaChanged, effectiveStatus, ownedByThisParent as ownedByFrontend, navigatorVisibleRuns, dismissRun, } from "./registry.domain.mjs";
 import { captureProcessIdentity, extractChildEventFactsFromLog, loadHealthThresholdsFromConfig, isAbandonedByParent, needsMonitoring, observeRunHealth, realProcessProbe, reconcileRun, resetChildEventLogCursor, } from "./health.domain.mjs";
 import { assignBatchJobNames, batchLaunchOutputSchema, batchLaunchResult, mergeJobOptions, nextBatchId, normalizeSessionSelector, planBatchLaunches, validateBatchPlan, } from "./batch.mjs";
@@ -3414,12 +3414,29 @@ function installSubagents(pi, managed, generationFd) {
                 ? ["--extension", join(selfDir(), "child-codemode.ts")] : [];
             // An isolated worker skips the foreground Harness package. Load just
             // its model prompt, preserving old continuations' frozen extension list.
-            const harnessRoot = resolution.mode !== "inherit" && (generationFd === undefined
-                ? workerResolvePath("npm:pi-better-harness")
-                : dirname(dirname(selfDir())));
-            const modelPrompt = harnessRoot && join(harnessRoot, "extensions", "codex-model-prompt", "index.ts");
+            const retainedShared = managed?.shared && generationFd !== undefined;
+            const harnessRoot = resolution.mode !== "inherit" && (retainedShared
+                ? join(selfDir(), "../../../../../pi-better-harness")
+                : generationFd === undefined ? workerResolvePath("npm:pi-better-harness") : dirname(dirname(selfDir())));
+            const modelPromptEntry = join("extensions", "codex-model-prompt", "index.ts");
+            const modelPrompt = harnessRoot && join(harnessRoot, modelPromptEntry);
+            const savedExtensions = resume?.recipe.baseExtensionArgs ?? resume?.recipe.extensionArgs;
+            // Older Shared Embedded recorded the built-in model prompt under the mutable npm tree.
+            // Only that exact built-in and the corresponding file in a private generation can move.
+            const compatibleExtensions = retainedShared && modelPrompt && savedExtensions
+                ? savedExtensions.map((value, index, args) => {
+                    if (args[index - 1] !== "--extension")
+                        return value;
+                    const parts = relative(PiCodingAgent.getAgentDir(), value).split(sep);
+                    const packageEntry = join("node_modules", "pi-better-harness", modelPromptEntry);
+                    const installed = parts[0] === "npm" && parts.slice(1).join(sep) === packageEntry;
+                    const retained = ["runtime-generations-wave0", "runtime-generations-windows-v1"].includes(parts[0])
+                        && /^live-[1-9]\d*-[A-Za-z0-9]{6}$/.test(parts[1])
+                        && parts.slice(2).join(sep) === packageEntry;
+                    return installed || retained ? modelPrompt : value;
+                }) : savedExtensions;
             const modelPromptArgs = modelPrompt && existsSync(modelPrompt) &&
-                (!resume?.recipe.extensionArgs || resume.recipe.extensionArgs.includes(modelPrompt))
+                (!compatibleExtensions || compatibleExtensions.includes(modelPrompt))
                 ? ["--extension", modelPrompt] : [];
             const extArgs = workerArgs([...resolvedExtArgs, ...trustedExtArgs, ...codemodeArgs, ...modelPromptArgs,
                 "--extension", childSteerExtensionPath(), "--extension", join(selfDir(), "child-ownership.ts")]
@@ -3442,7 +3459,7 @@ function installSubagents(pi, managed, generationFd) {
                     .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value);
                 // Compatible Embedded generations each lease their own built-in worker controls.
                 // Other saved extension paths still have to match exactly.
-                const checkRecipe = managed?.shared ? { ...resume.recipe, baseExtensionArgs: (resume.recipe.baseExtensionArgs ?? resume.recipe.extensionArgs)?.map((value, index, args) => {
+                const checkRecipe = managed?.shared ? { ...resume.recipe, baseExtensionArgs: compatibleExtensions?.map((value, index, args) => {
                         if (args[index - 1] !== "--extension" || !["child-steer.ts", "child-ownership.ts", "child-codemode.ts"].includes(basename(value))
                             || !dirname(value).endsWith(join(sep, "src", "runtime", "domain", "subagents")))
                             return value;

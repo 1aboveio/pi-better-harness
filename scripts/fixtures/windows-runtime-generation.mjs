@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -14,6 +14,90 @@ const load = path => import(pathToFileURL(path).href);
 const harnessAt = agent => join(agent, "npm", "node_modules", "pi-better-harness");
 const stateAt = agent => join(agent, "runtime-generations-windows-v1");
 const version = async root => (await import(pathToFileURL(join(root, "package.json")).href, { with: { type: "json" } })).default.version;
+const mixedBaseline = "1268dfad50ad2787820ba21e901206999920ff70";
+const tar = process.platform === "win32" ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+const sourceHash = bytes => sha256(bytes.toString().replaceAll("\r\n", "\n"));
+const integrityOf = bytes => `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+const packageNames = ["pi-better-harness", "pi-better-server", "pi-better-subagents", "pi-better-background-tasks"];
+const [harness, serverPackage, subagentsPackage, background] = packageNames;
+const serverEntry = "src/runtime/background-tools.ts";
+const subagentEntry = "managed-launch-host.ts";
+const domain = "src/runtime/domain/subagents";
+const domainEntry = `${domain}/managed-launch-host.domain.mjs`;
+
+function exactPack(packs, name) {
+  const matches = packs.filter(file => basename(file).startsWith(`${name}-`) && file.endsWith(".tgz"));
+  assert.equal(matches.length, 1, `Expected one exact tarball for ${name}`);
+  return matches[0];
+}
+
+function packSource(packsDir, source, record = false) {
+  const packs = readdirSync(packsDir).filter(file => file.endsWith(".tgz")).map(file => join(packsDir, file));
+  assert.equal(packs.length, packageNames.length);
+  const integrity = Object.fromEntries(packageNames.map(name => {
+    const file = exactPack(packs, name);
+    return [basename(file), integrityOf(readFileSync(file))];
+  }));
+  const stamp = join(packsDir, "source.json");
+  if (record) {
+    const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: source, encoding: "utf8" }).trim();
+    const lockSha256 = sourceHash(readFileSync(join(source, "package-lock.json")));
+    const implementation = {
+      server: sourceHash(readFileSync(join(source, "packages", serverPackage, serverEntry))),
+      subagent: sourceHash(readFileSync(join(source, "packages", subagentsPackage, subagentEntry))),
+    };
+    writeFileSync(stamp, JSON.stringify({ revision, lockSha256, integrity, implementation }, null, 2) + "\n");
+  }
+  const provenance = json(stamp);
+  assert.match(provenance.revision, /^[a-f0-9]{40}$/);
+  assert.match(provenance.lockSha256, /^[a-f0-9]{64}$/);
+  assert.deepEqual(provenance.integrity, integrity, `Pack bytes changed since recording ${stamp}`);
+  return { packs, provenance };
+}
+
+export function qualifyMixedImplementations(a, b) {
+  for (const witness of ["server", "subagent", "fixedDomain"]) {
+    for (const set of [a, b]) assert.match(set[witness], /^[a-f0-9]{64}$/);
+    assert.notEqual(a[witness], b[witness], `Mixed campaign requires different ${witness} implementation bytes`);
+  }
+}
+
+function inspectMixedPackSet(stages, { packs, provenance }) {
+  const serverRoot = stages[serverPackage], harnessRoot = stages[harness];
+  const bundled = name => join(harnessRoot, "node_modules", name);
+  const manifest = json(join(harnessRoot, "package.json"));
+  const serverManifest = json(join(serverRoot, "package.json"));
+  assert.equal(manifest.dependencies[serverPackage], serverManifest.version);
+  const extract = (name, path) => execFileSync(tar, ["-xOf", exactPack(packs, name), `package/${path}`], {
+    windowsHide: true, timeout: 15000, maxBuffer: 4 * 1024 * 1024,
+  });
+  for (const name of [subagentsPackage, background]) {
+    const bundledManifest = json(join(bundled(name), "package.json"));
+    assert.deepEqual(bundledManifest, JSON.parse(extract(name, "package.json")));
+    assert.equal(manifest.dependencies[name], bundledManifest.version);
+    assert.equal(bundledManifest.dependencies[serverPackage], serverManifest.version);
+  }
+  const implementation = {
+    server: sourceHash(readFileSync(join(serverRoot, serverEntry))),
+    subagent: sourceHash(readFileSync(join(bundled(subagentsPackage), subagentEntry))),
+    fixedDomain: sourceHash(readFileSync(join(serverRoot, domainEntry))),
+  };
+  assert.equal(implementation.server, provenance.implementation.server);
+  assert.equal(implementation.subagent, provenance.implementation.subagent);
+  assert.equal(implementation.subagent, sourceHash(extract(subagentsPackage, subagentEntry)));
+  assert.equal(implementation.subagent, sourceHash(readFileSync(join(serverRoot, domain, subagentEntry))));
+  const files = {
+    [`${serverPackage}/${serverEntry}`]: join(serverRoot, serverEntry),
+    [`${serverPackage}/${domainEntry}`]: join(serverRoot, domainEntry),
+    [`${serverPackage}/${domain}/managed-launch-bootstrap.mjs`]: join(serverRoot, domain, "managed-launch-bootstrap.mjs"),
+    [`${harness}/node_modules/${subagentsPackage}/${subagentEntry}`]: join(bundled(subagentsPackage), subagentEntry),
+    [`${harness}/extensions/subagents/index.ts`]: join(harnessRoot, "extensions/subagents/index.ts"),
+  };
+  const prebuild = `node_modules/${subagentsPackage}/foreground.bundle.mjs`;
+  if (existsSync(join(harnessRoot, prebuild))) files[`${harness}/${prebuild}`] = join(harnessRoot, prebuild);
+  return { ...provenance, implementation, retainedFiles: Object.fromEntries(Object.entries(files).map(([path, file]) => [path, sha256(readFileSync(file))])) };
+}
 
 function retainedEntryLoader() {
   // A native import from this .mjs probe would leave Pi's extension loader.
@@ -215,9 +299,8 @@ function installGenerationA(agent, npm, packs, env) {
   return local[0].path;
 }
 
-async function runEmbedded(root, npm, packs) {
+async function runEmbedded(root, npm, packs, mixed) {
   const { createServer } = await import("node:http");
-  const { createHash } = await import("node:crypto");
   const agent = join(root, "agent");
   const project = join(root, "project");
   mkdirSync(project, { recursive: true });
@@ -230,48 +313,64 @@ async function runEmbedded(root, npm, packs) {
   const name = "pi-better-harness", server = "pi-better-server";
   const windows = process.platform === "win32";
   if (!windows) for (const directory of ["home", "tmp"]) mkdirSync(join(root, directory), { mode: 0o700 });
-  const tar = windows ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
-  const nextVersion = "999.0.0-windows-embedded";
+  const fixtureVersion = "999.0.0-windows-embedded";
+  const successor = version => {
+    const [major, minor, patch] = version.split("-")[0].split(".");
+    return `${major}.${minor}.${Number(patch) + 1}-windows-mixed.1`;
+  };
   // npm can satisfy a tarball by integrity from a previous local fixture run.
   const updateFixture = randomUUID();
   const artifacts = [];
   const candidate = {}, next = {}, serverIdentities = {}, integrity = {};
   function record(file, manifest) {
     const bytes = readFileSync(file);
-    const digest = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+    const digest = integrityOf(bytes);
     integrity[`${manifest.name}@${manifest.version}`] = digest;
     artifacts.push({ manifest, bytes, digest, path: `/${manifest.name}/-/${basename(file)}` });
   }
-  const serverIdentity = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+  const serverIdentity = path => sha256(readFileSync(path));
+  function unpack(label, inputs) {
+    return Object.fromEntries([server, name].map(packageName => {
+      const stage = join(root, `pack-${label}-${packageName}`);
+      mkdirSync(stage);
+      execFileSync(tar, ["-xf", exactPack(inputs, packageName), "--strip-components=1", "-C", stage], { windowsHide: true, timeout: 60000 });
+      return [packageName, stage];
+    }));
+  }
+  const aStages = unpack("a", packs);
+  const nextStages = mixed ? unpack("b", mixed.b.packs) : aStages;
+  const provenance = mixed && {
+    a: inspectMixedPackSet(aStages, mixed.a),
+    b: inspectMixedPackSet(nextStages, mixed.b),
+  };
+  if (provenance) qualifyMixedImplementations(provenance.a.implementation, provenance.b.implementation);
   for (const packageName of [server, name]) {
-    const matches = packs.filter(pack => basename(pack).startsWith(`${packageName}-`) && pack.endsWith(".tgz"));
-    assert.equal(matches.length, 1, `Expected one exact A tarball for ${packageName}`);
-    const stage = join(root, `pack-${packageName}`);
-    mkdirSync(stage);
-    execFileSync(tar, ["-xf", matches[0], "--strip-components=1", "-C", stage], { windowsHide: true });
-    const manifestPath = join(stage, "package.json"), original = json(manifestPath);
+    const stage = nextStages[packageName];
+    const manifestPath = join(stage, "package.json"), original = json(join(aStages[packageName], "package.json"));
     assert.equal(original.name, packageName);
-    record(matches[0], original);
+    record(exactPack(packs, packageName), original);
     candidate[packageName] = original.version;
+    const input = json(manifestPath);
+    const nextVersion = mixed ? successor(input.version) : fixtureVersion;
     next[packageName] = nextVersion;
-    const manifest = { ...original, version: nextVersion, dependencies: { ...original.dependencies }, updateFixture };
+    const manifest = { ...input, version: nextVersion, dependencies: { ...input.dependencies }, updateFixture };
     if (packageName === server) {
       const source = join(stage, "src", "version.ts");
-      serverIdentities[original.version] = serverIdentity(source);
+      serverIdentities[original.version] = serverIdentity(join(aStages[packageName], "src", "version.ts"));
       const before = readFileSync(source, "utf8");
-      const after = before.replace(JSON.stringify(original.version), JSON.stringify(nextVersion));
+      const after = before.replace(JSON.stringify(input.version), JSON.stringify(nextVersion));
       assert.notEqual(after, before, "Server version source did not match the candidate manifest");
       writeFileSync(source, after);
       serverIdentities[nextVersion] = serverIdentity(source);
     } else {
-      manifest.dependencies[server] = nextVersion;
+      manifest.dependencies[server] = next[server];
       for (const bundled of ["pi-better-background-tasks", "pi-better-subagents"]) {
         const file = join(stage, "node_modules", bundled, "package.json");
         const inner = json(file);
-        assert.equal(inner.dependencies[server], candidate[server]);
-        inner.version = nextVersion;
-        manifest.dependencies[bundled] = nextVersion;
-        inner.dependencies[server] = nextVersion;
+        assert.equal(inner.dependencies[server], input.dependencies[server]);
+        inner.version = mixed ? successor(inner.version) : nextVersion;
+        manifest.dependencies[bundled] = inner.version;
+        inner.dependencies[server] = next[server];
         writeFileSync(file, JSON.stringify(inner));
       }
     }
@@ -281,8 +380,9 @@ async function runEmbedded(root, npm, packs) {
     });
     record(join(root, `${packageName}-${nextVersion}.tgz`), manifest);
   }
-  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion: piManifest.version,
-    candidate, next, serverIdentities, integrity }));
+  const campaign = mixed ? "mixed-runtime" : "same-runtime-package-retention";
+  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ campaign, piVersion: piManifest.version,
+    candidate, next, serverIdentities, integrity, provenance }, null, 2) + "\n");
   const npmRoot = join(agent, "npm");
   mkdirSync(npmRoot, { recursive: true, mode: 0o700 });
   writeFileSync(join(npmRoot, "package.json"), '{"private":true}');
@@ -298,7 +398,7 @@ async function runEmbedded(root, npm, packs) {
         .map(({ manifest, digest, path }) => [manifest.version, { ...manifest, dist: { integrity: digest, tarball: base + path } }]));
       res.setHeader("content-type", "application/json");
       res.setHeader("cache-control", "no-store");
-      const latest = existsSync(updateMarker) ? next : candidate;
+      const latest = existsSync(updateMarker) && !(mixed && packageName === server) ? next : candidate;
       res.end(JSON.stringify({ name: packageName, "dist-tags": { latest: latest[packageName] }, versions }));
     } else if (item) {
       fetched.add(item.path);
@@ -323,15 +423,16 @@ async function runEmbedded(root, npm, packs) {
     const driver = join(process.cwd(), "test", "installed-embedded-windows.acceptance.mjs");
     const launch = windows ? pi : join(process.cwd(), "node_modules", ".bin", "pi");
     await runChild("Installed Embedded driver", ["--import", import.meta.resolve("tsx"), driver, launch, root, windows ? "windows-embedded" : "ordinary-subagent"],
-      project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false" }, 240000);
+      project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false" }, mixed ? 330000 : 240000);
     for (const pkg of [name, server]) {
-      const tarball = `/${pkg}/-/${pkg}-${nextVersion}.tgz`;
+      const tarball = `/${pkg}/-/${pkg}-${next[pkg]}.tgz`;
       assert.ok(fetched.has(tarball), `Pi did not fetch ${tarball} during update`);
     }
     assert.equal(json(join(root, "embedded.json")).stage, "done");
   } finally {
     const report = join(root, "embedded.json");
     if (existsSync(report)) console.log(readFileSync(report, "utf8"));
+    writeFileSync(join(root, "registry-fetches.json"), JSON.stringify([...fetched].sort(), null, 2) + "\n");
     registry.closeAllConnections();
     await new Promise(resolve => registry.close(resolve));
   }
@@ -497,3 +598,11 @@ if (process.argv[2] === "--select") await select(resolve(process.argv[3]));
 if (process.argv[2] === "--install-generation-a") installGenerationA(resolve(process.argv[3]), process.argv[4], process.argv.slice(5), process.env);
 if (process.argv[2] === "--generation-test") await run(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
 if (process.argv[2] === "--embedded-test") await runEmbedded(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
+if (process.argv[2] === "--record-packs") packSource(resolve(process.argv[3]), resolve(process.argv[4]), true);
+if (process.argv[2] === "--mixed-test") {
+  const [, , , root, npm, baselinePacks, candidatePacks] = process.argv;
+  const a = packSource(resolve(baselinePacks)), b = packSource(resolve(candidatePacks));
+  assert.equal(a.provenance.revision, mixedBaseline);
+  assert.notEqual(b.provenance.revision, a.provenance.revision);
+  await runEmbedded(resolve(root), npm, a.packs, { a, b });
+}

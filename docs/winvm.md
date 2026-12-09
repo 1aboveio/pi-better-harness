@@ -113,6 +113,14 @@ done
 
 Record the candidate commit, four hashes, Windows version, desktop observations, test outcomes and verified cleanup in the PR or release issue. After publishing, collect each of the four published versions with `npm pack <name>@<version>` in a fresh directory and sync them with `--packs`. Repeat the peer and desktop commands with a fresh result directory, adding `-RegistryVersion <published Harness version>` to the desktop command. The service suite checks the published tarballs. The product suite installs Harness by version alongside its host SDK and lets npm resolve the product dependencies. Pull the four new logs.
 
+For #1107 Embedded coexistence on Tencent x64, use the `windows-installed (harness)` workflow's pack steps with the candidate checkout and the pinned `1268dfad50ad2787820ba21e901206999920ff70` baseline. Transfer both four-package sets with their `source.json` stamps. From the VM administrator's PowerShell, the existing launcher provisions its own ordinary user and runs both reports in the same installed Harness suite.
+
+```powershell
+./scripts/verify-windows-runtime-user.ps1 -Packs runtime-packs -Product -DirectOnly -DirectSuite harness -MixedBaselinePacks mixed-baseline-packs -RuntimeEvidence C:/winvm-work/source/embedded-evidence
+```
+
+Collect `out.log`, `err.log`, and the `same-runtime-package-retention` and `mixed-runtime` directories under `embedded-evidence/runtime-evidence`. The mixed run includes the original and reified package identities, native process observations, coordinator history and transcript receipts. Record the first failed stage and its error separately from cleanup errors.
+
 After each acceptance session, run the following commands from the operator checkout and verify the reported cleanup.
 
 ```sh
