@@ -37,8 +37,9 @@ const investigationScenarios = process.env.PI_BASELINE_INVESTIGATION_SCENARIOS =
 const investigationReview = process.env.PI_BASELINE_INVESTIGATION_REVIEW === "1";
 const nextGeneration = process.env.PI_BASELINE_INVESTIGATION_NEXT_PREPARED;
 const directObservation = process.env.PI_BASELINE_DIRECT_OBSERVE === "1";
-assert.ok(dueInvestigation ? investigation && mode === "embedded" && count === 2 : !investigation || mode === "embedded" && [1, 4, 16, 32].includes(count),
-  "The installed investigation requires 1, 4, 16, or 32 Embedded foregrounds, or two for the offline due-work case");
+assert.ok(dueInvestigation || investigationReview ? investigation && mode === "embedded" && count === 2 :
+  !investigation || mode === "embedded" && [1, 4, 16, 32].includes(count),
+  "Installed investigation uses 1, 4, 16, or 32 Embedded foregrounds, or two for the offline and review replays");
 assert.ok(!directObservation || scenario === "idle" && mode === "direct" && count === 2,
   "Direct observation requires two foregrounds with the explicit retained-generation entry");
 assert.ok(!crashInvestigation || dueInvestigation, "The claimant crash requires the offline due-work fixture");
@@ -468,6 +469,7 @@ async function installedInvestigation() {
     await reopened.verify();
     const reopenedApi = await installedConsole(reopened, 0);
     await until("saved review owner attached", async () => (await reopenedApi("events", scope)).coverage === "Owning Pi connected.");
+    assert.deepEqual(await reopenedApi("event-recovery", selection), recovered);
     const confirm = async row => {
       const review = await reopenedApi("open", { id: row.reviewId });
       assert.equal(review.decision, "pending");

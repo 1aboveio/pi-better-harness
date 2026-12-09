@@ -45,6 +45,10 @@ export default function (pi: ExtensionAPI) {
   // `/kick <text>` starts a turn from inside the extension, so no daemon prompt is waiting on it.
   pi.registerCommand("kick", { description: "Start a turn with the given text", handler: async (args) => void pi.sendUserMessage(args) });
 
+  pi.on("tool_call", async event => {
+    if (event.toolCallId === "supervisor-live-tool" && event.toolName === "read") await holdGate("supervisor-live-tool");
+  });
+
   // `/slow <gate>` holds the starting prompt open on that gate, then finishes without a turn.
   pi.registerCommand("slow", {
     description: "Hold the starting prompt open on the named gate, then finish without a turn",
@@ -85,7 +89,7 @@ export default function (pi: ExtensionAPI) {
         content = [{ type: "toolCall", id: `archive-read-${repeatedReads}`, name: "read", arguments: { path: "archive.txt" } }];
         stopReason = "toolUse";
       } else if (repeatedReads === 3 && last?.toolName === "read" && /case=live$/.test(textOf(messages[user]!))) {
-        content = [{ type: "toolCall", id: "supervisor-live-tool", name: "gate", arguments: { name: "supervisor-live-tool" } }];
+        content = [{ type: "toolCall", id: "supervisor-live-tool", name: "read", arguments: { path: "archive.txt" } }];
         stopReason = "toolUse";
       } else if (last?.role === "user" && text.startsWith("tool ")) {
         content = [{ type: "toolCall", id: `call-${Date.now()}`, name: "gate", arguments: { name: text.slice(5).trim() } }];

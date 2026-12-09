@@ -7,8 +7,11 @@ import { test } from "node:test";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { startSharedEmbeddedBackground } from "pi-better-server/src/runtime/embedded.ts";
+import { reviewRevision } from "pi-better-server/src/runtime/supervisor-admission.ts";
+import { SUPERVISOR_RECIPIENT_COMMAND } from "pi-better-server/src/runtime/supervisor-recipient.ts";
 import { foregroundProfile } from "../extensions/shared-runtime-profile.ts";
 import supervisor from "../extensions/supervisor/index.ts";
+import { scopeEvidence } from "../extensions/supervisor/evidence.ts";
 import { startPromptWeb } from "../lib/prompt-web.mjs";
 
 test("Embedded investigates an instruction-only stall and the protected Console receipts the exact edit", {
@@ -31,7 +34,20 @@ test("Embedded investigates an instruction-only stall and the protected Console 
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
   const scope = { workspace, sessionId: manager.getSessionId() };
   const profile = foregroundProfile(agentDir, "backgroundTasks", { client: new URL(import.meta.url), async verifyState() {} });
-  profile.offerEmbedded({ start: () => startSharedEmbeddedBackground(agentDir, { sharedSubagents: true, ordinarySubagents: true, log: message => t.diagnostic(message) }) });
+  let ownerPort;
+  profile.offerEmbedded({ async start() {
+    const host = await startSharedEmbeddedBackground(agentDir, { sharedSubagents: true, ordinarySubagents: true, log: message => t.diagnostic(message) });
+    return { ...host, connect(wake) {
+      const port = host.connect(wake);
+      const request = port.request.bind(port);
+      port.request = async (type, fields) => {
+        const reply = await request(type, fields);
+        if (type === SUPERVISOR_RECIPIENT_COMMAND && fields.action === "attach" && fields.events && reply.status === "attached") ownerPort = port;
+        return reply;
+      };
+      return port;
+    } };
+  } });
   let session, web;
   t.after(async () => {
     try {
@@ -130,4 +146,27 @@ test("Embedded investigates an instruction-only stall and the protected Console 
   const receipt = await until("Embedded owner did not receipt the approved edit", async () => (await api("open", { id: finding.reviewId })).receipt);
   assert.deepEqual(entries().map(({ id, content }) => ({ id, content })), [{ id: receipt.entryId, content: editedText }]);
   t.diagnostic(JSON.stringify({ sessionId: scope.sessionId, runId: finding.investigation.runId, reviewId: finding.reviewId, receipt }));
+
+  manager.appendCustomEntry("pi-better-harness:outcome", { version: 1, outcome: { objective: "Check the current build", status: "active" } });
+  const setPlan = step => manager.appendCustomEntry("pi-better-plan", { kind: "set", plan: { planId: "review-plan", steps: [{ id: "check", step, status: "pending" }] } });
+  setPlan("Read the current build stage");
+  const subject = scopeEvidence({ cwd: workspace, sessionManager: manager }, manager.getBranch(), agentDir);
+  const settingsRevision = reviewRevision(agentDir, "scope-review", scope.sessionId);
+  const ownerRequest = (action, fields) => ownerPort.request(SUPERVISOR_RECIPIENT_COMMAND, { action, ...fields });
+  async function record(id) {
+    const observation = { id, trigger: "scope-review", at: Date.now(), branch: manager.getLeafId(), subjectId: subject.id,
+      outcome: subject.revision, outcomeRevision: subject.revision, settingsRevision, evidenceRevision: id,
+      evidence: "Inspect the saved plan", timing: "Fixture owner observation", gate: { source: "Rule", result: "review", reason: "Plan review" } };
+    manager.appendCustomEntry("pi-better-harness:supervisor-review", { scenario: "scope-review", revision: subject.revision,
+      review: { observation, planRevision: subject.planRevision, actionable: true } });
+    await ownerRequest("event-record", { observation });
+  }
+  const diagnose = eventId => ownerRequest("event-diagnose", { eventId, diagnosis: "Draft ready", originalText: "Read the build stage", verification: "Report the stage" });
+  await record("current-plan-publication");
+  assert.ok((await diagnose("current-plan-publication")).reviewId);
+  await record("changed-plan-publication");
+  setPlan("Read a different build stage");
+  const changed = await diagnose("changed-plan-publication");
+  assert.equal(changed.diagnosis, "Evidence or settings changed");
+  assert.equal(changed.reviewId, null);
 });
