@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { columnJson, getRow, getRows, run, type StoreContext } from "./sqlite.ts";
 import { SupervisorEvents, type SupervisorEvent, type SupervisorInvestigation } from "./supervisor-events.ts";
+import { SUPERVISOR_ACCEPTED_FINDING, SUPERVISOR_EVENT_SCOPE_REVISION, SUPERVISOR_EVENT_SUBJECT } from "./supervisor-review-schema.ts";
 
 const leaseMs = 10_000;
 const lifetimeMs = 24 * 60 * 60_000;
@@ -124,9 +125,18 @@ export class SupervisorWork {
     check(claim: SupervisorWorkClaim): "lost" | "expired" | "superseded" | "current" {
         if (!this.owned(claim)) return "lost";
         if (claim.expires <= this.ctx.now()) return "expired";
-        const { workspace, sessionId, subjectId, outcomeRevision } = claim.event;
-        if (claim.parent && getRow(this.ctx, `SELECT event_id FROM supervisor_current_finding WHERE workspace=? AND session_id=? AND subject=? AND revision=?`,
-            workspace, sessionId, subjectId, outcomeRevision)?.event_id !== claim.parent) return "superseded";
+        const { workspace, sessionId, subjectId, outcomeRevision, sequence } = claim.event;
+        if (claim.parent) {
+            const current = getRow(this.ctx, `SELECT event_id FROM supervisor_current_finding WHERE workspace=? AND session_id=? AND subject=? AND revision=?`,
+                workspace, sessionId, subjectId, outcomeRevision);
+            if (current?.event_id !== claim.parent) return "superseded";
+        } else {
+            // A late result for an older observation cannot hide a newer accepted finding.
+            const newer = getRow(this.ctx, `SELECT 1 FROM supervisor_events WHERE workspace=? AND session_id=? AND ${SUPERVISOR_EVENT_SUBJECT}=?
+                AND ${SUPERVISOR_EVENT_SCOPE_REVISION}=? AND seq>? AND ${SUPERVISOR_ACCEPTED_FINDING} LIMIT 1`,
+            workspace, sessionId, subjectId, outcomeRevision, sequence);
+            if (newer) return "superseded";
+        }
         return "current";
     }
 

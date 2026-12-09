@@ -72,7 +72,7 @@ test("Daemon resumes immediate and due Supervisor work across claim and decision
   const parent = events.get(scope, immediate.id)!;
   assert.equal(parent.work?.status, "ran", JSON.stringify(parent));
   assert.equal(parent.investigation?.decision?.disposition, "propose-steering");
-  assert.ok(parent.reviewId);
+  const parentReviewId = await waitFor("publication of the immediate review", () => events.get(scope, immediate.id)?.reviewId);
   const next = parent.nextCheck!;
   assert.equal(next.due, due);
   assert.equal(next.status, "queued");
@@ -93,10 +93,13 @@ test("Daemon resumes immediate and due Supervisor work across claim and decision
   assert.equal(checked.work?.status, "ran", JSON.stringify(checked));
   assert.deepEqual(checked.investigation, interrupted);
   assert.equal(checked.investigation?.status, "accepted");
-  assert.ok(checked.reviewId);
+  const childReviewId = await waitFor("publication of the follow-up review", () => events.get(scope, next.id)?.reviewId);
+  assert.deepEqual(new Set(store.supervisorReviews().list().map(review => review.id)), new Set([parentReviewId, childReviewId]));
+  assert.notEqual(parentReviewId, childReviewId);
   assert.equal(queue.attempts(next.id).length, 1);
   assert.equal(readFileSync(join(workspace, "model-runs"), "utf8"), "immediate\nfollow-up\n");
   assert.equal(events.history({ ...scope, subjectId: subject.id }).events.filter(row => row.work?.parent === next.id).length, 1);
   assert.equal(existsSync(join(env.root, "crash-claim")), true);
-  t.diagnostic(JSON.stringify({ immediate: immediate.id, followUp: next.id, due, originalRun: interrupted.runId, acceptedRun: checked.investigation?.runId }));
+  t.diagnostic(JSON.stringify({ immediate: immediate.id, followUp: next.id, due, originalRun: interrupted.runId,
+    acceptedRun: checked.investigation?.runId, parentReviewId, childReviewId }));
 });
