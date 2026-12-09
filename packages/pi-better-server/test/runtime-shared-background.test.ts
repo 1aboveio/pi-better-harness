@@ -241,15 +241,20 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
   const pathFor = (name: string, stage: string) => join(directory, `${name}.${stage}.json`);
   const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
   const signal = (stage: string) => writeFileSync(join(directory, stage), "", { flag: "wx" });
+  const admissionTrace = (label: string) => label === "both admissions and the command"
+    ? participants.map(name => {
+      const path = join(directory, `${name}.admission-sqlite.jsonl`);
+      return existsSync(path) ? `\n${name} SQLite transactions:\n${readFileSync(path, "utf8")}` : "";
+    }).join("") : "";
   const until = async (label: string, check: () => boolean) => {
     const deadline = Date.now() + 12000;
     while (!check()) {
       for (const name of participants) if (existsSync(pathFor(name, "failure"))) {
         const failure = read(pathFor(name, "failure"));
         const log = readFileSync(join(directory, `${name}.log`), "utf8").slice(-4096);
-        throw new Error(`${name} while waiting for ${label}: ${JSON.stringify(failure)}\n${log}`);
+        throw new Error(`${name} while waiting for ${label}: ${JSON.stringify(failure)}\n${log}${admissionTrace(label)}`);
       }
-      if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label} in ${directory}`);
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label} in ${directory}${admissionTrace(label)}`);
       await delay(20);
     }
   };

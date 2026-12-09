@@ -117,14 +117,14 @@ export class SupervisorRecipientRuntime {
 
   observing(scope: RecipientScope) { return this.recipients.get(recipientKey(scope))?.events === true; }
 
+  queueObserved(scope: RecipientScope, deliveryId: string) {
+    return this.recipients.get(recipientKey(scope))?.queued === deliveryId;
+  }
+
   scopeWriter(scope: RecipientScope) { return withWriterFence(this.agentDir, scope, writerIdentity); }
 
   withScopeWriter<T>(scope: RecipientScope, run: () => T, expected: string | null) {
     return withWriterFence(this.agentDir, scope, db => writerIdentity(db) === expected ? run() : undefined);
-  }
-
-  queueObserved(scope: RecipientScope, deliveryId: string) {
-    return this.recipients.get(recipientKey(scope))?.queued === deliveryId;
   }
 
   notifyEvent(scope: RecipientScope) {
