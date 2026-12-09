@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { RuntimeResultSupervision } from "../src/runtime/result-supervision.ts";
+import { startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
 import { executionOwnerAbsent, openSharedBackground } from "../src/runtime/shared-background.ts";
 import { openStore, SHARED_BACKGROUND_DATABASE } from "../../operation-coordinator/index.ts";
 import { createLocalSupervisor, supervisorPaths } from "../../pi-better-background-tasks/src/supervisor/index.ts";
@@ -25,6 +26,50 @@ test("shared ownership distinguishes a replaced PID from a live or ambiguous ide
   assert.equal(executionOwnerAbsent({ ...current, start: "different-start-token" }), true);
   assert.equal(executionOwnerAbsent({ ...current, start: "" }), false);
   assert.equal(executionOwnerAbsent(undefined), false);
+});
+
+test("an idle Embedded host leaves a live foreign result grant with its admitting owner", {
+  skip: !["darwin", "linux"].includes(process.platform),
+}, async () => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "pi-foreign-result-grant-")));
+  const previousAgent = process.env.PI_CODING_AGENT_DIR;
+  const previousDurable = process.env.PI_SUBAGENT_DURABLE_DIR;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  const admitting = openSharedBackground(agent, randomUUID());
+  admitting.activate();
+  const store = openStore({ path: admitting.database, sharedBackground: true });
+  const host = await startSharedEmbeddedBackground(agent);
+  try {
+    const operationId = "foreign-operation", taskId = "bgs_0123456789abcdefabcd", token = "foreign-token";
+    const owner = { kind: "parent-session", workspace: agent, sessionId: "foreign-session" } as const;
+    const journal = store.backgroundRequests();
+    journal.accept(owner.sessionId, "request", "digest", admitting.owner, { capacity: 4 });
+    journal.dispatch(owner.sessionId, "request", admitting.owner);
+    journal.operation(owner.sessionId, "request", { operationId, taskId, token }, admitting.owner);
+    store.registerOperation({ operationId, taskId, launchToken: token, owner,
+      observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId: "admitting" } });
+    store.handoffResultSupervision({ operationId, expectedHostId: "admitting", hostId: `server:${admitting.owner.instance}`,
+      epoch: admitting.owner.instance, directory: admitting.supervisorDirectory,
+      capability: { adapter: "background-results-v1", captured: {}, current: {} } });
+    journal.finish(owner.sessionId, "request", { taskId }, admitting.owner);
+
+    const observed = join(supervisorPaths(admitting.supervisorDirectory, taskId).dir, "result-observation-v1");
+    const deadline = performance.now() + 5000;
+    while (!existsSync(observed) && performance.now() < deadline) await delay(20);
+    assert.ok(existsSync(observed), "the recovery pass considered the running grant");
+    assert.equal(host.capabilityActivity().resultSupervision.state, "prepared");
+    assert.deepEqual(host.mutationMetrics(), { active: 1, leases: 1 });
+    assert.equal(store.getOperation(operationId)?.terminalRevision, 0);
+  } finally {
+    await host.stop();
+    store.close();
+    if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgent;
+    if (previousDurable === undefined) delete process.env.PI_SUBAGENT_DURABLE_DIR;
+    else process.env.PI_SUBAGENT_DURABLE_DIR = previousDurable;
+    rmSync(agent, { recursive: true, force: true });
+  }
 });
 
 test("shared result recovery respects a live owner and the task fence, then recovers a reused PID", {

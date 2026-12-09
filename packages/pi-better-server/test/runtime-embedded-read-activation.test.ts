@@ -44,17 +44,23 @@ test("Embedded opens one read worker for concurrent authorized reads and closes 
     chmodSync(host.root, 0o700);
     const grants = join(host.root, "background-tool-admission");
     mkdirSync(grants, { mode: 0o700 });
-    const list = (parametersDigest: string) => {
+    const list = (parametersDigest: string, projection?: string) => {
       const id = randomUUID(), secret = randomBytes(32).toString("hex");
       writeFileSync(join(grants, `${id}.json`), JSON.stringify({ id, version: 2, instanceId: host!.instanceId,
         secretHash: createHash("sha256").update(secret).digest("hex"), key: id, tool: "bg_task_list", params: {}, parametersDigest,
         owner: { kind: "parent-session", workspace: directory, sessionId: "owner" }, branchIds: [],
         pid: process.pid, start: readAdmissionStartToken(process.pid), projectTrusted: true }), { mode: 0o600 });
-      return first.request("runtime_background_tool", { authority: { id, secret } });
+      return first.request("runtime_background_tool", { authority: { id, secret }, ...(projection && { projection }) });
     };
     await assert.rejects(list(backgroundParametersDigest(CursorFields)), /capability-mismatch: Background tool schema/);
+    await assert.rejects(list(backgroundParametersDigest(CursorFields), "background-list-v1"), /capability-mismatch: Background tool schema/);
+    await assert.rejects(list(backgroundParametersDigest(ListParams), "unknown"), /unsupported Background list projection/);
     assert.equal(host.capabilityActivity().background.state, "prepared");
     assert.equal(workerCount(), baseline);
+    const digest = backgroundParametersDigest(ListParams);
+    assert.deepEqual((await list(digest, "background-list-v1")).backgroundList.rows, []);
+    assert.equal(host.capabilityActivity().background.state, "prepared");
+    assert.equal(workerCount(), baseline + 1);
     const snapshots = await Promise.all([first.get(scope), second.subscribe(scope)]);
     assert.deepEqual(snapshots.map(snapshot => snapshot.instanceId), [host.instanceId, host.instanceId]);
     let snapshot = snapshots[0]!;
@@ -64,7 +70,9 @@ test("Embedded opens one read worker for concurrent authorized reads and closes 
       snapshot = await first.get(scope);
     }
     assert.equal(snapshot.status, "ready", snapshot.reason);
-    assert.deepEqual((await list(backgroundParametersDigest(ListParams))).backgroundList.rows, []);
+    const legacy = await list(digest);
+    assert.match(legacy.content?.[0]?.text ?? "", /No background tasks found/);
+    assert.equal(legacy.backgroundList, undefined);
     assert.equal(host.capabilityActivity().background.state, "prepared");
     assert.equal(workerCount(), baseline + 1);
     assert.equal(host.capabilityActivity().resultSupervision.state, "prepared");

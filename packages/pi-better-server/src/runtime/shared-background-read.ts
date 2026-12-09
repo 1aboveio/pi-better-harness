@@ -11,13 +11,16 @@ import { backgroundDigest, backgroundParametersDigest, readBackgroundAuthority }
 import { ListParams, isDefaultBackgroundList } from "./domain/background-service/list-schema.domain.mjs";
 
 const listDigests = new Set([backgroundParametersDigest(ListParams), backgroundDigest(ListParams)]);
+export const BACKGROUND_LIST_PROJECTION_CAPABILITY = "runtime-background-list-projection-v1";
 
 export function sharedBackgroundRead(shared: SharedBackground, store: Store, command: Record<string, unknown>,
     observe: (scope: WorkScope) => Promise<WorkSnapshot>, stopping: () => boolean): Promise<unknown> | undefined {
-  if (Object.keys(command).some(key => key !== "id" && key !== "type" && key !== "authority")) throw new Error("unsupported Background request field");
+  if (Object.keys(command).some(key => key !== "id" && key !== "type" && key !== "authority" && key !== "projection")) throw new Error("unsupported Background request field");
   shared.verify();
   const record = readBackgroundAuthority(shared.root, shared.owner.instance, command.authority);
   const list = isDefaultBackgroundList(record.tool, record.params);
+  const projected = command.projection === "background-list-v1";
+  if (Object.hasOwn(command, "projection") && (!list || !projected)) throw new Error("unsupported Background list projection");
   if (!list && record.tool !== "__background_poll" && record.tool !== "__background_receipt") return;
   if (record.version !== 2 || record.owner.kind !== "parent-session" || record.pid !== shared.owner.pid || record.start !== shared.owner.start) {
     throw new Error("not_accepted: Embedded Background read requires the native parent session grant");
@@ -41,9 +44,16 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
       verify();
       const snapshot = await observe({ ...scope, processId: record.pid });
       if (snapshot.status === "ready") {
+        const projection = { rows: snapshot.rows, backgroundIndex: snapshot.backgroundIndex };
+        // Only legacy clients need the server-side formatter. The negotiated
+        // read stays on the cold path and is formatted by the foreground.
+        // @ts-expect-error Generated canonical Background output formatter.
+        const formatter = projected ? undefined : await import("./domain/background-service/output.domain.mjs");
         verify();
         if (policy() !== capturedPolicy) throw new Error("background-authority-changed");
-        return { backgroundList: { rows: snapshot.rows, backgroundIndex: snapshot.backgroundIndex } };
+        return formatter
+          ? { content: [{ type: "text", text: formatter.formatObservedList({ origin: scope }, projection) }] }
+          : { backgroundList: projection };
       }
       if (snapshot.status === "degraded" || performance.now() >= deadline) throw new Error(snapshot.reason ?? "Background activity is unverified");
       await delay(20);

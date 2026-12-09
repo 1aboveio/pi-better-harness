@@ -14,7 +14,7 @@ import { workScope } from "./queries.ts";
 import type { RuntimeResultSupervision } from "./result-supervision.ts";
 import { runtimeTemporaryNames } from "./root.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
-import { executionOwnerStatus, openSharedBackground, recoverSharedBackgroundReservations, type ExecutionOwner, type SharedBackground, type SharedBackgroundStage } from "./shared-background.ts";
+import { executionOwnerStatus, openSharedBackground, recoverSharedBackgroundReservations, sharedResultSupervisionPage, type ExecutionOwner, type SharedBackground, type SharedBackgroundStage } from "./shared-background.ts";
 import { CatalogAdmission } from "./catalog-admission.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview, type SupervisorWake } from "./supervisor-recipient.ts";
 import { supervisorEventRuntime } from "./supervisor-events.ts";
@@ -22,7 +22,7 @@ import { SERVER_VERSION } from "../version.ts";
 import { prepareSharedSubagentLaunch } from "./subagent-launch.ts";
 import { resolveSharedSdkMain } from "./domain/subagents/shared-sdk-main.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
-import { sharedBackgroundRead } from "./shared-background-read.ts";
+import { BACKGROUND_LIST_PROJECTION_CAPABILITY, sharedBackgroundRead } from "./shared-background-read.ts";
 import { prepareDarwinSourceWatch } from "./source-watch.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
@@ -172,6 +172,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     return { hostId: opened.hostId, epoch: opened.epoch, reason: opened.reason };
   } };
   let recoveryTimer: NodeJS.Timeout | undefined;
+  let resultRecoveryCursor = 0;
   const backgroundRequests = shared && lease.store.backgroundRequests();
   const recover = () => {
     if (!shared || stopping) return;
@@ -183,7 +184,9 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         supervision = undefined;
       }
       if (!supervision && !openingSupervision) {
-        if (lease.store.hasActiveResultSupervision()) void openSupervision().catch(() => {});
+        const page = sharedResultSupervisionPage(shared, lease.store, backgroundRequests, resultRecoveryCursor);
+        resultRecoveryCursor = page.next;
+        if (page.eligible.length) void openSupervision().catch(() => {});
         else if (openedBackground?.idleForSharedRelease && (!work || work.idleForRelease)
             && Date.now() - backgroundUsedAt >= 5000) {
           const idle = openedBackground;
@@ -210,7 +213,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     recoveryTimer.unref();
   };
   ports.set(root, resultPort);
-  const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1", "runtime-shared-background-read-v1") : capabilities;
+  const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1", BACKGROUND_LIST_PROJECTION_CAPABILITY) : capabilities;
   if (subagents) localCapabilities.push("runtime-shared-subagent-v1");
   if (subagents && ordinarySubagents) localCapabilities.push("runtime-shared-subagent-tools-v1");
   const clients = new Set<ReturnType<typeof createLocalWorkClient>>();

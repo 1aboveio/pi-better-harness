@@ -81,7 +81,9 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
         if (!embedded) verifyRuntimeOwner(existingOwner ?? frozenOwner, registration.serverDir, hello.instanceId, hello.build?.contentId);
         else if (hello.instanceId !== embedded.instanceId || !hello.capabilities?.includes('runtime-shared-background-v1'))
             throw new Error('Unverified Embedded Background connection');
-        if (hostedRead && !hello.capabilities?.includes('runtime-shared-background-read-v1')) await backgroundObservation(pi, ctx);
+        const projectedList = hostedRead && hello.capabilities?.includes('runtime-background-list-projection-v1');
+        const implicitProjection = hostedRead && hello.capabilities?.includes('runtime-shared-background-read-v1');
+        if (hostedRead && !projectedList && !implicitProjection) await backgroundObservation(pi, ctx);
         signal?.throwIfAborted();
         const branch = ctx.sessionManager.getBranch();
         const branchIds = branch.map(entry => entry.id).filter((value): value is string => typeof value === 'string');
@@ -118,8 +120,10 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
             checking = false;
         } });
         signal?.throwIfAborted();
-        const result = await client.request('runtime_background_tool', { authority: { id, secret } }, { trackLaunchOutcome: spawning });
-        if (hostedRead && hello.capabilities?.includes('runtime-shared-background-read-v1')) {
+        const result = await client.request('runtime_background_tool', {
+            authority: { id, secret }, ...(projectedList && { projection: 'background-list-v1' }),
+        }, { trackLaunchOutcome: spawning });
+        if (projectedList || implicitProjection) {
             if (!Array.isArray(result.backgroundList?.rows)) throw new Error('Invalid Embedded Background list response');
             if (ctx.sessionManager.getSessionId() !== sessionId || realpathSync(ctx.cwd) !== workspace) throw new Error('Background list cancelled because its session changed');
             const text = formatObservedList({ origin: { cwd: workspace, sessionId } }, result.backgroundList);

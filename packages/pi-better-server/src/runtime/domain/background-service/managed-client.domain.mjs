@@ -85,7 +85,9 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
             verifyRuntimeOwner(existingOwner ?? frozenOwner, registration.serverDir, hello.instanceId, hello.build?.contentId);
         else if (hello.instanceId !== embedded.instanceId || !hello.capabilities?.includes('runtime-shared-background-v1'))
             throw new Error('Unverified Embedded Background connection');
-        if (hostedRead && !hello.capabilities?.includes('runtime-shared-background-read-v1'))
+        const projectedList = hostedRead && hello.capabilities?.includes('runtime-background-list-projection-v1');
+        const implicitProjection = hostedRead && hello.capabilities?.includes('runtime-shared-background-read-v1');
+        if (hostedRead && !projectedList && !implicitProjection)
             await backgroundObservation(pi, ctx);
         signal?.throwIfAborted();
         const branch = ctx.sessionManager.getBranch();
@@ -127,8 +129,10 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
             }
         });
         signal?.throwIfAborted();
-        const result = await client.request('runtime_background_tool', { authority: { id, secret } }, { trackLaunchOutcome: spawning });
-        if (hostedRead && hello.capabilities?.includes('runtime-shared-background-read-v1')) {
+        const result = await client.request('runtime_background_tool', {
+            authority: { id, secret }, ...(projectedList && { projection: 'background-list-v1' }),
+        }, { trackLaunchOutcome: spawning });
+        if (projectedList || implicitProjection) {
             if (!Array.isArray(result.backgroundList?.rows))
                 throw new Error('Invalid Embedded Background list response');
             if (ctx.sessionManager.getSessionId() !== sessionId || realpathSync(ctx.cwd) !== workspace)
