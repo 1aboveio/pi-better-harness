@@ -554,7 +554,15 @@ An operator can use `runtime_background_retention` on the shared Server's privat
 {"type":"runtime_background_retention","id":"preview-1","action":"preview","cutoff":1700000000000,"limit":16}
 ```
 
-Preview returns `eligible` and `held` records with reasons. Pass `nextAfter` back as `after` to get the next page. It reports up to 16 records per page and changes no history. To remove records, copy only the desired eligible operation IDs into an explicit apply request.
+Preview returns `eligible` and `held` records with reasons. Pass `nextAfter` back as `after` to get the next page. It reports up to 16 records per page and changes no history.
+
+Before the first apply, explicitly opt the store in. This durable transition requires a quiescent, qualified coordinator. It refuses protected work or existing reservations from an earlier cleanup implementation. Older writers must upgrade before they can publish evidence or admit work on the opted-in store. Retained records remain readable and other stores keep their existing compatibility.
+
+```json
+{"type":"runtime_background_retention","id":"opt-in-1","action":"opt-in","cutoff":1700000000000}
+```
+
+After opt-in succeeds, copy the desired eligible operation IDs into an explicit apply request.
 
 ```json
 {"type":"runtime_background_retention","id":"apply-1","action":"apply","cutoff":1700000000000,"operationIds":["operation-id-from-preview"]}

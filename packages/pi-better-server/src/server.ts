@@ -514,7 +514,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           }
           if (type === "runtime_background_retention") {
             if (!greetedForAgentDirectory) throw new Error("Background history retention requires the current agent directory");
-            if (upgradeFenced && command.action === "apply") throw new Error("Background history retention is unavailable during runtime upgrade");
+            if (upgradeFenced && command.action !== "preview") throw new Error("Background history retention is unavailable during runtime upgrade");
+            if (command.action === "opt-in" && (inFlight !== 1 || backgroundTools?.busy || launches?.busy || cancellations?.busy
+                || resultSupervision?.busy || registry.activeCount || registry.hasPendingOperations)) {
+              throw new Error("background-history-retention: protected-work prevents opt-in");
+            }
             if (socket.writableLength > 4 * 1024 * 1024) { socket.destroy(); return; }
             const release = controlStore.budget.enter("repair");
             if (!release) throw new Error("runtime-overloaded: repair source capacity");

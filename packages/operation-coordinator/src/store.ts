@@ -11,6 +11,7 @@ import { setUpgradeFence } from "./upgrade.ts";
 import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback, type ParentCallbackScope, type ParentCallbackPage, type RecentBackgroundTerminalPage } from './background-parent-callbacks.ts';
 import { BackgroundRequests } from "./background-requests.ts";
 import { previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.ts";
+import { enableBackgroundRetention } from "./background-retention-transition.ts";
 import { BACKGROUND_RETENTION_TABLE, installEvidencePathFence } from "./background-retention-evidence.ts";
 import { StoreError } from "./errors.ts";
 import { SubagentLaunchJournal } from "./subagent-launch.ts";
@@ -137,6 +138,7 @@ import {
 } from "./types.ts";
 
 export interface Store {
+    enableBackgroundRetention(): ReturnType<typeof enableBackgroundRetention>;
     previewBackgroundHistory(...args: Tail<Parameters<typeof previewBackgroundHistory>>): ReturnType<typeof previewBackgroundHistory>;
     reserveBackgroundHistory(...args: Tail<Parameters<typeof reserveBackgroundHistory>>): ReturnType<typeof reserveBackgroundHistory>;
     removeBackgroundHistory(...args: Tail<Parameters<typeof removeBackgroundHistory>>): ReturnType<typeof removeBackgroundHistory>;
@@ -468,6 +470,7 @@ export function openStore(options: StoreOptions): Store {
     let sharedSubagentJournal: SharedSubagentLaunchJournal | undefined;
 
     const store: Store = {
+        enableBackgroundRetention() { alive(); return enableBackgroundRetention(ctx); },
         previewBackgroundHistory(...args) { alive(); return previewBackgroundHistory(ctx, ...args); },
         reserveBackgroundHistory(...args) { alive(); return reserveBackgroundHistory(ctx, ...args); },
         removeBackgroundHistory(...args) { alive(); return removeBackgroundHistory(ctx, ...args); },

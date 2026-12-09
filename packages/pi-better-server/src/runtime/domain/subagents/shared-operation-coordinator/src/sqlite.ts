@@ -17,6 +17,7 @@ import { dirname } from "node:path";
 import { StoreError } from "./errors.ts";
 
 const nodeRequire = createRequire(import.meta.url);
+export const RETENTION_WRITER_FUNCTION = "background_retention_writer_v1";
 
 export interface StatementLike {
     run(...params: Array<string | number | null>): { changes: number | bigint; lastInsertRowid: number | bigint };
@@ -25,6 +26,7 @@ export interface StatementLike {
 }
 
 export interface DatabaseLike {
+    function?(name: string, callback: () => number): void;
     exec(sql: string): void;
     prepare(sql: string): StatementLike;
     close(): void;
@@ -74,6 +76,7 @@ export function openDatabase(path: string, options: OpenDatabaseOptions): Databa
     const db = new Ctor(path);
     const waitMs = Math.min(60_000, Math.max(0, Math.floor(options.busyTimeoutMs)));
     try {
+        db.function?.(RETENTION_WRITER_FUNCTION, () => 1);
         db.exec(`PRAGMA busy_timeout = ${waitMs}`);
         options.validate?.(db);
         if (path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");

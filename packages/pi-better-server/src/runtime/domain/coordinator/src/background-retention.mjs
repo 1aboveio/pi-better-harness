@@ -1,6 +1,7 @@
 // Generated canonical coordinator. Do not edit directly.
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_RETENTION_TABLE as TABLE, installEvidencePathFence, pinnedArtifactPaths } from "./background-retention-evidence.mjs";
+import { requireBackgroundRetentionOptIn } from "./background-retention-transition.mjs";
 import { bumpChangeRevision } from "./discovery.mjs";
 import { getOperation } from "./operations.mjs";
 import { resultSupervision } from "./result-supervision.mjs";
@@ -96,6 +97,7 @@ export function reserveBackgroundHistory(ctx, operationId, cutoff, inspect) {
     if (ctx.transactionDepth)
         throw new Error("History retention requires an independent reservation commit");
     return ctx.transaction(() => {
+        requireBackgroundRetentionOptIn(ctx);
         const op = getOperation(ctx, operationId);
         if (!op)
             return { reasons: ["unknown-or-removed-operation"] };
@@ -113,6 +115,7 @@ export function reserveBackgroundHistory(ctx, operationId, cutoff, inspect) {
 /** Recheck references and the exact reservation under the write lock. A throw or crash leaves the committed fence. */
 export function removeBackgroundHistory(ctx, operationId, cutoff, token, remove) {
     return ctx.transaction(() => {
+        requireBackgroundRetentionOptIn(ctx);
         const op = getOperation(ctx, operationId);
         if (!op || !getRow(ctx, `SELECT 1 FROM ${TABLE} WHERE operation_id=? AND task_id=? AND token=? AND removed_at IS NULL`, operationId, op.taskId, token))
             return ["retention-reservation-changed"];

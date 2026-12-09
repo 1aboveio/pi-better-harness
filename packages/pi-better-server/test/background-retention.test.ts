@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { openStore } from "../../operation-coordinator/index.ts";
+import { openStore, type Store } from "../../operation-coordinator/index.ts";
 import { createLocalSupervisor, supervisorTaskIdForToken } from "../../pi-better-background-tasks/src/supervisor/index.ts";
 // @ts-expect-error Generated canonical terminal publication rule.
 import { supervisorTerminalPublication } from "../src/runtime/domain/background/terminal-publication.mjs";
@@ -36,6 +36,9 @@ test("shared Server previews and applies only verified, unreferenced Background 
   const sidecar = (task: string) => join(directory, "observed", task + ".json");
   const context = { kind: "process", parentOrigin: { cwd: root, sessionId: owner.sessionId }, callback: false, dismissedAt: cutoff };
   const db = new DatabaseSync(database);
+  const priorRaw = new DatabaseSync(database);
+  const olderPaths = (process.env.PI_RETENTION_PRIOR_COORDINATORS ?? "").split("|").filter(Boolean);
+  const older: Store[] = [];
   const fixtures = new Map<string, { taskId: string; path: string }>();
   async function completed(operationId: string, overrides: Record<string, unknown> = {}) {
     const token = `retention:${operationId}`;
@@ -61,6 +64,43 @@ test("shared Server previews and applies only verified, unreferenced Background 
     client = new WorkClient(daemon.socketPath, agent, ["runtime-background-state-v1"]);
     await client.ready;
     const call = (action: string, options = {}) => client!.request("runtime_background_retention", { action, cutoff, ...options });
+    const intact = await completed("intact");
+    const intactLog = join(intact.path, "stdout.log");
+    const alternateDirectory = join(root, "task-alias");
+    symlinkSync(intact.path, alternateDirectory, "junction");
+    const aliasedLog = join(alternateDirectory, "stdout.log");
+    for (const entry of olderPaths) {
+      const predecessor = await import(entry);
+      older.push(predecessor.openStore({ path: database }));
+    }
+    const unenabled = await call("apply", { operationIds: ["intact"] });
+    assert.deepEqual(unenabled.removed, []);
+    assert.match(unenabled.held[0].reasons[0], /explicit opt-in required/);
+    assert.ok(existsSync(intactLog));
+    const before = store.registerWait({ owner, dependencies: [{ operationId: "intact" }], continuationNote: "Keep intact evidence" }).wait;
+    for (const [index, prior] of older.entries()) {
+      assert.ok(prior.getOperation("intact"));
+      assert.ok(prior.recordEvidencePin({ waitId: before.waitId, generation: before.generation, operationId: "intact", terminalRevision: 1,
+        kind: "log", ref: index === 0 ? aliasedLog : alternateDirectory + "/./stdout.log" }).recorded);
+    }
+    await assert.rejects(call("opt-in"), /protected-work/);
+    assert.ok(existsSync(intactLog));
+    store.cancelWait({ owner, waitId: before.waitId, generation: before.generation, expectedCancelEpoch: before.cancelEpoch, reason: "Fixture checked protected opt-in" });
+    assert.deepEqual(await call("opt-in"), { enabled: true });
+    assert.throws(() => priorRaw.prepare("INSERT INTO coordinator_state VALUES ('old-admission', 'accepted')").run(), /background_retention_writer_v1/);
+    for (const [index, entry] of olderPaths.entries()) {
+      const predecessor = await import(entry);
+      const unopted: Store = predecessor.openStore({ path: join(root, `unopted-${index}.sqlite`) });
+      try {
+        unopted.registerOperation({ operationId: "independent", taskId: "independent", launchToken: "independent", owner, observer });
+        unopted.recordTerminalOutcome({ operationId: "independent", eventId: "independent-done", owner, outcome: "succeeded",
+          evidence: [{ kind: "log", ref: intactLog }] });
+        const wait = unopted.registerWait({ owner, dependencies: [{ operationId: "independent" }], continuationNote: "Independent store" }).wait;
+        assert.ok(unopted.recordEvidencePin({ waitId: wait.waitId, generation: wait.generation, operationId: "independent", terminalRevision: 1,
+          kind: "log", ref: aliasedLog }).recorded);
+      } finally { unopted.close(); }
+    }
+    db.function("background_retention_writer_v1", () => 1);
     const [eligible, late, pending, claimed, interrupted, linked, delivered] = await Promise.all([
       completed("eligible"), completed("late"), completed("pending"),
       completed("claimed", { callback: true, callbackClaimToken: "active-claim", callbackPendingAt: cutoff }),
@@ -98,7 +138,7 @@ test("shared Server previews and applies only verified, unreferenced Background 
     await assert.rejects(call("apply", { operationIds: Array.from({ length: 17 }, (_, i) => `over-limit-${i}`) }), /distinct operation IDs/);
     assert.deepEqual(preview.eligible.map((entry: any) => entry.operationId), ["delivered", "eligible", "interrupted", "late"]);
     assert.deepEqual(Object.fromEntries(preview.held.map((entry: any) => [entry.operationId, entry.reasons])), {
-      active: ["nonterminal"], claimed: ["unsettled-sidecar-callback"], linked: ["unowned-artifact"], parked: ["continuation"],
+      active: ["nonterminal"], claimed: ["unsettled-sidecar-callback"], intact: ["wait-reference"], linked: ["unowned-artifact"], parked: ["continuation"],
       pending: ["parent-callback"], unknown: ["unknown-observer"],
     });
     assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name='background_history_retention'").get(), undefined);
@@ -117,9 +157,8 @@ test("shared Server previews and applies only verified, unreferenced Background 
     assert.deepEqual(pinned.removed, []);
     assert.deepEqual(pinned.held[0].reasons, ["evidence-pin-path"]);
     assert.ok(existsSync(join(interrupted.path, "stdout.log")));
-    const alternateDirectory = join(root, "task-alias");
+    rmSync(alternateDirectory);
     symlinkSync(interrupted.path, alternateDirectory, "junction");
-    const aliasedLog = join(alternateDirectory, "stdout.log");
     db.prepare("UPDATE evidence_pins SET ref=? WHERE pin_id=?").run(aliasedLog, pinnedLog.pinId);
     assert.deepEqual((await call("apply", { operationIds: ["interrupted"] })).held[0].reasons, ["evidence-pin-path"]);
     const applied = await call("apply", { operationIds: ["eligible", "late", "delivered", "linked"] });
@@ -170,9 +209,20 @@ test("shared Server previews and applies only verified, unreferenced Background 
       const next = reopened.registerWait({ owner, dependencies: [{ operationId: "late" }], continuationNote: "Keep independent result" }).wait;
       const pin = { waitId: next.waitId, generation: next.generation, operationId: "late", terminalRevision: 1, kind: "log" as const };
       const removedLog = join(interrupted.path, "stdout.log");
+      assert.throws(() => priorRaw.prepare(`INSERT INTO evidence_pins (pin_id, wait_id, generation, operation_id, terminal_revision, kind, ref, pinned_at)
+        VALUES ('old-alias-pin', ?, ?, 'late', 1, 'log', ?, ?)`).run(next.waitId, next.generation, aliasedLog, cutoff), /background_retention_writer_v1/);
+      for (const prior of older) {
+        assert.ok(prior.getOperation("interrupted"), "retained operations remain readable by the already-open writer");
+        assert.throws(() => prior.recordEvidencePin({ ...pin, ref: aliasedLog }), /background_retention_writer_v1/);
+        assert.throws(() => prior.registerWait({ owner: { ...owner, branchId: "prior" },
+          dependencies: [{ operationId: "linked-result", link: "explicit" }], continuationNote: "Prior cannot publish a wait" }), /background_retention_writer_v1/);
+        assert.throws(() => prior.recordAssignmentOutcome({ ...assignment, revision: 1, outcome: "failed",
+          reason: "Prior cannot publish assignment evidence", evidence: [{ kind: "log", ref: aliasedLog }], waits: [], processUncertain: false }), /background_retention_writer_v1/);
+      }
       for (const ref of [removedLog, interrupted.path + "/./stdout.log", aliasedLog]) {
         assert.throws(() => reopened.recordEvidencePin({ ...pin, ref }), /background-history-retention/);
       }
+      assert.equal(db.prepare("SELECT count(*) AS count FROM evidence_pins WHERE released_at IS NULL AND ref=?").get(aliasedLog)?.count, 0);
       const independent = reopened.recordEvidencePin({ ...pin, ref: late.path + "/./stdout.log" });
       assert.ok(independent.recorded);
       assert.throws(() => db.prepare("UPDATE evidence_pins SET ref=? WHERE pin_id=?").run(removedLog, independent.pin.pinId), /background-history-retention/);
@@ -188,7 +238,8 @@ test("shared Server previews and applies only verified, unreferenced Background 
     t.diagnostic(JSON.stringify({ preview: { eligible: preview.eligible.length, held: preview.held.length },
       apply: { removed: applied.removed.length, held: applied.held.length }, interruptedFences: 1 }));
   } finally {
-    client?.close(); db.close(); store.close();
+    older.forEach(prior => prior.close());
+    client?.close(); db.close(); priorRaw.close(); store.close();
     try { await daemon?.stop(); }
     finally {
       for (const [key, value] of previous) {

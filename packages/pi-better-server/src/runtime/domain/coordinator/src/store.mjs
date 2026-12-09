@@ -12,6 +12,7 @@ import { setUpgradeFence } from "./upgrade.mjs";
 import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback } from './background-parent-callbacks.mjs';
 import { BackgroundRequests } from "./background-requests.mjs";
 import { previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.mjs";
+import { enableBackgroundRetention } from "./background-retention-transition.mjs";
 import { BACKGROUND_RETENTION_TABLE, installEvidencePathFence } from "./background-retention-evidence.mjs";
 import { StoreError } from "./errors.mjs";
 import { SubagentLaunchJournal } from "./subagent-launch.mjs";
@@ -148,6 +149,7 @@ export function openStore(options) {
     };
     let sharedSubagentJournal;
     const store = {
+        enableBackgroundRetention() { alive(); return enableBackgroundRetention(ctx); },
         previewBackgroundHistory(...args) { alive(); return previewBackgroundHistory(ctx, ...args); },
         reserveBackgroundHistory(...args) { alive(); return reserveBackgroundHistory(ctx, ...args); },
         removeBackgroundHistory(...args) { alive(); return removeBackgroundHistory(ctx, ...args); },

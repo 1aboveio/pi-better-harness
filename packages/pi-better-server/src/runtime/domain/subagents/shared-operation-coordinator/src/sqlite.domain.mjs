@@ -17,6 +17,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { StoreError } from "./errors.domain.mjs";
 const nodeRequire = createRequire(import.meta.url);
+export const RETENTION_WRITER_FUNCTION = "background_retention_writer_v1";
 let databaseSyncCtor;
 export function databaseSync() {
     if (databaseSyncCtor !== undefined)
@@ -53,6 +54,7 @@ export function openDatabase(path, options) {
     const db = new Ctor(path);
     const waitMs = Math.min(60_000, Math.max(0, Math.floor(options.busyTimeoutMs)));
     try {
+        db.function?.(RETENTION_WRITER_FUNCTION, () => 1);
         db.exec(`PRAGMA busy_timeout = ${waitMs}`);
         options.validate?.(db);
         if (path !== ":memory:")

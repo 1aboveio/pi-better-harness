@@ -96,6 +96,10 @@ function errorText(error: unknown) { return error instanceof Error ? error.messa
 export function backgroundRetention(store: Store, directory: string, command: Record<string, unknown>) {
   const cutoff = command.cutoff;
   if (typeof cutoff !== "number" || !Number.isSafeInteger(cutoff) || cutoff < 0 || cutoff > Date.now()) throw new Error("Expected a past cutoff in epoch milliseconds");
+  if (command.action === "opt-in") {
+    if (Object.keys(command).some(key => !["id", "type", "action", "cutoff"].includes(key))) throw new Error("Unsupported history opt-in field");
+    return store.enableBackgroundRetention();
+  }
   type Inspect = Parameters<Store["previewBackgroundHistory"]>[3];
   const inspect = (accept?: (artifacts: ReturnType<typeof inspectArtifacts>) => string[]): Inspect => (op, grant, isPinned) => {
     let artifacts;

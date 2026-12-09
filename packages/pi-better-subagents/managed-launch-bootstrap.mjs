@@ -11,6 +11,8 @@ export function verifyManagedBootstrap(env = process.env) {
     if (proof.shared === 1 && proof.generationLease && !fstatSync(4).isFIFO()) throw new Error("Missing retained runtime generation lease");
     const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
     const db = new DatabaseSync(proof.path);
+    // This connection writes only the launch journal, after checking the exact epoch and lease.
+    db.function?.("background_retention_writer_v1", () => 1);
     db.exec("PRAGMA busy_timeout=5000");
     db.exec("BEGIN IMMEDIATE");
     try {
