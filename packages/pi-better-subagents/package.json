@@ -4,6 +4,9 @@
   "description": "Pi extension for detached, sandboxed subagent runs that keep the foreground session free.",
   "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "bin": {
     "pi-subagents-runtime-status": "./runtime-client/src/runtime/status-cli.mjs",
     "pi-agent-catalog": "./agent-catalog.mjs",

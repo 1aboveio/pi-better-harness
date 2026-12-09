@@ -3,6 +3,9 @@
   "version": "0.1.4",
   "description": "Price-aware virtual model routing for Pi.",
   "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "license": "MIT",
   "keywords": [
     "pi-package",

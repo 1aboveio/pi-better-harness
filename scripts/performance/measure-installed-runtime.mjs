@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { inspectDaemonOwner, ownerIdentityVerified } from "../../packages/pi-better-server/src/daemon-owner.ts";
+import { observedCompletions, selectedRecipientFences } from "./installed-runtime-observations.mjs";
 
 const [input, output, mode, countArg = "1", windowArg = "5000", transportArg] = process.argv.slice(2);
 const count = Number(countArg), windowMs = Number(windowArg);
@@ -148,7 +149,9 @@ async function mixedWorkload(taskCount) {
       timeout_seconds: Math.ceil(windowMs / 1000) + 30, argv: [process.execPath, "-e", worker, gate, marker] });
     const id = result.details?.id;
     assert.ok(id, JSON.stringify(result));
-    const proof = { id, marker, launchMs: ms, owner: owner.child.pid };
+    const operationId = result.details?.operationId;
+    if (callbacks) assert.ok(typeof operationId === "string" && operationId, `Missing durable operation ID for ${id}`);
+    const proof = { id, ...(callbacks && { operationId }), marker, launchMs: ms, owner: owner.child.pid };
     ownedTasks.push(proof);
     report.tasks.push(proof);
     save();
@@ -188,43 +191,42 @@ async function mixedWorkload(taskCount) {
   const peerStarts = hosts.slice(1).map(host => host.agentStarts());
   const released = performance.now();
   writeFileSync(gate, "release", { mode: 0o600 });
-  if (callbacks) {
-    const callbackEvents = () => owner.completionsSince(callbackStart);
-    try {
-      await until("owner completion callbacks", () => ownedTasks.every(({ id }) => callbackEvents().some(({ message }) => message.content.includes(id))), 8000);
-    } finally {
+  const callbackEvents = () => owner.completionsSince(callbackStart);
+  try {
+    if (callbacks) await until("owner completion callbacks", () => observedCompletions(ownedTasks, callbackEvents()), 8000);
+    for (const proof of ownedTasks) {
+      await until(`worker ${proof.id} did not complete`, () => readFileSync(proof.marker, "utf8").includes("finished"));
+      assert.equal(readFileSync(proof.marker, "utf8"), "started\nfinished\n", `Unexpected execution or completion count for ${proof.id}`);
+      proof.terminal = await until(`terminal status for ${proof.id}`, async () => {
+        const { result } = await owner.tool("bg_task_status", { id: proof.id, verbose: true });
+        const text = result.content[0]?.text;
+        return /\bsucceeded\b/.test(text) && text;
+      });
+      if (callbacks) assert.equal(JSON.parse(proof.terminal).operationId, proof.operationId, `Terminal operation for ${proof.id}`);
+      proof.terminalObservedMs = performance.now() - released;
+    }
+    if (callbacks) {
+      assert.ok(observedCompletions(ownedTasks, callbackEvents()), "Owner callbacks missing a durable completion event");
+      for (const [index, host] of hosts.slice(1).entries()) {
+        assert.equal(host.completionsSince(0).length, 0);
+        assert.equal(host.agentStarts(), peerStarts[index]);
+      }
+    }
+    if (lifecycle) {
+      assert.equal(readFileSync(report.tasks.at(-1).marker, "utf8"), "started\n");
+      report.lifecycleCounters = supervisorCounters();
+    }
+    if (ownerObservation) {
+      const terminal = JSON.parse(ownedTasks[0].terminal);
+      assert.equal(terminal.status, "succeeded");
+      assert.equal(terminal.terminalRevision, 1);
+      report.ownerObservation.completedMs = performance.now() - started;
+    }
+  } finally {
+    if (callbacks) {
       report.callbacks = callbackEvents().map(({ at, message }) => ({ latencyMs: at - released, message }));
       save();
     }
-  }
-  for (const proof of ownedTasks) {
-    await until(`worker ${proof.id} did not complete`, () => readFileSync(proof.marker, "utf8").includes("finished"));
-    assert.equal(readFileSync(proof.marker, "utf8"), "started\nfinished\n", `Unexpected execution or completion count for ${proof.id}`);
-    proof.terminal = await until(`terminal status for ${proof.id}`, async () => {
-      const { result } = await owner.tool("bg_task_status", { id: proof.id, verbose: true });
-      const text = result.content[0]?.text;
-      return /\bsucceeded\b/.test(text) && text;
-    });
-    proof.terminalObservedMs = performance.now() - released;
-  }
-  if (callbacks) {
-    const messages = owner.completionsSince(callbackStart);
-    for (const { id } of ownedTasks) assert.equal(messages.filter(({ message }) => message.content.includes(id)).length, 1);
-    for (const [index, host] of hosts.slice(1).entries()) {
-      assert.equal(host.completionsSince(0).length, 0);
-      assert.equal(host.agentStarts(), peerStarts[index]);
-    }
-  }
-  if (lifecycle) {
-    assert.equal(readFileSync(report.tasks.at(-1).marker, "utf8"), "started\n");
-    report.lifecycleCounters = supervisorCounters();
-  }
-  if (ownerObservation) {
-    const terminal = JSON.parse(ownedTasks[0].terminal);
-    assert.equal(terminal.status, "succeeded");
-    assert.equal(terminal.terminalRevision, 1);
-    report.ownerObservation.completedMs = performance.now() - started;
-    save();
   }
 }
 
@@ -313,10 +315,9 @@ function supervisorCounters() {
 
 async function selectedSupervisorWorkload(npm) {
   const selected = sessions.filter(session => session.selected);
-  await until("selected Supervisor recipient initial reads", () => {
-    const counters = supervisorCounters();
-    return selected.every(session => counters.fullReviewList[session.id] > 0) && counters;
-  }, 8000);
+  const recipientRoot = mode === "embedded" ? join(agent, "embedded-shared-background-v1") : agent;
+  report.supervisor.attachments = await until("selected Supervisor recipient writer fences", () =>
+    selectedRecipientFences(join(recipientRoot, "catalog-host-admission"), project, selected), 8000);
   report.supervisor.before = supervisorCounters();
   const turns = hosts.map(host => host.agentStarts());
   await mixedWorkload(3);
