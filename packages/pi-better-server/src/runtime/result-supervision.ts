@@ -203,6 +203,7 @@ export class RuntimeResultSupervision {
         entry.due = now + verificationIntervalMs;
         const operation = this.store.getOperation(grant.operationId);
         if (!operation || operation.terminalRevision > 0) { this.forget(id); continue; }
+        const sharedRecovery = this.shared && grant.epoch !== this.epoch;
         entry.reason = undefined;
         const uncertain = (reason: string) => {
           this.observationReason = reason;
@@ -213,7 +214,9 @@ export class RuntimeResultSupervision {
             owner: operation.owner, lastProgressAt: entry.uncertainSince,
             nextDeadline: entry.uncertainSince + this.verificationMs, recovery: reason,
           };
-          else entry.due = Infinity;
+          // A peer has no task watcher. Keep its fenced retry eligible so late
+          // exact terminal evidence can be imported after the diagnostic expires.
+          else if (!sharedRecovery) entry.due = Infinity;
           if (entry.reason) entry.due = Math.min(entry.due, entry.uncertainSince + this.verificationMs);
         };
         try {
@@ -231,7 +234,7 @@ export class RuntimeResultSupervision {
           uncertain("coordination-compatibility: runner directory is outside shared Background");
           continue;
         }
-        if (this.shared && grant.epoch !== this.epoch) {
+        if (sharedRecovery) {
           const owner = this.sharedJournal.executionOwner(operation.operationId);
           // The admitting host remains the execution owner. A peer only needs
           // publication authority once the exact runner has finished.
@@ -251,7 +254,7 @@ export class RuntimeResultSupervision {
           continue;
         }
         if (inspection.terminal) {
-          const recovery = this.shared && grant.epoch !== this.epoch
+          const recovery = sharedRecovery
             ? { ...grant, hostId: this.hostId, epoch: this.epoch, expectedEpoch: grant.epoch } : undefined;
           const deliveryWatch = grant.capability.captured.deliveryWatch;
           if (deliveryWatch) {

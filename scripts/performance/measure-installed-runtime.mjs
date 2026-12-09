@@ -12,6 +12,7 @@ import { inspectDaemonOwner, ownerIdentityVerified } from "../../packages/pi-bet
 const [input, output, mode, countArg = "1", windowArg = "5000", transportArg] = process.argv.slice(2);
 const count = Number(countArg), windowMs = Number(windowArg);
 const scenario = process.env.PI_BASELINE_SCENARIO ?? "idle";
+const ownerObservationMode = process.env.PI_BASELINE_OWNER_OBSERVATION ?? "candidate";
 const nodeArchive = process.env.PI_BASELINE_DAEMON_NODE_ARCHIVE;
 const daemonManifest = process.env.PI_BASELINE_DAEMON_RUNTIME_MANIFEST;
 const reopenFrom = process.env.PI_BASELINE_REOPEN_REPORT;
@@ -26,6 +27,8 @@ assert.ok(["idle", "mixed", "historical", "supervisor", "lifecycle", "owner-obse
   "PI_BASELINE_SCENARIO must be idle, mixed, historical, supervisor, lifecycle, or owner-observation");
 assert.ok(scenario !== "owner-observation" || mode === "embedded" && [2, 17].includes(count),
   "Owner observation requires an Embedded owner and 1 or 16 unrelated Pi sessions");
+assert.ok(!process.env.PI_BASELINE_OWNER_OBSERVATION || scenario === "owner-observation" && ["baseline", "candidate"].includes(ownerObservationMode),
+  "PI_BASELINE_OWNER_OBSERVATION must be baseline or candidate and requires the owner-observation scenario");
 assert.ok(scenario !== "historical" || count === 17 && mode !== "direct", "The shared historical fixture requires 17 Embedded or Daemon foregrounds");
 assert.ok(scenario !== "supervisor" || (supervisorPeerCount || count >= 4) && mode !== "direct", "Supervisor requires Embedded or Daemon foregrounds");
 assert.ok(!supervisorPeerCount || scenario === "supervisor" && ["1", "16"].includes(supervisorPeerCount) && count === Number(supervisorPeerCount) + 2,
@@ -134,7 +137,11 @@ async function mixedWorkload(taskCount) {
   report.tasks = [];
   const owner = hosts[0];
   const callbackStart = owner.eventCount();
-  if (ownerObservation) report.ownerObservation = { unrelated: count - 1, before: ownerProbesByPid() };
+  const started = performance.now();
+  if (ownerObservation) {
+    report.ownerObservation = { unrelated: count - 1, validation: ownerObservationMode };
+    report.ownerObservation.before = ownerProbesByPid();
+  }
   for (let index = 0; index < taskCount + Number(lifecycle); index++) {
     const marker = join(root, `worker-${index}.txt`);
     const { result, ms } = await owner.tool("bg_task_spawn", { name: `fixture-${index}`, shell: false, callback: callbacks && index < taskCount,
@@ -152,7 +159,10 @@ async function mixedWorkload(taskCount) {
   save();
   await delay(windowMs);
   report.windows.active.end = capture();
-  if (ownerObservation) report.ownerObservation.beforeRelease = ownerProbesByPid();
+  if (ownerObservation) {
+    report.ownerObservation.beforeRelease = ownerProbesByPid();
+    report.ownerObservation.beforeReleaseMs = performance.now() - started;
+  }
   if (lifecycle) {
     const proof = ownedTasks.pop();
     const started = performance.now();
@@ -213,16 +223,47 @@ async function mixedWorkload(taskCount) {
     const terminal = JSON.parse(ownedTasks[0].terminal);
     assert.equal(terminal.status, "succeeded");
     assert.equal(terminal.terminalRevision, 1);
+    report.ownerObservation.completedMs = performance.now() - started;
     save();
   }
 }
 
-function ownerProbesByPid() {
+function ownerProbesByPid(final = false) {
   return Object.fromEntries(hosts.map(({ child: { pid } }) => {
     const path = join(samples, `${pid}-0.jsonl`);
     const row = readFileSync(path, "utf8").trimEnd().split("\n").at(-1);
-    return [pid, JSON.parse(row).detail.executionOwnerProbes];
+    const sample = JSON.parse(row);
+    const probes = sample.detail?.executionOwnerProbes;
+    assert.ok(sample.pid === pid && sample.threadId === 0 && Number.isSafeInteger(probes) && probes >= 0,
+      `Missing or invalid native owner probe telemetry in ${path}`);
+    if (final) assert.equal(sample.final, true, `Missing exit sample in ${path}`);
+    return [pid, probes];
   }));
+}
+
+function verifyOwnerObservation(observation) {
+  observation.final = ownerProbesByPid(true);
+  let beforeRelease = 0, total = 0;
+  for (const { child: { pid } } of hosts) {
+    const first = observation.before[pid], released = observation.beforeRelease[pid], last = observation.final[pid];
+    assert.ok(first <= released && released <= last, `Native owner probe counter regressed for PID ${pid}`);
+    beforeRelease += released - first;
+    total += last - first;
+  }
+  observation.preReleaseReads = beforeRelease;
+  observation.total = total;
+  assert.ok(beforeRelease > 0, "No native owner probes sampled while the task was active");
+  if (ownerObservationMode === "baseline") return;
+
+  const ownerPid = hosts[0].child.pid;
+  assert.equal(observation.final[ownerPid] - observation.before[ownerPid], 0, "The admitting host probed its own execution owner");
+  // The task fence admits one verifier per second across all peers. Allow a
+  // sample at the boundary and measure through durable completion, not shutdown.
+  const preReleaseLimit = Math.ceil(observation.beforeReleaseMs / 1000) + 1;
+  const totalLimit = Math.ceil(observation.completedMs / 1000) + 1;
+  observation.limits = { preRelease: preReleaseLimit, total: totalLimit };
+  assert.ok(beforeRelease <= preReleaseLimit && total <= totalLimit,
+    `Native owner verification fanned out across ${observation.unrelated} peers: pre-release ${beforeRelease}/${preReleaseLimit}, total ${total}/${totalLimit}`);
 }
 
 async function supervisorSettings() {
@@ -703,12 +744,14 @@ try {
       rmSync(transport, { recursive: true });
     } catch (error) { report.cleanupFailures.push(String(error.stack ?? error)); }
   }
-  if (report.ownerObservation) {
-    try {
-      const observation = report.ownerObservation;
-      observation.final = ownerProbesByPid();
-      observation.total = Object.entries(observation.final).reduce((sum, [pid, probes]) => sum + probes - observation.before[pid], 0);
-    } catch (error) { report.cleanupFailures.push(String(error)); }
+  if (report.ownerObservation?.completedMs !== undefined) {
+    try { verifyOwnerObservation(report.ownerObservation); }
+    catch (error) {
+      const failure = { stage: "owner-observation-telemetry", error: String(error.stack ?? error), evidence: samples };
+      if (report.firstFailure) report.followupFailure = failure;
+      else report.firstFailure = failure;
+      report.verified = false;
+    }
   }
   stage = "finished";
   save();

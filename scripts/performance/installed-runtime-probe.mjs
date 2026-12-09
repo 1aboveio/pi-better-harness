@@ -90,12 +90,13 @@ syncBuiltinESMExports();
 const lag = monitorEventLoopDelay({ resolution: 10 });
 lag.enable();
 const path = join(process.env.PI_BASELINE_SAMPLES, `${process.pid}-${threadId}.jsonl`);
-const sample = () => {
+const sample = (final = false) => {
   appendFileSync(path, JSON.stringify({ at: Date.now(), pid: process.pid, ppid: process.ppid, threadId,
+    ...(final && { final }),
     ...(isMainThread && { argv: process.argv.slice(0, 2), node: process.version, cpu: process.cpuUsage(), rss: process.memoryUsage.rss() }),
     sqlite: counters, ...(detail && { detail }), lagP99Ms: lag.count ? lag.percentile(99) / 1e6 : null }) + "\n");
   lag.reset();
 };
 sample();
 setInterval(sample, 250).unref();
-process.on("exit", sample);
+process.on("exit", () => sample(true));

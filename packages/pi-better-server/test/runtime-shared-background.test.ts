@@ -100,6 +100,86 @@ test("shared result recovery respects a live owner and the task fence, then reco
 });
 
 const faults = [undefined, "before-admission", "accepted", "during-execution", "before-result-commit", "after-stop-file"] as const;
+
+test("a surviving peer delivers a late result after a tokenless runner exceeds the verification window", {
+  skip: !["darwin", "linux"].includes(process.platform), timeout: 15000,
+}, async t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "pi-uncertain-result-")));
+  const durableOverride = process.env.PI_SUBAGENT_DURABLE_DIR;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  t.after(() => {
+    if (durableOverride !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = durableOverride;
+    rmSync(agent, { recursive: true, force: true });
+  });
+  const admitting = openSharedBackground(agent, randomUUID());
+  admitting.activate();
+  const store = openStore({ path: admitting.database, sharedBackground: true });
+  const supervisor = createLocalSupervisor({ directory: admitting.supervisorDirectory });
+  let observer: RuntimeResultSupervision | undefined, taskId: string | undefined;
+  const release = join(agent, "release");
+  const waitForRecord = async (path: string) => {
+    const deadline = performance.now() + 5000;
+    while (!existsSync(path) && performance.now() < deadline) await delay(20);
+    assert.ok(existsSync(path), `Expected runner record ${path}`);
+  };
+  try {
+    const operationId = "uncertain-operation", token = "uncertain-launch";
+    const { taskId: launched } = await supervisor.start({ token, operationId, cwd: agent, timeoutSeconds: 10,
+      argv: [process.execPath, "-e", "const fs = require('node:fs'); const timer = setInterval(() => { if (fs.existsSync(process.argv[1])) clearInterval(timer); }, 20)", release] });
+    taskId = launched;
+    const paths = supervisorPaths(admitting.supervisorDirectory, taskId);
+    await waitForRecord(paths.command);
+    const claim = JSON.parse(readFileSync(paths.claim, "utf8"));
+    delete claim.pidStartTime;
+    writeFileSync(paths.claim, JSON.stringify(claim));
+
+    const owner = { kind: "parent-session", workspace: agent, sessionId: "original-session" } as const;
+    const absentWriter = { ...admitting.owner, start: "replaced-process-start" };
+    assert.ok(executionOwnerAbsent(absentWriter));
+    const journal = store.backgroundRequests();
+    journal.accept(owner.sessionId, "request", "digest", absentWriter, { capacity: 4 });
+    journal.dispatch(owner.sessionId, "request", absentWriter);
+    journal.operation(owner.sessionId, "request", { operationId, taskId, token }, absentWriter);
+    store.registerOperation({ operationId, taskId, launchToken: token, owner, observer: { kind: "local-supervisor", version: "1" },
+      supervision: { hostId: "admitting-host" } });
+    store.handoffResultSupervision({ operationId, expectedHostId: "admitting-host", hostId: `server:${absentWriter.instance}`,
+      epoch: absentWriter.instance, directory: admitting.supervisorDirectory,
+      capability: { adapter: "background-results-v1", captured: {}, current: {} } });
+    journal.finish(owner.sessionId, "request", { taskId }, absentWriter);
+    store.setParentCallbackPending(taskId, true);
+
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const epoch = randomUUID();
+    observer = new RuntimeResultSupervision(admitting.root, epoch, undefined, openSharedBackground(agent, epoch));
+    assert.match(String(observer.reason), /start identity/);
+    t.mock.timers.tick(31_000);
+    observer.reconcile();
+    assert.equal(store.getOperation(operationId)?.terminalRevision, 0);
+    assert.equal(supervisor.snapshot(taskId)?.status, "running");
+    assert.equal(store.claimSharedParentCallbacks(owner, [], epoch).length, 0);
+
+    writeFileSync(release, "");
+    await waitForRecord(paths.result);
+    assert.equal(supervisor.snapshot(taskId)?.status, "succeeded");
+    t.mock.timers.tick(1000);
+    observer.reconcile();
+    assert.equal(store.getOperation(operationId)?.terminalRevision, 1);
+    assert.equal(store.getOperation(operationId)?.terminalOutcome, "succeeded");
+    assert.equal(store.claimSharedParentCallbacks({ ...owner, sessionId: "unrelated" }, [], epoch).length, 0);
+    const callbacks = store.claimSharedParentCallbacks(owner, [], epoch);
+    assert.deepEqual(callbacks.map(record => [record.operationId, record.terminalRevision]), [[operationId, 1]]);
+    assert.equal(store.receiptSharedParentCallback(owner, operationId, epoch), true);
+    observer.reconcile();
+    assert.equal(store.claimSharedParentCallbacks(owner, [], epoch).length, 0);
+  } finally {
+    await observer?.close();
+    t.mock.timers.reset();
+    writeFileSync(release, "");
+    try { if (taskId) await supervisor.stop(taskId); }
+    finally { store.close(); }
+  }
+});
+
 for (const fault of faults) test(fault ? `shared Background survives Pi exit at ${fault}` : "two Pi processes share one Background launch and verifiable terminal result", {
   skip: !["darwin", "linux"].includes(process.platform), timeout: 35000,
 }, async t => {
