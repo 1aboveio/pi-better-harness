@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { setTimeout as sleep } from "node:timers/promises";
 
 export const tool = "pi-harness-winvm";
 export const sessionTag = "winvm-session";
@@ -24,14 +23,25 @@ export function ttlMinutes(value = "2h") {
   return minutes;
 }
 
+// Raised only by the explicitly bounded CVM read calls.
+export class CvmReadTimeout extends Error {}
+
 export async function poll(label, timeoutMs, probe) {
   const end = Date.now() + timeoutMs;
-  do {
-    const result = await probe();
-    if (result) return result;
-    await sleep(Math.min(3000, Math.max(0, end - Date.now())));
-  } while (Date.now() < end);
-  throw new Error(`Timed out waiting for ${label}.`);
+  const remaining = () => Math.max(0, end - Date.now());
+  let lastTimeout;
+  while (remaining() > 0) {
+    try {
+      const result = await probe(remaining);
+      if (result && remaining() > 0) return result;
+    } catch (error) {
+      if (!(error instanceof CvmReadTimeout)) throw error;
+      lastTimeout = error;
+    }
+    const delay = Math.min(3000, remaining());
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+  }
+  throw new Error(`Timed out waiting for ${label}.${lastTimeout ? ` ${lastTimeout.message}` : ""}`, { cause: lastTimeout });
 }
 
 export function instanceRequest(c, subnet, session) {
@@ -78,7 +88,7 @@ export async function down(cloud, s, save, wait = poll) {
     s.disk = vm.SystemDisk?.DiskId || s.disk;
     save(s);
     if (vm.InstanceState !== "TERMINATING") await cloud.terminate(s.instance);
-    await wait("CVM termination", 180_000, async () => !(await cloud.find(s)));
+    await wait("CVM termination", 180_000, async remaining => !(await cloud.find(s, remaining)));
   } else if (!s.observed && Date.now() < Date.parse(s.expires) + 300_000) {
     throw new Error("Create outcome is unknown. Keep the journal and retry down after CVM lists the instance or after expiry plus five minutes.");
   }
@@ -110,19 +120,19 @@ export async function up(cloud, c, existing, { minutes, budget }, save, report, 
   try {
     s.instance = await cloud.create(request);
     save(s);
-    const vm = await wait("owned CVM visibility", 60_000, () => cloud.find(s));
+    const vm = await wait("owned CVM visibility", 60_000, remaining => cloud.find(s, remaining));
     assertOwned(vm, s);
     s.observed = true;
     s.disk = vm.SystemDisk?.DiskId;
     save(s);
-    await wait("cloud termination timer", 45_000, () => cloud.timer(s));
+    await wait("cloud termination timer", 45_000, remaining => cloud.timer(s, remaining));
     await wait("Windows TAT agent", 480_000, () => cloud.online(s));
     if (c.egress === "instance") {
-      s.address = await wait("instance-bound public address", 60_000, async () => {
-        const current = await cloud.find(s);
+      s.address = await wait("instance-bound public address", 60_000, async remaining => {
+        const current = await cloud.find(s, remaining);
         if (!current) return false;
         assertOwned(current, s);
-        return cloud.ordinaryAddress(current);
+        return cloud.ordinaryAddress(current, remaining);
       });
       save(s);
     }
