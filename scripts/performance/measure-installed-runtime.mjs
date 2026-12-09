@@ -1283,6 +1283,7 @@ try {
       report.verified = false;
     }
   }
+  report.verified = !report.firstFailure && report.cleanupFailures.length === 0;
   stage = "finished";
   save();
 }
