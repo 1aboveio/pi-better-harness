@@ -19,6 +19,9 @@ const require = createRequire(import.meta.url);
 if (isMainThread && process.env.PI_BASELINE_FIRST_TOOL_TRACE === "1") {
   const output = join(process.env.PI_BASELINE_SAMPLES, `${process.pid}-first-tool.jsonl`);
   const record = (stage, fields) => appendFileSync(output, JSON.stringify({ stage, at: performance.timeOrigin + performance.now(), ...fields }) + "\n");
+  const profiler = process.env.PI_BASELINE_FIRST_TOOL_PROFILE === "1" ? new (require("node:inspector").Session)() : undefined;
+  let profiling = false, profiled = false;
+  if (profiler) { profiler.connect(); profiler.post("Profiler.enable"); }
   const wait = Atomics.wait;
   Atomics.wait = function (...args) {
     const start = performance.now();
@@ -39,6 +42,13 @@ if (isMainThread && process.env.PI_BASELINE_FIRST_TOOL_TRACE === "1") {
       this.on("message", message => {
         if (["read-started", "reply"].includes(message.type) && message.id <= 16) {
           record(message.type, { thread, queryId: message.id, ...(message.type === "read-started" && { workerAt: message.at }) });
+          if (profiling && message.type === "reply") {
+            profiling = false;
+            profiler.post("Profiler.stop", (error, result) => {
+              if (!error) appendFileSync(join(process.env.PI_BASELINE_SAMPLES, `${process.pid}-first-tool.cpuprofile`), JSON.stringify(result.profile));
+              profiler.disconnect();
+            });
+          }
         }
       });
       const send = this.postMessage;
@@ -53,7 +63,13 @@ if (isMainThread && process.env.PI_BASELINE_FIRST_TOOL_TRACE === "1") {
   stream.Duplex.prototype.write = function (chunk, ...args) {
     if (typeof chunk === "string" && chunk.startsWith('{"id":') && chunk.includes('"type":"runtime_')) {
       const type = chunk.match(/"type":"(runtime_[a-z_]+)"/)?.[1];
-      if (["runtime_background_tool", "runtime_get_snapshot", "runtime_subscribe"].includes(type)) record("local-request", { command: type });
+      if (["runtime_background_tool", "runtime_get_snapshot", "runtime_subscribe"].includes(type)) {
+        record("local-request", { command: type });
+        if (profiler && !profiled && type === "runtime_background_tool") {
+          profiling = profiled = true;
+          profiler.post("Profiler.start", error => { if (error) profiling = false; });
+        }
+      }
     }
     return write.call(this, chunk, ...args);
   };

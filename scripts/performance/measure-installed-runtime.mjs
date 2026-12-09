@@ -58,6 +58,7 @@ const env = { PATH: `${join(prepared, "pi", "node_modules", ".bin")}${delimiter}
   PI_SERVER_DIR: transport, PI_SERVER_AGENT: "pi", PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
   ...(["supervisor", "lifecycle"].includes(scenario) && { PI_BASELINE_DETAIL: "1" }),
   ...(traceFirstTool && { PI_BASELINE_FIRST_TOOL_TRACE: "1" }),
+  ...(traceFirstTool && process.env.PI_BASELINE_FIRST_TOOL_PROFILE === "1" && { PI_BASELINE_FIRST_TOOL_PROFILE: "1" }),
   npm_config_cache: process.env.npm_config_cache, npm_config_registry: "https://registry.npmjs.org", npm_config_ignore_scripts: "true" };
 const hosts = [];
 const gate = join(root, "finish-background-fixture");

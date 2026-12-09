@@ -14,6 +14,15 @@ interface DarwinRunStream {
   stop: () => Promise<void>;
 }
 const runStreams = new Map<string, DarwinRunStream>();
+const require = createRequire(import.meta.url);
+
+/** Load the native binding without starting a stream. */
+export function prepareDarwinSourceWatch() {
+  if (process.platform === "darwin" && isMainThread) {
+    try { require("fsevents"); }
+    catch { /* The requested watch reports the existing backend error. */ }
+  }
+}
 
 // FSEvents is recursive. Share a stream across sibling run directories while
 // keeping individual subscriptions, event routing and generation cleanup.
@@ -23,7 +32,7 @@ function watchDarwinRun(parent: string, root: string, changed: ChangeListener): 
   let stream = runStreams.get(key);
   if (!stream) {
     const listeners = new Map<string, Set<ChangeListener>>();
-    const native = createRequire(import.meta.url)("fsevents");
+    const native = require("fsevents");
     const stop = native.watch(parent, (entry: string, flags: number) => {
       if ((flags & 7) || entry === parent) {
         for (const group of listeners.values()) for (const notify of group) notify();
@@ -60,7 +69,7 @@ export const nativeWatch: WatchBackend = (path, changed, failed, shareParent) =>
   // Loaded only by the owner, never by an executor worker.
   if (!isMainThread) throw new Error("Darwin native source watches require the host transport");
   if (shareParent && dirname(root) === realpathSync(dirname(path))) return watchDarwinRun(dirname(root), root, changed);
-  const native = createRequire(import.meta.url)("fsevents");
+  const native = require("fsevents");
   return native.watch(root, (entry: string, flags: number) => {
     const name = relative(root, entry);
     if (name === ".." || name.includes(sep)) return;

@@ -23,6 +23,7 @@ import { prepareSharedSubagentLaunch } from "./subagent-launch.ts";
 import { resolveSharedSdkMain } from "./domain/subagents/shared-sdk-main.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { sharedBackgroundRead } from "./shared-background-read.ts";
+import { prepareDarwinSourceWatch } from "./source-watch.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -81,6 +82,7 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
     }
     try { shared.activate(); }
     catch (error) { lease.release(); throw error; }
+    prepareDarwinSourceWatch();
     return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease,
       sharedSubagentSdkMain, options.ordinarySubagents, sharedSubagentRefusal);
   }
