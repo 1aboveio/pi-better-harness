@@ -247,6 +247,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       id => reviews.getById(id), id => !upgradeFenced && !registry.ownership.blockedReason(id));
     const reviewControl = supervisorReviewControl(reviews, {
       current: currentReview, event: options.supervisorReviewSources?.event ?? (sessionId => deliveryDriftEvent(resultRoot, sessionId)),
+      queueObserved: (owner, deliveryId) => recipients.queueObserved(owner, deliveryId),
     }, record => recipients.notify(record));
     const setUpgradeFence = (epoch: string | null) => {
       const lease = acquireMutationStore(realpathSync(getAgentDir()));

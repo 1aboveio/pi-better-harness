@@ -24,10 +24,13 @@ type DeliveryRecipient = {
   currentContext(): RecipientContext | undefined;
   /** The existing delivery and Goal rules permit an idle, no-turn append at this boundary. */
   allowsNoTurnAppend(ctx: RecipientContext): boolean;
+  /** True only inside a confined boundary of the eligible foreground run. */
+  allowsSteer?(ctx: RecipientContext): boolean;
   /** Atomically and durably move this exact delivery from never-attempted pending to in-flight. */
   claimPending(delivery: ApprovedSupervisorDelivery): Promise<boolean>;
   /** Invoke append synchronously only while the claiming attachment is still the writer. */
   appendAsCurrentWriter(append: () => void): boolean;
+  steeringInvoked?(): void;
   /** Attest that the same writer returned before invoking sendMessage. */
   releaseUnsentClaim?(delivery: ApprovedSupervisorDelivery): Promise<void>;
 };
@@ -92,7 +95,7 @@ export async function reconcileSupervisorDelivery(
   delivery: ApprovedSupervisorDelivery,
   state: SupervisorDeliveryState,
 ): Promise<SupervisorDeliveryResult> {
-  const observe = (maySend: boolean): SupervisorDeliveryResult | { status: "ready"; ctx: RecipientContext } => {
+  const observe = (maySend: boolean): SupervisorDeliveryResult | { status: "ready"; ctx: RecipientContext; steer: boolean } => {
     const ctx = recipient.currentContext();
     if (!ctx || workspace(ctx.cwd) !== delivery.owner.workspace || ctx.sessionManager.getSessionId() !== delivery.owner.sessionId)
       return { status: "pending", reason: "recipient-unavailable" };
@@ -101,9 +104,10 @@ export async function reconcileSupervisorDelivery(
     if (!transcript) return { status: "pending", reason: "transcript-unavailable" };
     if (!inScope(ctx.sessionManager.getLeafId(), transcript.index, delivery))
       return { status: "pending", reason: "scope-changed" };
-    if (!maySend || !ctx.isIdle() || !recipient.allowsNoTurnAppend(ctx))
+    const steer = !ctx.isIdle();
+    if (!maySend || !(steer ? recipient.allowsSteer?.(ctx) : recipient.allowsNoTurnAppend(ctx)))
       return { status: "pending", reason: "boundary-unavailable" };
-    return { status: "ready", ctx };
+    return { status: "ready", ctx, steer };
   };
 
   const initial = observe(state === "pending");
@@ -119,24 +123,28 @@ export async function reconcileSupervisorDelivery(
   }
 
   const current = observe(true);
-  if (current.status !== "ready") {
-    if (current.status === "pending" && current.reason !== "recipient-unavailable"
+  if (current.status !== "ready" || current.steer !== initial.steer) {
+    if ((current.status === "ready" || current.status === "pending" && current.reason !== "recipient-unavailable")
       && recipient.currentContext() === initial.ctx && initial.ctx.sessionManager === manager) {
       await recipient.releaseUnsentClaim?.(delivery);
     }
-    return current;
+    return current.status === "ready" ? { status: "pending", reason: "boundary-unavailable" } : current;
   }
   if (current.ctx !== initial.ctx || current.ctx.sessionManager !== manager)
     return { status: "pending", reason: "recipient-unavailable" };
   let error: unknown;
   try {
-    if (!recipient.appendAsCurrentWriter(() => pi.sendMessage({
-      customType: SUPERVISOR_DELIVERY, content: delivery.approvedText, display: true,
-      details: { deliveryId: delivery.deliveryId, ...(delivery.eventId && { eventId: delivery.eventId }) },
-    }, { triggerTurn: false }))) return { status: "pending", reason: "recipient-unavailable" };
+    if (!recipient.appendAsCurrentWriter(() => {
+      if (current.steer) recipient.steeringInvoked?.();
+      pi.sendMessage({
+        customType: SUPERVISOR_DELIVERY, content: delivery.approvedText, display: true,
+        details: { deliveryId: delivery.deliveryId, ...(delivery.eventId && { eventId: delivery.eventId }) },
+      }, current.steer ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
+    })) return { status: "pending", reason: "recipient-unavailable" };
   } catch (cause) {
     error = cause;
   }
+  if (current.steer && error === undefined) return { status: "in-flight" };
   // A successful call can still lack a persisted entry. Evidence comes from the actual custom message.
   const proof = inspectTranscript(current.ctx, delivery)?.proof;
   return proof ?? { status: "indeterminate", reason: "no-receipt", ...(error === undefined ? {} : { error }) };

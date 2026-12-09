@@ -9,14 +9,15 @@ import type { SupervisorEvent } from "../../../operation-coordinator/src/supervi
 import { prepareCatalogHostGrant } from "pi-better-subagents/catalog-host-admission.ts";
 import { reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
 import { readGoalPreferences } from "pi-better-goal/src/preferences.ts";
+import { createCallbackRunBoundary } from "pi-better-background-tasks/src/shared-callback-batcher.ts";
 import { restoreOutcome } from "../task-context/outcome-state.ts";
 import { scenarioRevision } from "../settings/supervisor.ts";
 import { handoffScenario, isEventScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
-import { reconcileSupervisorDelivery } from "./delivery.ts";
+import { reconcileSupervisorDelivery, SUPERVISOR_DELIVERY } from "./delivery.ts";
 import { scopeEvidence } from "./evidence.ts";
 import { verifyRuntimeOwner, type EmbeddedHost, type RuntimeOwner } from "../shared-runtime-profile.ts";
 
-type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery };
+type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery; eventId?: string };
 type RecipientClient = Pick<DaemonClient, "call" | "close">;
 type Attachment = { client: RecipientClient; agentDir: string; writerId: string };
 const scenario = "delivery-drift";
@@ -43,6 +44,10 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   const waiting = new Set<(value?: Attachment) => void>();
   let eventWake = false;
   let readingEvents = false;
+  const run = createCallbackRunBoundary();
+  let live: Dispatch | undefined;
+  let receiptReady = false;
+  let treeChanging = false;
   const available = () => {
     const sessionId = ctx?.sessionManager.getSessionId();
     if (embedded) return !!sessionId && !!events && !!scenarioRevision("stall-diagnosis", sessionId);
@@ -100,17 +105,17 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       scheduled = false;
       const active = ctx;
       if (!active) return;
-      if (!available()) { opening?.abort(); connection?.client.close(); return; }
-      if (!connection && (active.isIdle() || events && scenarioRevision("stall-diagnosis", active.sessionManager.getSessionId()))) void attach(active);
-      else if (connection && active.isIdle()) {
-        if (eventWake && !readingEvents) void readRequests(active, connection);
-        if (full || wakes.size) void drain(active, connection);
+      if (!available() && !live) { opening?.abort(); connection?.client.close(); return; }
+      if (!connection) void attach(active);
+      else {
+        if (active.isIdle() && eventWake && !readingEvents) void readRequests(active, connection);
+        if (receiptReady || active.isIdle() && (full || wakes.size)) void drain(active, connection);
       }
     });
   }
 
   function reconnect(active: ExtensionContext) {
-    if (ctx !== active || retry || reconnects >= 7 || !available()) return;
+    if (ctx !== active || retry || reconnects >= 7 || !(available() || live)) return;
     const delay = 250 * 2 ** reconnects++;
     retry = setTimeout(() => { retry = undefined; schedule(); }, delay);
     retry.unref();
@@ -130,7 +135,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     let grant: ReturnType<typeof prepareCatalogHostGrant> | undefined;
     let serverDir: string | undefined;
     const observeRestart = () => {
-      if (serverDir && ctx === active && available()) {
+      if (serverDir && ctx === active && (available() || live)) {
         stopRuntimeWatch ??= observeNames(serverDir, ["pi-server.sock", "daemon-owner"], runtimeChanged);
       }
     };
@@ -249,18 +254,21 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     }
   }
 
-  async function drain(active: ExtensionContext, attachment: Attachment) {
+  async function drain(active: ExtensionContext, attachment: Attachment, signal?: AbortSignal) {
     const { client, agentDir, writerId } = attachment;
     draining = true;
     const current = () => ctx === active && connection === attachment ? active : undefined;
     const idle = () => current() && active.isIdle();
+    const steering = () => current() && signal && !signal.aborted && !active.isIdle() && run.canSteer() && !treeChanging && !live;
+    const eligibleBoundary = signal ? steering : idle;
     const request = async (action: string, fields: Record<string, unknown>) => {
       const timeout = setTimeout(() => client.close(), action === "check" || action === "claim" ? 16_000 : 5000);
       timeout.unref();
       try { return (await client.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action, ...fields })).data; }
       finally { clearTimeout(timeout); }
     };
-    const process = async ({ scenario, delivery, eventId }: Dispatch & { eventId?: string }) => {
+    const process = async (item: Dispatch, receiptOnly = false) => {
+      const { scenario, delivery, eventId } = item;
       const { id: reviewId, deliveryId, owner, outcomeRevision, approvedText, attempts } = delivery;
       const branch = owner.branchId;
       if (!branch || !current()) return;
@@ -268,13 +276,15 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       const generation = boundaryGeneration;
       const binding = { reviewId, deliveryId };
       const eventFresh = () => !isEventScenario(scenario) || !!eventId && events?.verify(active, eventId, branch) === true;
+      const eligible = () => !treeChanging && generation === boundaryGeneration && !!revision && scenarioRevision(scenario, owner.sessionId) === revision &&
+        eventFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId);
       let claimId: string | undefined;
       const result = await reconcileSupervisorDelivery(pi, {
         currentContext: current,
-        allowsNoTurnAppend: () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario, owner.sessionId) === revision &&
-          eventFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId),
+        allowsNoTurnAppend: () => !signal && eligible(),
+        allowsSteer: () => !!steering() && eligible(),
         async claimPending() {
-          if (!idle()) return false;
+          if (!eligibleBoundary()) return false;
           const reply = await request("claim", binding);
           if (reply.status !== "claimed") return false;
           if (typeof reply.claimId !== "string") throw new Error("Missing Supervisor recipient claim ID");
@@ -287,6 +297,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
             return true;
           }) === true;
         },
+        steeringInvoked() { live = item; },
         async releaseUnsentClaim() {
           if (!claimId || !current()) return;
           const { status } = await request("release-unsent", { ...binding, claimId });
@@ -296,10 +307,16 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         },
       }, { deliveryId, owner: { workspace: owner.workspace, sessionId: owner.sessionId, branchId: branch }, outcomeId: outcomeRevision, approvedText,
         eventId: scenario === handoffScenario ? eventId : undefined },
-      attempts ? "indeterminate" : "pending");
-      if (result.status === "receipt" && current() && (claimId || attempts > 0)) {
-        await request("receipt", { ...binding, entryId: result.entryId, deliveredAt: result.deliveredAt });
+      receiptOnly ? "in-flight" : attempts ? "indeterminate" : "pending");
+      if (!receiptOnly && result.status === "in-flight" && claimId && current()) {
+        // The claim survives older Daemons and an interrupted observation report.
+        void request("queued", binding).catch(() => {});
       }
+      if (result.status === "receipt" && current() && (receiptOnly || claimId || attempts > 0)) {
+        await request("receipt", { ...binding, entryId: result.entryId, deliveredAt: result.deliveredAt });
+        if (live?.delivery.deliveryId === deliveryId) live = undefined;
+      }
+      if (receiptOnly) return;
       if (result.status === "pending" && current()) {
         const status = !claimId && (result.reason === "scope-changed" || !eventFresh() || !revision && isEventScenario(scenario))
           ? (await request("check", binding)).status : undefined;
@@ -307,15 +324,19 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       }
     };
     try {
-      if (full) {
+      if (receiptReady && live) {
+        receiptReady = false;
+        await process(live, true);
+      }
+      if (full && eligibleBoundary()) {
         full = false;
         deferred = false;
         wakes.clear();
         let after = 0;
-        while (idle()) {
+        while (eligibleBoundary()) {
           const { reviews } = await request("list", { after }) as { reviews: Dispatch[] };
           for (const item of reviews) {
-            if (!idle()) { deferred = true; break; }
+            if (!eligibleBoundary()) { deferred = true; break; }
             await process(item);
           }
           if (reviews.length < SUPERVISOR_RECIPIENT_PAGE_SIZE) break;
@@ -323,14 +344,14 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
         }
       }
       for (const reviewId of [...wakes]) {
-        if (!idle()) break;
+        if (!eligibleBoundary()) break;
         wakes.delete(reviewId);
         const { reviews } = await request("list", { reviewId }) as { reviews: Dispatch[] };
         for (const item of reviews) await process(item);
       }
       reconnects = 0;
     } catch { client.close(); }
-    finally { draining = false; if (full || wakes.size || eventWake) schedule(); }
+    finally { draining = false; if (receiptReady || full || wakes.size || eventWake) schedule(); }
   }
 
   function defer(generation: number) {
@@ -365,11 +386,44 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     boundary();
   };
   pi.on("session_start", (_event, active) => start(active));
-  pi.on("agent_settled", boundary);
-  pi.on("session_tree", boundary);
+  pi.on("agent_start", () => run.setForegroundRunning(true));
+  pi.on("agent_end", () => run.setForegroundRunning(false));
+  pi.on("tool_execution_start", event => run.toolStarted(event.toolCallId));
+  pi.on("tool_execution_end", event => { run.toolEnded(event.toolCallId); });
+  // Pi polls native steering after turn_end. Waiting here covers the whole tool
+  // batch, including tools that run sequentially with no overlapping lifetimes.
+  pi.on("turn_end", (event, active) => {
+    if (!embedded && !draining && ctx && connection && (full || wakes.size) && !live && run.canSteer() && available() &&
+        event.message.role === "assistant" && event.message.stopReason !== "aborted" && event.message.stopReason !== "error" && active.signal) {
+      return drain(ctx, connection, active.signal);
+    }
+  });
+  pi.on("message_end", ({ message }) => {
+    if (live && message.role === "custom" && message.customType === SUPERVISOR_DELIVERY &&
+        (message.details as { deliveryId?: string } | undefined)?.deliveryId === live.delivery.deliveryId) {
+      receiptReady = true;
+      schedule();
+    }
+  });
+  pi.on("agent_settled", () => {
+    if (live) receiptReady = true;
+    boundary();
+  });
+  pi.on("session_before_tree", () => {
+    if (!ctx) return;
+    // Pi 0.82.1 permits this operation during an active run. Keep its queue
+    // bound to the original branch until Pi finishes writing the message.
+    if (live && !ctx.isIdle()) return { cancel: true };
+    treeChanging = true;
+    boundaryGeneration++;
+  });
+  pi.on("session_tree", () => { treeChanging = false; boundary(); });
   pi.on("session_compact", boundary);
   pi.on("session_shutdown", () => {
     ctx = undefined;
+    run.setForegroundRunning(false);
+    live = undefined;
+    receiptReady = treeChanging = false;
     clearTimeout(retry);
     retry = undefined;
     opening?.abort();

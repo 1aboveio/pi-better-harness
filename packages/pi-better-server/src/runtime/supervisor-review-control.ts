@@ -14,6 +14,7 @@ type Event = {
 type ReviewSources = {
   current(review: SupervisorReviewRecord): SupervisorReviewRevision | undefined | Promise<SupervisorReviewRevision | undefined>;
   event(sessionId: string): { display: Event; source: Parameters<Reviews["recordMissedTrigger"]>[0] } | undefined;
+  queueObserved?(owner: SupervisorReviewRecord["owner"], deliveryId: string): boolean;
 };
 
 const pageSize = 32;
@@ -27,13 +28,18 @@ function summary(row: SupervisorReviewSummary) {
   };
 }
 
-function detail(row: SupervisorReviewRecord) {
+function detail(row: SupervisorReviewRecord, sources: ReviewSources) {
+  const delivery = row.delivery;
   return {
     ...summary(row), draft: row.originalText, expected: row.verification, evidence: row.evidence,
     branch: row.owner.branchId, outcomeRevision: row.outcomeRevision, eventId: isEventScenario(row.scenario) ? row.subject : undefined,
     timing: row.timing?.replaceAll("-", "_") ?? null, advice: row.advice?.replaceAll("-", "_") ?? null,
     approvedText: row.delivery?.approvedText, receipt: row.delivery?.receipt,
     attempts: row.delivery ? { count: row.delivery.attempts, lastAt: row.delivery.lastAttemptAt } : undefined,
+    handoff: delivery && (delivery.receipt ? "complete" : sources.queueObserved?.(row.owner, delivery.deliveryId) ? "queued" :
+      delivery.attempts ? "unverified" : delivery.status === "pending" ? "awaiting-boundary" : "closed"),
+    transcript: delivery && (delivery.receipt ? "verified" : "unverified"),
+    modelInclusion: delivery && "unknown",
   };
 }
 
@@ -75,22 +81,22 @@ export function supervisorReviewControl(reviews: Reviews, sources: ReviewSources
         const event = sources.event(text(command.sessionId, "sessionId"));
         if (!event || event.display.branchAnchor !== command.branchAnchor || event.display.eventId !== command.eventId ||
             event.display.at !== command.at) throw new Error("The observed event changed. Refresh the owning session to report it.");
-        return detail(reviews.recordMissedTrigger(event.source).record);
+        return detail(reviews.recordMissedTrigger(event.source).record, sources);
       }
       if (op !== "open" && op !== "rate" && op !== "dismiss" && op !== "confirm") throw new Error("Unknown Supervisor review operation.");
       const row = reviews.getById(text(command.reviewId, "reviewId"));
       if (!row) throw new Error("Supervisor review unavailable.");
       const ref = { id: row.id, owner: row.owner };
-      if (op === "open") return detail(reviews.open(ref));
+      if (op === "open") return detail(reviews.open(ref), sources);
       if (op === "rate") {
         return detail(reviews.rate(ref, {
           timing: rating(command.timing, ["too-early", "right-time", "too-late", "unnecessary"], "timing"),
           advice: rating(command.advice, ["use-as-written", "edit", "reject"], "advice"),
-        }));
+        }), sources);
       }
       const expectedReviewRevision = integer(command.expectedRevision, "expectedRevision");
       if (op === "dismiss") {
-        return detail(reviews.decide(ref, { action: "dismiss", expectedReviewRevision, expectedEvidenceRevision: row.evidenceRevision }));
+        return detail(reviews.decide(ref, { action: "dismiss", expectedReviewRevision, expectedEvidenceRevision: row.evidenceRevision }), sources);
       }
       const expectedEvidenceRevision = text(command.evidenceRevision, "evidenceRevision");
       const approvedText = command.editedText === undefined ? undefined : text(command.editedText, "editedText", 8192);
@@ -100,7 +106,7 @@ export function supervisorReviewControl(reviews: Reviews, sources: ReviewSources
       if (!current) throw new Error("Supervisor cannot verify the current Outcome and candidate. Try again when evidence is available.");
       const updated = reviews.decide(ref, { action: "confirm", expectedReviewRevision, expectedEvidenceRevision, current, approvedText });
       if (updated.decision === "confirmed") confirmed?.(updated);
-      return detail(updated);
+      return detail(updated, sources);
     },
   };
 }

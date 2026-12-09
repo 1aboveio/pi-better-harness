@@ -560,6 +560,21 @@ export function formatCallbackBatch(
   return packCallbackBatch(events, options).text;
 }
 
+export function createCallbackRunBoundary() {
+  const activeTools = new Set<string>();
+  let running = false;
+  return {
+    setForegroundRunning(value: boolean) {
+      running = value;
+      if (!value) activeTools.clear();
+    },
+    canSteer: () => running && activeTools.size === 0,
+    toolStarted: (id: string) => { activeTools.add(id); },
+    toolEnded: (id: string) => activeTools.delete(id),
+    hasActiveTools: () => activeTools.size > 0,
+  };
+}
+
 export function createCallbackBatcher(
   host: CallbackBatchHost,
   options: CallbackBatcherOptions = {},
@@ -573,7 +588,7 @@ export function createCallbackBatcher(
   const urgentInFlight = new Set<string>();
   const urgentSettlements = new Set<Promise<boolean>>();
   const handedOff = new Map<string, number>();
-  const activeTools = new Set<string>();
+  const boundary = createCallbackRunBoundary();
   let sequence = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let flushPromise: Promise<boolean> | undefined;
@@ -581,14 +596,13 @@ export function createCallbackBatcher(
   let gated = options.isAvailable !== undefined;
   let awaitingRun = false;
   let cancelled = false;
-  let foregroundRunning = false;
 
   const deliveryMode = (): "followUp" | "steer" | undefined => {
     if (cancelled) return undefined;
     try {
       if (!isAvailable()) {
         awaitingRun = false;
-        return whileBusy === "steer" && foregroundRunning && activeTools.size === 0 ? "steer" : undefined;
+        return whileBusy === "steer" && boundary.canSteer() ? "steer" : undefined;
       }
       return !awaitingRun ? "followUp" : undefined;
     } catch { return undefined; }
@@ -804,16 +818,16 @@ export function createCallbackBatcher(
       schedule(windowMs);
     },
     setForegroundRunning(running) {
-      foregroundRunning = running;
+      boundary.setForegroundRunning(running);
       cancelTimer();
       schedule(windowMs);
     },
     toolStarted(toolCallId) {
-      activeTools.add(toolCallId);
+      boundary.toolStarted(toolCallId);
     },
     async toolEnded(toolCallId) {
-      const ended = activeTools.delete(toolCallId);
-      if (activeTools.size > 0 || whileBusy !== "steer" || cancelled) return false;
+      const ended = boundary.toolEnded(toolCallId);
+      if (boundary.hasActiveTools() || whileBusy !== "steer" || cancelled) return false;
       if (!ended) return flushPromise ?? false;
       // A timer may still be completing a deferred flush. Recheck after it so
       // the tool boundary cannot lose the pending batch to that older attempt.
@@ -829,8 +843,7 @@ export function createCallbackBatcher(
       cancelTimer();
       pending.clear();
       awaitingRun = false;
-      activeTools.clear();
-      foregroundRunning = false;
+      boundary.setForegroundRunning(false);
       cancelled = true;
     },
     pendingCount() {

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { reconcileSupervisorDelivery, SUPERVISOR_DELIVERY } from "../extensions/supervisor/delivery.ts";
 import { ENTRY as REVIEW_ENTRY } from "../extensions/supervisor/evidence.ts";
 import { OUTCOME_ENTRY } from "../extensions/task-context/outcome-state.ts";
@@ -331,7 +332,18 @@ test("the real daemon queues Console confirmations and delivers after restart to
       },
     });
   }
-  const attachedOwner = await fixture(t, { reopen: SessionManager.open(ownerFile), register: registerOwner, mode: "tui" });
+  const holdPersistence = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+  let liveDeliveryId;
+  const attachedOwner = await fixture(t, { reopen: SessionManager.open(ownerFile), mode: "tui", register(pi) {
+    registerOwner(pi);
+    pi.on("message_end", ({ message }) => {
+      if (liveDeliveryId && message.role === "custom" && message.details?.deliveryId === liveDeliveryId) {
+        holdPersistence.started.resolve();
+        return holdPersistence.release.promise;
+      }
+    });
+  } });
+  t.after(() => holdPersistence.release.resolve());
   const attachedSibling = await fixture(t, { reopen: SessionManager.open(siblingFile), register: registerSupervisorRecipient, mode: "rpc" });
   await waitFor("both confirmed reviews have receipts", () => [original, edited].every(review => journal.get(review)?.deliveryStatus === "delivered"));
   assert.deepEqual(messages(SessionManager.open(ownerFile)).map(entry => entry.content), [original.originalText, approved]);
@@ -356,6 +368,40 @@ test("the real daemon queues Console confirmations and delivers after restart to
   } finally { handoff.release.resolve(); }
   await waitFor("a review queued during delivery to reach a diagnosis", async () => (await api("event-detail", scope)).diagnosis === "No advice", 5000);
   assert.equal((await api("event-detail", scope)).requested, false);
+
+  const live = record(6);
+  liveDeliveryId = `supervisor:${live.id}`;
+  const finish = await attachedOwner.startTool();
+  const liveText = "  Read the original failure.\nKeep the approved scope.\n";
+  try {
+    const confirmation = await api("confirm", { ...reviewRequest(live), editedText: liveText });
+    assert.equal(confirmation.approvedText, liveText);
+    assert.equal(confirmation.handoff, "awaiting-boundary");
+    assert.equal(journal.get(live).delivery.attempts, 0);
+    const finished = finish();
+    await Promise.race([holdPersistence.started.promise, finished.then(() => assert.fail("Pi settled before native steering"))]);
+    const queued = await waitFor("the queued state is visible before persistence", async () => {
+      const row = await api("open", { id: live.id });
+      return row.handoff === "queued" && row;
+    });
+    assert.equal(queued.transcript, "unverified");
+    assert.equal(queued.modelInclusion, "unknown");
+    assert.equal(journal.get(live).delivery.status, "pending");
+    assert.ok(!messages(SessionManager.open(ownerFile)).some(entry => entry.details.deliveryId === liveDeliveryId));
+    assert.equal((await attachedOwner.session.navigateTree(owner.delivery.outcomeId)).cancelled, true);
+    writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: false } } }));
+    holdPersistence.release.resolve();
+    await finished;
+    const delivered = await waitFor("the original receipt after opt-out", async () => {
+      const row = await api("open", { id: live.id });
+      return row.receipt && row;
+    });
+    const durable = messages(SessionManager.open(ownerFile)).filter(entry => entry.details.deliveryId === liveDeliveryId);
+    assert.deepEqual(durable.map(entry => [entry.id, entry.content, entry.display]), [[delivered.receipt.entryId, liveText, true]]);
+    assert.equal(delivered.transcript, "verified");
+    assert.equal(delivered.modelInclusion, "unknown");
+    assert.deepEqual(messages(SessionManager.open(siblingFile)), []);
+  } finally { holdPersistence.release.resolve(); }
 });
 
 async function fixture(t, { seed = true, reopen, workspace, register, mode = "print" } = {}) {
@@ -365,9 +411,10 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
   const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } });
   const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), refreshOnCreate: false,
     modelsPath: join(root, "models.json"), modelsStorePath: join(root, "models-store.json") });
-  let block, calls = 0, pi, ctx, session, running;
+  let block, tool, calls = 0, pi, ctx, session, running;
   t.after(async () => {
     block?.release.resolve();
+    tool?.release.resolve();
     try {
       await running;
     } finally {
@@ -383,10 +430,12 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
       calls++;
       const stream = createAssistantMessageEventStream();
       const finish = () => {
-        const message = { role: "assistant", content: [{ type: "text", text: "Recorded." }], api: model.api,
-          provider: model.provider, model: model.id, stopReason: "stop", timestamp: Date.now(),
+        const callTool = tool?.call === calls;
+        const content = callTool ? [{ type: "toolCall", name: "fixture_tool", id: "live-tool", arguments: {} }] : [{ type: "text", text: "Recorded." }];
+        const message = { role: "assistant", content, api: model.api,
+          provider: model.provider, model: model.id, stopReason: callTool ? "toolUse" : "stop", timestamp: Date.now(),
           usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { ...cost, total: 0 } } };
-        stream.push({ type: "done", reason: "stop", message });
+        stream.push({ type: "done", reason: message.stopReason, message });
         stream.end(message);
       };
       if (block && calls === block.call) {
@@ -401,6 +450,13 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
     noPromptTemplates: true, noThemes: true, noContextFiles: true, settingsManager,
     extensionFactories: [{ name: "recipient", factory(api) {
       pi = api;
+      pi.registerTool({ name: "fixture_tool", label: "Fixture tool", description: "Wait for the test", parameters: Type.Object({}),
+        async execute() {
+          tool.started.resolve();
+          await tool.release.promise;
+          return { content: [{ type: "text", text: "Tool finished." }], details: {} };
+        },
+      });
       pi.on("session_start", (_event, context) => { ctx = context; });
       register?.(pi);
     } }],
@@ -425,13 +481,19 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
   };
   const sender = { sendMessage(...args) { sends++; pi.sendMessage(...args); } };
   return {
-    pi, manager, delivery, errors, recipient, get calls() { return calls; }, get claims() { return claims; }, get sends() { return sends; },
+    pi, manager, session, delivery, errors, recipient, get calls() { return calls; }, get claims() { return claims; }, get sends() { return sends; },
     reconcile: (state = "pending", request = delivery) => reconcileSupervisorDelivery(sender, recipient, request, state),
     async startStreaming() {
       block = { call: calls + 1, started: Promise.withResolvers(), release: Promise.withResolvers() };
       running = session.prompt("Continue the isolated fixture.");
       await Promise.race([block.started.promise, running.then(() => assert.fail("Pi stopped before streaming"))]);
       return () => { block.release.resolve(); return running; };
+    },
+    async startTool() {
+      tool = { call: calls + 1, started: Promise.withResolvers(), release: Promise.withResolvers() };
+      running = session.sendCustomMessage({ customType: "fixture", content: "Run the fixture tool.", display: false }, { triggerTurn: true });
+      await Promise.race([tool.started.promise, running.then(() => assert.fail("Pi stopped before the fixture tool"))]);
+      return () => { tool.release.resolve(); return running; };
     },
   };
 }

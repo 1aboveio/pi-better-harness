@@ -454,6 +454,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const { captureDeliveryWatch, consumeDeliveryWatchTerminal } = await import("../../pi-better-server/src/runtime/delivery-drift-intake.ts");
   const { waitFor } = await import("../../pi-better-server/test/helpers.ts");
   const { openStore } = await import("../../operation-coordinator/src/store.ts");
+  const { Type } = await import("typebox");
   const root = realpathSync(mkdtempSync(join(tmpdir(), "sv-")));
   const ownerDir = join(root, "owner"), otherDir = join(root, "other");
   for (const agentDir of [ownerDir, otherDir]) mkdirSync(agentDir);
@@ -515,6 +516,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     await Promise.race([once(daemon, "message"), once(daemon, "exit").then(([code, signal]) => { throw Error(`Supervisor daemon exited before ready (${code ?? signal})`); })]);
   }
   let diagnosisCalls = 0, classifierCalls = 0, handoffDiagnoses = 0, handoffClassifications = 0, answerAdvice = true, decision = "skip", deferred;
+  let steeringFixture;
   const classifierModel = { provider:"fixture-classifier", id:"gate" };
   async function headless(agentDir, sessionManager = SessionManager.inMemory(root), withBackground = false, executionReply) {
     const settingsManager = SettingsManager.inMemory({});
@@ -531,7 +533,10 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
         if (handoff) handoffDiagnoses++;
         const answer = handoff ? {disposition:"unverified blocker or premature delegation"} :
           answerAdvice ? {advice:"Inspect the build state.", evidence:["observation"], expected:"See a new stage.", steps:[]} : {advice:null};
-        const content = !handoff && executionReply ? executionReply(context.messages) : [{type:"text", text:JSON.stringify(answer)}];
+        const fixtureTurn = steeringFixture && steeringFixture.manager === sessionManager &&
+          JSON.stringify(context.messages.at(-1)).includes("Run the foreground fixture tool.");
+        const content = fixtureTurn ? [{type:"toolCall", id:"supervisor-live-fixture", name:"supervisor_live_fixture", arguments:{}}] :
+          !handoff && executionReply ? executionReply(context.messages) : [{type:"text", text:JSON.stringify(answer)}];
         const stopReason = content.some(block => block.type === "toolCall") ? "toolUse" : "stop";
         const message = {role:"assistant", api:model.api, provider:model.provider, model:model.id, stopReason, timestamp:Date.now(),
           content, usage:{...cost, totalTokens:0, cost:{...cost, total:0}}};
@@ -542,7 +547,24 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     });
     const resourceLoader = new DefaultResourceLoader({cwd:root, agentDir, settingsManager,
       noExtensions:true, noSkills:true, noContextFiles:true, noPromptTemplates:true, noThemes:true,
-      extensionFactories:[...(withBackground ? [background] : []), pi => { extension = pi; installSupervisor(pi, openSupervisorClient); }],
+      extensionFactories:[...(withBackground ? [background] : []), pi => {
+        extension = pi;
+        installSupervisor(pi, openSupervisorClient);
+        if (!withBackground) return;
+        pi.registerTool({ name:"supervisor_live_fixture", label:"Fixture tool", description:"Hold a foreground tool open", parameters:Type.Object({}),
+          async execute() {
+            steeringFixture.toolStarted.resolve();
+            await steeringFixture.toolRelease.promise;
+            return { content:[{type:"text", text:"Fixture tool finished."}], details:{} };
+          },
+        });
+        pi.on("message_end", ({ message }) => {
+          if (steeringFixture && message.role === "custom" && message.details?.deliveryId === steeringFixture.deliveryId) {
+            steeringFixture.writeStarted.resolve();
+            return steeringFixture.writeRelease.promise;
+          }
+        });
+      }],
     });
     await resourceLoader.reload();
     settingsManager.setProjectTrusted(true);
@@ -1059,6 +1081,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     (await api("open", {id:removed.id})).delivery === "stale");
   assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
 
+  await changeTriggers({...ruleSettings, conditions:["repeated-read"]});
   const callsBeforeDraft = diagnosisCalls;
   const draft = await draftFor("removed-scope", removed.id);
   await read("removed-scope");
@@ -1098,6 +1121,13 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await browser("find", "role", "link", "click", "--name", "Send steering · Repeated-read stall", "--exact");
   await browser("wait", "--text", "Inspect the build state.");
   assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
+  const tools = { manager, deliveryId:`supervisor:${draft.id}`, toolStarted:Promise.withResolvers(), toolRelease:Promise.withResolvers(),
+    writeStarted:Promise.withResolvers(), writeRelease:Promise.withResolvers() };
+  steeringFixture = tools;
+  const foreground = owner.session.sendCustomMessage({customType:"fixture", content:"Run the foreground fixture tool.", display:false}, {triggerTurn:true});
+  foreground.catch(() => {});
+  t.after(async () => { tools.toolRelease.resolve(); tools.writeRelease.resolve(); await foreground; });
+  await Promise.race([tools.toolStarted.promise, foreground.then(() => assert.fail("Pi settled before the fixture tool"))]);
   await browser("find", "role", "button", "click", "--name", "Edit & send", "--exact");
   const approved = "Check the current build stage.\nKeep the original scope.";
   await browser("fill", ".supervisor-confirmation textarea", approved);
@@ -1110,6 +1140,27 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await browser("find", "role", "button", "click", "--name", "Edit & send", "--exact");
   await browser("fill", ".supervisor-confirmation textarea", approved);
   await browser("eval", `new BroadcastChannel('steer-race').postMessage(true); ${clickSend}`);
+  const fact = label => browser("eval", `[...document.querySelectorAll('dt')].find(item => item.textContent === ${JSON.stringify(label)})?.nextElementSibling.textContent`);
+  await waitFor("browser confirmation while the foreground tool is active", async () => (await api("open", { id:draft.id })).decision === "confirmed").catch(async error => {
+    t.diagnostic(await browser("snapshot"));
+    t.diagnostic(JSON.stringify(await api("open", { id:draft.id })));
+    throw error;
+  });
+  await browser("wait", "--text", "Approved text");
+  assert.equal(await fact("Handoff"), '"Awaiting boundary"');
+  assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
+  tools.toolRelease.resolve();
+  await Promise.race([tools.writeStarted.promise, foreground.then(() => assert.fail("Pi settled before native steering"))]);
+  await waitFor("native steering queue observed before persistence", async () => (await api("open", { id:draft.id })).handoff === "queued");
+  await browser("find", "role", "button", "click", "--name", "Refresh", "--exact");
+  await browser("wait", "--text", "Model request inclusion");
+  assert.equal(await fact("Handoff"), '"Queued"');
+  assert.equal(await fact("Transcript"), '"Unverified"');
+  assert.equal(await fact("Model request inclusion"), '"Unknown"');
+  assert.deepEqual(steering(SessionManager.open(sessionFile)), []);
+  tools.writeRelease.resolve();
+  await foreground;
+  steeringFixture = undefined;
   assert.deepEqual(await lost, [null, "SIGKILL"]);
   await browser("tab", "close", "steering-race");
   assert.ok(existsSync(droppedReceipt));
