@@ -74,7 +74,17 @@ export default function (pi: ExtensionAPI) {
       const text = last ? textOf(last) : "";
       let content: Array<{ type: "text"; text: string } | { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> }>;
       let stopReason: "stop" | "toolUse" = "stop";
-      if (last?.role === "user" && text.startsWith("tool ")) {
+      let user = -1;
+      if (process.env.PI_BASELINE_INVESTIGATION === "1") {
+        user = messages.length - 1;
+        while (user >= 0 && messages[user]?.role !== "user") user--;
+      }
+      const repeatedReads = user >= 0 && textOf(messages[user]!).endsWith("case=correction")
+        ? messages.slice(user + 1).filter(message => message.role === "toolResult" && message.toolName === "read").length : -1;
+      if (repeatedReads >= 0 && repeatedReads < 3) {
+        content = [{ type: "toolCall", id: `archive-read-${repeatedReads}`, name: "read", arguments: { path: "archive.txt" } }];
+        stopReason = "toolUse";
+      } else if (last?.role === "user" && text.startsWith("tool ")) {
         content = [{ type: "toolCall", id: `call-${Date.now()}`, name: "gate", arguments: { name: text.slice(5).trim() } }];
         stopReason = "toolUse";
       } else if (last?.role === "user" && text.startsWith("ask ")) {

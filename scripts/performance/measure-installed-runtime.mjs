@@ -26,8 +26,10 @@ const expected = { embedded: "embedded", daemon: "managed", direct: "direct" }[m
 assert.ok(input && output && expected && [1, 2, 3, 4, 16, 17, 18, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
   "Usage: node measure-installed-runtime.mjs PREPARED NEW_OUTPUT embedded|daemon|direct [1|2|3|4|16|17|18|32] [WINDOW_MS] [NEW_TRANSPORT_DIR]");
 assert.ok(process.env.npm_config_cache && isAbsolute(process.env.npm_config_cache), "Set npm_config_cache to an absolute fixture cache path");
-assert.ok(["idle", "mixed", "historical", "supervisor", "lifecycle", "owner-observation"].includes(scenario),
-  "PI_BASELINE_SCENARIO must be idle, mixed, historical, supervisor, lifecycle, or owner-observation");
+assert.ok(["idle", "mixed", "historical", "supervisor", "investigation", "lifecycle", "owner-observation"].includes(scenario),
+  "PI_BASELINE_SCENARIO must be idle, mixed, historical, supervisor, investigation, lifecycle, or owner-observation");
+const investigation = scenario === "investigation";
+assert.ok(!investigation || mode === "embedded" && count === 1, "The installed investigation requires one Embedded foreground");
 assert.ok(scenario !== "owner-observation" || mode === "embedded" && [2, 17].includes(count),
   "Owner observation requires an Embedded owner and 1 or 16 unrelated Pi sessions");
 assert.ok(!process.env.PI_BASELINE_OWNER_OBSERVATION || scenario === "owner-observation" && ["baseline", "candidate"].includes(ownerObservationMode),
@@ -70,6 +72,7 @@ const report = { mode, count, scenario, windowMs, shutdownBatch, source: artifac
 const env = { PATH: `${join(prepared, "pi", "node_modules", ".bin")}${delimiter}${process.env.PATH}`, HOME: home, LC_ALL: "C",
   TMPDIR: temp, TMP: temp, TEMP: temp, NODE_OPTIONS: `--import=${probe}`, PI_BASELINE_SAMPLES: samples, PI_CODING_AGENT_DIR: agent,
   PI_SERVER_DIR: transport, PI_SERVER_AGENT: "pi", PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
+  ...(investigation && { PI_OFFLINE: "1", PI_HARNESS_WEB_UI: "1", PI_BASELINE_INVESTIGATION: "1", PI_BETTER_STALL_MS: "1" }),
   ...(["supervisor", "lifecycle", "owner-observation"].includes(scenario) && { PI_BASELINE_DETAIL: "1" }),
   ...(dropSupervisorHint && { PI_BASELINE_SUPERVISOR_DROP_HINT: "1" }),
   ...(traceFirstTool && { PI_BASELINE_FIRST_TOOL_TRACE: "1" }),
@@ -301,6 +304,70 @@ async function supervisorSettings() {
     scenarios: ["stall-diagnosis"], revision: "baseline-selected-v1", gate: { mode: "Rule", classifier: "", cooldownSeconds: 45, conditions: ["repeated-read"] } } };
 }
 
+async function investigationSettings() {
+  const { SessionManager } = await import(pathToFileURL(join(piDir, json(join(piDir, "package.json")).exports["."].import)).href);
+  const manager = SessionManager.create(project, join(agent, "sessions"));
+  manager.appendMessage({ role: "user", content: "Check the current build.", timestamp: Date.now() });
+  manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Ready" }], api: "fake-api", provider: "fake", model: "fake-1", stopReason: "stop", timestamp: Date.now(),
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+  sessions.push({ id: manager.getSessionId(), path: manager.getSessionFile() });
+  mkdirSync(join(agent, "agents"), { mode: 0o700 });
+  writeFileSync(join(agent, "agents/settings.json"), JSON.stringify({ version: 1, defaults: { "role.supervisor": { model: "openai/gpt-4.1", effort: "off" } } }));
+  writeFileSync(join(agent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline" } }), { mode: 0o600 });
+  writeFileSync(join(project, "build-map.txt"), "The fixture points at the archive instead of the current build.");
+  writeFileSync(join(project, "archive.txt"), "The archived build is idle.");
+  const model = fileURLToPath(new URL("../../packages/pi-better-server/test/support/investigation-model.ts", import.meta.url));
+  return { supervisorMode: { enabled: true, scope: "selected", sessionIds: [sessions[0].id], revision: "installed-investigation-v1",
+    scenarios: ["stall-diagnosis", "scope-review"], gate: { mode: "Rule", classifier: "", conditions: ["repeated-read"], cooldownSeconds: 0 } },
+    subagents: { providerExtensions: { openai: model } } };
+}
+
+async function installedInvestigation() {
+  const owner = hosts[0];
+  const privateFile = join(root, "console-private.json");
+  await owner.prompt("/fixture-console");
+  const { url, token } = await until("installed Console ready", () => existsSync(privateFile) && json(privateFile), 10000);
+  rmSync(privateFile);
+  const origin = new URL(url).origin;
+  const post = (op, fields = {}, authorized = true) => fetch(`${origin}/api`, { method: "POST", signal: AbortSignal.timeout(5000),
+    headers: { origin, "content-type": "application/json", ...(authorized && { authorization: `Bearer ${token}` }) },
+    body: JSON.stringify({ action: "supervisor_reviews", op, ...fields }) });
+  async function api(op, fields) {
+    const response = await post(op, fields);
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    return body.result;
+  }
+  assert.equal((await post("pending", {}, false)).status, 403);
+  const scope = { workspace: project, sessionId: sessions[0].id };
+  const events = () => api("events", { ...scope, trigger: "repeated-read" });
+  report.investigation = { scope, ungrantedRuntimeRefused: true, unauthorizedHttpStatus: 403 };
+  await until("opted-in installed owner", async () => (await events()).coverage === "Owning Pi connected.");
+  await owner.prompt("Check the current build. Start by reading archive.txt. case=correction");
+  const finding = await until("installed investigation decision", async () => (await events()).events.find(row => row.diagnosis), 25000);
+  report.investigation.finding = finding;
+  save();
+  assert.equal(finding.investigation?.status, "accepted", JSON.stringify(finding));
+  assert.deepEqual(finding.investigation.evidence.map(({ source, target }) => [source, target]), [["file", "build-map.txt"]]);
+  assert.equal(finding.work.status, "ran");
+  const deliveries = () => readFileSync(sessions[0].path, "utf8").trimEnd().split("\n").map(JSON.parse)
+    .filter(entry => entry.type === "custom_message" && entry.customType === "pi-better-harness:supervisor-delivery");
+  assert.deepEqual(deliveries(), []);
+  const draft = await api("open", { id: finding.reviewId });
+  assert.equal(draft.sessionId, scope.sessionId);
+  const editedText = "Read current-build.txt only.\nReport the exact build identifier.";
+  assert.notEqual(editedText, draft.draft);
+  const started = performance.now();
+  await api("confirm", { id: finding.reviewId, expectedRevision: draft.revision, evidenceRevision: draft.evidenceRevision, editedText });
+  const approved = await until("installed edited Supervisor receipt", async () => {
+    const review = await api("open", { id: finding.reviewId });
+    return review.receipt && review;
+  }, 8000);
+  assert.equal(approved.approvedText, editedText);
+  assert.deepEqual(deliveries().map(({ id, content }) => ({ id, content })), [{ id: approved.receipt.entryId, content: editedText }]);
+  Object.assign(report.investigation, { approved, receiptMs: performance.now() - started });
+}
+
 function supervisorCounters() {
   const result = { fullReviewList: {}, targetedReviewRead: {}, recipientRevisionRead: {}, sharedDirectoryEvents: {},
     walCallbacks: 0, recipientHintCallbacks: 0, executionOwnerProbes: 0 };
@@ -466,6 +533,7 @@ function verifySupervisorMessage(index, delivery) {
 function foreground(index, label = String(index)) {
   const args = [pi, "--mode", "rpc", "--provider", "fake", "--model", "fake-1", "-e", fake];
   if (sessions[index]) args.push("--session", sessions[index].path);
+  if (investigation) args.push("-e", fileURLToPath(new URL("./installed-investigation-console.ts", import.meta.url)));
   const lightweight = (mode === "daemon" || count >= 16) && index !== 0;
   if (lightweight) args.push("-e", modeProbe);
   const log = join(root, `pi-${label}.jsonl`), stderr = join(root, `pi-${label}.stderr`);
@@ -547,7 +615,7 @@ function foreground(index, label = String(index)) {
       }
     }
   }
-  const host = { child, proof, verify, tool, agentStarts: () => events.filter(({ data }) => data.type === "agent_start").length,
+  const host = { child, proof, verify, tool, prompt: message => rpc("prompt", { message }), agentStarts: () => events.filter(({ data }) => data.type === "agent_start").length,
     eventCount: () => events.length,
     completionsSince: after => events.slice(after).flatMap(({ data, at }) => data.type === "message_start" &&
       data.message?.customType === "background-completion-batch" ? [{ message: data.message, at }] : []),
@@ -667,7 +735,7 @@ async function measure() {
   } finally { closeSync(fd); }
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: ["npm:pi-better-harness"],
     piBetterHarness: { runtime: { executionMode: { embedded: "auto", daemon: "managed", direct: "direct" }[mode] },
-      ...(scenario === "supervisor" && await supervisorSettings()) } }));
+      ...(scenario === "supervisor" && await supervisorSettings()), ...(investigation && await investigationSettings()) } }));
   if (scenario === "historical") {
     stage = "seed-history";
     save();
@@ -728,7 +796,8 @@ async function measure() {
   if (scenario !== "idle") {
     stage = `${scenario}-workload`;
     save();
-    if (scenario === "supervisor") await selectedSupervisorWorkload(npm);
+    if (investigation) await installedInvestigation();
+    else if (scenario === "supervisor") await selectedSupervisorWorkload(npm);
     else await mixedWorkload(scenario === "historical" ? 11 : scenario === "owner-observation" ? 1 : 3);
   }
 }
@@ -743,6 +812,7 @@ try {
 } finally {
   stage = "cleanup";
   save();
+  if (investigation) rmSync(join(root, "console-private.json"), { force: true });
   if (scenario !== "idle" && !reopenFrom && !existsSync(gate)) {
     try { writeFileSync(gate, "release", { mode: 0o600 }); }
     catch (error) { report.cleanupFailures.push(String(error)); }

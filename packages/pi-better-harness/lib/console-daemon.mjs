@@ -7,6 +7,10 @@ import { register } from "tsx/esm/api";
 
 let registered = false;
 
+function registerLoader() {
+  if (!registered) { register(); registered = true; }
+}
+
 async function serverModule(dir, file) {
   let root;
   for (const from of [import.meta.url, join(resolve(dir),"npm","package.json")]) {
@@ -24,12 +28,13 @@ async function serverModule(dir, file) {
     root = join(dirname(dirname(realpathSync(launcher))),"server");
     if (JSON.parse(readFileSync(join(root,"package.json"),"utf8")).name !== "pi-better-server") throw Error("Invalid server installation.");
   }
-  if (!registered) { register(); registered = true; }
+  registerLoader();
   return import(pathToFileURL(join(root,"src",file)));
 }
 
 export async function consoleDaemon(dir,args) {
   if (args.action === "supervisor_reviews" || args.action === "supervisor_runtime_status") {
+    registerLoader();
     const {observedProfile} = await import("../extensions/shared-runtime-profile.ts");
     const host = observedProfile(dir)?.embedded();
     if (host?.supervisorAvailable) {
