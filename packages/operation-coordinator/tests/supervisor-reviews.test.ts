@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
@@ -467,6 +468,43 @@ test("installs the additive schema on an existing coordinator database", (t) => 
     expectStoreError(() => migrated.recordReview({ ...draft, evidence: { ...draft.evidence, links: Array(17).fill("ref") } }), "validation");
     expectStoreError(() => migrated.recordReview({ ...draft, originalText: " ".repeat(8193) }), "validation");
     assert.equal(migrated.countPending(), 1);
+});
+
+test("the recipient revision follows committed enqueues from compatible writers", t => {
+    const { h, reviews, reopen } = setup(t);
+    const recipient = { workspace: join(owner.workspace, 'quoted"path'), sessionId: "recipient" };
+    const parent = { ...recipient, kind: "parent-session" as const };
+    const first = reviews.recordReview({ ...draft, owner: parent }).record;
+    const second = reviews.recordReview({ ...draft, owner: parent, subject: "owner/repo#43" }).record;
+    const legacy = new DatabaseSync(h.path);
+    t.after(() => legacy.close());
+    legacy.exec("DROP TRIGGER supervisor_recipient_enqueue");
+    const enqueue = (review: typeof first) => {
+        legacy.prepare("UPDATE supervisor_reviews SET decision = 'confirmed' WHERE seq = ?").run(review.sequence);
+        legacy.prepare(`INSERT INTO supervisor_review_deliveries (review_seq, delivery_id, approved_text, status, queued_at)
+            VALUES (?, ?, 'Approved advice', 'pending', 1000)`).run(review.sequence, review.id);
+    };
+    enqueue(second);
+    const reader = reopen();
+    assert.deepEqual(reader.recipientDeliveries(recipient).map(review => review.id), [second.id]);
+    assert.equal(reader.recipientRevision(recipient), 0);
+
+    legacy.exec("BEGIN IMMEDIATE");
+    enqueue(first);
+    assert.equal(reader.recipientRevision(recipient), 0);
+    legacy.exec("ROLLBACK");
+    assert.equal(reader.recipientRevision(recipient), 0);
+    legacy.exec("BEGIN IMMEDIATE");
+    enqueue(first);
+    legacy.exec("COMMIT");
+    assert.equal(reader.recipientRevision(recipient), 1, "confirming an older review advances the recipient revision");
+    assert.equal(reader.recipientRevision({ ...recipient, workspace: owner.workspace }), 0);
+    assert.equal(reader.recipientRevision({ ...recipient, sessionId: "other" }), 0);
+    const assignment = reader.recordReview({ ...draft, owner: { ...parent, assignmentId: "assignment" } }).record;
+    reader.decide(assignment, confirm);
+    registerOperation(h.store);
+    assert.equal(reader.recipientRevision(recipient), 1);
+    assert.deepEqual(reader.recipientDeliveries(recipient).map(review => review.id), [first.id, second.id]);
 });
 
 test("opening an earlier review journal keeps its outstanding claim fenced", (t) => {

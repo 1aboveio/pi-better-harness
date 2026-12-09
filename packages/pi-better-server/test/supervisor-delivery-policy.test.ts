@@ -9,6 +9,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { openStore } from "../../operation-coordinator/index.ts";
 import type { ForegroundSandboxPolicy } from "../../pi-better-background-tasks/src/sandbox.ts";
 import { defaultSandboxPermissions, type SandboxPermissionProfile } from "../../pi-better-sandbox/permissions.ts";
+import { prepareCatalogHostGrant } from "../../pi-better-subagents/catalog-host-admission.ts";
 import { currentOwnerIdentity } from "../src/daemon-owner.ts";
 import { CatalogAdmission } from "../src/runtime/catalog-admission.ts";
 import { captureDeliveryWatch, consumeDeliveryWatchTerminal, deliveryDriftSessionFile } from "../src/runtime/delivery-drift-intake.ts";
@@ -240,4 +241,38 @@ test("a refresh started with permission cannot authorize confirmation after an i
   await assert.rejects(control.handle(f.command), /cannot verify the current Outcome and candidate/);
   assert.equal(refreshed, true);
   assert.equal(f.getReview().decision, "pending");
+});
+
+test("recipient repair checks the bound grant and leaves process verification to delivery", async t => {
+  const f = fixture(t);
+  const review = f.getReview();
+  const { workspace, sessionId, branchId } = review.owner;
+  const { path, authority } = prepareCatalogHostGrant(f.root, "test", { cwd: workspace, isProjectTrusted: () => true,
+    sessionManager: { getSessionId: () => sessionId, getLeafId: () => branchId ?? null } });
+  const admission = new CatalogAdmission(f.root, "test");
+  const runtime = new SupervisorRecipientRuntime(f.root, admission, () => f.reviews, f.current);
+  const socket = {}, wake = () => {};
+  admission.bind(authority, socket);
+  await runtime.handle(socket, { action: "attach", authority, writerFence: true }, wake);
+  const revision = () => runtime.handle(socket, { action: "revision", sessionId: "foreign" }, wake);
+
+  const grant = JSON.parse(readFileSync(path, "utf8"));
+  // Keep the bound private grant intact while simulating a stale native owner identity.
+  writeFileSync(path, JSON.stringify({ ...grant, pidStartTime: "0" }));
+  assert.deepEqual(await revision(), { revision: 0 });
+  await assert.rejects(runtime.handle({}, { action: "revision", authority }, wake), /requires an authenticated Pi attachment/);
+
+  await f.control.handle(f.command);
+  const delivery = f.getReview().delivery!;
+  assert.deepEqual(await revision(), { revision: 1 });
+  for (const action of ["list", "claim", "receipt"]) {
+    await assert.rejects(runtime.handle(socket, { action, reviewId: review.id, deliveryId: delivery.deliveryId }, wake),
+      /catalog-host-identity-refused/);
+  }
+  assert.deepEqual(f.getReview().delivery, delivery);
+
+  admission.close(socket);
+  await assert.rejects(revision(), { code: "ENOENT" });
+  writeFileSync(path, JSON.stringify(grant), { mode: 0o600 });
+  await assert.rejects(revision(), /catalog-host-revoked/);
 });
