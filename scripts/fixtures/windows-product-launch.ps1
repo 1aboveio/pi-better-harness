@@ -2,18 +2,67 @@ if (!('WindowsProductFixtureAccount' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'windows-product-account.cs')
 }
 
-function Remove-WindowsProductProfile([string] $Sid, [string] $ExpectedPath) {
+function Get-WindowsProductProfileState([string] $Sid, $Profile) {
+    # Enumerate names from HKU. Do not open the profile's keys while waiting for unload.
+    $mounted = [Microsoft.Win32.Registry]::Users.GetSubKeyNames()
+    [ordered]@{
+        registered = $null -ne $Profile
+        loaded = $Profile.Loaded
+        refCount = $Profile.RefCount
+        userHive = $mounted -contains $Sid
+        classesHive = $mounted -contains "${Sid}_Classes"
+    }
+}
+
+function Write-WindowsProductProfileOwners([string] $Sid, [DateTime] $StartedAt) {
+    try {
+        $processes = @()
+        $unknown = 0
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $probed = 0
+        foreach ($process in Get-CimInstance Win32_Process -OperationTimeoutSec 5) {
+            if ($watch.Elapsed.TotalSeconds -ge 5) { break }
+            $probed++
+            try {
+                $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -OperationTimeoutSec 2
+                if ($owner.ReturnValue -ne 0) { $unknown++; continue }
+                if ($owner.Sid -eq $Sid) {
+                    $processes += @{ pid=$process.ProcessId; image=$process.Name; session=$process.SessionId }
+                }
+            } catch { $unknown++ }
+        }
+        # User Profile Service event 1530 reports processes holding registry handles at logoff.
+        $prefix = [regex]::Escape("\REGISTRY\USER\$Sid") + '(?![0-9-])'
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName='Application'; ProviderName='Microsoft-Windows-User Profiles Service'; Id=1530; StartTime=$StartedAt } -MaxEvents 30 -ErrorAction SilentlyContinue |
+            Where-Object { $_.ToXml() -match $prefix } |
+            ForEach-Object { @{ at=$_.TimeCreated; record=$_.RecordId; message=$_.Message } })
+        [ordered]@{ check='ordinary-profile-owners'; sid=$Sid; exactSidProcesses=$processes; processProbes=$probed; unknownOwners=$unknown; boundedScan=$watch.Elapsed.TotalSeconds -ge 5; profileServiceEvents=$events } |
+            ConvertTo-Json -Depth 5 -Compress | Write-Host
+    } catch { Write-Host "Ordinary profile owner diagnostics unavailable: $($_.Exception.Message)" }
+}
+
+function Remove-WindowsProductProfile([string] $Sid, [string] $ExpectedPath, [DateTime] $StartedAt) {
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
-    $hive = "Registry::HKEY_USERS\$Sid"
+    $previous = $null
     do {
         $profile = Get-CimInstance Win32_UserProfile -Filter "SID = '$Sid'"
         if ($profile -and ($profile.Special -or !$ExpectedPath -or $profile.LocalPath -ne $ExpectedPath)) { throw 'Unexpected disposable profile registration.' }
-        if (!$profile.Loaded -and !$profile.RefCount -and !(Test-Path -LiteralPath $hive)) { break }
-        if ([DateTime]::UtcNow -ge $deadline) { throw 'Disposable ordinary profile still loaded after the batch task was removed.' }
+        $state = Get-WindowsProductProfileState $Sid $profile
+        $summary = $state | ConvertTo-Json -Compress
+        if ($summary -ne $previous) {
+            Write-Host "Disposable ordinary profile state: $summary"
+            $previous = $summary
+        }
+        if (!$state.loaded -and !$state.refCount -and !$state.userHive -and !$state.classesHive) { break }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            Write-WindowsProductProfileOwners $Sid $StartedAt
+            throw "Disposable ordinary profile still loaded after the batch task was removed: $summary"
+        }
         Start-Sleep -Seconds 1
     } while ($true)
     if ($profile) { $profile | Remove-CimInstance }
-    if ((Get-CimInstance Win32_UserProfile -Filter "SID = '$Sid'") -or (Test-Path -LiteralPath $hive) -or
+    $after = Get-WindowsProductProfileState $Sid (Get-CimInstance Win32_UserProfile -Filter "SID = '$Sid'")
+    if ($after.registered -or $after.userHive -or $after.classesHive -or
         ($ExpectedPath -and (Test-Path -LiteralPath $ExpectedPath))) {
         throw 'Disposable ordinary profile survived cleanup.'
     }
@@ -77,6 +126,7 @@ function Invoke-WindowsProductFixture(
                 if ((Get-ScheduledTask -TaskName $name).State -ne 'Ready') { Stop-ScheduledTask -TaskName $name }
                 Unregister-ScheduledTask -TaskName $name -Confirm:$false
                 if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) { throw 'Ordinary product task survived cleanup.' }
+                Write-Host 'Verified disposable ordinary task removal.'
             }
         } finally {
             if ([WindowsProductFixtureAccount]::Rights($Sid) -contains 'SeBatchLogonRight') {

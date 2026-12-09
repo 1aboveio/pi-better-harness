@@ -48,6 +48,7 @@ $password.MakeReadOnly()
 if ($Product) { . "$PSScriptRoot/fixtures/windows-product-launch.ps1" }
 $user = New-LocalUser -Name $name -Password $password
 $profilePath = $null
+$startedAt = [DateTime]::UtcNow
 try {
     if ($Product) {
         $users = Get-LocalGroup -SID 'S-1-5-32-545'
@@ -207,7 +208,7 @@ try {
         if ($diskScript -and (Test-Path -LiteralPath $diskScript)) { Remove-Item -LiteralPath $diskScript }
     } catch { $cleanupErrors += $_.Exception.Message }
     try {
-        if ($Product) { Remove-WindowsProductProfile $user.SID.Value $profilePath }
+        if ($Product) { Remove-WindowsProductProfile $user.SID.Value $profilePath $startedAt }
     } catch { $cleanupErrors += $_.Exception.Message }
     try {
         Remove-LocalUser -SID $user.SID
