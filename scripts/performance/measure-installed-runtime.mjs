@@ -10,10 +10,12 @@ import { inspectDaemonOwner, ownerIdentityVerified } from "../../packages/pi-bet
 
 const [input, output, mode, countArg = "1", windowArg = "5000", transportArg] = process.argv.slice(2);
 const count = Number(countArg), windowMs = Number(windowArg);
+const scenario = process.env.PI_BASELINE_SCENARIO ?? "idle";
 const expected = { embedded: "embedded", daemon: "managed", direct: "direct" }[mode];
 assert.ok(input && output && expected && [1, 4, 16, 17, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
   "Usage: node measure-installed-runtime.mjs PREPARED NEW_OUTPUT embedded|daemon|direct [1|4|16|17|32] [WINDOW_MS] [NEW_TRANSPORT_DIR]");
 assert.ok(process.env.npm_config_cache && isAbsolute(process.env.npm_config_cache), "Set npm_config_cache to an absolute fixture cache path");
+assert.ok(["idle", "mixed"].includes(scenario), "PI_BASELINE_SCENARIO must be idle or mixed");
 const prepared = realpathSync(input), root = resolve(output);
 const agent = join(root, "agent"), samples = join(root, "samples"), project = join(root, "project");
 const transport = resolve(transportArg ?? join(agent, "server"));
@@ -26,7 +28,7 @@ const fake = fileURLToPath(new URL("../../packages/pi-better-server/test/fixture
 const probe = new URL("./installed-runtime-probe.mjs", import.meta.url).href;
 const home = join(root, "home"), temp = join(root, "tmp");
 for (const path of [root, agent, home, temp, samples, project]) mkdirSync(path, { mode: 0o700 });
-const report = { mode, count, windowMs, source: artifact.source, packages: artifact.packages, pi: artifact.pi,
+const report = { mode, count, scenario, windowMs, source: artifact.source, packages: artifact.packages, pi: artifact.pi,
   machine: { platform: process.platform, arch: arch(), release: release(), cpu: cpus()[0]?.model, logicalCpus: cpus().length, totalMemory: totalmem(), node: process.version },
   setup: "fresh disposable agent and runtime state, offline model, npm tarballs prepared before startup",
   samples, transport, foregrounds: [], windows: {}, cleanupFailures: [] };
@@ -35,6 +37,8 @@ const env = { PATH: `${join(prepared, "pi", "node_modules", ".bin")}${delimiter}
   PI_SERVER_DIR: transport, PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
   npm_config_cache: process.env.npm_config_cache, npm_config_registry: "https://registry.npmjs.org", npm_config_ignore_scripts: "true" };
 const hosts = [];
+const gate = join(root, "finish-background-fixture");
+const ownedTasks = [];
 let stage = "setup", ownsTransport = false;
 function save() {
   const temporary = join(root, "report.tmp");
@@ -44,11 +48,54 @@ function save() {
 async function until(label, get, ms = 25000) {
   const deadline = performance.now() + ms;
   while (performance.now() < deadline) {
-    const result = get();
+    const result = await get();
     if (result) return result;
     await delay(20);
   }
   throw new Error(`${label}: timed out after ${ms} ms`);
+}
+
+async function mixedWorkload() {
+  const worker = `const fs = require('node:fs');
+    const [gate, marker] = process.argv.slice(1);
+    fs.appendFileSync(marker, 'started\\n');
+    const expiry = Date.now() + ${windowMs + 12000};
+    const timer = setInterval(() => {
+      if (!fs.existsSync(gate) && Date.now() < expiry) return;
+      clearInterval(timer);
+      if (fs.existsSync(gate)) fs.appendFileSync(marker, 'finished\\n');
+      else process.exitCode = 1;
+    }, 25);`;
+  report.tasks = [];
+  const owner = hosts[0];
+  for (let index = 0; index < 3; index++) {
+    const marker = join(root, `worker-${index}.txt`);
+    const { result, ms } = await owner.tool("bg_task_spawn", { name: `fixture-${index}`, shell: false, callback: false,
+      timeout_seconds: Math.ceil(windowMs / 1000) + 15, argv: [process.execPath, "-e", worker, gate, marker] });
+    const id = result.details?.id;
+    assert.ok(id, JSON.stringify(result));
+    const proof = { id, marker, launchMs: ms, owner: owner.child.pid };
+    ownedTasks.push(proof);
+    report.tasks.push(proof);
+    save();
+    await until(`worker ${id} did not start`, () => existsSync(marker));
+  }
+  report.windows.active = { start: capture() };
+  save();
+  await delay(windowMs);
+  report.windows.active.end = capture();
+  const released = performance.now();
+  writeFileSync(gate, "release", { mode: 0o600 });
+  for (const proof of ownedTasks) {
+    await until(`worker ${proof.id} did not complete`, () => readFileSync(proof.marker, "utf8").includes("finished"));
+    assert.equal(readFileSync(proof.marker, "utf8"), "started\nfinished\n", `Unexpected execution or completion count for ${proof.id}`);
+    proof.terminal = await until(`terminal status for ${proof.id}`, async () => {
+      const { result } = await owner.tool("bg_task_status", { id: proof.id, verbose: true });
+      const text = result.content[0]?.text;
+      return /\bsucceeded\b/.test(text) && text;
+    });
+    proof.terminalObservedMs = performance.now() - released;
+  }
 }
 
 function foreground(index) {
@@ -209,12 +256,21 @@ try {
   stage = "first-tool";
   save();
   await Promise.all(hosts.map(async host => { host.proof.firstToolMs = (await host.tool("bg_task_list", {})).ms; }));
+  if (scenario === "mixed") {
+    stage = "mixed-workload";
+    save();
+    await mixedWorkload();
+  }
   report.verified = true;
 } catch (error) {
   report.firstFailure = { stage, error: String(error.stack ?? error), evidence: root };
 } finally {
   stage = "cleanup";
   save();
+  if (scenario === "mixed" && !existsSync(gate)) {
+    try { writeFileSync(gate, "release", { mode: 0o600 }); }
+    catch (error) { report.cleanupFailures.push(String(error)); }
+  }
   for (const result of await Promise.allSettled(hosts.map(host => host.close()))) {
     if (result.status === "rejected") report.cleanupFailures.push(String(result.reason));
   }
