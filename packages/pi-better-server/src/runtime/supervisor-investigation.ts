@@ -79,10 +79,10 @@ export function supervisorInvestigationRuntime(root: string, journal: Supervisor
         try { if (recipients.eventBinding(socket).writerId === writerId) return; } catch { /* The attachment was lost. */ }
         throw new InvestigationStopped("stale");
       };
-      const finish = (result: SupervisorInvestigation, draft?: { originalText: string; verification: string }): Receipt => {
+      const finish = (result: SupervisorInvestigation): Receipt => {
         if (!publish) return { status: result.status, investigation: result };
         const diagnosis = result.decision?.summary ?? `Investigation ${result.status}`;
-        const saved = journal.diagnose(publish, diagnosis, draft, result);
+        const saved = journal.diagnose(publish, diagnosis, undefined, result);
         return { status: saved.investigation?.status ?? result.status, investigation: saved.investigation };
       };
 
@@ -102,6 +102,7 @@ export function supervisorInvestigationRuntime(root: string, journal: Supervisor
         };
         await fresh();
         if (row?.investigation && row.investigation.status !== "running") {
+          if (publish && row.investigation.status === "accepted") journal.publishInvestigationReview(scope, publish.id);
           return { status: row.investigation.status, investigation: row.investigation };
         }
         // The Daemon does not resume or retry an unfinished effect after replacement in this wave.
@@ -141,12 +142,16 @@ export function supervisorInvestigationRuntime(root: string, journal: Supervisor
         const finishCurrent = () => {
           assertCurrent();
           const steering = decision.steering;
-          const draft = publish && steering?.intervention && optedIn()?.scenarios.includes(steering.intervention)
-            ? { originalText: steering.text, verification: steering.verification } : undefined;
-          return finish({ ...investigation!, status: "accepted", decision, evidence: cited.flatMap(id => {
+          const result: SupervisorInvestigation = { ...investigation!, status: "accepted", decision, evidence: cited.flatMap(id => {
             const reference = evidence.get(id);
-            return reference ? [reference] : [];
-          }) }, draft);
+            if (reference) return [reference];
+            return row && id === "observation" ? [{ id, source: "observation", target: row.id, excerpt: row.evidence }] : [];
+          }) };
+          if (!publish) return finish(result);
+          const saved = journal.acceptInvestigation(publish, result, subject.id,
+            !!steering?.intervention && optedIn()?.scenarios.includes(steering.intervention) === true);
+          if (saved.investigation?.status === "accepted") journal.publishInvestigationReview(scope, saved.id);
+          return { status: saved.investigation?.status ?? "unavailable", investigation: saved.investigation };
         };
         return withSupervisorRecipientWriter(root, scope, writerId, finishCurrent) ?? finish({ ...investigation, status: "stale" });
       } catch (error) {

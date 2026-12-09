@@ -84,17 +84,23 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   delete env.PI_SERVER_RUNTIME_MANIFEST;
   delete env.PI_SERVER_GUARDIAN_REBIND;
   delete env.PI_SERVER_GUARDED_CHILD;
-  const daemon = fork(new URL("../../pi-better-server/test/support/work-daemon.ts", import.meta.url), [], {
-    execArgv:["--import", "tsx"], env, stdio:["ignore", "ignore", "inherit", "ipc"],
-  });
-  const exited = once(daemon, "exit");
-  let session;
+  let daemon, exited, session, browser, approvedReview;
+  async function startDaemon() {
+    daemon = fork(new URL("../../pi-better-server/test/support/work-daemon.ts", import.meta.url), [], {
+      execArgv:["--import", "tsx"], env, stdio:["ignore", "ignore", "inherit", "ipc"],
+    });
+    exited = once(daemon, "exit");
+    await Promise.race([once(daemon, "message"), exited.then(([code]) => { throw Error(`Investigation daemon exited before ready (${code})`); })]);
+  }
+  async function stopDaemon() {
+    if (daemon.exitCode === null && daemon.signalCode === null) daemon.send("stop");
+    const timeout = setTimeout(() => daemon.kill("SIGKILL"), 4000);
+    try { await exited; } finally { clearTimeout(timeout); }
+  }
   t.after(async () => {
     try {
       if (session) { await session.extensionRunner.emit({type:"session_shutdown", reason:"quit"}); session.dispose(); }
-      if (daemon.exitCode === null && daemon.signalCode === null) daemon.send("stop");
-      const timeout = setTimeout(() => daemon.kill("SIGKILL"), 4000);
-      try { await exited; } finally { clearTimeout(timeout); }
+      await stopDaemon();
     } finally {
       if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
       if (prevStall === undefined) delete process.env.PI_BETTER_STALL_MS; else process.env.PI_BETTER_STALL_MS = prevStall;
@@ -102,7 +108,7 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
       rmSync(root, {recursive:true, force:true});
     }
   });
-  await Promise.race([once(daemon, "message"), exited.then(([code]) => { throw Error(`Investigation daemon exited before ready (${code})`); })]);
+  await startDaemon();
   process.env.PI_CODING_AGENT_DIR = agentDir;
   process.env.PI_BETTER_STALL_MS = "1";
   const settingsManager = SettingsManager.inMemory({});
@@ -135,9 +141,10 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   await session.bindExtensions({mode:"print", onError:error => t.diagnostic(error.stack ?? error.error)});
   const web = await consoleServer(t, agentDir);
   const origin = new URL(web.url).origin;
-  const api = async (op, fields = {}) => {
-    const response = await fetch(origin + "/api", {method:"POST", headers:{origin, "content-type":"application/json", authorization:`Bearer ${web.token}`},
+  const post = (op, fields = {}) => fetch(origin + "/api", {method:"POST", headers:{origin, "content-type":"application/json", authorization:`Bearer ${web.token}`},
       body:JSON.stringify({action:"supervisor_reviews", op, ...fields})});
+  const api = async (op, fields = {}) => {
+    const response = await post(op, fields);
     const data = await response.json();
     assert.equal(response.status, 200, JSON.stringify(data));
     return data.result;
@@ -172,7 +179,7 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   assert.equal(steer().length, 0);
 
   if (process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1") {
-    const browser = consoleBrowser(t, "investigation");
+    browser = consoleBrowser(t, "investigation");
     await browser("open", `${origin}/supervisor/events?${new URLSearchParams({...scope, eventId:find.id})}#${web.token}`);
     await browser("wait", "--text", "Repeated read");
     await browser("wait", "--text", find.investigation.runId);
@@ -193,6 +200,7 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
       return review.receipt && review;
     });
     const {receipt} = confirmed;
+    approvedReview = confirmed;
     assert.deepEqual(steer().map(entry => [entry.id, entry.content]), [[receipt.entryId, approved]]);
     assert.ok(SessionManager.open(manager.getSessionFile()).getBranch().some(entry => entry.id === receipt.entryId));
     assert.equal(confirmed.approvedText, approved);
@@ -256,6 +264,91 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   assert.deepEqual((await api("list")).reviews.map(review => review.id), [find.reviewId]);
   assert.equal(steer().length, process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1" ? 1 : 0);
   assert.equal(rounds, 4, "deselection does not wake the owner");
+
+  await stopDaemon();
+  const logPaths = [join(tmpdir(), "pi-better-subagents", "runs", find.investigation.runId, "output.log"),
+    join(agentDir, "subagents", "results", find.investigation.runId, "output.log")];
+  assert.ok(logPaths.some(existsSync), "the managed fixture produced an original run log");
+  for (const path of logPaths) rmSync(path, {force:true});
+
+  const { openStore } = await import("../../operation-coordinator/src/store.ts");
+  const store = openStore({path:join(agentDir, "operation-coordinator.sqlite")});
+  const legacyId = "legacy-finding-fixture", pendingId = "interrupted-finding-fixture";
+  const observation = {trigger:"repeated-read", at:1, branch:find.branch, outcome:find.outcome, outcomeRevision:find.outcomeRevision,
+    settingsRevision:"fixture", evidence:"An earlier archive investigation", timing:"Fixture observation",
+    gate:{source:"Rule", result:"review", reason:"Repeated reads"}};
+  try {
+    const journal = store.supervisorEvents();
+    // Legacy rows retain their scope revision as the subject selector when no stable subject ID was recorded.
+    const legacy = journal.record(scope, {...observation, id:legacyId, evidenceRevision:"legacy-evidence"});
+    const run = {version:1, runId:"sa_legacy_1", attemptId:"legacy-attempt", status:"running"};
+    journal.startInvestigation(legacy, run);
+    journal.diagnose(legacy, "Legacy finding", undefined, {...run, status:"accepted",
+      decision:{disposition:"no-action", summary:"Legacy finding", evidence:["legacy-ref"]},
+      evidence:[{id:"legacy-ref", source:"file", target:"removed-source.txt"}]});
+    const scoping = {...observation, subjectId:find.subjectId};
+    for (let index = 0; index < 32; index++) journal.record(scope, {...scoping, id:`other-history-${index}`, evidenceRevision:`other-evidence-${index}`,
+      ...(index === 0 && {trigger:"healthy-wait"})});
+    for (const [id, owner, patch] of [
+      ["foreign-workspace", {...scope, workspace:join(root, "sibling-workspace")}, {}],
+      ["foreign-session", {...scope, sessionId:"sibling-session"}, {}],
+      ["foreign-subject", scope, {subjectId:"sibling-subject"}],
+      ["foreign-branch", scope, {branch:"sibling-branch"}],
+    ]) journal.record(owner, {...scoping, ...patch, id, evidenceRevision:id});
+    const pending = journal.record(scope, {...scoping, id:pendingId, evidenceRevision:"interrupted-evidence"});
+    const interruptedRun = {version:1, runId:"sa_interrupted_1", attemptId:"interrupted-attempt", status:"running"};
+    journal.startInvestigation(pending, interruptedRun);
+    journal.acceptInvestigation(pending, {...interruptedRun, status:"accepted", decision:find.investigation.decision}, find.subjectId, true);
+    assert.equal(journal.get(scope, pendingId).reviewId, null);
+  } finally { store.close(); }
+  await startDaemon();
+
+  const selection = {...scope, subjectId:find.subjectId, eventBranch:find.branch};
+  const ref = {...selection, eventId:find.id, evidenceId:find.investigation.evidence[0].id};
+  const first = await api("event-history", selection);
+  const second = await api("event-history", {...selection, cursor:first.nextCursor});
+  assert.equal(first.events.length, 32);
+  assert.deepEqual([...first.events, ...second.events].map(row => row.id), [pendingId,
+    ...Array.from({length:32}, (_, index) => `other-history-${31-index}`), find.id]);
+  assert.equal(second.nextCursor, undefined);
+  const restored = await api("event-detail", {...selection, eventId:find.id});
+  assert.deepEqual([restored.outcomeRevision, restored.evidenceRevision, restored.investigation, restored.reviewId],
+    [find.outcomeRevision, find.evidenceRevision, find.investigation, find.reviewId]);
+  if (approvedReview) assert.deepEqual([restored.delivery.approvedText, restored.delivery.receipt], [approvedReview.approvedText, approvedReview.receipt]);
+  const interrupted = await api("event-detail", {...selection, eventId:pendingId});
+  assert.ok(interrupted.reviewId);
+  assert.equal((await api("event-review", {...selection, eventId:pendingId})).reviewId, interrupted.reviewId);
+  assert.deepEqual(new Set((await api("list")).reviews.map(row => row.id)), new Set([find.reviewId, interrupted.reviewId]));
+  const retained = await api("event-evidence", ref);
+  assert.deepEqual([retained.availability, retained.excerpt, retained.runId, retained.evidenceRevision],
+    ["retained", "The fixture points at the archive instead of the current build.", find.investigation.runId, find.evidenceRevision]);
+  for (const patch of [{workspace:join(root, "sibling-workspace")}, {sessionId:"sibling-session"}, {subjectId:"sibling-subject"},
+    {eventBranch:"sibling-branch"}, {eventId:"foreign-branch"}, {evidenceId:"someone-elses-reference"}]) {
+    const denied = await post("event-evidence", {...ref, ...patch});
+    assert.equal(denied.ok, false);
+    assert.match((await denied.json()).error, /unavailable/);
+  }
+  const legacyScope = {...scope, subjectId:find.outcomeRevision, eventBranch:find.branch};
+  const legacy = await api("event-evidence", {...legacyScope, eventId:legacyId, evidenceId:"legacy-ref"});
+  assert.deepEqual([legacy.availability, legacy.runId, legacy.attemptId, legacy.evidenceRevision, legacy.target, legacy.excerpt],
+    ["unavailable", "sa_legacy_1", "legacy-attempt", "legacy-evidence", "removed-source.txt", undefined]);
+  if (browser) {
+    await browser("open", `${origin}/supervisor/events?${new URLSearchParams({...scope, eventId:find.id})}#${web.token}`);
+    await browser("wait", "--text", "Open subject history");
+    await browser("find", "role", "link", "click", "--name", "Open subject history", "--exact");
+    await browser("wait", "--text", "Saved subject history");
+    const earlierWait = `[...document.querySelectorAll('.supervisor-event-heading')].some(node => node.textContent.startsWith('Healthy wait'))`;
+    assert.equal(await browser("eval", earlierWait), "false");
+    await browser("find", "role", "button", "click", "--name", "Load older events", "--exact");
+    await browser("wait", "--fn", earlierWait);
+    await browser("find", "text", "Investigation evidence", "click", "--exact");
+    await browser("find", "role", "button", "click", "--name", "Inspect evidence: build-map.txt", "--exact");
+    await browser("wait", "--text", retained.excerpt);
+    await browser("wait", "--text", "Evidence provenance");
+    if (process.env.PI_SUPERVISOR_SCREENSHOTS) await browser("screenshot", join(process.env.PI_SUPERVISOR_SCREENSHOTS, "1173-subject-history.png"), "--full");
+    t.diagnostic(JSON.stringify({site:"Supervisor Events after Daemon replacement", subjectId:find.subjectId, eventId:find.id,
+      runId:retained.runId, evidenceId:retained.id, reviewId:find.reviewId, replayedReviewId:interrupted.reviewId, pages:[first.events.length, second.events.length]}));
+  }
 });
 
 test("Supervisor route and module are served by the local console", async t => {

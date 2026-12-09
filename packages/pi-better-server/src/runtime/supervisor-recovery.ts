@@ -7,12 +7,13 @@ import { isSupervisorScopeRevision, supervisorSubject, supervisorSubjectOwner } 
 import { canonicalSupervisorSessionFile } from "./domain/background-service/managed-authority.domain.mjs";
 
 type Owner = { workspace: string; sessionId: string };
+type HistoryBinding = { branch: string; outcome: string; outcomeRevision: string };
 type Commitment = { id: string; outcome: string; action: string; verification: string;
   status: "accepted" | "attempted" | "failed" | "verified"; observed?: string; evidence?: string };
 type Update = Commitment & { entry: string; at: string };
 const commitmentKey = (item: Commitment) => JSON.stringify([item.outcome, item.id]);
 
-function readCommitments(branch: SessionEntry[], scopeRevision: string | undefined) {
+function readCommitments(branch: SessionEntry[], scopeRevision: string | undefined, binding?: string) {
   let outcome: string | undefined;
   const records = new Map<string, Update[]>();
   for (const entry of branch) {
@@ -21,7 +22,7 @@ function readCommitments(branch: SessionEntry[], scopeRevision: string | undefin
       outcome = (entry.data as { outcome?: { status?: string } } | null)?.outcome?.status === "active" ? entry.id : undefined;
     } else if (entry.customType === "pi-better-harness:supervisor-commitment") {
       const item = entry.data as Commitment | null;
-      if (!item || typeof item.id !== "string" || typeof item.outcome !== "string" ||
+      if (!item || typeof item.id !== "string" || typeof item.outcome !== "string" || binding !== undefined && item.outcome !== binding ||
           (!isSupervisorScopeRevision(item.outcome) && item.outcome !== outcome) || typeof item.action !== "string" ||
           typeof item.verification !== "string" || !["accepted", "attempted", "failed", "verified"].includes(item.status)) continue;
       const key = commitmentKey(item);
@@ -56,15 +57,16 @@ export function createSupervisorRecovery(root: string, sources: {
       return run(db);
     } finally { db.close(); }
   }
-  async function load(owner: Owner) {
+  async function load(owner: Owner, history?: HistoryBinding) {
     if (!sources.allowed(owner.sessionId)) return;
     const file = withRecovery(db => db.prepare("SELECT file FROM owners WHERE workspace=? AND session=?").get(owner.workspace, owner.sessionId)?.file);
     if (typeof file !== "string" || canonicalSupervisorSessionFile(file) !== file) return;
     const branch = await sources.branch(owner, file);
-    if (branch && sources.allowed(owner.sessionId)) {
+    if (branch && sources.allowed(owner.sessionId) && (!history || branch.some(entry => entry.id === history.branch))) {
       const scopedOwner = supervisorSubjectOwner(root, owner.workspace, owner.sessionId);
       const subject = scopedOwner && supervisorSubject(scopedOwner, branch);
-      return readCommitments(branch, subject?.revision);
+      const binding = history && (isSupervisorScopeRevision(history.outcomeRevision) ? history.outcomeRevision : history.outcome.split("/")[0]);
+      return readCommitments(branch, subject?.revision, binding);
     }
   }
   return {
@@ -74,8 +76,8 @@ export function createSupervisorRecovery(root: string, sources: {
       withRecovery(db => db.prepare(`INSERT INTO owners VALUES(?, ?, ?) ON CONFLICT(workspace, session)
         DO UPDATE SET file=excluded.file WHERE file<>excluded.file`).run(owner.workspace, owner.sessionId, path));
     },
-    async list(owner: Owner) {
-      const view = await load(owner);
+    async list(owner: Owner, history?: HistoryBinding) {
+      const view = await load(owner, history);
       if (!view) return { commitments: [], available: false };
       const histories = [...view.records.values()].reverse().slice(0, 32);
       // The live recipient knows the Assignment and attempt. One check of the newest
@@ -92,15 +94,15 @@ export function createSupervisorRecovery(root: string, sources: {
       const revision = setting(owner);
       return withRecovery(db => {
         const reminder = db.prepare("SELECT due FROM reminders WHERE workspace=? AND session=? AND outcome=? AND commitment=?");
-        return { available: true, commitments: histories.flatMap(history => {
-          const item = history.at(-1)!;
+        return { available: true, commitments: histories.flatMap(updates => {
+          const item = updates.at(-1)!;
           const scoped = isSupervisorScopeRevision(item.outcome);
           const live = verified.get(item.outcome) === true;
           const detached = checks.has(item.outcome) && checks.get(item.outcome) === undefined;
-          if (scoped && !live && !(detached && item.outcome === view.scopeRevision)) return [];
+          if (scoped && !history && !live && !(detached && item.outcome === view.scopeRevision)) return [];
           const due = reminder.get(owner.workspace, owner.sessionId, item.outcome, item.id)?.due;
           const active = (scoped ? live : item.outcome === view.outcome) && item.status !== "verified";
-          return [{ ...item, history, canRemind: !!revision && active && due === undefined,
+          return [{ ...item, history: updates, canRemind: !!revision && active && due === undefined,
             ...(typeof due === "number" && { reminder: { due, status: !active ? "retired" : due <= now() ? "due" : "scheduled" } }) }];
         }) };
       });

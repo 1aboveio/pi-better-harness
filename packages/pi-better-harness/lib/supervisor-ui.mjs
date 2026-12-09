@@ -455,6 +455,7 @@ function ownerActions(request, panel, status) {
 
 export function mountSupervisorEvents({request, content, actions, status}) {
   const params = new URLSearchParams(location.search);
+  let subjectId = params.get("subjectId");
   const filters = element("form", undefined, "supervisor-filters");
   const fields = new Map();
   for (const [key, label, choices] of [["workspace", "Workspace"], ["sessionId", "Session"],
@@ -484,7 +485,11 @@ export function mountSupervisorEvents({request, content, actions, status}) {
   const observation = element("div", undefined, "supervisor-subject-observation");
   const loadOwner = ownerActions(request, ownerPanel, status);
   content.replaceChildren(filters, coverage, observation, ownerPanel, panel);
-  const refresh = button("Refresh", () => { void loadOwner(scope); void load("live"); });
+  const refresh = button("Refresh", () => {
+    if (subjectId) return load("refresh");
+    void loadOwner(scope);
+    return load("live");
+  });
   refresh.prepend(icon("refresh-cw")); actions.replaceChildren(refresh);
 
   let scope = values(), after, before, busy = false, timer, generation = 0;
@@ -498,6 +503,8 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     if (cached?.snapshot === snapshot) return;
     const item = cached?.item ?? element("li");
     const details = element("details", undefined, "supervisor-event");
+    const selection = {workspace:row.workspace, sessionId:row.sessionId, eventId:row.id};
+    const scoped = {...selection, subjectId:row.subjectId, eventBranch:row.branch};
     details.open = cached?.item.firstChild.open ?? params.get("eventId") === row.id;
     const label = row.trigger === "healthy-wait" ? "Healthy wait" : state(row.trigger, "Observation");
     const heading = element("summary", label, "supervisor-event-heading");
@@ -514,28 +521,74 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     appendRecord(details, "Timing", row.timing);
     appendRecord(details, "Diagnosis", row.requested ? "Review requested" : row.diagnosis ?? (row.gate.result === "review" ? "Awaiting diagnosis" : "No diagnosis requested"));
     if (row.investigation) {
-      const { runId, status, decision, evidence } = row.investigation;
-      appendRecord(details, "Investigation run", { ID: runId, Status: state(status) });
+      const { runId, attemptId, status, decision, evidence } = row.investigation;
+      appendRecord(details, "Investigation run", { ID: runId, Attempt: attemptId, Status: state(status) });
       if (decision) appendRecord(details, "Investigation decision", { Disposition: state(decision.disposition), Summary: decision.summary,
         "Intervention type": decision.steering?.intervention, "Expected result": decision.steering?.expectedResult,
-        Verification: decision.steering?.verification, "Suggested next check": decision.followUp?.question });
-      if (evidence?.length) appendRecord(details, "Investigation evidence", evidence, true);
+        Verification: decision.steering?.verification, "Suggested next check": decision.followUp?.question,
+        "Reason for next check": decision.followUp?.reason });
+      if (evidence?.length) {
+        const references = element("details", undefined, "supervisor-record");
+        references.append(element("summary", "Investigation evidence"));
+        for (const ref of evidence) {
+          const result = element("div");
+          const open = button(`Inspect evidence: ${ref.target}`, async () => {
+            open.disabled = true;
+            try {
+              const source = await request("event-evidence", {...scoped, evidenceId:ref.id});
+              result.replaceChildren();
+              appendRecord(result, "Evidence provenance", { Source: source.source, Target: source.target, Reference: source.id,
+                Run: source.runId, Attempt: source.attemptId, "Tool call": source.toolCallId,
+                "Scope revision": source.scopeRevision, "Evidence revision": source.evidenceRevision });
+              appendRecord(result, source.availability === "retained" ? source.truncated ? "Retained excerpt (truncated)" : "Retained excerpt" : "Evidence unavailable",
+                source.excerpt ?? source.reason);
+            } catch (error) {
+              result.textContent = error.message;
+              open.disabled = false;
+            }
+          });
+          references.append(open, result);
+        }
+        details.append(references);
+      }
     }
     appendRecord(details, "Human disposition", state(row.disposition, "No decision recorded"));
+    if (row.remedy) appendRecord(details, "Proposed remedy", { Advice: row.remedy.originalText, Verification: row.remedy.verification });
+    if (row.feedback?.timing || row.feedback?.advice) appendRecord(details, "Operator feedback", row.feedback);
     if (row.delivery) appendRecord(details, "Delivery", { Status: row.delivery.status === "pending" ? "Confirmed · awaiting recipient receipt" : state(row.delivery.status), ID: row.delivery.id,
+      "Approved text": row.delivery.approvedText, Attempts: row.delivery.attempts,
       ...(row.delivery.receipt && { "Recipient receipt": row.delivery.receipt }) });
     if (row.trigger === "blocker-handoff" && row.delivery?.receipt) appendRecord(details, "Recovery", row.progress ?
       { Status: "Verified next step", "Tool result entry": row.progress.entryId } : "Awaiting observed progress");
     appendRecord(details, "Record IDs", { Event: row.id, Decision: row.decisionId, ...(row.reviewId && { Review: row.reviewId }) }, true);
     const controls = element("div", undefined, "actions");
-    const selection = {workspace:row.workspace, sessionId:row.sessionId, eventId:row.id};
     if (!scope.sessionId || !scope.workspace) controls.append(link("Open owner Events", eventsHref(selection)));
+    const historyLink = eventsHref(selection) + "&" + new URLSearchParams({subjectId:row.subjectId, eventBranch:row.branch});
+    if (row.subjectId && row.subjectId !== "none" && !subjectId) controls.append(link("Open subject history", historyLink));
+    if (subjectId) {
+      if (params.get("eventId") !== row.id) controls.append(link("Inspect saved event", historyLink));
+      const remedies = element("div");
+      const open = button("Inspect recovery commitments", async () => {
+        open.disabled = true;
+        try {
+          const data = await request("event-recovery", scoped);
+          appendRecord(remedies, "Recovery commitments", data.commitments.length ? data.commitments.map(({ action, verification, history }) => ({
+            Action: action, Verification: verification, History: history.map(update => ({ Status: state(update.status), Observation: update.observed, "Tool result": update.evidence })),
+          })) : data.available ? "No recorded recovery commitments." : "Recovery history unavailable for this branch.");
+        } catch (error) {
+          remedies.textContent = error.message;
+          open.disabled = false;
+        }
+      });
+      controls.append(open);
+      details.append(remedies);
+    }
     const invoke = (op, message) => async event => {
       const version = generation;
       const control = event.currentTarget;
       control.disabled = true;
       try {
-        const updated = await request(op, selection);
+        const updated = await request(op, subjectId ? scoped : selection);
         if (version !== generation) return;
         put(updated);
         status.textContent = message;
@@ -561,7 +614,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
 
   function schedule(delay = 3000) {
     clearTimeout(timer);
-    if (!document.hidden) timer = setTimeout(() => load("live"), delay);
+    if (!subjectId && !document.hidden) timer = setTimeout(() => load("live"), delay);
   }
   let subjectSnapshot;
   function showSubject(snapshot) {
@@ -586,6 +639,26 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     const version = generation;
     let retryDelay;
     try {
+      if (subjectId) {
+        if (mode === "live" && rows.size) return;
+        const owner = {...scope, subjectId};
+        const eventId = params.get("eventId"), eventBranch = params.get("eventBranch");
+        const [page, selected] = await Promise.all([
+          request("event-history", {...owner, ...(mode === "older" && {cursor:before})}),
+          mode !== "older" && eventId && eventBranch ? request("event-detail", {...owner, eventId, eventBranch}) : undefined,
+        ]);
+        if (version !== generation) return;
+        if (mode === "refresh") { rows.clear(); list.replaceChildren(); }
+        for (const row of page.events) {
+          if (mode !== "older" || !rows.has(row.id)) put(row);
+        }
+        if (selected) put(selected);
+        before = page.nextCursor;
+        empty.hidden = rows.size > 0;
+        footer.hidden = before === undefined;
+        coverage.textContent = "Saved subject history";
+        return;
+      }
       const initial = mode !== "older" && after === undefined;
       const [page, selected] = await Promise.all([
         request("events", {...scope, ...(mode === "older" ? {cursor:before} : {includeSubject:true, ...(after !== undefined && {after})})}),
@@ -603,9 +676,9 @@ export function mountSupervisorEvents({request, content, actions, status}) {
       empty.hidden = rows.size > 0;
       footer.hidden = before === undefined;
       if (page.hasMore) retryDelay = 100;
-    } catch {
+    } catch (error) {
       if (version === generation) {
-        coverage.textContent = "Events disconnected. Reconnecting from the last saved cursor.";
+        coverage.textContent = subjectId ? `Subject history unavailable. ${error.message}` : "Events disconnected. Reconnecting from the last saved cursor.";
         showSubject(undefined);
       }
     } finally {
@@ -619,6 +692,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     event.preventDefault();
     generation++;
     scope = values();
+    subjectId = null;
     params.delete("eventId");
     history.replaceState(null, "", location.pathname + "?" + new URLSearchParams(scope));
     before = after = undefined;
@@ -632,6 +706,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
   addEventListener("pagehide", () => clearTimeout(timer));
   addEventListener("pageshow", event => { if (event.persisted) void load("live"); });
   document.addEventListener("visibilitychange", () => document.hidden ? clearTimeout(timer) : void load("live"));
-  void loadOwner(scope);
+  if (subjectId) ownerPanel.hidden = true;
+  else void loadOwner(scope);
   void load("live");
 }

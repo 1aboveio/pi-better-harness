@@ -1,10 +1,13 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/supervisor-events.ts. Do not edit directly.
 // Generated from packages/operation-coordinator/src/supervisor-events.ts. Do not edit directly.
 import { columnJson, getRow, getRows, run } from "./sqlite.domain.mjs";
+import { SUPERVISOR_EVENT_BRANCH, SUPERVISOR_EVENT_SUBJECT, SUPERVISOR_PENDING_PUBLICATION } from "./supervisor-review-schema.domain.mjs";
 import { SupervisorReviews } from "./supervisor-reviews.domain.mjs";
 function event(row) {
+    const { publishReview: _, ...observation } = columnJson(row, "observation_json");
     return {
-        ...columnJson(row, "observation_json"),
+        ...observation,
+        subjectId: observation.subjectId ?? observation.outcomeRevision,
         sequence: row.seq,
         workspace: row.workspace,
         sessionId: row.session_id,
@@ -67,6 +70,19 @@ export class SupervisorEvents {
         const page = rows.slice(0, limit).map(event);
         return { events: page, cursor, nextCursor: rows.length > limit ? page.at(-1)?.sequence : undefined };
     }
+    history(scope, before) {
+        this.alive();
+        const rows = getRows(this.ctx, `SELECT * FROM supervisor_events WHERE workspace = ? AND session_id = ?
+            AND ${SUPERVISOR_EVENT_SUBJECT} = ?${scope.branch === undefined ? "" : ` AND ${SUPERVISOR_EVENT_BRANCH} = ?`}
+            ${before === undefined ? "" : "AND seq < ?"} ORDER BY seq DESC LIMIT 33`, scope.workspace, scope.sessionId, scope.subjectId, ...(scope.branch === undefined ? [] : [scope.branch]), ...(before === undefined ? [] : [before]));
+        const events = rows.slice(0, 32).map(event);
+        return { events, nextCursor: rows.length > 32 ? events.at(-1)?.sequence : undefined };
+    }
+    historyEvent(scope, id) {
+        const row = this.get(scope, id);
+        if (row && row.branch === scope.branch && row.subjectId === scope.subjectId)
+            return row;
+    }
     request(row) {
         this.alive();
         run(this.ctx, `UPDATE supervisor_events SET requested = 1 WHERE seq = ? AND requested = 0 AND review_id IS NULL`, row.sequence);
@@ -75,6 +91,46 @@ export class SupervisorEvents {
         this.alive();
         run(this.ctx, `UPDATE supervisor_events SET observation_json = json_set(observation_json, '$.investigation', json(?))
             WHERE seq = ? AND diagnosis IS NULL AND json_extract(observation_json, '$.investigation') IS NULL`, JSON.stringify(investigation), row.sequence);
+    }
+    /** Persist the validated decision and its publication intent before attempting the review. */
+    acceptInvestigation(row, result, subjectId, publishReview) {
+        this.alive();
+        if (result.status !== "accepted" || !result.decision || publishReview && !result.decision.steering) {
+            throw new Error("Invalid accepted Supervisor investigation.");
+        }
+        return this.ctx.transaction(() => {
+            const current = this.get(row, row.id);
+            if (current.investigation?.status !== "running" || current.investigation.attemptId !== result.attemptId ||
+                current.investigation.runId !== result.runId || current.diagnosis !== null || current.reviewId)
+                return current;
+            run(this.ctx, `UPDATE supervisor_events SET diagnosis = ?, requested = 0, observation_json =
+                json_set(observation_json, '$.investigation', json(?), '$.subjectId', ?, '$.publishReview', json(?)) WHERE seq = ?`, result.decision.summary, JSON.stringify(result), subjectId, JSON.stringify(publishReview), current.sequence);
+            return this.get(row, row.id);
+        });
+    }
+    /** The stable review source key reconciles a review already created for this event. */
+    publishInvestigationReview(scope, id) {
+        this.alive();
+        return this.ctx.transaction(() => {
+            const pending = getRow(this.ctx, `SELECT * FROM supervisor_events WHERE id = ? AND workspace = ? AND session_id = ?
+                AND ${SUPERVISOR_PENDING_PUBLICATION}`, id, scope.workspace, scope.sessionId);
+            if (!pending)
+                return this.get(scope, id);
+            const current = event(pending);
+            const steering = current.investigation?.decision?.steering;
+            if (current.investigation?.status !== "accepted" || !steering)
+                return current;
+            const review = new SupervisorReviews(this.ctx, this.alive).recordReview({ ...this.source(current),
+                originalText: steering.text, verification: steering.verification }).record;
+            run(this.ctx, `UPDATE supervisor_events SET review_id = ? WHERE seq = ?`, review.id, current.sequence);
+            return this.get(scope, id);
+        });
+    }
+    pendingInvestigationReviews(after = 0) {
+        this.alive();
+        return getRows(this.ctx, `SELECT id, workspace, session_id, seq FROM supervisor_events WHERE ${SUPERVISOR_PENDING_PUBLICATION}
+            AND seq > ? ORDER BY seq LIMIT 16`, after).map(row => ({ id: row.id, workspace: row.workspace,
+            sessionId: row.session_id, sequence: row.seq }));
     }
     requested(scope, after = 0) {
         this.alive();

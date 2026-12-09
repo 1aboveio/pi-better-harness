@@ -51,6 +51,10 @@ test("recovery lists and schedules only the current Assignment attempt's commitm
   attached = true;
   assignment = retry;
   assert.deepEqual((await recovery.list(owner)).commitments.map(item => item.id), [replacement.id]);
+  const history = { branch: user.id, outcome: original.data.outcome, outcomeRevision: original.data.outcome };
+  const originalHistory = await recovery.list(owner, history);
+  assert.deepEqual(originalHistory.commitments.map(item => [item.id, item.canRemind]), [[original.id, false]]);
+  assert.deepEqual(await recovery.list(owner, { ...history, branch: "foreign-branch" }), { available: false, commitments: [] });
   await assert.rejects(recovery.schedule(owner, selection(original.id)), /commitment changed/);
   assert.deepEqual(await recovery.schedule(owner, selection(replacement.id)), { due: 61_000 });
   assert.deepEqual((await recovery.list(owner)).commitments[0]?.reminder, { due: 61_000, status: "scheduled" });
