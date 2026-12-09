@@ -89,7 +89,10 @@ test('legacy seeding is bounded, durable across restart and never repeats a comp
     assert.deepEqual(h.store.seedPendingParentCallbacks(),{done:true,seeded:88});
     assert.equal(reader.prepare('SELECT COUNT(*) AS n FROM background_parent_callbacks').get()?.n,601);
     h.store.setParentCallbackPending('task-history-00001',false);
-    h.reopen();assert.deepEqual(h.store.seedPendingParentCallbacks(),{done:true,seeded:0});
+    h.reopen();
+    reader.exec('BEGIN IMMEDIATE');
+    try { assert.deepEqual(h.store.seedPendingParentCallbacks(),{done:true,seeded:0}); }
+    finally { reader.exec('ROLLBACK'); }
     assert.equal(reader.prepare("SELECT COUNT(*) AS n FROM background_parent_callbacks WHERE operation_id='history-00001'").get()?.n,0);
     assert.equal(reader.prepare("SELECT COUNT(*) AS n FROM background_parent_callbacks WHERE operation_id='new-callback'").get()?.n,1);
     reader.close();h.closeStore();

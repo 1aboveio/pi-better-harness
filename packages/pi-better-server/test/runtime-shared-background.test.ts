@@ -168,8 +168,14 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
       const inboxLock = new DatabaseSync(join(previousRepair, "background.sqlite"));
       try {
         inboxLock.exec("BEGIN EXCLUSIVE");
+        const replayLock = new DatabaseSync(join(hosts[0].root, SHARED_BACKGROUND_DATABASE), { timeout: 250 });
+        try {
+          replayLock.exec("BEGIN IMMEDIATE");
+          signal("inspect");
+          await until("both exact replays while the coordinator writer is held", () => participants.every(name => existsSync(pathFor(name, "replay"))));
+          for (const name of participants) assert.deepEqual(read(pathFor(name, "replay")), expected);
+        } finally { replayLock.close(); }
         signal("finish");
-        signal("inspect");
         await until("both terminal views", () => participants.every(name => existsSync(pathFor(name, "result"))));
       } finally { inboxLock.close(); }
       const results = participants.map(name => read(pathFor(name, "result")));

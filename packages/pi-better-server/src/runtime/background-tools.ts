@@ -599,21 +599,27 @@ export async function createBackgroundTools(root: string, instance: string, drai
                     throw new Error('Invalid Background tool parameters');
                 const mutation = !sharedStop && !sharedRead && !['bg_task_list', 'bg_task_status', 'bg_task_log', 'bg_task_wait_list', 'bg_status'].includes(record.tool);
                 const admission = ['bg_task_spawn', 'bg_task_spawn_batch', 'bg_task_watch', 'bg_task', 'wait_for_operations'].includes(record.tool);
-                const prior = journal.read(key, record.key);
-                if (admission && draining() && !prior)
+                if (admission && draining() && !journal.read(key, record.key))
                     throw new Error('runtime-draining: new Background execution deferred for upgrade');
                 if (mutation) {
                     shared?.onStage?.('before-admission');
                     assertAdmission();
-                    const accepted = journal.accept(key, record.key, authority.backgroundDigest({ tool: record.tool, params: record.params,
-                        ...(shared ? { branch: record.branchIds.at(-1) ?? null } : {}) }),
-                        shared?.owner ?? { instance, pid: record.pid, start: record.start }, shared && { capacity: SHARED_EXECUTION_CAPACITY });
+                    const digest = authority.backgroundDigest({ tool: record.tool, params: record.params,
+                        ...(shared ? { branch: record.branchIds.at(-1) ?? null } : {}) });
+                    const existing: BackgroundRequest | undefined = shared ? journal.read(key, record.key) : undefined;
+                    // A matching shared record is already admitted. Reading it takes no writer slot.
+                    const replay = existing?.sharedExecution && existing.digest === digest ? existing : undefined;
+                    if (replay) lease.store.coordinationStatus();
+                    const accepted = replay ? { prior: true, record: replay }
+                        : journal.accept(key, record.key, digest, shared?.owner ?? { instance, pid: record.pid, start: record.start },
+                            shared && { capacity: SHARED_EXECUTION_CAPACITY });
                     if (accepted.prior) {
-                        if (shared && accepted.record.state !== 'returned' && executionOwnerAbsent(accepted.record.writerFence)) {
-                            const receipt = journal.recoverShared(accepted.record, missingBackgroundReceipt(accepted.record, true), executionOwnerAbsent)?.result;
+                        const original: BackgroundRequest = accepted.record;
+                        if (shared && original.state !== 'returned' && executionOwnerAbsent(original.writerFence)) {
+                            const receipt = journal.recoverShared(original, missingBackgroundReceipt(original, true), executionOwnerAbsent)?.result;
                             if (receipt) return receipt;
                         }
-                        return accepted.record.result ?? missingBackgroundReceipt(accepted.record, false);
+                        return original.result ?? missingBackgroundReceipt(original, false);
                     }
                     shared?.onStage?.('accepted');
                     journal.dispatch(key, record.key, shared?.owner);

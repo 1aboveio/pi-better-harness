@@ -77,6 +77,7 @@ export default function (pi: ExtensionAPI) {
       const expected = await invoke();
       const id = expected.details?.id;
       if (expected.details?.operationId) receipt = { taskId: id, operationId: expected.details.operationId };
+      if (callbacks) write("replay", expected);
       phase = "terminal-snapshot";
       let terminal;
       const deadline = Date.now() + 10000;

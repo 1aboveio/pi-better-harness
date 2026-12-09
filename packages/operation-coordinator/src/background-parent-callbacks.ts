@@ -84,6 +84,9 @@ export function listRecentBackgroundTerminals(ctx: StoreContext, options: Recent
 
 /** Call from the canonical manager in bounded batches, yielding between pages. */
 export function seedPendingParentCallbacks(ctx: StoreContext, options: { limit?: number } = {}): { done: boolean; seeded: number } {
+    if (getRow(ctx, 'SELECT done FROM background_parent_callback_migration WHERE singleton=1')?.done === 1) {
+        return { done: true, seeded: 0 };
+    }
     return ctx.transaction(() => {
         const migration = getRow(ctx, 'SELECT * FROM background_parent_callback_migration WHERE singleton=1')!;
         if (Number(migration.done)) return { done: true, seeded: 0 };
