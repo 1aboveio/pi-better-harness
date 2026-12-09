@@ -167,6 +167,34 @@ function checkImplementation(moduleRoot, generation) {
   return { moduleRoot, files: observed };
 }
 
+function captureFinalWorkerFailure(path, requestKey, foregroundPid, modelRequested, gate) {
+  const evidence = { at: Date.now(), requestKey, foregroundPid, modelRequested, gate: gate && { ...gate } };
+  try {
+    assert.ok(typeof requestKey === "string" && requestKey.length && foregroundPid);
+    const db = new DatabaseSync(path, { readOnly: true, timeout: 0 });
+    try {
+      // A single read transaction keeps the journal rows on the same WAL snapshot.
+      db.exec("BEGIN");
+      const intent = db.prepare(`SELECT owner, result IS NOT NULL AS hasReceipt,
+        json_extract(result, '$.details.status') AS status, json_extract(result, '$.details.runId') AS runId
+        FROM shared_subagent_intents_v1 WHERE key=? AND json_extract(writer, '$.pid')=?`).get(requestKey, foregroundPid);
+      evidence.intent = intent ? { receipt: intent.hasReceipt ? { status: intent.status, runId: intent.runId } : null } : null;
+      if (intent) {
+        evidence.attempts = db.prepare(`SELECT id, outcome, data FROM shared_subagent_attempts_v1
+          WHERE owner=? AND key=? LIMIT 4`).all(intent.owner, requestKey).map(({ id, outcome, data }) => {
+          const { state, pid, writerPid, bootstrapped, sharedSpawnStart, sharedWriterStart } = JSON.parse(data);
+          return { id, outcome, state, pid, writerPid, bootstrapped: bootstrapped === true, sharedSpawnStart, sharedWriterStart };
+        });
+        evidence.slots = db.prepare(`SELECT id AS attemptId FROM shared_subagent_slots_v1
+          WHERE owner=? AND key=? LIMIT 4`).all(intent.owner, requestKey);
+      }
+    } finally { db.close(); }
+  } catch (error) {
+    evidence.readError = { code: error.code ?? error.name, sqliteCode: error.errcode };
+  }
+  return evidence;
+}
+
 function history() {
   const db = new DatabaseSync(coordinatorPath, { readOnly: true });
   try {
@@ -621,6 +649,10 @@ try {
     const key = createHash("sha256").update(workerPrompt).digest("hex");
     writeFileSync(join(root, `control-${key}.json`), JSON.stringify({ holdForForegroundExit: true }));
     const finalWorker = await b.tool("subagent_spawn", { ...workerParams, prompt: workerPrompt, callback: false });
+    if (finalWorker.isError) {
+      report.finalWorkerFailure = captureFinalWorkerFailure(coordinatorPath, finalWorker.toolCallId, b.child.pid,
+        modelRequests.includes(workerPrompt), offline.gate(key));
+    }
     assert.equal(finalWorker.isError, false, JSON.stringify(finalWorker));
     await until("Final owned worker did not reach the model", () => modelRequests.includes(workerPrompt));
     const db = new DatabaseSync(coordinatorPath, { readOnly: true });
