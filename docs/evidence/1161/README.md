@@ -22,6 +22,8 @@ The table shows the maximum across three fresh trials per side, rounded up as in
 
 **Direct's CPU result sits at the sampler's resolution, and one repetition independently exceeds the allowance.** Each foreground's `ps` reading advanced by exactly 10 ms in all six baseline and candidate repetitions. For the highest reported candidate rate, 40 ms over 3.066 s yields 13.0463 CPU-ms/s, just 0.142 ms of CPU above its 39.858 ms allowance. The samples do not resolve the `ps` rounding error at either endpoint. The sum of each foreground's `process.cpuUsage()` deltas over intervals strictly inside the third candidate window is 41.145 ms, already above its whole-window allowance of 39.884 ms. The other two lower bounds fall below their allowances and their upper bounds cross them. Retain the budget result and keep the Node measurements separate from the budget sampler. [Per-PID readings](retained-accounting.json)
 
+The per-window CPU allowance uses the original ceiling for that mode multiplied by the observed duration in seconds. For example, Embedded baseline repetition 1 consumed 150 CPU-ms in 3.066 s against an allowance of 180.894 CPU-ms at 59 CPU-ms/s. [Per-PID readings](retained-accounting.json)
+
 ## Idle and active load differ
 
 Embedded idle-only CPU dropped at 16 and 32 Pi, from 165.69 to 52.07 CPU-ms/s and from 691.78 to 214.36 CPU-ms/s in the observed pairs. Under the three-task mixed workload, active CPU rose from 540.54 to 730.76 CPU-ms/s at 16 Pi and from 535.71 to 935.67 CPU-ms/s at 32 Pi. Candidate mixed active RSS was 8,835.25 MiB at 16 Pi and 17,123.03 MiB at 32 Pi, versus 10,427.72 and 17,156.88 MiB on baseline. The 16-Pi mixed active lag also rose, from 35.65 to 63.90 ms. The idle-only and mixed windows answer different questions. One pair per scale cell supports an observed workload comparison without establishing the size of an effect on a quiet or different machine.
@@ -55,7 +57,32 @@ env -i PATH="$PATH" TMPDIR="$private_tmp" npm_config_cache="$offline_cache" \
 node scripts/performance/summarize-installed-runtime.mjs "$baseline_output" "$candidate_output"
 ```
 
-The current simultaneous driver adds install and optional Doctor identity checks and requires clean shutdown for `verified`. The ordinary idle summarizer matched the older implementation byte-for-byte on the same retained capture. The historical pair uses the retained ordered driver from #1160 with `PI_BASELINE_STARTUP_BATCH=2` and `PI_BASELINE_SCENARIO=historical` on both sides. [Ordered protocol and archive](../1160/README.md)
+The current simultaneous driver adds install and optional Doctor identity checks and requires clean shutdown for `verified`. The ordinary idle summarizer matched the older implementation byte-for-byte on the same retained capture.
+
+To reproduce the four-Pi budget table, use `idle`, count `4` and three distinct output directories per build in each mode. Run each pair serially on the same host. Run baseline first for repetitions 1 and 3, and candidate first for repetition 2. For warm Daemon, use the staged manifest for the build under test. For each mode, set `budget_root` to the directory that contains the trials and pass all six directories to the summarizer. In the retained captures, use `idle-e4` with an empty `budget_prefix` for Embedded, or `warm-and-direct-e4` with `daemon-` for warm Daemon and `direct-` for Direct. The `budgets` output contains one row per build for that mode.
+
+```bash
+node scripts/performance/summarize-installed-runtime.mjs \
+  "$budget_root/${budget_prefix}baseline-1" "$budget_root/${budget_prefix}baseline-2" "$budget_root/${budget_prefix}baseline-3" \
+  "$budget_root/${budget_prefix}candidate-1" "$budget_root/${budget_prefix}candidate-2" "$budget_root/${budget_prefix}candidate-3"
+```
+
+**Embedded historical replay.** Set `ordered_runner` to the retained #1160 driver (SHA-256 `88aa7bb6254e1ad881d615caeb365099d9d9ce1335700e4bab9947bba4982139`). Run once per build, with a fresh output each time. The runner starts two Pi at a time and waits for their `get_state` replies before starting the next pair. All 17 participate in the workload. The linked instructions describe how to reconstruct the ordered startup protocol. [Ordered driver reconstruction](../1160/README.md#local-replay)
+
+```bash
+env -i PATH="$PATH" TMPDIR="$private_tmp" npm_config_cache="$offline_cache" \
+  PI_BASELINE_SCENARIO=historical PI_BASELINE_STARTUP_BATCH=2 PI_BASELINE_SHUTDOWN_BATCH=2 \
+  node "$ordered_runner" "$fixture" "$output" embedded 17 3000
+```
+
+**Warm Daemon historical replay.** Use the current simultaneous driver and set `manifest` to the staged runtime for the build under test. Run once per build with fresh output and a short unused `transport` directory. The 17 foregrounds start together and attach to the warmed runtime. [Warm Daemon fixture and manifest](../1162/README.md#warm-daemon-attach)
+
+```bash
+env -i PATH="$PATH" TMPDIR="$private_tmp" npm_config_cache="$offline_cache" \
+  PI_BASELINE_SCENARIO=historical PI_BASELINE_SHUTDOWN_BATCH=2 \
+  PI_BASELINE_DAEMON_RUNTIME_MANIFEST="$manifest" \
+  node scripts/performance/measure-installed-runtime.mjs "$fixture" "$output" daemon 17 3000 "$transport"
+```
 
 ## Installed correctness and platform evidence
 

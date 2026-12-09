@@ -75,7 +75,7 @@
     "psCpuMs": 150,
     "innerCpuMs": 127.93700000000001,
     "outerCpuMs": 521.739,
-    "limitCpuMs": 39.858
+    "limitCpuMs": 180.894
   },
   {
     "group": "idle-e4",
@@ -153,7 +153,7 @@
     "psCpuMs": 170,
     "innerCpuMs": 124.45599999999999,
     "outerCpuMs": 524.537,
-    "limitCpuMs": 39.949
+    "limitCpuMs": 181.307
   },
   {
     "group": "idle-e4",
@@ -231,7 +231,7 @@
     "psCpuMs": 160,
     "innerCpuMs": 121.97999999999999,
     "outerCpuMs": 490.223,
-    "limitCpuMs": 39.832
+    "limitCpuMs": 180.776
   },
   {
     "group": "idle-e4",
@@ -309,7 +309,7 @@
     "psCpuMs": 60,
     "innerCpuMs": 42.342999999999996,
     "outerCpuMs": 397.92600000000004,
-    "limitCpuMs": 39.871
+    "limitCpuMs": 180.953
   },
   {
     "group": "idle-e4",
@@ -387,7 +387,7 @@
     "psCpuMs": 50,
     "innerCpuMs": 41.076,
     "outerCpuMs": 313.046,
-    "limitCpuMs": 39.858
+    "limitCpuMs": 180.894
   },
   {
     "group": "idle-e4",
@@ -465,7 +465,7 @@
     "psCpuMs": 40,
     "innerCpuMs": 36.082,
     "outerCpuMs": 355.09299999999996,
-    "limitCpuMs": 39.975
+    "limitCpuMs": 181.425
   },
   {
     "group": "warm-and-direct-e4",
