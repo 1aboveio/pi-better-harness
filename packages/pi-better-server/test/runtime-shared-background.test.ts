@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -7,8 +8,10 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { executionOwnerAbsent } from "../src/runtime/shared-background.ts";
+import { RuntimeResultSupervision } from "../src/runtime/result-supervision.ts";
+import { executionOwnerAbsent, openSharedBackground } from "../src/runtime/shared-background.ts";
 import { openStore, SHARED_BACKGROUND_DATABASE } from "../../operation-coordinator/index.ts";
+import { createLocalSupervisor, supervisorPaths } from "../../pi-better-background-tasks/src/supervisor/index.ts";
 // @ts-expect-error Generated admission identity implementation.
 import { readAdmissionStartToken, readProcessStartTokenFresh } from "../src/runtime/domain/background-service/process-identity.domain.mjs";
 
@@ -22,6 +25,78 @@ test("shared ownership distinguishes a replaced PID from a live or ambiguous ide
   assert.equal(executionOwnerAbsent({ ...current, start: "different-start-token" }), true);
   assert.equal(executionOwnerAbsent({ ...current, start: "" }), false);
   assert.equal(executionOwnerAbsent(undefined), false);
+});
+
+test("shared result recovery respects a live owner and the task fence, then recovers a reused PID", {
+  skip: !["darwin", "linux"].includes(process.platform), timeout: 15000,
+}, async t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "pi-result-recovery-")));
+  t.after(() => rmSync(agent, { recursive: true, force: true }));
+  const durableOverride = process.env.PI_SUBAGENT_DURABLE_DIR;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  t.after(() => { if (durableOverride !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = durableOverride; });
+  const admitting = openSharedBackground(agent, randomUUID());
+  admitting.activate();
+  const store = openStore({ path: admitting.database, sharedBackground: true });
+  const observers: RuntimeResultSupervision[] = [];
+  const supervisor = createLocalSupervisor({ directory: admitting.supervisorDirectory });
+  let taskId: string | undefined;
+  try {
+    const operationId = "pre-existing-operation", token = "pre-existing-launch";
+    const launched = await supervisor.start({ token, operationId, argv: [process.execPath, "-e", "process.stdout.write('done')"], cwd: agent });
+    taskId = launched.taskId;
+    const paths = supervisorPaths(admitting.supervisorDirectory, taskId);
+    const deadline = Date.now() + 5000;
+    while (!existsSync(paths.result) && Date.now() < deadline) await delay(20);
+    assert.equal(supervisor.snapshot(taskId)?.status, "succeeded");
+
+    const owner = { kind: "parent-session", workspace: agent, sessionId: "original-session" } as const;
+    const journal = store.backgroundRequests();
+    journal.accept(owner.sessionId, "request", "digest", admitting.owner, { capacity: 4 });
+    journal.dispatch(owner.sessionId, "request", admitting.owner);
+    journal.operation(owner.sessionId, "request", { operationId, taskId, token }, admitting.owner);
+    const { operation: admitted } = store.registerOperation({ operationId, taskId, launchToken: token, owner, observer: { kind: "local-supervisor", version: "1" },
+      supervision: { hostId: "admitting-host" } });
+    store.handoffResultSupervision({ operationId, expectedHostId: "admitting-host", hostId: `server:${admitting.owner.instance}`,
+      epoch: admitting.owner.instance, directory: admitting.supervisorDirectory,
+      capability: { adapter: "background-results-v1", captured: {}, current: {} } });
+    journal.finish(owner.sessionId, "request", { taskId }, admitting.owner);
+
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    for (let index = 0; index < 2; index++) {
+      const epoch = randomUUID();
+      observers.push(new RuntimeResultSupervision(admitting.root, epoch, undefined, openSharedBackground(agent, epoch)));
+    }
+    assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "a live admitting owner retains publication authority");
+
+    const db = new DatabaseSync(admitting.database);
+    try {
+      db.prepare("UPDATE coordinator_state SET value=? WHERE key=?").run(
+        JSON.stringify({ ...admitting.owner, start: "replaced-process-start" }), `shared-background-operation-v1:${operationId}`);
+    } finally { db.close(); }
+    const fence = new DatabaseSync(paths.fenceDb);
+    try {
+      fence.exec("BEGIN IMMEDIATE");
+      t.mock.timers.tick(2000);
+      for (const observer of observers) observer.reconcile();
+      assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "peers defer while the per-task fence is held");
+      assert.ok(observers.every(observer => observer.metrics.inspections === 0));
+    } finally { fence.close(); }
+
+    t.mock.timers.tick(2000);
+    for (const observer of observers) observer.reconcile();
+    const operation = store.getOperation(operationId);
+    assert.equal(operation?.terminalRevision, 1);
+    assert.equal(operation.terminalOutcome, "succeeded");
+    assert.deepEqual(operation.owner, admitted.owner);
+    assert.deepEqual(journal.read(owner.sessionId, "request")?.writerFence, admitting.owner);
+    assert.equal(observers.reduce((total, observer) => total + observer.metrics.publications, 0), 1);
+  } finally {
+    await Promise.all(observers.map(observer => observer.close()));
+    t.mock.timers.reset();
+    if (taskId) await supervisor.stop(taskId);
+    store.close();
+  }
 });
 
 const faults = [undefined, "before-admission", "accepted", "during-execution", "before-result-commit", "after-stop-file"] as const;

@@ -19,11 +19,13 @@ const supervisorPeerCount = process.env.PI_BASELINE_SUPERVISOR_PEERS;
 const dropSupervisorHint = process.env.PI_BASELINE_SUPERVISOR_DROP_HINT === "1";
 const shutdownBatch = Number(process.env.PI_BASELINE_SHUTDOWN_BATCH ?? count);
 const expected = { embedded: "embedded", daemon: "managed", direct: "direct" }[mode];
-assert.ok(input && output && expected && [1, 3, 4, 16, 17, 18, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
-  "Usage: node measure-installed-runtime.mjs PREPARED NEW_OUTPUT embedded|daemon|direct [1|3|4|16|17|18|32] [WINDOW_MS] [NEW_TRANSPORT_DIR]");
+assert.ok(input && output && expected && [1, 2, 3, 4, 16, 17, 18, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
+  "Usage: node measure-installed-runtime.mjs PREPARED NEW_OUTPUT embedded|daemon|direct [1|2|3|4|16|17|18|32] [WINDOW_MS] [NEW_TRANSPORT_DIR]");
 assert.ok(process.env.npm_config_cache && isAbsolute(process.env.npm_config_cache), "Set npm_config_cache to an absolute fixture cache path");
-assert.ok(["idle", "mixed", "historical", "supervisor", "lifecycle"].includes(scenario),
-  "PI_BASELINE_SCENARIO must be idle, mixed, historical, supervisor, or lifecycle");
+assert.ok(["idle", "mixed", "historical", "supervisor", "lifecycle", "owner-observation"].includes(scenario),
+  "PI_BASELINE_SCENARIO must be idle, mixed, historical, supervisor, lifecycle, or owner-observation");
+assert.ok(scenario !== "owner-observation" || mode === "embedded" && [2, 17].includes(count),
+  "Owner observation requires an Embedded owner and 1 or 16 unrelated Pi sessions");
 assert.ok(scenario !== "historical" || count === 17 && mode !== "direct", "The shared historical fixture requires 17 Embedded or Daemon foregrounds");
 assert.ok(scenario !== "supervisor" || (supervisorPeerCount || count >= 4) && mode !== "direct", "Supervisor requires Embedded or Daemon foregrounds");
 assert.ok(!supervisorPeerCount || scenario === "supervisor" && ["1", "16"].includes(supervisorPeerCount) && count === Number(supervisorPeerCount) + 2,
@@ -59,7 +61,7 @@ const report = { mode, count, scenario, windowMs, shutdownBatch, source: artifac
 const env = { PATH: `${join(prepared, "pi", "node_modules", ".bin")}${delimiter}${process.env.PATH}`, HOME: home, LC_ALL: "C",
   TMPDIR: temp, TMP: temp, TEMP: temp, NODE_OPTIONS: `--import=${probe}`, PI_BASELINE_SAMPLES: samples, PI_CODING_AGENT_DIR: agent,
   PI_SERVER_DIR: transport, PI_SERVER_AGENT: "pi", PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
-  ...(["supervisor", "lifecycle"].includes(scenario) && { PI_BASELINE_DETAIL: "1" }),
+  ...(["supervisor", "lifecycle", "owner-observation"].includes(scenario) && { PI_BASELINE_DETAIL: "1" }),
   ...(dropSupervisorHint && { PI_BASELINE_SUPERVISOR_DROP_HINT: "1" }),
   npm_config_cache: process.env.npm_config_cache, npm_config_registry: "https://registry.npmjs.org", npm_config_ignore_scripts: "true" };
 const hosts = [];
@@ -117,6 +119,8 @@ function verifyHistory() {
 
 async function mixedWorkload(taskCount) {
   const lifecycle = scenario === "lifecycle";
+  const ownerObservation = scenario === "owner-observation";
+  const callbacks = lifecycle || ownerObservation;
   const worker = `const fs = require('node:fs');
     const [gate, marker] = process.argv.slice(1);
     fs.appendFileSync(marker, 'started\\n');
@@ -130,9 +134,10 @@ async function mixedWorkload(taskCount) {
   report.tasks = [];
   const owner = hosts[0];
   const callbackStart = owner.eventCount();
+  if (ownerObservation) report.ownerObservation = { unrelated: count - 1, before: ownerProbesByPid() };
   for (let index = 0; index < taskCount + Number(lifecycle); index++) {
     const marker = join(root, `worker-${index}.txt`);
-    const { result, ms } = await owner.tool("bg_task_spawn", { name: `fixture-${index}`, shell: false, callback: lifecycle && index < taskCount,
+    const { result, ms } = await owner.tool("bg_task_spawn", { name: `fixture-${index}`, shell: false, callback: callbacks && index < taskCount,
       timeout_seconds: Math.ceil(windowMs / 1000) + 30, argv: [process.execPath, "-e", worker, gate, marker] });
     const id = result.details?.id;
     assert.ok(id, JSON.stringify(result));
@@ -147,6 +152,7 @@ async function mixedWorkload(taskCount) {
   save();
   await delay(windowMs);
   report.windows.active.end = capture();
+  if (ownerObservation) report.ownerObservation.beforeRelease = ownerProbesByPid();
   if (lifecycle) {
     const proof = ownedTasks.pop();
     const started = performance.now();
@@ -172,7 +178,7 @@ async function mixedWorkload(taskCount) {
   const peerStarts = hosts.slice(1).map(host => host.agentStarts());
   const released = performance.now();
   writeFileSync(gate, "release", { mode: 0o600 });
-  if (lifecycle) {
+  if (callbacks) {
     const callbackEvents = () => owner.completionsSince(callbackStart);
     try {
       await until("owner completion callbacks", () => ownedTasks.every(({ id }) => callbackEvents().some(({ message }) => message.content.includes(id))), 8000);
@@ -191,16 +197,32 @@ async function mixedWorkload(taskCount) {
     });
     proof.terminalObservedMs = performance.now() - released;
   }
-  if (lifecycle) {
+  if (callbacks) {
     const messages = owner.completionsSince(callbackStart);
     for (const { id } of ownedTasks) assert.equal(messages.filter(({ message }) => message.content.includes(id)).length, 1);
-    assert.equal(readFileSync(report.tasks.at(-1).marker, "utf8"), "started\n");
     for (const [index, host] of hosts.slice(1).entries()) {
       assert.equal(host.completionsSince(0).length, 0);
       assert.equal(host.agentStarts(), peerStarts[index]);
     }
+  }
+  if (lifecycle) {
+    assert.equal(readFileSync(report.tasks.at(-1).marker, "utf8"), "started\n");
     report.lifecycleCounters = supervisorCounters();
   }
+  if (ownerObservation) {
+    const terminal = JSON.parse(ownedTasks[0].terminal);
+    assert.equal(terminal.status, "succeeded");
+    assert.equal(terminal.terminalRevision, 1);
+    save();
+  }
+}
+
+function ownerProbesByPid() {
+  return Object.fromEntries(hosts.map(({ child: { pid } }) => {
+    const path = join(samples, `${pid}-0.jsonl`);
+    const row = readFileSync(path, "utf8").trimEnd().split("\n").at(-1);
+    return [pid, JSON.parse(row).detail.executionOwnerProbes];
+  }));
 }
 
 async function supervisorSettings() {
@@ -640,7 +662,7 @@ async function measure() {
     stage = `${scenario}-workload`;
     save();
     if (scenario === "supervisor") await selectedSupervisorWorkload(npm);
-    else await mixedWorkload(scenario === "historical" ? 11 : 3);
+    else await mixedWorkload(scenario === "historical" ? 11 : scenario === "owner-observation" ? 1 : 3);
   }
 }
 
@@ -680,6 +702,13 @@ try {
       await until("guardian exit", () => inspectDaemonOwner(transport, "guardian-owner").status !== "live", 8000);
       rmSync(transport, { recursive: true });
     } catch (error) { report.cleanupFailures.push(String(error.stack ?? error)); }
+  }
+  if (report.ownerObservation) {
+    try {
+      const observation = report.ownerObservation;
+      observation.final = ownerProbesByPid();
+      observation.total = Object.entries(observation.final).reduce((sum, [pid, probes]) => sum + probes - observation.before[pid], 0);
+    } catch (error) { report.cleanupFailures.push(String(error)); }
   }
   stage = "finished";
   save();
