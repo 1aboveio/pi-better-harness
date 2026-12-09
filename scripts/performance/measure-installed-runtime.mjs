@@ -13,18 +13,27 @@ import { observedCompletions, selectedRecipientFences } from "./installed-runtim
 const [input, output, mode, countArg = "1", windowArg = "5000", transportArg] = process.argv.slice(2);
 const count = Number(countArg), windowMs = Number(windowArg);
 const scenario = process.env.PI_BASELINE_SCENARIO ?? "idle";
+const ownerObservationMode = process.env.PI_BASELINE_OWNER_OBSERVATION ?? "candidate";
 const nodeArchive = process.env.PI_BASELINE_DAEMON_NODE_ARCHIVE;
 const daemonManifest = process.env.PI_BASELINE_DAEMON_RUNTIME_MANIFEST;
 const reopenFrom = process.env.PI_BASELINE_REOPEN_REPORT;
+const supervisorPeerCount = process.env.PI_BASELINE_SUPERVISOR_PEERS;
+const dropSupervisorHint = process.env.PI_BASELINE_SUPERVISOR_DROP_HINT === "1";
 const shutdownBatch = Number(process.env.PI_BASELINE_SHUTDOWN_BATCH ?? count);
 const expected = { embedded: "embedded", daemon: "managed", direct: "direct" }[mode];
-assert.ok(input && output && expected && [1, 4, 16, 17, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
-  "Usage: node measure-installed-runtime.mjs PREPARED NEW_OUTPUT embedded|daemon|direct [1|4|16|17|32] [WINDOW_MS] [NEW_TRANSPORT_DIR]");
+assert.ok(input && output && expected && [1, 2, 3, 4, 16, 17, 18, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
+  "Usage: node measure-installed-runtime.mjs PREPARED NEW_OUTPUT embedded|daemon|direct [1|2|3|4|16|17|18|32] [WINDOW_MS] [NEW_TRANSPORT_DIR]");
 assert.ok(process.env.npm_config_cache && isAbsolute(process.env.npm_config_cache), "Set npm_config_cache to an absolute fixture cache path");
-assert.ok(["idle", "mixed", "historical", "supervisor", "lifecycle"].includes(scenario),
-  "PI_BASELINE_SCENARIO must be idle, mixed, historical, supervisor, or lifecycle");
+assert.ok(["idle", "mixed", "historical", "supervisor", "lifecycle", "owner-observation"].includes(scenario),
+  "PI_BASELINE_SCENARIO must be idle, mixed, historical, supervisor, lifecycle, or owner-observation");
+assert.ok(scenario !== "owner-observation" || mode === "embedded" && [2, 17].includes(count),
+  "Owner observation requires an Embedded owner and 1 or 16 unrelated Pi sessions");
+assert.ok(!process.env.PI_BASELINE_OWNER_OBSERVATION || scenario === "owner-observation" && ["baseline", "candidate"].includes(ownerObservationMode),
+  "PI_BASELINE_OWNER_OBSERVATION must be baseline or candidate and requires the owner-observation scenario");
 assert.ok(scenario !== "historical" || count === 17 && mode !== "direct", "The shared historical fixture requires 17 Embedded or Daemon foregrounds");
-assert.ok(scenario !== "supervisor" || count >= 4 && mode !== "direct", "Supervisor requires at least four Embedded or Daemon foregrounds");
+assert.ok(scenario !== "supervisor" || (supervisorPeerCount || count >= 4) && mode !== "direct", "Supervisor requires Embedded or Daemon foregrounds");
+assert.ok(!supervisorPeerCount || scenario === "supervisor" && ["1", "16"].includes(supervisorPeerCount) && count === Number(supervisorPeerCount) + 2,
+  "The scoped Supervisor fixture needs one Background owner, one target, and 1 or 16 selected peers");
 assert.ok(scenario !== "lifecycle" || mode !== "direct", "The lifecycle fixture checks shared cancellation revisions and callback receipts in Embedded or Daemon");
 assert.ok(!reopenFrom || scenario === "supervisor" && mode === "embedded" && isAbsolute(reopenFrom),
   "Reopen requires an absolute report path from a stopped Embedded Supervisor fixture");
@@ -56,7 +65,8 @@ const report = { mode, count, scenario, windowMs, shutdownBatch, source: artifac
 const env = { PATH: `${join(prepared, "pi", "node_modules", ".bin")}${delimiter}${process.env.PATH}`, HOME: home, LC_ALL: "C",
   TMPDIR: temp, TMP: temp, TEMP: temp, NODE_OPTIONS: `--import=${probe}`, PI_BASELINE_SAMPLES: samples, PI_CODING_AGENT_DIR: agent,
   PI_SERVER_DIR: transport, PI_SERVER_AGENT: "pi", PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
-  ...(["supervisor", "lifecycle"].includes(scenario) && { PI_BASELINE_DETAIL: "1" }),
+  ...(["supervisor", "lifecycle", "owner-observation"].includes(scenario) && { PI_BASELINE_DETAIL: "1" }),
+  ...(dropSupervisorHint && { PI_BASELINE_SUPERVISOR_DROP_HINT: "1" }),
   npm_config_cache: process.env.npm_config_cache, npm_config_registry: "https://registry.npmjs.org", npm_config_ignore_scripts: "true" };
 const hosts = [];
 const gate = join(root, "finish-background-fixture");
@@ -113,6 +123,8 @@ function verifyHistory() {
 
 async function mixedWorkload(taskCount) {
   const lifecycle = scenario === "lifecycle";
+  const ownerObservation = scenario === "owner-observation";
+  const callbacks = lifecycle || ownerObservation;
   const worker = `const fs = require('node:fs');
     const [gate, marker] = process.argv.slice(1);
     fs.appendFileSync(marker, 'started\\n');
@@ -126,15 +138,20 @@ async function mixedWorkload(taskCount) {
   report.tasks = [];
   const owner = hosts[0];
   const callbackStart = owner.eventCount();
+  const started = performance.now();
+  if (ownerObservation) {
+    report.ownerObservation = { unrelated: count - 1, validation: ownerObservationMode };
+    report.ownerObservation.before = ownerProbesByPid();
+  }
   for (let index = 0; index < taskCount + Number(lifecycle); index++) {
     const marker = join(root, `worker-${index}.txt`);
-    const { result, ms } = await owner.tool("bg_task_spawn", { name: `fixture-${index}`, shell: false, callback: lifecycle && index < taskCount,
+    const { result, ms } = await owner.tool("bg_task_spawn", { name: `fixture-${index}`, shell: false, callback: callbacks && index < taskCount,
       timeout_seconds: Math.ceil(windowMs / 1000) + 30, argv: [process.execPath, "-e", worker, gate, marker] });
     const id = result.details?.id;
     assert.ok(id, JSON.stringify(result));
     const operationId = result.details?.operationId;
-    if (lifecycle) assert.ok(typeof operationId === "string" && operationId, `Missing durable operation ID for ${id}`);
-    const proof = { id, ...(lifecycle && { operationId }), marker, launchMs: ms, owner: owner.child.pid };
+    if (callbacks) assert.ok(typeof operationId === "string" && operationId, `Missing durable operation ID for ${id}`);
+    const proof = { id, ...(callbacks && { operationId }), marker, launchMs: ms, owner: owner.child.pid };
     ownedTasks.push(proof);
     report.tasks.push(proof);
     save();
@@ -145,6 +162,10 @@ async function mixedWorkload(taskCount) {
   save();
   await delay(windowMs);
   report.windows.active.end = capture();
+  if (ownerObservation) {
+    report.ownerObservation.beforeRelease = ownerProbesByPid();
+    report.ownerObservation.beforeReleaseMs = performance.now() - started;
+  }
   if (lifecycle) {
     const proof = ownedTasks.pop();
     const started = performance.now();
@@ -172,7 +193,7 @@ async function mixedWorkload(taskCount) {
   writeFileSync(gate, "release", { mode: 0o600 });
   const callbackEvents = () => owner.completionsSince(callbackStart);
   try {
-    if (lifecycle) await until("owner completion callbacks", () => observedCompletions(ownedTasks, callbackEvents()), 8000);
+    if (callbacks) await until("owner completion callbacks", () => observedCompletions(ownedTasks, callbackEvents()), 8000);
     for (const proof of ownedTasks) {
       await until(`worker ${proof.id} did not complete`, () => readFileSync(proof.marker, "utf8").includes("finished"));
       assert.equal(readFileSync(proof.marker, "utf8"), "started\nfinished\n", `Unexpected execution or completion count for ${proof.id}`);
@@ -181,24 +202,70 @@ async function mixedWorkload(taskCount) {
         const text = result.content[0]?.text;
         return /\bsucceeded\b/.test(text) && text;
       });
-      if (lifecycle) assert.equal(JSON.parse(proof.terminal).operationId, proof.operationId, `Terminal operation for ${proof.id}`);
+      if (callbacks) assert.equal(JSON.parse(proof.terminal).operationId, proof.operationId, `Terminal operation for ${proof.id}`);
       proof.terminalObservedMs = performance.now() - released;
     }
-    if (lifecycle) {
+    if (callbacks) {
       assert.ok(observedCompletions(ownedTasks, callbackEvents()), "Owner callbacks missing a durable completion event");
-      assert.equal(readFileSync(report.tasks.at(-1).marker, "utf8"), "started\n");
       for (const [index, host] of hosts.slice(1).entries()) {
         assert.equal(host.completionsSince(0).length, 0);
         assert.equal(host.agentStarts(), peerStarts[index]);
       }
+    }
+    if (lifecycle) {
+      assert.equal(readFileSync(report.tasks.at(-1).marker, "utf8"), "started\n");
       report.lifecycleCounters = supervisorCounters();
     }
+    if (ownerObservation) {
+      const terminal = JSON.parse(ownedTasks[0].terminal);
+      assert.equal(terminal.status, "succeeded");
+      assert.equal(terminal.terminalRevision, 1);
+      report.ownerObservation.completedMs = performance.now() - started;
+    }
   } finally {
-    if (lifecycle) {
+    if (callbacks) {
       report.callbacks = callbackEvents().map(({ at, message }) => ({ latencyMs: at - released, message }));
       save();
     }
   }
+}
+
+function ownerProbesByPid(final = false) {
+  return Object.fromEntries(hosts.map(({ child: { pid } }) => {
+    const path = join(samples, `${pid}-0.jsonl`);
+    const row = readFileSync(path, "utf8").trimEnd().split("\n").at(-1);
+    const sample = JSON.parse(row);
+    const probes = sample.detail?.executionOwnerProbes;
+    assert.ok(sample.pid === pid && sample.threadId === 0 && Number.isSafeInteger(probes) && probes >= 0,
+      `Missing or invalid native owner probe telemetry in ${path}`);
+    if (final) assert.equal(sample.final, true, `Missing exit sample in ${path}`);
+    return [pid, probes];
+  }));
+}
+
+function verifyOwnerObservation(observation) {
+  observation.final = ownerProbesByPid(true);
+  let beforeRelease = 0, total = 0;
+  for (const { child: { pid } } of hosts) {
+    const first = observation.before[pid], released = observation.beforeRelease[pid], last = observation.final[pid];
+    assert.ok(first <= released && released <= last, `Native owner probe counter regressed for PID ${pid}`);
+    beforeRelease += released - first;
+    total += last - first;
+  }
+  observation.preReleaseReads = beforeRelease;
+  observation.total = total;
+  assert.ok(beforeRelease > 0, "No native owner probes sampled while the task was active");
+  if (ownerObservationMode === "baseline") return;
+
+  const ownerPid = hosts[0].child.pid;
+  assert.equal(observation.final[ownerPid] - observation.before[ownerPid], 0, "The admitting host probed its own execution owner");
+  // The task fence admits one verifier per second across all peers. Allow a
+  // sample at the boundary and measure through durable completion, not shutdown.
+  const preReleaseLimit = Math.ceil(observation.beforeReleaseMs / 1000) + 1;
+  const totalLimit = Math.ceil(observation.completedMs / 1000) + 1;
+  observation.limits = { preRelease: preReleaseLimit, total: totalLimit };
+  assert.ok(beforeRelease <= preReleaseLimit && total <= totalLimit,
+    `Native owner verification fanned out across ${observation.unrelated} peers: pre-release ${beforeRelease}/${preReleaseLimit}, total ${total}/${totalLimit}`);
 }
 
 async function supervisorSettings() {
@@ -220,25 +287,27 @@ async function supervisorSettings() {
       manager.appendCustomEntry("pi-better-harness:supervisor-stall-evidence", { id: observation.id, branch: outcome,
         outcomeRevision: observation.outcomeRevision, settingsRevision: observation.settingsRevision });
     }
-    sessions.push({ id: manager.getSessionId(), path: manager.getSessionFile(), selected: index === 1 || index === 2, observation });
+    sessions.push({ id: manager.getSessionId(), path: manager.getSessionFile(), selected: supervisorPeerCount ? index > 0 : index === 1 || index === 2, observation });
   }
-  report.supervisor = { sessions };
+  report.supervisor = { sessions, ...(supervisorPeerCount && { selectedPeers: Number(supervisorPeerCount), dropSupervisorHint }) };
   return { supervisorMode: { enabled: true, scope: "selected", sessionIds: sessions.filter(session => session.selected).map(({ id }) => id),
     scenarios: ["stall-diagnosis"], revision: "baseline-selected-v1", gate: { mode: "Rule", classifier: "", cooldownSeconds: 45, conditions: ["repeated-read"] } } };
 }
 
 function supervisorCounters() {
-  const result = { fullReviewList: {}, targetedReviewRead: {}, sharedDirectoryEvents: {}, walCallbacks: 0, executionOwnerProbes: 0 };
+  const result = { fullReviewList: {}, targetedReviewRead: {}, recipientRevisionRead: {}, sharedDirectoryEvents: {},
+    walCallbacks: 0, recipientHintCallbacks: 0, executionOwnerProbes: 0 };
   for (const name of readdirSync(samples)) {
     const text = readFileSync(join(samples, name), "utf8");
     const row = text.trimEnd().split("\n").at(-1);
     let detail;
     try { detail = JSON.parse(row).detail; } catch { continue; }
     if (!detail) continue;
-    for (const key of ["fullReviewList", "targetedReviewRead", "sharedDirectoryEvents"]) {
+    for (const key of ["fullReviewList", "targetedReviewRead", "recipientRevisionRead", "sharedDirectoryEvents"]) {
       for (const [id, count] of Object.entries(detail[key])) result[key][id] = (result[key][id] ?? 0) + count;
     }
     result.walCallbacks += detail.walCallbacks;
+    result.recipientHintCallbacks += detail.recipientHintCallbacks;
     result.executionOwnerProbes += detail.executionOwnerProbes;
   }
   return result;
@@ -257,7 +326,12 @@ async function selectedSupervisorWorkload(npm) {
   report.supervisor.modelTurns = hosts.map((host, index) => host.agentStarts() - turns[index]);
   assert.deepEqual(report.supervisor.modelTurns.slice(1), Array(count - 1).fill(0), "Background writes caused an unrelated model turn");
   save();
+  if (supervisorPeerCount) {
+    assert.deepEqual(report.supervisor.after.fullReviewList, report.supervisor.before.fullReviewList, "Unrelated Background writes caused a full review read");
+    assert.equal(report.supervisor.after.recipientHintCallbacks, report.supervisor.before.recipientHintCallbacks, "Unrelated Background writes caused a recipient hint");
+  }
   const target = selected[0], observation = target.observation;
+  const reviewTurns = hosts.map(host => host.agentStarts());
   const { store } = await openFixtureStore(npm);
   try {
     const journal = store.supervisorEvents(), reviews = store.supervisorReviews();
@@ -284,7 +358,18 @@ async function selectedSupervisorWorkload(npm) {
     }
     report.supervisor.liveReceipt.observed = Boolean(result);
     report.supervisor.liveReceipt.delivery = readDelivery();
+    if (supervisorPeerCount) await delay(350);
     report.supervisor.liveReceipt.counters = supervisorCounters();
+    if (supervisorPeerCount && result) {
+      save();
+      const before = report.supervisor.after;
+      const after = report.supervisor.liveReceipt.counters;
+      for (const session of sessions) {
+        assert.equal((after.fullReviewList[session.id] ?? 0) - (before.fullReviewList[session.id] ?? 0), Number(session === target), session.id);
+        if (session !== target) assert.equal(after.targetedReviewRead[session.id], before.targetedReviewRead[session.id], session.id);
+      }
+      assert.deepEqual(hosts.map(host => host.agentStarts()), reviewTurns, "Review synchronization started a model turn");
+    }
     if (!result) {
       save();
       const index = sessions.indexOf(target);
@@ -619,7 +704,7 @@ async function measure() {
     stage = `${scenario}-workload`;
     save();
     if (scenario === "supervisor") await selectedSupervisorWorkload(npm);
-    else await mixedWorkload(scenario === "historical" ? 11 : 3);
+    else await mixedWorkload(scenario === "historical" ? 11 : scenario === "owner-observation" ? 1 : 3);
   }
 }
 
@@ -659,6 +744,15 @@ try {
       await until("guardian exit", () => inspectDaemonOwner(transport, "guardian-owner").status !== "live", 8000);
       rmSync(transport, { recursive: true });
     } catch (error) { report.cleanupFailures.push(String(error.stack ?? error)); }
+  }
+  if (report.ownerObservation?.completedMs !== undefined) {
+    try { verifyOwnerObservation(report.ownerObservation); }
+    catch (error) {
+      const failure = { stage: "owner-observation-telemetry", error: String(error.stack ?? error), evidence: samples };
+      if (report.firstFailure) report.followupFailure = failure;
+      else report.firstFailure = failure;
+      report.verified = false;
+    }
   }
   stage = "finished";
   save();

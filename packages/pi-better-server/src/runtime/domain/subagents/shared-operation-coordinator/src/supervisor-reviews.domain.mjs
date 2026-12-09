@@ -2,6 +2,7 @@
 // Generated from packages/operation-coordinator/src/supervisor-reviews.ts. Do not edit directly.
 import { randomUUID } from "node:crypto";
 import { StoreError } from "./errors.domain.mjs";
+import { hintSupervisorRecipient } from "./supervisor-recipient-hint.domain.mjs";
 import { columnJson, columnNullableNumber, columnNullableText, columnNumber, columnText, getRow, getRows, run, } from "./sqlite.domain.mjs";
 import { normalizeOwner, requireEnum, requireId, requireMessageText, requireText } from "./validate.domain.mjs";
 const TIMING_RATINGS = ["too-early", "right-time", "too-late", "unnecessary"];
@@ -97,9 +98,11 @@ function revisionsMatch(record, current) {
 export class SupervisorReviews {
     ctx;
     alive;
-    constructor(ctx, alive) {
+    database;
+    constructor(ctx, alive, database = ":memory:") {
         this.ctx = ctx;
         this.alive = alive;
+        this.database = database;
     }
     /** Replaying the same source binding returns the original history entry. */
     recordReview(input) {
@@ -202,7 +205,8 @@ export class SupervisorReviews {
         const action = requireEnum("action", input.action, ["confirm", "dismiss"]);
         const expectedReview = counter("expectedReviewRevision", input.expectedReviewRevision, 1);
         const expectedEvidence = requireId("expectedEvidenceRevision", input.expectedEvidenceRevision);
-        return this.update(ref, (record) => {
+        let enqueued = false;
+        const updated = this.update(ref, (record) => {
             if (record.evidenceRevision !== expectedEvidence) {
                 throw new StoreError("stale-evidence", "The evidence revision does not match the review.");
             }
@@ -226,8 +230,13 @@ export class SupervisorReviews {
             if (decision === "confirmed") {
                 run(this.ctx, `INSERT INTO supervisor_review_deliveries (review_seq, delivery_id, approved_text, status, queued_at)
                     VALUES (?, ?, ?, 'pending', ?)`, record.sequence, `supervisor:${record.id}`, approvedText, now);
+                enqueued = record.owner.kind === "parent-session" && record.owner.assignmentId == null;
             }
         });
+        // A nested writer leaves propagation to the cursor, which commits with its outer transaction.
+        if (enqueued && this.ctx.transactionDepth === 0)
+            hintSupervisorRecipient(this.database, updated.owner);
+        return updated;
     }
     /** Apply a trusted observation of superseding evidence or Outcome. */
     invalidate(ref, current) {
@@ -241,6 +250,13 @@ export class SupervisorReviews {
         return getRows(this.ctx, `SELECT r.seq, r.id, r.owner_json, r.outcome_revision, r.evidence_revision, d.status, ${DELIVERY_COLUMNS}
             FROM supervisor_review_deliveries d INDEXED BY supervisor_pending_deliveries JOIN supervisor_reviews r ON r.seq = d.review_seq
             WHERE d.status = 'pending' AND d.review_seq > ? ORDER BY d.review_seq LIMIT ?`, counter("after", options.after ?? 0), counter("limit", options.limit ?? 64, 1, 128)).map(readDelivery);
+    }
+    /** One primary-key lookup independent of this session's review history. */
+    recipientRevision(scope) {
+        this.alive();
+        const row = getRow(this.ctx, `SELECT CAST(value AS INTEGER) AS revision FROM coordinator_state
+            WHERE key = 'supervisor-recipient:' || json_array(?, ?)`, scope.workspace, requireId("sessionId", scope.sessionId));
+        return row ? columnNumber(row, "revision") : 0;
     }
     /** Recovery is scoped to one attached Pi session. Stale claims can still have a receipt. */
     recipientDeliveries(scope, options = {}) {
