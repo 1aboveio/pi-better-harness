@@ -43,7 +43,15 @@ async function launchDuringRegistryCleanup(root: string, transport: string, agen
   }
 }
 
-for (const journalOnly of [false, true]) test(`registered SDK launch survives parent exit and ${journalOnly ? "journal-only crash recovery" : "ordinary restart"}`, { timeout: 60000 }, async () => {
+for (const journalOnly of [false, true]) test(`registered SDK launch survives parent exit and ${journalOnly ? "journal-only crash recovery" : "ordinary restart"}`, { timeout: 60000 }, async t => {
+  const started = performance.now();
+  const phases: Record<string, number> = {};
+  const phase = (name: string) => { phases[name] = Math.round(performance.now() - started); };
+  const scenario = journalOnly ? "journal-only" : "ordinary";
+  t.signal.addEventListener("abort", () => {
+    if (phases.finished !== undefined) return;
+    console.error("[registered-launch-timeout]", JSON.stringify({ scenario, elapsedMs: Math.round(performance.now() - started), phases }));
+  }, { once: true });
   const base = resolve("../../.work/761"); mkdirSync(base, { recursive: true });
   const root = mkdtempSync(join(base, "launch-")), transport = realpathSync(mkdtempSync("/tmp/p761-"));
   const agent = join(root, "agent"), cwd = join(root, "workspace"); mkdirSync(join(agent, "agents/roles"), { recursive: true }); mkdirSync(cwd);
@@ -81,16 +89,19 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     }
   };
   try {
+    phase("initial-daemon-start");
     await Promise.race([once(daemon, "message"), once(daemon, "exit").then(() => { throw new Error(errors); })]);
     writeFileSync(join(agent, "server-registration-v1.json"), JSON.stringify({ version: 1, agentDir: agent, serverDir: transport }));
     parent = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], { execPath: process.execPath, execArgv: ["--import", "tsx"], env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
     parent.stderr!.on("data", data => { errors += data; });
+    phase("parent-start");
     const [ready] = await Promise.race([once(parent, "message"), once(parent, "exit").then(() => { throw new Error(errors); })]);
     const launch = async (params: object, key = "same-launch", child = parent!, goalComplete = false) => {
-      const reply = once(child, "message"); child.send({ key, params, goalComplete }); const [message] = await reply;
+      const reply = once(child, "message", { signal: t.signal }); child.send({ key, params, goalComplete }); const [message] = await reply;
       assert.equal(message.error, undefined, `${message.stack ?? message.error}\n${errors}`); return message.result;
     };
     const params = { prompt: "Execute fixture", role: "fixture", model: "openai/gpt-4.1", callback: false, tools: "read", skills: [] };
+    phase("initial-launch");
     const first = journalOnly ? await launch(params) : await launchDuringRegistryCleanup(root, transport, agent, () => launch(params));
     assert.equal(first.details.launched, true);
     attempts.push(first.details.runId);
@@ -107,7 +118,8 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
       bootstrapProof = { path: join(agent, "operation-coordinator.sqlite"), owner: rows[0].owner,
         key: rows[0].request_key, epoch: rows[0].epoch, id: attempts[0].id, token: attempts[0].token };
     } finally { db.close(); }
-    const rejected = once(parent, "message"); parent.send({ key: "over-owner-capacity", params });
+    phase("capacity-refusal");
+    const rejected = once(parent, "message", { signal: t.signal }); parent.send({ key: "over-owner-capacity", params });
     assert.match((await rejected)[0].error, /Max concurrent subagents/);
     const admission = new DatabaseSync(join(agent, "operation-coordinator.sqlite"), { readOnly: true });
     try {
@@ -117,19 +129,23 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     sibling = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], { execPath: process.execPath, execArgv: ["--import", "tsx"],
       env: { ...env, LAUNCH_SESSION_DIR: siblingSessionDir }, stdio: ["ignore", "pipe", "pipe", "ipc"] });
     sibling.stderr!.on("data", data => { errors += data; });
+    phase("sibling-start");
     const [siblingReady] = await Promise.race([once(sibling, "message"), once(sibling, "exit").then(() => { throw new Error(errors); })]);
     const independent = await launch({ ...params, role: undefined }, "independent-owner", sibling);
     attempts.push(independent.details.runId);
     assert.notEqual(independent.details.runId, first.details.runId, "server PID does not combine owner capacity");
     assert.notEqual(metaFor(first.details.runId).spawnPid, metaFor(independent.details.runId).spawnPid);
     assert.equal(metaFor(first.details.runId).cwd, cwd);
+    phase("original-worker-entry");
     await waitFile(entered);
     for (const id of attempts) await waitFile(`${entered}.${metaFor(id).pid}`);
     const duplicateBootstrap = () => spawnSync(execPath, [new URL("../src/runtime/domain/subagents/managed-worker.mjs", import.meta.url).pathname], {
       env: { ...env, PI_MANAGED_SUBAGENT: JSON.stringify(bootstrapProof) }, encoding: "utf8",
     });
+    phase("duplicate-bootstrap-refusal");
     const duplicate = duplicateBootstrap();
     assert.equal(duplicate.status, 1); assert.match(duplicate.stderr, /already has a writer/);
+    phase("parent-exit");
     const exited = once(parent, "exit"); parent.send({ stop: true }); await exited; parent = undefined;
     const worker = JSON.parse(readFileSync(entered, "utf8")); process.kill(worker.pid, 0);
     assert.equal(metaFor(first.details.runId).supervisionInterruptedAt, undefined, "frontend shutdown leaves server supervision intact");
@@ -145,6 +161,7 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     } finally { observer.close(); }
     const originalWriter = metaFor(first.details.runId).pid;
     const beforeRestart = JSON.stringify(metaFor(first.details.runId).recipe);
+    phase("daemon-exit");
     const daemonExit = once(daemon, "exit");
     if (journalOnly) daemon.kill("SIGKILL"); else daemon.send("stop");
     await daemonExit;
@@ -157,17 +174,21 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
       } finally { crashed.close(); }
       for (const id of attempts) rmSync(join(root, "pi-better-subagents/runs", id, "meta.json"));
     }
+    phase("successor-start");
     daemon = fork(new URL("./support/work-daemon.ts", import.meta.url), [], { execPath, execArgv: ["--import", "tsx"], env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
     daemon.stderr!.on("data", data => { errors += data; });
     await Promise.race([once(daemon, "message"), once(daemon, "exit").then(() => { throw new Error(errors); })]);
+    phase("stale-sibling-refusal");
     await assert.rejects(launch({ ...params, role: undefined }, "independent-owner", sibling), /Managed runtime owner changed/);
     const siblingExited = once(sibling, "exit"); sibling.send({ stop: true }); await siblingExited;
     assert.ok(siblingReady.sessionFile);
     sibling = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], { execPath: process.execPath, execArgv: ["--import", "tsx"],
       env: { ...env, LAUNCH_SESSION_FILE: siblingReady.sessionFile }, stdio: ["ignore", "pipe", "pipe", "ipc"] });
     sibling.stderr!.on("data", data => { errors += data; });
+    phase("restored-sibling-start");
     const [restored] = await Promise.race([once(sibling, "message"), once(sibling, "exit").then(() => { throw new Error(errors); })]);
     assert.equal(restored.sessionId, siblingReady.sessionId);
+    phase("exact-recovered-receipt");
     const recovered = await launch({ ...params, role: undefined }, "independent-owner", sibling);
     if (journalOnly) {
       assert.equal(recovered.details.status, "recovered");
@@ -176,6 +197,7 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     } else assert.equal(recovered.details.runId, independent.details.runId);
     assert.equal(metaFor(first.details.runId).pid, originalWriter, "recovery keeps the exact original writer");
     assert.equal(JSON.stringify(metaFor(first.details.runId).recipe), beforeRestart, "runtime replacement retains the frozen execution recipe");
+    phase("stale-bootstrap-refusal");
     const stale = duplicateBootstrap(); assert.equal(stale.status, 1); assert.match(stale.stderr, /epoch\/token is no longer admitted/);
     const journal = new DatabaseSync(join(agent, "operation-coordinator.sqlite"), { readOnly: true });
     try {
@@ -184,11 +206,13 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
       assert.equal(journal.prepare("SELECT count(*) AS n FROM subagent_launch_intents WHERE state='accepted'").get()?.n, 0,
         "reconciled attempts and empty admissions do not leave permanent upgrade obligations");
     } finally { journal.close(); }
+    phase("recovered-workers-terminal");
     writeFileSync(release, "release");
     for (const id of attempts) {
       const meta = await terminal(id);
       assert.equal(meta.status, "completed", `${id}: ${meta.lifecycleClassification}\n${errors}`);
     }
+    phase("original-assignment-outcome");
     const outcomes = new DatabaseSync(join(agent, "operation-coordinator.sqlite"), { readOnly: true });
     try {
       const binding = metaFor(first.details.runId).assignment;
@@ -203,10 +227,12 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
       }
     } finally { outcomes.close(); }
     const prior = metaFor(independent.details.runId);
+    phase("continuation-launch");
     const followup = await launch({ prompt: "Continue in the saved worker conversation", session_id: independent.details.sessionId, callback: false }, "saved-followup", sibling);
     attempts.push(followup.details.runId);
     assert.equal(followup.details.sessionId, prior.sessionId);
     assert.equal(followup.details.rootRunId, prior.rootRunId);
+    phase("continuation-terminal");
     const continued = await terminal(followup.details.runId);
     assert.equal(continued.resumedFrom, prior.id);
     assert.equal(continued.recipe.tools, prior.recipe.tools);
@@ -214,7 +240,7 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     assert.equal(continued.cwd, prior.cwd);
     assert.equal(continued.status, "completed");
   } catch (error) {
-    console.error("Managed launch scenario failed:", error, errors);
+    console.error("Managed launch scenario failed:", { scenario, phases }, error, errors);
     // Preserve the pre-cleanup writer/journal evidence, not just a terminal label.
     try {
       const { readConversationLease } = await import(new URL("../../pi-better-subagents/continuation.ts", import.meta.url).href);
@@ -246,6 +272,7 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     }
     throw error;
   } finally {
+    phase("cleanup");
     writeFileSync(release, "release");
     if (parent?.exitCode === null) { const exit = once(parent, "exit"); parent.send({ stop: true }); await exit; }
     if (sibling?.exitCode === null) { const exit = once(sibling, "exit"); sibling.send({ stop: true }); await exit; }
@@ -263,5 +290,7 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     }
     // Runtime artifacts remain owned evidence until every worker has been verified exited.
     rmSync(transport, { recursive: true, force: true });
+    phase("finished");
+    t.diagnostic(JSON.stringify({ scenario, phases }));
   }
 });

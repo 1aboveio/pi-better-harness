@@ -1611,6 +1611,40 @@ for (const rootRecreated of [false, true]) test(`a raw directory observed before
   } finally { await f.close(); }
 });
 
+test("one shared active-source check publishes before a delayed Darwin watch hint", {
+  skip: process.platform !== "darwin", timeout: 15000,
+}, async t => {
+  const f = await fixture(); // General inventory repair is scheduled after 60 seconds.
+  const { measureEventPublication } = await import(new URL("../scripts/event-publication/measure.mjs", import.meta.url).href);
+  try {
+    const id = "sa_late_hint", directory = join(f.root, "runs", id), metaPath = join(directory, "meta.json");
+    mkdirSync(directory);
+    writeFileSync(metaPath, JSON.stringify({ id, cwd: f.root, status: "running", pid: process.pid, startedAt: 1,
+      callbackOrigin: { cwd: f.root, sessionId: "parent" }, name: "original" }));
+    const client = await f.client(); await ready(client);
+    const scope = { cwd: f.root, sessionId: "parent", limit: 10 };
+    assert.equal((await client.get(scope)).rows[0]?.meta.name, "original");
+    const before = f.executor.metrics() as any;
+    const post = f.worker.postMessage;
+    const watch = t.mock.method(f.worker, "postMessage", function (this: Worker, message: any, ...args: any[]) {
+      if (message.type === "source-watch-event") return;
+      return post.call(this, message, ...args);
+    });
+    try {
+      const report = await measureEventPublication({ socketPath: f.path, agentDir: f.root, scope, metaPath, taskId: id,
+        subscribers: 10, commits: 1, phase: "withheld-native-hint", diagnostics: () => f.executor.metrics() });
+      assert.ok(report.ms.max <= 1000, JSON.stringify(report));
+      assert.equal(new Set(report.observations[0].recipients.map((item: any) => item.seq)).size, 1);
+      t.diagnostic(JSON.stringify(report.ms));
+    } finally { watch.mock.restore(); }
+    await client.get(scope);
+    const after = f.executor.metrics() as any;
+    assert.ok(after.sourceWork.activeSourceStats > before.sourceWork.activeSourceStats);
+    assert.equal(after.sourceWork.entity.metadataReads - before.sourceWork.entity.metadataReads, 1);
+    assert.equal(after.sourceWork.repair.batches, before.sourceWork.repair.batches);
+  } finally { await f.close(); }
+});
+
 test("directory entry watchers publish repeated atomic commits without the inventory fallback", { timeout: 15000 }, async () => {
   const f = await fixture(); // fallback interval is 60 seconds, longer than this test
   const { measureEventPublication } = await import(new URL("../scripts/event-publication/measure.mjs", import.meta.url).href);

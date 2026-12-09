@@ -103,6 +103,10 @@ export class WorkReadModel {
   private listeners = new Set<() => void>();
   private subagentListeners = new Set<() => void>();
   private timer?: ReturnType<typeof setInterval>;
+  private activeSourceTimer?: ReturnType<typeof setInterval>;
+  private activeSourceCheck?: Promise<void>;
+  private activeRawSources = new Set<string>();
+  private activeSourceStats = 0;
   private pending?: Promise<void>;
   private dirty = false;
   private sourceConflicts = 0;
@@ -144,7 +148,7 @@ export class WorkReadModel {
   }
   get metrics() { return { ...this.indexCounters, assignments: this.assignmentMetrics }; }
   get indexCounters() {
-    return { ...this.counters, initialization: { ...this.initialization }, checkpoints: { ...this.checkpoints.metrics, hotDisplay: this.parseStates.size, hotHealth: this.healthStates.size }, sourceWork: structuredClone(this.sourceWork), scheduling: { ...this.scheduling, queued: this.hints.size }, invalidations: { ...this.invalidations }, logReads: { ...logReadMetrics }, coordinatorConnections: Number(Boolean(this.reader?.connection(false))) + this.background.connectionCount,
+    return { ...this.counters, initialization: { ...this.initialization }, checkpoints: { ...this.checkpoints.metrics, hotDisplay: this.parseStates.size, hotHealth: this.healthStates.size }, sourceWork: { ...structuredClone(this.sourceWork), activeSourceStats: this.activeSourceStats }, scheduling: { ...this.scheduling, queued: this.hints.size }, invalidations: { ...this.invalidations }, logReads: { ...logReadMetrics }, coordinatorConnections: Number(Boolean(this.reader?.connection(false))) + this.background.connectionCount,
       indexConnections: this.closed ? 0 : 1, sourceWatchers: this.watchers.size, sourceParentWatchers: this.rootParents.size, rootParentWatchers: this.rootParents.size };
   }
   readonly runs: string;
@@ -354,6 +358,44 @@ export class WorkReadModel {
     if (batch.length) yield batch;
   }
 
+  private syncActiveSourceTimer() {
+    if (process.platform !== "darwin") return;
+    if (this.closed || !this.subagentListeners.size || !this.activeRawSources.size) {
+      clearInterval(this.activeSourceTimer);
+      this.activeSourceTimer = undefined;
+    } else if (!this.activeSourceTimer) {
+      // FSEvents can deliver the first hint after the healthy delivery budget.
+      // Check signatures for live raw sources once for all subscribers.
+      this.activeSourceTimer = setInterval(() => {
+        if (this.activeSourceCheck) return;
+        const release = this.budget.enter("repair");
+        if (!release) return;
+        const paths: string[] = [];
+        for (const path of this.activeRawSources) {
+          paths.push(path);
+          if (paths.length === 32) break;
+        }
+        for (const path of paths) { this.activeRawSources.delete(path); this.activeRawSources.add(path); }
+        const inspect = async (path: string) => {
+          if (this.hints.has(path)) return;
+          const signature = this.files.get(path)?.signature;
+          this.activeSourceStats++;
+          let changed;
+          try {
+            const info = await stat(path, { bigint: true });
+            changed = signature !== `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+          } catch (error) { changed = (error as NodeJS.ErrnoException).code === "ENOENT"; }
+          if (changed && this.files.get(path)?.signature === signature) return path;
+        };
+        this.activeSourceCheck = Promise.all(paths.map(inspect)).finally(release).then(changed => {
+          if (this.closed || !this.subagentListeners.size) return;
+          for (const path of changed) if (path && this.activeRawSources.has(path) && !this.hints.has(path)) this.fileHint(dirname(path), "meta.json");
+        }).finally(() => { this.activeSourceCheck = undefined; });
+      }, 250);
+      this.activeSourceTimer.unref();
+    }
+  }
+
   onChange(listener: () => void, scope?: WorkScope) {
     if (scope) scope = { ...scope, cursor: undefined };
     const release = scope?.background ? this.background.retain(scope) : undefined;
@@ -365,7 +407,11 @@ export class WorkReadModel {
     };
     const listeners = scope && !scope.background ? this.subagentListeners : this.listeners;
     listeners.add(notify);
-    return () => { listeners.delete(notify); release?.(); };
+    if (listeners === this.subagentListeners) this.syncActiveSourceTimer();
+    return () => {
+      listeners.delete(notify); release?.();
+      if (listeners === this.subagentListeners) this.syncActiveSourceTimer();
+    };
   }
   get inboxDiagnostics() {
     // The owner can yield while applying a batch. Only sample committed queue state.
@@ -1136,6 +1182,15 @@ export class WorkReadModel {
       }
       for (const publish of publishCheckpoints) publish();
       this.files = next; this.logs = logs; this.failureJournals = failureJournals; this.processes = processes; this.healthRevision = healthConfig.revision; this.coordinator = coordinator; this.inventory++;
+      if (process.platform === "darwin") {
+        for (const id of uncommitted) {
+          const path = join(this.runs, id, "meta.json");
+          const status = next.get(path)?.meta.status;
+          if (status === "running" || status === "orphaned") this.activeRawSources.add(path);
+          else this.activeRawSources.delete(path);
+        }
+        this.syncActiveSourceTimer();
+      }
       this.projected = new Map(rows.map(row => [row.meta.id, row]));
       for (const states of [this.parseStates, this.healthStates]) for (const path of states.keys()) {
         if (!metas.has(path.slice(this.runs.length + 1).split(sep)[0])) states.delete(path);
@@ -1303,12 +1358,13 @@ export class WorkReadModel {
 
   async close() {
     this.closed = true; if (this.timer) clearInterval(this.timer);
+    this.syncActiveSourceTimer();
     if (this.conflictRetry) clearTimeout(this.conflictRetry);
     for (const watcher of this.watchers.values()) watcher.close();
     for (const { watcher } of this.rootParents.values()) watcher.close();
     this.rootParents.clear();
     this.watchers.clear(); this.rootWatchIdentities.clear();
-    await this.pending; await this.repairWrite; this.listeners.clear(); this.subagentListeners.clear(); await this.background.close(); this.reader?.close(); this.checkpoints.close(); this.db.close();
+    await this.activeSourceCheck; await this.pending; await this.repairWrite; this.listeners.clear(); this.subagentListeners.clear(); await this.background.close(); this.reader?.close(); this.checkpoints.close(); this.db.close();
     await this.repair?.return(undefined);
   }
 }
