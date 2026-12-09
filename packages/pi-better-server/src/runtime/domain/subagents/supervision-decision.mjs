@@ -1,0 +1,23 @@
+// Generated fixed launch domain from packages/pi-better-subagents/supervision-decision.mjs. Do not edit directly.
+import { Type } from "typebox";
+import { Value } from "typebox/value";
+const text = Type.String({ minLength: 1 });
+const evidence = Type.Array(text);
+const decision = Type.Object({
+    disposition: Type.Union([Type.Literal("no-action"), Type.Literal("insufficient-evidence"), Type.Literal("escalate"), Type.Literal("propose-steering")]),
+    summary: text,
+    evidence,
+    steering: Type.Optional(Type.Object({ text, expectedResult: text, verification: text }, { additionalProperties: false })),
+    followUp: Type.Optional(Type.Object({ earliestAt: Type.Number(), reason: text, question: text, evidence }, { additionalProperties: false })),
+}, { additionalProperties: false });
+/** Decode a candidate. Applying policy, checking evidence references and committing effects belong to the consumer. */
+export function readSupervisionDecision(answer) {
+    try {
+        const value = JSON.parse(answer);
+        if (Value.Check(decision, value) && (value.disposition === "propose-steering") === Boolean(value.steering)) {
+            return { decision: value };
+        }
+    }
+    catch { /* Invalid worker output stays in the retained log. */ }
+    return { decisionError: "invalid-supervision-decision" };
+}
