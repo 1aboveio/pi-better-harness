@@ -158,6 +158,9 @@ writeFileSync(join(target, "process-status.mjs"), "// Generated canonical read-o
 // Keep Embedded's first read off the installed TypeScript loader path.
 const runtime = join(target, "..");
 const queryBuild = await build({
+  // esbuild includes source labels relative to this directory in the bundle.
+  // Keep the archived build identical when pretest runs from the Server package.
+  absWorkingDir: root,
   stdin: { resolveDir: runtime, sourcefile: "query-model.ts", contents: `
     export { WorkReadModel } from "./read-model.ts";
     export { createWorkBudget } from "./work-budget.ts";
@@ -168,7 +171,7 @@ const queryBuild = await build({
   bundle: true, packages: "external", format: "esm", platform: "node", target: "node22", metafile: true,
   // Health settings are only loaded for a nonempty Subagent inventory. Bundling
   // that import would make the SDK and settings lock eager in every read worker.
-  external: [join(target, "shared-harness-settings.mjs")],
+  external: ["./domain/shared-harness-settings.mjs"],
   outfile: join(runtime, "query-model.generated.mjs"),
 });
 if (Object.values(queryBuild.metafile.outputs).some(output => output.imports.some(dependency =>
