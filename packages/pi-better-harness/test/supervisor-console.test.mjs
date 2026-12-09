@@ -65,11 +65,11 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   const registration = {version:1, agentDir, serverDir};
   const manager = SessionManager.create(workspace, join(agentDir, "sessions"));
   const scope = {workspace, sessionId:manager.getSessionId()};
-  const saveSettings = ({enabled = true, selected = true, correction = true, revision = "initial"} = {}) => {
+  const saveSettings = ({enabled = true, selected = true, correction = true, revision = "initial", classifier = ""} = {}) => {
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify({piBetterHarness:{
       supervisorMode:{enabled, scope:"selected", sessionIds:selected ? [scope.sessionId] : [], revision,
         scenarios:["stall-diagnosis", ...(correction ? ["scope-review"] : [])],
-        gate:{mode:"Rule", classifier:"", conditions:["repeated-read"], cooldownSeconds:0}},
+        gate:{mode:classifier ? "Decision" : "Rule", classifier, conditions:["repeated-read"], cooldownSeconds:0}},
       subagents:{providerExtensions:{openai:new URL("../../pi-better-server/test/support/investigation-model.ts", import.meta.url).pathname}},
     }}));
   };
@@ -154,6 +154,8 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   const completed = cursor => after(cursor, row => !!row.diagnosis);
   const steer = () => SessionManager.open(manager.getSessionFile()).getEntries().filter(entry =>
     entry.type === "custom_message" && entry.customType === "pi-better-harness:supervisor-delivery");
+  const eventUrl = id => `${origin}/supervisor/events?${new URLSearchParams({...scope, eventId:id})}#${web.token}`;
+  const browser = process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1" ? consoleBrowser(t, "investigation") : undefined;
   const find = await completed(await start("correction"));
   assert.equal(find.investigation?.status, "accepted", JSON.stringify(find));
   assert.equal(find.investigation.decision.disposition, "propose-steering");
@@ -171,9 +173,8 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   assert.equal((await api("pending")).pendingCount, 1);
   assert.equal(steer().length, 0);
 
-  if (process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1") {
-    const browser = consoleBrowser(t, "investigation");
-    await browser("open", `${origin}/supervisor/events?${new URLSearchParams({...scope, eventId:find.id})}#${web.token}`);
+  if (browser) {
+    await browser("open", eventUrl(find.id));
     await browser("wait", "--text", "Repeated read");
     await browser("wait", "--text", find.investigation.runId);
     await browser("wait", "--text", "Propose steering");
@@ -256,6 +257,63 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   assert.deepEqual((await api("list")).reviews.map(review => review.id), [find.reviewId]);
   assert.equal(steer().length, process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1" ? 1 : 0);
   assert.equal(rounds, 4, "deselection does not wake the owner");
+
+  await t.test("R1: an explicit Console request investigates a classifier-skipped historical stall", async () => {
+    const classifier = {provider:"fixture-classifier", id:"gate"};
+    const registry = session.extensionRunner.createContext().modelRegistry;
+    registry.findOfType = (type, provider, id) =>
+      type === "classifier" && provider === classifier.provider && id === classifier.id ? classifier : undefined;
+    registry.classify = async () => ({...classifier, model:classifier.id, stopReason:"stop", answers:{gate:{type:"choice", choice:"skip"}}});
+    saveSettings({revision:"manual-history", classifier:"fixture-classifier/gate"});
+    const cursor = await start("historical");
+    const skipped = await after(cursor, () => true);
+    assert.equal(skipped.gate.source, "fixture-classifier/gate");
+    assert.equal(skipped.gate.result, "skip");
+    assert.equal(skipped.investigation, undefined);
+    const request = () => api("event-review", {...scope, eventId:skipped.id});
+    if (browser) {
+      await browser("open", eventUrl(skipped.id));
+      await browser("wait", "--text", "fixture-classifier/gate Skip");
+      await browser("find", "role", "button", "click", "--name", "Request review", "--exact");
+      await browser("wait", "--text", "Scoped review requested.");
+    } else {
+      assert.equal((await request()).requested, true);
+    }
+    const reviewed = await completed(cursor);
+    assert.equal(reviewed.investigation?.status, "accepted", JSON.stringify(reviewed));
+    assert.equal(reviewed.investigation.decision.disposition, "propose-steering");
+    assert.deepEqual(reviewed.investigation.evidence.map(({source,target}) => [source,target]), [["file", "build-map.txt"]]);
+    assert.equal(reviewed.requested, false);
+    assert.equal(reviewed.reviewId, null);
+    assert.equal(reviewed.delivery, null);
+    assert.deepEqual((await request()).investigation, reviewed.investigation);
+    assert.deepEqual((await api("list")).reviews.map(review => review.id), [find.reviewId]);
+    assert.equal(steer().length, browser ? 1 : 0);
+    assert.equal(rounds, 4, "the explicit request does not wake the owner model");
+    if (browser) {
+      await browser("wait", "--text", reviewed.investigation.runId);
+      await browser("wait", "--text", "Propose steering");
+      assert.equal(await browser("get", "count", ".supervisor-event[open] a[href*='review=']"), "0");
+    }
+    t.diagnostic(JSON.stringify({finding:"R1", eventId:reviewed.id, runId:reviewed.investigation.runId, gate:skipped.gate.result,
+      status:reviewed.investigation.status, reviewId:reviewed.reviewId, delivery:reviewed.delivery, ownerRounds:rounds}));
+  });
+
+  await t.test("R2: the managed verification method fits the review journal boundary", async () => {
+    saveSettings({revision:"verification-boundary"});
+    const accepted = await completed(await start("verification-limit"));
+    const rejected = await completed(await start("verification-over-limit"));
+    assert.equal(accepted.investigation?.status, "accepted", JSON.stringify(accepted));
+    assert.ok(accepted.reviewId);
+    assert.equal((await api("open", {id:accepted.reviewId})).expected, "v".repeat(2048));
+    assert.equal(rejected.investigation?.status, "invalid", JSON.stringify(rejected));
+    assert.equal(rejected.reviewId, null);
+    assert.equal(rejected.delivery, null);
+    assert.deepEqual((await api("list")).reviews.map(review => review.id), [accepted.reviewId, find.reviewId]);
+    assert.equal(steer().length, browser ? 1 : 0);
+    assert.equal(rounds, 4);
+    t.diagnostic(JSON.stringify({finding:"R2", acceptedLength:2048, reviewId:accepted.reviewId, rejectedLength:2049, rejectedStatus:rejected.investigation.status}));
+  });
 });
 
 test("Supervisor route and module are served by the local console", async t => {

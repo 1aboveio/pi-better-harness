@@ -52,7 +52,8 @@ export function supervisorInvestigationRuntime(root: string, journal: Supervisor
       const consult = command.consult === true;
       const row = typeof command.eventId === "string" ? journal.get(scope, command.eventId) : undefined;
       if (command.eventId !== undefined && (!row || row.trigger !== "repeated-read")) return { status: "stale" };
-      if (!consult && (!row || row.gate.result !== "review")) return { status: "stale" };
+      const historical = !consult && row?.requested === true && row.gate.result !== "review";
+      if (!consult && !historical && row?.gate.result !== "review") return { status: "stale" };
       const revision = row?.outcomeRevision ?? command.scopeRevision;
       if (!isSupervisorScopeRevision(revision) || typeof sessionFile !== "string") return { status: "stale" };
       const optedIn = () => {
@@ -96,7 +97,8 @@ export function supervisorInvestigationRuntime(root: string, journal: Supervisor
         if (!branchId || !branch.some(entry => entry.id === branchId)) return { status: "stale" };
         const fresh = async () => {
           assertCurrent();
-          const verified = row ? await recipients.verifyEvent(scope, row.id, branchId) : await recipients.verifyScope(scope, branchId, revision);
+          // A skipped event has no live stall marker. Verify its historical scope with the owner.
+          const verified = row && !historical ? await recipients.verifyEvent(scope, row.id, branchId) : await recipients.verifyScope(scope, branchId, revision);
           assertCurrent();
           if (verified !== true) throw new InvestigationStopped("stale");
         };
@@ -114,7 +116,8 @@ export function supervisorInvestigationRuntime(root: string, journal: Supervisor
         assertCurrent();
         const prior = host.reconcileSupervision(input);
         if (prior.state !== "absent") return { status: "unavailable" };
-        const prompt = `${instructions}\n\n${JSON.stringify({ sessionId: scope.sessionId, taskInstruction: subject.instruction,
+        const focus = historical ? "\nReconsider the historical observation within its recorded scope. Assess whether its evidence justified advice at the time." : "";
+        const prompt = `${instructions}${focus}\n\n${JSON.stringify({ sessionId: scope.sessionId, taskInstruction: subject.instruction,
           ...(row && { observation: row.evidence, trigger: row.trigger }) })}`;
         await host.launchSupervision({ ...input, prompt, maxMinutes: 0.5 });
         const attempt = host.reconcileSupervision(input);
@@ -141,7 +144,7 @@ export function supervisorInvestigationRuntime(root: string, journal: Supervisor
         const finishCurrent = () => {
           assertCurrent();
           const steering = decision.steering;
-          const draft = publish && steering?.intervention && optedIn()?.scenarios.includes(steering.intervention)
+          const draft = publish && !historical && steering?.intervention && optedIn()?.scenarios.includes(steering.intervention)
             ? { originalText: steering.text, verification: steering.verification } : undefined;
           return finish({ ...investigation!, status: "accepted", decision, evidence: cited.flatMap(id => {
             const reference = evidence.get(id);
