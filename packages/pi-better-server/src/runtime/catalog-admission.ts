@@ -12,7 +12,7 @@ export class CatalogAdmission {
   private root: string;
   private instanceId: string;
   constructor(agentDir: string, instanceId: string) { this.root = join(realpathSync(agentDir), "catalog-host-admission"); this.instanceId = instanceId; }
-  read(authority: any) {
+  private readGrant(authority: any) {
     if (!authority || typeof authority.id !== "string" || !/^[a-f0-9-]{36}$/.test(authority.id)
       || typeof authority.secret !== "string" || !/^[a-f0-9]{64}$/.test(authority.secret)) throw new Error("catalog-authority-refused");
     const root = lstatSync(this.root), path = join(this.root, `${authority.id}.json`), file = lstatSync(path);
@@ -28,6 +28,10 @@ export class CatalogAdmission {
       || typeof record.projectTrusted !== "boolean" || !Number.isSafeInteger(record.pid) || record.pid <= 0
       || typeof record.sessionId !== "string" || !record.sessionId || typeof record.branchId !== "string" || !record.branchId
       || typeof record.overlayDigest !== "string" || !/^[a-f0-9]{64}$/.test(record.overlayDigest)) throw new Error("catalog-authority-refused");
+    return record;
+  }
+  read(authority: unknown) {
+    const record = this.readGrant(authority);
     if (!processMatchesStart(record.pid, record.pidStartTime)) throw new Error("catalog-host-identity-refused");
     return record;
   }
@@ -42,9 +46,16 @@ export class CatalogAdmission {
   }
   verify(authority: unknown, socket?: object) {
     const record = this.read(authority);
-    const bound = this.live.get(record.id);
-    if (!bound || socket !== undefined && bound !== socket) throw new Error("catalog-host-revoked");
+    this.requireBinding(record.id, socket);
     return record;
+  }
+  /** A cursor hint may check the private grant and transport binding without inspecting the process. */
+  verifyRevisionGrant(authority: unknown, socket: object) {
+    this.requireBinding(this.readGrant(authority).id, socket);
+  }
+  private requireBinding(id: string, socket?: object) {
+    const bound = this.live.get(id);
+    if (!bound || socket !== undefined && bound !== socket) throw new Error("catalog-host-revoked");
   }
   close(socket: object) {
     const grants = this.grantsBySocket.get(socket);
