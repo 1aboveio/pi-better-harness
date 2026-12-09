@@ -392,6 +392,18 @@ export function packCallbackBatch(events, options = {}) {
 export function formatCallbackBatch(events, options = {}) {
     return packCallbackBatch(events, options).text;
 }
+export function createCallbackRunBoundary() {
+    const activeTools = new Set();
+    let running = false;
+    return {
+        setForegroundRunning(value) { running = value; },
+        reset() { running = false; activeTools.clear(); },
+        canSteer: () => running && activeTools.size === 0,
+        toolStarted: (id) => { activeTools.add(id); },
+        toolEnded: (id) => activeTools.delete(id),
+        hasActiveTools: () => activeTools.size > 0,
+    };
+}
 export function createCallbackBatcher(host, options = {}) {
     const windowMs = options.windowMs ?? resolveCallbackBatchWindowMs();
     const retryMs = Math.max(0, options.retryMs ?? DEFAULT_RETRY_MS);
@@ -402,7 +414,7 @@ export function createCallbackBatcher(host, options = {}) {
     const urgentInFlight = new Set();
     const urgentSettlements = new Set();
     const handedOff = new Map();
-    const activeTools = new Set();
+    const boundary = createCallbackRunBoundary();
     let sequence = 0;
     let timer;
     let flushPromise;
@@ -410,14 +422,13 @@ export function createCallbackBatcher(host, options = {}) {
     let gated = options.isAvailable !== undefined;
     let awaitingRun = false;
     let cancelled = false;
-    let foregroundRunning = false;
     const deliveryMode = () => {
         if (cancelled)
             return undefined;
         try {
             if (!isAvailable()) {
                 awaitingRun = false;
-                return whileBusy === "steer" && foregroundRunning && activeTools.size === 0 ? "steer" : undefined;
+                return whileBusy === "steer" && boundary.canSteer() ? "steer" : undefined;
             }
             return !awaitingRun ? "followUp" : undefined;
         }
@@ -644,16 +655,16 @@ export function createCallbackBatcher(host, options = {}) {
             schedule(windowMs);
         },
         setForegroundRunning(running) {
-            foregroundRunning = running;
+            boundary.setForegroundRunning(running);
             cancelTimer();
             schedule(windowMs);
         },
         toolStarted(toolCallId) {
-            activeTools.add(toolCallId);
+            boundary.toolStarted(toolCallId);
         },
         async toolEnded(toolCallId) {
-            const ended = activeTools.delete(toolCallId);
-            if (activeTools.size > 0 || whileBusy !== "steer" || cancelled)
+            const ended = boundary.toolEnded(toolCallId);
+            if (boundary.hasActiveTools() || whileBusy !== "steer" || cancelled)
                 return false;
             if (!ended)
                 return flushPromise ?? false;
@@ -672,8 +683,7 @@ export function createCallbackBatcher(host, options = {}) {
             cancelTimer();
             pending.clear();
             awaitingRun = false;
-            activeTools.clear();
-            foregroundRunning = false;
+            boundary.reset();
             cancelled = true;
         },
         pendingCount() {

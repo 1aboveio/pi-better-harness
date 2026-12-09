@@ -1,17 +1,58 @@
 import { getAgentDir, VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { startSharedEmbeddedBackground } from "../../src/runtime/embedded.ts";
 import { withSupervisorRecipientWriter } from "../../src/runtime/supervisor-recipient.ts";
 // @ts-expect-error Generated admission identity implementation.
 import { readAdmissionStartToken, readProcessStartTokenFresh } from "../../src/runtime/domain/background-service/process-identity.domain.mjs";
 
+// Capture only fixture database transaction metadata, including a peer still holding the lock.
+function traceAdmission(files: string, name: string) {
+  const database = join(files, "agent", "embedded-shared-background-v1", "shared-background.sqlite");
+  const path = join(files, `${name}.admission-sqlite.jsonl`);
+  const exec = DatabaseSync.prototype.exec;
+  const held = new WeakMap<DatabaseSync, { acquiredAt: number; operation: string }>();
+  let remaining = 40;
+  DatabaseSync.prototype.exec = function (sql) {
+    if (remaining <= 0 || !["BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"].includes(sql) || this.location() !== database) {
+      return exec.call(this, sql);
+    }
+    const transaction = held.get(this);
+    const operation = transaction?.operation ?? new Error().stack?.match(
+      /\bat (BackgroundRequests\.\w+|openStore|registerOperation|setParentCallbackPending|publishSupervisedResult|handoffResultSupervisions)\b/,
+    )?.[1] ?? "coordinator transaction";
+    const startedAt = performance.timeOrigin + performance.now();
+    const trace = (result: string, sqliteCode?: number) => {
+      remaining--;
+      const at = performance.timeOrigin + performance.now();
+      try {
+        appendFileSync(path, JSON.stringify({ pid: process.pid, operation, phase: sql, result, sqliteCode, at,
+          elapsedMs: at - startedAt, ...(transaction && { heldMs: at - transaction.acquiredAt }) }) + "\n", { mode: 0o600 });
+      } catch { /* Fixture diagnostics cannot replace the transaction result. */ }
+      return at;
+    };
+    try { exec.call(this, sql); }
+    catch (error) {
+      const sqlite = error as { code?: string; errcode?: number };
+      trace(sqlite.code ?? "error", sqlite.errcode);
+      throw error;
+    }
+    const at = trace("ok");
+    if (sql === "BEGIN IMMEDIATE") held.set(this, { acquiredAt: at, operation });
+    else held.delete(this);
+  };
+  return () => { DatabaseSync.prototype.exec = exec; };
+}
+
 export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     const files = process.env.SHARED_BACKGROUND_FIXTURE!;
     const name = process.env.SHARED_BACKGROUND_PARTICIPANT!;
+    const callbacks = process.env.SHARED_BACKGROUND_CALLBACKS === "1";
+    const stopTrace = callbacks ? traceAdmission(files, name) : () => {};
     const write = (stage: string, value: unknown) => {
       const path = join(files, `${name}.${stage}.json`);
       writeFileSync(`${path}.tmp`, JSON.stringify(value));
@@ -44,7 +85,6 @@ export default function (pi: ExtensionAPI) {
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       const command = `const fs = require('node:fs'); fs.appendFileSync(process.argv[1], process.pid + '\\n');
         const timer = setInterval(() => { if (fs.existsSync(process.argv[2])) { clearInterval(timer); console.log('shared fixture complete'); } }, 10);`;
-      const callbacks = process.env.SHARED_BACKGROUND_CALLBACKS === "1";
       const params = { shell: false, argv: [process.execPath, "-e", command, join(files, "executions"), join(files, "finish")], callback: callbacks, timeout_seconds: 15 };
       const request = async (key: string, tool: string, params: unknown, parametersDigest?: string, sessionId = owner.sessionId) => {
         const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(directory, `${id}.json`);
@@ -73,6 +113,7 @@ export default function (pi: ExtensionAPI) {
         write("stop", await invoke(admission.details!.id));
       }
       await wait("inspect");
+      stopTrace();
       phase = "terminal-receipt";
       if (admission.details?.operationId) operation = { taskId: admission.details.id, operationId: admission.details.operationId };
       const expected = await invoke();
@@ -137,6 +178,7 @@ export default function (pi: ExtensionAPI) {
       }
     } catch (error) { write("failure", { phase, operation, receipt, error: String((error as Error).stack ?? error).slice(0, 2048) }); }
     finally {
+      stopTrace();
       try { await host?.stop(); write("closed", true); }
       catch (error) { write("cleanup", String(error)); }
       ctx.shutdown();

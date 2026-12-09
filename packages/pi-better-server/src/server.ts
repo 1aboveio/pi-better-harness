@@ -259,6 +259,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       investigationSources, supervisorWork);
     const reviewControl = supervisorReviewControl(reviews, {
       current: currentReview, event: options.supervisorReviewSources?.event ?? (sessionId => deliveryDriftEvent(resultRoot, sessionId)),
+      queueObserved: (owner, deliveryId) => recipients.queueObserved(owner, deliveryId),
     }, record => recipients.notify(record));
     const setUpgradeFence = (epoch: string | null) => {
       const lease = acquireMutationStore(realpathSync(getAgentDir()));
@@ -432,7 +433,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             runtimeInFlight++;
             try {
               const request = acceptSupervisorConsoleGrant(resultRoot, instanceId, command.authority, command.payload);
-              if (["events", "event-history", "event-detail", "event-evidence", "event-recovery", "event-review", "event-missed"].includes(String(request.op))) {
+              if (["events", "event-history", "event-detail", "event-evidence", "event-recovery", "event-review", "event-missed", "event-effect", "pilot-metrics"].includes(String(request.op))) {
                 return reply({ data: await events.console(request) });
               }
               if (["recovery-list", "recovery-remind", "progress-open", "progress-record"].includes(String(request.op))) {
@@ -566,7 +567,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             if (!releaseControl) throw new Error("runtime-overloaded: control source capacity");
             runtimeInFlight++;
             try {
-              if (typeof command.action === "string" && command.action.startsWith("event-")) return reply({ data: events.owner(socket, command) });
+              if (typeof command.action === "string" && command.action.startsWith("event-")) return reply({ data: await events.owner(socket, command) });
               return reply({ data: await recipients.handle(socket, command, event => {
                 if (socket.writableLength > 4 * 1024 * 1024) socket.destroy();
                 else send({ type: "event", event } as unknown as ServerMessage);

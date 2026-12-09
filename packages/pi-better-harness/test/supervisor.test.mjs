@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,6 +12,8 @@ import { updateHarnessSetting } from "../extensions/shared-harness-settings.ts";
 import { setSupervisorEnabled, setSupervisorScope } from "../extensions/settings/supervisor.ts";
 import { OUTCOME_ENTRY } from "../extensions/task-context/outcome-state.ts";
 import { EXTENSION_NAME } from "../extensions/task-context/types.ts";
+import { runDir } from "../../pi-better-subagents/registry.ts";
+import { OPERATIONS_CONVERSATION_ID_ENV, OPERATIONS_RUN_ID_ENV } from "../../pi-better-subagents/operation-bridge-types.ts";
 
 function fixture(t, scenario, client = {}, render = JSON.stringify, modelDelay = 20, persist = false) {
   const dir = mkdtempSync(join(tmpdir(), "pi-supervisor-extension-"));
@@ -54,15 +56,17 @@ function sessionFixture(dir, sessionManager, client = {}, render = JSON.stringif
     sessionManager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, outcome: { objective: "Restore CI", status: "active" } });
     sessionManager.appendCustomEntry(EXTENSION_NAME, { kind: "set", plan: { planId: "plan", steps: [{ id: "one", step: "Refactor unrelated feature", status: "pending" }] } });
   }
-  return { messages, requests, sessionManager, fire, ctx, tools };
+  const reviews = () => sessionManager.getBranch().filter(e => e.customType === REVIEW_ENTRY).map(e => e.data);
+  return { messages, requests, sessionManager, fire, ctx, tools, reviews };
 }
 
-test("scope-only review steers the owner once against the current plan and suppresses queued advice on disable", async t => {
+test("scope-only review prepares one recommendation for the current plan and discards advice on disable", async t => {
   const f = fixture(t, "scope-review");
   const event = { toolName: "update_todo", input: { todo: [] }, content: [], isError: false };
   f.fire("tool_result", event);
   await wait(60);
-  assert.equal(f.messages.length, 1);
+  assert.equal(f.reviews().filter(r => r.review?.actionable).length, 1);
+  assert.equal(f.messages.length, 0);
   const request = f.requests[0];
   if (typeof piAI.normalizeContext === "function") {
     assert.equal(request.messages[0].role, "system");
@@ -79,7 +83,8 @@ test("scope-only review steers the owner once against the current plan and suppr
   await wait(2);
   f.settings(false);
   await wait(60);
-  assert.equal(f.messages.length, 1);
+  assert.equal(f.reviews().length, 1);
+  assert.equal(f.messages.length, 0);
 });
 
 for (const change of ["Supervisor mode toggles off and on", "the active Outcome changes", "the session is removed from the selection"]) {
@@ -129,7 +134,7 @@ for (const change of ["Supervisor mode toggles off and on", "the active Outcome 
     assert.equal(f.requests.length, 2);
     assert.match(JSON.stringify(f.requests[1].messages), /Verify the deployment/);
     assert.equal(receipts().length, 1);
-    assert.equal(f.messages.length, 1);
+    assert.equal(f.messages.length, 0);
   });
 }
 
@@ -262,7 +267,7 @@ test("changing user scope triggers a review after the turn even without a Todo e
   const f = fixture(t, "scope-review");
   f.fire("agent_end", {});
   await wait(80);
-  assert.equal(f.messages.length, 1);
+  assert.equal(f.reviews().filter(r => r.review?.actionable).length, 1);
   f.fire("agent_end", {});
   await wait(5);
   assert.equal(f.requests.length, 1);
@@ -271,7 +276,9 @@ test("changing user scope triggers a review after the turn even without a Todo e
   await wait(80);
   assert.equal(f.requests.length, 2);
   assert.match(JSON.stringify(f.requests[1].messages), /limited to the deployment/);
-  assert.equal(f.messages.length, 1, "the same proposed pruning does not interrupt again");
+  assert.equal(f.reviews().filter(r => r.review?.actionable).length, 1, "the same proposed pruning does not become actionable again");
+  assert.equal(f.reviews().at(-1).review?.repeated, true);
+  assert.equal(f.messages.length, 0);
 });
 
 test("grounded annotated evidence from a model is accepted and unfamiliar IDs are discarded", async t => {
@@ -281,16 +288,40 @@ test("grounded annotated evidence from a model is accepted and unfamiliar IDs ar
   const f = fixture(t, "scope-review", {}, render);
   f.fire("agent_end", {});
   await wait(65);
-  assert.deepEqual(f.messages[0].details.evidence, ["step:one"]);
+  assert.deepEqual(f.reviews()[0].evidence, ["step:one"]);
   unfamiliar = true;
   f.sessionManager.appendMessage({ role: "user", content: "Keep monitoring the original run", timestamp: Date.now() });
   f.fire("agent_end", {});
   await wait(65);
-  assert.equal(f.messages.length, 1);
+  assert.equal(f.messages.length, 0);
   assert.equal(f.sessionManager.getBranch().filter(e => e.customType === "pi-better-harness:supervisor-review").length, 1);
 });
 
-for (const unrelatedCount of [1, 16]) test(`a reloaded recovery rechecks and steers once with ${unrelatedCount} unrelated sessions`, async t => {
+test("a delegated worker retains the finding while the parent owns the eligible scope correction", async t => {
+  const worker = fixture(t, "scope-review", {}, JSON.stringify, 0);
+  const parent = sessionFixture(worker.ctx.cwd, SessionManager.inMemory(), {}, JSON.stringify, 0);
+  const runId = `supervisor-scenario-${worker.sessionManager.getSessionId()}`;
+  const registry = runDir(runId);
+  mkdirSync(registry, { recursive: true });
+  writeFileSync(join(registry, "meta.json"), JSON.stringify({ id: runId, status: "completed", assignment: {
+    assignmentId: "scope-review-fixture", owner: { kind: "worker-conversation", workspace: worker.ctx.cwd, sessionId: worker.sessionManager.getSessionId() },
+  } }));
+  for (const [name, value] of [[OPERATIONS_RUN_ID_ENV, runId], [OPERATIONS_CONVERSATION_ID_ENV, worker.sessionManager.getSessionId()]]) {
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous; });
+  }
+  t.after(() => rmSync(registry, { recursive: true, force: true }));
+  worker.fire("agent_end", {});
+  parent.fire("agent_end", {});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(worker.reviews().map(row => row.review?.actionable), [false]);
+  assert.match(worker.reviews()[0].review.diagnosis, /parent coordination/);
+  assert.deepEqual(parent.reviews().map(row => row.review?.actionable), [true]);
+  assert.deepEqual([...worker.messages, ...parent.messages], []);
+});
+
+for (const unrelatedCount of [1, 16]) test(`a reloaded recovery rechecks and recommends once with ${unrelatedCount} unrelated sessions`, async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
   let timerCallbacks = 0;
   const setTimeout = globalThis.setTimeout;
@@ -334,7 +365,7 @@ for (const unrelatedCount of [1, 16]) test(`a reloaded recovery rechecks and ste
   t.mock.timers.tick(1);
   await flush();
   assert.equal(timerCallbacks, 1);
-  assert.equal(f.messages.length, 1);
+  assert.equal(f.reviews().filter(r => r.review?.actionable).length, 1);
   assert.equal(admissions, 2);
   assert.equal(f.requests.length, 1);
   for (const { session, reads } of unrelated) {
@@ -342,17 +373,17 @@ for (const unrelatedCount of [1, 16]) test(`a reloaded recovery rechecks and ste
     assert.equal(session.requests.length, 0);
     assert.equal(session.messages.length, 0);
   }
-  t.diagnostic(`${unrelatedCount} unrelated sessions: ${timerCallbacks} timer callback, ${ownerReads.callCount()} owner branch reads, 0 unrelated branch reads, 1 admission, 1 model request, 1 steering message`);
+  t.diagnostic(`${unrelatedCount} unrelated sessions: ${timerCallbacks} timer callback, ${ownerReads.callCount()} owner branch reads, 0 unrelated branch reads, 1 admission, 1 model request, 1 recommendation`);
   const status = (await run({ id, action: "status" })).content[0].text;
   assert.match(status, /Watcher refused the connection/);
   assert.match(status, /Next:/);
-  assert.equal(f.messages.length, 1);
+  assert.equal(f.messages.length, 0);
   assert.match((await run({ id, action: "attempt", toolCallId: "retry", observation: "Watcher reconnected" })).content[0].text, /attempted/);
   record("failed-again", true);
   await run({ id, action: "attempt", toolCallId: "failed-again", observation: "Watcher refused the connection" });
   t.mock.timers.tick(45_000);
   await flush();
-  assert.equal(f.messages.length, 1);
+  assert.equal(f.reviews().filter(r => r.review?.actionable).length, 1);
   assert.equal(admissions, 2);
   record("different-failure", true);
   await run({ id, action: "attempt", toolCallId: "different-failure", observation: "The event stream stopped" });
@@ -360,7 +391,8 @@ for (const unrelatedCount of [1, 16]) test(`a reloaded recovery rechecks and ste
   assert.equal(admissions, 3);
   assert.equal(f.requests.length, 2);
   assert.match(JSON.stringify(f.requests[1].messages), /priorRemedies/);
-  assert.equal(f.messages.length, 1, "the same remedy does not steer for different evidence");
+  assert.equal(f.reviews().filter(r => r.review?.actionable).length, 1, "the same remedy does not become actionable for different evidence");
+  assert.equal(f.reviews().at(-1).review?.repeated, true);
   record("connected", false);
   await run({ id, action: "attempt", toolCallId: "connected", observation: "Connected" });
   record("stage", false);

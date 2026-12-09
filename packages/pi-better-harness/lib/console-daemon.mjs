@@ -71,9 +71,9 @@ export async function consoleDaemon(dir,args) {
     }
     if (args.action === "supervisor_reviews") {
       const {op, id:reviewId, cursor, after, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at, workspace, trigger, result, includeSubject,
-        requestId, answer, commitmentId, commitmentEntry, minutes, head, binding, evidenceUrl, subjectId, eventBranch, evidenceId} = args;
+        requestId, answer, commitmentId, commitmentEntry, minutes, head, binding, evidenceUrl, subjectId, eventBranch, evidenceId, behavior, effectEvidence, from, through} = args;
       const payload = {op,reviewId,cursor,after,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at,workspace,trigger,result,includeSubject,
-        requestId,answer,commitmentId,commitmentEntry,minutes,head,binding,evidenceUrl,subjectId,eventBranch,evidenceId};
+        requestId,answer,commitmentId,commitmentEntry,minutes,head,binding,evidenceUrl,subjectId,eventBranch,evidenceId,behavior,effectEvidence,from,through};
       const {prepareSupervisorConsoleGrant} = await serverModule(dir,"runtime/supervisor-console-admission.ts");
       const {instanceId,agentDir} = client.server;
       if (!instanceId || !agentDir) throw Error("Supervisor review requires a current daemon.");

@@ -14,8 +14,9 @@ type Commitment = { id: string; outcome: string; action: string; verification: s
 type Update = Commitment & { entry: string; at: string };
 const commitmentKey = (item: Commitment) => JSON.stringify([item.outcome, item.id]);
 
-function readCommitments(branch: SessionEntry[], scopeRevision: string | undefined, bindings?: CommitmentBindings) {
+function readCommitments(root: string, owner: Owner, branch: SessionEntry[], bindings?: CommitmentBindings) {
   let outcome: string | undefined;
+  let hasScopedCommitment = false;
   const records = new Map<string, Update[]>();
   for (const [index, entry] of branch.entries()) {
     if (entry.type !== "custom") continue;
@@ -23,10 +24,11 @@ function readCommitments(branch: SessionEntry[], scopeRevision: string | undefin
       outcome = (entry.data as { outcome?: { status?: string } } | null)?.outcome?.status === "active" ? entry.id : undefined;
     } else if (entry.customType === "pi-better-harness:supervisor-commitment") {
       const item = entry.data as Commitment | null;
-      if (!item || typeof item.id !== "string" || typeof item.outcome !== "string" ||
-          bindings && item.outcome !== bindings.primary && !(index <= bindings.through && item.outcome === bindings.priorOutcome) ||
-          (!isSupervisorScopeRevision(item.outcome) && item.outcome !== outcome) || typeof item.action !== "string" ||
+      if (!item || typeof item.id !== "string" || typeof item.outcome !== "string" || typeof item.action !== "string" ||
           typeof item.verification !== "string" || !["accepted", "attempted", "failed", "verified"].includes(item.status)) continue;
+      if (bindings && item.outcome !== bindings.primary && !(index <= bindings.through && item.outcome === bindings.priorOutcome)) continue;
+      if (isSupervisorScopeRevision(item.outcome)) hasScopedCommitment = true;
+      else if (item.outcome !== outcome) continue;
       const key = commitmentKey(item);
       const history = records.get(key) ?? [];
       const last = history.at(-1);
@@ -39,7 +41,8 @@ function readCommitments(branch: SessionEntry[], scopeRevision: string | undefin
       records.set(key, history);
     }
   }
-  return { outcome, scopeRevision, records };
+  const scopedOwner = !bindings && hasScopedCommitment ? supervisorSubjectOwner(root, owner.workspace, owner.sessionId) : undefined;
+  return { outcome, scopeRevision: scopedOwner && supervisorSubject(scopedOwner, branch)?.revision, records };
 }
 
 export function createSupervisorRecovery(root: string, sources: {
@@ -65,18 +68,18 @@ export function createSupervisorRecovery(root: string, sources: {
     if (typeof file !== "string" || canonicalSupervisorSessionFile(file) !== file) return;
     const branch = await sources.branch(owner, file);
     if (!branch || !sources.allowed(owner.sessionId)) return;
-    const through = history ? branch.findIndex(entry => entry.id === history.branch) : branch.length - 1;
-    if (history && through < 0) return;
-    const scopedOwner = supervisorSubjectOwner(root, owner.workspace, owner.sessionId);
-    const subject = scopedOwner && supervisorSubject(scopedOwner, branch);
-    if (!history) return readCommitments(branch, subject?.revision);
+    if (!history) return readCommitments(root, owner, branch);
+    const through = branch.findIndex(entry => entry.id === history.branch);
+    if (through < 0) return;
     if (!isSupervisorScopeRevision(history.outcomeRevision)) {
-      return readCommitments(branch, subject?.revision, { primary: history.outcome.split("/")[0]!, through });
+      return readCommitments(root, owner, branch, { primary: history.outcome.split("/")[0]!, through });
     }
     // A legacy Outcome ID is usable only if the recorded branch reconstructs this exact event revision.
-    const captured = through === branch.length - 1 ? subject : scopedOwner && supervisorSubject(scopedOwner, branch.slice(0, through + 1));
+    const scopedOwner = supervisorSubjectOwner(root, owner.workspace, owner.sessionId);
+    const prefix = through === branch.length - 1 ? branch : branch.slice(0, through + 1);
+    const captured = scopedOwner && supervisorSubject(scopedOwner, prefix);
     const priorOutcome = captured?.revision === history.outcomeRevision ? captured.outcomeId : undefined;
-    return readCommitments(branch, subject?.revision, { primary: history.outcomeRevision, priorOutcome, through });
+    return readCommitments(root, owner, branch, { primary: history.outcomeRevision, priorOutcome, through });
   }
   return {
     attach(owner: Owner, file: unknown) {
@@ -108,8 +111,9 @@ export function createSupervisorRecovery(root: string, sources: {
           const scoped = isSupervisorScopeRevision(item.outcome);
           const live = verified.get(item.outcome) === true;
           const detached = checks.has(item.outcome) && checks.get(item.outcome) === undefined;
-          if (scoped && !history && !live && !(detached && item.outcome === view.scopeRevision)) return [];
           const due = reminder.get(owner.workspace, owner.sessionId, item.outcome, item.id)?.due;
+          // A reminder already authorized for this owner stays visible when retired.
+          if (scoped && !history && !live && !(detached && item.outcome === view.scopeRevision) && typeof due !== "number") return [];
           const active = (scoped ? live : item.outcome === view.outcome) && item.status !== "verified";
           return [{ ...item, history: updates, canRemind: !!revision && active && due === undefined,
             ...(typeof due === "number" && { reminder: { due, status: !active ? "retired" : due <= now() ? "due" : "scheduled" } }) }];

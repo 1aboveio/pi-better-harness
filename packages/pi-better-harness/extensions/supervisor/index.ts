@@ -10,7 +10,7 @@ import { openSupervisorClient } from "pi-better-subagents/supervisor-client.mjs"
 import { goalStallThresholds } from "pi-better-goal/src/stall.ts";
 import { DEFAULT_STALL_THRESHOLDS } from "pi-better-goal/src/shared-stall-detector.ts";
 import { enabledScenarios, observationSettings, scenarioRevision } from "../settings/supervisor.ts";
-import { registerCommitments, REVIEW_COOLDOWN_MS, type FailureReview } from "./commitments.ts";
+import { commitmentStillFailed, registerCommitments, REVIEW_COOLDOWN_MS, type FailureReview } from "./commitments.ts";
 import { registerDecisionTool } from "./decisions.ts";
 import { registerSharedFault } from "./shared-fault.ts";
 import { registerSupervisorRecipient } from "./recipient.ts";
@@ -18,7 +18,7 @@ import { digest, ENTRY, matchesEvidenceScope, observeSupervisorSubject, readFing
 import { foregroundProfile, isHostedRuntime, type RuntimeOwner } from "../shared-runtime-profile.ts";
 import type { SupervisorEvent, SupervisorInvestigation, SupervisorObservation } from "../../../operation-coordinator/src/supervisor-events.ts";
 import { SupervisorClassifier } from "./classifier.ts";
-import { handoffScenario, handoffTrigger } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
+import { handoffScenario, handoffTrigger, isOwnerReviewScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 import { supervisorWait } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { handoffDispositions, handoffEvidence, observedHandoffRead } from "./handoff.ts";
 
@@ -31,7 +31,8 @@ const prompts = {
 const FEEDBACK = "pi-better-harness:supervisor-progress";
 const STALL = "pi-better-harness:supervisor-stall-evidence";
 const stall = "stall-diagnosis";
-type Receipt = { commitment?: string; scopeTargets?: string; subjectId?: string; outcome?: string; plan?: string; evidence: string[]; expected: string; steps: string[]; key: string; scenario: Scenario; advice: string | null; revision: string; catalogRevision: string; role: { instructions: string; model: string; effort?: string | null } };
+type Receipt = { commitment?: string; scopeTargets?: string; subjectId?: string; outcome?: string; plan?: string; evidence: string[]; expected: string; steps: string[]; key: string; scenario: Scenario; advice: string | null; revision: string; catalogRevision: string; role: { instructions: string; model: string; effort?: string | null };
+  review?: { observation: SupervisorObservation; planRevision?: string; failedEvidence?: string; diagnosis: string; actionable: boolean; repeated: boolean } };
 function supervisor(pi: ExtensionAPI) {
   if (isHostedRuntime(pi.events)) { installSupervisor(pi, openSupervisorClient); return; }
   const profile = foregroundProfile(getAgentDir());
@@ -63,7 +64,9 @@ function supervisor(pi: ExtensionAPI) {
 }
 export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervisorClient, initialContext?: ExtensionContext, owner?: RuntimeOwner) {
   const attachRecipient = registerSupervisorRecipient(pi, owner, {
-    verify(ctx, id, branch) { return stallFresh(ctx, id) || handoffFresh(ctx, id, branch); },
+    verify(ctx, id, branch, trigger) {
+      return trigger && isOwnerReviewScenario(trigger) ? ownerReviewFresh(ctx, id, trigger, branch) : stallFresh(ctx, id) || handoffFresh(ctx, id, branch);
+    },
     settingsChanged(ctx) {
       const revision = scenarioRevision(stall, ctx.sessionManager.getSessionId());
       if (revision === observedSettingsRevision) return;
@@ -220,6 +223,31 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     return branch.some(entry => entry.id === row.branch) && matchesEvidenceScope(scopeEvidence(ctx, branch), row.outcomeRevision);
   }
 
+  function ownerReviewFresh(ctx: ExtensionContext, id: string, scenario: string, anchor?: string) {
+    const branch = ctx.sessionManager.getBranch();
+    const entry = [...branch].reverse().find(entry => entry.type === "custom" && entry.customType === ENTRY &&
+      (entry.data as Receipt | null)?.review?.observation.id === id);
+    const receipt = entry?.type === "custom" ? entry.data as Receipt : undefined;
+    const review = receipt?.review;
+    if (!receipt || !review?.actionable || receipt.scenario !== scenario || anchor !== review.observation.branch || !branch.some(entry => entry.id === anchor) ||
+        scenarioRevision(scenario, ctx.sessionManager.getSessionId()) !== review.observation.settingsRevision) return false;
+    const scope = scopeEvidence(ctx, branch);
+    if (!scope || scope.assignmentId || scope.revision !== receipt.revision) return false;
+    return scenario === "scope-review" ? review.planRevision === scope.planRevision : !!receipt.commitment && !!review.failedEvidence &&
+      commitmentStillFailed(ctx, branch, scope, receipt.commitment, review.failedEvidence);
+  }
+
+  async function publishOwnerReview(receipt: Receipt) {
+    const review = receipt.review;
+    if (!review) return false;
+    try {
+      await attachRecipient.eventRequest("event-record", { observation: review.observation });
+      await attachRecipient.eventRequest("event-diagnose", { eventId: review.observation.id, diagnosis: review.diagnosis,
+        ...(review.repeated && { repeated: true }), ...(review.actionable && { originalText: `${receipt.advice}\nVerify: ${receipt.expected}`, verification: receipt.expected }) });
+      return true;
+    } catch { return false; }
+  }
+
   async function review(ctx: ExtensionContext, scenario: Scenario, detail: string, publish = true, failure?: FailureReview, event?: SupervisorEvent) {
     const sessionId = ctx.sessionManager.getSessionId();
     const setting = scenarioRevision(scenario, sessionId);
@@ -240,7 +268,14 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     const evidenceId = event?.evidenceRevision ?? (scenario === stall ? stallEvent?.evidenceRevision ?? readKey : undefined) ?? detail;
     const key = digest(JSON.stringify([scenario, scope.revision, scenario === "scope-review" ? scope.planRevision : undefined, evidenceId]));
     const cached = branch.find(e => e.type === "custom" && e.customType === ENTRY && (e.data as Receipt)?.key === key);
-    if (cached?.type === "custom" && !event) return (cached.data as Receipt).advice ?? "No intervention recommended.";
+    if (cached?.type === "custom" && !event) {
+      const receipt = cached.data as Receipt;
+      if (publish && receipt.review && ctx.sessionManager.getSessionFile() && receipt.review.observation.settingsRevision === setting) {
+        if (await publishOwnerReview(receipt) && scenario === "scope-review" && scopeEvidence(ctx)?.planRevision === scope.planRevision)
+          reviewedShape = planShape(ctx);
+      }
+      return receipt.advice ?? "No intervention recommended.";
+    }
     const previous = lastAttempt.get(scenario);
     // The persisted deadline already gates a scheduled retry.
     if (publish && !failure?.retry && previous?.key === key && Date.now() - previous.at < REVIEW_COOLDOWN_MS) return;
@@ -286,6 +321,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       if (!provider || !auth || !current()) return;
       const target = auth.auth.baseUrl ? { ...model, baseUrl: auth.auth.baseUrl } : model;
       const evidenceRefs = [...(scope.outcomeId ? ["outcome"] : []), "instruction", "observation", ...scope.steps.map(step => `step:${step.id}`)];
+      const analysisStarted = performance.now();
       const result = await provider.streamSimple(target, providerContext({
         systemPrompt: [role.instructions, !isHandoff && event?.requested && !stallFresh(ctx, event.id)
           ? "Review this historical observation within its recorded scope. Assess whether the recorded evidence justified advice at the time."
@@ -303,7 +339,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
         if (!handoffDispositions.includes(answer.disposition) || (await catalog.review(scenario, "finish", token, scope.revision)).status !== "admitted" || !current()) return;
         token = undefined;
         const path = event.verificationPath;
-        const draft = path && answer.disposition === handoffDispositions[1] ? {
+        const draft = path && !scope.assignmentId && answer.disposition === handoffDispositions[1] ? {
           originalText: `The CLI result showed an unsigned context. The intended principal's effective grant remains untested. Read ${path}, as the user requested, to identify the supported capability check for that principal. Record what the documentation establishes and leave any operation requiring approval to the existing authorization flow.`,
           verification: `Observe a successful read of ${path} in the original owner session.`,
         } : undefined;
@@ -335,11 +371,10 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
           await diagnose(event.id, "Historical review completed; evidence is no longer eligible for steering");
           return advice;
         }
-        await diagnose(event.id, advice ? "Draft ready" : "No advice", advice ? { originalText: `${advice}\nVerify: ${expected}`, verification: expected } : undefined);
+        await diagnose(event.id, advice ? scope.assignmentId ? "Finding retained for parent coordination" : "Draft ready" : "No advice",
+          advice && !scope.assignmentId ? { originalText: `${advice}\nVerify: ${expected}`, verification: expected } : undefined);
         if (!current()) return;
       }
-      pi.appendEntry(ENTRY, receipt);
-      if (scenario === "scope-review") reviewedShape = planShape(ctx);
       const alreadySuggested = scenario === "scope-review" && branch.some(e => {
         if (e.type !== "custom" || e.customType !== ENTRY) return false;
         const r = e.data as Receipt;
@@ -347,7 +382,24 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
           (scopeTargets && scopeTargets === r.scopeTargets ||
             !r.scopeTargets && r.advice === advice && r.expected === expected && JSON.stringify(r.steps) === JSON.stringify(steps));
       });
-      if (advice && publish && scenario !== stall && !alreadySuggested && !priorRemedies.includes(advice)) pi.sendMessage({ customType: ENTRY, content: `${advice}\nVerify: ${expected}`, details: { evidence, key }, display: true }, { deliverAs: "steer", triggerTurn: false });
+      if (publish && isOwnerReviewScenario(scenario)) {
+        const anchor = branch.at(-1)?.id;
+        if (anchor) {
+          const repeated = !!advice && (alreadySuggested || priorRemedies.includes(advice) ||
+            !!failure && advice.trim() === failure.action);
+          const actionable = !!advice && !repeated && !scope.assignmentId;
+          const observation: SupervisorObservation = { id: observationId(ctx, scenario, setting, scope.revision, key),
+            trigger: scenario, at: Date.now(), branch: anchor, subjectId: scope.id, outcome: scope.revision, outcomeRevision: scope.revision,
+            settingsRevision: setting, evidenceRevision: key, evidence: detail.slice(0, 1024), timing: "Observed by the owning Pi.",
+            analysisMs: Math.round(performance.now() - analysisStarted),
+            gate: { source: "Rule", result: "review", reason: "The owner recorded evidence for this scenario." } };
+          receipt.review = { observation, planRevision: scope.planRevision, failedEvidence: failure?.evidence, actionable, repeated,
+            diagnosis: repeated ? "Repeated recommendation suppressed" : advice ? scope.assignmentId ? "Finding retained for parent coordination" : "Draft ready" : "No advice" };
+        }
+      }
+      pi.appendEntry(ENTRY, receipt);
+      const published = !receipt.review || !ctx.sessionManager.getSessionFile() || await publishOwnerReview(receipt);
+      if (published && scenario === "scope-review" && current()) reviewedShape = planShape(ctx);
       return advice ?? "No intervention recommended.";
     } catch { /* An unavailable diagnostic leaves the owner's original operation running. */ }
     finally {
