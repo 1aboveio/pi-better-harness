@@ -19,7 +19,7 @@ import { reconcileSupervisorDelivery, SUPERVISOR_DELIVERY } from "./delivery.ts"
 import { observeSupervisorSubject } from "./evidence.ts";
 import { verifyRuntimeOwner, type EmbeddedHost, type RuntimeOwner } from "../shared-runtime-profile.ts";
 
-type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery; eventId?: string };
+type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery; eventId?: string; scopeOnly?: boolean };
 type RecipientClient = Pick<DaemonClient, "call" | "close">;
 type Attachment = {
   client: RecipientClient; agentDir: string; writerId: string; steeringReservations?: boolean;
@@ -353,14 +353,14 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       finally { clearTimeout(timeout); }
     };
     const process = async (item: Dispatch, receiptOnly = false) => {
-      const { scenario, delivery, eventId } = item;
+      const { scenario, delivery, eventId, scopeOnly } = item;
       const { id: reviewId, deliveryId, owner, outcomeRevision, approvedText, attempts } = delivery;
       const branch = owner.branchId;
       if (!branch || !current()) return;
       const revision = scenarioRevision(scenario, owner.sessionId);
       const generation = boundaryGeneration;
       const binding = { reviewId, deliveryId };
-      const eventFresh = () => !isEventScenario(scenario) || !!eventId && events?.verify(active, eventId, branch) === true;
+      const eventFresh = () => scopeOnly || !isEventScenario(scenario) || !!eventId && events?.verify(active, eventId, branch) === true;
       const eligible = () => generation === boundaryGeneration && !!revision && scenarioRevision(scenario, owner.sessionId) === revision &&
         eventFresh() && !active.hasPendingMessages() && goalAllowsAppend(active, owner.goalId, outcomeRevision);
       let claimId: string | undefined;

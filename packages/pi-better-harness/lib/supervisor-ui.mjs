@@ -522,6 +522,12 @@ export function mountSupervisorEvents({request, content, actions, status}) {
       [row.outcomeRevision?.startsWith("subject-v1:") ? "Scope revision" : "Outcome revision"]: row.outcomeRevision });
     appendRecord(details, "Evidence", row.evidence);
     appendRecord(details, "Timing", row.timing);
+    for (const [label, check] of [["Investigation request", row.work], ["Next check", row.nextCheck]]) {
+      if (!check) continue;
+      const status = check.status === "queued" ? check.due <= Date.now() ? "Due" : "Scheduled" : state(check.status);
+      appendRecord(details, label, { Reason: check.reason, Question: check.question,
+        Due: new Date(check.due).toLocaleString(), Status: status, Detail: check.detail });
+    }
     appendRecord(details, "Diagnosis", row.requested ? "Review requested" : row.diagnosis ?? (row.gate.result === "review" ? "Awaiting diagnosis" : "No diagnosis requested"));
     if (row.investigation) {
       const { runId, attemptId, status, decision, evidence } = row.investigation;
@@ -602,7 +608,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
       }
     };
     if (row.reviewId) controls.append(link("Open steering review", reviewHref(row.reviewId)));
-    else if (!row.requested && row.trigger !== "blocker-handoff") controls.append(button("Request review", invoke("event-review", "Scoped review requested.")));
+    else if (!row.requested && row.trigger !== "blocker-handoff" && !row.work) controls.append(button("Request review", invoke("event-review", "Scoped review requested.")));
     if (row.missedId) controls.append(link("View missed-trigger report", reviewHref(row.missedId)));
     else controls.append(button("Report missed trigger", invoke("event-missed", "Missed trigger recorded.")));
     details.append(controls);
