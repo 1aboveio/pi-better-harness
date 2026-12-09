@@ -17,6 +17,7 @@ export interface ManagedLaunchPort {
     readonly shared?: boolean;
     /** Set only by the in-process managed host for a runtime-owned invocation. */
     readonly supervisorScope?: SupervisorEvidenceScope;
+    readonly supervisorBudget?: { modelRounds: number; toolCalls: number };
     dispatchContinuation?(park: import("./worker-waits.ts").ParkedWait, run: () => Promise<"resumed" | "held" | "skipped">): Promise<"resumed" | "held" | "skipped">;
     supervised(): RunMeta[];
     owns(meta: Partial<RunMeta>): boolean;
@@ -27,6 +28,7 @@ export interface ManagedLaunchPort {
     workerCommand(args: string[]): { file: string; fileArgs: string[] };
     beforeSpawn(input: { id: string; sessionId: string; lease: string; leasePath: string; preflightPath: string; policyPath?: string; permissions: unknown; recoveryMeta: RunMeta; recipe: NonNullable<RunMeta["recipe"]> }): Record<string, string>;
     spawned(id: string, pid: number): void;
+    published?(meta: RunMeta): void;
     /** Private fixture/owner observation, never a serialized execution capability. */
     observeExit?(id: string, completion: Promise<void>): void;
 }
