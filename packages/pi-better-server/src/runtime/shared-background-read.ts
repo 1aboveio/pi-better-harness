@@ -1,0 +1,79 @@
+import { setTimeout as delay } from "node:timers/promises";
+import type { Store } from "../../../operation-coordinator/src/store.ts";
+import type { WorkScope, WorkSnapshot } from "./read-model.ts";
+import type { SharedBackground } from "./shared-background.ts";
+import { effectiveBackgroundPolicy } from "./background-policy.ts";
+// @ts-expect-error Generated policy reader. Loading it does not acquire a settings lock.
+import { readPermissionSettings } from "./domain/sandbox-policy/permission-settings.domain.mjs";
+// @ts-expect-error Generated canonical Background authority.
+import { backgroundDigest, backgroundParametersDigest, readBackgroundAuthority } from "./domain/background-service/managed-authority.domain.mjs";
+// @ts-expect-error Generated canonical tool schema.
+import { ListParams, isDefaultBackgroundList } from "./domain/background-service/list-schema.domain.mjs";
+
+const listDigests = new Set([backgroundParametersDigest(ListParams), backgroundDigest(ListParams)]);
+export const BACKGROUND_LIST_PROJECTION_CAPABILITY = "runtime-background-list-projection-v1";
+
+export function sharedBackgroundRead(shared: SharedBackground, store: Store, command: Record<string, unknown>,
+    observe: (scope: WorkScope) => Promise<WorkSnapshot>, stopping: () => boolean): Promise<unknown> | undefined {
+  if (Object.keys(command).some(key => key !== "id" && key !== "type" && key !== "authority" && key !== "projection")) throw new Error("unsupported Background request field");
+  shared.verify();
+  const record = readBackgroundAuthority(shared.root, shared.owner.instance, command.authority);
+  const list = isDefaultBackgroundList(record.tool, record.params);
+  const projected = command.projection === "background-list-v1";
+  if (Object.hasOwn(command, "projection") && (!list || !projected)) throw new Error("unsupported Background list projection");
+  if (!list && record.tool !== "__background_poll" && record.tool !== "__background_receipt") return;
+  if (record.version !== 2 || record.owner.kind !== "parent-session" || record.pid !== shared.owner.pid || record.start !== shared.owner.start) {
+    throw new Error("not_accepted: Embedded Background read requires the native parent session grant");
+  }
+  if (list && !listDigests.has(record.parametersDigest)) throw new Error("capability-mismatch: Background tool schema");
+  const digest = backgroundDigest(record);
+  const verify = () => {
+    if (stopping()) throw new Error("Embedded runtime is stopping");
+    shared.verify();
+    if (backgroundDigest(readBackgroundAuthority(shared.root, shared.owner.instance, command.authority, false)) !== digest) {
+      throw new Error("background-authority-changed");
+    }
+  };
+  const scope = { background: true, cwd: record.owner.workspace, sessionId: record.owner.sessionId };
+  if (list) return (async () => {
+    const policy = () => backgroundDigest(effectiveBackgroundPolicy(record.policy,
+      readPermissionSettings({ agentDir: () => shared.agentDir }).background, scope.cwd) ?? null);
+    const capturedPolicy = policy();
+    const deadline = performance.now() + 3000;
+    for (;;) {
+      verify();
+      const snapshot = await observe({ ...scope, processId: record.pid });
+      if (snapshot.status === "ready") {
+        const projection = { rows: snapshot.rows, backgroundIndex: snapshot.backgroundIndex };
+        // Only legacy clients need the server-side formatter. The negotiated
+        // read stays on the cold path and is formatted by the foreground.
+        // @ts-expect-error Generated canonical Background output formatter.
+        const formatter = projected ? undefined : await import("./domain/background-service/output.domain.mjs");
+        verify();
+        if (policy() !== capturedPolicy) throw new Error("background-authority-changed");
+        return formatter
+          ? { content: [{ type: "text", text: formatter.formatObservedList({ origin: scope }, projection) }] }
+          : { backgroundList: projection };
+      }
+      if (snapshot.status === "degraded" || performance.now() >= deadline) throw new Error(snapshot.reason ?? "Background activity is unverified");
+      await delay(20);
+    }
+  })();
+  return (async () => {
+    if (record.tool === "__background_receipt") {
+      return { receipted: record.params?.delivered === true && typeof record.params.token === "string"
+        && store.receiptSharedParentCallback(record.owner, record.params.token, shared.owner.instance) };
+    }
+    const snapshot = await observe(scope);
+    verify();
+    const tasks = snapshot.rows.filter(({ meta }: any) => meta.durable && !meta.callbackPending &&
+      (!meta.parentRecipient?.branchId || record.branchIds.includes(meta.parentRecipient.branchId))).map(({ meta }) => meta);
+    const operations = store.claimSharedParentCallbacks(record.owner, record.branchIds, shared.owner.instance);
+    return { status: snapshot.status, tasks, deliveries: operations.map(operation => ({
+      token: operation.operationId, receiptId: `background-terminal:${operation.operationId}`,
+      notification: { operationId: operation.operationId, taskId: operation.taskId, status: operation.terminalOutcome,
+        origin: { cwd: operation.owner.workspace, sessionId: operation.owner.sessionId }, branchId: operation.owner.branchId,
+        outcome: operation.terminalOutcome, event: { summary: `Background task ${operation.taskId} ${operation.terminalOutcome}.` } },
+    })) };
+  })();
+}

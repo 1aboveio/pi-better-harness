@@ -12,6 +12,7 @@ import {
   classifyOwnership,
   formatLaunch,
   formatList,
+  formatObservedList,
   formatLog,
   formatMissingTask,
   formatMutationRefusal,
@@ -35,6 +36,7 @@ import { inspectTaskProcess } from "./task-diagnostics.js";
 import type { BackgroundTaskCallbackOrigin, BackgroundTaskMeta } from "./types.js";
 import { FIRST_WATCH_CHECK_WAIT_MS, isTerminalStatus } from "./types.js";
 import type { DirectBackgroundFrontend } from "./direct-frontend.js";
+import { CursorFields, ListParams } from "./list-schema.js";
 
 export { formatLaunch } from "./output.js";
 
@@ -166,13 +168,6 @@ const WatchParams = Type.Object({
   blind_checks: BlindChecksField,
 });
 
-const CursorFields = {
-  cursor: Type.Optional(Type.String({ description: "Caller-owned continuation cursor from a previous page. Replay returns the same page or a no-change/failure-only notice; nextCursor continues. Independent callers do not consume each other. Cursors are bound to the selected session scope." })),
-  max_bytes: Type.Optional(Type.Number({ description: "Optional UTF-8 byte budget. Defaults: status/log/list 1 KiB, raw evidence 16 KiB. Larger explicit pages are allowed up to the shared hard cap (status 2 KiB, log/list 4 KiB, raw 64 KiB). Hard caps are OUTPUT_BUDGET_MAX_BYTES." })),
-  maxBytes: Type.Optional(Type.Number({ description: "Deprecated alias for max_bytes. max_bytes wins when both are given." })),
-  all: Type.Optional(Type.Boolean({ description: "Inspect, list, stop, or clear-by-id tasks across every session. Default false is current-session only. Unknown ownership is reported as a gap, never as missing or healthy; stop and clear refuse tasks outside the current session." })),
-};
-
 const IdParams = Type.Object({
   id: Type.String({ description: "Background task id." }),
   verbose: Type.Optional(Type.Boolean({ description: "Return raw metadata JSON with environment values omitted, bounded like raw evidence (16 KiB default, max_bytes up to 64 KiB, paged with cursor when larger). Default false returns the compact model-facing summary. Use true only for debugging or explicit recovery." })),
@@ -186,11 +181,6 @@ const StatusParams = Type.Object({
   id: Type.String({ description: "Background task id." }),
   verbose: Type.Optional(Type.Boolean({ description: "Return raw metadata JSON with environment values omitted, bounded like raw evidence (16 KiB default, max_bytes up to 64 KiB, paged with cursor when larger). Default false returns the compact model-facing summary. Use true only for debugging or explicit recovery." })),
   ...HistoryField,
-  ...CursorFields,
-});
-const ListParams = Type.Object({
-  status: Type.Optional(Type.Array(Type.String({ description: "Statuses to include." }))),
-  limit: Type.Optional(Type.Number({ description: "Maximum tasks to show. Default 10, max 100." })),
   ...CursorFields,
 });
 const LogParams = Type.Object({
@@ -796,13 +786,8 @@ async function durableAwareList(
   const snapshot = origin && !unavailableSessionOrigins.has(origin) ? await backgroundObservation(pi, ctx, history, params.all === true,
     { limit: options.limit, statuses: options.statuses, cursor: options.cursor }) : undefined;
   if (snapshot && snapshot.status !== "ready") throw new Error(snapshot.reason ?? "Background activity is unverified");
-  const index = snapshot?.backgroundIndex ?? (snapshot ? { records: snapshot.rows
-    .map((row: any) => ({ found: true, meta: row.meta.durable ? { ...row.meta,
-      callbackOrigin: { cwd: row.meta.owner.workspace, sessionId: row.meta.owner.sessionId },
-      logPath: row.meta.logPaths?.stdout ?? "" } : row.meta }))
-    .sort((a: any, b: any) => b.meta.startedAt - a.meta.startedAt || b.meta.id.localeCompare(a.meta.id)) } : undefined);
-  const legacy = formatList(options, index);
-  if (snapshot) return legacy;
+  if (snapshot) return formatObservedList(options, snapshot);
+  const legacy = formatList(options);
   const host = getObservedWaitHost(pi);
   if ((!snapshot && !host?.available) || !origin || typeof params.cursor === "string") return legacy;
   const wanted = Array.isArray(params.status) && params.status.length > 0

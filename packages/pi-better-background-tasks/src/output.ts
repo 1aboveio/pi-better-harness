@@ -851,6 +851,14 @@ export function selectDirectListRecords(records: Iterable<BackgroundTaskMeta>, o
     && Boolean(ownedScope.origin?.sessionId) && classifyOwnership(meta, ownedScope) === "allow");
 }
 
+export function formatObservedList(options: OutputOptions, snapshot: { backgroundIndex?: TaskIndex; rows: { meta: any }[] }): string {
+  return formatList(options, snapshot.backgroundIndex ?? { records: snapshot.rows
+    .map(({ meta }) => ({ id: meta.id, found: true, readable: true, meta: meta.durable ? { ...meta,
+      callbackOrigin: { cwd: meta.owner.workspace, sessionId: meta.owner.sessionId },
+      logPath: meta.logPaths?.stdout ?? "" } : meta }))
+    .sort((a, b) => b.meta.startedAt - a.meta.startedAt || b.meta.id.localeCompare(a.meta.id)) });
+}
+
 export function formatList(options: OutputOptions = {}, index = listTaskRecords(), direct?: {
   records: BackgroundTaskMeta[];
   read<T>(work: () => T): T | undefined;

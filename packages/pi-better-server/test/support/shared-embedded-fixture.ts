@@ -30,6 +30,7 @@ export default function (pi: ExtensionAPI) {
     let receipt: { taskId: string; operationId: string } | undefined;
     try {
       const fault = process.env.SHARED_BACKGROUND_FAULT;
+      if (process.env.SHARED_BACKGROUND_WAIT_FOR_START === "1") await wait("start-second");
       host = await startSharedEmbeddedBackground(getAgentDir(), { log: message => console.error(message), onStage: stage => {
         if (stage !== fault) return;
         write("fault", stage);
@@ -56,7 +57,7 @@ export default function (pi: ExtensionAPI) {
       const invoke = (stop?: string) => stop
         ? request("same-stop", "bg_task", { id: stop, action: "stop", request_id: "embedded-cancel" }, "55d174475db6a833691f0e0d55de87970a760c167ceb5cc5b8be9ff9a5338e77")
         : request("same-request", "bg_task_spawn", params, "749d1a800ac365c2b920433e293545df74e81598323c4fcb31cc8c9681e168f8");
-      await host.client.get(scope);
+      if (process.env.SHARED_BACKGROUND_WAIT_FOR_START !== "1") await host.client.get(scope);
       const unrelated = callbacks && name === "second" ? 16 : 0;
       for (let index = 0; index < unrelated; index++) await host.client.get({ ...scope, sessionId: `unrelated-${index}` });
       const initialMetrics = await host.client.request("runtime_get_metrics");
@@ -126,6 +127,14 @@ export default function (pi: ExtensionAPI) {
         write("steering", claim);
       }
       await wait("exit");
+      if (process.env.SHARED_BACKGROUND_VERIFY_RETIREMENT === "1") {
+        phase = "adapter-retirement";
+        const deadline = Date.now() + 7500;
+        while (host.capabilityActivity().background.state === "active" && Date.now() < deadline) await delay(50);
+        const activity = host.capabilityActivity().background.state;
+        const mutations = host.mutationMetrics();
+        write("retired", { activity, mutations, reopened: await invoke() });
+      }
     } catch (error) { write("failure", { phase, operation, receipt, error: String((error as Error).stack ?? error).slice(0, 2048) }); }
     finally {
       try { await host?.stop(); write("closed", true); }
