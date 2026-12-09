@@ -3596,7 +3596,7 @@ function installSubagents(pi, managed, generationFd) {
             const preflightPath = join(runDir(id), "child-preflight.json");
             writeFileSync(preflightPath, JSON.stringify({ ...fullResolution, model, tools: selectedTools,
                 optionalTrustedTools,
-                ...(evidence && { supervisorEvidence: evidence.plan }),
+                ...(evidence && { supervisorEvidence: evidence.plan, supervisorBudget: managed?.supervisorBudget }),
                 configSnapshot: configSnapshot([dirname(configPath()), join(cwd, ".pi")]),
             }), evidence ? { mode: 0o600 } : undefined);
             // Register the worker's bridge run before the child can start, so the
@@ -3828,6 +3828,7 @@ function installSubagents(pi, managed, generationFd) {
             }, HEALTH_TICK_MS);
             managed?.observeExit?.(id, exitCompletion);
             writeMeta(meta);
+            managed?.published?.(meta);
             committed = true;
             // `meta.json` is now the record of this run; the claim has served its
             // purpose. Best effort: a leftover claim is inert while metadata exists.
