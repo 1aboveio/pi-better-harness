@@ -7,6 +7,10 @@ import { register } from "tsx/esm/api";
 
 let registered = false;
 
+function registerLoader() {
+  if (!registered) { register(); registered = true; }
+}
+
 async function serverModule(dir, file) {
   let root;
   for (const from of [import.meta.url, join(resolve(dir),"npm","package.json")]) {
@@ -24,11 +28,29 @@ async function serverModule(dir, file) {
     root = join(dirname(dirname(realpathSync(launcher))),"server");
     if (JSON.parse(readFileSync(join(root,"package.json"),"utf8")).name !== "pi-better-server") throw Error("Invalid server installation.");
   }
-  if (!registered) { register(); registered = true; }
+  registerLoader();
   return import(pathToFileURL(join(root,"src",file)));
 }
 
 export async function consoleDaemon(dir,args) {
+  if (args.action === "supervisor_reviews" || args.action === "supervisor_runtime_status") {
+    registerLoader();
+    const {observedProfile} = await import("../extensions/shared-runtime-profile.ts");
+    const host = observedProfile(dir)?.embedded();
+    if (host?.supervisorAvailable) {
+      if (args.action === "supervisor_runtime_status") return {status:"Running", sessions:[]};
+      const {prepareSupervisorConsoleGrant} = await serverModule(dir,"runtime/supervisor-console-admission.ts");
+      const local = host.connect();
+      try {
+        const {instanceId} = await local.ready;
+        if (instanceId !== host.instanceId) throw Error("Supervisor review requires the current Embedded host.");
+        const payload = supervisorPayload(args);
+        const grant = prepareSupervisorConsoleGrant(host.root, instanceId, payload);
+        try { return await local.request("console_supervisor_reviews", {payload,authority:grant.authority}); }
+        finally { grant.close(); }
+      } finally { local.close(); }
+    }
+  }
   let serverDir = process.env.PI_SERVER_DIR || join(dir,"server");
   try {
     const registration = JSON.parse(readFileSync(join(dir,"server-registration-v1.json"),"utf8"));
@@ -70,10 +92,7 @@ export async function consoleDaemon(dir,args) {
       }
     }
     if (args.action === "supervisor_reviews") {
-      const {op, id:reviewId, cursor, after, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at, workspace, trigger, result, includeSubject,
-        requestId, answer, commitmentId, commitmentEntry, minutes, head, binding, evidenceUrl, subjectId, eventBranch, evidenceId, behavior, effectEvidence, from, through} = args;
-      const payload = {op,reviewId,cursor,after,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at,workspace,trigger,result,includeSubject,
-        requestId,answer,commitmentId,commitmentEntry,minutes,head,binding,evidenceUrl,subjectId,eventBranch,evidenceId,behavior,effectEvidence,from,through};
+      const payload = supervisorPayload(args);
       const {prepareSupervisorConsoleGrant} = await serverModule(dir,"runtime/supervisor-console-admission.ts");
       const {instanceId,agentDir} = client.server;
       if (!instanceId || !agentDir) throw Error("Supervisor review requires a current daemon.");
@@ -88,4 +107,11 @@ export async function consoleDaemon(dir,args) {
     try { upgrade = await call("runtime_upgrade_status"); } catch (error) { upgradeError = error.message; }
     return {dir,serverDir,status:"Running",observedAt,hello:client.server,sessions,upgrade,upgradeError};
   } finally { clearTimeout(timer); client.close(); }
+}
+
+function supervisorPayload(args) {
+  const {op, id:reviewId, cursor, after, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at, workspace, trigger, result, includeSubject,
+    requestId, answer, commitmentId, commitmentEntry, minutes, head, binding, evidenceUrl, subjectId, eventBranch, evidenceId, behavior, effectEvidence, from, through} = args;
+  return {op,reviewId,cursor,after,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at,workspace,trigger,result,includeSubject,
+    requestId,answer,commitmentId,commitmentEntry,minutes,head,binding,evidenceUrl,subjectId,eventBranch,evidenceId,behavior,effectEvidence,from,through};
 }

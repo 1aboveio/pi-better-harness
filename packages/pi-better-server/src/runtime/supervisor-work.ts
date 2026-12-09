@@ -13,7 +13,8 @@ const scenario = "stall-diagnosis";
 const catchUpMs = 5_000;
 
 export function supervisorWorkRuntime(root: string, queue: SupervisorWork, events: SupervisorEvents, recipients: SupervisorRecipientRuntime,
-  admission: SupervisorAdmission, sources: InvestigationSources & { available(): boolean }) {
+  admission: SupervisorAdmission, sources: InvestigationSources & { available(): boolean;
+    scopes?(): readonly { workspace: string; sessionId: string }[] }) {
   const owner = randomUUID();
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -37,6 +38,7 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
     if (writerId === undefined) return;
     const scopeOnly = !!claim.parent || row.gate.result !== "review";
     const verified = scopeOnly ? recipients.verifyScope(row, row.branch, row.outcomeRevision) : recipients.verifyEvent(row, row.id, row.branch);
+    if (sources.scopes && !verified) return;
     if (verified && await verified !== true) {
       sources.log(`Supervisor work ${claim.id} was not verified by the current recipient`);
       return;
@@ -73,6 +75,7 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
     let release: (() => void) | undefined;
     let runningResult: SupervisorInvestigation | undefined;
     let stopRun: (() => unknown) | undefined;
+    let host: Awaited<ReturnType<InvestigationSources["launch"]>> | undefined;
     const renew = setInterval(() => {
       try { queue.renew(claim); } catch (error) { sources.log(`Supervisor work lease renewal failed: ${String(error)}`); }
     }, 2_500);
@@ -88,7 +91,7 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
       if (settleInvalid()) return;
       if (!live) { queue.finish(claim, "cancelled", "Investigation scope changed or is unavailable"); return; }
       assertCurrent();
-      const host = await sources.launch();
+      const launchedBy = host = await sources.launch();
       const branch = claim.parent ? live.branch.at(-1)!.id : row.branch;
       let attempt = queue.attempt(claim) ?? queue.reserve(claim, branch);
       while (attempt) {
@@ -97,7 +100,10 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
           queue.finish(claim, "cancelled", "The original investigation branch is no longer active"); return;
         }
         const input: SupervisionRequest = { requestId: `work:${claim.id}:${attempt.slot}`,
-          subject: { workspace: row.workspace, sessionId: row.sessionId, branchId: attempt.branch, sessionFile: claim.sessionFile, assertCurrent } };
+          subject: { workspace: row.workspace, sessionId: row.sessionId, branchId: attempt.branch, sessionFile: claim.sessionFile, assertCurrent() {
+            assertCurrent();
+            if (sources.scopes && recipients.scopeWriter(row) !== live.writerId) throw new Error("Supervisor recipient writer was replaced");
+          } } };
         let launch = host.reconcileSupervision(input);
         if (launch.state === "absent") {
           if (attempt.launch) throw new Error("The original managed launch evidence is missing");
@@ -122,7 +128,7 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
           throw new Error("Supervisor launch evidence does not match the original request");
         }
         const { runId, attemptId } = launch;
-        stopRun = () => host.stopSupervision(input, runId);
+        stopRun = () => launchedBy.stopSupervision(input, runId);
         if (!queue.recordLaunch(claim, attempt.slot, launch)) {
           if (settleInvalid()) return;
           throw new Error("Supervisor launch evidence does not match the original request");
@@ -171,13 +177,14 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
       if (stopRun && !stopped && queue.isLatestFence(claim)) {
         try { stopRun(); } catch (error) { sources.log(`Supervisor investigation cleanup failed: ${String(error)}`); }
       }
+      host?.release?.();
       release?.();
     }
   }
 
   async function drain() {
     for (let i = 0; i < supervisorWorkBatch && !stopped && sources.available(); i++) {
-      const claim = queue.claim(owner);
+      const claim = queue.claim(owner, undefined, sources.scopes?.());
       if (!claim) return;
       await execute(claim);
     }
@@ -192,7 +199,7 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
         if (stopped) return;
         let after = catchUpMs;
         try {
-          const due = sources.available() ? queue.nextAt() : undefined;
+          const due = sources.available() ? queue.nextAt(sources.scopes?.()) : undefined;
           if (due !== undefined) after = Math.max(25, Math.min(after, due - Date.now()));
         } catch (error) { sources.log(`Supervisor next due check failed: ${String(error)}`); }
         timer = setTimeout(wake, after);

@@ -32,6 +32,32 @@ function summarizeWindow({ start, end }, samples) {
     sampledThreads: threads.length, worstIntervalP99LagMs: lag.length ? Math.max(...lag) : null, sqlite };
 }
 
+function summarizeMatrixWindow(window, samples) {
+  const result = summarizeWindow(window, samples);
+  const { start, end } = window;
+  const scopeReads = {};
+  const lifetimeProcesses = [];
+  const boundaryPids = new Set([...start.processes, ...end.processes].map(row => row.pid));
+  for (const log of samples) {
+    const first = log[0], last = log.at(-1);
+    if (first.at >= start.at && last.at <= end.at && last.final && last.cpu && !boundaryPids.has(last.pid)) {
+      lifetimeProcesses.push({ pid: last.pid, entrypoint: last.argv?.[1], cpuMs: (last.cpu.user + last.cpu.system) / 1000 });
+    }
+    const prior = log.findLast(row => row.at < start.at);
+    const through = log.findLast(row => row.at <= end.at);
+    if (!through || through.at < start.at) continue;
+    for (const [scope, counts] of Object.entries(through.scopedReads ?? {})) {
+      const observed = scopeReads[scope] ??= {};
+      for (const [key, count] of Object.entries(counts)) {
+        observed[key] = (observed[key] ?? 0) + count - (prior?.scopedReads?.[scope]?.[key] ?? 0);
+      }
+    }
+  }
+  const lifetimeCpuMs = total(lifetimeProcesses.map(row => row.cpuMs));
+  return { ...result, lifetimeProcesses, lifetimeCpuMs, accountedCpuMs: result.cpuMs + lifetimeCpuMs,
+    accountedCpuMsPerSecond: (result.cpuMs + lifetimeCpuMs) * 1000 / result.durationMs, scopeReads };
+}
+
 const captures = new Map();
 const runs = dirs.map(directory => {
   const report = JSON.parse(readFileSync(join(directory, "report.json"), "utf8"));
@@ -45,18 +71,21 @@ const runs = dirs.map(directory => {
   }
   const samples = readdirSync(join(directory, "samples")).filter(path => /^\d+-\d+\.jsonl$/.test(path)).map(path =>
     readFileSync(join(directory, "samples", path), "utf8").trim().split("\n").map(line => JSON.parse(line)));
+  const matrix = report.investigation?.matrix;
   return { directory, source: report.source, machine: report.machine, packages: report.packages, pi: report.pi,
     mode: report.mode, scenario: report.scenario ?? "idle", count: report.count, requestedWindowMs: report.windowMs,
     warmDaemonAttach: Boolean(report.provision?.daemonManifest), shutdownBatch: report.shutdownBatch ?? report.count,
     startupMsMax: Math.max(...report.foregrounds.map(host => host.startupMs)),
     firstToolMsMax: Math.max(...report.foregrounds.map(host => host.firstToolMs)),
     gracefulExits: report.foregrounds.filter(host => host.exit?.code === 0).length,
-    windows: Object.fromEntries(Object.entries(report.windows).map(([name, window]) => [name, summarizeWindow(window, samples)])) };
+    ...(matrix && { workload: "supervisor-four-windows-v1", modelRuns: matrix.modelRuns }),
+    windows: Object.fromEntries(Object.entries(report.windows).map(([name, window]) =>
+      [name, matrix ? summarizeMatrixWindow(window, samples) : summarizeWindow(window, samples)])) };
 });
 
 // Compare repetitions of the same workload, fixture and sampling interval.
 const groups = Map.groupBy(runs, run => JSON.stringify([run.source, run.machine, run.packages, run.pi,
-  run.mode, run.scenario, run.count, run.requestedWindowMs, run.warmDaemonAttach, run.shutdownBatch]));
+  run.mode, run.scenario, run.workload, run.count, run.requestedWindowMs, run.warmDaemonAttach, run.shutdownBatch]));
 const budgets = [...groups.values()].filter(group => group.length >= 3 && group.every(run => {
   const idle = run.windows.idle;
   return idle && idle.cpuPairedProcesses === idle.startProcesses && idle.cpuPairedProcesses === idle.endProcesses

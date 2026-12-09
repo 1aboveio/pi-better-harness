@@ -8,6 +8,28 @@ import { isMainThread, threadId } from "node:worker_threads";
 import { recipientReviewRead } from "./installed-runtime-observations.mjs";
 
 const counters = { opened: 0, closed: 0, statements: {}, exec: 0, busy: 0 };
+const scopedReads = process.env.PI_BASELINE_INVESTIGATION_MATRIX === "1" ? {} : undefined;
+const sessionId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+function recordScopedRead(sql, args) {
+  if (sql.includes("json_each(?) s")) {
+    const scopes = JSON.parse(args.at(-1));
+    for (const { sessionId } of scopes) incrementScope(sessionId, "queueProbes");
+    return;
+  }
+  for (const [index, value] of args.entries()) {
+    if (typeof value === "string" && value.startsWith("/") && sessionId.test(args[index + 1] ?? "")) {
+      incrementScope(args[index + 1], "ownerReads");
+      return;
+    }
+  }
+  incrementScope("unattributed", "reads");
+}
+
+function incrementScope(scope, kind) {
+  const counts = scopedReads[scope] ??= {};
+  counts[kind] = (counts[kind] ?? 0) + 1;
+}
 const detail = process.env.PI_BASELINE_DETAIL === "1" ? { fullReviewList: {}, targetedReviewRead: {}, recipientRevisionRead: {},
   sharedDirectoryEvents: {}, walCallbacks: 0, recipientHintCallbacks: 0, executionOwnerProbes: 0 } : undefined;
 function measure(operation) {
@@ -18,6 +40,31 @@ function measure(operation) {
   }
 }
 const require = createRequire(import.meta.url);
+const lateResultDirectory = isMainThread && process.env.PI_BASELINE_LATE_RESULT_DIRECTORY;
+let lateResultReleased = false;
+if (lateResultDirectory) {
+  const fs = require("node:fs");
+  const read = fs.readFileSync;
+  const deadlineMs = 22000;
+  const gate = new Int32Array(new SharedArrayBuffer(4));
+  fs.readFileSync = function (file, ...args) {
+    const value = read.call(this, file, ...args);
+    if (!lateResultReleased && typeof file === "string" && file.endsWith("/output.log") &&
+        new Error().stack?.includes("readSupervisionResult")) {
+      // Stop the claimant outside both SQLite transactions, after the worker has returned.
+      fs.writeFileSync(join(lateResultDirectory, "late-result-entered.json"), JSON.stringify({ pid: process.pid, file }), { flag: "wx" });
+      const deadline = Date.now() + deadlineMs;
+      const release = join(lateResultDirectory, "release-late-result");
+      while (!fs.existsSync(release)) {
+        if (Date.now() >= deadline) throw new Error("Fixture timed out waiting to release the completed result");
+        Atomics.wait(gate, 0, 0, 25);
+      }
+      lateResultReleased = true;
+    }
+    return value;
+  };
+  syncBuiltinESMExports();
+}
 if (isMainThread && process.env.PI_BASELINE_FIRST_TOOL_TRACE === "1") {
   const output = join(process.env.PI_BASELINE_SAMPLES, `${process.pid}-first-tool.jsonl`);
   const record = (stage, fields) => appendFileSync(output, JSON.stringify({ stage, at: performance.timeOrigin + performance.now(), ...fields }) + "\n");
@@ -99,6 +146,9 @@ sqlite.DatabaseSync = class extends DatabaseSync {
       statement[method] = (...args) => {
         const key = `${verb}.${method}`;
         counters.statements[key] = (counters.statements[key] ?? 0) + 1;
+        if (scopedReads && method !== "run" && (verb === "SELECT" || verb === "WITH") && /\bsupervisor_/.test(sql)) {
+          recordScopedRead(sql, args);
+        }
         // Recipient review reads bind workspace and session ID in that order.
         if (reviewRead && method !== "run" && typeof args[1] === "string") {
           const counts = detail[reviewRead];
@@ -108,7 +158,13 @@ sqlite.DatabaseSync = class extends DatabaseSync {
           const counts = detail.recipientRevisionRead;
           counts[args[1]] = (counts[args[1]] ?? 0) + 1;
         }
-        return measure(() => original(...args));
+        const result = measure(() => original(...args));
+        if (lateResultReleased && method === "get" && sql.startsWith("SELECT * FROM supervisor_work WHERE id=? AND status='running'") &&
+            new Error().stack?.includes("settleInvalid")) {
+          appendFileSync(join(lateResultDirectory, "late-result-ownership.jsonl"),
+            JSON.stringify({ pid: process.pid, id: args[0], owner: args[1], fence: args[2], owned: result !== undefined }) + "\n");
+        }
+        return result;
       };
     }
     return statement;
@@ -153,7 +209,7 @@ const sample = (final = false) => {
   appendFileSync(path, JSON.stringify({ at: Date.now(), pid: process.pid, ppid: process.ppid, threadId,
     ...(final && { final }),
     ...(isMainThread && { argv: process.argv.slice(0, 2), node: process.version, cpu: process.cpuUsage(), rss: process.memoryUsage.rss() }),
-    sqlite: counters, ...(detail && { detail }), lagP99Ms: lag.count ? lag.percentile(99) / 1e6 : null }) + "\n");
+    sqlite: counters, ...(detail && { detail }), ...(scopedReads && { scopedReads }), lagP99Ms: lag.count ? lag.percentile(99) / 1e6 : null }) + "\n");
   lag.reset();
 };
 sample();

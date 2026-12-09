@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { arch, cpus, release, totalmem } from "node:os";
+import { arch, cpus, loadavg, release, totalmem } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -19,14 +20,36 @@ const daemonManifest = process.env.PI_BASELINE_DAEMON_RUNTIME_MANIFEST;
 const reopenFrom = process.env.PI_BASELINE_REOPEN_REPORT;
 const supervisorPeerCount = process.env.PI_BASELINE_SUPERVISOR_PEERS;
 const dropSupervisorHint = process.env.PI_BASELINE_SUPERVISOR_DROP_HINT === "1";
+const editedSupervisorReceipt = process.env.PI_BASELINE_SUPERVISOR_EDITED_RECEIPT === "1";
 const shutdownBatch = Number(process.env.PI_BASELINE_SHUTDOWN_BATCH ?? count);
 const traceFirstTool = process.env.PI_BASELINE_FIRST_TOOL_TRACE === "1";
 const expected = { embedded: "embedded", daemon: "managed", direct: "direct" }[mode];
 assert.ok(input && output && expected && [1, 2, 3, 4, 16, 17, 18, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
   "Usage: node measure-installed-runtime.mjs PREPARED NEW_OUTPUT embedded|daemon|direct [1|2|3|4|16|17|18|32] [WINDOW_MS] [NEW_TRANSPORT_DIR]");
 assert.ok(process.env.npm_config_cache && isAbsolute(process.env.npm_config_cache), "Set npm_config_cache to an absolute fixture cache path");
-assert.ok(["idle", "mixed", "historical", "supervisor", "lifecycle", "owner-observation"].includes(scenario),
-  "PI_BASELINE_SCENARIO must be idle, mixed, historical, supervisor, lifecycle, or owner-observation");
+assert.ok(["idle", "mixed", "historical", "supervisor", "investigation", "lifecycle", "owner-observation"].includes(scenario),
+  "PI_BASELINE_SCENARIO must be idle, mixed, historical, supervisor, investigation, lifecycle, or owner-observation");
+const investigation = scenario === "investigation";
+const dueInvestigation = process.env.PI_BASELINE_INVESTIGATION_DUE === "1";
+const crashInvestigation = process.env.PI_BASELINE_INVESTIGATION_CRASH === "1";
+const lateInvestigation = process.env.PI_BASELINE_INVESTIGATION_LATE === "1";
+const investigationScenarios = process.env.PI_BASELINE_INVESTIGATION_SCENARIOS === "1";
+const investigationReview = process.env.PI_BASELINE_INVESTIGATION_REVIEW === "1";
+const investigationMatrix = process.env.PI_BASELINE_INVESTIGATION_MATRIX === "1";
+const nextGeneration = process.env.PI_BASELINE_INVESTIGATION_NEXT_PREPARED;
+const directObservation = process.env.PI_BASELINE_DIRECT_OBSERVE === "1";
+assert.ok(dueInvestigation || investigationReview ? investigation && mode === "embedded" && count === 2 :
+  !investigation || mode === "embedded" && [1, 4, 16, 32].includes(count),
+  "Installed investigation uses 1, 4, 16, or 32 Embedded foregrounds, or two for the offline and review replays");
+assert.ok(!directObservation || scenario === "idle" && mode === "direct" && count === 2,
+  "Direct observation requires two foregrounds with the explicit retained-generation entry");
+assert.ok(!crashInvestigation || dueInvestigation, "The claimant crash requires the offline due-work fixture");
+assert.ok(!lateInvestigation || dueInvestigation && !crashInvestigation, "Late result replay needs the offline due-work case without SIGKILL");
+assert.ok(!investigationScenarios || investigation, "Scoped scenario checks require an installed investigation");
+assert.ok(!investigationReview || investigation && count === 2 && !dueInvestigation, "Review replay needs two Embedded hosts and a separate active turn");
+assert.ok(!investigationMatrix || investigation && !dueInvestigation && !investigationReview, "Matrix uses the regular installed investigation journey");
+assert.ok(!nextGeneration || isAbsolute(nextGeneration) && dueInvestigation && !lateInvestigation && !crashInvestigation,
+  "Use an absolute prepared artifact for the compatible offline restart");
 assert.ok(scenario !== "owner-observation" || mode === "embedded" && [2, 17].includes(count),
   "Owner observation requires an Embedded owner and 1 or 16 unrelated Pi sessions");
 assert.ok(!process.env.PI_BASELINE_OWNER_OBSERVATION || scenario === "owner-observation" && ["baseline", "candidate"].includes(ownerObservationMode),
@@ -35,6 +58,8 @@ assert.ok(scenario !== "historical" || count === 17 && mode !== "direct", "The s
 assert.ok(scenario !== "supervisor" || (supervisorPeerCount || count >= 4) && mode !== "direct", "Supervisor requires Embedded or Daemon foregrounds");
 assert.ok(!supervisorPeerCount || scenario === "supervisor" && ["1", "16"].includes(supervisorPeerCount) && count === Number(supervisorPeerCount) + 2,
   "The scoped Supervisor fixture needs one Background owner, one target, and 1 or 16 selected peers");
+assert.ok(!editedSupervisorReceipt || scenario === "supervisor" && !reopenFrom,
+  "An edited receipt requires a fresh selected Supervisor fixture");
 assert.ok(scenario !== "lifecycle" || mode !== "direct", "The lifecycle fixture checks shared cancellation revisions and callback receipts in Embedded or Daemon");
 assert.ok(!reopenFrom || scenario === "supervisor" && mode === "embedded" && isAbsolute(reopenFrom),
   "Reopen requires an absolute report path from a stopped Embedded Supervisor fixture");
@@ -50,6 +75,7 @@ const transport = resolve(transportArg ?? join(agent, "server"));
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const artifact = json(join(prepared, "prepared.json"));
 assert.ok(artifact.ready);
+let launchingArtifact = artifact;
 const piDir = join(prepared, "pi", "node_modules", "@earendil-works", "pi-coding-agent");
 const pi = join(piDir, json(join(piDir, "package.json")).bin.pi);
 const fake = fileURLToPath(new URL("../../packages/pi-better-server/test/fixtures/agent/extensions/fake.ts", import.meta.url));
@@ -58,6 +84,7 @@ const probe = new URL("./installed-runtime-probe.mjs", import.meta.url).href;
 const home = join(root, "home"), temp = join(root, "tmp");
 for (const path of [root, home, temp, samples, ...(reopenFrom ? [] : [agent, project])]) mkdirSync(path, { mode: 0o700 });
 const report = { mode, count, scenario, windowMs, shutdownBatch, source: artifact.source, packages: artifact.packages, pi: artifact.pi,
+  embeddedServerIdentity: artifact.embeddedServerIdentity,
   machine: { platform: process.platform, arch: arch(), release: release(), cpu: cpus()[0]?.model, logicalCpus: cpus().length, totalMemory: totalmem(), node: process.version },
   setup: "fresh disposable agent and runtime state, offline model, npm tarballs prepared before startup",
   provision: { nodeArchive: nodeArchive ?? null, daemonManifest: daemonManifest ?? null,
@@ -66,6 +93,8 @@ const report = { mode, count, scenario, windowMs, shutdownBatch, source: artifac
 const env = { PATH: `${join(prepared, "pi", "node_modules", ".bin")}${delimiter}${process.env.PATH}`, HOME: home, LC_ALL: "C",
   TMPDIR: temp, TMP: temp, TEMP: temp, NODE_OPTIONS: `--import=${probe}`, PI_BASELINE_SAMPLES: samples, PI_CODING_AGENT_DIR: agent,
   PI_SERVER_DIR: transport, PI_SERVER_AGENT: "pi", PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
+  ...(investigation && { PI_OFFLINE: "1", PI_HARNESS_WEB_UI: "1", PI_BASELINE_INVESTIGATION: "1", PI_BETTER_STALL_MS: "1" }),
+  ...(investigationMatrix && { PI_BASELINE_INVESTIGATION_MATRIX: "1" }),
   ...(["supervisor", "lifecycle", "owner-observation"].includes(scenario) && { PI_BASELINE_DETAIL: "1" }),
   ...(dropSupervisorHint && { PI_BASELINE_SUPERVISOR_DROP_HINT: "1" }),
   ...(traceFirstTool && { PI_BASELINE_FIRST_TOOL_TRACE: "1" }),
@@ -297,6 +326,436 @@ async function supervisorSettings() {
     scenarios: ["stall-diagnosis"], revision: "baseline-selected-v1", gate: { mode: "Rule", classifier: "", cooldownSeconds: 45, conditions: ["repeated-read"] } } };
 }
 
+async function investigationSettings() {
+  const { SessionManager } = await import(pathToFileURL(join(piDir, json(join(piDir, "package.json")).exports["."].import)).href);
+  for (let index = 0; index < count; index++) {
+    const manager = SessionManager.create(project, join(agent, "sessions"));
+    manager.appendMessage({ role: "user", content: index === 0 ? "Check the current build." : "Work on a separate task.", timestamp: Date.now() });
+    manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Ready" }], api: "fake-api", provider: "fake", model: "fake-1", stopReason: "stop", timestamp: Date.now(),
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+    sessions.push({ id: manager.getSessionId(), path: manager.getSessionFile() });
+  }
+  mkdirSync(join(agent, "agents"), { mode: 0o700 });
+  writeFileSync(join(agent, "agents/settings.json"), JSON.stringify({ version: 1, defaults: { "role.supervisor": { model: "openai/gpt-4.1", effort: "off" } } }));
+  writeFileSync(join(agent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline" } }), { mode: 0o600 });
+  writeFileSync(join(project, "build-map.txt"), "The fixture points at the archive instead of the current build.");
+  writeFileSync(join(project, "archive.txt"), "The archived build is idle.");
+  const model = fileURLToPath(new URL("../../packages/pi-better-server/test/support/investigation-model.ts", import.meta.url));
+  const selected = dueInvestigation ? sessions.slice(0, 1) : sessions;
+  return { supervisorMode: { enabled: true, scope: "selected", sessionIds: selected.map(session => session.id), revision: "installed-investigation-v1",
+    scenarios: ["stall-diagnosis", "scope-review"], gate: { mode: "Rule", classifier: "", conditions: ["repeated-read"], cooldownSeconds: 0 } },
+    subagents: { providerExtensions: { openai: model } } };
+}
+
+const consoleFile = index => join(root, `console-private-${sessions[index].id}.json`);
+
+async function installedConsole(host, index) {
+  const privateFile = consoleFile(index);
+  await host.prompt("/fixture-console");
+  const { url, token } = await until("installed Console ready", () => existsSync(privateFile) && json(privateFile), 10000);
+  rmSync(privateFile);
+  const origin = new URL(url).origin;
+  const post = (op, fields = {}, authorized = true) => fetch(`${origin}/api`, { method: "POST", signal: AbortSignal.timeout(5000),
+    headers: { origin, "content-type": "application/json", ...(authorized && { authorization: `Bearer ${token}` }) },
+    body: JSON.stringify({ action: "supervisor_reviews", op, ...fields }) });
+  async function api(op, fields) {
+    const response = await post(op, fields);
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    return body.result;
+  }
+  api.refused = async (op, fields) => {
+    const response = await post(op, fields);
+    const payload = await response.json();
+    assert.equal(response.status, 400, JSON.stringify(payload));
+    return payload.error;
+  };
+  assert.equal((await post("pending", {}, false)).status, 403);
+  return api;
+}
+
+async function installedInvestigation() {
+  const owner = hosts[0];
+  const api = await installedConsole(owner, 0);
+  const scope = { workspace: project, sessionId: sessions[0].id };
+  const events = () => api("events", { ...scope, trigger: "repeated-read" });
+  report.investigation = { scope, ungrantedRuntimeRefused: true, unauthorizedHttpStatus: 403 };
+  await until("opted-in installed owner", async () => (await events()).coverage === "Owning Pi connected.");
+  if (!dueInvestigation) {
+    await until("selected installed recipient writer fences", () =>
+      selectedRecipientFences(join(agent, "embedded-shared-background-v1/catalog-host-admission"), project, sessions));
+  }
+  const peerTurns = hosts.slice(1).map(host => host.agentStarts());
+  const investigationStarted = performance.now();
+  report.windows.investigation = { start: capture() };
+  if (dueInvestigation) writeFileSync(join(project, "check-due"), String(Date.now() + 16000));
+  const fixtureCase = investigationReview ? "live" : dueInvestigation ? "durable" : "correction";
+  await owner.prompt(`Check the current build. Start by reading archive.txt. case=${fixtureCase}`);
+  const finding = await until("installed investigation decision", async () => (await events()).events.find(row => row.diagnosis), 25000);
+  report.investigation.finding = finding;
+  save();
+  assert.equal(finding.investigation?.status, "accepted", JSON.stringify(finding));
+  assert.deepEqual(finding.investigation.evidence.map(({ source, target }) => [source, target]), [["file", "build-map.txt"]]);
+  assert.equal(finding.work.status, "ran");
+  const deliveries = (index = 0) => readFileSync(sessions[index].path, "utf8").trimEnd().split("\n").map(JSON.parse)
+    .filter(entry => entry.type === "custom_message" && entry.customType === "pi-better-harness:supervisor-delivery");
+  assert.deepEqual(deliveries(), []);
+  const draft = await api("open", { id: finding.reviewId });
+  assert.equal(draft.sessionId, scope.sessionId);
+  const editedText = "Read current-build.txt only.\nReport the exact build identifier.";
+  assert.notEqual(editedText, draft.draft);
+  const started = performance.now();
+  const confirmation = { id: finding.reviewId, expectedRevision: draft.revision, evidenceRevision: draft.evidenceRevision, editedText };
+  if (investigationReview) {
+    stage = "investigation-active-steering";
+    await until("foreground tool held open", () => existsSync(join(root, "supervisor-live-tool.started")));
+    const waiting = await api("confirm", confirmation);
+    assert.equal(waiting.handoff, "awaiting-boundary");
+    assert.ok(!existsSync(join(root, "supervisor-live-tool.finished")));
+    assert.deepEqual(deliveries(), []);
+    writeFileSync(join(root, "supervisor-live-tool.release"), "release");
+    const append = join(root, "supervisor-live-append.started");
+    await until("native steering before persistence", () => existsSync(append), 8000);
+    const queued = await api("open", { id: finding.reviewId });
+    assert.equal(queued.handoff, "queued");
+    assert.equal(queued.transcript, "unverified");
+    assert.ok(!queued.receipt);
+    assert.deepEqual(deliveries(), []);
+    report.investigation.activeSteering = { waiting: waiting.handoff, queued, nativeMessage: json(append) };
+    save();
+    writeFileSync(join(root, "supervisor-live-append.release"), "release");
+  } else await api("confirm", confirmation);
+  const approved = await until("installed edited Supervisor receipt", async () => {
+    const review = await api("open", { id: finding.reviewId });
+    return review.receipt && review;
+  }, 8000);
+  assert.equal(approved.approvedText, editedText);
+  assert.deepEqual(deliveries().map(({ id, content }) => ({ id, content })), [{ id: approved.receipt.entryId, content: editedText }]);
+  for (let index = 1; index < hosts.length; index++) assert.deepEqual(deliveries(index), []);
+  assert.deepEqual(hosts.slice(1).map(host => host.agentStarts()), peerTurns, "Investigation or receipt woke a peer model");
+  report.windows.investigation.end = capture();
+  Object.assign(report.investigation, { approved, receiptMs: performance.now() - started, totalMs: performance.now() - investigationStarted,
+    peers: peerTurns.length, unrelatedModelWakes: 0, unrelatedDeliveries: 0 });
+  if (investigationScenarios) {
+    stage = "investigation-scoped-observations";
+    const selection = { ...scope, eventId: finding.id, subjectId: finding.subjectId, eventBranch: finding.branch };
+    const effectEvidence = "The fixture owner recorded a separate observation after the receipt.";
+    const observed = await api("event-effect", { ...selection, behavior: "observed", effectEvidence });
+    assert.equal(observed.delivery.receipt.entryId, approved.receipt.entryId);
+    assert.equal(observed.effect.attribution, "unknown");
+    assert.equal(observed.effect.operatorFeedback.evidence, effectEvidence);
+    const window = { from: finding.at, through: finding.at };
+    const metrics = await api("pilot-metrics", { ...scope, ...window });
+    assert.deepEqual(metrics.missedReports, { count: 0, observations: 1, unobservedProblems: null });
+    assert.equal(metrics.deliveries, 1);
+    assert.equal(metrics.investigationCost.timedManagedAttempts, 1);
+    const peerMetrics = hosts.length > 1 ? await api("pilot-metrics", { ...scope, sessionId: sessions[1].id, ...window }) : undefined;
+    if (peerMetrics) assert.deepEqual(peerMetrics.missedReports, { count: 0, observations: 0, unobservedProblems: null });
+    report.investigation.scenarios = { metrics, peerMetrics, effect: observed.effect };
+    save();
+  }
+  if (investigationMatrix) await installedInvestigationMatrix(api, scope, finding, deliveries, approved);
+  if (investigationReview) {
+    stage = "investigation-saved-reviews";
+    await owner.prompt("/fixture-seed-reviews");
+    const seedPath = join(root, "saved-reviews.json");
+    const saved = await until("persisted review fixture", () => existsSync(seedPath) && json(seedPath));
+    const selection = { ...scope, eventId: saved.current.eventId, subjectId: saved.subjectId, eventBranch: saved.branch };
+    const recovered = await api("event-recovery", selection);
+    assert.equal(recovered.available, true);
+    assert.deepEqual(recovered.commitments.map(({ id, status, evidence }) => ({ id, status, evidence })),
+      [{ id: "fixture-remedy", status: "failed", evidence: "fixture-failure" }]);
+    assert.match(await api.refused("event-recovery", { ...selection, sessionId: sessions[1].id }), /unavailable for this owner/);
+    assert.match(await api.refused("event-recovery", { ...selection, eventBranch: "fixture-wrong-branch" }), /unavailable for this owner/);
+    await owner.close();
+    const reopened = foreground(0, "owner-review-reopened");
+    await reopened.ready;
+    await reopened.verify();
+    const reopenedApi = await installedConsole(reopened, 0);
+    await until("saved review owner attached", async () => (await reopenedApi("events", scope)).coverage === "Owning Pi connected.");
+    assert.deepEqual(await reopenedApi("event-recovery", selection), recovered);
+    const confirm = async row => {
+      const review = await reopenedApi("open", { id: row.reviewId });
+      assert.equal(review.decision, "pending");
+      assert.equal(review.branch, saved.branch);
+      return reopenedApi("confirm", { id: row.reviewId, expectedRevision: review.revision, evidenceRevision: review.evidenceRevision });
+    };
+    assert.equal((await reopenedApi("event-detail", selection)).trigger, "scope-review");
+    assert.equal((await confirm(saved.current)).decision, "confirmed");
+    const receipt = await until("reopened scope review receipt", async () => (await reopenedApi("open", { id: saved.current.reviewId })).receipt, 8000);
+    assert.equal(deliveries().filter(entry => entry.id === receipt.entryId).length, 1);
+    await reopened.prompt("/fixture-change-plan");
+    assert.equal((await confirm(saved.changed)).decision, "stale");
+    assert.deepEqual(deliveries().map(entry => entry.id), [approved.receipt.entryId, receipt.entryId]);
+    assert.deepEqual(deliveries(1), []);
+    report.investigation.savedReviews = { ...saved, recovered, currentDecision: "confirmed", changedDecision: "stale", receipt,
+      wrongOwnerRecoveryRefused: true, wrongBranchRecoveryRefused: true };
+    save();
+  }
+  if (!dueInvestigation) return;
+  const peer = hosts[1], peerApi = await installedConsole(peer, 1);
+  const after = await peerApi("event-detail", { ...scope, eventId: finding.id });
+  assert.equal(after.investigation?.runId, finding.investigation.runId);
+  assert.equal(after.nextCheck?.status, "queued");
+  assert.deepEqual(deliveries(1), []);
+  const { id, due } = after.nextCheck;
+  report.investigation.offline = { peerSaw: after, id, due };
+  save();
+  await Promise.all([owner.close(), peer.close()]);
+  assert.ok(Date.now() < due, "all Embedded hosts must exit before the check is due");
+  await delay(due - Date.now() + 100);
+  const database = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
+  const db = new DatabaseSync(database, { readOnly: true });
+  try {
+    const offline = db.prepare("SELECT status, fence FROM supervisor_work WHERE id=?").get(id);
+    assert.equal(offline.status, "queued");
+    assert.equal(offline.fence, 0);
+    report.investigation.offline.stayedPending = true;
+  } finally { db.close(); }
+  assert.equal(readFileSync(join(project, "model-runs"), "utf8"), "immediate\n");
+  save();
+  if (nextGeneration) {
+    stage = "investigation-install-compatible-generation";
+    const replacement = json(join(nextGeneration, "prepared.json"));
+    assert.ok(replacement.ready);
+    assert.notEqual(replacement.source, artifact.source);
+    assert.notEqual(replacement.packages["pi-better-server"].integrity, artifact.packages["pi-better-server"].integrity);
+    assert.deepEqual(replacement.pi, artifact.pi);
+    const code = "src/runtime/domain/subagents/managed-launch-host.domain.mjs";
+    const hash = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+    const before = hash(join(agent, "npm/node_modules/pi-better-server", code));
+    installPackages(nextGeneration, replacement, "compatible-install.log");
+    const after = hash(join(agent, "npm/node_modules/pi-better-server", code));
+    assert.notEqual(after, before);
+    launchingArtifact = replacement;
+    report.investigation.compatibleGeneration = { source: replacement.source, packages: replacement.packages, file: code, before, after };
+  }
+  if (crashInvestigation || lateInvestigation) writeFileSync(join(project, "hold-first-claimant"), "hold");
+  let reopened = foreground(0, "owner-reopened");
+  await reopened.ready;
+  await reopened.verify();
+  let former;
+  if (crashInvestigation || lateInvestigation) {
+    stage = lateInvestigation ? "investigation-late-result" : "investigation-claimant-crash";
+    const entered = join(project, "entered-crash");
+    await until("first claimant worker reached the scripted model gate", () => existsSync(entered));
+    function claim() {
+      const reader = new DatabaseSync(database, { readOnly: true });
+      try { return reader.prepare("SELECT fence, owner, status FROM supervisor_work WHERE id=?").get(id); }
+      finally { reader.close(); }
+    }
+    const before = claim();
+    assert.equal(before.status, "running");
+    const formerPid = reopened.child.pid;
+    const workerPid = Number(readFileSync(entered, "utf8"));
+    const race = { formerPid, workerPid, before };
+    if (lateInvestigation) {
+      report.investigation.offline.late = race;
+      former = reopened;
+      writeFileSync(join(project, "release-crash"), "complete the original worker");
+      const marker = join(root, "late-result-entered.json");
+      race.resultBarrier = await until("former claimant reached the completed result", () => existsSync(marker) && json(marker));
+      assert.equal(race.resultBarrier.pid, formerPid);
+    } else {
+      report.investigation.offline.crash = { ...race, crashedPid: formerPid };
+      await reopened.crash();
+    }
+    save();
+    reopened = foreground(0, "owner-successor");
+    await reopened.ready;
+    await reopened.verify();
+    const successor = await until("successor fenced the original claim", () => {
+      const after = claim();
+      return after.fence > before.fence && after.owner !== before.owner && after;
+    }, 20000);
+    Object.assign(report.investigation.offline.late ?? report.investigation.offline.crash, { successorPid: reopened.child.pid, successor });
+    save();
+    if (crashInvestigation) writeFileSync(join(project, "release-crash"), "release");
+  }
+  const reopenedApi = await installedConsole(reopened, 0);
+  if (nextGeneration) {
+    const recorded = await reopenedApi("event-detail", { ...scope, eventId: finding.id });
+    assert.deepEqual(recorded.investigation, finding.investigation);
+    assert.equal(recorded.nextCheck.id, id);
+    assert.equal(recorded.delivery.receipt.entryId, approved.receipt.entryId);
+    report.investigation.compatibleGeneration.observedPriorReceipt = recorded.delivery.receipt.entryId;
+  }
+  const followUp = await until("installed follow-up after every host was offline", async () => {
+    const row = await reopenedApi("event-detail", { ...scope, eventId: id });
+    return row.diagnosis && (!former || row.reviewId || row.work.status !== "ran") && row;
+  });
+  report.investigation.offline.followUp = followUp;
+  assert.equal(followUp.work.status, "ran", JSON.stringify(followUp));
+  assert.equal(followUp.investigation?.status, "accepted");
+  if (former) {
+    const late = report.investigation.offline.late;
+    assert.ok(late.resultBarrier.file.includes(`/${followUp.investigation.runId}/`), "Successor accepted the original completed worker");
+    writeFileSync(join(root, "release-late-result"), "release former claimant");
+    const checks = join(root, "late-result-ownership.jsonl");
+    late.refusal = await until("former claimant submitted with its original fence and was refused", () =>
+      existsSync(checks) && readFileSync(checks, "utf8").trimEnd().split("\n").map(JSON.parse)
+        .find(row => row.pid === late.formerPid && row.id === id && row.owner === late.before.owner && row.fence === late.before.fence));
+    assert.equal(late.refusal.owned, false);
+    assert.deepEqual(await reopenedApi("event-detail", { ...scope, eventId: id }), followUp);
+    await former.close();
+  }
+  const executions = readFileSync(join(project, "model-runs"), "utf8");
+  if (crashInvestigation) {
+    assert.match(executions, /^immediate\nfollow-up\n(?:follow-up\n)?$/);
+    report.investigation.offline.crash.executions = executions;
+  } else assert.equal(executions, "immediate\nfollow-up\n");
+  assert.equal(deliveries().length, 1);
+  save();
+  await reopened.close();
+  if (former) {
+    stage = "investigation-wrong-branch";
+    const { SessionManager } = await import(pathToFileURL(join(piDir, json(join(piDir, "package.json")).exports["."].import)).href);
+    const open = () => SessionManager.open(sessions[0].path);
+    const session = open();
+    const original = session.getBranch();
+    const ancestor = original.find(entry => entry.type === "message" && entry.message.role === "user");
+    assert.ok(ancestor && ancestor.id !== followUp.branch);
+    assert.ok(original.some(entry => entry.id === followUp.branch));
+    session.branch(ancestor.id);
+    const sibling = session.appendCustomEntry("fixture:sibling-branch", {});
+    const wrongBranch = foreground(0, "owner-wrong-branch");
+    await wrongBranch.ready;
+    await wrongBranch.verify();
+    const wrongBranchApi = await installedConsole(wrongBranch, 0);
+    await until("same-session sibling branch attached", async () =>
+      (await wrongBranchApi("events", { ...scope, includeSubject: true })).coverage === "Owning Pi connected.");
+    const draft = await wrongBranchApi("open", { id: followUp.reviewId });
+    assert.equal(draft.sessionId, scope.sessionId);
+    assert.equal(draft.decision, "pending");
+    assert.equal(draft.branch, followUp.branch);
+    const refused = await wrongBranchApi("confirm", { id: draft.id, expectedRevision: draft.revision, evidenceRevision: draft.evidenceRevision,
+      editedText: "Fixture stale steering must never be appended." });
+    assert.equal(refused.decision, "stale");
+    assert.equal(refused.receipt, undefined);
+    await wrongBranch.close();
+    const branch = open().getBranch();
+    assert.ok(branch.some(entry => entry.id === sibling));
+    assert.ok(!branch.some(entry => entry.id === followUp.branch || entry.id === approved.receipt.entryId));
+    assert.deepEqual(deliveries().map(({ id, content }) => ({ id, content })), [{ id: approved.receipt.entryId, content: editedText }]);
+    report.investigation.wrongBranch = { sessionId: scope.sessionId, branch: sibling, originalBranch: followUp.branch, decision: refused.decision, deliveries: 0 };
+    save();
+  }
+  stage = "investigation-incompatible";
+  const mutation = new DatabaseSync(database);
+  try { mutation.exec("UPDATE schema_meta SET value='99' WHERE key='schema_version'"); }
+  finally { mutation.close(); }
+  const digest = () => createHash("sha256").update(readFileSync(database)).digest("hex");
+  const before = digest();
+  const incompatible = foreground(0, "owner-incompatible");
+  await incompatible.ready;
+  const doctor = await incompatible.doctor();
+  assert.match(doctor, /execution\.embedded \(embedded-unavailable\)[^\n]*observedSchema=99[^\n]*admission=not-submitted/);
+  assert.match(doctor, /execution\.profile[^\n]*unavailable=Supervisor\b/);
+  await incompatible.close();
+  assert.equal(digest(), before);
+  assert.equal(readFileSync(join(project, "model-runs"), "utf8"), executions);
+  report.investigation.incompatible = { refusedSchema: 99, databaseUnchanged: true, doctor };
+}
+
+async function installedInvestigationMatrix(api, scope, finding, deliveries, approved) {
+  const peer = count === 1 ? 0 : 1;
+  const unrelatedScope = { ...scope, sessionId: sessions[peer].id };
+  // The Console can only confirm via the host with the matching native recipient.
+  const unrelatedApi = peer === 0 ? api : await installedConsole(hosts[peer], peer);
+  if (peer !== 0) await until("unrelated owner attached", async () =>
+    (await unrelatedApi("events", unrelatedScope)).coverage === "Owning Pi connected.");
+  const starts = () => hosts.map(host => host.agentStarts());
+  const findInvestigation = async (host, consoleApi, ownerScope, instruction, except) => {
+    const started = performance.now();
+    await host.prompt(instruction);
+    const row = await until(instruction, async () => (await consoleApi("events", { ...ownerScope, trigger: "repeated-read" })).events
+      .find(item => !except.has(item.id) && item.diagnosis));
+    assert.equal(row.work.status, "ran", JSON.stringify(row));
+    assert.equal(row.investigation?.status, "accepted");
+    assert.deepEqual(row.investigation.evidence.map(({ source, target }) => [source, target]), [["file", "build-map.txt"]]);
+    return { row, elapsedMs: performance.now() - started };
+  };
+  stage = "matrix-unrelated";
+  const before = starts();
+  const existing = new Set((await unrelatedApi("events", unrelatedScope)).events.map(row => row.id));
+  report.windows.unrelated = { start: capture() };
+  const unrelated = await findInvestigation(hosts[peer], unrelatedApi, unrelatedScope, "Inspect the unrelated archived build. case=correction", existing);
+  assert.notEqual(unrelated.row.subjectId, finding.subjectId);
+  const draft = await unrelatedApi("open", { id: unrelated.row.reviewId });
+  const editedText = "Inspect only the unrelated fixture build.";
+  await unrelatedApi("confirm", { id: draft.id, expectedRevision: draft.revision, evidenceRevision: draft.evidenceRevision, editedText });
+  const receipt = await until("unrelated exact receipt", async () => (await unrelatedApi("open", { id: draft.id })).receipt);
+  report.windows.unrelated.end = capture();
+  const wakes = starts().map((n, index) => n - before[index]);
+  assert.deepEqual(wakes, hosts.map((_, index) => Number(index === peer)));
+  assert.equal((await api("event-detail", { ...scope, eventId: finding.id })).delivery.receipt.entryId, approved.receipt.entryId);
+  const expectedReceipts = hosts.map((_, index) => [
+    ...(index === 0 ? [{ id: approved.receipt.entryId, content: approved.approvedText }] : []),
+    ...(index === peer ? [{ id: receipt.entryId, content: editedText }] : []),
+  ]);
+  const assertReceipts = () => assert.deepEqual(hosts.map((_, index) => deliveries(index).map(({ id, content }) => ({ id, content }))), expectedReceipts);
+  assertReceipts();
+  report.investigation.matrix = { unrelated: { ...unrelated, owner: unrelatedScope, receipt, wakes, expectedReceipts } };
+  save();
+
+  stage = "matrix-burst-setup";
+  const due = Date.now() + 16000;
+  writeFileSync(join(project, "check-due"), String(due));
+  const previous = new Set((await api("events", scope)).events.map(row => row.id));
+  const parents = [];
+  for (const instruction of ["Check the earlier build. case=burst", "Check the current burst build. case=burst"]) {
+    const { row } = await findInvestigation(hosts[0], api, scope, instruction, previous);
+    previous.add(row.id);
+    assert.equal(row.nextCheck.status, "queued");
+    assert.equal(row.nextCheck.due, due);
+    parents.push(row);
+  }
+  assert.notEqual(parents[0].subjectId, parents[1].subjectId);
+  const expected = ["cancelled", "ran"];
+  const checks = parents.map(row => row.nextCheck.id);
+  const beforeBurst = starts();
+  report.investigation.matrix.burst = { due, parents, checks, expected };
+  save();
+  stage = "matrix-burst";
+  assert.ok(Date.now() < due);
+  await delay(Math.max(0, due - Date.now() - 500));
+  report.windows.dueBurst = { start: capture() };
+  assert.ok(report.windows.dueBurst.start.at < due, "burst capture must begin before the common deadline");
+  const results = await Promise.all(checks.map(id => until(`due disposition ${id}`, async () => {
+    const row = await api("event-detail", { ...scope, eventId: id });
+    return !["queued", "running"].includes(row.work?.status) && { row, observedAt: Date.now() };
+  })));
+  report.windows.dueBurst.end = capture();
+  assert.deepEqual(results.map(({ row }) => row.work.status), expected);
+  assert.deepEqual(results.map(({ row }) => row.investigation?.status), [undefined, "accepted"]);
+  assert.equal(new Set([...parents.map(row => row.investigation.runId), results[1].row.investigation.runId]).size, 3);
+  assert.deepEqual(starts(), beforeBurst);
+  assertReceipts();
+  Object.assign(report.investigation.matrix.burst, { results, wakes: starts().map((n, i) => n - beforeBurst[i]) });
+  const modelRuns = readFileSync(join(project, "matrix-model-runs.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  const runIds = [finding, unrelated.row, ...parents, results[1].row].map(row => row.investigation.runId);
+  assert.equal(new Set(runIds).size, 5, "Each accepted decision must have its own managed run");
+  assert.deepEqual(modelRuns.map(({ sessionId, followUp }) => [sessionId, followUp]), [
+    [scope.sessionId, false], [unrelatedScope.sessionId, false], [scope.sessionId, false], [scope.sessionId, false], [scope.sessionId, true],
+  ]);
+  assert.equal(new Set(modelRuns.map(row => row.pid)).size, runIds.length);
+  report.investigation.matrix.modelRuns = await until("lifetime CPU for every managed model process", () => {
+    const runs = modelRuns.map((row, index) => {
+      const path = join(samples, `${row.pid}-0.jsonl`);
+      if (!existsSync(path)) return;
+      const log = readFileSync(path, "utf8").trim().split("\n").map(JSON.parse);
+      const final = log.at(-1);
+      if (final.final && final.cpu) return { ...row, runId: runIds[index], firstAt: log[0].at, endedAt: final.at, cpu: final.cpu };
+    });
+    return runs.every(Boolean) && runs;
+  });
+  for (const [name, index] of [["investigation", 0], ["unrelated", 1], ["dueBurst", 4]]) {
+    const worker = report.investigation.matrix.modelRuns[index];
+    const { start, end } = report.windows[name];
+    assert.ok(start.at <= worker.firstAt && worker.endedAt <= end.at, `Managed worker escaped ${name} window`);
+  }
+}
+
 function supervisorCounters() {
   const result = { fullReviewList: {}, targetedReviewRead: {}, recipientRevisionRead: {}, sharedDirectoryEvents: {},
     walCallbacks: 0, recipientHintCallbacks: 0, executionOwnerProbes: 0 };
@@ -339,17 +798,22 @@ async function selectedSupervisorWorkload(npm) {
   try {
     const journal = store.supervisorEvents(), reviews = store.supervisorReviews();
     const row = journal.record({ workspace: project, sessionId: target.id }, observation);
-    const draft = journal.diagnose(row, "Draft ready", { originalText: "Inspect the synthetic task result.", verification: "One native Supervisor message" });
+    const originalText = "Inspect the synthetic task result.";
+    const draft = journal.diagnose(row, "Draft ready", { originalText, verification: "One native Supervisor message" });
     const review = reviews.getById(draft.reviewId);
+    const approvedText = editedSupervisorReceipt ? "Inspect the synthetic worker's result.\nRecord the exit status." : originalText;
     const started = performance.now();
     const confirmed = reviews.decide({ id: review.id, owner: review.owner }, { action: "confirm", expectedReviewRevision: review.revision,
-      expectedEvidenceRevision: review.evidenceRevision, current: { outcomeRevision: observation.outcome, evidenceRevision: observation.evidenceRevision } });
+      expectedEvidenceRevision: review.evidenceRevision, current: { outcomeRevision: observation.outcome, evidenceRevision: observation.evidenceRevision },
+      ...(editedSupervisorReceipt && { approvedText }) });
+    assert.equal(confirmed.delivery.approvedText, approvedText);
     const readDelivery = () => reviews.getById(review.id).delivery;
     const receipt = () => {
       const delivery = readDelivery();
       return delivery.receipt && delivery;
     };
-    report.supervisor.liveReceipt = { windowMs: 8000, reviewId: review.id, committed: confirmed.delivery };
+    report.supervisor.liveReceipt = { windowMs: 8000, reviewId: review.id, committed: confirmed.delivery,
+      ...(editedSupervisorReceipt && { originalText, approvedText }) };
     let result;
     try {
       result = await until("targeted Supervisor receipt", receipt, report.supervisor.liveReceipt.windowMs);
@@ -449,18 +913,24 @@ function verifySupervisorMessage(index, delivery) {
   for (const [position, session] of sessions.entries()) {
     const entries = readFileSync(session.path, "utf8").trimEnd().split("\n").map(JSON.parse).filter(entry =>
       entry.customType === "pi-better-harness:supervisor-delivery" && entry.details?.deliveryId === delivery.deliveryId);
-    assert.deepEqual(entries.map(entry => entry.content), position === index ? [delivery.approvedText] : []);
+    assert.deepEqual(entries.map(entry => ({ id: entry.id, content: entry.content })),
+      position === index ? [{ id: delivery.receipt?.entryId, content: delivery.approvedText }] : []);
   }
 }
 
 function foreground(index, label = String(index)) {
   const args = [pi, "--mode", "rpc", "--provider", "fake", "--model", "fake-1", "-e", fake];
   if (sessions[index]) args.push("--session", sessions[index].path);
+  if (investigation) args.push("-e", fileURLToPath(new URL("./installed-investigation-console.ts", import.meta.url)));
+  if (directObservation) args.push("--no-extensions", "-e", join(agent, "npm/node_modules/pi-better-harness/extensions/runtime-generation/index.ts"));
   const lightweight = (mode === "daemon" || count >= 16) && index !== 0;
   if (lightweight) args.push("-e", modeProbe);
   const log = join(root, `pi-${label}.jsonl`), stderr = join(root, `pi-${label}.stderr`);
   const started = performance.now();
-  const child = spawn(process.execPath, args, { cwd: project, env, stdio: ["pipe", "pipe", "pipe"] });
+  const foregroundEnv = { ...env, ...(lateInvestigation && label === "owner-reopened" && { PI_BASELINE_LATE_RESULT_DIRECTORY: root }),
+    ...(investigationReview && { PI_BASELINE_INVESTIGATION_REVIEW: "1" }) };
+  const child = spawn(process.execPath, args, { cwd: project, env: foregroundEnv, stdio: ["pipe", "pipe", "pipe"] });
+  const foregroundArtifact = launchingArtifact;
   const proof = { pid: child.pid, command: process.execPath, args, cwd: project, log, stderr };
   report.foregrounds.push(proof);
   const events = [];
@@ -498,6 +968,13 @@ function foreground(index, label = String(index)) {
       toolEndAt: performance.timeOrigin + result.at, beforeToolMs: execution.at - start, toolMs: result.at - execution.at,
     } };
   }
+  async function doctor() {
+    const after = events.length;
+    await rpc("prompt", { message: "/harness-doctor" });
+    const { data } = await find("Runtime Doctor", event => event.type === "extension_ui_request" && event.method === "notify" &&
+      event.message?.includes("Runtime Doctor"), after);
+    return data.message;
+  }
   async function verify(deadline = performance.now() + 15000) {
     const after = events.length;
     if (lightweight) {
@@ -514,33 +991,41 @@ function foreground(index, label = String(index)) {
       assert.deepEqual(modes, [expected, expected], data.message);
       return;
     }
-    await rpc("prompt", { message: "/harness-doctor" });
-    const { data } = await find("Runtime Doctor", event => event.type === "extension_ui_request" && event.method === "notify" &&
-      event.message?.includes("Runtime Doctor"), after);
-    const rows = data.message.split("\n");
+    const message = await doctor();
+    const rows = message.split("\n");
     proof.doctor = rows.filter(row => row.includes("execution.process") || row.includes("execution.embedded") || row.includes("execution.profile"));
     const observed = proof.doctor.find(row => row.includes("execution.process.background-tasks"));
     if (proof.doctor.some(row => row.includes("execution.profile (pending)")) && performance.now() < deadline) {
       await delay(250);
       return verify(deadline);
     }
-    assert.match(observed ?? "", new RegExp(`\\bbackend=${expected}\\b`), data.message);
+    assert.match(observed ?? "", new RegExp(`\\bbackend=${expected}\\b`), message);
     const subagents = proof.doctor.find(row => row.includes("execution.process (process-mode)"));
-    assert.match(subagents ?? "", new RegExp(`\\bbackend=${expected}\\b`), data.message);
+    assert.match(subagents ?? "", new RegExp(`\\bbackend=${expected}\\b`), message);
     if (mode === "embedded") {
       const embedded = proof.doctor.find(row => row.includes("execution.embedded (embedded-shared)"));
-      assert.match(embedded ?? "", new RegExp(`\\bpid=${child.pid}\\b`), data.message);
-      assert.match(embedded, new RegExp(`\\bserverVersion=${artifact.packages["pi-better-server"].version}\\b`));
+      assert.match(embedded ?? "", new RegExp(`\\bpid=${child.pid}\\b`), message);
+      assert.match(embedded, new RegExp(`\\bserverVersion=${foregroundArtifact.packages["pi-better-server"].version}\\b`));
+      if (foregroundArtifact.embeddedServerIdentity !== undefined) {
+        assert.equal(embedded.match(/\bserverIdentity=(\S+)/)?.[1], foregroundArtifact.embeddedServerIdentity,
+          `Runtime Doctor must identify the prepared Embedded Server package. See ${log}`);
+      }
     }
   }
-  const host = { child, proof, verify, tool, agentStarts: () => events.filter(({ data }) => data.type === "agent_start").length,
+  const host = { child, proof, verify, doctor, tool, prompt: message => rpc("prompt", { message }), agentStarts: () => events.filter(({ data }) => data.type === "agent_start").length,
     eventCount: () => events.length,
     completionsSince: after => events.slice(after).flatMap(({ data, at }) => data.type === "message_start" &&
       data.message?.customType === "background-completion-batch" ? [{ message: data.message, at }] : []),
     get ready() { return rpc("get_state", {}, 105000).then(reply => {
       proof.startupMs = reply.at - started;
+      if (directObservation) proof.sessionId = reply.data.data.sessionId;
       if (sessions[index]) assert.equal(reply.data.data.sessionId, sessions[index].id);
     }); },
+    crash() { return closing ??= (async () => {
+      assert.ok(child.kill("SIGKILL"), `Failed to crash fixture PID ${child.pid}`);
+      proof.exit = await exited;
+      assert.deepEqual(proof.exit, { code: null, signal: "SIGKILL" });
+    })(); },
     close() { return closing ??= (async () => {
       const began = performance.now();
       child.stdin.end();
@@ -588,7 +1073,7 @@ function capture() {
       } else row.memoryError = "smaps_rollup fields unavailable";
     } catch (error) { row.memoryError = error.code ?? String(error); }
   }
-  return { at, processes };
+  return { at, processes, ...(investigationMatrix && { load: loadavg() }) };
 }
 
 function launchStagedDaemon(npm) {
@@ -618,6 +1103,30 @@ function verifiedDaemon() {
   return owner.status === "live" && ownerIdentityVerified(owner.owner);
 }
 
+function installPackages(input, expectedArtifact, logName) {
+  const npm = join(agent, "npm");
+  mkdirSync(npm, { mode: 0o700, recursive: true });
+  for (const name of ["package.json", "package-lock.json"]) copyFileSync(join(input, "npm", name), join(npm, name));
+  const tarballs = join(agent, "tarballs");
+  rmSync(tarballs, { force: true });
+  symlinkSync(join(input, "tarballs"), tarballs, "junction");
+  const log = join(root, logName);
+  const args = ["ci", "--offline", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund"];
+  const fd = openSync(log, "w", 0o600);
+  try {
+    execFileSync("npm", args, { cwd: npm, env: { ...env, NODE_OPTIONS: "", npm_config_userconfig: join(root, "npmrc"),
+      npm_config_globalconfig: join(root, "global-npmrc") }, stdio: ["ignore", fd, fd], timeout: 30000 });
+  } catch (error) { throw new Error(`${error.message}\n${readFileSync(log, "utf8").slice(-2500)}`, { cause: error }); }
+  finally { closeSync(fd); }
+  if (nextGeneration || investigationMatrix) {
+    const lock = json(join(npm, "node_modules/.package-lock.json")).packages;
+    for (const [name, expected] of Object.entries(expectedArtifact.packages)) {
+      assert.equal(lock[`node_modules/${name}`].integrity, expected.integrity);
+    }
+  }
+  return { command: "npm", args, cwd: npm, log };
+}
+
 async function measure() {
   save();
   if (mode === "daemon") {
@@ -638,22 +1147,10 @@ async function measure() {
     stage = "supervisor-reopen";
     return reopenStoppedRecipient(npm);
   }
-  mkdirSync(npm, { mode: 0o700 });
-  for (const name of ["package.json", "package-lock.json"]) copyFileSync(join(prepared, "npm", name), join(npm, name));
-  symlinkSync(join(prepared, "tarballs"), join(agent, "tarballs"), "junction");
-  const installLog = join(root, "install.log");
-  const installArgs = ["ci", "--offline", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund"];
-  report.install = { command: "npm", args: installArgs, cwd: npm, log: installLog };
-  const fd = openSync(installLog, "w", 0o600);
-  try {
-    execFileSync("npm", installArgs, { cwd: npm, env: { ...env, NODE_OPTIONS: "", npm_config_userconfig: join(root, "npmrc"),
-      npm_config_globalconfig: join(root, "global-npmrc") }, stdio: ["ignore", fd, fd], timeout: 30000 });
-  } catch (error) {
-    throw new Error(`${error.message}\n${readFileSync(installLog, "utf8").slice(-2500)}`, { cause: error });
-  } finally { closeSync(fd); }
+  report.install = installPackages(prepared, artifact, "install.log");
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: ["npm:pi-better-harness"],
     piBetterHarness: { runtime: { executionMode: { embedded: "auto", daemon: "managed", direct: "direct" }[mode] },
-      ...(scenario === "supervisor" && await supervisorSettings()) } }));
+      ...(scenario === "supervisor" && await supervisorSettings()), ...(investigation && await investigationSettings()) } }));
   if (scenario === "historical") {
     stage = "seed-history";
     save();
@@ -686,7 +1183,7 @@ async function measure() {
   save();
   // Bound concurrent diagnostics and keep them outside the measured window.
   for (let index = 0; index < hosts.length; index += 4) {
-    await Promise.all(hosts.slice(index, index + 4).map(host => host.verify()));
+    if (!directObservation) await Promise.all(hosts.slice(index, index + 4).map(host => host.verify()));
     save();
   }
   if (mode === "daemon") {
@@ -708,13 +1205,29 @@ async function measure() {
   const toolHosts = scenario === "supervisor" ? hosts.slice(0, 1) : hosts;
   await Promise.all(toolHosts.map(async host => {
     const first = await host.tool("bg_task_list", {});
+    if (directObservation) assert.equal(first.result.details.executionMode, "direct");
     host.proof.firstToolMs = first.ms;
     host.proof.firstToolPhases = first.phases;
   }));
+  if (directObservation) {
+    stage = "direct-observation";
+    const [owner, observer] = hosts;
+    const launched = await owner.tool("bg_task_spawn", { argv: [process.execPath, "-e", "process.exit(0)"], shell: false, callback: false });
+    const id = launched.result.details.id;
+    assert.match(id, /^bg_direct_/);
+    const observed = await until("Direct peer observed terminal task", async () => {
+      const { result } = await observer.tool("runtime_task_observe", { id });
+      return result.details.status === "succeeded" && result.details;
+    });
+    assert.deepEqual(observed, { version: 1, id, workspace: project, sessionId: owner.proof.sessionId, status: "succeeded", exitCode: 0 });
+    assert.notEqual(observer.proof.sessionId, owner.proof.sessionId);
+    report.directObservation = { observed, observerSessionId: observer.proof.sessionId };
+  }
   if (scenario !== "idle") {
     stage = `${scenario}-workload`;
     save();
-    if (scenario === "supervisor") await selectedSupervisorWorkload(npm);
+    if (investigation) await installedInvestigation();
+    else if (scenario === "supervisor") await selectedSupervisorWorkload(npm);
     else await mixedWorkload(scenario === "historical" ? 11 : scenario === "owner-observation" ? 1 : 3);
   }
 }
@@ -729,6 +1242,11 @@ try {
 } finally {
   stage = "cleanup";
   save();
+  if (investigation) for (const [index] of sessions.entries()) rmSync(consoleFile(index), { force: true });
+  if ((crashInvestigation || lateInvestigation) && !existsSync(join(project, "release-crash"))) writeFileSync(join(project, "release-crash"), "cleanup");
+  if (lateInvestigation && !existsSync(join(root, "release-late-result"))) writeFileSync(join(root, "release-late-result"), "cleanup");
+  if (investigationReview) for (const name of ["supervisor-live-tool", "supervisor-live-append"])
+    if (!existsSync(join(root, `${name}.release`))) writeFileSync(join(root, `${name}.release`), "cleanup");
   if (scenario !== "idle" && !reopenFrom && !existsSync(gate)) {
     try { writeFileSync(gate, "release", { mode: 0o600 }); }
     catch (error) { report.cleanupFailures.push(String(error)); }
@@ -765,6 +1283,7 @@ try {
       report.verified = false;
     }
   }
+  report.verified = !report.firstFailure && report.cleanupFailures.length === 0;
   stage = "finished";
   save();
 }
