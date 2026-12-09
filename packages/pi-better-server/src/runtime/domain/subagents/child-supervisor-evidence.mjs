@@ -1,16 +1,22 @@
 // Generated fixed launch domain from packages/pi-better-subagents/child-supervisor-evidence.mjs. Do not edit directly.
 import { request } from "node:http";
-import { Type } from "typebox";
 export const SUPERVISOR_PREFLIGHT_NAME = "subagent-preflight";
 const OWNER = `<inline:${SUPERVISOR_PREFLIGHT_NAME}>`;
 export function isSupervisorEvidenceProvider(source) { return source === OWNER; }
-const text = Type.String({ minLength: 1, maxLength: 2048 });
+// Ordinary native bootstraps load this module in installs without a schema builder.
+function stringParameters(...required) {
+    return {
+        type: "object", required, additionalProperties: false,
+        properties: Object.fromEntries(required.map(name => [name, { type: "string", minLength: 1, maxLength: 2048 }])),
+    };
+}
+const structuredParameters = stringParameters("adapter", "resource");
 const parameters = {
-    supervisor_read_session: Type.Object({ sessionId: text }, { additionalProperties: false }),
-    supervisor_read_file: Type.Object({ path: text }, { additionalProperties: false }),
-    supervisor_read_git: Type.Object({ adapter: text, resource: text }, { additionalProperties: false }),
-    supervisor_read_ci: Type.Object({ adapter: text, resource: text }, { additionalProperties: false }),
-    supervisor_read_mcp: Type.Object({ adapter: text, resource: text }, { additionalProperties: false }),
+    supervisor_read_session: stringParameters("sessionId"),
+    supervisor_read_file: stringParameters("path"),
+    supervisor_read_git: structuredParameters,
+    supervisor_read_ci: structuredParameters,
+    supervisor_read_mcp: structuredParameters,
 };
 export function activateSupervisorEvidence(pi, plan) {
     const registered = pi.getAllTools();
