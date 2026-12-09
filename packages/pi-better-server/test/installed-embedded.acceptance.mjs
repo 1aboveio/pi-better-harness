@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
@@ -134,17 +134,50 @@ async function launchWorker(host, label, generation) {
   assert.equal(call.version, generation["pi-better-subagents"]);
   assert.equal(call.retainedLease, true, JSON.stringify(call));
   assert.equal(call.modelPrompt, join(dirname(call.extension), "../../extensions/codex-model-prompt/index.ts"));
-  return call;
+  return { ...call, log: started.result.content[0].text.match(/^Log: (.+)$/m)?.[1] };
+}
+
+function captureWorkerFailure(worker, lastReply) {
+  const evidence = { worker, lastReply };
+  if (!worker.log) return evidence;
+  try {
+    const log = realpathSync(worker.log);
+    assert.ok(log.startsWith(join(root, "tmp", "pi-better-subagents") + "/"), log);
+    const fd = openSync(log, "r");
+    try {
+      const size = fstatSync(fd).size;
+      const buffer = Buffer.alloc(Math.min(size, 12 * 1024));
+      const bytes = readSync(fd, buffer, 0, buffer.length, size - buffer.length);
+      evidence.outputTail = buffer.toString("utf8", 0, bytes);
+    } finally { closeSync(fd); }
+    const meta = join(dirname(log), "meta.json");
+    if (existsSync(meta)) {
+      const { status, pid, exitCode, lifecycle, endedAt } = json(meta);
+      evidence.metadata = { status, pid, exitCode, lifecycle, endedAt };
+    }
+  } catch (error) { evidence.readFailure = String(error); }
+  return evidence;
 }
 
 async function readWorkerResult(host, worker) {
-  const result = await until(`No terminal Subagent result for ${worker.runId}`, async () => {
-    const reply = await host.tool("subagent_result", { id: worker.runId });
-    return reply.result.details?.status === "completed" && reply.result;
-  });
-  assert.match(JSON.stringify(result.content), /coexistence worker complete/);
-  assert.equal(entries(workerPidFile).filter(call => call.runId === worker.runId).length, 1);
-  return result.details.status;
+  let lastReply;
+  try {
+    const result = await until(`No terminal Subagent result for ${worker.runId}`, async () => {
+      const reply = await host.tool("subagent_result", { id: worker.runId });
+      lastReply = { isError: reply.isError, details: reply.result.details, text: reply.result.content[0]?.text?.slice(0, 3000) };
+      const status = reply.result.details?.status;
+      if (reply.isError || (status && status !== "running" && status !== "completed")) {
+        throw new Error(`Subagent ${worker.runId} did not complete: ${lastReply.text}`);
+      }
+      return status === "completed" && reply.result;
+    });
+    assert.match(JSON.stringify(result.content), /coexistence worker complete/);
+    assert.equal(entries(workerPidFile).filter(call => call.runId === worker.runId).length, 1);
+    return result.details.status;
+  } catch (error) {
+    report.directWorkerFailure = captureWorkerFailure(worker, lastReply);
+    throw error;
+  }
 }
 function seedNewerSubagents(coordinatorPath, cwd, liveId) {
   const database = new DatabaseSync(coordinatorPath);
