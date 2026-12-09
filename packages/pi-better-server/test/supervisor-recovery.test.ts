@@ -6,7 +6,55 @@ import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { readOwnerBranch } from "../src/runtime/supervisor-delivery-verifier.ts";
 import { createSupervisorRecovery } from "../src/runtime/supervisor-recovery.ts";
-import { supervisorSubject } from "../src/runtime/supervisor-scope.ts";
+import { matchesSupervisorScope, supervisorSubject } from "../src/runtime/supervisor-scope.ts";
+
+test("recovery lists and schedules only the current Assignment attempt's commitment", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-assigned-recovery-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["commitment-followup"] } } }));
+  const owner = { workspace: root, sessionId: "worker" };
+  const scopedOwner = { ...owner, agentDir: root };
+  const other = { ...owner, sessionId: "different-worker" };
+  const timestamp = new Date(1_000).toISOString();
+  const user = { type: "message", id: "task", parentId: null, timestamp,
+    message: { role: "user", content: "Review checklist", timestamp: 1_000 } } satisfies SessionEntry;
+  const first = { assignmentId: "delegated-task", attemptId: "first" };
+  const retry = { ...first, attemptId: "retry" };
+  let assignment = first;
+  let attached = true;
+  const recovery = createSupervisorRecovery(root, {
+    allowed: () => true, branch: (owner, path) => readOwnerBranch(path, owner), now: () => 1_000,
+    current(current, branchId, outcomeId) {
+      if (!attached) return;
+      return readOwnerBranch(join(root, `${current.sessionId}.jsonl`), current).then(branch =>
+        !!branch && matchesSupervisorScope({ ...current, agentDir: root }, branch, { branchId, outcomeId }, assignment));
+    },
+  });
+  const commitment = (id: string, outcome: string, parentId: string) => ({ type: "custom", id, parentId, timestamp,
+    customType: "pi-better-harness:supervisor-commitment",
+    data: { id, outcome, action: "Check staging", verification: "Read checklist", status: "accepted" } });
+  const original = commitment("first-commitment", supervisorSubject(scopedOwner, [user], first)!.revision, user.id);
+  const replacement = commitment("retry-commitment", supervisorSubject(scopedOwner, [user], retry)!.revision, original.id);
+  const selection = (id: string) => ({ commitmentId: id, commitmentEntry: id, minutes: 1 });
+  for (const current of [owner, other]) {
+    const file = join(root, `${current.sessionId}.jsonl`);
+    const header = { type: "session", version: 3, id: current.sessionId, timestamp, cwd: root };
+    writeFileSync(file, [header, user, original, replacement].map(entry => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+    recovery.attach(current, file);
+  }
+  assert.deepEqual((await recovery.list(owner)).commitments.map(item => item.id), [original.id]);
+  assert.deepEqual((await recovery.list(other)).commitments, []);
+  await assert.rejects(recovery.schedule(other, selection(original.id)), /commitment changed/);
+  attached = false;
+  assert.deepEqual((await recovery.list(owner)).commitments, []);
+  await assert.rejects(recovery.schedule(owner, selection(original.id)), /commitment changed/);
+  attached = true;
+  assignment = retry;
+  assert.deepEqual((await recovery.list(owner)).commitments.map(item => item.id), [replacement.id]);
+  await assert.rejects(recovery.schedule(owner, selection(original.id)), /commitment changed/);
+  assert.deepEqual(await recovery.schedule(owner, selection(replacement.id)), { due: 61_000 });
+  assert.deepEqual((await recovery.list(owner)).commitments[0]?.reminder, { due: 61_000, status: "scheduled" });
+});
 
 test("a one-time reminder survives reopen and reads only the changed owner's transcript", async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-recovery-")));
@@ -83,7 +131,12 @@ test("a retired reminder cannot come due after verification or a scope change", 
       let attached = !instructionOnly;
       const service = createSupervisorRecovery(root, { allowed: () => true,
         branch: (owner, path) => readOwnerBranch(path, owner),
-        current: () => attached ? Promise.resolve(true) : undefined, now: () => now });
+        current(owner, branchId, outcomeId) {
+          if (!attached) return;
+          if (!instructionOnly) return Promise.resolve(true);
+          return readOwnerBranch(path, owner).then(branch =>
+            !!branch && matchesSupervisorScope({ ...owner, agentDir: root }, branch, { branchId, outcomeId }));
+        }, now: () => now });
       service.attach(owner, path);
       const selection = { commitmentId: item.id, commitmentEntry: "attempt", minutes: 1 };
       if (instructionOnly) {

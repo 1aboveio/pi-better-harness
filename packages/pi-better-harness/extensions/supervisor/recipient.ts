@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync, rmSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DaemonClient } from "pi-better-server/src/client.ts";
 import { socketPathFor } from "pi-better-server/src/runtime/socket.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SUPERVISOR_RECIPIENT_EVENT, SUPERVISOR_RECIPIENT_PAGE_SIZE, withSupervisorRecipientWriter, type SupervisorWake } from "pi-better-server/src/runtime/supervisor-recipient.ts";
@@ -23,6 +23,28 @@ type Dispatch = { scenario: string; delivery: SupervisorReviewDelivery; eventId?
 type RecipientClient = Pick<DaemonClient, "call" | "close">;
 type Attachment = { client: RecipientClient; agentDir: string; writerId: string; steeringReservations?: boolean };
 const scenario = "delivery-drift";
+const treeOperationsKey = Symbol.for("pi-better-harness:supervisor-tree-operations");
+
+function trackTreeOperations() {
+  type TreeOperations = WeakMap<ExtensionContext["sessionManager"], number>;
+  const prototype = AgentSession.prototype;
+  const navigate = prototype.navigateTree as AgentSession["navigateTree"] & { [treeOperationsKey]?: TreeOperations };
+  if (navigate?.[treeOperationsKey]) return navigate[treeOperationsKey];
+  if (typeof navigate !== "function" || !Object.getOwnPropertyDescriptor(prototype, "navigateTree")?.writable) return;
+  const active: TreeOperations = new WeakMap();
+  // Pi 0.82.1 emits session_tree only on success. The SDK call settles on every exit.
+  prototype.navigateTree = Object.assign(async function (this: AgentSession, ...args: Parameters<AgentSession["navigateTree"]>) {
+    const manager = this.sessionManager;
+    active.set(manager, (active.get(manager) ?? 0) + 1);
+    try { return await navigate.apply(this, args); }
+    finally {
+      const remaining = active.get(manager)! - 1;
+      if (remaining) active.set(manager, remaining);
+      else active.delete(manager);
+    }
+  }, { [treeOperationsKey]: active });
+  return active;
+}
 
 export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: RuntimeOwner, events?: {
   verify(ctx: ExtensionContext, id: string, branch?: string): boolean;
@@ -47,9 +69,11 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   let eventWake = false;
   let readingEvents = false;
   const run = createCallbackRunBoundary();
+  const treeOperations = embedded ? undefined : trackTreeOperations();
   let live: Dispatch | undefined;
   let receiptReady = false;
-  let treeChanging = false;
+  let untrackedTree = false;
+  const canConfineSteering = (active: ExtensionContext) => !!treeOperations && !untrackedTree && !treeOperations.has(active.sessionManager);
 
   let lastObservation: { active: ExtensionContext; leaf: string | null; idle: boolean; snapshot: ReturnType<typeof observeSupervisorSubject> } | undefined;
   function subjectObservation(active: ExtensionContext, agentDir?: string) {
@@ -284,7 +308,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     draining = true;
     const current = () => ctx === active && connection === attachment ? active : undefined;
     const idle = () => current() && active.isIdle();
-    const steering = () => current() && signal && !signal.aborted && !active.isIdle() && run.canSteer() && !treeChanging && !live;
+    const steering = () => current() && signal && !signal.aborted && !active.isIdle() && run.canSteer() && canConfineSteering(active) && !live;
     const eligibleBoundary = signal ? steering : idle;
     const request = async (action: string, fields: Record<string, unknown>) => {
       const timeout = setTimeout(() => client.close(), action === "check" || action === "claim" || action === "reserve" ? 16_000 : 5000);
@@ -434,7 +458,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   // Pi polls native steering after turn_end. Waiting here covers the whole tool
   // batch, including tools that run sequentially with no overlapping lifetimes.
   pi.on("turn_end", (event, active) => {
-    if (!embedded && !draining && ctx && connection?.steeringReservations && wakes.size && !live && run.canSteer() && available() &&
+    if (!draining && ctx && connection?.steeringReservations && wakes.size && !live && run.canSteer() && canConfineSteering(ctx) && available() &&
         event.message.role === "assistant" && event.message.stopReason !== "aborted" && event.message.stopReason !== "error" && active.signal) {
       return drain(ctx, connection, active.signal);
     }
@@ -455,16 +479,16 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     // Pi 0.82.1 permits this operation during an active run. Keep its queue
     // bound to the original branch until Pi finishes writing the message.
     if (live && !ctx.isIdle()) return { cancel: true };
-    treeChanging = true;
+    untrackedTree = !treeOperations?.has(ctx.sessionManager);
     boundaryGeneration++;
   });
-  pi.on("session_tree", () => { treeChanging = false; boundary(); });
+  pi.on("session_tree", () => { untrackedTree = false; boundary(); });
   pi.on("session_compact", boundary);
   pi.on("session_shutdown", () => {
     ctx = undefined;
     run.reset();
     live = undefined;
-    receiptReady = treeChanging = false;
+    receiptReady = untrackedTree = false;
     lastObservation = undefined;
     clearTimeout(retry);
     retry = undefined;

@@ -31,7 +31,7 @@ function instructionText(content: unknown): string {
 
 // Pi supplies ancestry, with no semantic distinction between replacement and clarification.
 // Preserve instruction-only history when the user explicitly identifies the same task.
-const sameTask = /^for\s+(?:this|that|the)\s+same\s+(?:task|review|work|request|assignment)\s*[:,]/i;
+const sameTask = /^for\s+(?:this|that|the)\s+same\s+(?:task|review|work|request|assignment)(?=\s|[:,]|$)/i;
 
 export function supervisorSubject(owner: SupervisorSubjectOwner, branch: readonly SessionEntry[], assignment?: SupervisorAssignmentRef) {
   let instruction: { id: string; content: unknown } | undefined;

@@ -348,9 +348,10 @@ test("the real daemon queues Console confirmations and delivers after restart to
     });
   }
   const holdPersistence = { started: Promise.withResolvers(), release: Promise.withResolvers() };
-  let liveDeliveryId;
+  let liveDeliveryId, cancelTree = false;
   const attachedOwner = await fixture(t, { reopen: SessionManager.open(ownerFile), mode: "tui", register(pi) {
     registerOwner(pi);
+    pi.on("session_before_tree", () => cancelTree ? { cancel: true } : undefined);
     pi.on("message_end", ({ message }) => {
       if (liveDeliveryId && message.role === "custom" && message.details?.deliveryId === liveDeliveryId) {
         holdPersistence.started.resolve();
@@ -419,6 +420,27 @@ test("the real daemon queues Console confirmations and delivers after restart to
   await waitFor("the original pending review after the user resumed their Goal", () => journal.get(paused).delivery.receipt);
   assert.equal(attachedOwner.calls - pausedCalls, 2, "resuming permits only the idle append under this policy");
 
+  const originalLeaf = attachedOwner.manager.getLeafId();
+  cancelTree = true;
+  assert.equal((await attachedOwner.session.navigateTree(owner.delivery.outcomeId)).cancelled, true);
+  cancelTree = false;
+  assert.equal(attachedOwner.manager.getLeafId(), originalLeaf);
+  const afterCancellation = record("after-canceled-tree");
+  const canceledDeliveryId = `supervisor:${afterCancellation.id}`;
+  const canceledText = "Use the original branch after canceled navigation.";
+  const finishCanceledTool = await attachedOwner.startTool();
+  await api("confirm", { ...reviewRequest(afterCancellation), editedText: canceledText });
+  await finishCanceledTool();
+  const canceledLog = SessionManager.open(ownerFile);
+  const canceledEntries = messages(canceledLog).filter(entry => entry.details.deliveryId === canceledDeliveryId);
+  assert.deepEqual(canceledEntries.map(entry => [entry.content, entry.display]), [[canceledText, true]]);
+  assert.ok(canceledLog.getBranch(canceledEntries[0].parentId).some(entry => entry.id === recipient.branchId));
+  const canceledReceipt = await waitFor("the canceled-tree delivery receipt", () => journal.get(afterCancellation).delivery.receipt);
+  assert.equal(canceledReceipt.entryId, canceledEntries[0].id);
+
+  const beforeSummary = attachedOwner.manager.getLeafId();
+  assert.deepEqual(await attachedOwner.interruptBranchSummary(owner.delivery.outcomeId), { cancelled: true, aborted: true });
+  assert.equal(attachedOwner.manager.getLeafId(), beforeSummary);
   const live = record(6);
   liveDeliveryId = `supervisor:${live.id}`;
   const finish = await attachedOwner.startTool();
@@ -532,6 +554,16 @@ test("the real daemon queues Console confirmations and delivers after restart to
     [[receipt.entryId, unsentId, recoveredText, true]]);
   assert.ok(history.getBranch(steering.parentId).some(entry => entry.id === crashOwner.branchId));
   assert.deepEqual(messages(SessionManager.open(siblingFile)), []);
+
+  const afterNavigation = record("after-successful-tree");
+  assert.equal((await attachedOwner.session.navigateTree(owner.delivery.outcomeId)).cancelled, false);
+  assert.equal(attachedOwner.manager.getLeafId(), owner.delivery.outcomeId);
+  const finishOtherBranch = await attachedOwner.startTool();
+  const navigated = await api("confirm", reviewRequest(afterNavigation));
+  assert.equal(navigated.handoff, "awaiting-boundary");
+  await finishOtherBranch();
+  assert.equal(journal.get(afterNavigation).delivery.attempts, 0);
+  assert.ok(!messages(SessionManager.open(ownerFile)).some(entry => entry.details.deliveryId === `supervisor:${afterNavigation.id}`));
 });
 
 async function fixture(t, { seed = true, reopen, workspace, register, mode = "print", instructionOnly = false } = {}) {
@@ -541,7 +573,7 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
   const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } });
   const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), refreshOnCreate: false,
     modelsPath: join(root, "models.json"), modelsStorePath: join(root, "models-store.json") });
-  let block, tool, calls = 0, pi, ctx, session, running;
+  let block, summaryStarted, tool, calls = 0, pi, ctx, session, running;
   t.after(async () => {
     block?.release.resolve();
     tool?.release.resolve();
@@ -556,19 +588,22 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
   const provider = {
     api: "openai-completions", baseUrl: "https://offline.invalid", apiKey: "fixture",
     models: [{ id: "offline", name: "Offline", input: ["text"], reasoning: false, contextWindow: 128_000, maxTokens: 1024, cost }],
-    streamSimple(model) {
+    streamSimple(model, _context, options) {
       calls++;
       const stream = createAssistantMessageEventStream();
-      const finish = () => {
+      const finish = (aborted = false) => {
         const callTool = tool?.call === calls;
         const content = callTool ? [{ type: "toolCall", name: "fixture_tool", id: "live-tool", arguments: {} }] : [{ type: "text", text: "Recorded." }];
         const message = { role: "assistant", content, api: model.api,
-          provider: model.provider, model: model.id, stopReason: callTool ? "toolUse" : "stop", timestamp: Date.now(),
+          provider: model.provider, model: model.id, stopReason: aborted ? "aborted" : callTool ? "toolUse" : "stop", timestamp: Date.now(),
           usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { ...cost, total: 0 } } };
-        stream.push({ type: "done", reason: message.stopReason, message });
+        stream.push(aborted ? { type: "error", reason: "aborted", error: message } : { type: "done", reason: message.stopReason, message });
         stream.end(message);
       };
-      if (block && calls === block.call) {
+      if (summaryStarted) {
+        options.signal.addEventListener("abort", () => finish(true), { once: true });
+        summaryStarted.resolve();
+      } else if (block && calls === block.call) {
         block.started.resolve();
         void block.release.promise.then(finish);
       } else finish();
@@ -614,6 +649,15 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
   return {
     pi, manager, session, delivery, errors, recipient, ctx, get calls() { return calls; }, get claims() { return claims; }, get sends() { return sends; },
     reconcile: (state = "pending", request = delivery) => reconcileSupervisorDelivery(sender, recipient, request, state),
+    async interruptBranchSummary(target) {
+      summaryStarted = Promise.withResolvers();
+      const navigation = session.navigateTree(target, { summarize: true });
+      try {
+        await Promise.race([summaryStarted.promise, navigation.then(() => assert.fail("Pi did not start the summary"))]);
+        session.abortBranchSummary();
+        return await navigation;
+      } finally { summaryStarted = undefined; }
+    },
     async startStreaming() {
       block = { call: calls + 1, started: Promise.withResolvers(), release: Promise.withResolvers() };
       running = session.prompt("Continue the isolated fixture.");
@@ -714,16 +758,23 @@ test("explicit same-task clarification fences prior approval and a summarized br
     { id: "old-step", step: "Read the deployment checklist", status: "pending" },
   ] } });
   const approval = { ...f.delivery, owner: { ...f.delivery.owner, branchId: plan }, outcomeId: original.revision };
-  const clarification = "For that same review, only inspect the staging checklist.";
-  user(clarification);
-  const clarified = scope();
-  assert.equal(clarified.id, original.id);
-  assert.notEqual(clarified.revision, original.revision);
-  assert.equal(clarified.objective, task);
-  assert.equal(clarified.lastInstruction, clarification);
-  assert.equal(clarified.planId, "old");
-  assert.deepEqual(await f.reconcile("pending", approval), { status: "pending", reason: "scope-changed" });
-  assert.equal(f.claims, 0);
+  let lastRevision = original.revision;
+  for (const punctuation of [",", "", ":"]) {
+    const clarification = `For that same review${punctuation} only inspect the staging checklist.`;
+    user(clarification);
+    const clarified = scope();
+    assert.equal(clarified.id, original.id, clarification);
+    assert.notEqual(clarified.revision, lastRevision);
+    assert.equal(clarified.objective, task);
+    assert.equal(clarified.lastInstruction, clarification);
+    assert.equal(clarified.planId, "old");
+    assert.deepEqual(await f.reconcile("pending", approval), { status: "pending", reason: "scope-changed" });
+    assert.equal(f.claims, 0);
+    const observed = observeSupervisorSubject(f.ctx, agentDir);
+    assert.equal(observed.subject.id, original.id);
+    assert.equal(observed.subject.revision, clarified.revision);
+    lastRevision = clarified.revision;
+  }
 
   f.manager.branchWithSummary(f.manager.getLeafId(), "Prior investigation");
   f.manager.appendCustomEntry(PLAN_ENTRY, { kind: "set", plan: { planId: "summarized-branch-plan", steps: [] } });
@@ -731,7 +782,7 @@ test("explicit same-task clarification fences prior approval and a summarized br
   assert.equal(scope().planId, "summarized-branch-plan");
   const replacement = user("Start an unrelated task: review the release notes.");
   const next = scope();
-  assert.notEqual(next.id, clarified.id);
+  assert.notEqual(next.id, original.id);
   assert.equal(next.branchAnchor, replacement);
   assert.equal(next.planId, undefined);
   assert.deepEqual(next.steps, []);
