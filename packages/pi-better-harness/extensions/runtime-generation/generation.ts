@@ -100,7 +100,7 @@ function installedTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: 
       throw new Error(`npm installed lock is missing ${path}`);
     }
   }
-  function visit(path: string, layout: "modules" | "scope" | "package" | "files") {
+  function visit(path: string, key: string, layout: "modules" | "scope" | "package" | "files") {
     const stat = lstatSync(path, { bigint: true });
     if (checkWindowsPath) {
       if (stat.isSymbolicLink() || (stat.isFile() && stat.nlink !== 1n)) throw new Error(`Linked installed runtime path ${path}`);
@@ -111,7 +111,6 @@ function installedTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: 
     // Rewriting the hidden lock can advance node_modules' ctime. All package
     // entries, including files changed in place, must predate that commit.
     if (!copy && path !== root && stat.ctimeNs > hiddenLock.stat.ctimeNs) throw new Error(`Installed path changed after npm committed ${path}`);
-    const key = relative(copy ?? npm, path).split(sep).join("/");
     hash.update(JSON.stringify([key, stamp(stat)]));
     contentHash?.update(JSON.stringify([key, stat.isDirectory() ? "directory" : String(stat.size)]));
     if (layout === "package") {
@@ -137,7 +136,7 @@ function installedTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: 
           if (!name.startsWith(".")) child = name.startsWith("@") ? "scope" : "package";
         } else if (layout === "scope") child = "package";
         else if (name === "node_modules") child = "modules";
-        visit(join(path, name), child);
+        visit(join(path, name), `${key}/${name}`, child);
       }
     } else if (!stat.isFile() || layout !== "files") throw new Error(`Unsupported runtime file ${path}`);
     else {
@@ -145,7 +144,7 @@ function installedTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: 
       contentHash?.update(createHash("sha256").update(readFileSync(path)).digest());
     }
   }
-  visit(root, "modules");
+  visit(root, "node_modules", "modules");
   if (packages.size) throw new Error(`Installed npm package is missing at ${packages.keys().next().value}`);
   return { fingerprint: hash.digest("hex"), contents: contentHash?.digest("hex"), bytes };
 }
