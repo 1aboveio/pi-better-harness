@@ -537,6 +537,44 @@ test("a healthy wait and later progress refresh the observation of the same subj
   assert.equal(unknown.state, "unknown");
 });
 
+test("explicit same-task clarification fences prior approval and a summarized branch rolls over its evidence", { timeout: 5000 }, async t => {
+  const f = await fixture(t, { instructionOnly: true });
+  const agentDir = f.recipient.agentDir;
+  const scope = () => scopeEvidence(f.ctx, f.manager.getBranch(), agentDir);
+  const user = content => f.manager.appendMessage({ role: "user", content, timestamp: 1 });
+  const task = "Review the deployment checklist.";
+  user(task);
+  const original = scope();
+  const plan = f.manager.appendCustomEntry(PLAN_ENTRY, { kind: "set", plan: { planId: "old", steps: [
+    { id: "old-step", step: "Read the deployment checklist", status: "pending" },
+  ] } });
+  const approval = { ...f.delivery, owner: { ...f.delivery.owner, branchId: plan }, outcomeId: original.revision };
+  const clarification = "For that same review, only inspect the staging checklist.";
+  user(clarification);
+  const clarified = scope();
+  assert.equal(clarified.id, original.id);
+  assert.notEqual(clarified.revision, original.revision);
+  assert.equal(clarified.objective, task);
+  assert.equal(clarified.lastInstruction, clarification);
+  assert.equal(clarified.planId, "old");
+  assert.deepEqual(await f.reconcile("pending", approval), { status: "pending", reason: "scope-changed" });
+  assert.equal(f.claims, 0);
+
+  f.manager.branchWithSummary(f.manager.getLeafId(), "Prior investigation");
+  f.manager.appendCustomEntry(PLAN_ENTRY, { kind: "set", plan: { planId: "summarized-branch-plan", steps: [] } });
+  f.manager.appendMessage({ role: "toolResult", toolName: "read", toolCallId: "old-read", content: [], isError: false, timestamp: 1 });
+  assert.equal(scope().planId, "summarized-branch-plan");
+  const replacement = user("Start an unrelated task: review the release notes.");
+  const next = scope();
+  assert.notEqual(next.id, clarified.id);
+  assert.equal(next.branchAnchor, replacement);
+  assert.equal(next.planId, undefined);
+  assert.deepEqual(next.steps, []);
+  const observed = observeSupervisorSubject(f.ctx, agentDir);
+  assert.equal(observed.evidenceCursor, replacement);
+  assert.equal(observed.lastProgress, null);
+});
+
 test("idle handoff records the exact approval once, without a model turn, and survives a lost receipt", { timeout: 5000 }, async t => {
   const f = await fixture(t);
   const file = f.manager.getSessionFile();

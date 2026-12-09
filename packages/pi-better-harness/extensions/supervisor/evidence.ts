@@ -56,7 +56,7 @@ export function scopeEvidence(ctx: Pick<ExtensionContext, "cwd" | "sessionManage
     planRevision: plan?.id,
     evidenceCursor,
     legacyRevision: outcomeEntry && [outcomeEntry.id, user?.id, plan?.id].join("/"),
-    objective: outcome?.objective.slice(0, 2000) ?? subject.instruction,
+    objective: outcome?.objective.slice(0, 2000) ?? (subject.taskInstruction || subject.instruction),
     doneWhen: outcome?.doneWhen?.slice(0, 8).map(s => s.slice(0, 400)),
     boundaries: outcome?.boundaries?.slice(0, 8).map(s => s.slice(0, 400)),
     lastInstruction: subject.instruction, steps,
