@@ -19,8 +19,11 @@ test("Embedded investigates an instruction-only stall and the protected Console 
   mkdirSync(join(agentDir, "agents"), { recursive: true, mode: 0o700 });
   mkdirSync(workspace, { mode: 0o700 });
   const env = { PI_CODING_AGENT_DIR: agentDir, PI_BETTER_STALL_MS: "1", PI_HARNESS_WEB_UI: "1" };
-  const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  const durableOverride = "PI_SUBAGENT_DURABLE_DIR";
+  const saved = Object.fromEntries([...Object.keys(env), durableOverride].map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
+  // Shared coordination stores durable runs under its own private agent directory.
+  delete process.env[durableOverride];
   const manager = SessionManager.create(workspace, join(agentDir, "sessions"));
   manager.appendMessage({ role: "user", content: "Check the current build. case=correction", timestamp: Date.now() });
   manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Ready" }], api: "openai-completions", provider: "fixture-owner",

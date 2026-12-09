@@ -248,8 +248,9 @@ export class SupervisorWork {
     }
 }
 function scopeFilter(scopes) {
-    return scopes === undefined ? "" : `AND id IN (SELECT e.id FROM json_each(?) s JOIN supervisor_events e
-        ON e.workspace=json_extract(s.value,'$.workspace') AND e.session_id=json_extract(s.value,'$.sessionId'))`;
+    return scopes === undefined ? "" : `AND EXISTS (SELECT 1 FROM supervisor_events e JOIN json_each(?) s
+        ON e.workspace=json_extract(s.value,'$.workspace') AND e.session_id=json_extract(s.value,'$.sessionId')
+        WHERE e.id=supervisor_work.id)`;
 }
 function scopeArgs(scopes) {
     return scopes === undefined ? [] : [JSON.stringify(scopes)];
