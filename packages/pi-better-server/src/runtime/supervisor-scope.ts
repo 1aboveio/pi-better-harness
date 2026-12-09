@@ -29,7 +29,10 @@ function instructionText(content: unknown): string {
   return content.flatMap(block => block?.type === "text" && typeof block.text === "string" ? [block.text] : []).join("\n");
 }
 
-/** Pi records ordered ancestry, without a semantic task/clarification flag on ordinary prompts. */
+// Pi supplies ancestry, with no semantic distinction between replacement and clarification.
+// Preserve instruction-only history when the user explicitly identifies the same task.
+const sameTask = /^for\s+(?:this|that|the)\s+same\s+(?:task|review|work|request|assignment)\s*[:,]/i;
+
 export function supervisorSubject(owner: SupervisorSubjectOwner, branch: readonly SessionEntry[], assignment?: SupervisorAssignmentRef) {
   let instruction: { id: string; content: unknown } | undefined;
   let task: typeof instruction;
@@ -42,27 +45,27 @@ export function supervisorSubject(owner: SupervisorSubjectOwner, branch: readonl
   let goalScope: string | undefined;
   let goalRevision: string | undefined;
   let instructionEdit: string | undefined;
+  function startTask(entryId: string) {
+    task = instruction;
+    anchor = entryId;
+    summary = undefined;
+  }
   for (const entry of branch) {
     if (entry.type === "message" && entry.message.role === "user") {
       instruction = { id: entry.id, content: entry.message.content };
       instructionEdit = undefined;
-      if (!anchor || (!outcomeId && !goal && !assignment)) {
-        task = instruction;
-        anchor = entry.id;
-      } else task ??= instruction;
+      if (!anchor || (!outcomeId && !goal && !assignment && !sameTask.test(instructionText(instruction.content).trimStart()))) startTask(entry.id);
+      else task ??= instruction;
     } else if (entry.type === "custom" && entry.customType === outcomeType) {
       const data = activeOutcome(entry);
-      if (data && (!anchor || data.newTask)) {
-        task = instruction;
-        anchor = entry.id;
-      }
+      if (data && (!anchor || data.newTask)) startTask(entry.id);
       outcome = data?.outcome;
       outcomeId = data && entry.id;
       outcomeRevision = entry.id;
     } else if (entry.type === "custom" && (entry.customType === "pi-better-goal" || entry.customType === "pi-codex-goal")) {
       const data = entry.data as { kind?: string; goal?: GoalScope; status?: string } | undefined;
       if (data?.kind === "set" && typeof data.goal?.goalId === "string") {
-        if (!anchor || (goal && goal.goalId !== data.goal.goalId)) { task = instruction; anchor = entry.id; }
+        if (!anchor || (goal && goal.goalId !== data.goal.goalId)) startTask(entry.id);
         goal = data.goal;
       } else if (data?.kind === "clear") goal = undefined;
       else if (data?.kind === "usage" && goal && data.status && goal.status !== data.status) goal = { ...goal, status: data.status };
@@ -88,6 +91,7 @@ export function supervisorSubject(owner: SupervisorSubjectOwner, branch: readonl
   return { id, ...owner, branchAnchor: summary ?? anchor, instructionId: task?.id, outcomeId, goalId: goal?.goalId ?? outcome?.goalId,
     assignmentId: assignment?.assignmentId, attemptId: assignment?.attemptId,
     revision: scopePrefix + hash([id, instruction?.id, instructionEdit, outcomeRevision, goalRevision, assignment?.attemptId]),
+    taskInstruction: instructionText(task?.content).slice(-2000),
     instruction: instructionText(instruction?.content).slice(-2000) };
 }
 

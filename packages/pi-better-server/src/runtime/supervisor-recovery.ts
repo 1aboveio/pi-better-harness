@@ -2,7 +2,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { DatabaseSync } from "node:sqlite";
 import { reviewRevision } from "./supervisor-admission.ts";
 import { openSupervisorDatabase } from "./supervisor-database.ts";
-import { isSupervisorScopeRevision, supervisorSubject, type SupervisorSubjectOwner } from "./supervisor-scope.ts";
+import { isSupervisorScopeRevision, supervisorSubject, supervisorSubjectOwner } from "./supervisor-scope.ts";
 // @ts-expect-error Generated canonical native grant validation.
 import { canonicalSupervisorSessionFile } from "./domain/background-service/managed-authority.domain.mjs";
 
@@ -11,7 +11,7 @@ type Commitment = { id: string; outcome: string; action: string; verification: s
   status: "accepted" | "attempted" | "failed" | "verified"; observed?: string; evidence?: string };
 type Update = Commitment & { entry: string; at: string };
 
-function readCommitments(owner: SupervisorSubjectOwner, branch: SessionEntry[]) {
+function readCommitments(root: string, owner: Owner, branch: SessionEntry[]) {
   let outcome: string | undefined;
   let hasScopedCommitment = false;
   const records = new Map<string, Update[]>();
@@ -23,6 +23,7 @@ function readCommitments(owner: SupervisorSubjectOwner, branch: SessionEntry[]) 
       const item = entry.data as Commitment | null;
       if (!item || typeof item.id !== "string" || typeof item.outcome !== "string" || typeof item.action !== "string" ||
           typeof item.verification !== "string" || !["accepted", "attempted", "failed", "verified"].includes(item.status)) continue;
+      // Keep retired versioned reminders visible after the subject advances.
       if (isSupervisorScopeRevision(item.outcome)) hasScopedCommitment = true;
       else if (item.outcome !== outcome) continue;
       const history = records.get(item.id) ?? [];
@@ -36,8 +37,9 @@ function readCommitments(owner: SupervisorSubjectOwner, branch: SessionEntry[]) 
       records.set(item.id, history);
     }
   }
-  const scopeRevision = hasScopedCommitment ? supervisorSubject(owner, branch)?.revision : undefined;
-  return { records, isCurrent: (revision: string) => revision === outcome || revision === scopeRevision };
+  const scopedOwner = hasScopedCommitment ? supervisorSubjectOwner(root, owner.workspace, owner.sessionId) : undefined;
+  const scopeRevision = scopedOwner && supervisorSubject(scopedOwner, branch)?.revision;
+  return { records, isCurrent: (revision: string) => revision === (isSupervisorScopeRevision(revision) ? scopeRevision : outcome) };
 }
 
 export function createSupervisorRecovery(root: string, sources: {
@@ -62,7 +64,7 @@ export function createSupervisorRecovery(root: string, sources: {
     const file = withRecovery(db => db.prepare("SELECT file FROM owners WHERE workspace=? AND session=?").get(owner.workspace, owner.sessionId)?.file);
     if (typeof file !== "string" || canonicalSupervisorSessionFile(file) !== file) return;
     const branch = await sources.branch(owner, file);
-    if (branch && sources.allowed(owner.sessionId)) return readCommitments({ ...owner, agentDir: root }, branch);
+    if (branch && sources.allowed(owner.sessionId)) return readCommitments(root, owner, branch);
   }
   return {
     attach(owner: Owner, file: unknown) {
@@ -96,7 +98,7 @@ export function createSupervisorRecovery(root: string, sources: {
       const item = view?.records.get(commitmentId)?.at(-1);
       if (!view || !item || item.status === "verified" || !view.isCurrent(item.outcome) || item.entry !== commitmentEntry) throw stale();
       const verified = sources.current(owner, item.entry, item.outcome);
-      if (verified && !await verified) throw stale();
+      if (verified ? !await verified : isSupervisorScopeRevision(item.outcome)) throw stale();
       const current = await load(owner);
       if (!current?.isCurrent(item.outcome) || current.records.get(item.id)?.at(-1)?.entry !== item.entry || setting(owner) !== revision) throw stale();
       return withRecovery(db => {

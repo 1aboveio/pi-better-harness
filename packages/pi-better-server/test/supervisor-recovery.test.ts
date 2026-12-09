@@ -80,10 +80,17 @@ test("a retired reminder cannot come due after verification or a scope change", 
         anchor,
         customEntry("attempt", anchor.id, "supervisor-commitment", item),
       ].map(entry => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+      let attached = !instructionOnly;
       const service = createSupervisorRecovery(root, { allowed: () => true,
-        branch: (owner, path) => readOwnerBranch(path, owner), current: async () => true, now: () => now });
+        branch: (owner, path) => readOwnerBranch(path, owner),
+        current: () => attached ? Promise.resolve(true) : undefined, now: () => now });
       service.attach(owner, path);
-      const { due } = await service.schedule(owner, { commitmentId: item.id, commitmentEntry: "attempt", minutes: 1 });
+      const selection = { commitmentId: item.id, commitmentEntry: "attempt", minutes: 1 };
+      if (instructionOnly) {
+        await assert.rejects(service.schedule(owner, selection), /commitment changed or is unavailable/);
+        attached = true;
+      }
+      const { due } = await service.schedule(owner, selection);
       now = due - 1;
       const update = retirement === "verified"
         ? customEntry("verified", "attempt", "supervisor-commitment", { ...item, status: "verified", evidence: "check" })
