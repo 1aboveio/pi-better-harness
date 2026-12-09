@@ -12,7 +12,7 @@ import { openStore, SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } fr
 import { sharedSubagentOwnerKey } from "../../operation-coordinator/src/shared-subagent-launch.ts";
 
 type Scope = { workspace: string; sessionId: string; branchIds: string[] };
-type ForegroundEvent = { attached?: Scope; reconciled?: true; replay?: string };
+type ForegroundEvent = { attached?: Scope; reconciled?: true; replay?: string; phase?: string };
 
 const foregroundFixture = fileURLToPath(new URL("./support/subagent-receipt-foreground.mjs", import.meta.url));
 const lookupBudget = 8500;
@@ -59,18 +59,24 @@ for (const exitKind of ["clean", "abrupt"]) {
         return owner;
       };
 
-      function foreground(departing: boolean) {
+      function foreground(role: "original A" | "original B" | "reopened") {
+        const started = performance.now();
         const child = fork(foregroundFixture, ["--mode", "rpc", "--session", file, "--no-extensions"], {
           cwd: root, execArgv: ["--import", import.meta.resolve("tsx")], stdio: ["pipe", "pipe", "pipe", "ipc"],
           env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, PI_CODING_AGENT_DIR: agent,
-            PI_OFFLINE: "1", SUBAGENT_RECEIPT_DEPARTING: departing ? "1" : "0" },
+            PI_OFFLINE: "1", SUBAGENT_RECEIPT_DEPARTING: role === "reopened" ? "0" : "1" },
         });
         const messages: ForegroundEvent[] = [];
+        const phases: string[] = [];
         let output = "";
         for (const stream of [child.stdout!, child.stderr!]) {
           stream.on("data", bytes => { output = (output + bytes).slice(-4000); });
         }
-        child.on("message", message => messages.push(message as ForegroundEvent));
+        child.on("message", message => {
+          const event = message as ForegroundEvent;
+          if (event.phase) phases.push(`${Math.round(performance.now() - started)} ms ${event.phase}`);
+          else messages.push(event);
+        });
         const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
           child.once("exit", (code, signal) => resolve({ code, signal }));
           child.once("error", reject);
@@ -82,7 +88,9 @@ for (const exitKind of ["clean", "abrupt"]) {
             if (result !== undefined) return result;
             await delay(15);
           }
-          throw new Error(`Missing ${label} from Pi ${child.pid}\n${output}`);
+          const state = { elapsedMs: Math.round(performance.now() - started),
+            exitCode: child.exitCode, signal: child.signalCode, connected: child.connected, phases };
+          throw new Error(`Missing ${label} from ${role} Pi ${child.pid}\n${JSON.stringify(state)}\n${output}`);
         }
         async function stop(abrupt: boolean) {
           if (abrupt) assert.equal(child.kill("SIGKILL"), true);
@@ -91,12 +99,12 @@ for (const exitKind of ["clean", "abrupt"]) {
           try { assert.deepEqual(await exit, abrupt ? { code: null, signal: "SIGKILL" } : { code: 0, signal: null }, output); }
           finally { clearTimeout(timer); }
         }
-        return { child, exit, stop, messages, attached: () => observed("recipient attachment", () => messages[0]?.attached),
+        return { child, exit, stop, messages, attached: () => observed("recipient attachment", () => messages.find(event => event.attached)?.attached),
           reconciled: () => observed("recipient reconciliation", () => messages.find(event => event.reconciled)) };
       }
 
       try {
-        const originalA = foreground(true), originalB = foreground(true);
+        const originalA = foreground("original A"), originalB = foreground("original B");
         children.push(originalA, originalB);
         for (const original of [originalA, originalB]) {
           assert.deepEqual(await original.attached(), { workspace: root, sessionId, branchIds: initialBranch });
@@ -137,7 +145,7 @@ for (const exitKind of ["clean", "abrupt"]) {
         assert.equal(notice.get(id)?.entry, abrupt ? null : entry, "clean teardown alone acknowledges the saved callback");
         for (const foreignId of refused.keys()) assert.equal(notice.get(foreignId)?.entry, null, foreignId);
 
-        const fresh = foreground(false);
+        const fresh = foreground("reopened");
         children.push(fresh);
         assert.deepEqual(await fresh.attached(), { workspace: root, sessionId, branchIds: savedBranch });
         await fresh.reconciled();

@@ -7,6 +7,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { attachCommand } from "../src/remote/attach.ts";
 import { DaemonClient } from "../src/client.ts";
+import { encodeLine } from "../src/protocol.ts";
 import { Client, gate, llmCalls, makeEnv, spawnDaemon, waitFor, type Env } from "./helpers.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -219,11 +220,26 @@ describe("pi-remote attach (tmux companion on a real daemon)", { skip: haveTmux 
     assert.equal(steered.code, 0, steered.stderr);
     await waitFor("dialog pending", async () => (await summary()).needsInput.length === 1);
 
-    // Cold start: with no companion yet, two racing requests share one start through the inFlight map.
-    const [a, b] = await Promise.all([runCli(["attach", "att", "--no-attach", "--json"]), runCli(["attach", "att", "--no-attach", "--json"])]);
-    assert.equal(a.code, 0, a.stderr);
-    assert.equal(b.code, 0, b.stderr);
-    assert.deepEqual([JSON.parse(a.stdout).created, JSON.parse(b.stdout).created].sort(), [true, true], "both callers share the one start");
+    // Deliver both cold-start requests together so they overlap in the daemon,
+    // regardless of how long it takes a separate CLI process to start.
+    const cold = await Client.connect(socketPath);
+    try {
+      const ids = ["cold-a", "cold-b"];
+      const replies = ids.map(id => cold.responseFor(id));
+      cold.sendRaw(ids.map(id => encodeLine({ id, type: "start_companion", sessionId })).join(""));
+      const [a, b] = await Promise.all(replies);
+      assert.equal(a.success, true, a.error);
+      assert.equal(b.success, true, b.error);
+      assert.deepEqual([a.data.created, b.data.created], [true, true], "both requests share the one start");
+      assert.deepEqual(a.data, b.data);
+      const late = await runCli(["attach", "att", "--no-attach", "--json"]);
+      assert.equal(late.code, 0, late.stderr);
+      const reused = JSON.parse(late.stdout);
+      assert.equal(reused.created, false);
+      assert.equal(reused.tmuxSession, a.data.tmuxSession);
+    } finally {
+      cold.close();
+    }
     assert.equal(tmux("list-sessions", "-F", "#{session_name}").split("\n").filter(Boolean).length, 1);
     await waitFor("pane to replay old output", () => pane().includes("echo:typed hello"));
     await waitFor("pending dialog in the pane", () => pane().includes("? ask while nobody is here?") || pane().includes("while nobody is here?"));

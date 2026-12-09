@@ -4,6 +4,8 @@ import subagents from "../../../pi-better-subagents/index.ts";
 import { startSharedEmbeddedBackground } from "../../src/runtime/embedded.ts";
 
 const departing = process.env.SUBAGENT_RECEIPT_DEPARTING === "1";
+const phase = name => process.send({ phase: name });
+phase("fixture dependencies loaded");
 
 function offerEmbedded(pi) {
   const profile = foregroundProfile(getAgentDir(), "backgroundTasks", {
@@ -11,8 +13,18 @@ function offerEmbedded(pi) {
     async verifyState() { throw new Error("Expected shared Embedded coordination"); },
   });
   profile.offerEmbedded({ async start() {
-    const host = await startSharedEmbeddedBackground(getAgentDir(), { sharedSubagents: true, ordinarySubagents: true });
-    if (!host.attachSubagentRecipient) throw new Error(host.sharedSubagentRefusal ?? "No shared Subagent recipient");
+    phase("starting Embedded host");
+    const host = await startSharedEmbeddedBackground(getAgentDir(), { sharedSubagents: true, ordinarySubagents: true })
+      .catch(error => {
+        phase(`Embedded host startup failed: ${String(error)}`);
+        throw error;
+      });
+    if (!host.attachSubagentRecipient) {
+      const detail = host.sharedSubagentRefusal ?? "No shared Subagent recipient";
+      phase(`Embedded recipient unavailable: ${detail}`);
+      throw new Error(detail);
+    }
+    phase("Embedded host ready with shared Subagent recipient support");
     return { ...host, attachSubagentRecipient(recipient) {
       let detaching = false;
       const detach = host.attachSubagentRecipient({
@@ -29,10 +41,14 @@ function offerEmbedded(pi) {
           process.send({ reconciled: true });
         },
       });
-      process.send({ attached: recipient.scope() });
+      const scope = recipient.scope();
+      if (!scope) phase("Embedded recipient attached without a scope");
+      process.send({ attached: scope });
       return () => { detaching = true; detach(); };
     } };
   } });
+  phase("Embedded offer registered");
+  pi.on("session_start", () => { phase("session_start observed"); });
   // Register after Subagents so its recipient detaches before the store closes.
   pi.on("session_shutdown", async event => {
     if (event.reason === "quit") await profile.stopEmbedded();
@@ -40,6 +56,7 @@ function offerEmbedded(pi) {
 }
 
 const { main } = await import(new URL("./main.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
+phase("Pi SDK main loaded");
 await main(process.argv.slice(2), { extensionFactories: [
   { name: "subagents", factory: subagents },
   { name: "receipt-fixture", factory: offerEmbedded },
