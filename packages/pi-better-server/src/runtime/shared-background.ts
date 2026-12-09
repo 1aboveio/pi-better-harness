@@ -1,6 +1,7 @@
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isPrivateRuntimePath } from "./windows-native.ts";
+import type { BackgroundRequest, BackgroundRequests } from "../../../operation-coordinator/src/background-requests.ts";
 // @ts-expect-error Generated canonical coordinator.
 import { SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } from "./domain/coordinator/index.mjs";
 // @ts-expect-error Generated canonical admission identity implementation.
@@ -8,6 +9,20 @@ import { readAdmissionStartToken } from "./domain/background-service/process-ide
 
 export type ExecutionOwner = { instance: string; pid: number; start: string };
 export type SharedBackgroundStage = "before-admission" | "accepted" | "before-result-commit" | "after-stop-file";
+
+export function missingBackgroundReceipt(request: BackgroundRequest, absent: boolean) {
+  const notLaunched = absent && request.state === "accepted";
+  const text = notLaunched ? "The original host exited before dispatch."
+    : "Accepted Background request has an uncertain outcome; inspect its exact operations before issuing new work.";
+  return { content: [{ type: "text", text }], details: { status: notLaunched ? "not_launched" : "outcome_unknown", operations: request.operations } };
+}
+
+export function recoverSharedBackgroundReservations(journal: BackgroundRequests, limit: number) {
+  if (!journal.hasPending()) return;
+  for (const request of journal.sharedUnfinishedReservations(limit)) {
+    if (executionOwnerAbsent(request.writerFence)) journal.recoverShared(request, missingBackgroundReceipt(request, true), executionOwnerAbsent);
+  }
+}
 
 export function executionOwnerAbsent(owner: ExecutionOwner | undefined): boolean {
   return executionOwnerStatus(owner) === "absent";

@@ -29,6 +29,7 @@ test("Embedded opens one read worker for concurrent authorized reads and closes 
     assert.equal(idle.executor.worker, "inactive");
     assert.deepEqual(await second.request("runtime_unsubscribe"), { unsubscribed: true });
     await assert.rejects(first.get({ cwd: directory, sessionId: "owner" }), /native branch grant/);
+    await assert.rejects(first.get({ background: true, sessionId: "owner" }), /Session scope requires cwd/);
     const scope = { background: true, cwd: directory, sessionId: "owner" };
     chmodSync(host.root, 0o777);
     await assert.rejects(first.get(scope), /shared Background requires private canonical directories/);
@@ -44,6 +45,16 @@ test("Embedded opens one read worker for concurrent authorized reads and closes 
       snapshot = await first.get(scope);
     }
     assert.equal(snapshot.status, "ready", snapshot.reason);
+    assert.equal(workerCount(), baseline + 1);
+    assert.equal(host.capabilityActivity().resultSupervision.state, "prepared");
+    await second.request("runtime_unsubscribe");
+    const retirementDeadline = performance.now() + 7500;
+    while (workerCount() > baseline && performance.now() < retirementDeadline) await delay(50);
+    assert.equal(workerCount(), baseline);
+    assert.equal(host.capabilityActivity().reads.state, "prepared");
+
+    const reopened = await first.get(scope);
+    assert.notEqual(reopened.instanceId, snapshot.instanceId);
     assert.equal(workerCount(), baseline + 1);
     await host.stop();
     assert.ok(first.closed && second.closed);

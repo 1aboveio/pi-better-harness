@@ -4,13 +4,14 @@ import { WorkClient } from "./work-client.mjs";
 import type { WorkQueryExecutor } from "./query-executor.ts";
 
 /** Hosted reads use the same bounded executor and client sequencing without a socket. */
-export function createLocalWorkClient(executor: WorkQueryExecutor | (() => WorkQueryExecutor), agentDir: string, embedded?: {
+export function createLocalWorkClient(executor: WorkQueryExecutor | (() => Promise<WorkQueryExecutor>), agentDir: string, embedded?: {
   instanceId: string;
   capabilities: HelloIdentity["capabilities"];
   dispatch(command: Record<string, unknown>): Promise<unknown> | undefined;
   close?(): void;
 }): WorkClient {
   let connection: ReturnType<WorkQueryExecutor["connect"]> | undefined;
+  let connectedExecutor: WorkQueryExecutor | undefined;
   let greeted = false;
   const transport = new Duplex({
     read() {},
@@ -21,13 +22,19 @@ export function createLocalWorkClient(executor: WorkQueryExecutor | (() => WorkQ
         greeted = result.ok;
         this.push(JSON.stringify({ id: command.id, type: "response", success: result.ok, ...result }) + "\n");
       } else {
-        const request = Promise.resolve().then(() => {
+        const request = Promise.resolve().then(async () => {
           if (this.destroyed) throw new Error("runtime-unavailable: client disconnected");
           if (embedded && !greeted) throw new Error("Embedded task commands require hello");
           const dispatched = embedded?.dispatch(command);
           if (dispatched) return dispatched.then(data => ({ json: JSON.stringify(data) }));
-          connection ??= (typeof executor === "function" ? executor() : executor).connect(events);
-          return connection.handle(command);
+          const current = typeof executor === "function" ? await executor() : executor;
+          if (this.destroyed) throw new Error("runtime-unavailable: client disconnected");
+          if (connectedExecutor !== current) {
+            connection?.close();
+            connection = current.connect(events);
+            connectedExecutor = current;
+          }
+          return connection!.handle(command);
         });
         void request.then(
           result => { if (!this.destroyed) this.push(`{"id":${JSON.stringify(command.id)},"success":true,"data":${result.json}}\n`); },
@@ -43,7 +50,10 @@ export function createLocalWorkClient(executor: WorkQueryExecutor | (() => WorkQ
     read() {},
     write(chunk, _encoding, done) { if (!transport.destroyed) transport.push(chunk); done(); },
   });
-  if (typeof executor !== "function") connection = executor.connect(events);
+  if (typeof executor !== "function") {
+    connection = executor.connect(events);
+    connectedExecutor = executor;
+  }
   transport.once("close", () => events.destroy());
   return new WorkClient(transport, agentDir, ["runtime-background-state-v1"]);
 }

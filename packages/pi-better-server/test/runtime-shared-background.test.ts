@@ -54,6 +54,7 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
     }
   };
   let passed = false;
+  const waitForStartup = fault === "before-result-commit" || fault === "accepted";
   try {
     for (const name of participants) {
       const log = openSync(join(directory, `${name}.log`), "w", 0o600);
@@ -62,6 +63,8 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
           cwd: workspace, stdio: ["pipe", log, log], env: { PATH: process.env.PATH, HOME: directory,
             TMPDIR: directory, TMP: directory, TEMP: directory, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1",
             SHARED_BACKGROUND_FIXTURE: directory, SHARED_BACKGROUND_PARTICIPANT: name,
+            ...(waitForStartup && name === "second" ? { SHARED_BACKGROUND_WAIT_FOR_START: "1" } : {}),
+            ...(fault === "accepted" && name === "second" ? { SHARED_BACKGROUND_VERIFY_RETIREMENT: "1" } : {}),
             ...(!fault ? { SHARED_BACKGROUND_CALLBACKS: "1" } : {}),
             ...(fault ? { SHARED_BACKGROUND_RACE: `race-${name}` } : {}),
             ...(fault && name === "first" ? { SHARED_BACKGROUND_FAULT: fault } : {}),
@@ -71,11 +74,12 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
         processes.push({ child, exited: new Promise((resolve, reject) => { child.once("exit", (_code, signal) => resolve(signal)); child.once("error", reject); }) });
       } finally { closeSync(log); }
     }
-    await until("both Pi hosts", () => participants.every(name => existsSync(pathFor(name, "ready"))));
-    const hosts = participants.map(name => read(pathFor(name, "ready")));
+    const initiallyReady = waitForStartup ? ["first"] : participants;
+    await until("initial Pi hosts", () => initiallyReady.every(name => existsSync(pathFor(name, "ready"))));
+    const hosts = initiallyReady.map(name => read(pathFor(name, "ready")));
     hosts.forEach((host, index) => assert.equal(host.pid, processes[index]!.child.pid));
     assert.ok(hosts.every(host => host.pid === host.hostPid && host.root === hosts[0].root));
-    assert.notEqual(hosts[0].instance, hosts[1].instance);
+    if (!waitForStartup) assert.notEqual(hosts[0].instance, hosts[1].instance);
     if (fault) {
       signal("race-first");
       if (["during-execution", "before-result-commit", "after-stop-file"].includes(fault)) {
@@ -103,9 +107,27 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
           assert.equal(startOperation, undefined);
         }
         if (fault === "before-result-commit") assert.equal(startOperation?.terminal_revision, 0);
+        if (waitForStartup) {
+          signal("start-second");
+          await until("replacement Pi startup", () => existsSync(pathFor("second", "ready")));
+          hosts.push(read(pathFor("second", "ready")));
+          assert.notEqual(hosts[0].instance, hosts[1].instance);
+        }
         if (fault === "after-stop-file") {
           const beforeStop = database.prepare("SELECT result_json FROM task_cancellation_requests").get();
           assert.equal(beforeStop?.result_json, null);
+        }
+        if (fault === "during-execution") signal("finish");
+        if (fault === "during-execution" || fault === "before-result-commit") {
+          await until("durable recovery before a replacement tool call", () => operationQuery.get()?.terminal_revision === 1);
+          assert.equal(operationQuery.get()?.terminal_outcome, "succeeded");
+          assert.equal(existsSync(pathFor("second", "admission")), false);
+        }
+        if (fault === "accepted") {
+          const recovered = () => JSON.parse(String(requestQuery.get()?.value));
+          await until("reservation recovery before a replacement tool call", () => recovered().state === "returned");
+          assert.equal(recovered().result.details.status, "not_launched");
+          assert.equal(existsSync(pathFor("second", "admission")), false);
         }
         signal("race-second");
         await until("replacement admission", () => existsSync(pathFor("second", "admission")));
@@ -137,6 +159,12 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
       } finally { database.close(); }
       signal("exit");
       await until("replacement runtime to close", () => existsSync(pathFor("second", "closed")));
+      if (fault === "accepted") {
+        const idle = read(pathFor("second", "retired"));
+        assert.equal(idle.activity, "prepared");
+        assert.deepEqual(idle.mutations, { active: 1, leases: 1 });
+        assert.equal(idle.reopened.details.status, "not_launched");
+      }
       passed = true;
       return;
     }

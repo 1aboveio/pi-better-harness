@@ -49,7 +49,9 @@ export class RuntimeResultSupervision {
   private idleCleanupCursor?: { hostId: string; operationId: string; revision: number };
   private assignmentCleanupReason?: string;
   get reason() { return this.assignmentCleanupReason ?? this.observationReason; }
-  sharedExecutionOwners() { return this.sharedJournal?.sharedExecutionOwners(ENTITY_BUDGET); }
+  get idle() {
+    return this.position !== undefined && !this.active.size && !this.scheduled && !this.reason && !this.livenessReasons().length;
+  }
   private verificationMs: number;
   private readonly root: string;
   private deliveryDriftAdvice?: DeliveryDriftAdvice;
@@ -67,11 +69,16 @@ export class RuntimeResultSupervision {
     this.budget = lease.budget;
     this.releaseStore = lease.release;
     const database = basename(this.store.path);
-    this.watcher = watch(root, { persistent: !shared }, (_event, file) => {
-      if (!file || String(file).startsWith(database)) this.schedule();
-    });
-    this.watcher.on("error", () => { this.watcher?.close(); this.watcher = undefined; });
-    this.reconcile();
+    try {
+      this.watcher = watch(root, { persistent: !shared }, (_event, file) => {
+        if (!file || String(file).startsWith(database)) this.schedule();
+      });
+      this.watcher.on("error", () => { this.watcher?.close(); this.watcher = undefined; });
+      this.reconcile();
+    } catch (error) {
+      void this.close();
+      throw error;
+    }
   }
   private schedule() {
     if (this.closed || this.scheduled) return;

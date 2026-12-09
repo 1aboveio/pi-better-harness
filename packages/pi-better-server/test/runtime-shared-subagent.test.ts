@@ -330,7 +330,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const maintenanceReads = [];
   for (const sessions of [1, 16]) {
     const before = await metrics(sessions);
-    await delay(550);
+    await delay(1100);
     const after = await metrics(sessions);
     const reads = after.activeReads - before.activeReads;
     assert.ok(reads >= 1 && reads <= 2, JSON.stringify({ sessions, reads }));

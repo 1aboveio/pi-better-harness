@@ -18,6 +18,10 @@ export function resultSupervisionChanges(ctx, after) {
     return { generation, seq, reset, more: seq < last,
         operationIds: [...new Set(rows.filter(row => row.entity === "background:operation").map(row => String(row.entity_id)))] };
 }
+export function hasActiveResultSupervision(ctx) {
+    return !!ctx.db.prepare(`SELECT 1 FROM operations o CROSS JOIN coordinator_state s
+        ON s.key = ? || o.operation_id WHERE o.phase = 'running' LIMIT 1`).get(PREFIX);
+}
 export function resultSupervisions(ctx, activeOnly = false) {
     const rows = activeOnly
         ? ctx.db.prepare("SELECT s.value FROM operations o JOIN coordinator_state s ON s.key = ? || o.operation_id WHERE o.phase = 'running'").all(PREFIX)

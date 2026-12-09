@@ -11,18 +11,10 @@ import { CatalogSources } from './catalog-sources.ts';
 import { CiRecovery, diagnoseCiRecovery, readCiStage, recoveryFreshMs, runViewArgs, type RecoveryDependencies } from './ci-recovery.ts';
 import { captureDeliveryWatch } from './delivery-drift-intake.ts';
 import type { WorkClient } from './work-client.mjs';
-import { executionOwnerAbsent, type SharedBackground } from './shared-background.ts';
+import { executionOwnerAbsent, missingBackgroundReceipt, recoverSharedBackgroundReservations, type SharedBackground } from './shared-background.ts';
 import { ENTITY_BUDGET } from './work-budget.ts';
 // @ts-expect-error Generated canonical coordinator.
 import { SHARED_EXECUTION_CAPACITY } from './domain/coordinator/src/shared-subagent-launch.mjs';
-import type { BackgroundRequest } from '../../../operation-coordinator/src/background-requests.ts';
-
-function missingBackgroundReceipt(request: BackgroundRequest, absent: boolean) {
-    const notLaunched = absent && request.state === 'accepted';
-    const text = notLaunched ? 'The original host exited before dispatch.'
-        : 'Accepted Background request has an uncertain outcome; inspect its exact operations before issuing new work.';
-    return { content: [{ type: 'text', text }], details: { status: notLaunched ? 'not_launched' : 'outcome_unknown', operations: request.operations } };
-}
 /** Fixed canonical adapter. It never owns a native parent transcript. */
 export async function createBackgroundTools(root: string, instance: string, draining: () => boolean = () => false, observe?: (scope: Record<string, unknown>) => Promise<any>, verificationMs = 30000,
     trace?: (slot: number, phase: 'queued' | 'executing' | 'recovery' | 'read-pending' | 'read-returned' | 'tool-pending' | 'tool-returned' | 'settled') => void,
@@ -145,11 +137,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
     };
     try {
         journal = lease.store.backgroundRequests();
-        if (shared) {
-            for (const request of journal.sharedUnfinishedReservations(ENTITY_BUDGET) as BackgroundRequest[]) {
-                if (executionOwnerAbsent(request.writerFence)) journal.recoverShared(request, missingBackgroundReceipt(request, true), executionOwnerAbsent);
-            }
-        }
+        if (shared) recoverSharedBackgroundReservations(journal, ENTITY_BUDGET);
         // Durable exact identities survive an interrupted RPC. Recover only
         // pending indexed batches and yield between them; never redispatch.
         while (!shared) {
@@ -238,6 +226,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
     }
     return {
         get busy() { return pending > 0; },
+        get idleForSharedRelease() { return !!shared && pending === 0 && deliveries.size === 0; },
         lifecycleReasons() {
             const now = Date.now(), reasons: any[] = journal.lifecycleReasons().map((reason: any) => ({ ...reason,
                 management: { instance } }));
