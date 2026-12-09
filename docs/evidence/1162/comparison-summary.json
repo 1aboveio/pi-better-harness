@@ -1,0 +1,897 @@
+{
+  "runs": [
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/budget-embedded-4a",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "embedded",
+      "scenario": "idle",
+      "count": 4,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": false,
+      "shutdownBatch": 4,
+      "startupMsMax": 14579.823042,
+      "firstToolMsMax": 346.67854200000147,
+      "gracefulExits": 4,
+      "windows": {
+        "idle": {
+          "durationMs": 3107,
+          "startProcesses": 4,
+          "endProcesses": 4,
+          "cpuPairedProcesses": 4,
+          "cpuMs": 180,
+          "cpuMsPerSecond": 57.93369810106212,
+          "rssMiB": 3057,
+          "sampledThreads": 8,
+          "worstIntervalP99LagMs": 18.481151,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 106,
+            "busy": 0,
+            "statements": {
+              "SELECT.get": 134,
+              "SELECT.all": 68,
+              "PRAGMA.all": 0,
+              "ATTACH.run": 16,
+              "PRAGMA.get": 34,
+              "INSERT.run": 12,
+              "DELETE.run": 10
+            }
+          }
+        }
+      }
+    },
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/budget-embedded-4b",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "embedded",
+      "scenario": "idle",
+      "count": 4,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": false,
+      "shutdownBatch": 4,
+      "startupMsMax": 12182.321,
+      "firstToolMsMax": 237.88466699999844,
+      "gracefulExits": 4,
+      "windows": {
+        "idle": {
+          "durationMs": 3082,
+          "startProcesses": 4,
+          "endProcesses": 4,
+          "cpuPairedProcesses": 4,
+          "cpuMs": 180,
+          "cpuMsPerSecond": 58.40363400389358,
+          "rssMiB": 3308.5,
+          "sampledThreads": 8,
+          "worstIntervalP99LagMs": 15.990783,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 132,
+            "busy": 0,
+            "statements": {
+              "SELECT.get": 177,
+              "SELECT.all": 87,
+              "PRAGMA.all": 0,
+              "ATTACH.run": 12,
+              "PRAGMA.get": 48,
+              "INSERT.run": 9,
+              "DELETE.run": 15
+            }
+          }
+        }
+      }
+    },
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/budget-embedded-4d",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "embedded",
+      "scenario": "idle",
+      "count": 4,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": false,
+      "shutdownBatch": 4,
+      "startupMsMax": 13783.469208,
+      "firstToolMsMax": 214.09079199999906,
+      "gracefulExits": 4,
+      "windows": {
+        "idle": {
+          "durationMs": 3142,
+          "startProcesses": 4,
+          "endProcesses": 4,
+          "cpuPairedProcesses": 4,
+          "cpuMs": 180,
+          "cpuMsPerSecond": 57.28835136855506,
+          "rssMiB": 3297.90625,
+          "sampledThreads": 8,
+          "worstIntervalP99LagMs": 18.989055,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 106,
+            "busy": 0,
+            "statements": {
+              "SELECT.get": 134,
+              "SELECT.all": 64,
+              "PRAGMA.all": 0,
+              "ATTACH.run": 16,
+              "PRAGMA.get": 34,
+              "INSERT.run": 12,
+              "DELETE.run": 10
+            }
+          }
+        }
+      }
+    },
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/idle-direct-4",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "direct",
+      "scenario": "idle",
+      "count": 4,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": false,
+      "shutdownBatch": 4,
+      "startupMsMax": 7864.071875000001,
+      "firstToolMsMax": 90.9831669999985,
+      "gracefulExits": 4,
+      "windows": {
+        "idle": {
+          "durationMs": 3139,
+          "startProcesses": 4,
+          "endProcesses": 4,
+          "cpuPairedProcesses": 4,
+          "cpuMs": 40,
+          "cpuMsPerSecond": 12.742911755336094,
+          "rssMiB": 1375.171875,
+          "sampledThreads": 4,
+          "worstIntervalP99LagMs": 12.812287,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 0,
+            "busy": 0,
+            "statements": {}
+          }
+        }
+      }
+    },
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/budget-direct-4a",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "direct",
+      "scenario": "idle",
+      "count": 4,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": false,
+      "shutdownBatch": 4,
+      "startupMsMax": 9180.348666,
+      "firstToolMsMax": 28.925208000000566,
+      "gracefulExits": 4,
+      "windows": {
+        "idle": {
+          "durationMs": 3099,
+          "startProcesses": 4,
+          "endProcesses": 4,
+          "cpuPairedProcesses": 4,
+          "cpuMs": 30,
+          "cpuMsPerSecond": 9.68054211035818,
+          "rssMiB": 3324.5,
+          "sampledThreads": 4,
+          "worstIntervalP99LagMs": 12.926975,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 0,
+            "busy": 0,
+            "statements": {}
+          }
+        }
+      }
+    },
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/budget-direct-4b",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "direct",
+      "scenario": "idle",
+      "count": 4,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": false,
+      "shutdownBatch": 4,
+      "startupMsMax": 8714.359084,
+      "firstToolMsMax": 49.42420800000036,
+      "gracefulExits": 4,
+      "windows": {
+        "idle": {
+          "durationMs": 3089,
+          "startProcesses": 4,
+          "endProcesses": 4,
+          "cpuPairedProcesses": 4,
+          "cpuMs": 40,
+          "cpuMsPerSecond": 12.949174490126255,
+          "rssMiB": 3006.875,
+          "sampledThreads": 4,
+          "worstIntervalP99LagMs": 13.492223,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 0,
+            "busy": 0,
+            "statements": {}
+          }
+        }
+      }
+    },
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/staged-daemon-4a",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "daemon",
+      "scenario": "idle",
+      "count": 4,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": true,
+      "shutdownBatch": 4,
+      "startupMsMax": 9099.065083,
+      "firstToolMsMax": 237.30462500000067,
+      "gracefulExits": 4,
+      "windows": {
+        "idle": {
+          "durationMs": 3088,
+          "startProcesses": 6,
+          "endProcesses": 6,
+          "cpuPairedProcesses": 6,
+          "cpuMs": 60,
+          "cpuMsPerSecond": 19.430051813471504,
+          "rssMiB": 3729,
+          "sampledThreads": 6,
+          "worstIntervalP99LagMs": 19.415039,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 0,
+            "busy": 0,
+            "statements": {
+              "SELECT.get": 0,
+              "SELECT.all": 0,
+              "INSERT.run": 0,
+              "PRAGMA.all": 0,
+              "DELETE.run": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/budget-daemon-4a",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "daemon",
+      "scenario": "idle",
+      "count": 4,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": true,
+      "shutdownBatch": 4,
+      "startupMsMax": 9925.314541,
+      "firstToolMsMax": 375.1568330000009,
+      "gracefulExits": 4,
+      "windows": {
+        "idle": {
+          "durationMs": 3094,
+          "startProcesses": 6,
+          "endProcesses": 6,
+          "cpuPairedProcesses": 6,
+          "cpuMs": 70,
+          "cpuMsPerSecond": 22.624434389140273,
+          "rssMiB": 3396.375,
+          "sampledThreads": 6,
+          "worstIntervalP99LagMs": 18.350079,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 0,
+            "busy": 0,
+            "statements": {
+              "SELECT.get": 0,
+              "SELECT.all": 0,
+              "INSERT.run": 0,
+              "PRAGMA.all": 0,
+              "DELETE.run": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/budget-daemon-4b",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "daemon",
+      "scenario": "idle",
+      "count": 4,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": true,
+      "shutdownBatch": 4,
+      "startupMsMax": 8696.86775,
+      "firstToolMsMax": 294.4151660000007,
+      "gracefulExits": 4,
+      "windows": {
+        "idle": {
+          "durationMs": 3086,
+          "startProcesses": 6,
+          "endProcesses": 6,
+          "cpuPairedProcesses": 6,
+          "cpuMs": 60,
+          "cpuMsPerSecond": 19.44264419961115,
+          "rssMiB": 3684.59375,
+          "sampledThreads": 6,
+          "worstIntervalP99LagMs": 17.203199,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 0,
+            "busy": 0,
+            "statements": {
+              "SELECT.get": 0,
+              "SELECT.all": 0,
+              "INSERT.run": 0,
+              "PRAGMA.all": 0,
+              "DELETE.run": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/staged-daemon-16b",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "daemon",
+      "scenario": "idle",
+      "count": 16,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": true,
+      "shutdownBatch": 16,
+      "startupMsMax": 17873.315375,
+      "firstToolMsMax": 502.30808400000024,
+      "gracefulExits": 1,
+      "windows": {
+        "idle": {
+          "durationMs": 3100,
+          "startProcesses": 18,
+          "endProcesses": 18,
+          "cpuPairedProcesses": 18,
+          "cpuMs": 130,
+          "cpuMsPerSecond": 41.935483870967744,
+          "rssMiB": 10369.5,
+          "sampledThreads": 18,
+          "worstIntervalP99LagMs": 15.212543,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 0,
+            "busy": 0,
+            "statements": {
+              "SELECT.get": 0,
+              "SELECT.all": 0,
+              "INSERT.run": 0,
+              "PRAGMA.all": 0,
+              "DELETE.run": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/staged-daemon-32a",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "daemon",
+      "scenario": "idle",
+      "count": 32,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": true,
+      "shutdownBatch": 32,
+      "startupMsMax": 29189.745375000002,
+      "firstToolMsMax": 972.9484580000062,
+      "gracefulExits": 0,
+      "windows": {
+        "idle": {
+          "durationMs": 3095,
+          "startProcesses": 34,
+          "endProcesses": 34,
+          "cpuPairedProcesses": 34,
+          "cpuMs": 340,
+          "cpuMsPerSecond": 109.8546042003231,
+          "rssMiB": 17690.0625,
+          "sampledThreads": 34,
+          "worstIntervalP99LagMs": 17.776639,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 0,
+            "busy": 0,
+            "statements": {
+              "SELECT.get": 0,
+              "SELECT.all": 0,
+              "INSERT.run": 0,
+              "PRAGMA.all": 0,
+              "DELETE.run": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/history-embedded-17b",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "embedded",
+      "scenario": "historical",
+      "count": 17,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": false,
+      "shutdownBatch": 17,
+      "startupMsMax": 31862.683125,
+      "firstToolMsMax": 446.02762500000244,
+      "gracefulExits": 4,
+      "windows": {
+        "idle": {
+          "durationMs": 3103,
+          "startProcesses": 17,
+          "endProcesses": 17,
+          "cpuPairedProcesses": 17,
+          "cpuMs": 530,
+          "cpuMsPerSecond": 170.8024492426684,
+          "rssMiB": 11163.234375,
+          "sampledThreads": 34,
+          "worstIntervalP99LagMs": 14.426111,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 357,
+            "busy": 0,
+            "statements": {
+              "SELECT.get": 559,
+              "SELECT.all": 346,
+              "PRAGMA.all": 0,
+              "ATTACH.run": 0,
+              "PRAGMA.get": 153,
+              "INSERT.run": 0,
+              "DELETE.run": 51
+            }
+          }
+        },
+        "active": {
+          "durationMs": 3077,
+          "startProcesses": 39,
+          "endProcesses": 39,
+          "cpuPairedProcesses": 39,
+          "cpuMs": 1490,
+          "cpuMsPerSecond": 484.2378940526487,
+          "rssMiB": 12169.453125,
+          "sampledThreads": 56,
+          "worstIntervalP99LagMs": 42.434559,
+          "sqlite": {
+            "opened": 31,
+            "closed": 31,
+            "exec": 595,
+            "busy": 0,
+            "statements": {
+              "SELECT.get": 3439,
+              "SELECT.all": 656,
+              "PRAGMA.all": 0,
+              "INSERT.run": 48,
+              "UPDATE.run": 14,
+              "DELETE.run": 48,
+              "ATTACH.run": 0,
+              "PRAGMA.get": 288
+            }
+          }
+        }
+      }
+    },
+    {
+      "directory": "/Users/exoulster/projects/pi-better-harness/.resolve-issues/rush/issue-1159/resources/1162/scratch/history-daemon-17a",
+      "source": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
+      "machine": {
+        "platform": "darwin",
+        "arch": "arm64",
+        "release": "24.6.0",
+        "cpu": "Apple M3 Max",
+        "logicalCpus": 16,
+        "totalMemory": 137438953472,
+        "node": "v24.21.0"
+      },
+      "packages": {
+        "pi-better-server": {
+          "version": "0.16.0",
+          "integrity": "sha512-PnU6WY/AxV/mRdxDWdgxBWV67Dd4iNwxP88/SVhQdPlkx5ASdMcZM4KRLHrvC+J+egF0W3a5X/JSGpPOypaL1Q=="
+        },
+        "pi-better-harness": {
+          "version": "0.73.0",
+          "integrity": "sha512-pncHWTzbRiCFPophSY6392eTbfm+u3M8DQ7ZySfRqL3GEgJyVPwflwIzgTOoEWrQxzIXMGcC9D+gUDc8e32NGA=="
+        }
+      },
+      "pi": {
+        "version": "1.7.0",
+        "integrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA=="
+      },
+      "mode": "daemon",
+      "scenario": "historical",
+      "count": 17,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": true,
+      "shutdownBatch": 17,
+      "startupMsMax": 16868.892,
+      "firstToolMsMax": 780.8928750000014,
+      "gracefulExits": 17,
+      "windows": {
+        "idle": {
+          "durationMs": 3075,
+          "startProcesses": 19,
+          "endProcesses": 19,
+          "cpuPairedProcesses": 19,
+          "cpuMs": 150,
+          "cpuMsPerSecond": 48.78048780487805,
+          "rssMiB": 11776.359375,
+          "sampledThreads": 19,
+          "worstIntervalP99LagMs": 17.104895,
+          "sqlite": {
+            "opened": 0,
+            "closed": 0,
+            "exec": 0,
+            "busy": 0,
+            "statements": {
+              "SELECT.get": 0,
+              "SELECT.all": 0,
+              "PRAGMA.all": 0,
+              "DELETE.run": 0
+            }
+          }
+        },
+        "active": {
+          "durationMs": 3084,
+          "startProcesses": 41,
+          "endProcesses": 41,
+          "cpuPairedProcesses": 41,
+          "cpuMs": 2340,
+          "cpuMsPerSecond": 758.7548638132296,
+          "rssMiB": 8962.203125,
+          "sampledThreads": 42,
+          "worstIntervalP99LagMs": 69.926911,
+          "sqlite": {
+            "opened": 33,
+            "closed": 33,
+            "exec": 131,
+            "busy": 0,
+            "statements": {
+              "SELECT.get": 232,
+              "SELECT.all": 88,
+              "PRAGMA.all": 0,
+              "DELETE.run": 3,
+              "INSERT.run": 3,
+              "UPDATE.run": 1,
+              "ATTACH.run": 0,
+              "PRAGMA.get": 18
+            }
+          }
+        }
+      }
+    }
+  ],
+  "budgets": [
+    {
+      "mode": "embedded",
+      "scenario": "idle",
+      "count": 4,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": false,
+      "repetitions": 3,
+      "maxIdleCpuMsPerSecond": 59,
+      "maxIdleRssMiB": 3309,
+      "maxIdleIntervalP99LagMs": 19,
+      "maxStartupMs": 14580,
+      "maxFirstToolMs": 347,
+      "minGracefulExits": 4
+    },
+    {
+      "mode": "direct",
+      "scenario": "idle",
+      "count": 4,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": false,
+      "repetitions": 3,
+      "maxIdleCpuMsPerSecond": 13,
+      "maxIdleRssMiB": 3325,
+      "maxIdleIntervalP99LagMs": 14,
+      "maxStartupMs": 9181,
+      "maxFirstToolMs": 91,
+      "minGracefulExits": 4
+    },
+    {
+      "mode": "daemon",
+      "scenario": "idle",
+      "count": 4,
+      "requestedWindowMs": 3000,
+      "warmDaemonAttach": true,
+      "repetitions": 3,
+      "maxIdleCpuMsPerSecond": 23,
+      "maxIdleRssMiB": 3729,
+      "maxIdleIntervalP99LagMs": 20,
+      "maxStartupMs": 9926,
+      "maxFirstToolMs": 376,
+      "minGracefulExits": 4
+    }
+  ]
+}

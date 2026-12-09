@@ -155,6 +155,7 @@ export interface LaunchRecipe {
 }
 
 export interface RunMeta {
+    purpose?: "supervision";
     outcomeSupport?: { version: 1; available: boolean; reason?: string };
     assignment?: import("./assignment-outcomes.ts").AssignmentBinding;
     id: string;

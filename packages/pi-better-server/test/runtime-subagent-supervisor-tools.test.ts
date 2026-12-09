@@ -60,7 +60,7 @@ test("managed Supervisor worker freezes the role loadout and enforces each evide
         const key = createHash("sha256").update(name).digest("hex");
         writeFileSync(join(root, `control-${key}.json`), JSON.stringify({ captureToolExchange: true }));
         if (calls?.length) writeFileSync(join(root, `tool-call-${key}.json`), JSON.stringify(calls));
-        const input = { key: name, prompt: name, scope, sandbox };
+        const input = { requestId: name, prompt: name, subject: scope, sandbox };
         const launch = await host.launchSupervision(input);
         const id = launch.details.runId;
         assert.equal(launch.details.launched, true);
@@ -115,7 +115,7 @@ test("managed Supervisor worker freezes the role loadout and enforces each evide
     assert.equal(authorizedDispatches, support.supported ? 6 : 3);
     role("toolAllowlist: {version: 1, tools: [supervisor_read_git]}");
     assert.deepEqual(inspection().toolAllowlist, { version: 1, tools: ["supervisor_read_git"] });
-    assert.equal((await host.launchSupervision({ key: "all-false", prompt: "all-false", sandbox: false, scope })).details.runId, ids.get("all-false"));
+    assert.equal((await host.launchSupervision({ requestId: "all-false", prompt: "all-false", sandbox: false, subject: scope })).details.runId, ids.get("all-false"));
     assert.deepEqual((await run("narrowed", false)).tools, ["supervisor_read_git"]);
     role("toolAllowlist: {version: 1, tools: []}");
     assert.deepEqual(inspection().toolAllowlist, { version: 1, tools: [] });
@@ -123,6 +123,6 @@ test("managed Supervisor worker freezes the role loadout and enforces each evide
     for (const restriction of ["{version: 2, tools: []}", "{version: 1, tools: [bash]}"]) {
         role(`toolAllowlist: ${restriction}`);
         assert.equal(inspection().catalogLaunchable, false);
-        await assert.rejects(host.launchSupervision({ key: restriction, prompt: "must not launch", sandbox: false, scope }), /toolAllowlist/);
+        await assert.rejects(host.launchSupervision({ requestId: restriction, prompt: "must not launch", sandbox: false, subject: scope }), /toolAllowlist/);
     }
 });
