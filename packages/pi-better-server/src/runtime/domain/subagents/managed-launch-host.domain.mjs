@@ -8,7 +8,7 @@ import { subagentListTool, subagentOutputTool, subagentResultTool, text } from "
 import { projectAssignment } from "./assignment-projection.mjs";
 import { discoveryWorkspace, isWithinWorkspace } from "./workspace-scope.domain.mjs";
 import { fileURLToPath } from "node:url";
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { verifyParkCheckpoint } from "./park-checkpoint.domain.mjs";
 import { intersectContinuationPermissions } from "./continuation-authority.domain.mjs";
 import extension from "./index.domain.mjs";
@@ -58,6 +58,7 @@ export class ManagedSubagentHost {
     api;
     session;
     initializing;
+    supervisionModels;
     tail = Promise.resolve();
     journal;
     closeJournal;
@@ -560,6 +561,7 @@ export class ManagedSubagentHost {
                         host.journal.accept(host.current.ownerKey, host.current.key, host.current.digest, host.epoch);
                     }
                     else if (host.current.supervisorScope) {
+                        host.current.supervisorScope.assertCurrent?.();
                         const permissions = intersectContinuationPermissions({}, host.readPermissions?.());
                         if (launchDigest(permissions) !== launchDigest(host.current.permissions))
                             throw new Error("supervision-permissions-changed");
@@ -714,7 +716,7 @@ export class ManagedSubagentHost {
         return this.dispatch(() => {
             subject.assertCurrent?.();
             const start = processStartToken(process.pid);
-            if (this.shared || this.sharedClosed || !start || !sessionId || !branchId || !requestId || !prompt || !sessionFile
+            if (this.sharedClosed || !start || !sessionId || !branchId || !requestId || !prompt || !sessionFile
                 || workspace !== realpathSync(workspace) || !statSync(workspace).isDirectory()) {
                 throw new Error("Runtime supervision launch authority unavailable.");
             }
@@ -729,7 +731,7 @@ export class ManagedSubagentHost {
     }
     /** Reconcile a lost reply by request identity before deciding whether to retry. */
     reconcileSupervision(scope) {
-        if (this.shared || this.sharedClosed)
+        if (this.sharedClosed)
             throw new Error("Runtime supervision launch authority unavailable.");
         this.journal.current(this.epoch);
         const intent = this.journal.read(supervisionOwner(scope), scope.requestId);
@@ -797,6 +799,10 @@ export class ManagedSubagentHost {
             budgetStop, answer, ...(answer !== undefined && readSupervisionDecision(answer)), evidence, log };
     }
     stopSupervision(scope, id) {
+        if (this.shared) {
+            this.supervisionRun(scope, id, true);
+            return this.shared.journal.stop(id, supervisionOwner(scope));
+        }
         const { meta } = this.supervisionRun(scope, id, false);
         if (meta.management?.root !== this.root || meta.management.instance !== this.instance || meta.management.epoch !== this.epoch) {
             throw new Error("Runtime supervision writer authority unavailable.");
@@ -853,6 +859,11 @@ export class ManagedSubagentHost {
                 const context = supervisorScope
                     ? { ...this.session.extensionRunner.createContext(), cwd: record.owner.workspace, model: undefined, hasUI: false, isProjectTrusted: () => false }
                     : this.executionContext(record);
+                if (supervisorScope && this.shared?.agentDir) {
+                    const agentDir = this.shared.agentDir;
+                    this.supervisionModels ??= ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json") });
+                    context.modelRegistry = new ModelRegistry(await this.supervisionModels);
+                }
                 const tool = this.session.extensionRunner.getToolDefinition(record.tool);
                 if (!tool)
                     throw new Error("Fixed subagent adapter unavailable");
@@ -982,7 +993,7 @@ export class ManagedSubagentHost {
             const attempt = shared.journal.lookup(id)?.attempt;
             if (meta && attempt && meta.sessionId === attempt.sessionId && meta.management?.instance === shared.owner.instance
                 && ["completed", "failed", "killed", "lost"].includes(meta.status)) {
-                shared.journal.settle(id, shared.owner, meta.status, shared.ordinary && meta.callback !== false ? meta.name ?? id : undefined);
+                shared.journal.settle(id, shared.owner, meta.status, shared.ordinary && meta.purpose !== "supervision" && meta.callback !== false ? meta.name ?? id : undefined);
             }
         }
         catch (error) {

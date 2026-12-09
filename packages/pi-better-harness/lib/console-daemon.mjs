@@ -29,6 +29,23 @@ async function serverModule(dir, file) {
 }
 
 export async function consoleDaemon(dir,args) {
+  if (args.action === "supervisor_reviews" || args.action === "supervisor_runtime_status") {
+    const {observedProfile} = await import("../extensions/shared-runtime-profile.ts");
+    const host = observedProfile(dir)?.embedded();
+    if (host?.supervisorAvailable) {
+      if (args.action === "supervisor_runtime_status") return {status:"Running", sessions:[]};
+      const {prepareSupervisorConsoleGrant} = await serverModule(dir,"runtime/supervisor-console-admission.ts");
+      const local = host.connect();
+      try {
+        const {instanceId} = await local.ready;
+        if (instanceId !== host.instanceId) throw Error("Supervisor review requires the current Embedded host.");
+        const payload = supervisorPayload(args);
+        const grant = prepareSupervisorConsoleGrant(host.root, instanceId, payload);
+        try { return await local.request("console_supervisor_reviews", {payload,authority:grant.authority}); }
+        finally { grant.close(); }
+      } finally { local.close(); }
+    }
+  }
   let serverDir = process.env.PI_SERVER_DIR || join(dir,"server");
   try {
     const registration = JSON.parse(readFileSync(join(dir,"server-registration-v1.json"),"utf8"));
@@ -70,10 +87,7 @@ export async function consoleDaemon(dir,args) {
       }
     }
     if (args.action === "supervisor_reviews") {
-      const {op, id:reviewId, cursor, after, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at, workspace, trigger, result, includeSubject,
-        requestId, answer, commitmentId, commitmentEntry, minutes, head, binding, evidenceUrl, subjectId, eventBranch, evidenceId} = args;
-      const payload = {op,reviewId,cursor,after,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at,workspace,trigger,result,includeSubject,
-        requestId,answer,commitmentId,commitmentEntry,minutes,head,binding,evidenceUrl,subjectId,eventBranch,evidenceId};
+      const payload = supervisorPayload(args);
       const {prepareSupervisorConsoleGrant} = await serverModule(dir,"runtime/supervisor-console-admission.ts");
       const {instanceId,agentDir} = client.server;
       if (!instanceId || !agentDir) throw Error("Supervisor review requires a current daemon.");
@@ -88,4 +102,11 @@ export async function consoleDaemon(dir,args) {
     try { upgrade = await call("runtime_upgrade_status"); } catch (error) { upgradeError = error.message; }
     return {dir,serverDir,status:"Running",observedAt,hello:client.server,sessions,upgrade,upgradeError};
   } finally { clearTimeout(timer); client.close(); }
+}
+
+function supervisorPayload(args) {
+  const {op, id:reviewId, cursor, after, expectedRevision, evidenceRevision, editedText, timing, advice, sessionId, branchAnchor, eventId, at, workspace, trigger, result, includeSubject,
+    requestId, answer, commitmentId, commitmentEntry, minutes, head, binding, evidenceUrl, subjectId, eventBranch, evidenceId} = args;
+  return {op,reviewId,cursor,after,expectedRevision,evidenceRevision,editedText,timing,advice,sessionId,branchAnchor,eventId,at,workspace,trigger,result,includeSubject,
+    requestId,answer,commitmentId,commitmentEntry,minutes,head,binding,evidenceUrl,subjectId,eventBranch,evidenceId};
 }

@@ -20,6 +20,7 @@ export type EmbeddedHost = {
     coordinationStatus?(): { protocol: number; minimumProtocol: number; storageSchema: number; operationRecordVersion: number; capabilities: readonly string[] };
     activeExecutionOwners?(): NonNullable<RuntimeProfileStatus["embedded"]>["owners"];
     sharedSubagentRefusal?: string;
+    supervisorAvailable?: boolean;
     attachSubagentRecipient?(recipient: EmbeddedSubagentRecipient): () => void;
 };
 export type EmbeddedSubagentRecipient = {
@@ -175,7 +176,7 @@ class StartupProfile {
     capabilityStatus(): RuntimeProfileStatus {
         const { managed, backends } = this.current;
         const capabilities = [
-            ["Supervisor", managed.status === "available"],
+            ["Supervisor", managed.status === "available" || this.embeddedHost?.supervisorAvailable === true],
             ["Supervisor recipient", managed.status === "available" || backends.backgroundTasks === "embedded"],
             ["Subagent launches", !!backends.subagents],
             ["Saved Subagent conversation continuation", backends.subagents === "managed" || backends.subagents === "embedded"],

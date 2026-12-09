@@ -20,6 +20,9 @@ import { supervisorEventRuntime } from "./supervisor-events.ts";
 import { SERVER_VERSION } from "../version.ts";
 import { openSharedSubagentLaunch } from "./subagent-launch.ts";
 import { resolveSharedSdkMain } from "./domain/subagents/shared-sdk-main.ts";
+import { readSupervisorSettings, SupervisorAdmission } from "./supervisor-admission.ts";
+import { acceptSupervisorConsoleGrant } from "./supervisor-console-admission.ts";
+import { supervisorReviewControl } from "./supervisor-review-control.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -115,6 +118,36 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   const requests = new Set<Promise<unknown>>();
   let catalogAdmission: CatalogAdmission | undefined, recipient: SupervisorRecipientRuntime | undefined;
   let supervisorEvents: ReturnType<typeof supervisorEventRuntime> | undefined;
+  const supervisorScopes = new Map<object, { workspace: string; sessionId: string }>();
+  const investigations = new Set<Promise<unknown>>();
+  let supervisor: Promise<{
+    work: ReturnType<typeof import("./supervisor-work.ts").supervisorWorkRuntime>;
+    investigate: ReturnType<typeof import("./supervisor-investigation.ts").supervisorInvestigationRuntime>;
+  }> | undefined;
+  const supervisorAvailable = !!subagents;
+  function openSupervisor() {
+    const launch = subagents?.supervision;
+    if (!shared || !launch || !recipient || stopping) throw new Error("Embedded Supervisor is unavailable");
+    const recipients = recipient;
+    return supervisor ??= (async () => {
+      const { supervisorWorkRuntime } = await import("./supervisor-work.ts");
+      const { supervisorInvestigationRuntime } = await import("./supervisor-investigation.ts");
+      const { readOwnerBranch } = await import("./supervisor-delivery-verifier.ts");
+      const journal = lease.store.supervisorEvents();
+      const admission = new SupervisorAdmission(() => readSupervisorSettings(shared.agentDir));
+      const scopes = () => [...supervisorScopes.values()].filter(scope => recipients.observing(scope));
+      const sources = { launch, branch: (owner: Parameters<typeof readOwnerBranch>[1], path: string) => readOwnerBranch(path, owner),
+        allowed: (id: string) => !stopping && scopes().some(scope => scope.sessionId === id), log };
+      const queue = supervisorWorkRuntime(shared.agentDir, lease.store.supervisorWork(), journal, recipients, admission, {
+        ...sources, scopes, available: () => {
+          if (stopping || !supervisorScopes.size) return false;
+          shared.verify();
+          return true;
+        },
+      });
+      return { work: queue, investigate: supervisorInvestigationRuntime(shared.agentDir, journal, recipients, admission, sources, queue) };
+    })();
+  }
   const resultPort = { status() {
     supervision ??= new RuntimeResultSupervision(root, instance, undefined, shared);
     supervision.reconcile();
@@ -139,6 +172,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
       capabilities: shared ? localCapabilities.concat("runtime-supervisor-review-recipient-v1") : localCapabilities,
       close() {
         clients.delete(client);
+        supervisorScopes.delete(attachment);
+        void supervisor?.then(runtime => runtime.investigate.close(attachment), () => {});
         recipient?.close(attachment);
         catalogAdmission?.close(attachment);
       },
@@ -167,8 +202,16 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         if (Object.keys(command).some(key => key !== "id" && key !== "type")) throw new Error("Unsupported supervision field");
         return resultPort.status();
       }
-      if (shared && (type === "runtime_bind_catalog_host" || type === SUPERVISOR_RECIPIENT_COMMAND)) {
+      if (shared && (type === "runtime_bind_catalog_host" || type === SUPERVISOR_RECIPIENT_COMMAND || type === "console_supervisor_reviews")) {
         shared.verify();
+        const action = command.action;
+        if (type === SUPERVISOR_RECIPIENT_COMMAND && (action === "event-investigate" || action === "event-cancel-investigation")) {
+          if (investigations.size >= 32) throw new Error("runtime-overloaded: Supervisor investigation capacity");
+          const runtime = await openSupervisor();
+          const pending = runtime.investigate.handle(attachment, command);
+          investigations.add(pending);
+          try { return await pending; } finally { investigations.delete(pending); }
+        }
         const release = lease.budget.enter("control");
         if (!release) throw new Error("runtime-overloaded: control source capacity");
         try {
@@ -178,14 +221,36 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
             catalogAdmission.bind(command.authority, attachment);
             return { bound: true };
           }
+          const payload = type === "console_supervisor_reviews" ? acceptSupervisorConsoleGrant(root, instance, command.authority, command.payload) : undefined;
+          if (payload && !supervisorAvailable) throw new Error("Embedded Supervisor is unavailable");
           if (command.events === true && !onSupervisorWake) throw new Error("Embedded recipient has no native event handler");
           const reviews = lease.store.supervisorReviews();
           if (!recipient) {
+            const journal = lease.store.supervisorEvents();
             recipient = new SupervisorRecipientRuntime(root, catalogAdmission, () => reviews, currentSupervisorReview ?? (review =>
-              review.scenario === "stall-diagnosis" ? supervisorEvents?.current(review) : undefined), undefined, shared.agentDir);
-            supervisorEvents = supervisorEventRuntime(shared.agentDir, lease.store.supervisorEvents(), recipient, id => reviews.getById(id), () => !stopping);
+              supervisorEvents?.current(review)), undefined, shared.agentDir, review => journal.get(review.owner, review.subject)?.trigger === "follow-up", true);
+            supervisorEvents = supervisorEventRuntime(shared.agentDir, journal, recipient, id => reviews.getById(id), () => !stopping);
           }
-          return await recipient.handle(attachment, command, onSupervisorWake ?? (() => {}));
+          if (payload) {
+            if (["events", "event-history", "event-detail", "event-evidence", "event-review", "event-missed", "event-recovery"].includes(String(payload.op)))
+              return await supervisorEvents!.console(payload);
+            return await supervisorReviewControl(reviews, { current: review => supervisorEvents!.current(review), event: () => undefined },
+              record => recipient!.notify(record)).handle(payload);
+          }
+          if (typeof action === "string" && action.startsWith("event-")) {
+            if (!supervisorAvailable) throw new Error("Embedded Supervisor is unavailable");
+            return supervisorEvents!.owner(attachment, command);
+          }
+          const result = await recipient.handle(attachment, command, onSupervisorWake ?? (() => {}));
+          if (action === "attach" && supervisorAvailable && command.events === true && result?.status === "attached") {
+            const scope = recipient.eventScope(attachment);
+            const settings = readSupervisorSettings(shared.agentDir);
+            if (settings?.scenarios.includes("stall-diagnosis") && (settings.sessionIds?.has(scope.sessionId) ?? true)) {
+              supervisorScopes.set(attachment, scope);
+              void openSupervisor().then(runtime => runtime.work.start(), error => log(`Embedded Supervisor unavailable: ${String(error)}`));
+            }
+          }
+          return result;
         } finally { release(); }
       }
       if (cancellationCommands.has(type)) {
@@ -207,7 +272,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     return client;
   };
   const client = connect();
-  return { client, connect, root, instanceId: instance, pid: process.pid, threadId, sharedSubagentRefusal,
+  return { client, connect, root, instanceId: instance, pid: process.pid, threadId, sharedSubagentRefusal, supervisorAvailable,
     attachSubagentRecipient: ordinarySubagents ? subagents?.attachRecipient : undefined,
     serverVersion: SERVER_VERSION,
     serverIdentity: shared && generationLease !== undefined
@@ -231,6 +296,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     mutationMetrics: () => mutationStoreMetrics(root), stop() {
     return stopping ??= Promise.resolve().then(async () => {
       for (const current of clients) current.close();
+      await (await supervisor?.catch(() => undefined))?.work.stop();
       await Promise.allSettled(requests);
       try { await (await background?.catch(() => undefined))?.close(); }
       finally {

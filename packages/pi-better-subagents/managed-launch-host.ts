@@ -8,7 +8,7 @@ import type { SubagentListQuery } from "./output-payload.ts";
 import { projectAssignment } from "./assignment-projection.mjs";
 import { discoveryWorkspace, isWithinWorkspace } from "./workspace-scope.ts";
 import { fileURLToPath } from "node:url";
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { verifyParkCheckpoint } from "./park-checkpoint.ts";
 import { intersectContinuationPermissions } from "./continuation-authority.ts";
 import extension from "./index.ts";
@@ -37,7 +37,7 @@ import { readBoundedTail } from "./shared-log-utils.ts";
 import { readSupervisionDecision } from "./supervision-decision.mjs";
 import { loadConfig, normalizeConcurrencyCap } from "./config.ts";
 
-type SharedLaunch = { journal: SharedSubagentLaunchJournal; owner: SharedSubagentOwner; path: string;
+type SharedLaunch = { journal: SharedSubagentLaunchJournal; owner: SharedSubagentOwner; path: string; agentDir?: string;
     verify(): void; generationLease?: number; sdkMain?: string; ordinary?: boolean };
 
 export type SupervisionRequest = {
@@ -66,6 +66,7 @@ export class ManagedSubagentHost {
     private api!: ExtensionAPI;
     private session: any;
     private initializing?: Promise<void>;
+    private supervisionModels?: Promise<ModelRuntime>;
     private tail: Promise<unknown> = Promise.resolve();
     private journal: ReturnType<typeof openLaunchJournal>["journal"];
     private closeJournal: () => void;
@@ -470,6 +471,7 @@ export class ManagedSubagentHost {
                         host.current.digest = launchDigest({ key: host.current.key, runId: host.current.priorRunId });
                         host.journal.accept(host.current.ownerKey, host.current.key, host.current.digest, host.epoch);
                     } else if (host.current.supervisorScope) {
+                        host.current.supervisorScope.assertCurrent?.();
                         const permissions = intersectContinuationPermissions({}, host.readPermissions?.());
                         if (launchDigest(permissions) !== launchDigest(host.current.permissions)) throw new Error("supervision-permissions-changed");
                     } else {
@@ -611,7 +613,7 @@ export class ManagedSubagentHost {
         return this.dispatch(() => {
             subject.assertCurrent?.();
             const start = processStartToken(process.pid);
-            if (this.shared || this.sharedClosed || !start || !sessionId || !branchId || !requestId || !prompt || !sessionFile
+            if (this.sharedClosed || !start || !sessionId || !branchId || !requestId || !prompt || !sessionFile
                 || workspace !== realpathSync(workspace) || !statSync(workspace).isDirectory()) {
                 throw new Error("Runtime supervision launch authority unavailable.");
             }
@@ -627,7 +629,7 @@ export class ManagedSubagentHost {
 
     /** Reconcile a lost reply by request identity before deciding whether to retry. */
     reconcileSupervision(scope: SupervisionRequest) {
-        if (this.shared || this.sharedClosed) throw new Error("Runtime supervision launch authority unavailable.");
+        if (this.sharedClosed) throw new Error("Runtime supervision launch authority unavailable.");
         this.journal.current(this.epoch);
         const intent = this.journal.read(supervisionOwner(scope), scope.requestId);
         if (!intent) return { state: "absent" as const };
@@ -695,6 +697,10 @@ export class ManagedSubagentHost {
     }
 
     stopSupervision(scope: SupervisionRequest, id: string) {
+        if (this.shared) {
+            this.supervisionRun(scope, id, true);
+            return this.shared.journal.stop(id, supervisionOwner(scope));
+        }
         const { meta } = this.supervisionRun(scope, id, false);
         if (meta.management?.root !== this.root || meta.management.instance !== this.instance || meta.management.epoch !== this.epoch) {
             throw new Error("Runtime supervision writer authority unavailable.");
@@ -750,6 +756,11 @@ export class ManagedSubagentHost {
                 const context = supervisorScope
                     ? { ...this.session.extensionRunner.createContext(), cwd: record.owner.workspace, model: undefined, hasUI: false, isProjectTrusted: () => false }
                     : this.executionContext(record);
+                if (supervisorScope && this.shared?.agentDir) {
+                    const agentDir = this.shared.agentDir;
+                    this.supervisionModels ??= ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json") });
+                    context.modelRegistry = new ModelRegistry(await this.supervisionModels);
+                }
                 const tool = this.session.extensionRunner.getToolDefinition(record.tool);
                 if (!tool) throw new Error("Fixed subagent adapter unavailable");
                 const response = await tool.execute(record.key, record.params, undefined, undefined, context);
@@ -870,7 +881,8 @@ export class ManagedSubagentHost {
             const attempt = shared.journal.lookup(id)?.attempt;
             if (meta && attempt && meta.sessionId === attempt.sessionId && meta.management?.instance === shared.owner.instance
                 && ["completed", "failed", "killed", "lost"].includes(meta.status)) {
-                shared.journal.settle(id, shared.owner, meta.status, shared.ordinary && meta.callback !== false ? meta.name ?? id : undefined);
+                shared.journal.settle(id, shared.owner, meta.status,
+                    shared.ordinary && meta.purpose !== "supervision" && meta.callback !== false ? meta.name ?? id : undefined);
             }
         } catch (error) {
             if ((error as { code?: string }).code === "store-busy") {

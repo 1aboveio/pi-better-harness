@@ -5,7 +5,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { SupervisorEvent, SupervisorEvents, SupervisorInvestigation } from "../../../operation-coordinator/src/supervisor-events.ts";
 import type { SupervisorAdmission } from "./supervisor-admission.ts";
 import { readSupervisorSettings } from "./supervisor-admission.ts";
-import { withSupervisorRecipientWriter, type SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
+import type { SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
 import { isSupervisorScopeRevision, supervisorSubject } from "./supervisor-scope.ts";
 // @ts-expect-error Generated canonical native grant validation.
 import { canonicalSupervisorSessionFile as canonicalFile } from "./domain/background-service/managed-authority.domain.mjs";
@@ -166,7 +166,7 @@ export function supervisorInvestigationRuntime(root: string, journal: Supervisor
           assertCurrent();
           return finish({ ...investigation!, status: "accepted", ...accepted });
         };
-        return withSupervisorRecipientWriter(root, scope, writerId, finishCurrent) ?? finish({ ...investigation, status: "stale" });
+        return recipients.withScopeWriter(scope, finishCurrent, writerId) ?? finish({ ...investigation, status: "stale" });
       } catch (error) {
         const stopped = signal.reason ?? error;
         const status = stopped instanceof InvestigationStopped ? stopped.status : "unavailable";

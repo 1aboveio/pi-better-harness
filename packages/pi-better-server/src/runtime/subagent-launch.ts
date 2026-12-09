@@ -96,7 +96,32 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
   };
   const timer = setInterval(tick, 500);
   timer.unref();
+  function openAdapter() {
+    verify();
+    return adapter ??= (async () => {
+      const { assertManagedSubagentNode } = await import("./domain/subagents/managed-node-version.mjs" as string);
+      assertManagedSubagentNode();
+      const { ManagedSubagentHost } = await import("./domain/subagents/managed-launch-host.domain.mjs" as string);
+      const { sharedSubagentStorage } = await import("./domain/subagents/session-store.domain.mjs" as string);
+      const { readPermissionSettings } = await import("./domain/sandbox-policy/permission-settings.domain.mjs" as string);
+      const inScope = <T>(fn: () => T): T => sharedSubagentStorage.run(shared.root, fn);
+      const host = inScope(() => new ManagedSubagentHost(shared.root, shared.owner.instance, undefined, store,
+        undefined, () => readPermissionSettings({ agentDir: () => shared.agentDir }), undefined, undefined,
+        { journal, owner, path: shared.database, agentDir: shared.agentDir, verify, generationLease, sdkMain, ordinary }));
+      return { host, inScope };
+    })();
+  }
   return {
+    async supervision(): ReturnType<import("./supervisor-investigation.ts").InvestigationSources["launch"]> {
+      const { host, inScope } = await openAdapter();
+      return {
+        launchSupervision: input => inScope(() => host.launchSupervision(input)),
+        reconcileSupervision: scope => inScope(() => host.reconcileSupervision(scope)),
+        readSupervisionStatus: (scope, id) => inScope(() => host.readSupervisionStatus(scope, id)),
+        readSupervisionResult: (scope, id) => inScope(() => host.readSupervisionResult(scope, id)),
+        stopSupervision: (scope, id) => inScope(() => host.stopSupervision(scope, id)),
+      };
+    },
     attachRecipient(current: EmbeddedSubagentRecipient) {
       recipient = current;
       return () => {
@@ -106,21 +131,7 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
       };
     },
     async handle(command: Record<string, unknown>) {
-      verify();
-      adapter ??= (async () => {
-        const versionPath = "./domain/subagents/managed-node-version.mjs";
-        const { assertManagedSubagentNode } = await import(versionPath);
-        assertManagedSubagentNode();
-        const modulePath = "./domain/subagents/managed-launch-host.domain.mjs";
-        const scopePath = "./domain/subagents/session-store.domain.mjs";
-        const { ManagedSubagentHost } = await import(modulePath);
-        const { sharedSubagentStorage } = await import(scopePath);
-        const inScope = <T>(fn: () => T): T => sharedSubagentStorage.run(shared.root, fn);
-        const host = inScope(() => new ManagedSubagentHost(shared.root, shared.owner.instance, undefined, store,
-          undefined, undefined, undefined, undefined, { journal, owner, path: shared.database, verify, generationLease, sdkMain, ordinary }));
-        return { host, inScope };
-      })();
-      const { host, inScope } = await adapter;
+      const { host, inScope } = await openAdapter();
       return inScope(() => host.handle(command));
     },
     metrics: () => ({ maintenancePasses, activeReads }),

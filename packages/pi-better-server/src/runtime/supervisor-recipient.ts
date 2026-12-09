@@ -84,10 +84,11 @@ export class SupervisorRecipientRuntime {
   private readonly current: CurrentSupervisorReview;
   private readonly attached?: (scope: RecipientScope, path: unknown) => void;
   private readonly scopeOnlyReview?: (review: SupervisorReviewRecord) => boolean;
+  private readonly sharedWriters: boolean;
 
   constructor(agentDir: string, admission: CatalogAdmission, reviews: () => Journal, current: CurrentSupervisorReview,
     attached?: (scope: RecipientScope, path: unknown) => void, settingsRoot = agentDir,
-    scopeOnlyReview?: (review: SupervisorReviewRecord) => boolean) {
+    scopeOnlyReview?: (review: SupervisorReviewRecord) => boolean, sharedWriters = false) {
     this.agentDir = agentDir;
     this.settingsRoot = settingsRoot;
     this.admission = admission;
@@ -95,6 +96,7 @@ export class SupervisorRecipientRuntime {
     this.current = current;
     this.attached = attached;
     this.scopeOnlyReview = scopeOnlyReview;
+    this.sharedWriters = sharedWriters;
   }
 
   /** Invoke after confirmation commits. The wake contains an ID only. */
@@ -111,6 +113,7 @@ export class SupervisorRecipientRuntime {
   eventBinding(socket: object) {
     const attachment = this.sockets.get(socket);
     if (!attachment?.events || this.recipients.get(recipientKey(attachment.scope)) !== attachment) throw new Error("Supervisor observation requires the current Pi owner.");
+    if (this.sharedWriters && this.scopeWriter(attachment.scope) !== attachment.writerId) throw new Error("Supervisor recipient writer was replaced.");
     const grant = this.admission.verify(attachment.authority, socket);
     return { scope: attachment.scope, writerId: attachment.writerId, sessionFile: grant.supervisorSessionFile as unknown };
   }
@@ -150,9 +153,10 @@ export class SupervisorRecipientRuntime {
     const key = recipientKey(scope);
     const attachment = this.recipients.get(key);
     if (!attachment) return;
+    if (this.sharedWriters && this.scopeWriter(scope) !== attachment.writerId) return;
     if (attachment.checks.size >= 16) return Promise.resolve(undefined);
     const nonce = randomUUID();
-    return new Promise<CheckEvidence | undefined>(resolve => {
+    const evidence = new Promise<CheckEvidence | undefined>(resolve => {
       const finish = (fresh: CheckEvidence | undefined) => {
         clearTimeout(timer);
         attachment.checks.delete(nonce);
@@ -162,6 +166,7 @@ export class SupervisorRecipientRuntime {
       attachment.checks.set(nonce, finish);
       attachment.wake(event(nonce));
     });
+    return this.sharedWriters ? evidence.then(fresh => fresh !== undefined && this.scopeWriter(scope) === attachment.writerId ? fresh : undefined) : evidence;
   }
 
   close(socket: object) {

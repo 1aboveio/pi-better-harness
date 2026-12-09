@@ -300,9 +300,23 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       const connected = local = host.connect(event => {
         const wake = event as SupervisorWake;
         if (!client || ctx !== active || connection?.client !== client) return;
+        if (wake.type === "runtime_supervisor_event_ready") { eventWake = true; schedule(); return; }
+        if (wake.type === SUPERVISOR_RECIPIENT_EVENT) {
+          if (wakes.size < 64) wakes.add(wake.reviewId);
+          else full = true;
+          schedule();
+          return;
+        }
+        if (wake.type === "runtime_supervisor_scope_verify") {
+          const owner = supervisorSubjectOwner(getAgentDir(), active.cwd, active.sessionManager.getSessionId());
+          const fresh = !!owner && matchesSupervisorScope(owner, active.sessionManager.getBranch(),
+            { branchId: wake.branch, outcomeId: wake.outcome }, supervisorAssignment(owner));
+          void connected.request(SUPERVISOR_RECIPIENT_COMMAND, { action: "verify-scope", nonce: wake.nonce, fresh }).catch(() => {});
+          return;
+        }
         if (wake.type === "runtime_supervisor_event_verify" && events) {
           let fresh = false;
-          try { fresh = events.verify(active, wake.eventId); } catch { /* The scope is unavailable. */ }
+          try { fresh = events.verify(active, wake.eventId, wake.branch); } catch { /* The scope is unavailable. */ }
           void connected.request(SUPERVISOR_RECIPIENT_COMMAND, { action: "verify-event", nonce: wake.nonce, fresh }).catch(() => {});
         }
         if (wake.type === "runtime_supervisor_subject_observe" && events) {
@@ -328,6 +342,8 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       };
       connection = { client, agentDir: host.root, writerId: data.writerId };
       attachWake(connection, grant.authority, data.recipientRevision);
+      for (const finish of waiting) finish(connection);
+      eventWake = !!host.supervisorAvailable && !!events?.requested;
       full = true;
       schedule();
     } catch {
