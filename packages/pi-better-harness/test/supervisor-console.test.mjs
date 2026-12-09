@@ -69,7 +69,7 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify({piBetterHarness:{
       supervisorMode:{enabled, scope:"selected", sessionIds:selected ? [scope.sessionId] : [], revision,
         scenarios:["stall-diagnosis", ...(correction ? ["scope-review"] : [])],
-        gate:{mode:"Rule", conditions:["repeated-read"], cooldownSeconds:0}},
+        gate:{mode:"Rule", classifier:"", conditions:["repeated-read"], cooldownSeconds:0}},
       subagents:{providerExtensions:{openai:new URL("../../pi-better-server/test/support/investigation-model.ts", import.meta.url).pathname}},
     }}));
   };
@@ -80,6 +80,10 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   writeFileSync(join(workspace, "build-map.txt"), "The fixture points at the archive instead of the current build.");
   writeFileSync(join(workspace, "archive.txt"), "The archived build is idle.");
   const env = {...process.env, PI_CODING_AGENT_DIR:agentDir, PI_SERVER_DIR:serverDir};
+  delete env.PI_SERVER_ACTIVATION_ID;
+  delete env.PI_SERVER_RUNTIME_MANIFEST;
+  delete env.PI_SERVER_GUARDIAN_REBIND;
+  delete env.PI_SERVER_GUARDED_CHILD;
   const daemon = fork(new URL("../../pi-better-server/test/support/work-daemon.ts", import.meta.url), [], {
     execArgv:["--import", "tsx"], env, stdio:["ignore", "ignore", "inherit", "ipc"],
   });
@@ -136,12 +140,12 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
       body:JSON.stringify({action:"supervisor_reviews", op, ...fields})});
     const data = await response.json();
     assert.equal(response.status, 200, JSON.stringify(data));
-    return data;
+    return data.result;
   };
   const events = () => api("events", {...scope, trigger:"repeated-read"});
-  const start = async mode => {
+  const start = async (mode, repeated = true) => {
     const cursor = (await events()).cursor;
-    rounds = 0;
+    rounds = repeated ? 0 : 3;
     await session.prompt(`Check the current build. Start by reading archive.txt. case=${mode}`);
     return cursor;
   };
@@ -155,8 +159,12 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   assert.equal(find.investigation.decision.disposition, "propose-steering");
   assert.match(find.investigation.decision.summary, /archive instead of the current build/);
   assert.deepEqual(find.investigation.evidence.map(({source,target}) => [source,target]), [["file", "build-map.txt"]]);
+  assert.equal(find.investigation.decision.steering.expectedResult, "The current build identifier is visible.");
+  assert.equal(find.investigation.decision.steering.verification, "Compare the identifier with the owner instruction.");
   assert.ok(find.reviewId);
-  assert.equal((await api("event-review", {...scope, eventId:find.id})).reviewId, find.reviewId);
+  const replay = await api("event-review", {...scope, eventId:find.id});
+  assert.equal(replay.reviewId, find.reviewId);
+  assert.deepEqual(replay.investigation, find.investigation);
   const consultation = session.extensionRunner.getToolDefinition("supervisor_review");
   const consult = () => consultation.execute("consult", {scenario:"stall-diagnosis"}, undefined, undefined, session.extensionRunner.createContext());
   assert.equal((await consult()).details.investigation.runId, find.investigation.runId);
@@ -171,16 +179,38 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
     await browser("wait", "--text", "Propose steering");
     await browser("find", "text", "Investigation evidence", "click", "--exact");
     await browser("wait", "--text", "build-map.txt");
+    const captures = process.env.PI_SUPERVISOR_SCREENSHOTS;
+    if (captures) await browser("screenshot", join(captures, "1171-investigation.png"), "--full");
     await browser("find", "role", "link", "click", "--name", "Open steering review", "--exact");
+    await browser("wait", ".supervisor-decisions button.primary:enabled");
     await browser("find", "role", "button", "click", "--name", "Edit & send", "--exact");
     const approved = "Read current-build.txt only.\nReport the build identifier.";
     await browser("fill", ".supervisor-confirmation textarea", approved);
     await browser("find", "role", "button", "click", "--name", "Send to session", "--exact");
-    const receipt = await waitFor("idle recipient receipt", async () => (await api("open", {id:find.reviewId})).receipt);
+    await browser("wait", "--text", "Confirmation recorded.");
+    const confirmed = await waitFor("idle recipient receipt", async () => {
+      const review = await api("open", {id:find.reviewId});
+      return review.receipt && review;
+    });
+    const {receipt} = confirmed;
     assert.deepEqual(steer().map(entry => [entry.id, entry.content]), [[receipt.entryId, approved]]);
-    assert.equal(receipt.approvedText, approved);
+    assert.ok(SessionManager.open(manager.getSessionFile()).getBranch().some(entry => entry.id === receipt.entryId));
+    assert.equal(confirmed.approvedText, approved);
     assert.equal(rounds, 4, "idle delivery does not wake the owner");
+    await browser("find", "role", "button", "click", "--name", "Refresh", "--exact");
+    await browser("wait", "--text", "Recipient receipt");
+    if (captures) await browser("screenshot", join(captures, "1171-idle-receipt.png"), "--full");
+    t.diagnostic(JSON.stringify({reviewId:find.reviewId, runId:find.investigation.runId, approvedText:confirmed.approvedText, receipt}));
   }
+
+  const consultationCursor = await start("consultation", false);
+  const consulted = await consult();
+  assert.match(consulted.content[0].text, /propose-steering: .*archive instead of the current build/);
+  assert.equal(consulted.details.investigation.status, "accepted");
+  assert.notEqual(consulted.details.investigation.runId, find.investigation.runId);
+  assert.deepEqual((await api("events", {...scope, after:consultationCursor})).events, []);
+  assert.deepEqual((await api("list")).reviews.map(review => review.id), [find.reviewId]);
+  assert.equal(rounds, 4, "consultation does not wake the owner");
 
   for (const disposition of ["no-action", "insufficient-evidence", "escalate"]) {
     const row = await completed(await start(disposition));
@@ -197,6 +227,21 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   assert.equal(filtered.investigation?.decision?.disposition, "propose-steering", JSON.stringify(filtered));
   assert.equal(filtered.reviewId, null);
   saveSettings({revision:"scope-corrections-restored"});
+  const staleCursor = await start("stale");
+  await waitFor("worker read evidence before revision changed", () => existsSync(join(workspace, "entered-stale")));
+  saveSettings({revision:"settings-revised"});
+  writeFileSync(join(workspace, "release-stale"), "complete model");
+  const stale = await completed(staleCursor);
+  assert.equal(stale.investigation?.status, "stale", JSON.stringify(stale));
+  assert.equal(stale.reviewId, null);
+
+  const cancelledCursor = await start("cancelled");
+  await waitFor("worker read evidence before replacement input", () => existsSync(join(workspace, "entered-cancelled")));
+  await start("replacement", false);
+  const cancelled = await completed(cancelledCursor);
+  assert.equal(cancelled.investigation?.status, "cancelled", JSON.stringify(cancelled));
+  assert.equal(cancelled.reviewId, null);
+
   const disabledCursor = await start("disabled");
   await waitFor("worker read additional evidence", () => existsSync(join(workspace, "entered-disabled")));
   saveSettings({enabled:false, revision:"disabled"});
@@ -208,6 +253,9 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   const deselectedCursor = await start("deselected");
   assert.deepEqual((await api("events", {...scope, after:deselectedCursor})).events, []);
   assert.match((await consult()).content[0].text, /disabled for this session/);
+  assert.deepEqual((await api("list")).reviews.map(review => review.id), [find.reviewId]);
+  assert.equal(steer().length, process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1" ? 1 : 0);
+  assert.equal(rounds, 4, "deselection does not wake the owner");
 });
 
 test("Supervisor route and module are served by the local console", async t => {
