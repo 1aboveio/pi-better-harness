@@ -22,6 +22,8 @@ export default function fixture(pi: ExtensionAPI) {
       const summary = "The fixture points at the archive instead of the current build.";
       const steering = { text: "Read current-build.txt to verify the current build.", intervention: "scope-review",
         expectedResult: "The current build identifier is visible.", verification: "Compare the identifier with the owner instruction." };
+      if (mode === "verification-limit") steering.verification = "v".repeat(2048);
+      if (mode === "verification-over-limit") steering.verification = "v".repeat(2049);
       const disposition = ["no-action", "insufficient-evidence", "escalate"].includes(mode) ? mode : "propose-steering";
       const decision = { disposition, summary, evidence: mode === "invalid" ? ["foreign-reference"] : evidence,
         ...(disposition === "propose-steering" && { steering }),
