@@ -418,7 +418,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             runtimeInFlight++;
             try {
               const request = acceptSupervisorConsoleGrant(resultRoot, instanceId, command.authority, command.payload);
-              if (["events", "event-detail", "event-review", "event-missed"].includes(String(request.op))) return reply({ data: events.console(request) });
+              if (["events", "event-detail", "event-review", "event-missed"].includes(String(request.op))) return reply({ data: await events.console(request) });
               if (["recovery-list", "recovery-remind", "progress-open", "progress-record"].includes(String(request.op))) {
                 if (typeof request.workspace !== "string" || !request.workspace || request.workspace.length > 4096 ||
                     typeof request.sessionId !== "string" || !request.sessionId || request.sessionId.length > 256) throw new Error("Select an owner in Events.");

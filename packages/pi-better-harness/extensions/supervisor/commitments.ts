@@ -3,7 +3,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { enabledScenarios } from "../settings/supervisor.ts";
-import { OUTCOME_ENTRY } from "../task-context/outcome-state.ts";
+import { scopeEvidence } from "./evidence.ts";
 
 export const REVIEW_COOLDOWN_MS = 45_000;
 const ENTRY = "pi-better-harness:supervisor-commitment";
@@ -12,21 +12,13 @@ type Commitment = { id: string; outcome: string; action: string; verification: s
   evidence?: string; observed?: string; reminder?: number; recheckAt?: number };
 type Branch = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
 export type FailureReview = { commitment: string; retry: boolean; stillFailed: (branch: Branch) => boolean };
-function outcomeId(branch: Branch) {
-  for (let i = branch.length - 1; i >= 0; i--) {
-    const e = branch[i]!;
-    if (e.type === "custom" && e.customType === OUTCOME_ENTRY)
-      return (e.data as { outcome?: { status?: string } })?.outcome?.status === "active" ? e.id : undefined;
-  }
-}
-function records(branch: Branch) {
-  const outcome = outcomeId(branch);
+function records(ctx: ExtensionContext, branch: Branch, scope = scopeEvidence(ctx, branch)) {
   const items = new Map<string, Commitment>();
-  if (!outcome) return items;
+  if (!scope) return items;
   for (const e of branch) {
     if (e.type !== "custom" || e.customType !== ENTRY) continue;
     const item = e.data as Commitment;
-    if (item?.outcome === outcome && typeof item.id === "string") items.set(item.id, item);
+    if (item && (item.outcome === scope.revision || item.outcome === scope.outcomeId) && typeof item.id === "string") items.set(item.id, item);
   }
   return items;
 }
@@ -53,7 +45,7 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
       commitment: c.id, retry,
       stillFailed(branch) {
         if (generation !== owner) return false;
-        const item = records(branch).get(c.id);
+        const item = records(ctx, branch).get(c.id);
         return item?.status === "failed" && item.evidence === c.evidence;
       },
     });
@@ -61,7 +53,7 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
   function schedule(ctx: ExtensionContext) {
     clear();
     if (!enabled(ctx)) return;
-    const items = records(ctx.sessionManager.getBranch());
+    const items = records(ctx, ctx.sessionManager.getBranch());
     let deadline = Infinity;
     for (const c of items.values()) {
       if (c.status !== "verified") deadline = Math.min(deadline, c.reminder ?? Infinity);
@@ -71,7 +63,7 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
     timer = setTimeout(() => {
       if (!enabled(ctx)) return;
       const now = Date.now();
-      for (const c of records(ctx.sessionManager.getBranch()).values()) {
+      for (const c of records(ctx, ctx.sessionManager.getBranch()).values()) {
         const remind = c.status !== "verified" && c.reminder !== undefined && c.reminder <= now;
         const check = c.status === "failed" && c.recheckAt !== undefined && c.recheckAt <= now;
         if (!remind && !check) continue;
@@ -103,21 +95,21 @@ export function registerCommitments(pi: ExtensionAPI, onFailure: (
       const reply = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
       if (!enabled(ctx)) return reply("Commitment follow-up is disabled for this session.");
       const branch = ctx.sessionManager.getBranch();
-      const outcome = outcomeId(branch);
-      if (!outcome) return reply("No active Goal.");
-      const items = records(branch);
+      const scope = scopeEvidence(ctx, branch);
+      if (!scope) return reply("No authorized task instruction.");
+      const items = records(ctx, branch, scope);
       if (p.action === "status" && !p.id) return reply([...items.values()].map(describe).join("\n\n") || "No recorded commitments.");
       if (p.action === "accept") {
         const action = p.recovery?.trim(), verification = p.verification?.trim();
         if (!action || !verification) throw new Error("Supply the recovery action and its verification condition.");
         const existing = [...items.values()].find(c => c.action === action && c.verification === verification && c.status !== "verified");
         if (existing) return reply(describe(existing));
-        const c: Commitment = { id: randomUUID(), outcome, status: "accepted", action, verification };
+        const c: Commitment = { id: randomUUID(), outcome: scope.revision, status: "accepted", action, verification };
         pi.appendEntry(ENTRY, c);
         return reply(describe(c));
       }
       const c = items.get(p.id ?? "");
-      if (!c) throw new Error("Unknown commitment in this Goal.");
+      if (!c) throw new Error("Unknown commitment in this task.");
       if (p.action === "status") return reply(describe(c));
 
       // Updating a deadline does not invalidate tool evidence observed since the last action.

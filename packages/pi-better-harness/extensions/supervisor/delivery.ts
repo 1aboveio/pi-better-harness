@@ -1,12 +1,14 @@
-import { readFileSync, realpathSync } from "node:fs";
-import { parseSessionEntries, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { OUTCOME_ENTRY, type Outcome } from "../task-context/outcome-state.ts";
+import { readFileSync } from "node:fs";
+import { getAgentDir, parseSessionEntries, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { matchesSupervisorScope, supervisorSubjectOwner, type SupervisorSubjectOwner } from "pi-better-server/src/runtime/supervisor-scope.ts";
+import { supervisorAssignment } from "pi-better-subagents/supervisor-client.mjs";
 
 export const SUPERVISOR_DELIVERY = "pi-better-harness:supervisor-delivery";
 
 export interface ApprovedSupervisorDelivery {
   readonly deliveryId: string;
   readonly owner: Readonly<{ workspace: string; sessionId: string; branchId: string }>;
+  /** Versioned subject revision, or the exact Outcome entry ID for existing approvals. */
   readonly outcomeId: string;
   readonly approvedText: string;
   readonly eventId?: string;
@@ -21,6 +23,7 @@ export type SupervisorDeliveryResult =
 
 type RecipientContext = Pick<ExtensionContext, "cwd" | "sessionManager" | "isIdle">;
 type DeliveryRecipient = {
+  agentDir?: string;
   currentContext(): RecipientContext | undefined;
   /** The existing delivery and Goal rules permit an idle, no-turn append at this boundary. */
   allowsNoTurnAppend(ctx: RecipientContext): boolean;
@@ -37,26 +40,18 @@ type DeliveryRecipient = {
   releaseUnsentClaim?(delivery: ApprovedSupervisorDelivery): Promise<void>;
 };
 
-function inScope(leaf: string | null, entries: Map<string, SessionEntry>, delivery: ApprovedSupervisorDelivery) {
-  let branchMatches = false;
-  let outcomeMatches = false;
+function inScope(leaf: string | null, entries: Map<string, SessionEntry>, delivery: ApprovedSupervisorDelivery, owner: SupervisorSubjectOwner) {
+  const branch: SessionEntry[] = [];
   for (let remaining = entries.size; leaf !== null && remaining > 0; remaining--) {
     const entry = entries.get(leaf);
     if (!entry) return false;
-    branchMatches ||= entry.id === delivery.owner.branchId;
-    if (!outcomeMatches && entry.type === "custom" && entry.customType === OUTCOME_ENTRY) {
-      const data = entry.data as { version?: number; outcome?: Outcome } | undefined;
-      if (entry.id !== delivery.outcomeId || data?.version !== 1 || data.outcome?.status !== "active"
-        || typeof data.outcome.objective !== "string" || !data.outcome.objective.trim()) return false;
-      outcomeMatches = true;
-    }
-    if (branchMatches && outcomeMatches) return true;
+    branch.push(entry);
     leaf = entry.parentId;
   }
-  return false;
+  return leaf === null && matchesSupervisorScope(owner, branch.reverse(), { branchId: delivery.owner.branchId, outcomeId: delivery.outcomeId }, supervisorAssignment(owner));
 }
 
-function inspectTranscript(ctx: RecipientContext, delivery: ApprovedSupervisorDelivery) {
+function inspectTranscript(ctx: RecipientContext, delivery: ApprovedSupervisorDelivery, owner: SupervisorSubjectOwner) {
   const file = ctx.sessionManager.getSessionFile();
   if (!file) return;
   let transcript: string;
@@ -81,7 +76,7 @@ function inspectTranscript(ctx: RecipientContext, delivery: ApprovedSupervisorDe
   if (!match) return { index };
   const deliveredAt = Date.parse(match.timestamp);
   const proof: SupervisorDeliveryResult = matches.length === 1 && match.content === delivery.approvedText && Number.isFinite(deliveredAt)
-    && match.display === true && inScope(match.parentId, index, delivery)
+    && match.display === true && inScope(match.parentId, index, delivery, owner)
     ? { status: "receipt", deliveryId: delivery.deliveryId, entryId: match.id, deliveredAt }
     : { status: "indeterminate", reason: "conflicting-entry" };
   return { index, proof };
@@ -97,19 +92,20 @@ export async function reconcileSupervisorDelivery(
   delivery: ApprovedSupervisorDelivery,
   state: SupervisorDeliveryState,
 ): Promise<SupervisorDeliveryResult> {
-  const observe = (maySend: boolean): SupervisorDeliveryResult | { status: "ready"; ctx: RecipientContext; steer: boolean } => {
+  const observe = (maySend: boolean): SupervisorDeliveryResult | { status: "ready"; ctx: RecipientContext; owner: SupervisorSubjectOwner; steer: boolean } => {
     const ctx = recipient.currentContext();
-    if (!ctx || workspace(ctx.cwd) !== delivery.owner.workspace || ctx.sessionManager.getSessionId() !== delivery.owner.sessionId)
+    const owner = ctx && supervisorSubjectOwner(recipient.agentDir ?? getAgentDir(), ctx.cwd, ctx.sessionManager.getSessionId());
+    if (!ctx || !owner || owner.workspace !== delivery.owner.workspace || owner.sessionId !== delivery.owner.sessionId)
       return { status: "pending", reason: "recipient-unavailable" };
-    const transcript = inspectTranscript(ctx, delivery);
+    const transcript = inspectTranscript(ctx, delivery, owner);
     if (transcript?.proof) return transcript.proof;
     if (!transcript) return { status: "pending", reason: "transcript-unavailable" };
-    if (!inScope(ctx.sessionManager.getLeafId(), transcript.index, delivery))
+    if (!inScope(ctx.sessionManager.getLeafId(), transcript.index, delivery, owner))
       return { status: "pending", reason: "scope-changed" };
     const steer = !ctx.isIdle();
     if (!maySend || !(steer ? recipient.allowsSteer?.(ctx) : recipient.allowsNoTurnAppend(ctx)))
       return { status: "pending", reason: "boundary-unavailable" };
-    return { status: "ready", ctx, steer };
+    return { status: "ready", ctx, owner, steer };
   };
 
   const initial = observe(state === "pending");
@@ -161,10 +157,6 @@ export async function reconcileSupervisorDelivery(
   }
   if (current.steer && error === undefined) return { status: "in-flight" };
   // A successful call can still lack a persisted entry. Evidence comes from the actual custom message.
-  const proof = inspectTranscript(current.ctx, delivery)?.proof;
+  const proof = inspectTranscript(current.ctx, delivery, current.owner)?.proof;
   return proof ?? { status: "indeterminate", reason: "no-receipt", ...(error === undefined ? {} : { error }) };
-}
-
-function workspace(cwd: string) {
-  try { return realpathSync(cwd); } catch { return undefined; }
 }

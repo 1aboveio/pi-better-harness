@@ -3,8 +3,10 @@ import { appendFileSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { readOwnerBranch } from "../src/runtime/supervisor-delivery-verifier.ts";
 import { createSupervisorRecovery } from "../src/runtime/supervisor-recovery.ts";
+import { supervisorSubject } from "../src/runtime/supervisor-scope.ts";
 
 test("a one-time reminder survives reopen and reads only the changed owner's transcript", async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-recovery-")));
@@ -52,11 +54,11 @@ test("a one-time reminder survives reopen and reads only the changed owner's tra
   }
 });
 
-test("a retired reminder cannot come due after verification or an Outcome change", async t => {
+test("a retired reminder cannot come due after verification or a scope change", async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-retired-reminder-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["commitment-followup"] } } }));
-  for (const retirement of ["verified", "inactive Outcome"]) {
+  for (const retirement of ["verified", "inactive Outcome", "replacement instruction"]) {
     await t.test(retirement, async () => {
       let now = 1_000;
       const owner = { workspace: root, sessionId: retirement };
@@ -64,11 +66,19 @@ test("a retired reminder cannot come due after verification or an Outcome change
       const customEntry = (id: string, parentId: string | null, customType: string, data: unknown) => ({
         type: "custom", id, parentId, timestamp: new Date(now).toISOString(), customType: `pi-better-harness:${customType}`, data,
       });
-      const item = { id: "recovery", outcome: "outcome", action: "Restore service", verification: "Check status", status: "attempted" };
+      const instruction = (id: string, parentId: string | null, content: string) => ({
+        type: "message" as const, id, parentId, timestamp: new Date(now).toISOString(),
+        message: { role: "user" as const, content, timestamp: now },
+      });
+      const instructionOnly = retirement === "replacement instruction";
+      const anchor = instructionOnly ? instruction("instruction", null, "Restore the service") :
+        customEntry("outcome", null, "outcome", { outcome: { status: "active" } });
+      const scope = instructionOnly ? supervisorSubject({ ...owner, agentDir: root }, [anchor as SessionEntry])!.revision : anchor.id;
+      const item = { id: "recovery", outcome: scope, action: "Restore service", verification: "Check status", status: "attempted" };
       writeFileSync(path, [
         { type: "session", version: 3, id: owner.sessionId, timestamp: new Date(now).toISOString(), cwd: root },
-        customEntry("outcome", null, "outcome", { outcome: { status: "active" } }),
-        customEntry("attempt", "outcome", "supervisor-commitment", item),
+        anchor,
+        customEntry("attempt", anchor.id, "supervisor-commitment", item),
       ].map(entry => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
       const service = createSupervisorRecovery(root, { allowed: () => true,
         branch: (owner, path) => readOwnerBranch(path, owner), current: async () => true, now: () => now });
@@ -77,7 +87,8 @@ test("a retired reminder cannot come due after verification or an Outcome change
       now = due - 1;
       const update = retirement === "verified"
         ? customEntry("verified", "attempt", "supervisor-commitment", { ...item, status: "verified", evidence: "check" })
-        : customEntry("new-outcome", "attempt", "outcome", { outcome: { status: "active" } });
+        : instructionOnly ? instruction("replacement", "attempt", "Inspect a different service")
+          : customEntry("new-outcome", "attempt", "outcome", { outcome: { status: "active" } });
       appendFileSync(path, JSON.stringify(update) + "\n");
 
       const reminder = async () => (await service.list(owner)).commitments[0]?.reminder;

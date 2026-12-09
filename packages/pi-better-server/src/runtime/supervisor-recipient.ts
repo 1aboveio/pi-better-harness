@@ -7,6 +7,7 @@ import type { CatalogAdmission } from "./catalog-admission.ts";
 import { isSqliteLockContention } from "./log-checkpoints.ts";
 import { reviewRevision } from "./supervisor-admission.ts";
 import { isEventScenario } from "./supervisor-scenarios.ts";
+import { isSupervisorScopeRevision, unknownSupervisorObservation, type SupervisorSubjectObservation } from "./supervisor-scope.ts";
 
 export const SUPERVISOR_RECIPIENT_COMMAND = "runtime_supervisor_recipient";
 export const SUPERVISOR_RECIPIENT_PAGE_SIZE = 16;
@@ -17,10 +18,12 @@ type RecipientScope = { workspace: string; sessionId: string };
 export type SupervisorWake = { type: typeof SUPERVISOR_RECIPIENT_EVENT; reviewId: string } |
   { type: "runtime_supervisor_event_ready" } |
   { type: "runtime_supervisor_event_verify"; eventId: string; nonce: string; branch?: string } |
+  { type: "runtime_supervisor_subject_observe"; nonce: string } |
   { type: "runtime_supervisor_scope_verify"; branch: string; outcome: string; nonce: string };
+type CheckEvidence = boolean | SupervisorSubjectObservation;
 type Attachment = { authority: unknown; scope: RecipientScope; wake: (event: SupervisorWake) => void; writerId: string; events: boolean;
   queued?: string;
-  checks: Map<string, (fresh: boolean | undefined) => void> };
+  checks: Map<string, (evidence: CheckEvidence | undefined) => void> };
 type Journal = Pick<SupervisorReviews, "recipientDeliveries" | "claimDelivery" | "armSteeringClaim" | "hasArmedDeliveryClaim" | "recoverSteeringReservation" |
   "releaseUnsentDeliveryClaim" | "recordDeliveryReceipt" | "invalidate">;
 
@@ -108,11 +111,16 @@ export class SupervisorRecipientRuntime {
 
   verifyEvent(scope: RecipientScope, eventId: string, branch?: string) {
     if (!this.observing(scope)) return;
-    return this.check(scope, nonce => ({ type: "runtime_supervisor_event_verify", eventId, nonce, branch }));
+    return this.check(scope, nonce => ({ type: "runtime_supervisor_event_verify", eventId, nonce, branch }))?.then(booleanEvidence);
   }
 
   verifyScope(scope: RecipientScope, branch: string, outcome: string) {
-    return this.check(scope, nonce => ({ type: "runtime_supervisor_scope_verify", branch, outcome, nonce }));
+    return this.check(scope, nonce => ({ type: "runtime_supervisor_scope_verify", branch, outcome, nonce }))?.then(booleanEvidence);
+  }
+
+  async observeSubject(scope: RecipientScope) {
+    const evidence = this.observing(scope) && await this.check(scope, nonce => ({ type: "runtime_supervisor_subject_observe", nonce }));
+    return evidence && typeof evidence === "object" ? evidence : unknownSupervisorObservation();
   }
 
   private check(scope: RecipientScope, event: (nonce: string) => SupervisorWake) {
@@ -121,8 +129,8 @@ export class SupervisorRecipientRuntime {
     if (!attachment) return;
     if (attachment.checks.size >= 16) return Promise.resolve(undefined);
     const nonce = randomUUID();
-    return new Promise<boolean | undefined>(resolve => {
-      const finish = (fresh: boolean | undefined) => {
+    return new Promise<CheckEvidence | undefined>(resolve => {
+      const finish = (fresh: CheckEvidence | undefined) => {
         clearTimeout(timer);
         attachment.checks.delete(nonce);
         resolve(this.recipients.get(key) === attachment ? fresh : undefined);
@@ -162,12 +170,21 @@ export class SupervisorRecipientRuntime {
       this.attached?.(scope, grant.supervisorSessionFile);
       return { status: "attached", writerId: attachment.writerId, steeringReservations: true };
     }
-    if (action === "verify-event" || action === "verify-scope") {
+    if (action === "verify-event" || action === "verify-scope" || action === "observe-subject") {
       const attachment = this.sockets.get(socket);
       if (!attachment || this.recipients.get(recipientKey(attachment.scope)) !== attachment) throw new Error("Supervisor verification requires the current Pi owner.");
       this.admission.verify(attachment.authority, socket);
-      if (typeof command.nonce !== "string" || typeof command.fresh !== "boolean") throw new Error("Invalid Supervisor verification response.");
-      this.sockets.get(socket)?.checks.get(command.nonce)?.(command.fresh);
+      if (typeof command.nonce !== "string") throw new Error("Invalid Supervisor verification response.");
+      if (action === "observe-subject") {
+        const snapshot = command.snapshot as SupervisorSubjectObservation | undefined;
+        if (snapshot?.coverage === "observed" && (!isSupervisorScopeRevision(snapshot.subject?.revision) ||
+          snapshot.subject?.workspace !== attachment.scope.workspace || snapshot.subject?.sessionId !== attachment.scope.sessionId))
+          throw new Error("Invalid Supervisor subject observation.");
+        attachment.checks.get(command.nonce)?.(snapshot?.coverage === "observed" ? snapshot : undefined);
+      } else {
+        if (typeof command.fresh !== "boolean") throw new Error("Invalid Supervisor verification response.");
+        attachment.checks.get(command.nonce)?.(command.fresh);
+      }
       return { status: "verified" };
     }
     const attachment = this.sockets.get(socket);
@@ -235,4 +252,8 @@ export class SupervisorRecipientRuntime {
       return claim.started ? { status: "claimed", claimId: claim.claimId } : { status: "unavailable" };
     }) ?? { status: "unavailable" };
   }
+}
+
+function booleanEvidence(value: CheckEvidence | undefined) {
+  return typeof value === "boolean" ? value : undefined;
 }

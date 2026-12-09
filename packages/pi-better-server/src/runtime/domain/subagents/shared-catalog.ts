@@ -66,9 +66,9 @@ export async function openSharedCatalog(cwd: string, userRoot = defaultUserRoot(
             await register();
             return client.request("runtime_supervisor_review", { action: "read-health", verifiedIncident });
         },
-        async review(scenario: string, action: "begin" | "finish" | "release", token?: string): Promise<{ status: string; token?: string }> {
+        async review(scenario: string, action: "begin" | "finish" | "release", token?: string, scopeRevision?: string): Promise<{ status: string; token?: string }> {
             await register();
-            return client.request("runtime_supervisor_review", { scenario, action, token });
+            return client.request("runtime_supervisor_review", { scenario, action, token, scopeRevision });
         },
         async edit(edit: Record<string, unknown>) { await register(); return client.request("runtime_edit_catalog", edit); },
         async scopedAgents(scope: "user" | "project") { await register(); return client.request("runtime_get_catalog_scope", { scope }); },

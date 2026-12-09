@@ -103,7 +103,9 @@ export function supervisorReviewControl(reviews: Reviews, sources: ReviewSources
       // An identical confirmation retry is resolved by the atomic journal. Other decisions
       // require the trusted producer's current scope and candidate observation.
       const current = row.decision === "confirmed" ? row : await sources.current(row);
-      if (!current) throw new Error("Supervisor cannot verify the current Outcome and candidate. Try again when evidence is available.");
+      if (!current) throw new Error(row.outcomeRevision.startsWith("subject-v1:")
+        ? "Supervisor cannot verify the current task scope and candidate. Try again when evidence is available."
+        : "Supervisor cannot verify the current Outcome and candidate. Try again when evidence is available.");
       const updated = reviews.decide(ref, { action: "confirm", expectedReviewRevision, expectedEvidenceRevision, current, approvedText });
       if (updated.decision === "confirmed") confirmed?.(updated);
       return detail(updated, sources);
