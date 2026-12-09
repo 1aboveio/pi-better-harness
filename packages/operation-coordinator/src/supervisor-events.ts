@@ -11,6 +11,20 @@ export type SupervisorGate = {
     failure?: string;
     circuit?: { state: "closed" } | { state: "open"; until: number };
 };
+export type SupervisorInvestigation = {
+    version: 1;
+    runId: string;
+    attemptId: string;
+    status: "running" | "accepted" | "invalid" | "stale" | "cancelled" | "unavailable";
+    decision?: {
+        disposition: "no-action" | "insufficient-evidence" | "escalate" | "propose-steering";
+        summary: string;
+        evidence: string[];
+        steering?: { text: string; expectedResult: string; verification: string; intervention?: "stall-diagnosis" | "scope-review" };
+        followUp?: { earliestAt: number; reason: string; question: string; evidence: string[] };
+    };
+    evidence?: { id: string; source: string; target: string }[];
+};
 export type SupervisorObservation = {
     id: string;
     trigger: string;
@@ -25,6 +39,7 @@ export type SupervisorObservation = {
     gate: SupervisorGate;
     verificationPath?: string;
     progress?: { entryId: string; at: number };
+    investigation?: SupervisorInvestigation;
 };
 
 function event(row: Record<string, unknown>) {
@@ -103,20 +118,30 @@ export class SupervisorEvents {
         run(this.ctx, `UPDATE supervisor_events SET requested = 1 WHERE seq = ? AND requested = 0 AND review_id IS NULL`, row.sequence);
     }
 
+    startInvestigation(row: SupervisorEvent, investigation: SupervisorInvestigation) {
+        this.alive();
+        run(this.ctx, `UPDATE supervisor_events SET observation_json = json_set(observation_json, '$.investigation', json(?))
+            WHERE seq = ? AND diagnosis IS NULL AND json_extract(observation_json, '$.investigation') IS NULL`,
+            JSON.stringify(investigation), row.sequence);
+    }
+
     requested(scope: SupervisorEventScope, after = 0) {
         this.alive();
         return getRows(this.ctx, `SELECT * FROM supervisor_events WHERE workspace = ? AND session_id = ? AND requested = 1 AND seq > ?
             ORDER BY seq LIMIT 16`, scope.workspace, scope.sessionId, after).map(event);
     }
 
-    diagnose(row: SupervisorEvent, diagnosis: string, draft?: { originalText: string; verification: string }) {
+    diagnose(row: SupervisorEvent, diagnosis: string, draft?: { originalText: string; verification: string }, investigation?: SupervisorInvestigation) {
         this.alive();
         return this.ctx.transaction(() => {
             const current = this.get(row, row.id)!;
+            if (current.investigation && (!investigation || current.investigation.attemptId !== investigation.attemptId ||
+                current.investigation.status !== "running")) return current;
             if (current.reviewId || current.diagnosis !== null && !current.requested) return current;
             const review = draft && new SupervisorReviews(this.ctx, this.alive).recordReview({ ...this.source(row), ...draft }).record;
-            run(this.ctx, `UPDATE supervisor_events SET diagnosis = ?, requested = 0, review_id = ? WHERE seq = ?`,
-                diagnosis, review ? review.id : null, row.sequence);
+            run(this.ctx, `UPDATE supervisor_events SET diagnosis = ?, requested = 0, review_id = ?,
+                observation_json = CASE WHEN ? IS NULL THEN observation_json ELSE json_set(observation_json, '$.investigation', json(?)) END WHERE seq = ?`,
+                diagnosis, review ? review.id : null, investigation ? investigation.status : null, investigation ? JSON.stringify(investigation) : null, row.sequence);
             return this.get(row, row.id)!;
         });
     }

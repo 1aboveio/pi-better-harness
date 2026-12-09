@@ -73,7 +73,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       schedule();
     });
     if (!attached || attached !== connection) throw new Error("Supervisor owner disconnected");
-    const timer = setTimeout(() => attached.client.close(), 5000);
+    const timer = setTimeout(() => attached.client.close(), action === "event-investigate" ? 45_000 : 5000);
     try { return (await attached.client.call({ type: SUPERVISOR_RECIPIENT_COMMAND, action, ...fields })).data; }
     finally { clearTimeout(timer); }
   }
