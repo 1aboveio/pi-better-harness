@@ -1,5 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/supervisor-events.ts. Do not edit directly.
 // Generated from packages/operation-coordinator/src/supervisor-events.ts. Do not edit directly.
+import { setImmediate } from "node:timers/promises";
 import { columnJson, getRow, getRows, run } from "./sqlite.domain.mjs";
 import { SUPERVISOR_EVENT_BRANCH, SUPERVISOR_EVENT_SUBJECT, SUPERVISOR_PENDING_PUBLICATION } from "./supervisor-review-schema.domain.mjs";
 import { SupervisorReviews } from "./supervisor-reviews.domain.mjs";
@@ -131,6 +132,32 @@ export class SupervisorEvents {
         return getRows(this.ctx, `SELECT id, workspace, session_id, seq FROM supervisor_events WHERE ${SUPERVISOR_PENDING_PUBLICATION}
             AND seq > ? ORDER BY seq LIMIT 16`, after).map(row => ({ id: row.id, workspace: row.workspace,
             sessionId: row.session_id, sequence: row.seq }));
+    }
+    async recoverInvestigationReviews(onError) {
+        this.alive();
+        // Recover intents present at startup. Live publishers own intents accepted after this watermark.
+        const newest = getRow(this.ctx, `SELECT seq FROM supervisor_events WHERE ${SUPERVISOR_PENDING_PUBLICATION} ORDER BY seq DESC LIMIT 1`);
+        const through = newest?.seq ?? 0;
+        let after = 0;
+        while (after < through) {
+            const page = this.pendingInvestigationReviews(after);
+            if (!page.length)
+                return;
+            for (const pending of page) {
+                if (pending.sequence > through)
+                    return;
+                // A failed intent remains durable, and later intents still get a turn on this startup.
+                after = pending.sequence;
+                try {
+                    this.publishInvestigationReview(pending, pending.id);
+                }
+                catch (error) {
+                    onError(pending.id, error);
+                }
+            }
+            if (after < through)
+                await setImmediate();
+        }
     }
     requested(scope, after = 0) {
         this.alive();

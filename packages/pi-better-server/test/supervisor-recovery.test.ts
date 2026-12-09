@@ -61,6 +61,36 @@ test("recovery lists and schedules only the current Assignment attempt's commitm
   assert.deepEqual((await recovery.list(owner)).commitments[0]?.reminder, { due: 61_000, status: "scheduled" });
 });
 
+test("an event recovers the prior legacy remedy from its own Outcome and branch", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-legacy-recovery-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const owner = { workspace: root, sessionId: "owner" };
+  const path = join(root, "owner.jsonl");
+  const timestamp = new Date(1_000).toISOString();
+  const outcome = (id: string, parentId: string | null): SessionEntry => ({ type: "custom", id, parentId, timestamp,
+    customType: "pi-better-harness:outcome", data: { version: 1, outcome: { status: "active", objective: id } } });
+  const remedy = (id: string, parentId: string, binding: string): SessionEntry => ({ type: "custom", id, parentId, timestamp,
+    customType: "pi-better-harness:supervisor-commitment",
+    data: { id, outcome: binding, action: "Check staging", verification: "Read checklist", status: "attempted" } });
+  const original = outcome("original", null);
+  const attempted = remedy("original-attempt", original.id, original.id);
+  const ownerScope = { ...owner, agentDir: root };
+  const revision = supervisorSubject(ownerScope, [original, attempted])!.revision;
+  const scoped = remedy("scoped-attempt", attempted.id, revision);
+  const later = remedy("later-legacy-attempt", scoped.id, original.id);
+  const replacement = outcome("replacement", later.id);
+  const unrelated = remedy("replacement-attempt", replacement.id, replacement.id);
+  const header = { type: "session", version: 3, id: owner.sessionId, timestamp, cwd: root };
+  writeFileSync(path, [header, original, attempted, scoped, later, replacement, unrelated].map(entry => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+  const recovery = createSupervisorRecovery(root, { allowed: () => true, branch: (owner, path) => readOwnerBranch(path, owner), current: () => undefined });
+  recovery.attach(owner, path);
+  const history = { branch: scoped.id, outcome: revision, outcomeRevision: revision };
+  const result = await recovery.list(owner, history);
+  assert.deepEqual(result.commitments.map(item => [item.id, item.status]), [[scoped.id, "attempted"], [attempted.id, "attempted"]]);
+  const otherRevision = supervisorSubject(ownerScope, [original, attempted, scoped, later, replacement])!.revision;
+  assert.deepEqual((await recovery.list(owner, { ...history, outcome: otherRevision, outcomeRevision: otherRevision })).commitments, []);
+});
+
 test("scheduling revalidates the selected commitment and scope after the recipient reply", async t => {
   for (const change of ["verified commitment", "replacement instruction", "replacement Outcome", "tool result"] as const) {
     await t.test(change, async t => {

@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import { columnJson, getRow, getRows, run, type StoreContext } from "./sqlite.ts";
 import { SUPERVISOR_EVENT_BRANCH, SUPERVISOR_EVENT_SUBJECT, SUPERVISOR_PENDING_PUBLICATION } from "./supervisor-review-schema.ts";
 import { SupervisorReviews, type SupervisorReviewOwner } from "./supervisor-reviews.ts";
@@ -184,6 +185,26 @@ export class SupervisorEvents {
         return getRows(this.ctx, `SELECT id, workspace, session_id, seq FROM supervisor_events WHERE ${SUPERVISOR_PENDING_PUBLICATION}
             AND seq > ? ORDER BY seq LIMIT 16`, after).map(row => ({ id: row.id as string, workspace: row.workspace as string,
             sessionId: row.session_id as string, sequence: row.seq as number }));
+    }
+
+    async recoverInvestigationReviews(onError: (id: string, error: unknown) => void) {
+        this.alive();
+        // Recover intents present at startup. Live publishers own intents accepted after this watermark.
+        const newest = getRow(this.ctx, `SELECT seq FROM supervisor_events WHERE ${SUPERVISOR_PENDING_PUBLICATION} ORDER BY seq DESC LIMIT 1`);
+        const through = (newest?.seq as number | undefined) ?? 0;
+        let after = 0;
+        while (after < through) {
+            const page = this.pendingInvestigationReviews(after);
+            if (!page.length) return;
+            for (const pending of page) {
+                if (pending.sequence > through) return;
+                // A failed intent remains durable, and later intents still get a turn on this startup.
+                after = pending.sequence;
+                try { this.publishInvestigationReview(pending, pending.id); }
+                catch (error) { onError(pending.id, error); }
+            }
+            if (after < through) await setImmediate();
+        }
     }
 
     requested(scope: SupervisorEventScope, after = 0) {

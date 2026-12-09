@@ -261,10 +261,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     setUpgradeFence(null);
     // A crash can land between accepting the decision and publishing its review.
     // Only the persisted intent can publish. Approval still requires live scope validation.
-    for (const pending of eventJournal.pendingInvestigationReviews()) {
-      try { eventJournal.publishInvestigationReview(pending, pending.id); }
-      catch (error) { log(`Supervisor review recovery failed for ${pending.id}: ${String(error)}`); }
-    }
+    await eventJournal.recoverInvestigationReviews((id: string, error: unknown) => log(`Supervisor review recovery failed for ${id}: ${String(error)}`));
     let upgradeCommitted = false;
     let restartOperationId: string | undefined;
     let upgradeBlockers: unknown[] = [];
