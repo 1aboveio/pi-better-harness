@@ -15,7 +15,7 @@ import { StoreError } from "./errors.ts";
 import { SubagentLaunchJournal } from "./subagent-launch.ts";
 import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.ts";
 import { SupervisorReviews } from "./supervisor-reviews.ts";
-import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.ts";
+import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, activeResultSupervisionPage, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.ts";
 import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation, sharedCancellationOwner } from "./task-cancellation.ts";
 import type { TaskCancellationIntent, TaskCancellationRequest } from "./task-cancellation.ts";
 import { repairFailedResume, type RepairResumeInput } from "./recovery.ts";
@@ -147,7 +147,8 @@ export interface Store {
     resultScopeManaged(scope: string): boolean;
     handoffResultScope(input: Parameters<typeof handoffResultScope>[1]): ReturnType<typeof handoffResultScope>;
     resultSupervision(operationId: string): ReturnType<typeof resultSupervision>;
-    resultSupervisions(activeOnly?: boolean): ReturnType<typeof resultSupervisions>;
+    resultSupervisions(activeOnly?: boolean, hostId?: string): ReturnType<typeof resultSupervisions>;
+    activeResultSupervisionPage(limit: number, after?: number): ReturnType<typeof activeResultSupervisionPage>;
     handoffResultSupervision(input: Parameters<typeof handoffResultSupervision>[1]): ReturnType<typeof handoffResultSupervision>;
     handoffResultSupervisions(input: Parameters<typeof handoffResultSupervisions>[1]): ReturnType<typeof handoffResultSupervisions>;
     recoverResultSupervision(input: Parameters<typeof recoverResultSupervision>[1]): void;
@@ -494,7 +495,8 @@ export function openStore(options: StoreOptions): Store {
         serverAssignmentCleanupRevision() { alive(); return serverAssignmentCleanupRevision(ctx); },
         serverAssignmentCleanup(limit, after) { alive(); return serverAssignmentCleanup(ctx, limit, after); },
         resultSupervisionChanges(after) { alive(); return resultSupervisionChanges(ctx, after); },
-        resultSupervisions(activeOnly) { alive(); return resultSupervisions(ctx, activeOnly); },
+        resultSupervisions(activeOnly, hostId) { alive(); return resultSupervisions(ctx, activeOnly, hostId); },
+        activeResultSupervisionPage(limit, after) { alive(); return activeResultSupervisionPage(ctx, limit, after); },
         handoffResultSupervision(input) { alive(); return handoffResultSupervision(ctx, input); },
         handoffResultSupervisions(input) { alive(); return handoffResultSupervisions(ctx, input); },
         recoverResultSupervision(input) { alive(); recoverResultSupervision(ctx, input); },
