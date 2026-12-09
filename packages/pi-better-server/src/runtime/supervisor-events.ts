@@ -2,10 +2,10 @@ import type { SupervisorEvent, SupervisorEvents, SupervisorEventFilters, Supervi
 import type { SupervisorReviewRecord } from "../../../operation-coordinator/src/supervisor-reviews.ts";
 import { readSupervisorSettings, reviewRevision } from "./supervisor-admission.ts";
 import type { SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
-import { eventScenario, handoffScenario, handoffTrigger } from "./supervisor-scenarios.ts";
+import { eventScenario, isEventScenario, isOwnerReviewScenario, handoffTrigger } from "./supervisor-scenarios.ts";
 import { unknownSupervisorObservation } from "./supervisor-scope.ts";
 
-const triggers = ["healthy-wait", "repeated-read", "commit-change", "tool-outcome", "no-progress", handoffTrigger];
+const triggers = ["healthy-wait", "repeated-read", "commit-change", "tool-outcome", "no-progress", handoffTrigger, "scope-review", "commitment-followup"];
 function text(value: unknown, name: string, max = 256) {
   if (typeof value !== "string" || !value.trim() || value.length > max) throw new Error(`Invalid ${name}.`);
   return value;
@@ -38,6 +38,7 @@ function observation(value: unknown): SupervisorObservation {
     outcome: text(row.outcome, "Outcome"), outcomeRevision: text(row.outcomeRevision, "Outcome revision"),
     evidenceRevision: text(row.evidenceRevision, "evidence revision"), settingsRevision: text(row.settingsRevision, "settings revision"),
     evidence: text(row.evidence, "evidence", 1024), timing: text(row.timing, "timing", 500), ...(verificationPath && { verificationPath }),
+    ...(isOwnerReviewScenario(trigger) && typeof row.analysisMs === "number" && Number.isSafeInteger(row.analysisMs) && row.analysisMs >= 0 && row.analysisMs <= 35_000 && { analysisMs: row.analysisMs }),
     gate: { source: text(gate.source, "gate source", 200), result: gate.result, reason: text(gate.reason, "gate rationale", 500),
       mode: gate.mode, failure: gate.failure === undefined ? undefined : text(gate.failure, "classifier failure", 200),
       circuit: circuit?.state === "open" ? { state: "open", until: circuit.until } : circuit && { state: "closed" } } };
@@ -61,7 +62,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
   function publicEvent(row: SupervisorEvent, detailed = false) {
     const linked = linkedReview(row, row.reviewId);
     const missed = detailed ? linkedReview(row, row.missedId) : undefined;
-    const { settingsRevision: _, ...visible } = withoutExcerpts(row);
+    const { settingsRevision: _, effectFeedback, ...visible } = withoutExcerpts(row);
     const delivery = linked?.delivery;
     return { ...visible, decisionId: `${row.id}:gate`, disposition: linked?.decision ?? null,
       reviewId: linked?.id ?? null, missedId: detailed ? missed?.id ?? null : row.missedId,
@@ -69,7 +70,10 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
         ...(detailed && { approvedText: delivery.approvedText, attempts: delivery.attempts, approvedAt: linked?.decidedAt }) } : null,
       ...(detailed && { feedback: linked && { timing: linked.timing, advice: linked.advice },
         remedy: linked && { originalText: linked.originalText, verification: linked.verification },
-        effect: delivery?.receipt && row.progress ? { id: `${row.id}:progress`, ...row.progress } : null }) };
+        effect: delivery?.receipt ? { ...(row.progress && { id: `${row.id}:progress`, ...row.progress }),
+          behavior: row.progress ? "observed" : effectFeedback?.behavior ?? "unknown",
+          verification: row.progress ? "verified" : "unverified", attribution: "unknown", evidence: row.progress,
+          operatorFeedback: effectFeedback ?? null } : null }) };
   }
   return {
     async current(record: SupervisorReviewRecord) {
@@ -80,12 +84,12 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       const enabled = () => setting(row.sessionId, row.trigger) === row.settingsRevision &&
         (!intervention || reviewRevision(root, intervention, row.sessionId) === row.settingsRevision);
       if (!enabled()) return stale;
-      const fresh = await (row.trigger === "follow-up" ? recipients.verifyScope(row, row.branch, row.outcomeRevision) : recipients.verifyEvent(row, row.id, row.branch));
+      const fresh = await (row.trigger === "follow-up" ? recipients.verifyScope(row, row.branch, row.outcomeRevision) : recipients.verifyEvent(row, row.id, row.branch, record.scenario));
       if (!allowed(row.sessionId)) return;
       if (!enabled() || fresh === false) return stale;
       if (fresh) return { outcomeRevision: row.outcome, evidenceRevision: row.evidenceRevision };
     },
-    owner(socket: object, command: Record<string, unknown>) {
+    async owner(socket: object, command: Record<string, unknown>) {
       const scope = recipients.eventScope(socket);
       if (command.action === "event-lookup") {
         const row = journal.get(scope, text(command.eventId, "event ID"));
@@ -126,12 +130,28 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       const revision = setting(scope.sessionId, row.trigger);
       if (!allowed(row.sessionId) || !revision || revision !== row.settingsRevision && (draft || !row.requested))
         return withoutExcerpts(journal.diagnose(row, "Evidence or settings changed"));
-      return withoutExcerpts(journal.diagnose(row, diagnosis, draft));
+      if (draft && isOwnerReviewScenario(row.trigger)) {
+        const { writerId } = recipients.eventBinding(socket);
+        const fresh = await recipients.verifyEvent(scope, row.id, row.branch, row.trigger);
+        if (fresh === undefined) throw new Error("Supervisor review owner evidence unavailable.");
+        if (!fresh || !allowed(row.sessionId) || setting(scope.sessionId, row.trigger) !== revision)
+          return withoutExcerpts(journal.diagnose(row, "Evidence or settings changed"));
+        const saved = recipients.withScopeWriter(scope, () => journal.diagnose(row, diagnosis, draft), writerId);
+        if (!saved) throw new Error("Supervisor recipient writer changed before review publication.");
+        return withoutExcerpts(saved);
+      }
+      return withoutExcerpts(journal.diagnose(row, diagnosis, draft, undefined, isOwnerReviewScenario(row.trigger) && command.repeated === true));
     },
     async console(command: Record<string, unknown>) {
       const filters: SupervisorEventFilters = {};
       if (command.workspace !== undefined) filters.workspace = text(command.workspace, "workspace", 4096);
       if (command.sessionId !== undefined) filters.sessionId = text(command.sessionId, "session ID");
+      if (command.op === "pilot-metrics") {
+        const from = cursor(command.from), through = cursor(command.through);
+        if (!filters.workspace || !filters.sessionId || from === undefined || through === undefined || from > through)
+          throw new Error("Select an owner and valid observation window.");
+        return journal.pilotMetrics({ workspace: filters.workspace, sessionId: filters.sessionId }, from, through);
+      }
       if (command.trigger !== undefined) filters.trigger = text(command.trigger, "trigger type");
       if (command.result !== undefined) filters.result = text(command.result, "gate result");
       let history;
@@ -148,7 +168,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
         if (history) throw new Error("Use Supervisor history for a subject selection.");
         const page = journal.page(filters, { before: cursor(command.cursor), after: cursor(command.after) });
         const settings = readSupervisorSettings(root);
-        const enabled = settings?.scenarios.some(scenario => filters.trigger ? scenario === eventScenario(filters.trigger) : scenario === "stall-diagnosis" || scenario === handoffScenario) && (settings.sessionIds === undefined ||
+        const enabled = settings?.scenarios.some(scenario => typeof scenario === "string" && (filters.trigger ? scenario === eventScenario(filters.trigger) : isEventScenario(scenario))) && (settings.sessionIds === undefined ||
           (filters.sessionId === undefined ? settings.sessionIds.size > 0 : settings.sessionIds.has(filters.sessionId)));
         const covered = filters.workspace && filters.sessionId ? recipients.observing({ workspace: filters.workspace, sessionId: filters.sessionId }) : null;
         const subjectObservation = command.includeSubject === true && filters.workspace && filters.sessionId ? enabled && allowed(filters.sessionId) && covered
@@ -162,6 +182,16 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       const row = history ? journal.historyEvent({ ...history, branch: text(history.branch, "branch") }, id) : journal.get(filters, id);
       if (!row) throw new Error("Supervisor event unavailable for this owner.");
       if (command.op === "event-detail") return publicEvent(row, !!history);
+      if (command.op === "event-effect") {
+        if (!history) throw new Error("Select a subject and branch for effect feedback.");
+        const { behavior } = command;
+        if (behavior !== "observed" && behavior !== "unchanged" && behavior !== "unknown") throw new Error("Invalid observed behavior.");
+        const evidence = command.effectEvidence === undefined ? undefined : text(command.effectEvidence, "effect evidence", 500);
+        if (behavior !== "unknown" && !evidence) throw new Error("Describe the observed evidence.");
+        const saved = journal.recordEffectFeedback(row, { behavior, evidence, at: Date.now() });
+        if (!saved) throw new Error("A recipient receipt is required for effect feedback.");
+        return publicEvent(saved, true);
+      }
       if (command.op === "event-evidence" || command.op === "event-recovery") {
         if (!history) throw new Error("Select a subject and branch for this reference.");
         if (command.op === "event-recovery") return recovery?.(row) ?? { available: false, commitments: [] };
@@ -178,7 +208,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       }
       if (command.op === "event-missed") return publicEvent(journal.reportMissed(row));
       if (command.op !== "event-review") throw new Error("Unknown Supervisor event operation.");
-      if (row.trigger === handoffTrigger) throw new Error("A new owner observation is required to reconsider this handoff.");
+      if (row.trigger === handoffTrigger || isOwnerReviewScenario(row.trigger)) throw new Error("A new owner observation is required to reconsider this event.");
       if (row.work && row.investigation?.status !== "accepted") return publicEvent(row);
       if (row.investigation) return publicEvent(row.investigation.status === "accepted" && !row.reviewId
         ? journal.publishInvestigationReview(row, row.id) ?? row : row);

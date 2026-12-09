@@ -24,7 +24,7 @@ type LaunchHost = {
   reconcileSupervision(input: SupervisionRequest): { state: "absent" | "pending" | "not_launched" } |
     { state: "attempt"; runId: string; attemptId: string; sessionFile?: string };
   readSupervisionStatus(input: SupervisionRequest, runId: string): string;
-  readSupervisionResult(input: SupervisionRequest, runId: string): { status: string; timingStop?: string; interrupted?: boolean;
+  readSupervisionResult(input: SupervisionRequest, runId: string): { status: string; elapsedMs?: number; timingStop?: string; interrupted?: boolean;
     decision?: SupervisorInvestigation["decision"]; evidence: NonNullable<SupervisorInvestigation["evidence"]> };
   stopSupervision(input: SupervisionRequest, runId: string): unknown;
 };
@@ -48,7 +48,7 @@ export function readInvestigationDecision(result: ReturnType<LaunchHost["readSup
   const cited = [...new Set([...(decision?.evidence ?? []), ...(decision?.followUp?.evidence ?? [])])];
   if (!decision || cited.some(id => !evidence.has(id) && !(id === "observation" && row)) ||
       decision.steering && (!decision.steering.intervention || !decision.evidence.some(id => evidence.has(id)))) return;
-  return { decision, evidence: cited.flatMap(id => {
+  return { decision, elapsedMs: result.elapsedMs, evidence: cited.flatMap(id => {
     const reference = evidence.get(id);
     if (reference) return [reference];
     return row && id === "observation" ? [{ id, source: "observation", target: row.id, excerpt: row.evidence }] : [];

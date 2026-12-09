@@ -129,6 +129,9 @@ function reviewDetail(review, request, refresh, refreshButton, status) {
     ["Delivery", state(review.delivery, "No delivery recorded")],
     ["Read", review.readAt == null ? "Unread" : instant(review.readAt)]
   ];
+  if (review.handoff) fields.push(
+    ["Handoff", state(review.handoff)], ["Transcript", state(review.transcript)], ["Model request inclusion", state(review.modelInclusion)],
+  );
   for (const [label, value] of fields) {
     const detail = element("dd"); detail.append(value || "Unavailable"); facts.append(element("dt", label), detail);
   }
@@ -460,7 +463,8 @@ export function mountSupervisorEvents({request, content, actions, status}) {
   const fields = new Map();
   for (const [key, label, choices] of [["workspace", "Workspace"], ["sessionId", "Session"],
     ["trigger", "Trigger", [["", "All triggers"], ["healthy-wait", "Healthy wait"], ["repeated-read", "Repeated read"],
-      ["commit-change", "Commit change"], ["tool-outcome", "Tool outcome"], ["no-progress", "No progress"], ["blocker-handoff", "Blocker handoff"]]],
+      ["commit-change", "Commit change"], ["tool-outcome", "Tool outcome"], ["no-progress", "No progress"], ["blocker-handoff", "Blocker handoff"],
+      ["scope-review", "Scope review"], ["commitment-followup", "Commitment follow-up"]]],
     ["result", "Gate result", [["", "All results"], ["skip", "Skip"], ["review", "Review"], ["suppressed", "Suppressed"], ["failure", "Failure"]]]]) {
     const field = element("label", label), input = element(choices ? "select" : "input");
     if (choices) input.append(...choices.map(([value, text]) => new Option(text, value)));
@@ -484,13 +488,37 @@ export function mountSupervisorEvents({request, content, actions, status}) {
   const ownerPanel = element("section", undefined, "panel supervisor-owner-actions");
   const observation = element("div", undefined, "supervisor-subject-observation");
   const loadOwner = ownerActions(request, ownerPanel, status);
-  content.replaceChildren(filters, coverage, observation, ownerPanel, panel);
+  const metrics = element("div");
+  content.replaceChildren(filters, coverage, observation, ownerPanel, metrics, panel);
   const refresh = button("Refresh", () => {
     if (subjectId) return load("refresh");
     void loadOwner(scope);
     return load("live");
   });
-  refresh.prepend(icon("refresh-cw")); actions.replaceChildren(refresh);
+  const measure = button("Pilot metrics", async () => {
+    if (!scope.workspace || !scope.sessionId) { status.textContent = "Select a workspace and session."; return; }
+    const version = generation, through = Date.now();
+    try {
+      const report = await request("pilot-metrics", { workspace: scope.workspace, sessionId: scope.sessionId, from: through - 7 * 86400000, through });
+      if (version !== generation) return;
+      metrics.replaceChildren();
+      const ratio = (count, total) => `${count} / ${total}`;
+      appendRecord(metrics, "Journaled events · last 7 days", {
+        "False interruptions / timing-rated deliveries": ratio(report.falseInterruptions.count, report.falseInterruptions.ratedDeliveries),
+        "Timing unrated": report.falseInterruptions.unratedDeliveries,
+        "Edited suggestions / confirmations": ratio(report.editedSuggestions.count, report.editedSuggestions.confirmations),
+        "Repeated suggestions after failure / recovery diagnoses": ratio(report.repeatedSuggestionsAfterFailure.count, report.repeatedSuggestionsAfterFailure.recoveryDiagnoses),
+        "Missed reports / recorded observations": ratio(report.missedReports.count, report.missedReports.observations),
+        "Unobserved problems": "Unknown",
+        "Evidenced recoveries / deliveries": ratio(report.evidencedRecoveries.count, report.evidencedRecoveries.deliveries),
+        "Behavior unknown": report.behavior.unknown,
+        "Managed attempt elapsed time": `${report.investigationCost.managedElapsedMs} ms across ${ratio(report.investigationCost.timedManagedAttempts, report.investigationCost.managedAttempts)} attempts`,
+        "Owner analysis elapsed time": `${report.investigationCost.ownerAnalysisElapsedMs} ms across ${report.investigationCost.timedOwnerAnalyses} timed analyses`,
+        "Foreground deliveries": report.foregroundImpact.deliveredMessages, "Added foreground latency": "Unknown",
+      });
+    } catch (error) { if (version === generation) status.textContent = error.message; }
+  });
+  refresh.prepend(icon("refresh-cw")); actions.replaceChildren(refresh, measure);
 
   let scope = values(), after, before, busy = false, timer, generation = 0;
   const rows = new Map();
@@ -566,6 +594,34 @@ export function mountSupervisorEvents({request, content, actions, status}) {
       ...(row.delivery.receipt && { "Recipient receipt": row.delivery.receipt }) });
     if (row.trigger === "blocker-handoff" && row.delivery?.receipt) appendRecord(details, "Recovery", row.progress ?
       { Status: "Verified next step", "Tool result entry": row.progress.entryId } : "Awaiting observed progress");
+    if (row.effect) {
+      appendRecord(details, "Effect", { Behavior: state(row.effect.behavior), Verification: state(row.effect.verification),
+        Attribution: state(row.effect.attribution), "Operator observation": row.effect.operatorFeedback?.evidence });
+      if (subjectId) {
+        const form = element("form");
+        const behaviorLabel = element("label", "Observed behavior"), behavior = element("select");
+        behavior.name = "behavior";
+        behavior.append(new Option("Unknown", "unknown"), new Option("Changed", "observed"), new Option("Unchanged", "unchanged"));
+        behavior.value = row.effect.operatorFeedback?.behavior ?? "unknown";
+        behaviorLabel.append(behavior);
+        const evidenceLabel = element("label", "Observation evidence"), evidence = element("input");
+        evidence.maxLength = 500;
+        evidence.value = row.effect.operatorFeedback?.evidence ?? "";
+        evidenceLabel.append(evidence);
+        const save = element("button", "Save observation");
+        form.append(behaviorLabel, evidenceLabel, save);
+        form.addEventListener("submit", async event => {
+          event.preventDefault();
+          const version = generation;
+          save.disabled = true;
+          try {
+            const updated = await request("event-effect", { ...scoped, behavior: behavior.value, effectEvidence: evidence.value.trim() || undefined });
+            if (version === generation) { put(updated); status.textContent = "Observation saved."; }
+          } catch (error) { if (version === generation) { status.textContent = error.message; save.disabled = false; } }
+        });
+        details.append(form);
+      }
+    }
     appendRecord(details, "Record IDs", { Event: row.id, Decision: row.decisionId, ...(row.reviewId && { Review: row.reviewId }) }, true);
     const controls = element("div", undefined, "actions");
     if (!scope.sessionId || !scope.workspace) controls.append(link("Open owner Events", eventsHref(selection)));
@@ -605,7 +661,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
       }
     };
     if (row.reviewId) controls.append(link("Open steering review", reviewHref(row.reviewId)));
-    else if (!row.requested && row.trigger !== "blocker-handoff" && !row.work) controls.append(button("Request review", invoke("event-review", "Scoped review requested.")));
+    else if (!row.requested && !["blocker-handoff", "scope-review", "commitment-followup"].includes(row.trigger) && !row.work) controls.append(button("Request review", invoke("event-review", "Scoped review requested.")));
     if (row.missedId) controls.append(link("View missed-trigger report", reviewHref(row.missedId)));
     else controls.append(button("Report missed trigger", invoke("event-missed", "Missed trigger recorded.")));
     details.append(controls);
@@ -702,7 +758,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     params.delete("eventId");
     history.replaceState(null, "", location.pathname + "?" + new URLSearchParams(scope));
     before = after = undefined;
-    rows.clear(); list.replaceChildren(); footer.hidden = empty.hidden = true;
+    rows.clear(); list.replaceChildren(); metrics.replaceChildren(); footer.hidden = empty.hidden = true;
     showSubject(undefined);
     coverage.textContent = "Checking observation coverage…";
     status.textContent = "";

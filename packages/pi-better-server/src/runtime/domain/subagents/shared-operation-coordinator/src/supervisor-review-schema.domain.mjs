@@ -73,6 +73,17 @@ export const SUPERVISOR_REVIEW_DDL = [
     SUPERVISOR_RECIPIENT_REVISION_DDL,
 ];
 export const SUPERVISOR_HANDOFF_CHANGES = {
+    supervisor_owner_review_change: `CREATE TRIGGER IF NOT EXISTS supervisor_owner_review_change AFTER UPDATE ON supervisor_reviews
+    WHEN NEW.scenario IN ('scope-review', 'commitment-followup') BEGIN
+    INSERT INTO supervisor_event_changes(event_seq, workspace, session_id, trigger_type, result)
+    SELECT seq, workspace, session_id, trigger_type, result FROM supervisor_events WHERE id = NEW.subject;
+END`,
+    supervisor_owner_delivery_change: `CREATE TRIGGER IF NOT EXISTS supervisor_owner_delivery_change AFTER UPDATE ON supervisor_review_deliveries
+    BEGIN
+    INSERT INTO supervisor_event_changes(event_seq, workspace, session_id, trigger_type, result)
+    SELECT e.seq, e.workspace, e.session_id, e.trigger_type, e.result FROM supervisor_reviews r
+    JOIN supervisor_events e ON e.id = r.subject WHERE r.seq = NEW.review_seq AND r.scenario IN ('scope-review', 'commitment-followup');
+END`,
     supervisor_handoff_review_change: `CREATE TRIGGER IF NOT EXISTS supervisor_handoff_review_change AFTER UPDATE ON supervisor_reviews
     WHEN NEW.scenario = 'unverified-handoff' BEGIN
     INSERT INTO supervisor_event_changes(event_seq, workspace, session_id, trigger_type, result)
