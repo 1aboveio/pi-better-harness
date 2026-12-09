@@ -137,7 +137,7 @@ test("provider reads the exact pending termination timer and rejects public or u
   assert.throws(() => check(rule, versions, "public-read"));
 });
 
-test("TAT polls one invocation at a time with a normal user, preserves actual exit and rejects incomplete output", async () => {
+test("TAT polls one instance and invocation with a normal user, preserves actual exit and rejects incomplete output", async () => {
   const s = { instance: "ins-a", expires: new Date(Date.now() + 600_000).toISOString() };
   const task = { InstanceId: s.instance, InvocationId: "inv-a", TaskStatus: "SUCCESS", TaskResult: { Output: Buffer.from("ok").toString("base64"), ExitCode: 0, Dropped: 0 } };
   const tat = {
@@ -153,8 +153,15 @@ test("TAT polls one invocation at a time with a normal user, preserves actual ex
       return { InvocationId: "inv-a" };
     },
     DescribeInvocationTasks: async req => {
-      assert.deepEqual(req.Filters, [{ Name: "invocation-id", Values: ["inv-a"] }]);
-      assert.equal(req.HideOutput, false); return { InvocationTaskSet: [task] };
+      assert.deepEqual(req, {
+        Filters: [{ Name: "instance-id", Values: [s.instance] }, { Name: "invocation-id", Values: ["inv-a"] }],
+        HideOutput: false,
+      });
+      return { InvocationTaskSet: [
+        { ...task, InstanceId: "ins-b", TaskStatus: "FAILED" },
+        { ...task, InvocationId: "inv-b", TaskStatus: "FAILED" },
+        task,
+      ] };
     },
   };
   const exec = () => run(tat, s, "node --version", { seconds: 60 }, wait);
