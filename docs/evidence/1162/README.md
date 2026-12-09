@@ -62,10 +62,36 @@ Set `PI_BASELINE_SCENARIO=mixed` and run the replay command for Embedded and Dir
 
 `mixed-four.tar.gz` contains the raw samples, RPC streams, execution markers and reports. Status observations include sequential polling through Pi RPC. Callbacks were disabled, so these times describe terminal status visibility only.
 
+## Historical 17-session replay
+
+`PI_BASELINE_SCENARIO=historical` seeds 2,558 synthetic terminal operations with the installed coordinator, starts 17 independent Pi foregrounds, and uses one owner to launch 11 real gated Background jobs. The fixture checks both counts from the private database immediately before the active window. The owner and 16 peers are idle during the 3,000 ms window. The first Pi runs Runtime Doctor. Its peers report the same live process status event without the additional filesystem diagnostics. This reproduces the reported record counts with newly generated tasks and known live processes. Direct keeps Background task records per live session and cannot replay the same shared durable history.
+
+| Mode | Active end RSS sum (MiB) | Latest terminal status after release (ms) | Graceful exits |
+| --- | ---: | ---: | ---: |
+| Embedded, fresh runtime and agent | 12,169 | 1,368 | 4/17 |
+| Daemon, staged runtime and fresh agent | 8,962 | 1,506 | 17/17 |
+
+Both completed runs recorded exactly one execution and one completion marker per job, followed by 11 successful terminal statuses. The table reports observations from these runs. `historical.tar.gz` retains both reports, samples and markers, plus the unsuccessful Embedded probes. `history-embedded-17a` hit a 58-second outer timeout during task admission. It saved 9 admissions before the timeout and the fixture workers exited. `history-embedded-17c` recorded `database is locked` in the Embedded coordination startup path, then hit the 57-second outer timeout during cleanup. `history-embedded-17b` passed runtime and result checks, with 13 foregrounds force-stopped at the measured five-second shutdown grace.
+
+### Warm Daemon attach
+
+Set `PI_BASELINE_DAEMON_RUNTIME_MANIFEST` to the absolute, private `runtime.json` under the successful cold run's `agent/managed-runtime/releases` directory. The runner validates the content ID against the installed client's pin, then launches the staged build with its private Node and the product Server CLI, using fresh agent state and an unused transport. Pi's Managed client performs its normal verified handshake. Keep that cold run's staged release available for repetition, or provision the same source artifact afresh. This warm setup excludes package activation and downloads from foreground startup. Replay the same commands against a candidate using its own matching staged release.
+
+```bash
+manifests=("$fixture/scratch/daemon-1b/agent/managed-runtime/releases/"*/runtime.json)
+export PI_BASELINE_DAEMON_RUNTIME_MANIFEST="${manifests[0]}"
+node "$run" "$fixture/scratch/prepared" "$fixture/scratch/staged-daemon-4a" daemon 4 3000 "$PWD/d"
+PI_BASELINE_SCENARIO=historical node "$run" "$fixture/scratch/prepared" "$fixture/scratch/history-daemon-17a" daemon 17 3000 "$PWD/d"
+env -u PI_BASELINE_DAEMON_RUNTIME_MANIFEST PI_BASELINE_SCENARIO=historical \
+  node "$run" "$fixture/scratch/prepared" "$fixture/scratch/history-embedded-17b" embedded 17 3000
+```
+
+Four warm Daemon foregrounds passed mode and first-tool checks and exited cleanly. `daemon-warm.tar.gz` preserves that report with the Server and guardian samples. It also includes `seeded-daemon-4a`, which seeded the verified Node archive via `PI_BASELINE_DAEMON_NODE_ARCHIVE` and still hit the 40-second startup deadline during dependency installation.
+
 ## Regression comparison
 
 Keep #675's counts as separate Server evidence. Its deterministic empty-store probe recorded 170 running-operation queries and 170 outbox queries for 17 `ObservedWaitHost` instances and 10 manual reconciles each. This used instances in a probe, without 17 independent installed Pi processes. The historical user report had 17 idle sessions, 2,558 terminal records and 11 running records, with task liveness and CPU attribution unverified. On macOS at `4bb393f2`, Background publication for one task read the shared inbox once and sent zero unrelated notifications at either 1 or 16 unrelated sessions. One completion rebuilt one owner snapshot. Legacy index maintenance made 4 and 34 checks respectively when legacy tasks were present. Preserve these measured comparison counts within their original scope. [#675](https://github.com/1aboveio/pi-better-harness/issues/675)
 
 For this checkpoint the numerical correctness criteria are one effective backend report and one successful tool result per foreground, zero unintended daemon owners for Embedded or Direct, and zero leftover fixture servers. Representative resource budgets require repeated comparable captures. The one-process samples above do not set CPU, memory or latency limits for #1161.
 
-Remaining #1162 coverage includes Daemon at 4, 16 and 32 independent foregrounds, the 17-session history replay, retained history, selected Supervisor recipients, unrelated writes, callback delivery during completion bursts, update and recovery, and repeat runs for comparison budgets. Still unmeasured are private/PSS memory, SQLite wait durations, owner verification calls, WAL/event wakeups, review-list calls, cancellation and notification latency, and duplicate or lost durable notifications. This checkpoint ran on macOS only. Linux and ordinary-user Windows measurements need native test hosts. In this revision the installed shared Embedded path selects macOS/Linux, so compare Daemon and Direct on Windows where supported. The external corporate-device gate remains with #1107.
+Remaining #1162 coverage includes Daemon at 16 and 32 independent foregrounds, selected Supervisor recipients, unrelated writes, callback delivery during completion bursts, update and recovery, and repeat runs for comparison budgets. Still unmeasured are private/PSS memory, SQLite wait durations, owner verification calls, WAL/event wakeups, review-list calls, cancellation and notification latency, and duplicate or lost durable notifications. This checkpoint ran on macOS only. Linux and ordinary-user Windows measurements need native test hosts. In this revision the installed shared Embedded path selects macOS/Linux, so compare Daemon and Direct on Windows where supported. The external corporate-device gate remains with #1107.
