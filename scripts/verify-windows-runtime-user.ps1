@@ -144,6 +144,7 @@ try {
         $fixtures = New-Item -ItemType Directory -Path "$scripts/fixtures"
         $support = New-Item -ItemType Directory -Path "$root/packages/pi-better-server/test/support" -Force
         Copy-Item "$PSScriptRoot/fixtures/windows-public-tools.mjs","$PSScriptRoot/fixtures/direct-background-tools.mjs","$PSScriptRoot/fixtures/subagent-console.ps1" $fixtures.FullName
+        Copy-Item "$PSScriptRoot/fixtures/windows-public-recovery-probe.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/fixtures/windows-auto-subagents.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/fixtures/startup-runtime-profile.mjs" $fixtures.FullName
         if ($DirectSuite -eq 'harness') {

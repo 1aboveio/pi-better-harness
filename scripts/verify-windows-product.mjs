@@ -94,6 +94,7 @@ function verifyBootstrap(directory) {
 function verify(directory, mode = "fresh") {
   const fixtures = [
     ["./fixtures/windows-public-tools.mjs", "windows-public-tools.mjs"],
+    ["./fixtures/windows-public-recovery-probe.mjs", "windows-public-recovery-probe.mjs"],
     ["./fixtures/subagent-console.ps1", "subagent-console.ps1"],
     ["../packages/pi-better-server/test/support/subagent-offline-model.ts", "subagent-offline-model.mts"],
   ];

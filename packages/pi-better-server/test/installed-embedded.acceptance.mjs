@@ -112,6 +112,15 @@ function foreground(label, session, extraEnv = {}) {
   const child = startPi(args, { cwd, env: { ...env, ...extraEnv }, stdio: ["pipe", "pipe", "pipe"] });
   const exit = opened(child), log = join(root, `${label}.log`), events = [];
   const start = performance.now();
+  const early = windows && label === "embedded-A";
+  const startup = (event, details = {}) => writeSync(1, JSON.stringify({ check: "installed-embedded-startup", event,
+    host: label, pid: child.pid, elapsedMs: Math.round(performance.now() - start), ...details }) + "\n");
+  let stdoutBytes = 0, stderrBytes = 0, stderrTail = "";
+  if (early) {
+    startup("launch");
+    child.once("spawn", () => startup("spawn"));
+    child.stdout.on("data", bytes => { stdoutBytes += bytes.length; });
+  }
   const pending = new Map();
   let sequence = 0;
   let toolSequence = 0;
@@ -126,7 +135,13 @@ function foreground(label, session, extraEnv = {}) {
       progress("rpc-ack", { ...request, success: event.success });
     }
   });
-  child.stderr.on("data", bytes => appendFileSync(log, bytes));
+  child.stderr.on("data", bytes => {
+    appendFileSync(log, bytes);
+    if (early && report.stage === "startup") {
+      stderrBytes += bytes.length;
+      stderrTail = (stderrTail + bytes.subarray(-2048).toString()).slice(-2048);
+    }
+  });
   child.stdin.on("error", () => { /* Exit is checked by the caller. */ });
   const find = (predicate, after = 0, duration) => until(`${label}: missing Pi event, see ${log}`, () => {
     if (child.exitCode !== null || child.signalCode !== null) throw new Error(`${label} exited early, see ${log}`);
@@ -140,7 +155,30 @@ function foreground(label, session, extraEnv = {}) {
       progress("rpc-send", request);
     }
     child.stdin.write(JSON.stringify({ id, type, ...fields }) + "\n");
-    const reply = await find(event => event.id === id && event.type === "response", 0, sequence === 1 ? (windows ? 60000 : 35000) : undefined);
+    if (early && sequence === 1) startup("rpc-send", { id, type });
+    let reply;
+    try {
+      reply = await find(event => event.id === id && event.type === "response", 0, sequence === 1 ? (windows ? 60000 : 35000) : undefined);
+    } catch (error) {
+      if (early && sequence === 1) {
+        let checkpoint = "extension-not-observed";
+        if (existsSync(lifecyclePath)) {
+          for (const line of readFileSync(lifecyclePath, "utf8").split("\n")) {
+            try {
+              const entry = JSON.parse(line);
+              if (entry.pid === child.pid) checkpoint = entry.phase;
+            } catch { /* The child may still be writing its last checkpoint. */ }
+          }
+        }
+        startup("first-reply-missing", { id, type, exitCode: child.exitCode, signal: child.signalCode,
+          checkpoint, stdoutBytes, stderrBytes,
+          emptyOutput: stdoutBytes + stderrBytes === 0,
+          rpcTail: events.slice(-8).map(event => ["response", "extension_ui_request", "agent_start", "agent_end"].includes(event.type) ? event.type : "other"),
+          stderrTail: [...new Set(stderrTail.match(/\b(?:[A-Z][A-Za-z]*Error|ERR_[A-Z_]+|ENOENT|EACCES|EPERM|SQLITE_[A-Z_]+|untrusted Allow access mask|ExperimentalWarning)\b/g) ?? [])].slice(-12) });
+      }
+      throw error;
+    }
+    if (early && sequence === 1) startup("rpc-ack", { id, type, success: reply.success });
     assert.equal(reply.success, true, JSON.stringify(reply));
     return reply.data;
   };
@@ -957,11 +995,16 @@ try {
   await offline.close();
   report.exits = await Promise.all(hosts.map(host => host.exit));
   clearTimeout(timer);
+  if (windows && report.firstFailure && report.stage === "startup" && report.exits[0]) {
+    writeSync(2, JSON.stringify({ check: "installed-embedded-startup", event: "exit", host: "embedded-A",
+      pid: hosts[0].child.pid, code: report.exits[0].code, signal: report.exits[0].signal,
+      spawnError: Boolean(report.exits[0].error) }) + "\n");
+  }
   if (report.exits.some(exit => exit.code !== 0)) {
     report.cleanupFailure = { stage: "foreground shutdown", exits: report.exits };
     process.exitCode = 1;
   }
-  if (windows && report.firstFailure) {
+  if (windows && report.firstFailure && report.stage !== "startup") {
     for (const log of [...hosts.map(host => host.log), join(root, "embedded-update.log")]) {
       if (existsSync(log)) console.error(log, readFileSync(log, "utf8").split("\n").slice(-8).map(line => line.slice(-3000)).join("\n"));
     }

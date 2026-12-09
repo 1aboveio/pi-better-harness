@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,6 +14,25 @@ const load = path => import(pathToFileURL(path).href);
 const harnessAt = agent => join(agent, "npm", "node_modules", "pi-better-harness");
 const stateAt = agent => join(agent, "runtime-generations-windows-v1");
 const version = async root => (await import(pathToFileURL(join(root, "package.json")).href, { with: { type: "json" } })).default.version;
+
+export async function generationOwnerMessage(owner, ownerExit, agent, action) {
+  const deadline = AbortSignal.timeout(60000);
+  try {
+    const response = once(owner, "message", { signal: deadline });
+    if (action) owner.send(action);
+    const [data] = await Promise.race([response, ownerExit.then(([code, signal]) => {
+      throw new Error(`Foreground Pi exited before ${action ?? "generation selection"} (${code ?? signal})`);
+    })]);
+    assert.ok(!data.error, data.error);
+    return data;
+  } catch (error) {
+    let lastCheckpoint = null;
+    try { lastCheckpoint = json(join(agent, "owner-checkpoint.json")); } catch { /* Owner may have stalled before entering the probe. */ }
+    writeSync(2, JSON.stringify({ check: "windows-generation-ipc", pending: action ?? "selection", pid: owner.pid,
+      deadlineExpired: deadline.aborted, exitCode: owner.exitCode, signal: owner.signalCode, lastCheckpoint }) + "\n");
+    throw error;
+  }
+}
 
 function retainedEntryLoader() {
   // A native import from this .mjs probe would leave Pi's extension loader.
@@ -73,15 +92,21 @@ async function workerProvider(pi) {
 export default async function probe(pi) {
   if (process.env.PI_SUBAGENT_PREFLIGHT) return workerProvider(pi);
   const agent = process.env.PI_CODING_AGENT_DIR;
+  const checkpoint = phase => writeFileSync(join(agent, "owner-checkpoint.json"), JSON.stringify({ phase, pid: process.pid, at: Date.now() }));
+  checkpoint("probe-entered");
   const tools = new Map();
   const api = new Proxy(pi, { get(target, name) {
     if (name === "registerTool") return tool => { tools.set(tool.name, tool); target.registerTool(tool); };
     return Reflect.get(target, name);
   } });
   const entry = realpathSync(join(harnessAt(agent), "extensions/runtime-generation/index.ts"));
+  checkpoint("retained-entry-import");
   const activate = await retainedEntryLoader().import(entry, { default: true });
+  checkpoint("retained-entry-activate");
   await activate(api);
+  checkpoint("retained-entry-activated");
   pi.on("session_start", async (_event, ctx) => {
+    checkpoint("session-start");
     let paths;
     pi.events.emit("pi-better-harness:runtime-generation-path-v1", { reply(value) { paths = value; } });
     assert.ok(paths, "The retained Direct entry did not activate");
@@ -92,6 +117,7 @@ export default async function probe(pi) {
         if (action === "inspect") {
           process.send({ version: await version(paths.root) });
         } else if (action === "stale") {
+          checkpoint("stale-control-entered");
           const stale = join(stateAt(agent), `live-${process.pid}-staleA`);
           mkdirSync(stale);
           const { createWindowsGenerationLease } = await load(join(paths.root, "extensions/runtime-generation/windows-lease.ts"));
@@ -101,6 +127,7 @@ export default async function probe(pi) {
           });
           await once(unrelated, "spawn");
           unrelated.unref();
+          checkpoint("stale-child-spawned");
           process.send({ stale: basename(stale), unrelated: unrelated.pid });
         } else if (action === "direct-start") {
           const result = await call("subagent_spawn", { model: "openai/gpt-4.1", thinking: "off", tools: "read", skills: [],
@@ -128,6 +155,7 @@ export default async function probe(pi) {
         process.send({ error: error.stack ?? String(error) });
       }
     });
+    checkpoint("selection-reply");
     process.send({ root: paths.root, reclaimed: paths.reclaimed, pid: process.pid, node: process.execPath });
   });
 }
@@ -404,15 +432,7 @@ async function run(agent, npm, packs) {
     cwd: agent, env, windowsHide: true, stdio: ["pipe", "inherit", "inherit", "ipc"],
   });
   const ownerExit = once(owner, "exit");
-  async function message(action) {
-    const response = once(owner, "message", { signal: AbortSignal.timeout(60000) });
-    if (action) owner.send(action);
-    const [data] = await Promise.race([response, ownerExit.then(([code, signal]) => {
-      throw new Error(`Foreground Pi exited before ${action ?? "generation selection"} (${code ?? signal})`);
-    })]);
-    assert.ok(!data.error, data.error);
-    return data;
-  }
+  const message = action => generationOwnerMessage(owner, ownerExit, agent, action);
   const selectArgs = ["--import", "tsx", fixture, "--select", agent];
   const sweep = () => JSON.parse(invoke(selectArgs));
   const release = name => writeFileSync(join(agent, name), "release");

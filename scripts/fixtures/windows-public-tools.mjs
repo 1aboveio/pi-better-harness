@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, watch, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { continuationModels, startContinuationModel } from "./subagent-offline-model.mts";
+import { diagnosticKinds } from "./windows-public-recovery-probe.mjs";
 
 const execute = promisify(execFile);
 const root = process.argv[2], install = process.cwd();
@@ -39,11 +40,51 @@ const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DAEMON_IDLE_
 delete env.PI_SERVER_RUNTIME_IDLE_MS;
 if (recovering && !switchingCache) env.PI_OFFLINE = "1";
 else delete env.PI_OFFLINE;
+
+function watchOfflineOwner() {
+  const server = join(agent, "server"), owner = join(server, "daemon-owner"), log = join(server, "daemon.log");
+  let before;
+  try { before = lstatSync(log, { throwIfNoEntry: false }); } catch { /* The log is optional evidence. */ }
+  const observations = [];
+  function sample(phase) {
+    observations.push({ phase, at: Date.now(), present: existsSync(owner) });
+  }
+  sample("before-foreground");
+  let watcher, watchError;
+  try {
+    watcher = watch(server, { persistent: false }, (_event, name) => {
+      if ((name === null || name === "daemon-owner") && observations.length < 16) sample("filesystem-event");
+    });
+    watcher.on("error", error => { watchError = error.code; });
+  } catch (error) { watchError = error.code; }
+  return failed => {
+    watcher?.close();
+    if (!failed) return;
+    sample("after-foreground");
+    let logTail;
+    try {
+      if (!lstatSync(log).isFile()) throw Object.assign(new Error("Expected a regular daemon log"), { code: "NOT_REGULAR" });
+      const fd = openSync(log, "r");
+      try {
+        const stat = fstatSync(fd);
+        const previousSize = before?.ino === stat.ino && before.size <= stat.size ? before.size : 0;
+        const addedBytes = stat.size - previousSize;
+        const bytes = Buffer.alloc(Math.min(addedBytes, 4096));
+        const count = readSync(fd, bytes, 0, bytes.length, stat.size - bytes.length);
+        logTail = { addedBytes, inspectedBytes: count, kinds: diagnosticKinds(bytes.subarray(0, count).toString()) };
+      } finally { closeSync(fd); }
+    } catch (error) { logTail = { error: error.code }; }
+    console.error(JSON.stringify({ check: "windows-offline-daemon-owner", observations, watchError, logTail }));
+  };
+}
+
 async function call(name, args, gitBash = false) {
   const message = gitBash ? "spawn one subagent and report its run id" : name + " " + randomUUID();
   writeFileSync(join(workspace, "tool-call-" + hash(message) + ".json"), JSON.stringify({ id: randomUUID(), name, arguments: args }));
+  const observeRecovery = name === "subagent_result" && recovering && !switchingCache && !checkFallback;
   const argv = ["--no-extensions", "--no-skills", "--session", session,
     ...["sandbox", "background-tasks", "subagents"].flatMap(extension => ["--extension", join(harness, "extensions", extension, "index.ts")]),
+    ...(observeRecovery ? ["--extension", join(install, "windows-public-recovery-probe.mjs")] : []),
     "--tools", "read," + name, "--model", "test/model", "--mode", "json", "-p", message];
   const bash = gitBash && process.platform === "win32";
   let binary = process.execPath;
@@ -53,6 +94,7 @@ async function call(name, args, gitBash = false) {
     assert.ok(binary && existsSync(binary), "Git Bash is required for the headless pi invocation.");
   }
   const argsForCli = bash ? ["--noprofile", "--norc", "-c", 'exec pi "$@"', "pi", ...argv] : [cli, ...argv];
+  const finishOwnerWatch = observeRecovery ? watchOfflineOwner() : undefined;
   const child = execute(binary, argsForCli, {
     env, cwd: workspace, windowsHide: true,
     timeout: gitBash || (sandboxBaselineRun && name === "bg_task_spawn") ? 420000 : 120000,
@@ -60,6 +102,7 @@ async function call(name, args, gitBash = false) {
   });
   child.child.stdin.end();
   const { stdout, stderr } = await child.catch(error => {
+    finishOwnerWatch?.(true);
     const events = (error.stdout ?? "").split(/\r?\n/).filter(line => line.startsWith("{")).flatMap(line => {
       try { return [JSON.parse(line)]; } catch { return []; }
     });
@@ -71,6 +114,11 @@ async function call(name, args, gitBash = false) {
   });
   const events = stdout.split(/\r?\n/).filter(line => line.startsWith("{")).map(line => JSON.parse(line));
   const event = events.find(entry => entry.type === "tool_execution_end" && entry.toolName === name);
+  finishOwnerWatch?.(!event || event.isError);
+  if (observeRecovery && (!event || event.isError)) {
+    const decision = stderr.split(/\r?\n/).find(line => line.startsWith('{"check":"windows-offline-startup-decision",'));
+    console.error(decision ?? JSON.stringify({ check: "windows-offline-startup-decision", observed: false }));
+  }
   assert.ok(event, name + " did not return a tool result: " + stderr + stdout.slice(-4000));
   console.log(name, JSON.stringify(event.result).slice(0, 1500));
   return event;
