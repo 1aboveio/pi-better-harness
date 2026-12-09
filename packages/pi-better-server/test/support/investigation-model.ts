@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { existsSync, watch, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export default function fixture(pi: ExtensionAPI) {
+  const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  pi.registerProvider("openai", {
+    baseUrl: "https://example.invalid", apiKey: "offline", api: "openai-completions",
+    models: [{ id: "gpt-4.1", name: "Investigation fixture", input: ["text"], reasoning: false, contextWindow: 128000, maxTokens: 2048, cost }],
+    streamSimple(model, context, options) {
+      assert.deepEqual(pi.getActiveTools(), ["supervisor_read_session", "supervisor_read_file"]);
+      const stream = createAssistantMessageEventStream();
+      const prompt = JSON.stringify(context.messages.find(message => message.role === "user")?.content);
+      const mode = /case=([a-z-]+)/.exec(prompt)?.[1];
+      assert.ok(mode, "the worker receives the owner's instruction");
+      const observed = context.messages.find(message => message.role === "toolResult" && message.toolCallId === "source");
+      const text = observed?.role === "toolResult" ? observed.content.flatMap(block => block.type === "text" ? [block.text] : []) : [];
+      if (observed) assert.match(JSON.parse(text[0]!).text, /fixture points at the archive instead of the current build/);
+      const evidence = observed ? [JSON.parse(text[1]!).reference] : [];
+      const summary = "The fixture points at the archive instead of the current build.";
+      const steering = { text: "Read current-build.txt to verify the current build.", intervention: "scope-review",
+        expectedResult: "The current build identifier is visible.", verification: "Compare the identifier with the owner instruction." };
+      if (mode === "verification-limit") steering.verification = "v".repeat(2048);
+      if (mode === "verification-over-limit") steering.verification = "v".repeat(2049);
+      const disposition = ["no-action", "insufficient-evidence", "escalate"].includes(mode) ? mode : "propose-steering";
+      const decision = { disposition, summary, evidence: mode === "invalid" ? ["foreign-reference"] : evidence,
+        ...(disposition === "propose-steering" && { steering }),
+        followUp: { earliestAt: 1_900_000_000_000, reason: "Recheck when a newer fixture is available.", question: "Has the build identifier changed?", evidence },
+      };
+      const stopReason = observed ? "stop" : "toolUse";
+      const response: AssistantMessage = {
+        role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason,
+        usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
+        content: observed ? [{ type: "text", text: JSON.stringify(decision) }]
+          : [{ type: "toolCall", id: "source", name: "supervisor_read_file", arguments: { path: "build-map.txt" } }],
+      };
+      const finish = () => { stream.push({ type: "start", partial: response }); stream.push({ type: "done", reason: stopReason, message: response }); stream.end(); };
+      if (observed && ["disabled", "stale", "cancelled"].includes(mode)) {
+        const release = join(process.cwd(), `release-${mode}`);
+        const ready = () => { if (existsSync(release)) { watcher.close(); finish(); } };
+        const watcher = watch(process.cwd(), ready);
+        options?.signal?.addEventListener("abort", () => { watcher.close(); stream.end(); }, { once: true });
+        writeFileSync(join(process.cwd(), `entered-${mode}`), "evidence read");
+        ready();
+      } else finish();
+      return stream;
+    },
+  });
+}

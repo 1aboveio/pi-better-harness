@@ -256,18 +256,26 @@ for (const [mode, boundary] of [["tui", "busy"], ["rpc", "settled"]]) {
 test("the real daemon queues Console confirmations and delivers after restart to the recorded session only", { timeout: 20_000 }, async t => {
   const root = realpathSync(mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", "pbh-review-")));
   const serverDir = join(root, "server");
-  const old = { agent: process.env.PI_CODING_AGENT_DIR, dir: process.env.PI_SERVER_DIR, web: process.env.PI_HARNESS_WEB_UI };
+  const startupIntent = ["PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT"];
+  const previous = new Map(["PI_CODING_AGENT_DIR", "PI_SERVER_DIR", "PI_HARNESS_WEB_UI", ...startupIntent]
+    .map(name => [name, process.env[name]]));
+  // This private fixture starts an ordinary daemon. An enclosing daemon's
+  // activation or rollback intent belongs to its own journal.
+  for (const name of startupIntent) delete process.env[name];
   Object.assign(process.env, { PI_CODING_AGENT_DIR: root, PI_SERVER_DIR: serverDir, PI_HARNESS_WEB_UI: "1" });
   let daemon, web, db;
   t.after(async () => {
-    web?.close();
-    db?.close();
-    await daemon?.stop();
-    for (const [name, value] of [["PI_CODING_AGENT_DIR", old.agent], ["PI_SERVER_DIR", old.dir], ["PI_HARNESS_WEB_UI", old.web]]) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
+    try {
+      web?.close();
+      db?.close();
+      await daemon?.stop();
+    } finally {
+      for (const [name, value] of previous) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      rmSync(root, { recursive: true, force: true });
     }
-    rmSync(root, { recursive: true, force: true });
   });
   const owner = await fixture(t, { workspace: root });
   const sibling = await fixture(t, { workspace: root });

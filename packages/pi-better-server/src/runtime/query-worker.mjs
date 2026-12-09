@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import * as nodeModule from "node:module";
 import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
+import { existsSync } from "node:fs";
 
 // Publish liveness during async imports too. This clock measures the worker's
 // own event loop, independently of parent delivery and source readiness.
@@ -21,14 +22,16 @@ setInterval(() => {
 // Node's normal stripping refuses .ts in npm packages. This hook only covers
 // this package's erasable TypeScript and stays inside the existing read worker.
 const installed = new URL(import.meta.url).pathname.split("/").includes("node_modules");
-if (installed && process.features.typescript && nodeModule.registerHooks && nodeModule.stripTypeScriptTypes) {
+const compiledPath = new URL("./query-model.generated.mjs", import.meta.url);
+const compiled = workerData.compiledReadModel === true && existsSync(compiledPath);
+if (!compiled && installed && process.features.typescript && nodeModule.registerHooks && nodeModule.stripTypeScriptTypes) {
   const sourceRoot = new URL("../", import.meta.url).href;
   nodeModule.registerHooks({ load(url, context, nextLoad) {
     if (!url.startsWith(sourceRoot) || !url.endsWith(".ts")) return nextLoad(url, context);
     const result = nextLoad(url, { ...context, format: "module" });
     return { ...result, source: nodeModule.stripTypeScriptTypes(Buffer.from(result.source).toString("utf8")) };
   } });
-} else if (installed || !process.features.typescript) {
+} else if (!compiled && (installed || !process.features.typescript)) {
   const { register } = await import("tsx/esm/api");
   register();
 }
@@ -47,12 +50,12 @@ sqlite.DatabaseSync = class extends OriginalDatabase {
     if (this.counted) { this.counted = false; connections.active--; }
   }
 };
-const { WorkReadModel } = await import("./read-model.ts");
-const { createWorkBudget } = await import("./work-budget.ts");
+const { WorkReadModel, createWorkBudget, workerSourceWatch, WorkQueries, workScope, queryEncodingMetrics, snapshotJSON,
+  executionPhases, inventoryPhases } = compiled
+  ? await import(compiledPath.href)
+  : await Promise.all([import("./read-model.ts"), import("./work-budget.ts"), import("./source-watch.ts"),
+    import("./queries.ts"), import("./read-watchdog-probe.ts")]).then(modules => Object.assign({}, ...modules));
 const budget = createWorkBudget(workerData.modelOptions?.budgetBuffer);
-const { workerSourceWatch } = await import("./source-watch.ts");
-const { WorkQueries, workScope, queryEncodingMetrics, snapshotJSON } = await import("./queries.ts");
-const { executionPhases, inventoryPhases } = await import("./read-watchdog-probe.ts");
 const probe = workerData.probe;
 const markExecution = phase => { if (probe) Atomics.store(probe, 0, executionPhases.indexOf(phase)); };
 function observeExecution(phase, run) {

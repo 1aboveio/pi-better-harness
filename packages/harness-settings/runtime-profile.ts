@@ -18,6 +18,7 @@ export type EmbeddedHost = {
     serverIdentity?: string;
     coordinationStatus?(): { protocol: number; minimumProtocol: number; storageSchema: number; operationRecordVersion: number; capabilities: readonly string[] };
     activeExecutionOwners?(): NonNullable<RuntimeProfileStatus["embedded"]>["owners"];
+    capabilityActivity?(): NonNullable<RuntimeProfileStatus["embedded"]>["activity"];
     sharedSubagentRefusal?: string;
     attachSubagentRecipient?(recipient: EmbeddedSubagentRecipient): () => void;
 };
@@ -189,7 +190,8 @@ class StartupProfile {
                 coordination: this.embeddedHost ? "shared" : "unavailable", refusal: this.embeddedFailure,
                 compatibilityRefusal: this.embeddedCompatibilityRefusal, serverVersion: this.embeddedHost?.serverVersion,
                 serverIdentity: this.embeddedHost?.serverIdentity,
-                contract: this.embeddedHost?.coordinationStatus?.(), owners: this.embeddedHost?.activeExecutionOwners?.() } as const }),
+                contract: this.embeddedHost?.coordinationStatus?.(), owners: this.embeddedHost?.activeExecutionOwners?.(),
+                activity: this.embeddedHost?.capabilityActivity?.() } as const }),
             enabled: capabilities.filter(([, enabled]) => enabled).map(([name]) => name),
             unavailable: capabilities.filter(([, enabled]) => !enabled).map(([name]) => name) };
     }

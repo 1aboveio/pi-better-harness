@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
 import { openStore, SCHEMA_VERSION, type SupervisorReviewDraft, type SupervisorReviewAction } from "../index.ts";
 import { PENDING_SUPERVISOR_OWNER_FROM } from "../src/supervisor-reviews.ts";
-import type { SupervisorObservation } from "../src/supervisor-events.ts";
+import type { SupervisorInvestigation, SupervisorObservation } from "../src/supervisor-events.ts";
 import { cleanupHarnesses, createHarness, expectStoreError, registerOperation, workerOwner, otherWorkerOwner } from "./support.ts";
 
 const owner = { ...workerOwner, assignmentId: "assignment-1046" };
@@ -105,6 +105,57 @@ test("owner filters page observations and recover event, diagnosis, confirmation
     assert.deepEqual(catchUp.events.map(row => row.id), ["observation-1", "observation-16", "saved-0"]);
     assert.equal(store.supervisorReviews().getById(draft.reviewId!)?.delivery?.receipt?.entryId, "recipient-entry");
     assert.deepEqual(events.page(filter, { after: catchUp.cursor }).events, []);
+});
+
+test("a committed finding survives interruption before review publication and replays once", t => {
+    const { h } = setup(t);
+    let store = h.reopen();
+    const events = store.supervisorEvents();
+    const subject = events.record({ workspace: owner.workspace, sessionId: "investigated-session" }, {
+        id: "repeated-read-event", trigger: "repeated-read", at: 800, branch: "instruction-branch",
+        outcome: "task", outcomeRevision: "task-revision", settingsRevision: "opted-in", evidenceRevision: "repeated-reads",
+        evidence: "The owner repeatedly read archived build data.", timing: "Three matching reads crossed the stall interval.",
+        gate: { source: "Rule", result: "review", reason: "Repeated reads" },
+    })!;
+    const steering = { text: "Check the current build.", intervention: "scope-review" as const,
+        expectedResult: "A current build ID.", verification: "Compare the ID with the active build map." };
+    const result: SupervisorInvestigation = { version: 1, runId: "run", attemptId: "attempt", status: "accepted",
+        decision: { disposition: "propose-steering", summary: "The archive is stale.", evidence: ["build-map"], steering },
+        evidence: [{ id: "build-map", source: "file", target: "build-map.txt", excerpt: "Current build B179" }] };
+    const scope = { workspace: subject.workspace, sessionId: subject.sessionId, subjectId: "build-task", branch: subject.branch };
+    events.startInvestigation(subject, { version: 1, runId: result.runId, attemptId: result.attemptId, status: "running" });
+    assert.equal(events.acceptInvestigation(subject, { ...result, attemptId: "older" }, scope.subjectId, true).investigation?.status, "running");
+    events.acceptInvestigation(subject, result, scope.subjectId, true);
+    assert.equal(store.supervisorReviews().countPending(), 0);
+
+    store = h.reopen();
+    const restarted = store.supervisorEvents();
+    const [finding] = restarted.history(scope).events;
+    assert.deepEqual([finding!.outcomeRevision, finding!.evidenceRevision], ["task-revision", "repeated-reads"]);
+    assert.deepEqual(finding!.investigation, result);
+    assert.deepEqual(restarted.pendingInvestigationReviews().map(row => row.id), [subject.id]);
+    // A conflicting retry of the same attempt cannot rewrite the committed decision or its review intent.
+    restarted.acceptInvestigation(subject, { ...result, decision: { ...result.decision!, summary: "Conflicting replay" } }, "other-task", false);
+    const published = restarted.publishInvestigationReview(scope, subject.id)!;
+    assert.ok(published.reviewId);
+    assert.deepEqual(published.investigation, result);
+    assert.deepEqual(restarted.history(scope).events.map(row => row.id), [subject.id]);
+    assert.deepEqual(restarted.pendingInvestigationReviews(), []);
+    const reviews = store.supervisorReviews();
+    const review = reviews.getById(published.reviewId)!;
+    const approvedText = "Read current-build.txt and record the build ID.";
+    const approved = reviews.decide(review, { action: "confirm", expectedReviewRevision: review.revision,
+        expectedEvidenceRevision: review.evidenceRevision, current: review, approvedText });
+    assert.ok(reviews.claimDelivery(approved.delivery!, review).started);
+    const receipted = reviews.recordDeliveryReceipt(approved.delivery!, { deliveryId: approved.delivery!.deliveryId, recipient: review.owner,
+        approvedText, entryId: "steering-entry", deliveredAt: Date.now() });
+
+    store = h.reopen();
+    assert.equal(store.supervisorEvents().publishInvestigationReview(scope, subject.id)?.reviewId, published.reviewId);
+    assert.deepEqual(store.supervisorReviews().list().map(review => review.id), [published.reviewId]);
+    const restored = store.supervisorReviews().getById(published.reviewId)!;
+    assert.deepEqual([restored.originalText, restored.delivery?.approvedText, restored.delivery?.receipt],
+        [steering.text, approvedText, receipted.receipt]);
 });
 
 test("persists read, independent feedback, dismissal and missed triggers in history", (t) => {

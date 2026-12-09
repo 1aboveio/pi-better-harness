@@ -27,6 +27,7 @@ export interface QueryExecutorOptions {
   queryCacheDiagnostics?: boolean;
   capacity?: number; timeoutMs?: number; maxConnections?: number; watchdogMs?: number;
   workerUrl?: URL;
+  compiledReadModel?: boolean;
   logWatchdog?: (line: string) => void;
   budgetBuffer?: SharedArrayBuffer;
   onTerminalLogsChanged?: (ids: string[]) => Promise<void>;
@@ -78,6 +79,9 @@ export class WorkQueryExecutor {
   private options: QueryExecutorOptions;
   private agentDir: string;
   readonly instanceId: string;
+  get idleForRelease() {
+    return !this.active && !this.queue.length && !this.workerConnections.size && !this.inboxRequest && !this.recoveryTimer;
+  }
   requestReasons() {
     return [...this.queue, ...(this.active ? [this.active] : [])].flatMap(query => [...query.waiters].map(waiter => ({
       kind: 'read-request', id: query.id, connection: waiter.connection, generation: this.workerGeneration,
@@ -90,8 +94,8 @@ export class WorkQueryExecutor {
 
   constructor(agentDir: string, instanceId: string, options: QueryExecutorOptions = {}) {
     this.options = options; this.instanceId = instanceId; this.agentDir = agentDir;
-    this.lag.enable();
     this.worker = this.startWorker();
+    this.lag.enable();
     const watchdogMs = this.options.watchdogMs ?? 4000;
     let previousCheck = performance.now();
     let resumedAt = previousCheck;
@@ -151,6 +155,7 @@ export class WorkQueryExecutor {
     this.probe = this.options.logWatchdog ? new Int32Array(new SharedArrayBuffer(8)) : undefined;
     const worker = new Worker(this.options.workerUrl ?? new URL("./query-worker.mjs", import.meta.url), {
       execArgv: [], workerData: { agentDir: this.agentDir, instanceId, modelOptions: { ...this.options.modelOptions, budgetBuffer: this.options.budgetBuffer },
+        compiledReadModel: this.options.compiledReadModel,
         queryCacheDiagnostics: this.options.queryCacheDiagnostics === true, probe: this.probe, heartbeat: this.heartbeat },
     });
     worker.on("message", message => {
@@ -478,16 +483,21 @@ export class WorkQueryExecutor {
     this.worker.unref();
   }
 
-  async close() {
+  async close(waitForWorkerExit = false) {
     this.closed = true;
     if (this.watchdog) clearInterval(this.watchdog);
     if (this.watchdogCheck) clearImmediate(this.watchdogCheck);
     if (this.recoveryTimer) { clearTimeout(this.recoveryTimer); this.recoveryTimer = undefined; }
+    // Embedded retirement has no subscriptions. A resync event here would let a
+    // previously unsubscribed client reopen the worker through its stale scope.
+    if (waitForWorkerExit) for (const connection of this.streams.keys()) this.detach(connection);
     this.fail(new Error("runtime-unavailable: query executor closed"));
     for (const connection of this.streams.keys()) this.detach(connection);
+    const stopped = Promise.all([this.termination, this.sourceWatches.close().catch(() => {})]);
+    if (waitForWorkerExit) { await stopped; return; }
     let timeout: ReturnType<typeof setTimeout> | undefined;
     // Bound graceful close even while native SQLite is still finishing a call.
-    await Promise.race([Promise.all([this.termination, this.sourceWatches.close().catch(() => {})]), new Promise<void>(resolve => { timeout = setTimeout(resolve, 1000); })]);
+    await Promise.race([stopped, new Promise<void>(resolve => { timeout = setTimeout(resolve, 1000); })]);
     if (timeout) clearTimeout(timeout);
   }
 }

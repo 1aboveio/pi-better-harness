@@ -1,6 +1,6 @@
 import { effectiveBackgroundPolicy } from './background-policy.ts';
 import { Check } from 'typebox/value';
-import { setImmediate as yieldTurn, setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { existsSync, openSync, closeSync, readSync, fstatSync, mkdtempSync, rmSync } from 'node:fs';
@@ -11,18 +11,11 @@ import { CatalogSources } from './catalog-sources.ts';
 import { CiRecovery, diagnoseCiRecovery, readCiStage, recoveryFreshMs, runViewArgs, type RecoveryDependencies } from './ci-recovery.ts';
 import { captureDeliveryWatch } from './delivery-drift-intake.ts';
 import type { WorkClient } from './work-client.mjs';
-import { executionOwnerAbsent, type SharedBackground } from './shared-background.ts';
+import type { BackgroundRequest } from '../../../operation-coordinator/src/background-requests.ts';
+import { executionOwnerAbsent, missingBackgroundReceipt, recoverSharedBackgroundReservations, type SharedBackground } from './shared-background.ts';
 import { ENTITY_BUDGET } from './work-budget.ts';
 // @ts-expect-error Generated canonical coordinator.
 import { SHARED_EXECUTION_CAPACITY } from './domain/coordinator/src/shared-subagent-launch.mjs';
-import type { BackgroundRequest } from '../../../operation-coordinator/src/background-requests.ts';
-
-function missingBackgroundReceipt(request: BackgroundRequest, absent: boolean) {
-    const notLaunched = absent && request.state === 'accepted';
-    const text = notLaunched ? 'The original host exited before dispatch.'
-        : 'Accepted Background request has an uncertain outcome; inspect its exact operations before issuing new work.';
-    return { content: [{ type: 'text', text }], details: { status: notLaunched ? 'not_launched' : 'outcome_unknown', operations: request.operations } };
-}
 /** Fixed canonical adapter. It never owns a native parent transcript. */
 export async function createBackgroundTools(root: string, instance: string, draining: () => boolean = () => false, observe?: (scope: Record<string, unknown>) => Promise<any>, verificationMs = 30000,
     trace?: (slot: number, phase: 'queued' | 'executing' | 'recovery' | 'read-pending' | 'read-returned' | 'tool-pending' | 'tool-returned' | 'settled') => void,
@@ -38,20 +31,6 @@ export async function createBackgroundTools(root: string, instance: string, drai
     const [ci, processTools, runnerStore] = await Promise.all([load('ci-observation'), load('process'), load('supervisor/store')]);
     const supervisor = shared && (await load('supervisor/supervisor')).createLocalSupervisor({ directory: shared.supervisorDirectory, generationLease });
     const lease = acquireMutationStore(root, shared && true);
-    async function writeSharedNotification<T>(write: () => T): Promise<T> {
-        const deadline = performance.now() + 1000;
-        for (;;) {
-            shared?.verify();
-            try { return write(); }
-            catch (error) {
-                // The coordinator only reports store-busy for a failed BEGIN IMMEDIATE.
-                // A claim with an unknown outcome must never be retried.
-                if ((error as NodeJS.ErrnoException).code !== 'store-busy' || draining() || performance.now() >= deadline) throw error;
-                await delay(25);
-                if (draining() || performance.now() >= deadline) throw error;
-            }
-        }
-    }
     const unknownWriters = new Map<string, number>();
     let journal: ReturnType<typeof lease.store.backgroundRequests>;
     let pi: any, service: any, session: any, runtime: any, current: any;
@@ -159,11 +138,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
     };
     try {
         journal = lease.store.backgroundRequests();
-        if (shared) {
-            for (const request of journal.sharedUnfinishedReservations(ENTITY_BUDGET) as BackgroundRequest[]) {
-                if (executionOwnerAbsent(request.writerFence)) journal.recoverShared(request, missingBackgroundReceipt(request, true), executionOwnerAbsent);
-            }
-        }
+        if (shared) recoverSharedBackgroundReservations(journal, ENTITY_BUDGET);
         // Durable exact identities survive an interrupted RPC. Recover only
         // pending indexed batches and yield between them; never redispatch.
         while (!shared) {
@@ -252,6 +227,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
     }
     return {
         get busy() { return pending > 0; },
+        get idleForSharedRelease() { return !!shared && pending === 0 && deliveries.size === 0; },
         lifecycleReasons() {
             const now = Date.now(), reasons: any[] = journal.lifecycleReasons().map((reason: any) => ({ ...reason,
                 management: { instance } }));
@@ -293,26 +269,9 @@ export async function createBackgroundTools(root: string, instance: string, drai
                 const sharedLog = shared && record.tool === '__background_log';
                 const sharedRead = shared && ['list', 'status', 'log'].includes(action);
                 const sharedSpawn = action === 'spawn' && ['bg_task', 'bg_task_spawn'].includes(record.tool) && !record.params?.ssh;
-                const sharedNotification = shared && ['__background_poll', '__background_receipt'].includes(record.tool);
                 if (shared && (record.version !== 2 || record.owner.kind !== 'parent-session'
-                    || record.pid !== shared.owner.pid || record.start !== shared.owner.start || !sharedStop && !sharedLog && !sharedNotification && !sharedRead && !sharedSpawn)) {
+                    || record.pid !== shared.owner.pid || record.start !== shared.owner.start || !sharedStop && !sharedLog && !sharedRead && !sharedSpawn)) {
                     throw new Error('not_accepted: Embedded Background supports local spawn, list, status, log and exact cancellation. Choose Managed and restart Pi for other operations.');
-                }
-                if (sharedNotification) {
-                    if (record.tool === '__background_receipt') {
-                        return { receipted: record.params?.delivered === true && typeof record.params.token === 'string'
-                            && await writeSharedNotification(() => lease.store.receiptSharedParentCallback(record.owner, record.params.token, instance)) };
-                    }
-                    const snapshot = await observe?.({ background: true, cwd: record.owner.workspace, sessionId: record.owner.sessionId });
-                    const tasks = snapshot?.rows.filter(({ meta }: any) => meta.durable && !meta.callbackPending &&
-                        (!meta.parentRecipient?.branchId || record.branchIds.includes(meta.parentRecipient.branchId))).map(({ meta }: any) => meta);
-                    const operations = await writeSharedNotification(() => lease.store.claimSharedParentCallbacks(record.owner, record.branchIds, instance));
-                    return { status: snapshot?.status, tasks, deliveries: operations.map((operation: import('../../../operation-coordinator/src/types.ts').OperationRecord) => ({
-                        token: operation.operationId, receiptId: `background-terminal:${operation.operationId}`,
-                        notification: { operationId: operation.operationId, taskId: operation.taskId, status: operation.terminalOutcome,
-                            origin: { cwd: operation.owner.workspace, sessionId: operation.owner.sessionId }, branchId: operation.owner.branchId,
-                            outcome: operation.terminalOutcome, event: { summary: `Background task ${operation.taskId} ${operation.terminalOutcome}.` } },
-                    })) };
                 }
                 if (sharedStop || sharedLog) {
                     const id = record.params?.id;
