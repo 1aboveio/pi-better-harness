@@ -18,6 +18,7 @@ import { columnJson, columnText, getRow, getRows, isUniqueViolation, run, } from
 import { describeOwnerDiff, normalizeOwner, optionalText, requireBoolean, requireCounter, requireEnum, requireEvidenceKind, requireId, requireObserver, requireOptionalCounter, requireText, sameOwner, } from "./validate.domain.mjs";
 import { mapOutbox } from "./rows.domain.mjs";
 import { settleWaitsForOperation } from "./waits.domain.mjs";
+import { assertEvidencePathAvailable } from "./background-retention-evidence.domain.mjs";
 import { bumpChangeRevision } from "./discovery.domain.mjs";
 const HEALTH_VALUES = ["active", "unmonitored", "lost"];
 const OUTCOME_VALUES = ["succeeded", "failed", "cancelled", "lost"];
@@ -265,6 +266,7 @@ export function recordTerminalOutcome(ctx, input) {
         }
         const at = ctx.now();
         evidence.forEach((item, ordinal) => {
+            assertEvidencePathAvailable(ctx, item.ref);
             run(ctx, `INSERT INTO operation_evidence (
                     operation_id, terminal_revision, ordinal, kind, ref, summary, detail_lost, bytes, captured_at
                 ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)`, operationId, ordinal, item.kind, item.ref, item.summary ?? null, item.detailLost ? 1 : 0, item.bytes ?? null, at);

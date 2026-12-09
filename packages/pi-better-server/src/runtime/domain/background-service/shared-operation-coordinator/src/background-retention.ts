@@ -1,5 +1,6 @@
 // Generated from packages/operation-coordinator/src/background-retention.ts. Do not edit directly.
 import { randomUUID } from "node:crypto";
+import { BACKGROUND_RETENTION_TABLE as TABLE, installEvidencePathFence, pinnedArtifactPaths } from "./background-retention-evidence.ts";
 import { bumpChangeRevision } from "./discovery.ts";
 import { getOperation } from "./operations.ts";
 import { resultSupervision } from "./result-supervision.ts";
@@ -9,10 +10,11 @@ import { requireCounter, requireId } from "./validate.ts";
 import type { OperationRecord } from "./types.ts";
 
 export const BACKGROUND_RETENTION_BATCH = 16;
-const TABLE = "background_history_retention";
-
 function installFence(ctx: StoreContext) {
-    if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", TABLE)) return;
+    if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", TABLE)) {
+        installEvidencePathFence(ctx);
+        return;
+    }
     ctx.db.exec(`CREATE TABLE ${TABLE} (
         operation_id TEXT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, token TEXT NOT NULL,
         reserved_at INTEGER NOT NULL, removed_at INTEGER
@@ -27,6 +29,7 @@ function installFence(ctx: StoreContext) {
             BEFORE ${event} ON ${table} WHEN EXISTS (SELECT 1 FROM ${TABLE} WHERE ${match})
             BEGIN SELECT RAISE(ABORT, 'background-history-retention: operation is fenced'); END`);
     }
+    installEvidencePathFence(ctx);
 }
 
 function references(ctx: StoreContext, op: OperationRecord, cutoff: number, fenceInstalled: boolean): string[] {
@@ -53,9 +56,7 @@ function references(ctx: StoreContext, op: OperationRecord, cutoff: number, fenc
 
 type Inspect = (operation: OperationRecord, grant: ReturnType<typeof resultSupervision>, isPinned: (paths: string[]) => boolean) => string[];
 
-function inspectArtifacts(ctx: StoreContext, op: OperationRecord, inspect: Inspect): string[] {
-    const isPinned = (paths: string[]) => !!getRow(ctx, `SELECT 1 FROM evidence_pins
-        WHERE released_at IS NULL AND ref IN (SELECT value FROM json_each(?)) LIMIT 1`, JSON.stringify(paths));
+function inspectArtifacts(ctx: StoreContext, op: OperationRecord, inspect: Inspect, isPinned = pinnedArtifactPaths(ctx)): string[] {
     return inspect(op, resultSupervision(ctx, op.operationId), isPinned);
 }
 
@@ -65,11 +66,12 @@ export function previewBackgroundHistory(ctx: StoreContext, cutoff: number, limi
     const cursor = after === undefined ? "" : requireId("after", after);
     const fenceInstalled = !!getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", TABLE);
     const rows = getRows(ctx, "SELECT * FROM operations WHERE operation_id>? ORDER BY operation_id LIMIT ?", cursor, limit + 1);
+    const isPinned = pinnedArtifactPaths(ctx);
     const records = rows.slice(0, limit).map(row => {
         const op = mapOperation(row);
         const reasons = references(ctx, op, cutoff, fenceInstalled);
         if (!reasons.length) {
-            try { reasons.push(...inspectArtifacts(ctx, op, inspect)); }
+            try { reasons.push(...inspectArtifacts(ctx, op, inspect, isPinned)); }
             catch (error) { reasons.push(error instanceof Error ? error.message : String(error)); }
         }
         return { operationId: op.operationId, taskId: op.taskId, terminalAt: op.terminalAt, reasons };

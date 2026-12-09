@@ -19,6 +19,7 @@ import { taskDeadline } from "./task-lifetime.domain.mjs";
 import { randomUUID } from "node:crypto";
 import { StoreError } from "./errors.domain.mjs";
 import { acknowledgeGenerationOutbox, enqueueReadyGeneration, releaseGenerationPins, voidGenerationOutbox, } from "./outbox.domain.mjs";
+import { assertEvidencePathAvailable } from "./background-retention-evidence.domain.mjs";
 import { dependencyState, getOperationRow, latestWaitGeneration, mapClaim, mapEvidencePin, mapEvidenceRead, mapWait, ownerFromRow, readPins, readWait, readWaitRow, requireClaim, requireWait, requireWaitRow, } from "./rows.domain.mjs";
 import { columnNullableText, columnNumber, columnText, getRow, getRows, isUniqueViolation, run, } from "./sqlite.domain.mjs";
 import { describeOwnerDiff, normalizeOwner, optionalText, requireBoolean, requireCounter, requireEnum, requireId, requireText, sameOwner, } from "./validate.domain.mjs";
@@ -178,8 +179,10 @@ export function settleWaitsForOperation(ctx, operation, at) {
                 outcome.inspectedAt = null;
                 run(ctx, "UPDATE assignment_outcomes SET record_json = ? WHERE assignment_id = ?", JSON.stringify(outcome), outcome.assignmentId);
                 for (const evidence of getRows(ctx, "SELECT * FROM operation_evidence WHERE operation_id = ? AND terminal_revision = ?", operation.operationId, operation.terminalRevision)) {
+                    const ref = columnText(evidence, "ref");
+                    assertEvidencePathAvailable(ctx, ref);
                     run(ctx, `INSERT OR IGNORE INTO evidence_pins (pin_id, wait_id, generation, operation_id, terminal_revision, kind, ref, summary, detail_lost, bytes, pinned_at)
-                        VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`, `pin_${randomUUID()}`, columnText(terminalAssignment, "event_id"), operation.operationId, operation.terminalRevision, columnText(evidence, "kind"), columnText(evidence, "ref"), columnNullableText(evidence, "summary"), columnNumber(evidence, "detail_lost"), evidence.bytes, at);
+                        VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`, `pin_${randomUUID()}`, columnText(terminalAssignment, "event_id"), operation.operationId, operation.terminalRevision, columnText(evidence, "kind"), ref, columnNullableText(evidence, "summary"), columnNumber(evidence, "detail_lost"), evidence.bytes, at);
                 }
             }
             continue;
@@ -699,6 +702,7 @@ export function recordEvidencePin(ctx, input) {
         }
         const at = ctx.now();
         const pinId = `pin_${randomUUID()}`;
+        assertEvidencePathAvailable(ctx, ref);
         const changes = run(ctx, `INSERT OR IGNORE INTO evidence_pins (
                 pin_id, wait_id, generation, operation_id, terminal_revision,
                 kind, ref, summary, detail_lost, bytes, pinned_at

@@ -12,6 +12,7 @@ import { setUpgradeFence } from "./upgrade.ts";
 import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback, type ParentCallbackScope, type ParentCallbackPage, type RecentBackgroundTerminalPage } from './background-parent-callbacks.ts';
 import { BackgroundRequests } from "./background-requests.ts";
 import { previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.ts";
+import { BACKGROUND_RETENTION_TABLE, installEvidencePathFence } from "./background-retention-evidence.ts";
 import { StoreError } from "./errors.ts";
 import { SubagentLaunchJournal } from "./subagent-launch.ts";
 import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.ts";
@@ -426,6 +427,9 @@ export function openStore(options: StoreOptions): Store {
             if (schema === SCHEMA_VERSION || fresh) {
                 ensureSchema(ctx, schema);
                 ensureAssignmentChanges(ctx);
+            }
+            if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", BACKGROUND_RETENTION_TABLE)) {
+                installEvidencePathFence(ctx);
             }
             installCoordination(ctx, schema, protocol);
             if (options.sharedBackground && fresh) {
