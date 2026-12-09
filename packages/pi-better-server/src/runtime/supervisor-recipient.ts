@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { closeSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -8,6 +9,10 @@ import { isSqliteLockContention } from "./log-checkpoints.ts";
 import { reviewRevision } from "./supervisor-admission.ts";
 import { isEventScenario } from "./supervisor-scenarios.ts";
 import { isSupervisorScopeRevision, unknownSupervisorObservation, type SupervisorSubjectObservation } from "./supervisor-scope.ts";
+// @ts-expect-error Generated canonical coordinator.
+import { supervisorRecipientHintPath } from "./domain/coordinator/src/supervisor-recipient-hint.mjs";
+
+export { supervisorRecipientHintPath };
 
 export const SUPERVISOR_RECIPIENT_COMMAND = "runtime_supervisor_recipient";
 export const SUPERVISOR_RECIPIENT_PAGE_SIZE = 16;
@@ -23,7 +28,7 @@ export type SupervisorWake = { type: typeof SUPERVISOR_RECIPIENT_EVENT; reviewId
 type CheckEvidence = boolean | SupervisorSubjectObservation;
 type Attachment = { authority: unknown; scope: RecipientScope; wake: (event: SupervisorWake) => void; writerId: string; events: boolean;
   checks: Map<string, (evidence: CheckEvidence | undefined) => void> };
-type Journal = Pick<SupervisorReviews, "recipientDeliveries" | "claimDelivery" | "releaseUnsentDeliveryClaim" | "recordDeliveryReceipt" | "invalidate">;
+type Journal = Pick<SupervisorReviews, "recipientRevision" | "recipientDeliveries" | "claimDelivery" | "releaseUnsentDeliveryClaim" | "recordDeliveryReceipt" | "invalidate">;
 
 function recipientKey({ workspace, sessionId }: RecipientScope) {
   return JSON.stringify([workspace, sessionId]);
@@ -162,7 +167,11 @@ export class SupervisorRecipientRuntime {
       this.sockets.set(socket, attachment);
       this.recipients.set(recipientKey(scope), attachment);
       this.attached?.(scope, grant.supervisorSessionFile);
-      return { status: "attached", writerId: attachment.writerId };
+      if (process.platform !== "win32") {
+        try { closeSync(openSync(supervisorRecipientHintPath(this.agentDir, scope), "wx", 0o600)); }
+        catch { /* A marker may already exist. The revision also supports repair without a watch. */ }
+      }
+      return { status: "attached", writerId: attachment.writerId, recipientRevision: this.reviews().recipientRevision(scope) };
     }
     if (action === "verify-event" || action === "verify-scope" || action === "observe-subject") {
       const attachment = this.sockets.get(socket);
@@ -183,6 +192,10 @@ export class SupervisorRecipientRuntime {
     }
     const attachment = this.sockets.get(socket);
     if (!attachment) throw new Error("Supervisor recipient requires an authenticated Pi attachment");
+    if (action === "revision") {
+      this.admission.verifyRevisionGrant(attachment.authority, socket);
+      return { revision: this.reviews().recipientRevision(attachment.scope) };
+    }
     this.admission.verify(attachment.authority, socket);
     const reviews = this.reviews();
     if (action === "list") {
