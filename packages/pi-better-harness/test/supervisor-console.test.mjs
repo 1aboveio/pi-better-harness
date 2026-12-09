@@ -1177,11 +1177,12 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const scope = {workspace:root, sessionId:manager.getSessionId()};
   let observed;
   for (let i = 0; i < 30; i++) {
-    observed = await api("events", scope);
+    observed = await api("events", {...scope, trigger:"healthy-wait"});
     if (observed.events.length) break;
     await delay(100);
   }
   assert.equal(observed.events[0]?.gate.result, "skip", JSON.stringify(observed));
+  const waitAt = observed.events[0].at;
   const steering = session => session.getEntries().filter(entry => entry.customType === "pi-better-harness:supervisor-delivery");
   await browser("find", "role", "link", "click", "--name", "Supervisor Events", "--exact");
   await browser("wait", "--text", "Rule Skip").catch(async error => {
@@ -1787,9 +1788,13 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   const ids = Array.from({length:17}, (_, index) => `reconnect-${index}`);
   const history = openStore({path:join(ownerDir, "operation-coordinator.sqlite")});
   try {
-    for (const [ownerScope, eventIds] of [[scope, ids], [foreignScope, ["peer-queued"]]]) {
+    for (const [ownerScope, eventIds, at] of [
+      [scope, ids, 1],
+      [foreignScope, ["peer-queued"], waitAt],
+      [{...scope, workspace:join(root, "other-workspace")}, ["other-workspace-wait"], waitAt],
+    ]) {
       for (const id of eventIds) history.supervisorEvents().record(ownerScope, {
-        id, trigger:"healthy-wait", at:1, branch:"older-branch", outcome:"older-outcome", outcomeRevision:"older-revision",
+        id, trigger:"healthy-wait", at, branch:"older-branch", outcome:"older-outcome", outcomeRevision:"older-revision",
         settingsRevision:"older-setting", evidenceRevision:id, evidence:"An earlier wait", timing:"Registered wait",
         gate:{source:"Rule", result:"skip", reason:"Registered wait"},
       });
@@ -2046,11 +2051,11 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
     assert.deepEqual([verified.effect.behavior, verified.effect.verification, verified.effect.attribution], ["observed", "verified", "unknown"]);
     const handoffMetrics = await api("pilot-metrics", {...handoffScope, from:row.at, through:row.at});
     assert.deepEqual(handoffMetrics.evidencedRecoveries, {count:1, deliveries:1, otherProgress:"unverified"});
-    const waitMetrics = await api("pilot-metrics", {...scope, from:observed.events[0].at, through:observed.events[0].at});
-    assert.equal(waitMetrics.missedReports.count, 1);
-    assert.equal(waitMetrics.missedReports.unobservedProblems, null);
+    const waitMetrics = await api("pilot-metrics", {...scope, from:waitAt, through:waitAt});
+    assert.deepEqual(waitMetrics.missedReports, {count:1, observations:1, unobservedProblems:null});
     t.diagnostic(JSON.stringify({case:"1175 scenario replay", stale:stale.id, scopeReceipt:scopeReceipt.entryId, recovery:recommendation.id,
-      verifiedHandoff:verified.effect.evidence.entryId, planMetrics:metrics, recoveryMetrics:measured, unknownCoverage:absent.subjectObservation.coverage}));
+      verifiedHandoff:verified.effect.evidence.entryId, planMetrics:metrics, recoveryMetrics:measured,
+      healthyWaitMetrics:{scope, from:waitAt, through:waitAt, missedReports:waitMetrics.missedReports}, unknownCoverage:absent.subjectObservation.coverage}));
   });
 
   if (process.env.PI_SUPERVISOR_HANDOFF_PILOT === "1") {
