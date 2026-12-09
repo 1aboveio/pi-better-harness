@@ -30,7 +30,7 @@ function offerEmbedded(pi) {
       const detach = host.attachSubagentRecipient({
         scope: recipient.scope,
         enqueue(event) {
-          process.send({ replay: event.id });
+          process.send({ replay: event.id, at: Date.now() });
           recipient.enqueue(event);
         },
         reconcile(receipt, recover) {

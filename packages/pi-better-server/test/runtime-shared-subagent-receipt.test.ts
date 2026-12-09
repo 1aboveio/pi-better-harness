@@ -3,16 +3,16 @@ import { fork } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { openStore, SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } from "../../operation-coordinator/index.ts";
-import { sharedSubagentOwnerKey } from "../../operation-coordinator/src/shared-subagent-launch.ts";
+import { SharedSubagentLaunchJournal, sharedSubagentOwnerKey } from "../../operation-coordinator/src/shared-subagent-launch.ts";
+import { createContext, openDatabase } from "../../operation-coordinator/src/sqlite.ts";
 
 type Scope = { workspace: string; sessionId: string; branchIds: string[] };
-type ForegroundEvent = { attached?: Scope; reconciled?: true; replay?: string; phase?: string };
+type ForegroundEvent = { attached?: Scope; reconciled?: true; replay?: string; at?: number; phase?: string };
 
 const foregroundFixture = fileURLToPath(new URL("./support/subagent-receipt-foreground.mjs", import.meta.url));
 const lookupBudget = 8500;
@@ -29,7 +29,10 @@ for (const exitKind of ["clean", "abrupt"]) {
       mkdirSync(state, { mode: 0o700 });
       const path = join(state, SHARED_BACKGROUND_DATABASE);
       const store = openStore({ path, sharedBackground: true });
-      const db = new DatabaseSync(path, { readOnly: true });
+      try { store.sharedSubagentLaunchJournal(); } finally { store.close(); }
+      const db = openDatabase(path, { busyTimeoutMs: 5000 });
+      const context = createContext(db);
+      const journal = new SharedSubagentLaunchJournal(context, () => {});
       const children: ReturnType<typeof foreground>[] = [];
       const a = SessionManager.create(root, sessions);
       const before = a.appendMessage({ role: "user", content: "Original request", timestamp: Date.now() });
@@ -40,12 +43,16 @@ for (const exitKind of ["clean", "abrupt"]) {
       const initialBranch = a.getBranch().map(entry => entry.id);
       const file = a.getSessionFile()!, sessionId = a.getSessionId();
       const b = SessionManager.open(file);
-      const journal = store.sharedSubagentLaunchJournal();
       const notice = db.prepare("SELECT owner, outcome, claimed, entry FROM shared_subagent_notifications_v1 WHERE id=?");
       const writer = { instance: "fixture-writer", pid: process.pid, start: "fixture-start" };
       const eventId = (id: string) => `shared-subagent:${id}`;
       const appendCallback = (manager: SessionManager, id: string) => manager.appendCustomMessageEntry(
         "background-completion-batch", "Completed worker", true, { completionEventIds: [eventId(id)] });
+      const callbackIds = (id: string) => SessionManager.open(file).getEntries().filter(entry => {
+        const message = entry.type === "custom_message" ? entry : entry.type === "message" && entry.message.role === "custom" ? entry.message : undefined;
+        return message?.customType === "background-completion-batch"
+          && (message.details as { completionEventIds?: string[] } | undefined)?.completionEventIds?.includes(eventId(id));
+      }).map(entry => entry.id);
       const claim = (id: string, branchId = anchor, ownerSession = sessionId) => {
         const owner = sharedSubagentOwnerKey({ workspace: root, sessionId: ownerSession, branchId });
         journal.accept(owner, id, "fixture-digest", writer);
@@ -53,8 +60,12 @@ for (const exitKind of ["clean", "abrupt"]) {
         journal.prepare(owner, id, writer, { id, sessionId: id, capacityOwner: writer, permissions: {}, recipe: {},
           lease: "fixture-lease", leasePath: "unused", preflightPath: "unused", preflightDigest: "fixture-digest" });
         journal.finish(owner, id, writer, { id });
-        assert.equal(journal.settle(id, writer, "completed", id), true);
-        assert.equal(journal.claimNotification(id, [owner]), true);
+        // Publish the fixture's already-claimed state as one commit so live
+        // recipients cannot observe a fresh notification during staging.
+        context.transaction(() => {
+          assert.equal(journal.settle(id, writer, "completed", id), true);
+          assert.equal(journal.claimNotification(id, [owner]), true);
+        });
         assert.deepEqual(journal.pendingNotifications([owner]), []);
         return owner;
       };
@@ -99,7 +110,11 @@ for (const exitKind of ["clean", "abrupt"]) {
           try { assert.deepEqual(await exit, abrupt ? { code: null, signal: "SIGKILL" } : { code: 0, signal: null }, output); }
           finally { clearTimeout(timer); }
         }
-        return { child, exit, stop, messages, attached: () => observed("recipient attachment", () => messages.find(event => event.attached)?.attached),
+        function assertNoReplay() {
+          const replays = messages.filter(event => event.replay);
+          assert.deepEqual(replays, [], `${role} Pi ${child.pid} enqueued a staged notification`);
+        }
+        return { child, exit, stop, assertNoReplay, attached: () => observed("recipient attachment", () => messages.find(event => event.attached)?.attached),
           reconciled: () => observed("recipient reconciliation", () => messages.find(event => event.reconciled)) };
       }
 
@@ -139,9 +154,8 @@ for (const exitKind of ["clean", "abrupt"]) {
 
         const abrupt = exitKind === "abrupt";
         await Promise.all([originalA.stop(abrupt), originalB.stop(abrupt)]);
-        for (const original of [originalA, originalB]) {
-          assert.equal(original.messages.some(event => event.replay), false);
-        }
+        for (const original of [originalA, originalB]) original.assertNoReplay();
+        assert.deepEqual(callbackIds(id), [entry]);
         assert.equal(notice.get(id)?.entry, abrupt ? null : entry, "clean teardown alone acknowledges the saved callback");
         for (const foreignId of refused.keys()) assert.equal(notice.get(foreignId)?.entry, null, foreignId);
 
@@ -151,19 +165,15 @@ for (const exitKind of ["clean", "abrupt"]) {
         await fresh.reconciled();
         assert.deepEqual({ ...notice.get(id) }, { owner, outcome: "completed", claimed: 1, entry });
         await fresh.stop(false);
-        assert.equal(fresh.messages.some(event => event.replay), false);
+        fresh.assertNoReplay();
         for (const [foreignId, foreignOwner] of refused) {
           assert.deepEqual({ ...notice.get(foreignId) }, { owner: foreignOwner, outcome: "completed", claimed: 1, entry: null }, foreignId);
         }
-        const callbacks = SessionManager.open(file).getEntries().filter(candidate => candidate.type === "custom_message" &&
-          candidate.customType === "background-completion-batch" &&
-          (candidate.details as { completionEventIds?: string[] } | undefined)?.completionEventIds?.includes(eventId(id)));
-        assert.deepEqual(callbacks.map(callback => callback.id), [entry]);
+        assert.deepEqual(callbackIds(id), [entry]);
       } finally {
         for (const { child } of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
         await Promise.allSettled(children.map(child => child.exit));
         db.close();
-        store.close();
         rmSync(root, { force: true, recursive: true });
       }
     });
