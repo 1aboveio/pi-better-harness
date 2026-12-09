@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { foregroundProfile, isHostedRuntime } from "../shared-runtime-profile.ts";
-import { isEmbeddedInstallation, loadRetainedForeground, retainInstalledGeneration, type Generation } from "../runtime-generation/generation.ts";
+import { isInstalledForegroundGeneration, loadRetainedForeground, retainForegroundGeneration, type Generation } from "../runtime-generation/generation.ts";
 
 export default async function subagents(pi: ExtensionAPI) {
   const agent = getAgentDir();
@@ -10,7 +10,7 @@ export default async function subagents(pi: ExtensionAPI) {
   if (profile?.modes.backgroundTasks.effectiveMode === "auto" && profile.modes.subagents.effectiveMode !== "managed") {
     const installed = fileURLToPath(new URL("../../", import.meta.url)).replace(/[/\\]$/, "");
     try {
-      if (isEmbeddedInstallation(agent, installed)) generation = retainInstalledGeneration(agent, installed);
+      if (isInstalledForegroundGeneration(agent, installed)) generation = await retainForegroundGeneration(agent, installed);
     } catch {
       // The Background startup profile reports the retention refusal. Keep independent Subagents available.
     }

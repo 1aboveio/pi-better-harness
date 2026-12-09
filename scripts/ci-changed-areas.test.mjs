@@ -105,6 +105,8 @@ test("Windows checks follow their packages, shared sources and generation script
     "scripts/sync-shared-ssh-core.mjs",
     "scripts/fixtures/windows-auto-subagents.mjs",
     "scripts/fixtures/windows-embedded-state.mjs",
+    "scripts/fixtures/windows-runtime-generation.mjs",
+    "packages/pi-better-server/test/installed-embedded-windows.acceptance.mjs",
     "scripts/verify-windows-runtime-user.ps1",
   ]) assert.equal(selectAreas([path]).windows, true, path);
 

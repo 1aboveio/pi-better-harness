@@ -1,6 +1,6 @@
 import { effectiveBackgroundPolicy } from './background-policy.ts';
 import { Check } from 'typebox/value';
-import { setImmediate as yieldTurn } from 'node:timers/promises';
+import { setImmediate as yieldTurn, setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { existsSync, openSync, closeSync, readSync, fstatSync, mkdtempSync, rmSync } from 'node:fs';
@@ -38,6 +38,20 @@ export async function createBackgroundTools(root: string, instance: string, drai
     const [ci, processTools, runnerStore] = await Promise.all([load('ci-observation'), load('process'), load('supervisor/store')]);
     const supervisor = shared && (await load('supervisor/supervisor')).createLocalSupervisor({ directory: shared.supervisorDirectory, generationLease });
     const lease = acquireMutationStore(root, shared && true);
+    async function writeSharedNotification<T>(write: () => T): Promise<T> {
+        const deadline = performance.now() + 1000;
+        for (;;) {
+            shared?.verify();
+            try { return write(); }
+            catch (error) {
+                // The coordinator only reports store-busy for a failed BEGIN IMMEDIATE.
+                // A claim with an unknown outcome must never be retried.
+                if ((error as NodeJS.ErrnoException).code !== 'store-busy' || draining() || performance.now() >= deadline) throw error;
+                await delay(25);
+                if (draining() || performance.now() >= deadline) throw error;
+            }
+        }
+    }
     const unknownWriters = new Map<string, number>();
     let journal: ReturnType<typeof lease.store.backgroundRequests>;
     let pi: any, service: any, session: any, runtime: any, current: any;
@@ -287,12 +301,12 @@ export async function createBackgroundTools(root: string, instance: string, drai
                 if (sharedNotification) {
                     if (record.tool === '__background_receipt') {
                         return { receipted: record.params?.delivered === true && typeof record.params.token === 'string'
-                            && lease.store.receiptSharedParentCallback(record.owner, record.params.token, instance) };
+                            && await writeSharedNotification(() => lease.store.receiptSharedParentCallback(record.owner, record.params.token, instance)) };
                     }
                     const snapshot = await observe?.({ background: true, cwd: record.owner.workspace, sessionId: record.owner.sessionId });
                     const tasks = snapshot?.rows.filter(({ meta }: any) => meta.durable && !meta.callbackPending &&
                         (!meta.parentRecipient?.branchId || record.branchIds.includes(meta.parentRecipient.branchId))).map(({ meta }: any) => meta);
-                    const operations = lease.store.claimSharedParentCallbacks(record.owner, record.branchIds, instance);
+                    const operations = await writeSharedNotification(() => lease.store.claimSharedParentCallbacks(record.owner, record.branchIds, instance));
                     return { status: snapshot?.status, tasks, deliveries: operations.map((operation: import('../../../operation-coordinator/src/types.ts').OperationRecord) => ({
                         token: operation.operationId, receiptId: `background-terminal:${operation.operationId}`,
                         notification: { operationId: operation.operationId, taskId: operation.taskId, status: operation.terminalOutcome,

@@ -263,8 +263,22 @@ try {
       try { return json(installedHarness).version === artifacts.interrupted[harness]; }
       catch { return false; }
     });
-    const probes = await Promise.all([launch("update-in-flight-1", modules, true), launch("update-in-flight-2", modules, true)]);
-    await Promise.all(probes.map(close));
+    // npm may already have retired Server while its tarball is held. Exercise
+    // that missing-module case on filesystems that still expose the old copy.
+    const windowsOnly = join(modules, server, "src/runtime/windows-directory.ts");
+    const heldWindowsOnly = join(root, "windows-directory-held.ts");
+    if (existsSync(windowsOnly)) renameSync(windowsOnly, heldWindowsOnly);
+    let probes;
+    try {
+      assert.equal(existsSync(windowsOnly), false);
+      probes = await Promise.all([launch("update-in-flight-1", modules, true), launch("update-in-flight-2", modules, true)]);
+      await Promise.all(probes.map(close));
+      assert.equal((await a.request({ action: "lazy" })).serverVersion, versionsA[2]);
+      process.kill(report.originalWorker.pid, 0);
+      process.kill(report.originalCommandPid, 0);
+    } finally {
+      if (existsSync(heldWindowsOnly)) renameSync(heldWindowsOnly, windowsOnly);
+    }
     assert.ok(alive(interrupted), "startup must be checked before npm exits");
     stop(interrupted);
     const killed = await interrupted.exited;
@@ -272,7 +286,7 @@ try {
     const afterKill = await launch("update-interrupted-start", modules, true);
     await close(afterKill);
     assert.deepEqual(readdirSync(state).sort(), beforeInterrupted);
-    report.interrupted = { pid: interrupted.child.pid, ...killed, log: interrupted.log,
+    report.interrupted = { pid: interrupted.child.pid, ...killed, log: interrupted.log, windowsHelperAbsentDuringProbes: true,
       installedVersion: json(installedHarness).version, lockVersion: json(join(npm, "package-lock.json")).packages[`node_modules/${harness}`].version,
       probes: [...probes, afterKill].map(host => host.ready) };
     assert.equal(report.interrupted.installedVersion, artifacts.interrupted[harness]);

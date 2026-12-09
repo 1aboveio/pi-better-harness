@@ -226,11 +226,45 @@ function verifyStartupProfile(directory, entries, modes) {
     });
   }
 }
+function verifyGeneration(directory) {
+  const fixture = "windows-runtime-generation.mjs";
+  copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), join(directory, fixture));
+  execFileSync(process.execPath, [fixture, "--generation-test", join(root, "generation"), npm, ...candidates], {
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
+  });
+}
+function verifyEmbedded(directory) {
+  const tests = join(directory, "test");
+  mkdirSync(tests);
+  // The staged TypeScript fixtures import the ESM-only Pi SDK packages.
+  writeFileSync(join(tests, "package.json"), '{"type":"module"}', { flag: "wx" });
+  for (const path of ["installed-embedded-windows.acceptance.mjs", "support/subagent-offline-model.ts", "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"]) {
+    const dest = join(tests, path);
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(fileURLToPath(new URL(`../packages/pi-better-server/test/${path}`, import.meta.url)), dest);
+  }
+  execFileSync(process.execPath, ["windows-runtime-generation.mjs", "--embedded-test", join(root, "embedded"), npm, ...candidates], {
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 360000,
+  });
+}
 try {
   if (directSuite !== "standalone") {
     mkdirSync(install);
     npmRun(install, ["install", ...candidates, ...sdk]);
-    if (!registry && !baseline) verifyDoctor(install);
+    if (directSuite === "harness") {
+      const failures = [];
+      for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration], ["runtime-embedded", verifyEmbedded]]) {
+        console.log(JSON.stringify({ check, status: "started" }));
+        try {
+          verify(install);
+          console.log(JSON.stringify({ check, status: "passed" }));
+        } catch (error) {
+          failures.push(error);
+          console.error(JSON.stringify({ check, status: "failed", message: error.message }), error);
+        }
+      }
+      if (failures.length) throw failures[0];
+    } else if (!registry && !baseline) verifyDoctor(install);
   }
   if (directOnly) {
     if (directSuite !== "standalone") {

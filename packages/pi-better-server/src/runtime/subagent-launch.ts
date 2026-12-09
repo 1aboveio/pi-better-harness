@@ -1,10 +1,10 @@
 import { effectiveBackgroundPolicy } from './background-policy.ts';
-import { existsSync, mkdirSync, lstatSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { acquireMutationStore } from "./mutation-store.ts";
-import { type SharedBackground } from "./shared-background.ts";
-import { isPrivateRuntimePath } from "./windows-native.ts";
+import { sharedDirectoryIdentity, type SharedBackground } from "./shared-background.ts";
+import { windowsExecutionOwnerStatus } from "./windows-native.ts";
 import type { EmbeddedSubagentRecipient } from "../../../harness-settings/runtime-profile.ts";
 import type { SharedSubagentLaunchJournal } from "../../../operation-coordinator/src/shared-subagent-launch.ts";
 // @ts-expect-error Generated canonical coordinator implementation.
@@ -19,6 +19,7 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
   const owner = { ...shared.owner, start: sharedProcessStartToken(process.pid) };
   if (!owner.start) throw new Error("coordination-compatibility: shared Subagent host identity unavailable");
   const executionOwnerAbsent = (writer: typeof shared.owner) => {
+    if (process.platform === "win32") return windowsExecutionOwnerStatus(writer.pid, writer.start) === "absent";
     try { process.kill(writer.pid, 0); }
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
     const start = sharedProcessStartToken(writer.pid);
@@ -31,12 +32,7 @@ export function openSharedSubagentLaunch(shared: SharedBackground, store: any, g
     ...["sessions", "attempts", "session-state", "results", "conversation-leases", "workspaces"].map(name => join("durable", name)),
   ].map(name => join(shared.root, name));
   paths.push(sharedTaskWorkspaceRoot(shared.root));
-  const identity = (path: string) => {
-    const stat = lstatSync(path);
-    if (!stat.isDirectory() || realpathSync(path) !== path || !isPrivateRuntimePath(path, stat))
-      throw new Error("coordination-compatibility: shared Subagents require private state directories");
-    return `${stat.dev}:${stat.ino}`;
-  };
+  const identity = (path: string) => sharedDirectoryIdentity(path, "shared Subagents require private state directories");
   const identities = paths.map(path => {
     try { mkdirSync(path, { mode: 0o700 }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }

@@ -281,6 +281,15 @@ owner and permissions. Supervisor and other Managed-only features require a
 verified Server. Use `/harness-doctor` to check the current startup profile.
 Sandbox activation and SSH session type have their own settings.
 
+On Windows x64, an ordinary Harness npm install in Pi's agent directory uses
+Embedded when Background Tasks is set to Auto. Subagents set to Auto share
+that host. Each foreground keeps its selected package generation while
+`pi update` installs the generation for new foregrounds. A private local NTFS
+agent directory and verified runtime state are required. An active Subagent
+stops when its owning foreground exits. An admitted Background runner can
+finish under its own supervisor, and a later foreground can recover its result.
+Use the Managed execution mode for an unattended Daemon.
+
 Click **Flat / Tree** at the right of the Navigator or press **v** while it has focus to switch layouts.
 **Flat** (the default) keeps the Subagents
 and Background Tasks groups and includes tasks launched by subagents. Tree puts

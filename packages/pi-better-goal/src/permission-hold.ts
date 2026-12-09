@@ -20,6 +20,8 @@ const RETAINED_SUBAGENT_WRAPPERS = new Set([
   "b73e4f9b25170b62cd223020ef338b1e6036c8e0d7eac9f1ca8588e3db9ff1af",
   "ad7822b784b360ce7dd3ccd859415289266b96b6021f2c8b85bc9508210b2f42",
   "23ce692833e895663ed6a959d4e1487c69860b40ae80494dbdfed30b1a9301fe",
+  "ea856c55f9b1142bea01e9ad143d305aa4233e2102c56d1b300d6cdff4e1fcc8",
+  "2bf229e6f8fcb6a811e4c115969be1ecfa204977e94c5181975f4edbd31dfb7f",
 ]);
 
 export type PermissionRecord =
@@ -115,8 +117,9 @@ export function isParentBlockerProducer(pi: ExtensionAPI, toolName: string): boo
         !Array.isArray(manifest.bundledDependencies) || !manifest.bundledDependencies.includes("pi-better-subagents")) return false;
     // The SDK attributes tools to the loaded wrapper. Require a known shipped source.
     const wrapper = readFileSync(path, "utf8").trim();
+    const digest = createHash("sha256").update(wrapper.replaceAll("\r\n", "\n")).digest("hex");
     if (wrapper !== 'export { default } from "../../node_modules/pi-better-subagents/index.ts";' &&
-        !RETAINED_SUBAGENT_WRAPPERS.has(createHash("sha256").update(wrapper.replaceAll("\r\n", "\n")).digest("hex"))) return false;
+        !RETAINED_SUBAGENT_WRAPPERS.has(digest)) return false;
     return isSubagentEntry(realpathSync(join(root, "node_modules/pi-better-subagents/index.ts")));
   } catch {
     return false;

@@ -142,6 +142,25 @@ export function verifiedWindowsTemp(path: string): string { return checkPath(pat
 export function ensureWindowsCodeDirectory(path: string, create = true) { checkPath(path, true, create, true); }
 export function checkWindowsFile(path: string) { checkPath(path, false, false); }
 
+/** Check an existing child of an already-verified private directory. */
+export function checkWindowsPrivateChild(path: string, directory: boolean, missingOk = false) {
+  const os = api();
+  const handle = os.openPipe(win32.toNamespacedPath(path), 0x20080, 7, null, 3, 0x02200000, null);
+  if (!handle || BigInt.asIntN(64, handle) === -1n) {
+    const code = os.lastError();
+    if (missingOk && code === 2) return; // SQLite may remove a sidecar as the last peer closes.
+    unsafe(path, `cannot inspect existing object (Win32 ${code})`);
+  }
+  try { checkObject(handle, path, false, directory); }
+  finally { os.close(handle); }
+}
+
+// Bound into the Server's canonical coordinator build. Standalone copies
+// retain their existing refusal on Windows.
+export const windowsSharedState = process.platform === "win32" && process.arch === "x64" ? {
+  ensureDirectory: ensureWindowsDirectory, checkChild: checkWindowsPrivateChild,
+} : undefined;
+
 /** Check the effective NTFS access on a newly created private staging file. */
 export function checkWindowsExecuteAccess(path: string) {
   const os = windowsApi();
@@ -161,7 +180,7 @@ export class WindowsExecuteAccessError extends WindowsDirectoryError {
 /** Called on cold admission, inside a verified private directory, before reuse.
  * Check parents before enumeration. An existing child can carry an explicit ACL.
  */
-export function checkWindowsContents(root: string, names?: readonly string[], budget?: () => void) {
+export function checkWindowsContents(root: string, names?: readonly string[], budget?: () => void, singleLinks = false) {
   const os = api();
   // Production checks the entire tree. A diagnostic can stop without claiming verification.
   const directoryHandle = budget && !names ? opendirSync(root) : undefined;
@@ -177,6 +196,7 @@ export function checkWindowsContents(root: string, names?: readonly string[], bu
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) continue;
     const directory = stat.isDirectory();
+    if (singleLinks && stat.isFile() && stat.nlink !== 1) unsafe(path, "hard-linked file");
     const handle = os.openPipe(win32.toNamespacedPath(path), 0x20080, 7, null, 3, 0x02200000, null);
     if (!handle || BigInt.asIntN(64, handle) === -1n) {
       const code = os.lastError();
@@ -186,7 +206,7 @@ export function checkWindowsContents(root: string, names?: readonly string[], bu
     try { checkObject(handle, path, false, directory); }
     finally { os.close(handle); }
     if (directory) {
-      try { checkWindowsContents(path, undefined, budget); }
+      try { checkWindowsContents(path, undefined, budget, singleLinks); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
         throw error;

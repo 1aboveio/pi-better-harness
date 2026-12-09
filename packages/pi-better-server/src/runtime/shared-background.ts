@@ -1,6 +1,7 @@
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { isPrivateRuntimePath } from "./windows-native.ts";
+import { isPrivateRuntimePath, windowsExecutionOwnerStatus } from "./windows-native.ts";
+import { ensureWindowsDirectory, checkWindowsPrivateChild, checkWindowsContents } from "./windows-directory.ts";
 // @ts-expect-error Generated canonical coordinator.
 import { SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } from "./domain/coordinator/index.mjs";
 // @ts-expect-error Generated canonical admission identity implementation.
@@ -15,6 +16,7 @@ export function executionOwnerAbsent(owner: ExecutionOwner | undefined): boolean
 
 export function executionOwnerStatus(owner: ExecutionOwner | undefined): "verified" | "absent" | "unverified" {
   if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || !owner.start) return "unverified";
+  if (process.platform === "win32") return windowsExecutionOwnerStatus(owner.pid, owner.start);
   try { process.kill(owner.pid, 0); }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? "absent" : "unverified"; }
   const current = readAdmissionStartToken(owner.pid);
@@ -22,28 +24,30 @@ export function executionOwnerStatus(owner: ExecutionOwner | undefined): "verifi
   return current === owner.start ? "verified" : "absent";
 }
 
-function requirePrivateDirectory(path: string) {
-  const stat = lstatSync(path);
-  if (!stat.isDirectory() || !isPrivateRuntimePath(path, stat) || realpathSync(path) !== path) {
-    throw new Error("coordination-compatibility: shared Background requires private canonical directories");
+export function sharedDirectoryIdentity(path: string, description = "shared Background requires private canonical directories") {
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isDirectory() || (process.platform !== "win32" && (stat.uid !== BigInt(process.getuid!()) || (stat.mode & 0o077n) !== 0n || realpathSync(path) !== path))) {
+    throw new Error(`coordination-compatibility: ${description}`);
   }
+  if (process.platform === "win32") checkWindowsPrivateChild(path, true);
   return `${stat.dev}:${stat.ino}`;
 }
 
 function createPrivateDirectory(path: string) {
   try { mkdirSync(path, { mode: 0o700 }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-  return requirePrivateDirectory(path);
+  return sharedDirectoryIdentity(path);
 }
 
 /** Legacy task discovery never traverses this namespace. */
 export function openSharedBackground(agentDir: string, instance: string, onStage?: (stage: SharedBackgroundStage) => void) {
-  if (process.platform !== "darwin" && process.platform !== "linux") {
-    throw Object.assign(new Error("Shared Embedded Background requires macOS or Linux"), { code: "EMBEDDED_UNSUPPORTED" });
+  const windows = process.platform === "win32" && process.arch === "x64";
+  if (!windows && process.platform !== "darwin" && process.platform !== "linux") {
+    throw Object.assign(new Error("Shared Embedded Background requires macOS, Linux, or Windows x64"), { code: "EMBEDDED_UNSUPPORTED" });
   }
   if (process.env.PI_SUBAGENT_DURABLE_DIR) throw new Error("coordination-compatibility: shared Background cannot use a custom durable directory");
   const agent = lstatSync(agentDir);
-  if (!agent.isDirectory() || agent.uid !== process.getuid?.() || (agent.mode & 0o022) || realpathSync(agentDir) !== agentDir) {
+  if (!agent.isDirectory() || (!windows && (agent.uid !== process.getuid?.() || (agent.mode & 0o022) || realpathSync(agentDir) !== agentDir))) {
     throw new Error("coordination-compatibility: shared Background requires a canonical agent directory protected from other writers");
   }
   const start = readAdmissionStartToken(process.pid);
@@ -51,24 +55,30 @@ export function openSharedBackground(agentDir: string, instance: string, onStage
   const root = join(agentDir, SHARED_BACKGROUND_DIRECTORY);
   const database = join(root, SHARED_BACKGROUND_DATABASE);
   const supervisorDirectory = join(root, "supervisor");
-  const identity = createPrivateDirectory(root);
+  if (windows) {
+    ensureWindowsDirectory(agentDir, false);
+    ensureWindowsDirectory(root);
+    checkWindowsContents(root, undefined, undefined, true);
+  }
+  const identity = windows ? sharedDirectoryIdentity(root) : createPrivateDirectory(root);
   const supervisorPresent = lstatSync(supervisorDirectory, { throwIfNoEntry: false });
-  let supervisorIdentity = supervisorPresent ? requirePrivateDirectory(supervisorDirectory) : undefined;
+  let supervisorIdentity = supervisorPresent ? sharedDirectoryIdentity(supervisorDirectory) : undefined;
   const owner: ExecutionOwner = { instance, pid: process.pid, start };
   const shared = { agentDir, root, database, supervisorDirectory, owner, onStage, activate() {
     this.verify();
     supervisorIdentity ??= createPrivateDirectory(supervisorDirectory);
   }, verify() {
-    if (requirePrivateDirectory(root) !== identity || supervisorIdentity && requirePrivateDirectory(supervisorDirectory) !== supervisorIdentity
+    if (sharedDirectoryIdentity(root) !== identity || supervisorIdentity && sharedDirectoryIdentity(supervisorDirectory) !== supervisorIdentity
         || lstatSync(join(root, "server-registration-v1.json"), { throwIfNoEntry: false })) {
       throw new Error("coordination-compatibility: shared Background namespace changed or is registered to a daemon");
     }
     for (const suffix of ["", "-wal", "-shm", "-journal"]) {
       const path = database + suffix;
       const stat = lstatSync(path, { throwIfNoEntry: false });
-      if (stat && (!stat.isFile() || stat.nlink !== 1 || !isPrivateRuntimePath(path, stat))) {
+      if (stat && (!stat.isFile() || stat.nlink !== 1 || (!windows && !isPrivateRuntimePath(path, stat)))) {
         throw new Error("coordination-compatibility: shared Background requires private coordinator files");
       }
+      if (windows && stat) checkWindowsPrivateChild(path, false, suffix !== "");
     }
   } };
   shared.verify();
