@@ -1,0 +1,938 @@
+[
+  {
+    "group": "idle-e4",
+    "side": "baseline",
+    "rep": 1,
+    "ms": 3066,
+    "perPid": [
+      {
+        "pid": 35708,
+        "startRssKiB": 1430048,
+        "endRssKiB": 1432224,
+        "psCpuMs": 50,
+        "innerCpuMs": 31.145,
+        "outerCpuMs": 157.23,
+        "innerTimes": [
+          1796851314387,
+          1796851317148
+        ],
+        "outerTimes": [
+          1796851314137,
+          1796851317419
+        ]
+      },
+      {
+        "pid": 35709,
+        "startRssKiB": 889952,
+        "endRssKiB": 890112,
+        "psCpuMs": 30,
+        "innerCpuMs": 29.023,
+        "outerCpuMs": 148.726,
+        "innerTimes": [
+          1796851314390,
+          1796851317148
+        ],
+        "outerTimes": [
+          1796851314140,
+          1796851317401
+        ]
+      },
+      {
+        "pid": 35710,
+        "startRssKiB": 827584,
+        "endRssKiB": 828272,
+        "psCpuMs": 40,
+        "innerCpuMs": 32.803,
+        "outerCpuMs": 43.171,
+        "innerTimes": [
+          1796851314227,
+          1796851316984
+        ],
+        "outerTimes": [
+          1796851313906,
+          1796851317236
+        ]
+      },
+      {
+        "pid": 35711,
+        "startRssKiB": 819520,
+        "endRssKiB": 819712,
+        "psCpuMs": 30,
+        "innerCpuMs": 34.966,
+        "outerCpuMs": 172.612,
+        "innerTimes": [
+          1796851314158,
+          1796851317168
+        ],
+        "outerTimes": [
+          1796851313906,
+          1796851317418
+        ]
+      }
+    ],
+    "startRssMiB": 3874.125,
+    "endRssMiB": 3877.265625,
+    "psCpuMs": 150,
+    "innerCpuMs": 127.93700000000001,
+    "outerCpuMs": 521.739,
+    "limitCpuMs": 39.858
+  },
+  {
+    "group": "idle-e4",
+    "side": "baseline",
+    "rep": 2,
+    "ms": 3073,
+    "perPid": [
+      {
+        "pid": 42938,
+        "startRssKiB": 868640,
+        "endRssKiB": 869344,
+        "psCpuMs": 40,
+        "innerCpuMs": 31.783,
+        "outerCpuMs": 49.342,
+        "innerTimes": [
+          1796851380102,
+          1796851382606
+        ],
+        "outerTimes": [
+          1796851379674,
+          1796851382857
+        ]
+      },
+      {
+        "pid": 42939,
+        "startRssKiB": 850704,
+        "endRssKiB": 851264,
+        "psCpuMs": 50,
+        "innerCpuMs": 36.489,
+        "outerCpuMs": 177.495,
+        "innerTimes": [
+          1796851379999,
+          1796851382755
+        ],
+        "outerTimes": [
+          1796851379674,
+          1796851383007
+        ]
+      },
+      {
+        "pid": 42940,
+        "startRssKiB": 853696,
+        "endRssKiB": 854464,
+        "psCpuMs": 40,
+        "innerCpuMs": 27.903,
+        "outerCpuMs": 138.606,
+        "innerTimes": [
+          1796851379916,
+          1796851382677
+        ],
+        "outerTimes": [
+          1796851379665,
+          1796851382937
+        ]
+      },
+      {
+        "pid": 42941,
+        "startRssKiB": 832128,
+        "endRssKiB": 832864,
+        "psCpuMs": 40,
+        "innerCpuMs": 28.281,
+        "outerCpuMs": 159.094,
+        "innerTimes": [
+          1796851379916,
+          1796851382679
+        ],
+        "outerTimes": [
+          1796851379665,
+          1796851382954
+        ]
+      }
+    ],
+    "startRssMiB": 3325.359375,
+    "endRssMiB": 3328.0625,
+    "psCpuMs": 170,
+    "innerCpuMs": 124.45599999999999,
+    "outerCpuMs": 524.537,
+    "limitCpuMs": 39.949
+  },
+  {
+    "group": "idle-e4",
+    "side": "baseline",
+    "rep": 3,
+    "ms": 3064,
+    "perPid": [
+      {
+        "pid": 45238,
+        "startRssKiB": 884800,
+        "endRssKiB": 885472,
+        "psCpuMs": 40,
+        "innerCpuMs": 29.451,
+        "outerCpuMs": 133.617,
+        "innerTimes": [
+          1796851401294,
+          1796851404056
+        ],
+        "outerTimes": [
+          1796851401041,
+          1796851404344
+        ]
+      },
+      {
+        "pid": 45239,
+        "startRssKiB": 798928,
+        "endRssKiB": 799088,
+        "psCpuMs": 40,
+        "innerCpuMs": 29.735,
+        "outerCpuMs": 157.589,
+        "innerTimes": [
+          1796851401391,
+          1796851404154
+        ],
+        "outerTimes": [
+          1796851401139,
+          1796851404406
+        ]
+      },
+      {
+        "pid": 45240,
+        "startRssKiB": 869680,
+        "endRssKiB": 870384,
+        "psCpuMs": 40,
+        "innerCpuMs": 34.669,
+        "outerCpuMs": 137.603,
+        "innerTimes": [
+          1796851401342,
+          1796851404099
+        ],
+        "outerTimes": [
+          1796851401042,
+          1796851404349
+        ]
+      },
+      {
+        "pid": 45241,
+        "startRssKiB": 858480,
+        "endRssKiB": 858592,
+        "psCpuMs": 40,
+        "innerCpuMs": 28.125,
+        "outerCpuMs": 61.414,
+        "innerTimes": [
+          1796851401271,
+          1796851404028
+        ],
+        "outerTimes": [
+          1796851401021,
+          1796851404286
+        ]
+      }
+    ],
+    "startRssMiB": 3331.921875,
+    "endRssMiB": 3333.53125,
+    "psCpuMs": 160,
+    "innerCpuMs": 121.97999999999999,
+    "outerCpuMs": 490.223,
+    "limitCpuMs": 39.832
+  },
+  {
+    "group": "idle-e4",
+    "side": "candidate",
+    "rep": 1,
+    "ms": 3067,
+    "perPid": [
+      {
+        "pid": 38130,
+        "startRssKiB": 848416,
+        "endRssKiB": 848416,
+        "psCpuMs": 10,
+        "innerCpuMs": 9.516,
+        "outerCpuMs": 100.442,
+        "innerTimes": [
+          1796851337112,
+          1796851339872
+        ],
+        "outerTimes": [
+          1796851336859,
+          1796851340150
+        ]
+      },
+      {
+        "pid": 38131,
+        "startRssKiB": 835872,
+        "endRssKiB": 835872,
+        "psCpuMs": 10,
+        "innerCpuMs": 11.953,
+        "outerCpuMs": 97.962,
+        "innerTimes": [
+          1796851337102,
+          1796851339862
+        ],
+        "outerTimes": [
+          1796851336849,
+          1796851340112
+        ]
+      },
+      {
+        "pid": 38132,
+        "startRssKiB": 840560,
+        "endRssKiB": 840560,
+        "psCpuMs": 20,
+        "innerCpuMs": 10.443,
+        "outerCpuMs": 101.013,
+        "innerTimes": [
+          1796851337108,
+          1796851339867
+        ],
+        "outerTimes": [
+          1796851336857,
+          1796851340122
+        ]
+      },
+      {
+        "pid": 38133,
+        "startRssKiB": 869776,
+        "endRssKiB": 869776,
+        "psCpuMs": 20,
+        "innerCpuMs": 10.431,
+        "outerCpuMs": 98.509,
+        "innerTimes": [
+          1796851337108,
+          1796851339871
+        ],
+        "outerTimes": [
+          1796851336857,
+          1796851340146
+        ]
+      }
+    ],
+    "startRssMiB": 3315.0625,
+    "endRssMiB": 3315.0625,
+    "psCpuMs": 60,
+    "innerCpuMs": 42.342999999999996,
+    "outerCpuMs": 397.92600000000004,
+    "limitCpuMs": 39.871
+  },
+  {
+    "group": "idle-e4",
+    "side": "candidate",
+    "rep": 2,
+    "ms": 3066,
+    "perPid": [
+      {
+        "pid": 40658,
+        "startRssKiB": 831680,
+        "endRssKiB": 831696,
+        "psCpuMs": 10,
+        "innerCpuMs": 11.281,
+        "outerCpuMs": 72.744,
+        "innerTimes": [
+          1796851359052,
+          1796851361812
+        ],
+        "outerTimes": [
+          1796851358800,
+          1796851362063
+        ]
+      },
+      {
+        "pid": 40659,
+        "startRssKiB": 854528,
+        "endRssKiB": 854528,
+        "psCpuMs": 10,
+        "innerCpuMs": 10.046,
+        "outerCpuMs": 99.824,
+        "innerTimes": [
+          1796851359079,
+          1796851361838
+        ],
+        "outerTimes": [
+          1796851358828,
+          1796851362089
+        ]
+      },
+      {
+        "pid": 40660,
+        "startRssKiB": 866352,
+        "endRssKiB": 866368,
+        "psCpuMs": 10,
+        "innerCpuMs": 9.829,
+        "outerCpuMs": 69.819,
+        "innerTimes": [
+          1796851359073,
+          1796851361835
+        ],
+        "outerTimes": [
+          1796851358821,
+          1796851362085
+        ]
+      },
+      {
+        "pid": 40661,
+        "startRssKiB": 858656,
+        "endRssKiB": 858672,
+        "psCpuMs": 20,
+        "innerCpuMs": 9.92,
+        "outerCpuMs": 70.659,
+        "innerTimes": [
+          1796851359072,
+          1796851361833
+        ],
+        "outerTimes": [
+          1796851358821,
+          1796851362085
+        ]
+      }
+    ],
+    "startRssMiB": 3331.265625,
+    "endRssMiB": 3331.3125,
+    "psCpuMs": 50,
+    "innerCpuMs": 41.076,
+    "outerCpuMs": 313.046,
+    "limitCpuMs": 39.858
+  },
+  {
+    "group": "idle-e4",
+    "side": "candidate",
+    "rep": 3,
+    "ms": 3075,
+    "perPid": [
+      {
+        "pid": 47754,
+        "startRssKiB": 836224,
+        "endRssKiB": 836240,
+        "psCpuMs": 10,
+        "innerCpuMs": 8.049,
+        "outerCpuMs": 95.616,
+        "innerTimes": [
+          1796851424084,
+          1796851426840
+        ],
+        "outerTimes": [
+          1796851423831,
+          1796851427091
+        ]
+      },
+      {
+        "pid": 47755,
+        "startRssKiB": 863184,
+        "endRssKiB": 863184,
+        "psCpuMs": 10,
+        "innerCpuMs": 10.021,
+        "outerCpuMs": 86.085,
+        "innerTimes": [
+          1796851424065,
+          1796851426827
+        ],
+        "outerTimes": [
+          1796851423815,
+          1796851427079
+        ]
+      },
+      {
+        "pid": 47756,
+        "startRssKiB": 856640,
+        "endRssKiB": 856656,
+        "psCpuMs": 10,
+        "innerCpuMs": 9.135,
+        "outerCpuMs": 75.288,
+        "innerTimes": [
+          1796851424084,
+          1796851426845
+        ],
+        "outerTimes": [
+          1796851423833,
+          1796851427096
+        ]
+      },
+      {
+        "pid": 47757,
+        "startRssKiB": 823760,
+        "endRssKiB": 823776,
+        "psCpuMs": 10,
+        "innerCpuMs": 8.877,
+        "outerCpuMs": 98.104,
+        "innerTimes": [
+          1796851424084,
+          1796851426842
+        ],
+        "outerTimes": [
+          1796851423833,
+          1796851427099
+        ]
+      }
+    ],
+    "startRssMiB": 3300.59375,
+    "endRssMiB": 3300.640625,
+    "psCpuMs": 40,
+    "innerCpuMs": 36.082,
+    "outerCpuMs": 355.09299999999996,
+    "limitCpuMs": 39.975
+  },
+  {
+    "group": "warm-and-direct-e4",
+    "side": "baseline",
+    "rep": 1,
+    "ms": 3067,
+    "perPid": [
+      {
+        "pid": 31942,
+        "startRssKiB": 676816,
+        "endRssKiB": 676800,
+        "psCpuMs": 10,
+        "innerCpuMs": 9.568,
+        "outerCpuMs": 40.201,
+        "innerTimes": [
+          1796852597547,
+          1796852600308
+        ],
+        "outerTimes": [
+          1796852597295,
+          1796852600515
+        ]
+      },
+      {
+        "pid": 31943,
+        "startRssKiB": 724784,
+        "endRssKiB": 724768,
+        "psCpuMs": 10,
+        "innerCpuMs": 7.866,
+        "outerCpuMs": 39.729,
+        "innerTimes": [
+          1796852597578,
+          1796852600340
+        ],
+        "outerTimes": [
+          1796852597326,
+          1796852600515
+        ]
+      },
+      {
+        "pid": 31944,
+        "startRssKiB": 800608,
+        "endRssKiB": 800592,
+        "psCpuMs": 10,
+        "innerCpuMs": 8.228,
+        "outerCpuMs": 35.843,
+        "innerTimes": [
+          1796852597579,
+          1796852600341
+        ],
+        "outerTimes": [
+          1796852597328,
+          1796852600592
+        ]
+      },
+      {
+        "pid": 31945,
+        "startRssKiB": 714592,
+        "endRssKiB": 714576,
+        "psCpuMs": 10,
+        "innerCpuMs": 8.696,
+        "outerCpuMs": 35.491,
+        "innerTimes": [
+          1796852597579,
+          1796852600337
+        ],
+        "outerTimes": [
+          1796852597328,
+          1796852600587
+        ]
+      }
+    ],
+    "startRssMiB": 2848.4375,
+    "endRssMiB": 2848.375,
+    "psCpuMs": 40,
+    "innerCpuMs": 34.358,
+    "outerCpuMs": 151.264,
+    "limitCpuMs": 39.871
+  },
+  {
+    "group": "warm-and-direct-e4",
+    "side": "baseline",
+    "rep": 2,
+    "ms": 3073,
+    "perPid": [
+      {
+        "pid": 37469,
+        "startRssKiB": 824400,
+        "endRssKiB": 824384,
+        "psCpuMs": 10,
+        "innerCpuMs": 7.893,
+        "outerCpuMs": 39.38,
+        "innerTimes": [
+          1796852652587,
+          1796852655351
+        ],
+        "outerTimes": [
+          1796852652336,
+          1796852655552
+        ]
+      },
+      {
+        "pid": 37470,
+        "startRssKiB": 797808,
+        "endRssKiB": 797792,
+        "psCpuMs": 10,
+        "innerCpuMs": 7.889,
+        "outerCpuMs": 38.554,
+        "innerTimes": [
+          1796852652592,
+          1796852655354
+        ],
+        "outerTimes": [
+          1796852652341,
+          1796852655551
+        ]
+      },
+      {
+        "pid": 37471,
+        "startRssKiB": 821040,
+        "endRssKiB": 821024,
+        "psCpuMs": 10,
+        "innerCpuMs": 8.247,
+        "outerCpuMs": 38.825,
+        "innerTimes": [
+          1796852652587,
+          1796852655350
+        ],
+        "outerTimes": [
+          1796852652336,
+          1796852655601
+        ]
+      },
+      {
+        "pid": 37472,
+        "startRssKiB": 836368,
+        "endRssKiB": 836352,
+        "psCpuMs": 10,
+        "innerCpuMs": 7.807,
+        "outerCpuMs": 35.964,
+        "innerTimes": [
+          1796852652594,
+          1796852655355
+        ],
+        "outerTimes": [
+          1796852652343,
+          1796852655606
+        ]
+      }
+    ],
+    "startRssMiB": 3202.75,
+    "endRssMiB": 3202.6875,
+    "psCpuMs": 40,
+    "innerCpuMs": 31.836,
+    "outerCpuMs": 152.723,
+    "limitCpuMs": 39.949
+  },
+  {
+    "group": "warm-and-direct-e4",
+    "side": "baseline",
+    "rep": 3,
+    "ms": 3065,
+    "perPid": [
+      {
+        "pid": 39365,
+        "startRssKiB": 805584,
+        "endRssKiB": 805584,
+        "psCpuMs": 10,
+        "innerCpuMs": 8.992,
+        "outerCpuMs": 37.677,
+        "innerTimes": [
+          1796852671645,
+          1796852674402
+        ],
+        "outerTimes": [
+          1796852671395,
+          1796852674578
+        ]
+      },
+      {
+        "pid": 39366,
+        "startRssKiB": 818448,
+        "endRssKiB": 818448,
+        "psCpuMs": 10,
+        "innerCpuMs": 9.104,
+        "outerCpuMs": 37.316,
+        "innerTimes": [
+          1796852671642,
+          1796852674403
+        ],
+        "outerTimes": [
+          1796852671391,
+          1796852674578
+        ]
+      },
+      {
+        "pid": 39367,
+        "startRssKiB": 818464,
+        "endRssKiB": 818464,
+        "psCpuMs": 10,
+        "innerCpuMs": 9.251,
+        "outerCpuMs": 35.564,
+        "innerTimes": [
+          1796852671642,
+          1796852674406
+        ],
+        "outerTimes": [
+          1796852671391,
+          1796852674657
+        ]
+      },
+      {
+        "pid": 39368,
+        "startRssKiB": 805936,
+        "endRssKiB": 805936,
+        "psCpuMs": 10,
+        "innerCpuMs": 7.865,
+        "outerCpuMs": 34.725,
+        "innerTimes": [
+          1796852671645,
+          1796852674405
+        ],
+        "outerTimes": [
+          1796852671395,
+          1796852674655
+        ]
+      }
+    ],
+    "startRssMiB": 3172.296875,
+    "endRssMiB": 3172.296875,
+    "psCpuMs": 40,
+    "innerCpuMs": 35.212,
+    "outerCpuMs": 145.28199999999998,
+    "limitCpuMs": 39.845
+  },
+  {
+    "group": "warm-and-direct-e4",
+    "side": "candidate",
+    "rep": 1,
+    "ms": 3069,
+    "perPid": [
+      {
+        "pid": 33899,
+        "startRssKiB": 791088,
+        "endRssKiB": 791072,
+        "psCpuMs": 10,
+        "innerCpuMs": 7.451,
+        "outerCpuMs": 38.713,
+        "innerTimes": [
+          1796852615960,
+          1796852618720
+        ],
+        "outerTimes": [
+          1796852615709,
+          1796852618902
+        ]
+      },
+      {
+        "pid": 33900,
+        "startRssKiB": 722016,
+        "endRssKiB": 722000,
+        "psCpuMs": 10,
+        "innerCpuMs": 8.478,
+        "outerCpuMs": 38.033,
+        "innerTimes": [
+          1796852615931,
+          1796852618694
+        ],
+        "outerTimes": [
+          1796852615678,
+          1796852618902
+        ]
+      },
+      {
+        "pid": 33901,
+        "startRssKiB": 755440,
+        "endRssKiB": 755424,
+        "psCpuMs": 10,
+        "innerCpuMs": 8.037,
+        "outerCpuMs": 36.611,
+        "innerTimes": [
+          1796852615960,
+          1796852618721
+        ],
+        "outerTimes": [
+          1796852615709,
+          1796852618971
+        ]
+      },
+      {
+        "pid": 33902,
+        "startRssKiB": 760496,
+        "endRssKiB": 760480,
+        "psCpuMs": 10,
+        "innerCpuMs": 7.424,
+        "outerCpuMs": 35.678,
+        "innerTimes": [
+          1796852615960,
+          1796852618721
+        ],
+        "outerTimes": [
+          1796852615709,
+          1796852618971
+        ]
+      }
+    ],
+    "startRssMiB": 2958.046875,
+    "endRssMiB": 2957.984375,
+    "psCpuMs": 40,
+    "innerCpuMs": 31.39,
+    "outerCpuMs": 149.035,
+    "limitCpuMs": 39.897
+  },
+  {
+    "group": "warm-and-direct-e4",
+    "side": "candidate",
+    "rep": 2,
+    "ms": 3066,
+    "perPid": [
+      {
+        "pid": 35777,
+        "startRssKiB": 779936,
+        "endRssKiB": 779936,
+        "psCpuMs": 10,
+        "innerCpuMs": 7.634,
+        "outerCpuMs": 38.46,
+        "innerTimes": [
+          1796852634311,
+          1796852637069
+        ],
+        "outerTimes": [
+          1796852634059,
+          1796852637279
+        ]
+      },
+      {
+        "pid": 35778,
+        "startRssKiB": 739536,
+        "endRssKiB": 739536,
+        "psCpuMs": 10,
+        "innerCpuMs": 7.797,
+        "outerCpuMs": 38.539,
+        "innerTimes": [
+          1796852634311,
+          1796852637073
+        ],
+        "outerTimes": [
+          1796852634059,
+          1796852637279
+        ]
+      },
+      {
+        "pid": 35779,
+        "startRssKiB": 788128,
+        "endRssKiB": 788128,
+        "psCpuMs": 10,
+        "innerCpuMs": 9.579,
+        "outerCpuMs": 37.932,
+        "innerTimes": [
+          1796852634300,
+          1796852637062
+        ],
+        "outerTimes": [
+          1796852634049,
+          1796852637315
+        ]
+      },
+      {
+        "pid": 35780,
+        "startRssKiB": 781776,
+        "endRssKiB": 781776,
+        "psCpuMs": 10,
+        "innerCpuMs": 7.435,
+        "outerCpuMs": 37.161,
+        "innerTimes": [
+          1796852634312,
+          1796852637073
+        ],
+        "outerTimes": [
+          1796852634059,
+          1796852637323
+        ]
+      }
+    ],
+    "startRssMiB": 3016.96875,
+    "endRssMiB": 3016.96875,
+    "psCpuMs": 40,
+    "innerCpuMs": 32.445,
+    "outerCpuMs": 152.09199999999998,
+    "limitCpuMs": 39.858
+  },
+  {
+    "group": "warm-and-direct-e4",
+    "side": "candidate",
+    "rep": 3,
+    "ms": 3068,
+    "perPid": [
+      {
+        "pid": 41173,
+        "startRssKiB": 781040,
+        "endRssKiB": 781040,
+        "psCpuMs": 10,
+        "innerCpuMs": 9.937,
+        "outerCpuMs": 42.091,
+        "innerTimes": [
+          1796852690040,
+          1796852692801
+        ],
+        "outerTimes": [
+          1796852689788,
+          1796852693007
+        ]
+      },
+      {
+        "pid": 41174,
+        "startRssKiB": 773712,
+        "endRssKiB": 773712,
+        "psCpuMs": 10,
+        "innerCpuMs": 11.726,
+        "outerCpuMs": 43.761,
+        "innerTimes": [
+          1796852690027,
+          1796852692790
+        ],
+        "outerTimes": [
+          1796852689776,
+          1796852693007
+        ]
+      },
+      {
+        "pid": 41175,
+        "startRssKiB": 762016,
+        "endRssKiB": 762016,
+        "psCpuMs": 10,
+        "innerCpuMs": 9.761,
+        "outerCpuMs": 38.775,
+        "innerTimes": [
+          1796852690040,
+          1796852692796
+        ],
+        "outerTimes": [
+          1796852689788,
+          1796852693048
+        ]
+      },
+      {
+        "pid": 41176,
+        "startRssKiB": 767312,
+        "endRssKiB": 767312,
+        "psCpuMs": 10,
+        "innerCpuMs": 9.721,
+        "outerCpuMs": 38.812,
+        "innerTimes": [
+          1796852690041,
+          1796852692800
+        ],
+        "outerTimes": [
+          1796852689789,
+          1796852693051
+        ]
+      }
+    ],
+    "startRssMiB": 3011.796875,
+    "endRssMiB": 3011.796875,
+    "psCpuMs": 40,
+    "innerCpuMs": 41.144999999999996,
+    "outerCpuMs": 163.43900000000002,
+    "limitCpuMs": 39.884
+  }
+]
