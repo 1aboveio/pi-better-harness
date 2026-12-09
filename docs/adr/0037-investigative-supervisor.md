@@ -1,6 +1,6 @@
 # Investigative Supervisor
 
-**Status** — Accepted design direction for [Agent Supervisor #889](https://github.com/1aboveio/pi-better-harness/issues/889). The runtime invocation spike and the implementation cases below are open engineering work.
+**Status** — Accepted design direction. [Investigative Supervisor #1165](https://github.com/1aboveio/pi-better-harness/issues/1165) tracks the runtime invocation spike and implementation under [Agent Supervisor #889](https://github.com/1aboveio/pi-better-harness/issues/889).
 
 ## Why the current review path needs to change
 
