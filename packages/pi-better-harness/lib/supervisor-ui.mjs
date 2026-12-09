@@ -647,11 +647,11 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     try {
       if (subjectId) {
         if (mode === "live" && rows.size) return;
-        const owner = {...scope, subjectId};
         const eventId = params.get("eventId"), eventBranch = params.get("eventBranch");
+        const owner = {...scope, subjectId, ...(eventBranch && {eventBranch})};
         const [page, selected] = await Promise.all([
           request("event-history", {...owner, ...(mode === "older" && {cursor:before})}),
-          mode !== "older" && eventId && eventBranch ? request("event-detail", {...owner, eventId, eventBranch}) : undefined,
+          mode !== "older" && eventId && eventBranch ? request("event-detail", {...owner, eventId}) : undefined,
         ]);
         if (version !== generation) return;
         if (mode === "refresh") { rows.clear(); list.replaceChildren(); }

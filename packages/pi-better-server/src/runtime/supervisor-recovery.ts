@@ -8,21 +8,23 @@ import { canonicalSupervisorSessionFile } from "./domain/background-service/mana
 
 type Owner = { workspace: string; sessionId: string };
 type HistoryBinding = { branch: string; outcome: string; outcomeRevision: string };
+type CommitmentBindings = { primary: string; priorOutcome?: string; through: number };
 type Commitment = { id: string; outcome: string; action: string; verification: string;
   status: "accepted" | "attempted" | "failed" | "verified"; observed?: string; evidence?: string };
 type Update = Commitment & { entry: string; at: string };
 const commitmentKey = (item: Commitment) => JSON.stringify([item.outcome, item.id]);
 
-function readCommitments(branch: SessionEntry[], scopeRevision: string | undefined, binding?: string) {
+function readCommitments(branch: SessionEntry[], scopeRevision: string | undefined, bindings?: CommitmentBindings) {
   let outcome: string | undefined;
   const records = new Map<string, Update[]>();
-  for (const entry of branch) {
+  for (const [index, entry] of branch.entries()) {
     if (entry.type !== "custom") continue;
     if (entry.customType === "pi-better-harness:outcome") {
       outcome = (entry.data as { outcome?: { status?: string } } | null)?.outcome?.status === "active" ? entry.id : undefined;
     } else if (entry.customType === "pi-better-harness:supervisor-commitment") {
       const item = entry.data as Commitment | null;
-      if (!item || typeof item.id !== "string" || typeof item.outcome !== "string" || binding !== undefined && item.outcome !== binding ||
+      if (!item || typeof item.id !== "string" || typeof item.outcome !== "string" ||
+          bindings && item.outcome !== bindings.primary && !(index <= bindings.through && item.outcome === bindings.priorOutcome) ||
           (!isSupervisorScopeRevision(item.outcome) && item.outcome !== outcome) || typeof item.action !== "string" ||
           typeof item.verification !== "string" || !["accepted", "attempted", "failed", "verified"].includes(item.status)) continue;
       const key = commitmentKey(item);
@@ -62,12 +64,19 @@ export function createSupervisorRecovery(root: string, sources: {
     const file = withRecovery(db => db.prepare("SELECT file FROM owners WHERE workspace=? AND session=?").get(owner.workspace, owner.sessionId)?.file);
     if (typeof file !== "string" || canonicalSupervisorSessionFile(file) !== file) return;
     const branch = await sources.branch(owner, file);
-    if (branch && sources.allowed(owner.sessionId) && (!history || branch.some(entry => entry.id === history.branch))) {
-      const scopedOwner = supervisorSubjectOwner(root, owner.workspace, owner.sessionId);
-      const subject = scopedOwner && supervisorSubject(scopedOwner, branch);
-      const binding = history && (isSupervisorScopeRevision(history.outcomeRevision) ? history.outcomeRevision : history.outcome.split("/")[0]);
-      return readCommitments(branch, subject?.revision, binding);
+    if (!branch || !sources.allowed(owner.sessionId)) return;
+    const through = history ? branch.findIndex(entry => entry.id === history.branch) : branch.length - 1;
+    if (history && through < 0) return;
+    const scopedOwner = supervisorSubjectOwner(root, owner.workspace, owner.sessionId);
+    const subject = scopedOwner && supervisorSubject(scopedOwner, branch);
+    if (!history) return readCommitments(branch, subject?.revision);
+    if (!isSupervisorScopeRevision(history.outcomeRevision)) {
+      return readCommitments(branch, subject?.revision, { primary: history.outcome.split("/")[0]!, through });
     }
+    // A legacy Outcome ID is usable only if the recorded branch reconstructs this exact event revision.
+    const captured = through === branch.length - 1 ? subject : scopedOwner && supervisorSubject(scopedOwner, branch.slice(0, through + 1));
+    const priorOutcome = captured?.revision === history.outcomeRevision ? captured.outcomeId : undefined;
+    return readCommitments(branch, subject?.revision, { primary: history.outcomeRevision, priorOutcome, through });
   }
   return {
     attach(owner: Owner, file: unknown) {

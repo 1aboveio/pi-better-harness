@@ -359,7 +359,8 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
 
   const { openStore } = await import("../../operation-coordinator/src/store.ts");
   const store = openStore({path:join(agentDir, "operation-coordinator.sqlite")});
-  const legacyId = "legacy-finding-fixture", pendingId = "interrupted-finding-fixture";
+  const legacyId = "legacy-finding-fixture";
+  const pendingIds = Array.from({length:17}, (_, index) => `interrupted-finding-${index}`);
   const observation = {trigger:"repeated-read", at:1, branch:find.branch, outcome:find.outcome, outcomeRevision:find.outcomeRevision,
     settingsRevision:"fixture", evidence:"An earlier archive investigation", timing:"Fixture observation",
     gate:{source:"Rule", result:"review", reason:"Repeated reads"}};
@@ -373,6 +374,7 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
       decision:{disposition:"no-action", summary:"Legacy finding", evidence:["legacy-ref"]},
       evidence:[{id:"legacy-ref", source:"file", target:"removed-source.txt"}]});
     const scoping = {...observation, subjectId:find.subjectId};
+    journal.record(scope, {...scoping, id:"older-sibling-branch", branch:"sibling-branch", evidenceRevision:"older-sibling"});
     for (let index = 0; index < 32; index++) journal.record(scope, {...scoping, id:`other-history-${index}`, evidenceRevision:`other-evidence-${index}`,
       ...(index === 0 && {trigger:"healthy-wait"})});
     for (const [id, owner, patch] of [
@@ -381,11 +383,16 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
       ["foreign-subject", scope, {subjectId:"sibling-subject"}],
       ["foreign-branch", scope, {branch:"sibling-branch"}],
     ]) journal.record(owner, {...scoping, ...patch, id, evidenceRevision:id});
-    const pending = journal.record(scope, {...scoping, id:pendingId, evidenceRevision:"interrupted-evidence"});
-    const interruptedRun = {version:1, runId:"sa_interrupted_1", attemptId:"interrupted-attempt", status:"running"};
-    journal.startInvestigation(pending, interruptedRun);
-    journal.acceptInvestigation(pending, {...interruptedRun, status:"accepted", decision:find.investigation.decision}, find.subjectId, true);
-    assert.equal(journal.get(scope, pendingId).reviewId, null);
+    for (const [index, id] of pendingIds.entries()) {
+      const pending = journal.record(scope, {...scoping, id, evidenceRevision:id});
+      const interruptedRun = {version:1, runId:`sa_interrupted_${index}`, attemptId:`interrupted-attempt-${index}`, status:"running"};
+      journal.startInvestigation(pending, interruptedRun);
+      journal.acceptInvestigation(pending, {...interruptedRun, status:"accepted", decision:find.investigation.decision}, find.subjectId, true);
+      assert.equal(journal.get(scope, id).reviewId, null);
+    }
+    const pending = journal.pendingInvestigationReviews();
+    assert.deepEqual(pending.map(row => row.id), pendingIds.slice(0, 16));
+    assert.deepEqual(journal.pendingInvestigationReviews(pending.at(-1).sequence).map(row => row.id), pendingIds.slice(16));
   } finally { store.close(); }
   await startDaemon();
 
@@ -394,8 +401,9 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   const first = await api("event-history", selection);
   const second = await api("event-history", {...selection, cursor:first.nextCursor});
   assert.equal(first.events.length, 32);
-  assert.deepEqual([...first.events, ...second.events].map(row => row.id), [pendingId,
-    ...Array.from({length:32}, (_, index) => `other-history-${31-index}`), find.nextCheck.id, find.id]);
+  const saved = [...first.events, ...second.events];
+  assert.deepEqual(saved.map(row => row.id), [...pendingIds].reverse().concat(
+    Array.from({length:32}, (_, index) => `other-history-${31-index}`), find.nextCheck.id, find.id));
   assert.equal(second.nextCursor, undefined);
   const check = await api("event-detail", {...selection, eventId:find.nextCheck.id});
   assert.deepEqual(check.work, find.nextCheck);
@@ -403,12 +411,18 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   assert.deepEqual([restored.outcomeRevision, restored.evidenceRevision, restored.investigation, restored.reviewId],
     [find.outcomeRevision, find.evidenceRevision, find.investigation, find.reviewId]);
   if (approvedReview) assert.deepEqual([restored.delivery.approvedText, restored.delivery.receipt], [approvedReview.approvedText, approvedReview.receipt]);
-  const interrupted = await api("event-detail", {...selection, eventId:pendingId});
-  assert.ok(interrupted.reviewId);
-  assert.equal((await api("event-review", {...selection, eventId:pendingId})).reviewId, interrupted.reviewId);
+  const interrupted = saved.slice(0, pendingIds.length);
+  assert.equal(new Set(interrupted.map(row => row.reviewId)).size, 17);
+  for (const row of interrupted) {
+    assert.ok(row.reviewId, `${row.id} has a review before explicit replay`);
+    assert.equal((await api("event-review", {...selection, eventId:row.id})).reviewId, row.reviewId);
+  }
+  const reopened = openStore({path:join(agentDir, "operation-coordinator.sqlite")});
+  try { assert.deepEqual(reopened.supervisorEvents().pendingInvestigationReviews(), []); }
+  finally { reopened.close(); }
   const manual = await api("event-review", {...scope, subjectId:manualFinding.subjectId, eventBranch:manualFinding.branch, eventId:manualFinding.id});
   assert.deepEqual([manual.investigation, manual.requested, manual.reviewId, manual.delivery], [manualFinding.investigation, false, null, null]);
-  assert.deepEqual(new Set((await api("list")).reviews.map(row => row.id)), new Set([find.reviewId, boundaryReviewId, interrupted.reviewId]));
+  assert.deepEqual(new Set((await api("list")).reviews.map(row => row.id)), new Set([find.reviewId, boundaryReviewId, ...interrupted.map(row => row.reviewId)]));
   const retained = await api("event-evidence", ref);
   assert.deepEqual([retained.availability, retained.excerpt, retained.runId, retained.evidenceRevision],
     ["retained", "The fixture points at the archive instead of the current build.", find.investigation.runId, find.evidenceRevision]);
@@ -427,17 +441,24 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
     await browser("wait", "--text", "Open subject history");
     await browser("find", "role", "link", "click", "--name", "Open subject history", "--exact");
     await browser("wait", "--text", "Saved subject history");
+    const siblingRows = () => browser("get", "count", '.supervisor-event a[href*="eventBranch=sibling-branch"]');
+    assert.equal(await siblingRows(), "0", "initial history is confined to the selected event branch");
+    await browser("find", "role", "button", "click", "--name", "Refresh", "--exact");
+    await browser("wait", ".panel-foot button:enabled");
+    assert.equal(await siblingRows(), "0", "refresh keeps the selected branch");
     const earlierWait = `[...document.querySelectorAll('.supervisor-event-heading')].some(node => node.textContent.startsWith('Healthy wait'))`;
     assert.equal(await browser("eval", earlierWait), "false");
     await browser("find", "role", "button", "click", "--name", "Load older events", "--exact");
     await browser("wait", "--fn", earlierWait);
+    assert.equal(await siblingRows(), "0", "older history keeps the selected branch");
     await browser("find", "text", "Investigation evidence", "click", "--exact");
     await browser("find", "role", "button", "click", "--name", "Inspect evidence: build-map.txt", "--exact");
     await browser("wait", "--text", retained.excerpt);
     await browser("wait", "--text", "Evidence provenance");
     if (process.env.PI_SUPERVISOR_SCREENSHOTS) await browser("screenshot", join(process.env.PI_SUPERVISOR_SCREENSHOTS, "1173-subject-history.png"), "--full");
     t.diagnostic(JSON.stringify({site:"Supervisor Events after Daemon replacement", subjectId:find.subjectId, eventId:find.id,
-      runId:retained.runId, evidenceId:retained.id, reviewId:find.reviewId, replayedReviewId:interrupted.reviewId, pages:[first.events.length, second.events.length]}));
+      runId:retained.runId, evidenceId:retained.id, reviewId:find.reviewId, replayedReviewCount:interrupted.length,
+      siblingRows:0, pages:[first.events.length, second.events.length]}));
   }
 });
 

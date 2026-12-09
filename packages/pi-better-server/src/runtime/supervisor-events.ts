@@ -97,7 +97,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
         if (setting(scope.sessionId, row.trigger) !== row.settingsRevision) throw new Error("Supervisor settings changed before observation.");
         const saved = journal.record(scope, row);
         if (!saved) throw new Error("Supervisor event unavailable for this owner.");
-        return saved;
+        return withoutExcerpts(saved);
       }
       if (command.action === "event-requests") {
         const after = cursor(command.after);
