@@ -1,5 +1,5 @@
 import { basename, join } from "node:path";
-import { existsSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs";
 import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
 import { acquireMutationStore } from "./mutation-store.ts";
@@ -10,11 +10,47 @@ import { executionOwnerAbsent, type SharedBackground } from "./shared-background
 // @ts-expect-error Generated canonical supervisor.
 import { createLocalSupervisor } from "./domain/background/supervisor/supervisor.mjs";
 // @ts-expect-error Generated canonical durable stop records.
-import { readStopRequest } from "./domain/background/supervisor/store.mjs";
+import { readStopRequest, SupervisorFenceBusyError, supervisorPaths, withStateFence, writeTextAtomic } from "./domain/background/supervisor/store.mjs";
 // @ts-expect-error Generated canonical process identity checks.
 import { processGroupExitVerified, verifyProcessIdentity } from "./domain/background/supervisor/identity.mjs";
 // @ts-expect-error Generated canonical terminal evidence rules.
 import { supervisorTerminalPublication } from "./domain/background/terminal-publication.mjs";
+
+const verificationIntervalMs = 1000;
+const taskStateFile = /^(launch|claim|command|stop|cleanup|result|lost)\.json$/;
+
+// A deadline is only a hint to try the fence. The winner still proves the
+// admitting process is absent before inspecting the runner. The OS releases
+// the fence if a contender exits, and a missing hint is safe for older tasks.
+function sharedRecoveryCheck(directory: string, taskId: string, ownerAbsent: () => boolean) {
+  const path = join(supervisorPaths(directory, taskId).dir, "result-observation-v1");
+  const readDeadline = () => {
+    try { return Number(readFileSync(path, "utf8")); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+      throw error;
+    }
+  };
+  const pending = () => {
+    const now = Date.now(), deadline = readDeadline();
+    return deadline > now && deadline <= now + verificationIntervalMs ? { due: deadline, absent: false } : undefined;
+  };
+  const deferred = pending();
+  if (deferred) return deferred;
+  try {
+    return withStateFence(directory, taskId, () => {
+      const deferred = pending();
+      if (deferred) return deferred;
+      const absent = ownerAbsent();
+      const due = Date.now() + verificationIntervalMs;
+      writeTextAtomic(path, String(due));
+      return { due, absent };
+    }, { waitMs: 1 }) as { due: number; absent: boolean };
+  } catch (error) {
+    if (!(error instanceof SupervisorFenceBusyError) || (error as { verdict?: string }).verdict !== "busy") throw error;
+    return { due: Date.now() + verificationIntervalMs, absent: false };
+  }
+}
 
 export function hasResultSupervision(root: string): boolean {
   const path = join(root, "operation-coordinator.sqlite");
@@ -95,8 +131,10 @@ export class RuntimeResultSupervision {
     this.dirty.add(grant.operationId);
     this.taskWatchers.get(grant.operationId)?.close();
     this.taskWatchers.delete(grant.operationId);
+    if (this.shared && grant.epoch !== this.epoch) return;
     try {
-      const watcher = watch(join(grant.directory, "tasks", this.store.getOperation(grant.operationId).taskId), { persistent: !this.shared }, () => {
+      const watcher = watch(join(grant.directory, "tasks", this.store.getOperation(grant.operationId).taskId), { persistent: !this.shared }, (_event, file) => {
+        if (this.shared && file && !taskStateFile.test(String(file))) return;
         if (this.active.has(grant.operationId)) { this.dirty.add(grant.operationId); this.schedule(); }
       });
       watcher.on("error", () => { watcher.close(); this.taskWatchers.delete(grant.operationId); });
@@ -149,7 +187,10 @@ export class RuntimeResultSupervision {
       } else for (const id of page.operationIds) {
         const grant = this.store.resultSupervision(id);
         const operation = this.store.getOperation(id);
-        if (grant && operation?.phase === "running" && !operation.terminalRevision) { this.retain(grant); this.dirty.add(id); }
+        if (grant && operation?.phase === "running" && !operation.terminalRevision) {
+          this.retain(grant);
+          if (!this.shared || grant.epoch === this.epoch) this.dirty.add(id);
+        }
         else this.forget(id);
       }
       // Restart always restores authority; this in-memory position never authorizes work.
@@ -160,16 +201,16 @@ export class RuntimeResultSupervision {
         this.observationReason = String(error);
       }
       const now = Date.now();
-      const absentOwners = new Map<string, boolean>();
       for (const [id, entry] of this.active) if (entry.due <= now) this.dirty.add(id);
       for (const id of [...this.dirty].slice(0, ENTITY_BUDGET)) {
         this.dirty.delete(id);
         const entry = this.active.get(id)!;
         let grant = entry.grant;
         this.metrics.deadlineLatenessMs = Math.max(this.metrics.deadlineLatenessMs, Math.max(0, now - entry.due));
-        entry.due = now + 1000;
+        entry.due = now + verificationIntervalMs;
         const operation = this.store.getOperation(grant.operationId);
         if (!operation || operation.terminalRevision > 0) { this.forget(id); continue; }
+        const sharedRecovery = this.shared && grant.epoch !== this.epoch;
         entry.reason = undefined;
         const uncertain = (reason: string) => {
           this.observationReason = reason;
@@ -180,7 +221,9 @@ export class RuntimeResultSupervision {
             owner: operation.owner, lastProgressAt: entry.uncertainSince,
             nextDeadline: entry.uncertainSince + this.verificationMs, recovery: reason,
           };
-          else entry.due = Infinity;
+          // A peer has no task watcher. Keep its fenced retry eligible so late
+          // exact terminal evidence can be imported after the diagnostic expires.
+          else if (!sharedRecovery) entry.due = Infinity;
           if (entry.reason) entry.due = Math.min(entry.due, entry.uncertainSince + this.verificationMs);
         };
         try {
@@ -198,14 +241,14 @@ export class RuntimeResultSupervision {
           uncertain("coordination-compatibility: runner directory is outside shared Background");
           continue;
         }
-        if (this.shared && grant.epoch !== this.epoch) {
+        if (sharedRecovery) {
           const owner = this.sharedJournal.executionOwner(operation.operationId);
           // The admitting host remains the execution owner. A peer only needs
           // publication authority once the exact runner has finished.
           if (!owner || grant.epoch !== owner.instance) continue;
-          const absent = absentOwners.get(owner.instance) ?? executionOwnerAbsent(owner);
-          absentOwners.set(owner.instance, absent);
-          if (!absent) continue;
+          const check = sharedRecoveryCheck(grant.directory, operation.taskId, () => executionOwnerAbsent(owner));
+          entry.due = check.due;
+          if (!check.absent) continue;
         }
         this.metrics.inspections++;
         const inspection = createLocalSupervisor({ directory: grant.directory }).inspect(operation.taskId);
@@ -218,7 +261,7 @@ export class RuntimeResultSupervision {
           continue;
         }
         if (inspection.terminal) {
-          const recovery = this.shared && grant.epoch !== this.epoch
+          const recovery = sharedRecovery
             ? { ...grant, hostId: this.hostId, epoch: this.epoch, expectedEpoch: grant.epoch } : undefined;
           const deliveryWatch = grant.capability.captured.deliveryWatch;
           if (deliveryWatch) {
@@ -256,7 +299,7 @@ export class RuntimeResultSupervision {
       if (this.dirty.size) this.schedule();
       // A cheap journal page repairs missed database hints; task inspections are
       // charged only to exact dirty identities or their liveness deadline.
-      const next = [...this.active.values()].reduce((deadline, entry) => Math.min(deadline, entry.due), Date.now() + 1000);
+      const next = [...this.active.values()].reduce((deadline, entry) => Math.min(deadline, entry.due), Date.now() + verificationIntervalMs);
       this.timer = setTimeout(() => this.reconcile(), Math.max(1, next - Date.now()));
       this.timer.unref();
     }

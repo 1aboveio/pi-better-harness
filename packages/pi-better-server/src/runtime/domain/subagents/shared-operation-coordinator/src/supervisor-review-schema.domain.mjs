@@ -9,6 +9,15 @@ export const SUPERVISOR_DELIVERY_CLAIMS_DDL = `CREATE TABLE IF NOT EXISTS superv
     claim_id TEXT NOT NULL,
     writer_id TEXT NOT NULL
 )`;
+// Install additively so a compatible older writer still advances the new recipient's cursor.
+export const SUPERVISOR_RECIPIENT_REVISION_DDL = `CREATE TRIGGER IF NOT EXISTS supervisor_recipient_enqueue
+    AFTER INSERT ON supervisor_review_deliveries WHEN NEW.status = 'pending' BEGIN
+    INSERT INTO coordinator_state(key, value)
+    SELECT 'supervisor-recipient:' || json_array(json_extract(owner_json, '$.workspace'), json_extract(owner_json, '$.sessionId')), '1'
+    FROM supervisor_reviews WHERE seq = NEW.review_seq AND decision = 'confirmed'
+        AND json_extract(owner_json, '$.kind') = 'parent-session' AND json_extract(owner_json, '$.assignmentId') IS NULL
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+END`;
 export const SUPERVISOR_REVIEW_DDL = [
     `CREATE TABLE IF NOT EXISTS supervisor_reviews (
         seq INTEGER PRIMARY KEY,
@@ -61,6 +70,7 @@ export const SUPERVISOR_REVIEW_DDL = [
         PRIMARY KEY (review_seq, attempt_id)
     ) WITHOUT ROWID`,
     SUPERVISOR_DELIVERY_CLAIMS_DDL,
+    SUPERVISOR_RECIPIENT_REVISION_DDL,
 ];
 export const SUPERVISOR_HANDOFF_CHANGES = {
     supervisor_handoff_review_change: `CREATE TRIGGER IF NOT EXISTS supervisor_handoff_review_change AFTER UPDATE ON supervisor_reviews

@@ -181,7 +181,7 @@ Use this package for independent coding, review, research, or verification work 
 | Managed subagent execution | macOS and Linux on x64 or arm64. Windows x64 support starts with Subagents 0.41.9 for tasks that can run without kernel sandboxing. [Windows Server 2022 acceptance (#917)](https://github.com/1aboveio/pi-better-harness/issues/917) |
 | macOS sandboxing | Supported when enabled |
 | Linux sandboxing | Requires usable `bubblewrap` when enabled |
-| Development runtime | Node.js 22+ |
+| Pi host and development runtime | Node.js 22.19.0 or newer, matching Pi |
 
 ## Update Or Remove
 

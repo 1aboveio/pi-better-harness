@@ -32,10 +32,18 @@ function summarizeWindow({ start, end }, samples) {
     sampledThreads: threads.length, worstIntervalP99LagMs: lag.length ? Math.max(...lag) : null, sqlite };
 }
 
+const captures = new Map();
 const runs = dirs.map(directory => {
   const report = JSON.parse(readFileSync(join(directory, "report.json"), "utf8"));
   assert.ok(report.verified, `Expected a verified mode and workload in ${directory}`);
-  const samples = readdirSync(join(directory, "samples")).filter(path => path.endsWith(".jsonl")).map(path =>
+  const idle = report.windows.idle;
+  if (idle?.end) {
+    // Report identity survives directory aliases and copies of the same capture.
+    const capture = JSON.stringify([idle.start.at, idle.end.at, report.foregrounds.map(host => host.pid).sort((a, b) => a - b)]);
+    assert.ok(!captures.has(capture), `Duplicate runtime capture: ${directory} repeats ${captures.get(capture)}`);
+    captures.set(capture, directory);
+  }
+  const samples = readdirSync(join(directory, "samples")).filter(path => /^\d+-\d+\.jsonl$/.test(path)).map(path =>
     readFileSync(join(directory, "samples", path), "utf8").trim().split("\n").map(line => JSON.parse(line)));
   return { directory, source: report.source, machine: report.machine, packages: report.packages, pi: report.pi,
     mode: report.mode, scenario: report.scenario ?? "idle", count: report.count, requestedWindowMs: report.windowMs,

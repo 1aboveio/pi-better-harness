@@ -84,7 +84,7 @@ Server ships one compressed runtime source payload and a small build header for 
 
 ## Development
 
-Use Node.js 22 or newer.
+Use Node.js 22.19.0 or newer, matching Pi's minimum version.
 
 ```sh
 npm install
@@ -187,8 +187,8 @@ is Pi 1.0.4, overridable with `PI_SANDBOX_DIAGNOSTICS_SDK_VERSION`.
 ### Navigator golden path
 
 `docs/tests/navigator.smoke.manifest.json` defines the navigator's release-blocking
-terminal journey and prerequisites. Run it with Node.js 22+, installed workspace
-dependencies, and tmux:
+terminal journey and prerequisites. Run it with Node.js 22.19.0 or newer, installed
+workspace dependencies, and tmux:
 
 ```sh
 npm run test:golden:navigator
@@ -547,8 +547,9 @@ deprecate the unattested one — not to relax the check.
 
 `publish.yml` pins Node 24.14.1 and npm 11.19.0.
 The Node pin matches the managed-runtime tests; the npm pin supports trusted
-publishing without depending on a changing `npm@latest`. CI's host-side lane
-still uses Node 22.
+publishing without depending on a changing `npm@latest`. CI checks Pi startup
+and the Harness installer on Node 22.19.0. The full host compatibility suites
+use the latest Node 22 patch release.
 
 When updating either pin, verify the release workflow as well as ordinary CI.
 The lanes have historically used different npm majors, and a change in npm's

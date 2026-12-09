@@ -5,9 +5,11 @@ import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { isMainThread, threadId } from "node:worker_threads";
+import { recipientReviewRead } from "./installed-runtime-observations.mjs";
 
 const counters = { opened: 0, closed: 0, statements: {}, exec: 0, busy: 0 };
-const detail = process.env.PI_BASELINE_DETAIL === "1" ? { fullReviewList: {}, targetedReviewRead: {}, sharedDirectoryEvents: {}, walCallbacks: 0, executionOwnerProbes: 0 } : undefined;
+const detail = process.env.PI_BASELINE_DETAIL === "1" ? { fullReviewList: {}, targetedReviewRead: {}, recipientRevisionRead: {},
+  sharedDirectoryEvents: {}, walCallbacks: 0, recipientHintCallbacks: 0, executionOwnerProbes: 0 } : undefined;
 function measure(operation) {
   try { return operation(); }
   catch (error) {
@@ -91,16 +93,20 @@ sqlite.DatabaseSync = class extends DatabaseSync {
   prepare(sql) {
     const statement = measure(() => super.prepare(sql));
     const verb = sql.trimStart().match(/^\w+/)?.[0].toUpperCase() ?? "OTHER";
-    const recipient = detail && sql.includes("FROM supervisor_reviews r LEFT JOIN supervisor_review_deliveries") &&
-      sql.includes("json_extract(r.owner_json, '$.sessionId') = ?") && sql.includes("d.status = 'pending'");
+    const reviewRead = detail && verb === "SELECT" && recipientReviewRead(statement, sql);
     for (const method of ["get", "all", "run", "iterate"]) {
       const original = statement[method].bind(statement);
       statement[method] = (...args) => {
         const key = `${verb}.${method}`;
         counters.statements[key] = (counters.statements[key] ?? 0) + 1;
-        if (recipient && method === "all" && typeof args[1] === "string") {
-          const scope = sql.includes("r.seq > ?") ? detail.fullReviewList : detail.targetedReviewRead;
-          scope[args[1]] = (scope[args[1]] ?? 0) + 1;
+        // Recipient review reads bind workspace and session ID in that order.
+        if (reviewRead && method !== "run" && typeof args[1] === "string") {
+          const counts = detail[reviewRead];
+          counts[args[1]] = (counts[args[1]] ?? 0) + 1;
+        }
+        if (detail && method === "get" && sql.includes("WHERE key = 'supervisor-recipient:'") && typeof args[1] === "string") {
+          const counts = detail.recipientRevisionRead;
+          counts[args[1]] = (counts[args[1]] ?? 0) + 1;
         }
         return measure(() => original(...args));
       };
@@ -114,6 +120,10 @@ if (detail) {
     const listener = args.at(-1);
     if (typeof listener === "function" && String(path).includes(process.env.PI_CODING_AGENT_DIR)) {
       args[args.length - 1] = function (event, filename) {
+        if (String(path).endsWith(".wake")) {
+          detail.recipientHintCallbacks++;
+          if (process.env.PI_BASELINE_SUPERVISOR_DROP_HINT === "1") return;
+        }
         if (String(filename).endsWith(".sqlite-wal")) detail.walCallbacks++;
         if (String(path).endsWith("/embedded-shared-background-v1")) {
           const key = `${event}:${filename}`;
@@ -139,12 +149,13 @@ syncBuiltinESMExports();
 const lag = monitorEventLoopDelay({ resolution: 10 });
 lag.enable();
 const path = join(process.env.PI_BASELINE_SAMPLES, `${process.pid}-${threadId}.jsonl`);
-const sample = () => {
+const sample = (final = false) => {
   appendFileSync(path, JSON.stringify({ at: Date.now(), pid: process.pid, ppid: process.ppid, threadId,
+    ...(final && { final }),
     ...(isMainThread && { argv: process.argv.slice(0, 2), node: process.version, cpu: process.cpuUsage(), rss: process.memoryUsage.rss() }),
     sqlite: counters, ...(detail && { detail }), lagP99Ms: lag.count ? lag.percentile(99) / 1e6 : null }) + "\n");
   lag.reset();
 };
 sample();
 setInterval(sample, 250).unref();
-process.on("exit", sample);
+process.on("exit", () => sample(true));

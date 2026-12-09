@@ -24,11 +24,14 @@ const pi = process.platform === "win32" ? "pi.cmd" : "pi";
 const noHarness = () => ({ harnessRegistered: false });
 
 test("the CLI exposes web commands only with explicit opt-in", t => {
-  const env = { ...process.env };
-  delete env.PI_HARNESS_WEB_UI;
-  t.mock.property(process, "env", env);
+  const previous = process.env.PI_HARNESS_WEB_UI;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_HARNESS_WEB_UI;
+    else process.env.PI_HARNESS_WEB_UI = previous;
+  });
+  delete process.env.PI_HARNESS_WEB_UI;
   for (const value of [undefined, "", "0", "true", "1"]) {
-    if (value !== undefined) env.PI_HARNESS_WEB_UI = value;
+    if (value !== undefined) process.env.PI_HARNESS_WEB_UI = value;
     const stdout = output();
     assert.equal(run(["--help"], { stdout: stdout.stream }), 0);
     assert.equal(stdout.read().includes("pi-better-harness web"), value === "1");

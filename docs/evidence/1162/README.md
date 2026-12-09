@@ -106,7 +106,7 @@ The following ceilings are the maximum across three verified repetitions per mod
 | Direct | 13 | 3,325 | 14 | 9,181 | 91 | 4/4 |
 | Daemon, warm attach | 23 | 3,729 | 20 | 9,926 | 376 | 4/4 |
 
-`comparison-summary.json` records the exact runs, sampled thread counts, CPU deltas, SQLite counters and budgets. Run `node scripts/performance/summarize-installed-runtime.mjs RUN_DIRECTORY ...` on equally configured repetitions. CPU deltas use same-PID start/end `ps` rows and the actual elapsed window. SQLite deltas span each thread's first and last sample inside the window. Instrumentation reports SQLite calls, including surfaced busy/locked errors. Lock wait duration is unavailable. Cold npm provisioning and diagnostic work are outside idle windows.
+`comparison-summary.json` records the exact runs, sampled thread counts, CPU deltas, SQLite counters and budgets. Run `node scripts/performance/summarize-installed-runtime.mjs RUN_DIRECTORY ...` on equally configured repetitions. The summarizer rejects repeated captures by idle window timestamps and foreground PIDs, including copies under a different path. CPU deltas use same-PID start/end `ps` rows and the actual elapsed window. SQLite deltas span each thread's first and last sample inside the window. Instrumentation reports SQLite calls, including surfaced busy/locked errors. Lock wait duration is unavailable. Cold npm provisioning and diagnostic work are outside idle windows.
 
 The correctness criteria are one effective backend report and one successful tool result per foreground, zero unintended daemon owners for Embedded or Direct, zero leftover fixture servers, and exactly one execution and terminal result for each released task. Selected Supervisor notification coverage has its own evidence requirements.
 
@@ -123,6 +123,8 @@ Run `PI_BASELINE_SCENARIO=supervisor` with four foregrounds, a requested 3,000 m
 
 Each selected recipient initially made one full-list read. Neither unselected session made a recipient list read in these observations. On both macOS reopens, the target made one additional full-list read and two targeted reads, and the peer made zero additional reads. The standalone Embedded reopen recorded zero filename-matched WAL callbacks. The runner hit its 58-second outer limit after recording the original `4d` miss. The standalone run verified all four old foreground PIDs were gone before reopening. The original `4c` miss and all four graceful exits are also retained. On Linux, the extra reads follow the pinned path `recipient.ts` `observeNames` → WAL callback → full drain → `recipientDeliveries`. The counter counts instrumented filesystem callbacks across processes, including callbacks outside the recipient. It counts neither unique SQLite commits nor scheduler wakeups. The Linux query counts demonstrate amplification under unrelated writes at two selected recipients. The macOS run did not observe the same WAL signal on this workload. The Daemon comparison measures an external write, so it cannot establish live Console-to-recipient behavior.
 
+For new runs, the fixture checks the committed writer fence for each selected session in its fresh state before it starts the Background workload. An attached recipient can pass readiness with an empty queue and zero full-list reads. SQLite telemetry counts session-scoped reads that select the delivery payload. It records review-ID lookups separately from full-list pages and excludes cursor-only queries from both counts.
+
 ```bash
 PI_BASELINE_SCENARIO=supervisor node "$run" "$fixture/scratch/prepared" "$fixture/scratch/supervisor-embedded-new" embedded 4 3000
 PI_BASELINE_SCENARIO=supervisor PI_BASELINE_REOPEN_REPORT="$fixture/scratch/supervisor-embedded-4d/report.json" \
@@ -135,7 +137,7 @@ The standalone command requires a stopped fixture whose report recorded an eight
 
 ## Cancellation and callback burst
 
-Run `PI_BASELINE_SCENARIO=lifecycle` with the same installed fixture. One foreground launches four gated Background tasks. It cancels the fourth, repeats the same `request_id`, and verifies the same cancellation receipt and terminal revision. After releasing the remaining three, the fixture checks worker markers, terminal results, one callback per operation, and absence of callbacks or model turns on peers during the release phase. The active sample window precedes cancellation. Counts below are individual pre-change observations, with RPC and offline model overhead included.
+Run `PI_BASELINE_SCENARIO=lifecycle` with the same installed fixture. One foreground launches four gated Background tasks. It cancels the fourth, repeats the same `request_id`, and verifies the same cancellation receipt and terminal revision. After releasing the remaining three, the fixture checks worker markers, terminal results, one callback per operation, and absence of callbacks or model turns on peers during the release phase. The callback check matches each durable completion ID to the operation ID returned at admission and rejects repeats within or across batches. The active sample window precedes cancellation. Counts below are individual pre-change observations, with RPC and offline model overhead included.
 
 | Run | Active window (requested ms) | Cancel tool result / observed terminal (ms) | Owner callback batches after release (ms) | Graceful foreground exits |
 | --- | ---: | ---: | --- | ---: |
@@ -178,14 +180,23 @@ PI_BASELINE_SCENARIO=supervisor node scripts/performance/measure-installed-runti
 
 `supervisor-lifecycle-native.tar.gz` retains reports, raw RPC, session entries where available, worker markers, sampler JSONL and focused-check logs. `detail-summary.json` sums the last sampled cumulative row of each PID/thread. It reports instrumented connection opens/closes, `SELECT` calls, `INSERT`/`UPDATE`/`DELETE` calls, `exec` and surfaced busy errors. The timings and counts exclude the fixture writer and may omit operations between a thread's last sample and exit. These totals cover different run durations, so use the per-run phase samples for rate comparisons. SQLite lock-wait duration was unavailable. The isolated reopen check and Linux live check each recorded one durable receipt and one intended message, with zero peer messages in the observed sessions. The data does not establish loss rates over a longer period.
 
+Run `node --test scripts/performance/installed-runtime-observations.test.mjs` to replay the review regressions. The tests exercise zero-read readiness with two committed writer fences, cursor and payload query counts through the SQLite preload, a duplicate row and event ID inserted into the archived lifecycle batch, a duplicate across batches, and repeated or copied budget inputs. The nine distinct archived captures still reproduce the agreed budget summary.
+
 Six focused generation/recipient tests passed with the repo's `tsx` loader and registry isolation. The wider targeted-file run recorded a daemon startup error, `Startup admission: startup intent has no activation journal`. A separate generation test run recorded `generation remained after the inherited reader exited`. Both logs are retained, alongside the initial manual invocation's module-loader errors. No package startup policy or product runtime was changed.
 
-The installed package update across generations remains open. The repository already has an installed update runner with an embedded mode. Run the following from this worktree with Node `24.14.1`, installed workspace dependencies, public npm access for pinned historical artifacts, and a command slot that can outlast the runner's multi-stage provisioning plus the driver's 180-second allowance. The output contains `wave0-update-*/embedded.json` with stage `done` and the driver logs when it completes.
+### Installed Embedded package update acceptance
+
+Run `bgs_d27879befdfd714da65d` passed on the unchanged baseline product at `b148ed31`. With Pi `1.7.0`, Node `24.14.1`, `fd` `10.4.2`, and a short private socket path, the driver reached `done` and all 13 foregrounds exited with code 0. It verified cross-generation observation and cancellation, Subagent receipt and continuation replay, Background completion and recovery after the last foreground exited, session reload, incompatible-schema refusal with the database left intact, and Navigator stop by the owning session. [Run summary and artifact identities](installed-update-summary.json)
+
+Earlier attempts remain part of the evidence. The long-path run failed at `legacy-exact-resume` because the 147-byte socket path exceeded the 103-byte limit. A short-path attempt exited at `ordinary-subagent-cross-generation` when the sibling foreground exited early. A subsequent pinned-Node attempt stopped at `navigator-controls` with `Navigator list`. The successful run used the short path and supplied `fd` on `PATH`. The separate macOS live Supervisor misses remain recorded above.
+
+To reproduce the acceptance, use a clean checkout of `b148ed31`, installed workspace dependencies, public npm access for pinned historical artifacts, and a command slot that covers provisioning and the driver's 180-second allowance. Put Node `24.14.1` and `fd` `10.4.2` on `PATH` before starting. The private root contains `wave0-update-*/embedded.json` and the driver logs. A successful report has stage `done` and 13 clean exits.
 
 ```bash
-fixture="$(cd ../../resources/1162 && pwd -P)"
-npm_config_cache="$fixture/tools" node packages/pi-better-server/test/support/run-installed-generation-update.mjs \
-  "$fixture/scratch" embedded > "$fixture/scratch/1162-installed-embedded-update.log" 2>&1
+private_root="$(mktemp -d /tmp/p1162.XXXXXX)"
+private_root="$(cd "$private_root" && pwd -P)"
+npm_config_cache="$private_root/npm-cache" node packages/pi-better-server/test/support/run-installed-generation-update.mjs \
+  "$private_root" embedded > "$private_root/installed-update.log" 2>&1
 ```
 
 Further comparisons require repeated matched historical runs, a verified Linux Daemon runtime, native Windows Daemon/Direct, and timing instrumentation that can attribute SQLite lock waits separately from queries. Keep the four-Pi idle budgets above scoped to their original macOS repetitions.
