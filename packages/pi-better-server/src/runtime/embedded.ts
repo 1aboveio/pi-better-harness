@@ -338,7 +338,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
             supervisorEvents = supervisorEventRuntime(shared.agentDir, journal, recipient, id => reviews.getById(id), () => !stopping);
           }
           if (payload) {
-            if (["events", "event-history", "event-detail", "event-evidence", "event-review", "event-missed", "event-recovery"].includes(String(payload.op)))
+            if (["events", "event-history", "event-detail", "event-evidence", "event-review", "event-missed", "event-recovery", "event-effect", "pilot-metrics"].includes(String(payload.op)))
               return await supervisorEvents!.console(payload);
             return await supervisorReviewControl(reviews, { current: review => supervisorEvents!.current(review), event: () => undefined },
               record => recipient!.notify(record)).handle(payload);

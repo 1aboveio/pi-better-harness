@@ -33,6 +33,7 @@ const investigation = scenario === "investigation";
 const dueInvestigation = process.env.PI_BASELINE_INVESTIGATION_DUE === "1";
 const crashInvestigation = process.env.PI_BASELINE_INVESTIGATION_CRASH === "1";
 const lateInvestigation = process.env.PI_BASELINE_INVESTIGATION_LATE === "1";
+const investigationScenarios = process.env.PI_BASELINE_INVESTIGATION_SCENARIOS === "1";
 const nextGeneration = process.env.PI_BASELINE_INVESTIGATION_NEXT_PREPARED;
 const directObservation = process.env.PI_BASELINE_DIRECT_OBSERVE === "1";
 assert.ok(dueInvestigation ? investigation && mode === "embedded" && count === 2 : !investigation || mode === "embedded" && [1, 4, 16, 32].includes(count),
@@ -41,6 +42,7 @@ assert.ok(!directObservation || scenario === "idle" && mode === "direct" && coun
   "Direct observation requires two foregrounds with the explicit retained-generation entry");
 assert.ok(!crashInvestigation || dueInvestigation, "The claimant crash requires the offline due-work fixture");
 assert.ok(!lateInvestigation || dueInvestigation && !crashInvestigation, "Late result replay needs the offline due-work case without SIGKILL");
+assert.ok(!investigationScenarios || investigation, "Scoped scenario checks require an installed investigation");
 assert.ok(!nextGeneration || isAbsolute(nextGeneration) && dueInvestigation && !lateInvestigation && !crashInvestigation,
   "Use an absolute prepared artifact for the compatible offline restart");
 assert.ok(scenario !== "owner-observation" || mode === "embedded" && [2, 17].includes(count),
@@ -402,6 +404,24 @@ async function installedInvestigation() {
   report.windows.investigation.end = capture();
   Object.assign(report.investigation, { approved, receiptMs: performance.now() - started, totalMs: performance.now() - investigationStarted,
     peers: peerTurns.length, unrelatedModelWakes: 0, unrelatedDeliveries: 0 });
+  if (investigationScenarios) {
+    stage = "investigation-scoped-observations";
+    const selection = { ...scope, eventId: finding.id, subjectId: finding.subjectId, eventBranch: finding.branch };
+    const effectEvidence = "The fixture owner recorded a separate observation after the receipt.";
+    const observed = await api("event-effect", { ...selection, behavior: "observed", effectEvidence });
+    assert.equal(observed.delivery.receipt.entryId, approved.receipt.entryId);
+    assert.equal(observed.effect.attribution, "unknown");
+    assert.equal(observed.effect.operatorFeedback.evidence, effectEvidence);
+    const window = { from: finding.at, through: finding.at };
+    const metrics = await api("pilot-metrics", { ...scope, ...window });
+    assert.deepEqual(metrics.missedReports, { count: 0, observations: 1, unobservedProblems: null });
+    assert.equal(metrics.deliveries, 1);
+    assert.equal(metrics.investigationCost.timedManagedAttempts, 1);
+    const peerMetrics = hosts.length > 1 ? await api("pilot-metrics", { ...scope, sessionId: sessions[1].id, ...window }) : undefined;
+    if (peerMetrics) assert.deepEqual(peerMetrics.missedReports, { count: 0, observations: 0, unobservedProblems: null });
+    report.investigation.scenarios = { metrics, peerMetrics, effect: observed.effect };
+    save();
+  }
   if (!dueInvestigation) return;
   const peer = hosts[1], peerApi = await installedConsole(peer, 1);
   const after = await peerApi("event-detail", { ...scope, eventId: finding.id });
