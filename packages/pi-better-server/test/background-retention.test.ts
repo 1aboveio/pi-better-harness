@@ -9,6 +9,7 @@ import { registerEvidencePathKeys } from "../../operation-coordinator/src/backgr
 import { createLocalSupervisor, supervisorTaskIdForToken } from "../../pi-better-background-tasks/src/supervisor/index.ts";
 // @ts-expect-error Generated canonical terminal publication rule.
 import { supervisorTerminalPublication } from "../src/runtime/domain/background/terminal-publication.mjs";
+import { backgroundRetention } from "../src/runtime/background-retention.ts";
 import { WorkClient } from "../src/runtime/work-client.mjs";
 import { startDaemon, type Daemon } from "../src/server.ts";
 
@@ -177,6 +178,29 @@ test("shared Server previews and applies only verified, unreferenced Background 
       assert.equal(realpathSync.native(caseAlias), join(eligible.path, "stdout.log"));
       t.diagnostic("proved uppercase task alias resolves to the eligible log before full removal");
     }
+    const directoryWait = store.registerWait({ owner: { ...owner, branchId: "directory-pin" },
+      dependencies: [{ operationId: "late", link: "explicit" }], continuationNote: "Keep artifacts from another task" }).wait;
+    const artifactPin = { waitId: directoryWait.waitId, generation: directoryWait.generation,
+      operationId: "late", terminalRevision: 1, kind: "artifact" as const };
+    const removedDirectoryRefs = [eligible.path, eligible.path + "/.", join(tasksAlias, eligible.taskId)];
+    if (equivalentCase) removedDirectoryRefs.push(dirname(caseAlias));
+    for (const ref of [...removedDirectoryRefs, sidecar(eligible.taskId)]) {
+      assert.ok(store.recordEvidencePin({ ...artifactPin, ref }).recorded);
+      assert.deepEqual((await call("preview")).held.find((entry: any) => entry.operationId === "eligible")?.reasons,
+        ["evidence-pin-path"], ref);
+      const held = await call("apply", { operationIds: ["eligible"] });
+      assert.deepEqual(held.removed, []);
+      assert.deepEqual(held.held, [{ operationId: "eligible", reasons: ["evidence-pin-path"], fenced: false }]);
+      assert.ok(existsSync(join(eligible.path, "stdout.log")));
+      assert.ok(existsSync(sidecar(eligible.taskId)));
+      store.releaseEvidencePins(directoryWait, "Fixture released protected artifact");
+    }
+    const sameSuffixDirectory = join(origin, "pi-better-background-tasks", "supervisor", "tasks", eligible.taskId);
+    mkdirSync(sameSuffixDirectory, { recursive: true });
+    const sameSuffix = join(sameSuffixDirectory, "stdout.log");
+    writeFileSync(sameSuffix, "independent registry evidence");
+    assert.ok(store.recordEvidencePin({ ...artifactPin, ref: sameSuffixDirectory }).recorded);
+    assert.ok((await call("preview")).eligible.some((entry: any) => entry.operationId === "eligible"));
     store.registerOperation({ operationId: "case-outbox", taskId: "case-outbox", launchToken: "case-outbox", owner, observer });
     store.recordTerminalOutcome({ operationId: "case-outbox", eventId: "case-done", owner, outcome: "succeeded",
       evidence: [{ kind: "log", ref: caseAlias }] });
@@ -188,11 +212,34 @@ test("shared Server previews and applies only verified, unreferenced Background 
       assert.equal(existsSync(sidecar(fixture.taskId)), false);
     }
     assert.equal(store.getOperation("eligible"), null);
+    assert.ok(existsSync(sameSuffix));
     assert.equal(JSON.parse(db.prepare("SELECT value FROM coordinator_state WHERE key='shared-background-callback-v1:delivered'").get()!.value as string).writer, "exact-writer");
     for (const fixture of [late, pending, claimed, linked]) assert.ok(existsSync(join(fixture.path, "stdout.log")));
     assert.ok(existsSync(join(origin, "sentinel")));
     store.cancelWait({ owner, waitId: wait.waitId, generation: wait.generation, expectedCancelEpoch: wait.cancelEpoch,
       reason: "fixture finished checking the held wait" });
+    const rechecked = await completed("directory-recheck");
+    const retargetedPin = join(root, "recheck-alias");
+    symlinkSync(sameSuffixDirectory, retargetedPin, "junction");
+    assert.ok(store.recordEvidencePin({ ...artifactPin, ref: retargetedPin }).recorded);
+    // A previously published pin can change its physical target across the reservation commit.
+    const retargetAfterReservation: Store = {
+      ...store,
+      reserveBackgroundHistory(...args) {
+        const reservation = store.reserveBackgroundHistory(...args);
+        if (reservation.token) {
+          unlinkSync(retargetedPin);
+          symlinkSync(rechecked.path, retargetedPin, "junction");
+        }
+        return reservation;
+      },
+    };
+    const recheck = backgroundRetention(retargetAfterReservation, directory, { action: "apply", cutoff, operationIds: ["directory-recheck"] });
+    assert.ok("removed" in recheck);
+    assert.deepEqual(recheck.removed, []);
+    assert.deepEqual(recheck.held, [{ operationId: "directory-recheck", reasons: ["evidence-pin-path"], fenced: true }]);
+    assert.ok(existsSync(join(rechecked.path, "stdout.log")));
+    assert.ok(existsSync(sidecar(rechecked.taskId)));
     // Evidence recorded before a reservation may become an outbox pin later.
     store.registerOperation({ operationId: "linked-result", taskId: supervisorTaskIdForToken("linked-result"), launchToken: "linked-result", owner, observer });
     store.recordTerminalOutcome({ operationId: "linked-result", eventId: "linked-done", owner, outcome: "succeeded",
@@ -246,14 +293,11 @@ test("shared Server previews and applies only verified, unreferenced Background 
       assert.equal(db.prepare("SELECT count(*) AS count FROM evidence_pins WHERE released_at IS NULL AND ref=?").get(aliasedLog)?.count, 0);
       const independent = reopened.recordEvidencePin({ ...pin, ref: late.path + "/./stdout.log" });
       assert.ok(independent.recorded);
-      const sameSuffix = join(origin, "pi-better-background-tasks", "supervisor", "tasks", eligible.taskId, "stdout.log");
-      mkdirSync(dirname(sameSuffix), { recursive: true });
-      writeFileSync(sameSuffix, "independent registry evidence");
       assert.ok(reopened.recordEvidencePin({ ...pin, ref: sameSuffix }).recorded);
       const updated = db.prepare("UPDATE evidence_pins SET ref=? WHERE pin_id=?");
       assert.equal(updated.run(dirname(sameSuffix) + "/./stdout.log", independent.pin.pinId).changes, 1);
       const fullRemovalRefs = [join(eligible.path, "stdout.log"), eligible.path + "/./stdout.log",
-        join(tasksAlias, eligible.taskId, "stdout.log"), sidecar(eligible.taskId)];
+        join(tasksAlias, eligible.taskId, "stdout.log"), sidecar(eligible.taskId), ...removedDirectoryRefs];
       for (const ref of fullRemovalRefs) {
         assert.equal(existsSync(ref), false);
         assert.throws(() => reopened.recordEvidencePin({ ...pin, ref }), /background-history-retention/);

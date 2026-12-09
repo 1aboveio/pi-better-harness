@@ -85,8 +85,10 @@ function inspectArtifacts(defaultDirectory: string, op: OperationRecord, grant: 
 
   files.set(sidecar, sidecarStat);
   const entries = [...files].sort(([left], [right]) => left.localeCompare(right));
-  return { taskDirectory: paths.dir, sidecar, files: entries.map(([path]) => path),
-    references: entries.flatMap(([path]) => [path, defaultDirectory + path.slice(directory.length)]),
+  const removalTargets = entries.map(([path]) => ({ path, remove: unlinkSync }));
+  removalTargets.push({ path: paths.dir, remove: rmdirSync });
+  return { taskDirectory: paths.dir, sidecar, removalTargets,
+    references: removalTargets.flatMap(({ path }) => [path, defaultDirectory + path.slice(directory.length)]),
     identity: JSON.stringify([identity, entries.map(([path, stat]) => [path, stamp(stat)])]) };
 }
 
@@ -136,8 +138,7 @@ export function backgroundRetention(store: Store, directory: string, command: Re
       fenced = !!reservation.token;
       const reasons = reservation.token ? store.removeBackgroundHistory(operationId, cutoff, reservation.token, inspect(artifacts => {
         if (artifacts.identity !== identity) return ["artifact-changed"];
-        for (const path of artifacts.files) unlinkSync(path);
-        rmdirSync(artifacts.taskDirectory);
+        for (const { path, remove } of artifacts.removalTargets) remove(path);
         return [];
       })) : reservation.reasons;
       if (reasons.length) held.push({ operationId, reasons, fenced });
