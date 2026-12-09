@@ -58,6 +58,9 @@ test("installed generation checks follow the selector and package staging inputs
 
 test("Windows checks follow their packages, shared sources and generation scripts", () => {
   for (const path of [
+    "scripts/fixtures/windows-product-account.cs",
+    "scripts/fixtures/windows-product-child.ps1",
+    "scripts/fixtures/windows-product-launch.ps1",
     "packages/ssh-core/src/index.ts",
     "packages/pi-better-ssh/src/native-windows.test.ts",
     "packages/operation-coordinator/src/validate.ts",

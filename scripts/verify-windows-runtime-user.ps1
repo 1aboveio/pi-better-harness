@@ -45,9 +45,28 @@ if ($PSCmdlet.ParameterSetName -eq 'Peer') {
 
 # A VM administrator can provision a separate ordinary account for this fixture.
 $name = if ($Product) { 'Pi Product Test' } else { 'Pi Runtime Test' }
-$password = ConvertTo-SecureString (([guid]::NewGuid().ToString('N')) + 'z9A!') -AsPlainText -Force
-$user = New-LocalUser -Name $name -Password $password
+$password = [Security.SecureString]::new()
+foreach ($character in (([guid]::NewGuid().ToString('N')) + 'z9A!').ToCharArray()) { $password.AppendChar($character) }
+$password.MakeReadOnly()
+if ($Product) {
+    . "$PSScriptRoot/fixtures/windows-product-launch.ps1"
+    try { $user = New-LocalUser -Name $name -Password $password -Disabled }
+    finally { $password.Dispose() }
+} else {
+    $user = New-LocalUser -Name $name -Password $password
+}
+$profilePath = $null
+$startedAt = [DateTime]::UtcNow
+$acceptanceFailed = $false
 try {
+    if ($Product) {
+        $users = Get-LocalGroup -SID 'S-1-5-32-545'
+        if (!(Get-LocalGroupMember $users | Where-Object SID -eq $user.SID)) { Add-LocalGroupMember -Group $users -Member $user }
+        $profilePath = [WindowsProductFixtureAccount]::InitializeProfile($user.SID.Value, $name)
+        if (!$profilePath) { throw 'Missing dedicated ordinary profile.' }
+        if (((Get-Item -LiteralPath $profilePath).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($profilePath))).DriveFormat -ne 'NTFS') { throw 'Expected a dedicated local NTFS profile.' }
+    }
     # CI checks out and packs on its work volume. Keep the disposable install there too.
     $fixtureVolume = if ($DirectSuite -and $env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:PUBLIC }
     $root = Join-Path $fixtureVolume ("pi-runtime-fixtures-" + [guid]::NewGuid())
@@ -58,13 +77,12 @@ try {
     Copy-Item (Get-Command node.exe).Source "$root/node.exe"
     Copy-Item "$PSScriptRoot/verify-windows-runtime-service.mjs" $scripts.FullName
     $exchange = New-Item -ItemType Directory -Path "$root/exchange"
-    if ($DirectSuite) {
+    if ($Product) {
         icacls.exe $root /grant ("*{0}:(OI)(CI)RX" -f $user.SID.Value) | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Could not grant read access to the disposable fixture.' }
     }
     icacls.exe $exchange.FullName /grant ("*{0}:(OI)(CI)M" -f $user.SID.Value) | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the test rendezvous.' }
-    $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
     $modules = New-Item -ItemType Directory -Path "$root/node_modules"
     $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
     Copy-Item $npm "$($modules.FullName)/npm" -Recurse
@@ -101,11 +119,7 @@ try {
             $volumeAcl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
             Set-Acl -LiteralPath $volumeRoot -AclObject $volumeAcl
             [IO.File]::WriteAllText("$root/corporate-cache.txt",(Join-Path $volumeRoot 'runtime'))
-            # Initialize only the disposable account's profile, then lock a synthetic ancestor.
-            $init = Start-Process "$env:WINDIR\System32\whoami.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru
-            if ($init.ExitCode -ne 0) { throw 'Could not initialize test profile.' }
-            $profilePath = (Get-CimInstance Win32_UserProfile | Where-Object SID -eq $user.SID.Value).LocalPath
-            if (!$profilePath) { throw 'Missing disposable profile.' }
+            # Apply corporate controls before the dedicated product profile logs on.
             $policy = New-Item -ItemType Directory -Path "$profilePath\managed-policy-fixture"
             $acl = Get-Acl $policy.FullName
             $acl.SetAccessRuleProtection($true,$false)
@@ -155,17 +169,20 @@ try {
         if ($SeedNpmCache) { $productArgs += '--seeded-npm-cache' }
         if ($MixedBaselinePacks) { $productArgs += '--mixed-baseline=mixed-baseline' }
         if ($RuntimeEvidence) { $productArgs += '--runtime-evidence=exchange/runtime-evidence' }
-        $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -Wait -PassThru `
-            -ArgumentList $productArgs -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+        # The combined Harness guest stage allows 24 minutes, including profile drain and evidence export.
+        $timeoutSeconds = if ($CorporateProfile) { 2100 } elseif ($DirectSuite -eq 'harness') { 1260 } else { 900 }
+        $exitCode = Invoke-WindowsProductFixture $root $user.SID.Value $profilePath $productArgs $timeoutSeconds
         if ($CorporateProfile) {
-            $autoAfter = (Get-Acl $autoPolicy.FullName).Sddl
-            Write-Host "Synthetic Auto ancestor ACL after: $autoAfter"
-            if ($autoAfter -ne $autoBefore -or (Get-Acl $policy.FullName).Sddl -ne $before) {
-                if ($child.ExitCode -ne 0) { Write-Host "Installed Windows public tools first failed with exit $($child.ExitCode)." }
-                throw 'Corporate fixture ACL changed.'
+            try {
+                $autoAfter = (Get-Acl $autoPolicy.FullName).Sddl
+                Write-Host "Synthetic Auto ancestor ACL after: $autoAfter"
+                if ($autoAfter -ne $autoBefore -or (Get-Acl $policy.FullName).Sddl -ne $before) { throw 'Corporate fixture ACL changed.' }
+            } catch {
+                if ($exitCode -eq 0) { throw }
+                Write-Host "Corporate ACL verification also failed: $($_.Exception.Message)"
             }
         }
-        if ($child.ExitCode -ne 0) { throw "Installed Windows public tools exited $($child.ExitCode)." }
+        if ($exitCode -ne 0) { throw "Installed Windows public tools exited $exitCode." }
         return
     }
     $artifactArgs = @('scripts/verify-windows-managed-artifact.mjs','packs')
@@ -173,6 +190,7 @@ try {
         Copy-Item "$PSScriptRoot/fixtures/sealed-runtime-probe.mjs" $scripts.FullName
         $artifactArgs += '--sealed-runtime-probe'
     }
+    $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
     $child = Start-Process "$root/node.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $root -PassThru `
         -ArgumentList $artifactArgs -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
     $null = $child.Handle
@@ -184,29 +202,70 @@ try {
     if (!$child.WaitForExit(90000)) { throw 'Windows service verification timed out.' }
     if ($child.ExitCode -ne 0) { throw "Ordinary-user Windows runtime test exited $($child.ExitCode)." }
 } catch {
+    $acceptanceFailed = $true
     Write-Host ("Windows acceptance failed: " + $_.Exception.Message)
     throw
 } finally {
-    if ($child) {
-        if (!$child.HasExited) {
-            New-Item -ItemType File -Path "$exchange/failed" -Force | Out-Null
-            if (!$child.WaitForExit(60000)) { $child.Kill($true); $child.WaitForExit() }
+    $cleanupErrors = @()
+    try {
+        if ($child) {
+            try {
+                if (!$child.HasExited) {
+                    New-Item -ItemType File -Path "$exchange/failed" -Force | Out-Null
+                    if (!$child.WaitForExit(60000)) { $child.Kill($true); $child.WaitForExit() }
+                }
+            } finally { $child.Dispose() }
         }
-        $child.Dispose()
+    } catch { $cleanupErrors += $_.Exception.Message }
+    try {
+        if ($RuntimeEvidence -and $root) {
+            New-Item -ItemType Directory -Force -Path $RuntimeEvidence | Out-Null
+            foreach ($file in @('out.log', 'err.log', 'exchange/runtime-evidence')) {
+                try {
+                    if (Test-Path -LiteralPath "$root/$file") { Copy-Item -LiteralPath "$root/$file" -Destination $RuntimeEvidence -Recurse -Force }
+                } catch { $cleanupErrors += $_.Exception.Message }
+            }
+        }
+    } catch { $cleanupErrors += $_.Exception.Message }
+    foreach ($log in @('out.log', 'err.log')) {
+        try {
+            if ($root -and (Test-Path -LiteralPath "$root/$log")) { Get-Content -LiteralPath "$root/$log" }
+        } catch { $cleanupErrors += $_.Exception.Message }
     }
-    if (Test-Path "$root/out.log") { Get-Content "$root/out.log" }
-    if (Test-Path "$root/err.log") { Get-Content "$root/err.log" }
-    if ($RuntimeEvidence -and $root) {
-        New-Item -ItemType Directory -Force -Path $RuntimeEvidence | Out-Null
-        foreach ($file in @('out.log', 'err.log', 'exchange/runtime-evidence')) {
-            if (Test-Path "$root/$file") { Copy-Item "$root/$file" $RuntimeEvidence -Recurse -Force }
+    try {
+        if ($Product -and (Get-LocalUser -SID $user.SID).Enabled) { Disable-LocalUser -SID $user.SID }
+    } catch { $cleanupErrors += $_.Exception.Message }
+    try {
+        if ($image -and (Test-Path -LiteralPath $image)) {
+            if ((Get-DiskImage -ImagePath $image).Attached) { Dismount-DiskImage -ImagePath $image }
+            Remove-Item -LiteralPath $image
+        }
+        if ($diskScript -and (Test-Path -LiteralPath $diskScript)) { Remove-Item -LiteralPath $diskScript }
+    } catch { $cleanupErrors += $_.Exception.Message }
+    $profileRemoved = !$Product
+    if ($Product) {
+        try {
+            Remove-WindowsProductProfile $user.SID.Value $profilePath $startedAt
+            $profileRemoved = $true
+        } catch {
+            $cleanupErrors += $_.Exception.Message
+            Write-Host "Retained fixture SID $($user.SID.Value) for reconciliation of profile '$profilePath'."
         }
     }
-    Remove-LocalUser -SID $user.SID
-    if ($image -and (Test-Path -LiteralPath $image)) {
-        if ((Get-DiskImage -ImagePath $image).Attached) { Dismount-DiskImage -ImagePath $image }
-        Remove-Item -LiteralPath $image
+    if ($profileRemoved) {
+        try {
+            Remove-LocalUser -SID $user.SID
+            if (Get-LocalUser -SID $user.SID -ErrorAction SilentlyContinue) { throw 'Disposable ordinary account survived cleanup.' }
+            if ($Product) { Write-Host 'Verified disposable ordinary account removal.' }
+        } catch { $cleanupErrors += $_.Exception.Message }
     }
-    if ($diskScript -and (Test-Path -LiteralPath $diskScript)) { Remove-Item -LiteralPath $diskScript }
-    if ($root -and (Test-Path $root)) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Continue }
+    try {
+        if ($root -and (Test-Path -LiteralPath $root)) { Remove-Item -LiteralPath $root -Recurse -Force }
+    } catch { $cleanupErrors += $_.Exception.Message }
+    if (!$Product) { $password.Dispose() }
+    if ($cleanupErrors.Count) {
+        $cleanupMessage = 'Windows acceptance cleanup failed: ' + ($cleanupErrors -join ' | ')
+        if (!$acceptanceFailed) { throw $cleanupMessage }
+        Write-Host $cleanupMessage
+    }
 }

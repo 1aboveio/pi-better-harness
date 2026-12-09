@@ -371,6 +371,7 @@ jobs:
           node scripts/fixtures/windows-runtime-generation.mjs --record-packs mixed-baseline-packs windows-mixed-a
 
       - name: Verify installed startup profiles as an ordinary Windows user
+        shell: powershell
         env:
           SUITE: ${{ matrix.suite }}
         run: |
