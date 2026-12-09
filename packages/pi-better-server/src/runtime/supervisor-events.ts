@@ -55,10 +55,13 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       const row = journal.get(record.owner, record.subject);
       if (!row || row.reviewId !== record.id || !allowed(row.sessionId)) return;
       const stale = { outcomeRevision: row.outcome, evidenceRevision: "event-superseded" };
-      if (setting(row.sessionId, row.trigger) !== row.settingsRevision) return stale;
+      const intervention = row.investigation?.decision?.steering?.intervention;
+      const enabled = () => setting(row.sessionId, row.trigger) === row.settingsRevision &&
+        (!intervention || reviewRevision(root, intervention, row.sessionId) === row.settingsRevision);
+      if (!enabled()) return stale;
       const fresh = await recipients.verifyEvent(row, row.id, row.branch);
       if (!allowed(row.sessionId)) return;
-      if (setting(row.sessionId, row.trigger) !== row.settingsRevision || fresh === false) return stale;
+      if (!enabled() || fresh === false) return stale;
       if (fresh) return { outcomeRevision: row.outcome, evidenceRevision: row.evidenceRevision };
     },
     owner(socket: object, command: Record<string, unknown>) {
@@ -125,6 +128,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       if (command.op === "event-missed") return publicEvent(journal.reportMissed(row));
       if (command.op !== "event-review") throw new Error("Unknown Supervisor event operation.");
       if (row.trigger === handoffTrigger) throw new Error("A new owner observation is required to reconsider this handoff.");
+      if (row.investigation) return publicEvent(row);
       if (!setting(row.sessionId, row.trigger) || !allowed(row.sessionId)) throw new Error("Supervisor observations are off for this session.");
       journal.request(row);
       recipients.notifyEvent(row);

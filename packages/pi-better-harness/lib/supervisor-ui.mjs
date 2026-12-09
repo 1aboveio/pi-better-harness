@@ -513,6 +513,14 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     appendRecord(details, "Evidence", row.evidence);
     appendRecord(details, "Timing", row.timing);
     appendRecord(details, "Diagnosis", row.requested ? "Review requested" : row.diagnosis ?? (row.gate.result === "review" ? "Awaiting diagnosis" : "No diagnosis requested"));
+    if (row.investigation) {
+      const { runId, status, decision, evidence } = row.investigation;
+      appendRecord(details, "Investigation run", { ID: runId, Status: state(status) });
+      if (decision) appendRecord(details, "Investigation decision", { Disposition: state(decision.disposition), Summary: decision.summary,
+        "Intervention type": decision.steering?.intervention, "Expected result": decision.steering?.expectedResult,
+        Verification: decision.steering?.verification, "Suggested next check": decision.followUp?.question });
+      if (evidence?.length) appendRecord(details, "Investigation evidence", evidence, true);
+    }
     appendRecord(details, "Human disposition", state(row.disposition, "No decision recorded"));
     if (row.delivery) appendRecord(details, "Delivery", { Status: row.delivery.status === "pending" ? "Confirmed · awaiting recipient receipt" : state(row.delivery.status), ID: row.delivery.id,
       ...(row.delivery.receipt && { "Recipient receipt": row.delivery.receipt }) });

@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -15,6 +15,8 @@ export interface SupervisorEvidenceScope {
     branchId: string;
     sessionFile: string;
     sources?: readonly SupervisorEvidenceSource[];
+    /** Live runtime fence for the admitted read transport. */
+    assertCurrent?(): void;
 }
 
 export interface SupervisorEvidenceSource {
@@ -105,6 +107,7 @@ export async function openSupervisorEvidence(scope: SupervisorEvidenceScope, sel
 
     async function read(tool: SupervisorReadTool, input: Record<string, string>) {
         assertCurrent();
+        scope.assertCurrent?.();
         if (abort.signal.aborted || !allowed.has(tool)) throw new Error("supervisor-tool-refused");
         if (tool === "supervisor_read_session") {
             if (input.sessionId !== scope.sessionId) throw new Error("supervisor-session-refused");
@@ -152,8 +155,11 @@ export async function openSupervisorEvidence(scope: SupervisorEvidenceScope, sel
             }
             const result = JSON.stringify(await read(tool, input));
             assertCurrent();
+            scope.assertCurrent?.();
             if (abort.signal.aborted || !result || Buffer.byteLength(result) > OUTPUT_LIMIT) throw new Error("supervisor-evidence-unavailable");
-            response.end(JSON.stringify({ evidence: JSON.parse(result) }));
+            const reference = { id: `read:${randomUUID()}`, source: tool.slice("supervisor_read_".length),
+                target: (input.path ?? input.resource ?? scope.sessionId).slice(0, 256) };
+            response.end(JSON.stringify({ reference, evidence: JSON.parse(result) }));
         } catch (error) {
             const reason = error instanceof Error && /^supervisor-(?:tool|session|path|adapter|input)-refused$/.test(error.message)
                 ? error.message : "supervisor-evidence-unavailable";

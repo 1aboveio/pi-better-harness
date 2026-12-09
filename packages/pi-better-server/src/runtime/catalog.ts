@@ -16,7 +16,7 @@ import { CatalogSources } from "./catalog-sources.ts";
 export class SharedCatalog {
   private readonly readDiagnosis = new SharedReadDiagnosis();
   private readonly readHealth?: () => { state: ReadHealth; generation: number } | undefined;
-  private readonly supervisor: SupervisorAdmission;
+  readonly supervisor: SupervisorAdmission;
   readonly sources = new CatalogSources();
   private agentDir: string;
   readonly admission: CatalogAdmission;

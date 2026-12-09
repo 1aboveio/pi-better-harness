@@ -90,10 +90,14 @@ export class SupervisorRecipientRuntime {
   }
 
   eventScope(socket: object) {
+    return this.eventBinding(socket).scope;
+  }
+
+  eventBinding(socket: object) {
     const attachment = this.sockets.get(socket);
     if (!attachment?.events || this.recipients.get(recipientKey(attachment.scope)) !== attachment) throw new Error("Supervisor observation requires the current Pi owner.");
-    this.admission.verify(attachment.authority, socket);
-    return attachment.scope;
+    const grant = this.admission.verify(attachment.authority, socket);
+    return { scope: attachment.scope, writerId: attachment.writerId, sessionFile: grant.supervisorSessionFile as unknown };
   }
 
   observing(scope: RecipientScope) { return this.recipients.get(recipientKey(scope))?.events === true; }
