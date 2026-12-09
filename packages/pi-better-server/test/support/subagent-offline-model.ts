@@ -15,10 +15,14 @@ export function continuationModels(baseUrl: string) {
   } } };
 }
 
+type HoldState = "waiting" | "released" | "expired" | "closed";
+type HoldObservation = { openedAt: number; state: HoldState; settledAt?: number };
+
 /** Clean workers use the SDK's real OpenAI transport against this offline provider. */
 export async function startContinuationModel(artifacts: string, onRequest?: (prompt: string) => void) {
   const sockets = new Set<import("node:net").Socket>();
   const timers = new Set<ReturnType<typeof setTimeout>>();
+  const gates = new Map<string, HoldObservation>();
   const server = createServer(async (request, response) => {
     try {
       let bytes = "";
@@ -41,15 +45,22 @@ export async function startContinuationModel(artifacts: string, onRequest?: (pro
     }
     if (control.holdForForegroundExit) {
       const released = join(artifacts, `release-${key}`);
+      const gate: HoldObservation = { openedAt: Date.now(), state: "waiting" };
+      gates.set(key, gate);
       await new Promise<void>((resolve, reject) => {
-        const watcher = watch(artifacts, () => { if (existsSync(released)) done(); });
-        const timeout = setTimeout(() => done(new Error("Foreground never released the child")), 60000);
-        function done(error?: Error) {
-          watcher.close(); clearTimeout(timeout); response.off("close", done);
-          if (error) reject(error); else resolve();
+        const watcher = watch(artifacts, () => { if (existsSync(released)) done("released"); });
+        const timeout = setTimeout(() => done("expired"), 60000);
+        const closed = () => done("closed");
+        function done(state: Exclude<HoldState, "waiting">) {
+          if (gate.state !== "waiting") return;
+          gate.state = state;
+          gate.settledAt = Date.now();
+          watcher.close(); clearTimeout(timeout); response.off("close", closed);
+          if (state === "expired") reject(new Error("Foreground never released the child"));
+          else resolve();
         }
-        response.once("close", done);
-        if (existsSync(released)) done();
+        response.once("close", closed);
+        if (existsSync(released)) done("released");
       });
     }
     const pause = control.sleepMs;
@@ -76,7 +87,7 @@ export async function startContinuationModel(artifacts: string, onRequest?: (pro
   server.on("connection", socket => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as import("node:net").AddressInfo;
-  return { baseUrl: `http://127.0.0.1:${address.port}/v1`, async close() {
+  return { baseUrl: `http://127.0.0.1:${address.port}/v1`, gate(key: string) { return gates.get(key); }, async close() {
     for (const timer of timers) clearTimeout(timer);
     for (const socket of sockets) socket.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));

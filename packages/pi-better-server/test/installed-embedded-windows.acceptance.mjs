@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { findPackageJSON } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { createInterface } from "node:readline";
@@ -366,6 +366,19 @@ try {
   };
   const notification = id => inspection.prepare("SELECT claimed,entry FROM shared_subagent_notifications_v1 WHERE id=?").get(id);
   const originalWorker = verifiedWorker(subagentId);
+  const originalCompletion = inspection.prepare(`SELECT a.outcome, n.claimed, n.entry
+    FROM shared_subagent_attempts_v1 a LEFT JOIN shared_subagent_notifications_v1 n USING(id) WHERE a.id=?`);
+  const transcriptCallbacks = () => entries(session).filter(entry =>
+    entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`));
+  const completion = report.originalSubagent = {
+    id: subagentId, owner: originalWorker.launchAuthority.owner, writerPid: originalWorker.writerPid, session,
+  };
+  const snapshotCompletion = () => ({ at: Date.now(), ...originalCompletion.get(subagentId), gate: { ...offline.gate(gateKey) } });
+  const assertHeld = (phase) => {
+    const current = completion[phase] = snapshotCompletion();
+    assert.equal(current.gate.state, "waiting", `Offline worker gate changed before release: ${JSON.stringify(current)}`);
+    assert.equal(current.outcome, null, `Worker settled before release: ${JSON.stringify(current)}`);
+  };
   const { SessionManager } = await import(pathToFileURL(sdk.sdkEntry).href);
   const siblingFile = join(root, "subagent-sibling.jsonl");
   const ownerSnapshot = readFileSync(session);
@@ -427,7 +440,7 @@ try {
     const replay = await b.tool("subagent_spawn", ordinaryParams, "fixture-cross-generation");
     assert.equal(replay.result.details.runId, subagentId, JSON.stringify(replay));
     assert.equal(attempt(subagentId).writerPid, originalWorker.writerPid);
-    if (windows) {
+    const verifyIndependentBackground = async () => {
       const marker = join(root, "embedded-B.executions");
       const own = await launch(b, marker, false);
       assert.equal(own.result.details?.executionMode, "embedded", JSON.stringify(own));
@@ -436,7 +449,8 @@ try {
       await until("B Background terminal result did not arrive", async () =>
         /succeeded/i.test((await b.tool("bg_task_status", { id: own.result.details.id, verbose: true })).result.content[0].text));
       report.b.backgroundTask = own.result.details.id;
-    }
+    };
+    if (windows && !mixed) await verifyIndependentBackground();
     const sibling = foreground("embedded-subagent-sibling", siblingFile);
     for (const [name, params] of [["subagent_result", { id: subagentId, all: true }], ["subagent_stop", { id: subagentId }],
       ["subagent_spawn", { session_id: conversation, prompt: "unauthorized shared continuation" }]]) {
@@ -446,6 +460,21 @@ try {
     }
     const siblingList = await sibling.tool("subagent_list", { all: true });
     assert.match(siblingList.result.content[0].text, /No subagent runs match filters/);
+    assertHeld("beforeOwnerSwitch");
+    await a.rpc("new_session");
+    assertHeld("afterOwnerSwitch");
+    completion.releaseRequestedAt = Date.now();
+    writeFileSync(join(root, `release-${gateKey}`), "");
+    const receipt = await until("Ordinary owner completion was not persisted and receipted", () => {
+      const current = completion.lastObservation = snapshotCompletion();
+      if (current.outcome !== null) assert.equal(current.outcome, "completed", `Original worker settled unsuccessfully: ${JSON.stringify(current)}`);
+      return current.entry;
+    });
+    assert.equal(completion.lastObservation.gate.state, "released");
+    assert.deepEqual(transcriptCallbacks().map(entry => entry.id), [receipt]);
+    // These Background checks require the original Background task to stay live;
+    // they do not require the unrelated Subagent's HTTP request to stay open.
+    if (windows && mixed) await verifyIndependentBackground();
     if (mixed) {
       const outsider = foreground("embedded-background-outsider");
       const denied = await outsider.tool("bg_task_stop", { id });
@@ -454,13 +483,6 @@ try {
       await close(outsider);
       report.backgroundOutsiderRefusal = denied.result.content[0].text;
     }
-    report.stage = "ordinary-subagent-cross-generation";
-    await a.rpc("new_session");
-    writeFileSync(join(root, `release-${gateKey}`), "");
-    const receipt = await until("Ordinary owner completion was not persisted and receipted", () => notification(subagentId)?.entry);
-    const transcriptCallbacks = () => readFileSync(session, "utf8").trimEnd().split("\n").map(JSON.parse).filter(entry =>
-      entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`));
-    assert.deepEqual(transcriptCallbacks().map(entry => entry.id), [receipt]);
     const completed = await b.tool("subagent_result", { id: subagentId, max_bytes: 8192 });
     assert.equal(completed.isError, false, JSON.stringify(completed));
     assert.ok(completed.result.content[0].text.includes(answer), JSON.stringify(completed));
@@ -547,6 +569,19 @@ try {
     }
     saveReport();
     await a.rpc("switch_session", { sessionPath: session });
+  } catch (error) {
+    try {
+      completion.atFailure = snapshotCompletion();
+      completion.transcriptEntries = transcriptCallbacks().map(({ id, timestamp }) => ({ id, timestamp }));
+      const log = join(dirname(coordinatorPath), "subagents", "runs", subagentId, "output.log");
+      const fd = openSync(log, "r");
+      try {
+        const size = fstatSync(fd).size;
+        const tail = Buffer.alloc(Math.min(size, 12 * 1024));
+        completion.workerOutputTail = tail.toString("utf8", 0, readSync(fd, tail, 0, tail.length, size - tail.length));
+      } finally { closeSync(fd); }
+    } catch (diagnosticError) { completion.diagnosticsError = String(diagnosticError); }
+    throw error;
   } finally { inspection.close(); }
   const observed = await b.tool("bg_task_status", { id, verbose: true });
   assert.equal(observed.isError, false, JSON.stringify(observed));
