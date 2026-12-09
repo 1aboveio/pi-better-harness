@@ -32,12 +32,17 @@ assert.ok(["idle", "mixed", "historical", "supervisor", "investigation", "lifecy
 const investigation = scenario === "investigation";
 const dueInvestigation = process.env.PI_BASELINE_INVESTIGATION_DUE === "1";
 const crashInvestigation = process.env.PI_BASELINE_INVESTIGATION_CRASH === "1";
+const lateInvestigation = process.env.PI_BASELINE_INVESTIGATION_LATE === "1";
+const nextGeneration = process.env.PI_BASELINE_INVESTIGATION_NEXT_PREPARED;
 const directObservation = process.env.PI_BASELINE_DIRECT_OBSERVE === "1";
 assert.ok(dueInvestigation ? investigation && mode === "embedded" && count === 2 : !investigation || mode === "embedded" && [1, 4, 16, 32].includes(count),
   "The installed investigation requires 1, 4, 16, or 32 Embedded foregrounds, or two for the offline due-work case");
 assert.ok(!directObservation || scenario === "idle" && mode === "direct" && count === 2,
   "Direct observation requires two foregrounds with the explicit retained-generation entry");
 assert.ok(!crashInvestigation || dueInvestigation, "The claimant crash requires the offline due-work fixture");
+assert.ok(!lateInvestigation || dueInvestigation && !crashInvestigation, "Late result replay needs the offline due-work case without SIGKILL");
+assert.ok(!nextGeneration || isAbsolute(nextGeneration) && dueInvestigation && !lateInvestigation && !crashInvestigation,
+  "Use an absolute prepared artifact for the compatible offline restart");
 assert.ok(scenario !== "owner-observation" || mode === "embedded" && [2, 17].includes(count),
   "Owner observation requires an Embedded owner and 1 or 16 unrelated Pi sessions");
 assert.ok(!process.env.PI_BASELINE_OWNER_OBSERVATION || scenario === "owner-observation" && ["baseline", "candidate"].includes(ownerObservationMode),
@@ -63,6 +68,7 @@ const transport = resolve(transportArg ?? join(agent, "server"));
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const artifact = json(join(prepared, "prepared.json"));
 assert.ok(artifact.ready);
+let launchingArtifact = artifact;
 const piDir = join(prepared, "pi", "node_modules", "@earendil-works", "pi-coding-agent");
 const pi = join(piDir, json(join(piDir, "package.json")).bin.pi);
 const fake = fileURLToPath(new URL("../../packages/pi-better-server/test/fixtures/agent/extensions/fake.ts", import.meta.url));
@@ -418,12 +424,29 @@ async function installedInvestigation() {
   } finally { db.close(); }
   assert.equal(readFileSync(join(project, "model-runs"), "utf8"), "immediate\n");
   save();
-  if (crashInvestigation) writeFileSync(join(project, "hold-first-claimant"), "hold");
+  if (nextGeneration) {
+    stage = "investigation-install-compatible-generation";
+    const replacement = json(join(nextGeneration, "prepared.json"));
+    assert.ok(replacement.ready);
+    assert.notEqual(replacement.source, artifact.source);
+    assert.notEqual(replacement.packages["pi-better-server"].integrity, artifact.packages["pi-better-server"].integrity);
+    assert.deepEqual(replacement.pi, artifact.pi);
+    const code = "src/runtime/domain/subagents/managed-launch-host.domain.mjs";
+    const hash = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+    const before = hash(join(agent, "npm/node_modules/pi-better-server", code));
+    installPackages(nextGeneration, replacement, "compatible-install.log");
+    const after = hash(join(agent, "npm/node_modules/pi-better-server", code));
+    assert.notEqual(after, before);
+    launchingArtifact = replacement;
+    report.investigation.compatibleGeneration = { source: replacement.source, packages: replacement.packages, file: code, before, after };
+  }
+  if (crashInvestigation || lateInvestigation) writeFileSync(join(project, "hold-first-claimant"), "hold");
   let reopened = foreground(0, "owner-reopened");
   await reopened.ready;
   await reopened.verify();
-  if (crashInvestigation) {
-    stage = "investigation-claimant-crash";
+  let former;
+  if (crashInvestigation || lateInvestigation) {
+    stage = lateInvestigation ? "investigation-late-result" : "investigation-claimant-crash";
     const entered = join(project, "entered-crash");
     await until("first claimant worker reached the scripted model gate", () => existsSync(entered));
     function claim() {
@@ -433,10 +456,20 @@ async function installedInvestigation() {
     }
     const before = claim();
     assert.equal(before.status, "running");
-    const crashedPid = reopened.child.pid;
+    const formerPid = reopened.child.pid;
     const workerPid = Number(readFileSync(entered, "utf8"));
-    report.investigation.offline.crash = { crashedPid, workerPid, before };
-    await reopened.crash();
+    const race = { formerPid, workerPid, before };
+    if (lateInvestigation) {
+      report.investigation.offline.late = race;
+      former = reopened;
+      writeFileSync(join(project, "release-crash"), "complete the original worker");
+      const marker = join(root, "late-result-entered.json");
+      race.resultBarrier = await until("former claimant reached the completed result", () => existsSync(marker) && json(marker));
+      assert.equal(race.resultBarrier.pid, formerPid);
+    } else {
+      report.investigation.offline.crash = { ...race, crashedPid: formerPid };
+      await reopened.crash();
+    }
     save();
     reopened = foreground(0, "owner-successor");
     await reopened.ready;
@@ -445,18 +478,37 @@ async function installedInvestigation() {
       const after = claim();
       return after.fence > before.fence && after.owner !== before.owner && after;
     }, 20000);
-    Object.assign(report.investigation.offline.crash, { successorPid: reopened.child.pid, successor });
+    Object.assign(report.investigation.offline.late ?? report.investigation.offline.crash, { successorPid: reopened.child.pid, successor });
     save();
-    writeFileSync(join(project, "release-crash"), "release");
+    if (crashInvestigation) writeFileSync(join(project, "release-crash"), "release");
   }
   const reopenedApi = await installedConsole(reopened, 0);
+  if (nextGeneration) {
+    const recorded = await reopenedApi("event-detail", { ...scope, eventId: finding.id });
+    assert.deepEqual(recorded.investigation, finding.investigation);
+    assert.equal(recorded.nextCheck.id, id);
+    assert.equal(recorded.delivery.receipt.entryId, approved.receipt.entryId);
+    report.investigation.compatibleGeneration.observedPriorReceipt = recorded.delivery.receipt.entryId;
+  }
   const followUp = await until("installed follow-up after every host was offline", async () => {
     const row = await reopenedApi("event-detail", { ...scope, eventId: id });
-    return row.diagnosis && row;
+    return row.diagnosis && (!former || row.reviewId || row.work.status !== "ran") && row;
   });
   report.investigation.offline.followUp = followUp;
   assert.equal(followUp.work.status, "ran", JSON.stringify(followUp));
   assert.equal(followUp.investigation?.status, "accepted");
+  if (former) {
+    const late = report.investigation.offline.late;
+    assert.ok(late.resultBarrier.file.includes(`/${followUp.investigation.runId}/`), "Successor accepted the original completed worker");
+    writeFileSync(join(root, "release-late-result"), "release former claimant");
+    const checks = join(root, "late-result-ownership.jsonl");
+    late.refusal = await until("former claimant submitted with its original fence and was refused", () =>
+      existsSync(checks) && readFileSync(checks, "utf8").trimEnd().split("\n").map(JSON.parse)
+        .find(row => row.pid === late.formerPid && row.id === id && row.owner === late.before.owner && row.fence === late.before.fence));
+    assert.equal(late.refusal.owned, false);
+    assert.deepEqual(await reopenedApi("event-detail", { ...scope, eventId: id }), followUp);
+    await former.close();
+  }
   const executions = readFileSync(join(project, "model-runs"), "utf8");
   if (crashInvestigation) {
     assert.match(executions, /^immediate\nfollow-up\n(?:follow-up\n)?$/);
@@ -464,8 +516,41 @@ async function installedInvestigation() {
   } else assert.equal(executions, "immediate\nfollow-up\n");
   assert.equal(deliveries().length, 1);
   save();
-  stage = "investigation-incompatible";
   await reopened.close();
+  if (former) {
+    stage = "investigation-wrong-branch";
+    const { SessionManager } = await import(pathToFileURL(join(piDir, json(join(piDir, "package.json")).exports["."].import)).href);
+    const open = () => SessionManager.open(sessions[0].path);
+    const session = open();
+    const original = session.getBranch();
+    const ancestor = original.find(entry => entry.type === "message" && entry.message.role === "user");
+    assert.ok(ancestor && ancestor.id !== followUp.branch);
+    assert.ok(original.some(entry => entry.id === followUp.branch));
+    session.branch(ancestor.id);
+    const sibling = session.appendCustomEntry("fixture:sibling-branch", {});
+    const wrongBranch = foreground(0, "owner-wrong-branch");
+    await wrongBranch.ready;
+    await wrongBranch.verify();
+    const wrongBranchApi = await installedConsole(wrongBranch, 0);
+    await until("same-session sibling branch attached", async () =>
+      (await wrongBranchApi("events", { ...scope, includeSubject: true })).coverage === "Owning Pi connected.");
+    const draft = await wrongBranchApi("open", { id: followUp.reviewId });
+    assert.equal(draft.sessionId, scope.sessionId);
+    assert.equal(draft.decision, "pending");
+    assert.equal(draft.branch, followUp.branch);
+    const refused = await wrongBranchApi("confirm", { id: draft.id, expectedRevision: draft.revision, evidenceRevision: draft.evidenceRevision,
+      editedText: "Fixture stale steering must never be appended." });
+    assert.equal(refused.decision, "stale");
+    assert.equal(refused.receipt, undefined);
+    await wrongBranch.close();
+    const branch = open().getBranch();
+    assert.ok(branch.some(entry => entry.id === sibling));
+    assert.ok(!branch.some(entry => entry.id === followUp.branch || entry.id === approved.receipt.entryId));
+    assert.deepEqual(deliveries().map(({ id, content }) => ({ id, content })), [{ id: approved.receipt.entryId, content: editedText }]);
+    report.investigation.wrongBranch = { sessionId: scope.sessionId, branch: sibling, originalBranch: followUp.branch, decision: refused.decision, deliveries: 0 };
+    save();
+  }
+  stage = "investigation-incompatible";
   const mutation = new DatabaseSync(database);
   try { mutation.exec("UPDATE schema_meta SET value='99' WHERE key='schema_version'"); }
   finally { mutation.close(); }
@@ -653,7 +738,9 @@ function foreground(index, label = String(index)) {
   if (lightweight) args.push("-e", modeProbe);
   const log = join(root, `pi-${label}.jsonl`), stderr = join(root, `pi-${label}.stderr`);
   const started = performance.now();
-  const child = spawn(process.execPath, args, { cwd: project, env, stdio: ["pipe", "pipe", "pipe"] });
+  const foregroundEnv = lateInvestigation && label === "owner-reopened" ? { ...env, PI_BASELINE_LATE_RESULT_DIRECTORY: root } : env;
+  const child = spawn(process.execPath, args, { cwd: project, env: foregroundEnv, stdio: ["pipe", "pipe", "pipe"] });
+  const foregroundArtifact = launchingArtifact;
   const proof = { pid: child.pid, command: process.execPath, args, cwd: project, log, stderr };
   report.foregrounds.push(proof);
   const events = [];
@@ -728,9 +815,9 @@ function foreground(index, label = String(index)) {
     if (mode === "embedded") {
       const embedded = proof.doctor.find(row => row.includes("execution.embedded (embedded-shared)"));
       assert.match(embedded ?? "", new RegExp(`\\bpid=${child.pid}\\b`), message);
-      assert.match(embedded, new RegExp(`\\bserverVersion=${artifact.packages["pi-better-server"].version}\\b`));
-      if (artifact.embeddedServerIdentity !== undefined) {
-        assert.equal(embedded.match(/\bserverIdentity=(\S+)/)?.[1], artifact.embeddedServerIdentity,
+      assert.match(embedded, new RegExp(`\\bserverVersion=${foregroundArtifact.packages["pi-better-server"].version}\\b`));
+      if (foregroundArtifact.embeddedServerIdentity !== undefined) {
+        assert.equal(embedded.match(/\bserverIdentity=(\S+)/)?.[1], foregroundArtifact.embeddedServerIdentity,
           `Runtime Doctor must identify the prepared Embedded Server package. See ${log}`);
       }
     }
@@ -826,6 +913,30 @@ function verifiedDaemon() {
   return owner.status === "live" && ownerIdentityVerified(owner.owner);
 }
 
+function installPackages(input, expectedArtifact, logName) {
+  const npm = join(agent, "npm");
+  mkdirSync(npm, { mode: 0o700, recursive: true });
+  for (const name of ["package.json", "package-lock.json"]) copyFileSync(join(input, "npm", name), join(npm, name));
+  const tarballs = join(agent, "tarballs");
+  rmSync(tarballs, { force: true });
+  symlinkSync(join(input, "tarballs"), tarballs, "junction");
+  const log = join(root, logName);
+  const args = ["ci", "--offline", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund"];
+  const fd = openSync(log, "w", 0o600);
+  try {
+    execFileSync("npm", args, { cwd: npm, env: { ...env, NODE_OPTIONS: "", npm_config_userconfig: join(root, "npmrc"),
+      npm_config_globalconfig: join(root, "global-npmrc") }, stdio: ["ignore", fd, fd], timeout: 30000 });
+  } catch (error) { throw new Error(`${error.message}\n${readFileSync(log, "utf8").slice(-2500)}`, { cause: error }); }
+  finally { closeSync(fd); }
+  if (nextGeneration) {
+    const lock = json(join(npm, "node_modules/.package-lock.json")).packages;
+    for (const [name, expected] of Object.entries(expectedArtifact.packages)) {
+      assert.equal(lock[`node_modules/${name}`].integrity, expected.integrity);
+    }
+  }
+  return { command: "npm", args, cwd: npm, log };
+}
+
 async function measure() {
   save();
   if (mode === "daemon") {
@@ -846,19 +957,7 @@ async function measure() {
     stage = "supervisor-reopen";
     return reopenStoppedRecipient(npm);
   }
-  mkdirSync(npm, { mode: 0o700 });
-  for (const name of ["package.json", "package-lock.json"]) copyFileSync(join(prepared, "npm", name), join(npm, name));
-  symlinkSync(join(prepared, "tarballs"), join(agent, "tarballs"), "junction");
-  const installLog = join(root, "install.log");
-  const installArgs = ["ci", "--offline", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund"];
-  report.install = { command: "npm", args: installArgs, cwd: npm, log: installLog };
-  const fd = openSync(installLog, "w", 0o600);
-  try {
-    execFileSync("npm", installArgs, { cwd: npm, env: { ...env, NODE_OPTIONS: "", npm_config_userconfig: join(root, "npmrc"),
-      npm_config_globalconfig: join(root, "global-npmrc") }, stdio: ["ignore", fd, fd], timeout: 30000 });
-  } catch (error) {
-    throw new Error(`${error.message}\n${readFileSync(installLog, "utf8").slice(-2500)}`, { cause: error });
-  } finally { closeSync(fd); }
+  report.install = installPackages(prepared, artifact, "install.log");
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: ["npm:pi-better-harness"],
     piBetterHarness: { runtime: { executionMode: { embedded: "auto", daemon: "managed", direct: "direct" }[mode] },
       ...(scenario === "supervisor" && await supervisorSettings()), ...(investigation && await investigationSettings()) } }));
@@ -954,7 +1053,8 @@ try {
   stage = "cleanup";
   save();
   if (investigation) for (const [index] of sessions.entries()) rmSync(consoleFile(index), { force: true });
-  if (crashInvestigation && !existsSync(join(project, "release-crash"))) writeFileSync(join(project, "release-crash"), "cleanup");
+  if ((crashInvestigation || lateInvestigation) && !existsSync(join(project, "release-crash"))) writeFileSync(join(project, "release-crash"), "cleanup");
+  if (lateInvestigation && !existsSync(join(root, "release-late-result"))) writeFileSync(join(root, "release-late-result"), "cleanup");
   if (scenario !== "idle" && !reopenFrom && !existsSync(gate)) {
     try { writeFileSync(gate, "release", { mode: 0o600 }); }
     catch (error) { report.cleanupFailures.push(String(error)); }
