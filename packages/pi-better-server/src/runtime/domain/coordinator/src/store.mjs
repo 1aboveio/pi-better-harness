@@ -15,7 +15,7 @@ import { StoreError } from "./errors.mjs";
 import { SubagentLaunchJournal } from "./subagent-launch.mjs";
 import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.mjs";
 import { SupervisorReviews } from "./supervisor-reviews.mjs";
-import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.mjs";
+import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, activeResultSupervisionPage, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.mjs";
 import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation, sharedCancellationOwner } from "./task-cancellation.mjs";
 import { repairFailedResume } from "./recovery.mjs";
 import { recordAssignmentOutcome, getAssignmentOutcome, inspectAssignmentOutcome, consumeAssignmentOutcome, registerAssignment, receiptAssignmentOutcome } from "./assignment-outcomes.mjs";
@@ -182,7 +182,8 @@ export function openStore(options) {
         serverAssignmentCleanupRevision() { alive(); return serverAssignmentCleanupRevision(ctx); },
         serverAssignmentCleanup(limit, after) { alive(); return serverAssignmentCleanup(ctx, limit, after); },
         resultSupervisionChanges(after) { alive(); return resultSupervisionChanges(ctx, after); },
-        resultSupervisions(activeOnly) { alive(); return resultSupervisions(ctx, activeOnly); },
+        resultSupervisions(activeOnly, hostId) { alive(); return resultSupervisions(ctx, activeOnly, hostId); },
+        activeResultSupervisionPage(limit, after) { alive(); return activeResultSupervisionPage(ctx, limit, after); },
         handoffResultSupervision(input) { alive(); return handoffResultSupervision(ctx, input); },
         handoffResultSupervisions(input) { alive(); return handoffResultSupervisions(ctx, input); },
         recoverResultSupervision(input) { alive(); recoverResultSupervision(ctx, input); },

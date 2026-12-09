@@ -20,6 +20,7 @@ const reopenFrom = process.env.PI_BASELINE_REOPEN_REPORT;
 const supervisorPeerCount = process.env.PI_BASELINE_SUPERVISOR_PEERS;
 const dropSupervisorHint = process.env.PI_BASELINE_SUPERVISOR_DROP_HINT === "1";
 const shutdownBatch = Number(process.env.PI_BASELINE_SHUTDOWN_BATCH ?? count);
+const traceFirstTool = process.env.PI_BASELINE_FIRST_TOOL_TRACE === "1";
 const expected = { embedded: "embedded", daemon: "managed", direct: "direct" }[mode];
 assert.ok(input && output && expected && [1, 2, 3, 4, 16, 17, 18, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
   "Usage: node measure-installed-runtime.mjs PREPARED NEW_OUTPUT embedded|daemon|direct [1|2|3|4|16|17|18|32] [WINDOW_MS] [NEW_TRANSPORT_DIR]");
@@ -67,6 +68,8 @@ const env = { PATH: `${join(prepared, "pi", "node_modules", ".bin")}${delimiter}
   PI_SERVER_DIR: transport, PI_SERVER_AGENT: "pi", PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
   ...(["supervisor", "lifecycle", "owner-observation"].includes(scenario) && { PI_BASELINE_DETAIL: "1" }),
   ...(dropSupervisorHint && { PI_BASELINE_SUPERVISOR_DROP_HINT: "1" }),
+  ...(traceFirstTool && { PI_BASELINE_FIRST_TOOL_TRACE: "1" }),
+  ...(traceFirstTool && process.env.PI_BASELINE_FIRST_TOOL_PROFILE === "1" && { PI_BASELINE_FIRST_TOOL_PROFILE: "1" }),
   npm_config_cache: process.env.npm_config_cache, npm_config_registry: "https://registry.npmjs.org", npm_config_ignore_scripts: "true" };
 const hosts = [];
 const gate = join(root, "finish-background-fixture");
@@ -486,10 +489,14 @@ function foreground(index, label = String(index)) {
   async function tool(name, params) {
     const after = events.length, start = performance.now();
     await rpc("prompt", { message: `background fixture ${JSON.stringify({ name, params })}` });
+    const execution = await find(name, event => event.type === "tool_execution_start" && event.toolName === name, after);
     const result = await find(name, event => event.type === "tool_execution_end" && event.toolName === name, after);
     assert.equal(result.data.isError, false, JSON.stringify(result.data));
     await find("agent_settled", event => event.type === "agent_settled", after);
-    return { result: result.data.result, ms: result.at - start };
+    return { result: result.data.result, ms: result.at - start, phases: {
+      promptAt: performance.timeOrigin + start, toolStartAt: performance.timeOrigin + execution.at,
+      toolEndAt: performance.timeOrigin + result.at, beforeToolMs: execution.at - start, toolMs: result.at - execution.at,
+    } };
   }
   async function verify(deadline = performance.now() + 15000) {
     const after = events.length;
@@ -699,7 +706,11 @@ async function measure() {
   stage = "first-tool";
   save();
   const toolHosts = scenario === "supervisor" ? hosts.slice(0, 1) : hosts;
-  await Promise.all(toolHosts.map(async host => { host.proof.firstToolMs = (await host.tool("bg_task_list", {})).ms; }));
+  await Promise.all(toolHosts.map(async host => {
+    const first = await host.tool("bg_task_list", {});
+    host.proof.firstToolMs = first.ms;
+    host.proof.firstToolPhases = first.phases;
+  }));
   if (scenario !== "idle") {
     stage = `${scenario}-workload`;
     save();

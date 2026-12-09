@@ -444,7 +444,10 @@ test("registered Navigator preserves older active rows and fences a replacement 
       writeFileSync(join(runs, id, "meta.json"), JSON.stringify({ id, cwd: root, sessionId: `active-${i}`,
         callbackOrigin: { cwd: root, sessionId: "parent" }, spawnPid: process.pid, pid: process.pid, status: "running", startedAt: 1000 + i }));
     }
-    await until("initial:202-active-pages", () => observation.workObservation()?.activity.active === 202);
+    await until("initial:202-active-pages", () => {
+      const snapshot = observation.workObservation();
+      return snapshot?.status === "ready" && snapshot.activity.active === 202;
+    });
     assert.equal(provider.visibleCount(), 202, "active pages are complete beyond the transport page size");
     assert.ok(hooks.listRows().some((row: any) => row.id === "sa_review_0"));
     {

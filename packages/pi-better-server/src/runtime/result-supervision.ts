@@ -1,56 +1,22 @@
 import { basename, join } from "node:path";
-import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, watch, type FSWatcher } from "node:fs";
 import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
 import { acquireMutationStore } from "./mutation-store.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { DeliveryDriftAdvice } from "./delivery-drift-advice.ts";
 import { consumeDeliveryWatchTerminal } from "./delivery-drift-intake.ts";
-import { executionOwnerAbsent, type SharedBackground } from "./shared-background.ts";
+import { executionOwnerAbsent, RESULT_OBSERVATION_INTERVAL_MS as verificationIntervalMs, sharedRecoveryCheck, sharedResultSupervisionPage, type SharedBackground } from "./shared-background.ts";
 // @ts-expect-error Generated canonical supervisor.
 import { createLocalSupervisor } from "./domain/background/supervisor/supervisor.mjs";
 // @ts-expect-error Generated canonical durable stop records.
-import { readStopRequest, SupervisorFenceBusyError, supervisorPaths, withStateFence, writeTextAtomic } from "./domain/background/supervisor/store.mjs";
+import { readStopRequest } from "./domain/background/supervisor/store.mjs";
 // @ts-expect-error Generated canonical process identity checks.
 import { processGroupExitVerified, verifyProcessIdentity } from "./domain/background/supervisor/identity.mjs";
 // @ts-expect-error Generated canonical terminal evidence rules.
 import { supervisorTerminalPublication } from "./domain/background/terminal-publication.mjs";
 
-const verificationIntervalMs = 1000;
 const taskStateFile = /^(launch|claim|command|stop|cleanup|result|lost)\.json$/;
-
-// A deadline is only a hint to try the fence. The winner still proves the
-// admitting process is absent before inspecting the runner. The OS releases
-// the fence if a contender exits, and a missing hint is safe for older tasks.
-function sharedRecoveryCheck(directory: string, taskId: string, ownerAbsent: () => boolean) {
-  const path = join(supervisorPaths(directory, taskId).dir, "result-observation-v1");
-  const readDeadline = () => {
-    try { return Number(readFileSync(path, "utf8")); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
-      throw error;
-    }
-  };
-  const pending = () => {
-    const now = Date.now(), deadline = readDeadline();
-    return deadline > now && deadline <= now + verificationIntervalMs ? { due: deadline, absent: false } : undefined;
-  };
-  const deferred = pending();
-  if (deferred) return deferred;
-  try {
-    return withStateFence(directory, taskId, () => {
-      const deferred = pending();
-      if (deferred) return deferred;
-      const absent = ownerAbsent();
-      const due = Date.now() + verificationIntervalMs;
-      writeTextAtomic(path, String(due));
-      return { due, absent };
-    }, { waitMs: 1 }) as { due: number; absent: boolean };
-  } catch (error) {
-    if (!(error instanceof SupervisorFenceBusyError) || (error as { verdict?: string }).verdict !== "busy") throw error;
-    return { due: Date.now() + verificationIntervalMs, absent: false };
-  }
-}
 
 export function hasResultSupervision(root: string): boolean {
   const path = join(root, "operation-coordinator.sqlite");
@@ -85,12 +51,16 @@ export class RuntimeResultSupervision {
   private idleCleanupCursor?: { hostId: string; operationId: string; revision: number };
   private assignmentCleanupReason?: string;
   get reason() { return this.assignmentCleanupReason ?? this.observationReason; }
-  sharedExecutionOwners() { return this.sharedJournal?.sharedExecutionOwners(ENTITY_BUDGET); }
+  get idle() {
+    return this.position !== undefined && !this.active.size && !this.scheduled && !this.reason && !this.livenessReasons().length;
+  }
   private verificationMs: number;
   private readonly root: string;
   private deliveryDriftAdvice?: DeliveryDriftAdvice;
   private readonly shared?: SharedBackground;
   private readonly sharedJournal?: any;
+  private sharedRecoveryCursor = 0;
+  private nextSharedRecovery = 0;
   constructor(root: string, epoch: string, verificationMs = 30_000, shared?: SharedBackground) {
     this.root = root;
     this.shared = shared;
@@ -103,11 +73,16 @@ export class RuntimeResultSupervision {
     this.budget = lease.budget;
     this.releaseStore = lease.release;
     const database = basename(this.store.path);
-    this.watcher = watch(root, { persistent: !shared }, (_event, file) => {
-      if (!file || String(file).startsWith(database)) this.schedule();
-    });
-    this.watcher.on("error", () => { this.watcher?.close(); this.watcher = undefined; });
-    this.reconcile();
+    try {
+      this.watcher = watch(root, { persistent: !shared }, (_event, file) => {
+        if (!file || String(file).startsWith(database)) this.schedule();
+      });
+      this.watcher.on("error", () => { this.watcher?.close(); this.watcher = undefined; });
+      this.reconcile();
+    } catch (error) {
+      void this.close();
+      throw error;
+    }
   }
   private schedule() {
     if (this.closed || this.scheduled) return;
@@ -173,16 +148,17 @@ export class RuntimeResultSupervision {
       this.metrics.feedPages++;
       if (page.reset) {
         this.metrics.restores++;
-        const grants = this.store.resultSupervisions(true);
+        const grants = this.store.resultSupervisions(true, this.shared ? this.hostId : undefined);
         const ids = new Set(grants.map((grant: any) => grant.operationId));
         for (const id of this.active.keys()) if (!ids.has(id)) this.forget(id);
         for (const grant of grants) this.retain(grant);
+        this.sharedRecoveryCursor = this.nextSharedRecovery = 0;
       } else for (const id of page.operationIds) {
         const grant = this.store.resultSupervision(id);
         const operation = this.store.getOperation(id);
         if (grant && operation?.phase === "running" && !operation.terminalRevision) {
-          this.retain(grant);
-          if (!this.shared || grant.epoch === this.epoch) this.dirty.add(id);
+          if (!this.shared || grant.epoch === this.epoch) { this.retain(grant); this.dirty.add(id); }
+          else if (this.active.has(id)) this.retain(grant);
         }
         else this.forget(id);
       }
@@ -194,6 +170,14 @@ export class RuntimeResultSupervision {
         this.observationReason = String(error);
       }
       const now = Date.now();
+      if (this.shared && now >= this.nextSharedRecovery) {
+        this.nextSharedRecovery = now + verificationIntervalMs;
+        try {
+          const page = sharedResultSupervisionPage(this.shared, this.store, this.sharedJournal, this.sharedRecoveryCursor, id => this.active.has(id));
+          this.sharedRecoveryCursor = page.next;
+          for (const grant of page.eligible) this.retain(grant);
+        } catch (error) { this.observationReason ??= String(error); }
+      }
       for (const [id, entry] of this.active) if (entry.due <= now) this.dirty.add(id);
       for (const id of [...this.dirty].slice(0, ENTITY_BUDGET)) {
         this.dirty.delete(id);
