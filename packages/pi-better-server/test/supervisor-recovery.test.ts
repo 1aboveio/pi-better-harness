@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { appendFileSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { readOwnerBranch } from "../src/runtime/supervisor-delivery-verifier.ts";
@@ -56,48 +57,71 @@ test("recovery lists and schedules only the current Assignment attempt's commitm
   assert.deepEqual((await recovery.list(owner)).commitments[0]?.reminder, { due: 61_000, status: "scheduled" });
 });
 
-test("scheduling rejects a commitment verified while the recipient checks its scope", async t => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-recovery-scope-race-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["commitment-followup"] } } }));
-  const owner = { workspace: root, sessionId: "worker" };
-  const scopedOwner = { ...owner, agentDir: root };
-  const assignment = { assignmentId: "delegated-task", attemptId: "first" };
-  const path = join(root, "worker.jsonl");
-  const timestamp = new Date(1_000).toISOString();
-  const user = { type: "message", id: "task", parentId: null, timestamp,
-    message: { role: "user", content: "Review checklist", timestamp: 1_000 } } satisfies SessionEntry;
-  const item = { id: "commitment", outcome: supervisorSubject(scopedOwner, [user], assignment)!.revision,
-    action: "Check staging", verification: "Read checklist", status: "accepted" };
-  const accepted = { type: "custom", id: "accepted", parentId: user.id, timestamp,
-    customType: "pi-better-harness:supervisor-commitment", data: item };
-  writeFileSync(path, [
-    { type: "session", version: 3, id: owner.sessionId, timestamp, cwd: root }, user, accepted,
-  ].map(entry => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+test("scheduling revalidates the selected commitment and scope after the recipient reply", async t => {
+  for (const change of ["verified commitment", "replacement instruction", "replacement Outcome", "tool result"] as const) {
+    await t.test(change, async t => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-recovery-scope-race-")));
+      t.after(() => rmSync(root, { recursive: true, force: true }));
+      writeFileSync(join(root, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: { enabled: true, scenarios: ["commitment-followup"] } } }));
+      const owner = { workspace: root, sessionId: "worker" };
+      const scopedOwner = { ...owner, agentDir: root };
+      const assignment = { assignmentId: "delegated-task", attemptId: "first" };
+      const path = join(root, "worker.jsonl");
+      const timestamp = new Date(1_000).toISOString();
+      const user = { type: "message", id: "task", parentId: null, timestamp,
+        message: { role: "user", content: "Review checklist", timestamp: 1_000 } } satisfies SessionEntry;
+      const outcome = { type: "custom", id: "outcome", parentId: user.id, timestamp, customType: "pi-better-harness:outcome",
+        data: { version: 1, outcome: { status: "active", objective: "Review checklist" } } } satisfies SessionEntry;
+      const legacy = change === "replacement Outcome";
+      const item = { id: "commitment", outcome: legacy ? outcome.id : supervisorSubject(scopedOwner, [user], assignment)!.revision,
+        action: "Check staging", verification: "Read checklist", status: "accepted" };
+      const accepted = { type: "custom", id: "accepted", parentId: legacy ? outcome.id : user.id, timestamp,
+        customType: "pi-better-harness:supervisor-commitment", data: item };
+      writeFileSync(path, [
+        { type: "session", version: 3, id: owner.sessionId, timestamp, cwd: root }, user, ...(legacy ? [outcome] : []), accepted,
+      ].map(entry => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
 
-  let signalChecking!: () => void;
-  const checking = new Promise<void>(resolve => { signalChecking = resolve; });
-  let resumeCheck!: () => void;
-  const resume = new Promise<void>(resolve => { resumeCheck = resolve; });
-  t.after(resumeCheck);
-  const recovery = createSupervisorRecovery(root, {
-    allowed: () => true, branch: (owner, path) => readOwnerBranch(path, owner), now: () => 1_000,
-    async current(current, branchId, outcomeId) {
-      signalChecking();
-      await resume;
-      const branch = await readOwnerBranch(path, current);
-      return !!branch && matchesSupervisorScope(scopedOwner, branch, { branchId, outcomeId }, assignment);
-    },
-  });
-  recovery.attach(owner, path);
-  const pending = recovery.schedule(owner, { commitmentId: item.id, commitmentEntry: accepted.id, minutes: 1 });
-  await Promise.race([checking, pending]);
-  appendFileSync(path, JSON.stringify({ ...accepted, id: "verified", parentId: accepted.id, data: { ...item, status: "verified" } }) + "\n");
-  resumeCheck();
-  await assert.rejects(pending, /commitment changed/);
-  const [current] = (await recovery.list(owner)).commitments;
-  assert.equal(current?.status, "verified");
-  assert.equal(current?.reminder, undefined);
+      const next = { id: "next", parentId: accepted.id, timestamp };
+      const updates: Record<typeof change, SessionEntry> = {
+        "verified commitment": { ...accepted, ...next, type: "custom", data: { ...item, status: "verified" } },
+        "replacement instruction": { ...user, ...next, message: { ...user.message, content: "Start an unrelated task: review the release notes." } },
+        "replacement Outcome": { ...outcome, ...next, data: { version: 1, outcome: { status: "active", objective: "Review release notes" } } },
+        "tool result": { ...next, type: "message", message: { role: "toolResult", toolCallId: "read-checklist", toolName: "read",
+          content: [{ type: "text", text: "Checklist read" }], isError: false, timestamp: 1_000 } },
+      };
+      const append = () => appendFileSync(path, JSON.stringify(updates[change]) + "\n");
+      const recovery = createSupervisorRecovery(root, {
+        allowed: () => true, branch: (owner, path) => readOwnerBranch(path, owner), now: () => 1_000,
+        async current(current, branchId, outcomeId) {
+          const validScope = async () => {
+            const branch = await readOwnerBranch(path, current);
+            assert.ok(branch);
+            return matchesSupervisorScope(scopedOwner, branch, { branchId, outcomeId }, legacy ? undefined : assignment);
+          };
+          if (change === "verified commitment") append();
+          const valid = await validScope();
+          assert.equal(valid, true);
+          if (change !== "verified commitment") {
+            // Deliver the positive reply only after the transcript has advanced.
+            append();
+            assert.equal(await validScope(), change === "tool result");
+          }
+          return valid;
+        },
+      });
+      recovery.attach(owner, path);
+      const pending = recovery.schedule(owner, { commitmentId: item.id, commitmentEntry: accepted.id, minutes: 1 });
+      const shouldSchedule = change === "tool result";
+      if (shouldSchedule) assert.deepEqual(await pending, { due: 61_000 });
+      else await assert.rejects(pending, /commitment changed/);
+
+      // A retired or hidden reminder can still occupy a durable row.
+      const db = new DatabaseSync(join(root, "supervisor-recovery.sqlite"), { readOnly: true });
+      try {
+        assert.equal(db.prepare("SELECT COUNT(*) AS count FROM reminders").get()?.count, shouldSchedule ? 1 : 0);
+      } finally { db.close(); }
+    });
+  }
 });
 
 test("a one-time reminder survives reopen and reads only the changed owner's transcript", async t => {
