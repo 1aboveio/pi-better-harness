@@ -122,7 +122,8 @@ for (const detachFirst of [false, true]) {
     assert.deepEqual(await runner.emitInput("allowed input", undefined, "interactive"), { action: "continue" });
     assert.equal(f.manager._persist, persist, "the manager's persist gate is not wrapped twice");
     assert.equal(f.writeGate._rewriteFile, rewrite, "the manager's rewrite gate is not wrapped twice");
-    const extension = f.loader.getExtensions().extensions.find(ext => ext.handlers.has("tool_call"))!;
+    const extension = f.loader.getExtensions().extensions.find(ext => ext.commands.has("detach"));
+    assert.ok(extension, "the detach extension is registered");
     for (const event of ["session_start", "input", "agent_start", "tool_call"]) {
       assert.equal(extension.handlers.get(event)?.length, 1, `${event} has one ownership handler`);
     }

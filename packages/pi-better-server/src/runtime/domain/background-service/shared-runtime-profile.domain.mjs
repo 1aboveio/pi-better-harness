@@ -154,7 +154,7 @@ class StartupProfile {
     capabilityStatus() {
         const { managed, backends } = this.current;
         const capabilities = [
-            ["Supervisor", managed.status === "available"],
+            ["Supervisor", managed.status === "available" || this.embeddedHost?.supervisorAvailable === true],
             ["Supervisor recipient", managed.status === "available" || backends.backgroundTasks === "embedded"],
             ["Subagent launches", !!backends.subagents],
             ["Saved Subagent conversation continuation", backends.subagents === "managed" || backends.subagents === "embedded"],

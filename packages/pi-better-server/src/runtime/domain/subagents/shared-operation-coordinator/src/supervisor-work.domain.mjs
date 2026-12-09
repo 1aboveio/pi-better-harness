@@ -78,14 +78,18 @@ export class SupervisorWork {
             write(view.parent, "$.nextCheck");
         return view;
     }
-    nextAt() {
+    nextAt(scopes) {
         this.alive();
-        return getRow(this.ctx, `SELECT ready FROM supervisor_work WHERE ${pending} ORDER BY ready,id LIMIT 1`)?.ready;
+        if (scopes?.length === 0)
+            return;
+        return getRow(this.ctx, `SELECT ready FROM supervisor_work WHERE ${pending} ${scopeFilter(scopes)} ORDER BY ready,id LIMIT 1`, ...scopeArgs(scopes))?.ready;
     }
-    claim(owner, only) {
+    claim(owner, only, scopes) {
         this.alive();
+        if (scopes?.length === 0)
+            return;
         const candidate = () => getRow(this.ctx, `SELECT * FROM supervisor_work WHERE ${pending} AND ready<=?
-            ${only === undefined ? "" : "AND id=?"} ORDER BY ready,id LIMIT 1`, this.ctx.now(), ...(only === undefined ? [] : [only]));
+            ${only === undefined ? "" : "AND id=?"} ${scopeFilter(scopes)} ORDER BY ready,id LIMIT 1`, this.ctx.now(), ...(only === undefined ? [] : [only]), ...scopeArgs(scopes));
         if (!candidate())
             return;
         return this.ctx.transaction(() => {
@@ -242,4 +246,12 @@ export class SupervisorWork {
         return getRows(this.ctx, "SELECT slot,branch,launch_json FROM supervisor_work_attempts WHERE work=? ORDER BY slot", id)
             .map(row => ({ slot: row.slot, branch: row.branch, launch: columnJson(row, "launch_json") }));
     }
+}
+function scopeFilter(scopes) {
+    return scopes === undefined ? "" : `AND EXISTS (SELECT 1 FROM supervisor_events e JOIN json_each(?) s
+        ON e.workspace=json_extract(s.value,'$.workspace') AND e.session_id=json_extract(s.value,'$.sessionId')
+        WHERE e.id=supervisor_work.id)`;
+}
+function scopeArgs(scopes) {
+    return scopes === undefined ? [] : [JSON.stringify(scopes)];
 }

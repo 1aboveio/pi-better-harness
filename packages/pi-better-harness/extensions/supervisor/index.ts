@@ -48,6 +48,7 @@ function supervisor(pi: ExtensionAPI) {
       if (managed.status !== "available" && !embedded) return;
       installed = true;
       if (managed.status === "available") installSupervisor(pi, openSupervisorClient, ctx, managed.owner);
+      else if (embedded?.supervisorAvailable) installSupervisor(pi, openSupervisorClient, ctx, undefined, embedded);
       else if (embedded) {
         registerSupervisorRecipient(pi, undefined, {
           verify(context, id) {
@@ -62,7 +63,8 @@ function supervisor(pi: ExtensionAPI) {
     });
   });
 }
-export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervisorClient, initialContext?: ExtensionContext, owner?: RuntimeOwner) {
+export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervisorClient, initialContext?: ExtensionContext, owner?: RuntimeOwner,
+  embedded?: import("../shared-runtime-profile.ts").EmbeddedHost) {
   const attachRecipient = registerSupervisorRecipient(pi, owner, {
     verify(ctx, id, branch, trigger) {
       return trigger && isOwnerReviewScenario(trigger) ? ownerReviewFresh(ctx, id, trigger, branch) : stallFresh(ctx, id) || handoffFresh(ctx, id, branch);
@@ -75,10 +77,12 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     async requested(ctx, rows) {
       for (const row of rows) await runStall(ctx, row);
     },
-  });
-  registerSharedFault(pi, connect);
-  registerDecisionTool(pi, connect);
-  const restoreCommitments = registerCommitments(pi, (ctx, evidence, failure) => { void review(ctx, "commitment-followup", evidence, true, failure); });
+  }, embedded);
+  if (!embedded) {
+    registerSharedFault(pi, connect);
+    registerDecisionTool(pi, connect);
+  }
+  const restoreCommitments = embedded ? () => {} : registerCommitments(pi, (ctx, evidence, failure) => { void review(ctx, "commitment-followup", evidence, true, failure); });
   const repeats = new RepeatedRead();
   const classifier = new SupervisorClassifier();
   const observations = new Set<string>();
@@ -249,6 +253,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   }
 
   async function review(ctx: ExtensionContext, scenario: Scenario, detail: string, publish = true, failure?: FailureReview, event?: SupervisorEvent) {
+    if (embedded) return;
     const sessionId = ctx.sessionManager.getSessionId();
     const setting = scenarioRevision(scenario, sessionId);
     if (!setting) return;

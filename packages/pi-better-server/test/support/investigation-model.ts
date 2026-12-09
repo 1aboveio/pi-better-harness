@@ -12,7 +12,8 @@ export default function fixture(pi: ExtensionAPI) {
     streamSimple(model, context, options) {
       assert.deepEqual(pi.getActiveTools(), ["supervisor_read_session", "supervisor_read_file"]);
       const stream = createAssistantMessageEventStream();
-      const prompt = JSON.stringify(context.messages.find(message => message.role === "user")?.content);
+      const userContent = context.messages.find(message => message.role === "user")?.content;
+      const prompt = JSON.stringify(userContent);
       const mode = /case=([a-z-]+)/.exec(prompt)?.[1];
       assert.ok(mode, "the worker receives the owner's instruction");
       const observed = context.messages.find(message => message.role === "toolResult" && message.toolCallId === "source");
@@ -36,6 +37,17 @@ export default function fixture(pi: ExtensionAPI) {
         decision.followUp.earliestAt = followUp ? Date.now() + 20 * 60_000 : Number(readFileSync(join(process.cwd(), "check-due"), "utf8"));
         if (observed) appendFileSync(join(process.cwd(), "model-runs"), `${followUp ? "follow-up" : "immediate"}\n`);
       }
+      if (process.env.PI_BASELINE_INVESTIGATION_MATRIX === "1") {
+        const text = typeof userContent === "string" ? userContent : userContent?.find(block => block.type === "text")?.text;
+        assert.ok(typeof text === "string" && text.includes("\n\n{"), "missing scoped worker input");
+        const input = JSON.parse(text.slice(text.lastIndexOf("\n\n{") + 2));
+        if (mode === "burst" && !input.outstandingCheck) {
+          decision.followUp.earliestAt = Number(readFileSync(join(process.cwd(), "check-due"), "utf8"));
+        }
+        if (observed) appendFileSync(join(process.cwd(), "matrix-model-runs.jsonl"), JSON.stringify({
+          pid: process.pid, sessionId: input.sessionId, instruction: input.taskInstruction, followUp: !!input.outstandingCheck,
+        }) + "\n");
+      }
       const response: AssistantMessage = {
         role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason,
         usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
@@ -43,12 +55,19 @@ export default function fixture(pi: ExtensionAPI) {
           : [{ type: "toolCall", id: "source", name: "supervisor_read_file", arguments: { path: "build-map.txt" } }],
       };
       const finish = () => { stream.push({ type: "start", partial: response }); stream.push({ type: "done", reason: stopReason, message: response }); stream.end(); };
-      if (observed && ["disabled", "stale", "cancelled"].includes(mode)) {
-        const release = join(process.cwd(), `release-${mode}`);
+      let hold = observed && ["disabled", "stale", "cancelled"].includes(mode) ? mode : undefined;
+      if (observed && mode === "durable" && prompt.includes("outstandingCheck") && existsSync(join(process.cwd(), "hold-first-claimant"))) {
+        try {
+          writeFileSync(join(process.cwd(), "entered-crash"), String(process.pid), { flag: "wx" });
+          hold = "crash";
+        } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      }
+      if (hold) {
+        const release = join(process.cwd(), `release-${hold}`);
         const ready = () => { if (existsSync(release)) { watcher.close(); finish(); } };
         const watcher = watch(process.cwd(), ready);
         options?.signal?.addEventListener("abort", () => { watcher.close(); stream.end(); }, { once: true });
-        writeFileSync(join(process.cwd(), `entered-${mode}`), "evidence read");
+        if (hold !== "crash") writeFileSync(join(process.cwd(), `entered-${hold}`), "evidence read");
         ready();
       } else finish();
       return stream;

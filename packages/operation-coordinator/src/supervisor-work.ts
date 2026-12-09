@@ -38,6 +38,7 @@ export const SUPERVISOR_WORK_DDL = [
 ];
 
 type Claim = { id: string; owner: string; fence: number };
+type WorkScope = { workspace: string; sessionId: string };
 export type SupervisorWorkClaim = Claim & {
     event: SupervisorEvent; sessionFile: string; parent: string | null; question: string | null; expires: number;
 };
@@ -93,15 +94,19 @@ export class SupervisorWork {
         return view;
     }
 
-    nextAt() {
+    nextAt(scopes?: readonly WorkScope[]) {
         this.alive();
-        return getRow(this.ctx, `SELECT ready FROM supervisor_work WHERE ${pending} ORDER BY ready,id LIMIT 1`)?.ready as number | undefined;
+        if (scopes?.length === 0) return;
+        return getRow(this.ctx, `SELECT ready FROM supervisor_work WHERE ${pending} ${scopeFilter(scopes)} ORDER BY ready,id LIMIT 1`,
+            ...scopeArgs(scopes))?.ready as number | undefined;
     }
 
-    claim(owner: string, only?: string): SupervisorWorkClaim | undefined {
+    claim(owner: string, only?: string, scopes?: readonly WorkScope[]): SupervisorWorkClaim | undefined {
         this.alive();
+        if (scopes?.length === 0) return;
         const candidate = () => getRow(this.ctx, `SELECT * FROM supervisor_work WHERE ${pending} AND ready<=?
-            ${only === undefined ? "" : "AND id=?"} ORDER BY ready,id LIMIT 1`, this.ctx.now(), ...(only === undefined ? [] : [only]));
+            ${only === undefined ? "" : "AND id=?"} ${scopeFilter(scopes)} ORDER BY ready,id LIMIT 1`,
+            this.ctx.now(), ...(only === undefined ? [] : [only]), ...scopeArgs(scopes));
         if (!candidate()) return;
         return this.ctx.transaction(() => {
             const row = candidate();
@@ -256,4 +261,14 @@ export class SupervisorWork {
         return getRows(this.ctx, "SELECT slot,branch,launch_json FROM supervisor_work_attempts WHERE work=? ORDER BY slot", id)
             .map(row => ({ slot: row.slot as number, branch: row.branch as string, launch: columnJson<Attempt>(row, "launch_json") }));
     }
+}
+
+function scopeFilter(scopes: readonly WorkScope[] | undefined) {
+    return scopes === undefined ? "" : `AND EXISTS (SELECT 1 FROM supervisor_events e JOIN json_each(?) s
+        ON e.workspace=json_extract(s.value,'$.workspace') AND e.session_id=json_extract(s.value,'$.sessionId')
+        WHERE e.id=supervisor_work.id)`;
+}
+
+function scopeArgs(scopes: readonly WorkScope[] | undefined) {
+    return scopes === undefined ? [] : [JSON.stringify(scopes)];
 }

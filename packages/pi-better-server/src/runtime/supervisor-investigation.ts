@@ -5,7 +5,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { SupervisorEvent, SupervisorEvents, SupervisorInvestigation } from "../../../operation-coordinator/src/supervisor-events.ts";
 import type { SupervisorAdmission } from "./supervisor-admission.ts";
 import { readSupervisorSettings } from "./supervisor-admission.ts";
-import { withSupervisorRecipientWriter, type SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
+import type { SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
 import { isSupervisorScopeRevision, supervisorSubject } from "./supervisor-scope.ts";
 // @ts-expect-error Generated canonical native grant validation.
 import { canonicalSupervisorSessionFile as canonicalFile } from "./domain/background-service/managed-authority.domain.mjs";
@@ -20,6 +20,7 @@ type Scope = { workspace: string; sessionId: string };
 type Receipt = { status: string; investigation?: SupervisorInvestigation };
 export type SupervisionRequest = { subject: Scope & { branchId: string; sessionFile: string; assertCurrent(): void }; requestId: string };
 type LaunchHost = {
+  release?(): void;
   launchSupervision(input: SupervisionRequest & { prompt: string; maxMinutes: number; limits?: { modelRounds: number; toolCalls: number } }): Promise<unknown>;
   reconcileSupervision(input: SupervisionRequest): { state: "absent" | "pending" | "not_launched" } |
     { state: "attempt"; runId: string; attemptId: string; sessionFile?: string };
@@ -166,7 +167,7 @@ export function supervisorInvestigationRuntime(root: string, journal: Supervisor
           assertCurrent();
           return finish({ ...investigation!, status: "accepted", ...accepted });
         };
-        return withSupervisorRecipientWriter(root, scope, writerId, finishCurrent) ?? finish({ ...investigation, status: "stale" });
+        return recipients.withScopeWriter(scope, finishCurrent, writerId) ?? finish({ ...investigation, status: "stale" });
       } catch (error) {
         const stopped = signal.reason ?? error;
         const status = stopped instanceof InvestigationStopped ? stopped.status : "unavailable";
@@ -177,6 +178,7 @@ export function supervisorInvestigationRuntime(root: string, journal: Supervisor
           try { host.stopSupervision(request, investigation.runId); }
           catch (error) { sources.log(`Supervisor investigation cleanup failed: ${String(error)}`); }
         }
+        host?.release?.();
         admission.request({ cwd: scope.workspace, sessionId: scope.sessionId }, { action: "release", token, scenario, scopeRevision: revision });
         active = undefined;
       }

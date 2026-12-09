@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, openSync, closeSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -70,6 +71,9 @@ try {
     assert.equal(entry.version, version);
     assert.equal(entry.integrity, integrity);
   }
+  // Runtime Doctor identifies the Embedded Server by the SHA-256 of this packaged file.
+  report.embeddedServerIdentity = createHash("sha256")
+    .update(readFileSync(join(packages, "node_modules", server, "src/version.ts"))).digest("hex");
   report.ready = true;
 } catch (error) {
   report.firstFailure = String(error.stack ?? error);
