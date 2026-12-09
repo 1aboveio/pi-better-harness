@@ -19,6 +19,7 @@ const daemonManifest = process.env.PI_BASELINE_DAEMON_RUNTIME_MANIFEST;
 const reopenFrom = process.env.PI_BASELINE_REOPEN_REPORT;
 const supervisorPeerCount = process.env.PI_BASELINE_SUPERVISOR_PEERS;
 const dropSupervisorHint = process.env.PI_BASELINE_SUPERVISOR_DROP_HINT === "1";
+const editedSupervisorReceipt = process.env.PI_BASELINE_SUPERVISOR_EDITED_RECEIPT === "1";
 const shutdownBatch = Number(process.env.PI_BASELINE_SHUTDOWN_BATCH ?? count);
 const expected = { embedded: "embedded", daemon: "managed", direct: "direct" }[mode];
 assert.ok(input && output && expected && [1, 2, 3, 4, 16, 17, 18, 32].includes(count) && Number.isSafeInteger(windowMs) && windowMs >= 1000,
@@ -34,6 +35,8 @@ assert.ok(scenario !== "historical" || count === 17 && mode !== "direct", "The s
 assert.ok(scenario !== "supervisor" || (supervisorPeerCount || count >= 4) && mode !== "direct", "Supervisor requires Embedded or Daemon foregrounds");
 assert.ok(!supervisorPeerCount || scenario === "supervisor" && ["1", "16"].includes(supervisorPeerCount) && count === Number(supervisorPeerCount) + 2,
   "The scoped Supervisor fixture needs one Background owner, one target, and 1 or 16 selected peers");
+assert.ok(!editedSupervisorReceipt || scenario === "supervisor" && !reopenFrom,
+  "An edited receipt requires a fresh selected Supervisor fixture");
 assert.ok(scenario !== "lifecycle" || mode !== "direct", "The lifecycle fixture checks shared cancellation revisions and callback receipts in Embedded or Daemon");
 assert.ok(!reopenFrom || scenario === "supervisor" && mode === "embedded" && isAbsolute(reopenFrom),
   "Reopen requires an absolute report path from a stopped Embedded Supervisor fixture");
@@ -337,17 +340,22 @@ async function selectedSupervisorWorkload(npm) {
   try {
     const journal = store.supervisorEvents(), reviews = store.supervisorReviews();
     const row = journal.record({ workspace: project, sessionId: target.id }, observation);
-    const draft = journal.diagnose(row, "Draft ready", { originalText: "Inspect the synthetic task result.", verification: "One native Supervisor message" });
+    const originalText = "Inspect the synthetic task result.";
+    const draft = journal.diagnose(row, "Draft ready", { originalText, verification: "One native Supervisor message" });
     const review = reviews.getById(draft.reviewId);
+    const approvedText = editedSupervisorReceipt ? "Inspect the synthetic worker's result.\nRecord the exit status." : originalText;
     const started = performance.now();
     const confirmed = reviews.decide({ id: review.id, owner: review.owner }, { action: "confirm", expectedReviewRevision: review.revision,
-      expectedEvidenceRevision: review.evidenceRevision, current: { outcomeRevision: observation.outcome, evidenceRevision: observation.evidenceRevision } });
+      expectedEvidenceRevision: review.evidenceRevision, current: { outcomeRevision: observation.outcome, evidenceRevision: observation.evidenceRevision },
+      ...(editedSupervisorReceipt && { approvedText }) });
+    assert.equal(confirmed.delivery.approvedText, approvedText);
     const readDelivery = () => reviews.getById(review.id).delivery;
     const receipt = () => {
       const delivery = readDelivery();
       return delivery.receipt && delivery;
     };
-    report.supervisor.liveReceipt = { windowMs: 8000, reviewId: review.id, committed: confirmed.delivery };
+    report.supervisor.liveReceipt = { windowMs: 8000, reviewId: review.id, committed: confirmed.delivery,
+      ...(editedSupervisorReceipt && { originalText, approvedText }) };
     let result;
     try {
       result = await until("targeted Supervisor receipt", receipt, report.supervisor.liveReceipt.windowMs);
@@ -447,7 +455,8 @@ function verifySupervisorMessage(index, delivery) {
   for (const [position, session] of sessions.entries()) {
     const entries = readFileSync(session.path, "utf8").trimEnd().split("\n").map(JSON.parse).filter(entry =>
       entry.customType === "pi-better-harness:supervisor-delivery" && entry.details?.deliveryId === delivery.deliveryId);
-    assert.deepEqual(entries.map(entry => entry.content), position === index ? [delivery.approvedText] : []);
+    assert.deepEqual(entries.map(entry => ({ id: entry.id, content: entry.content })),
+      position === index ? [{ id: delivery.receipt?.entryId, content: delivery.approvedText }] : []);
   }
 }
 
