@@ -174,3 +174,16 @@ Limitations, so this schema is not over-claimed:
 - No remote authorization, model policy, or TaskRun behavior is decided by a local fallback.
 - The catalog does not enforce sandbox, tool, MCP, or permission settings and does not add presets.
 - Launch snapshots, navigator labels, and batch admission persist through the existing `spawnSubagentRun` path. Real-Pi instruction proof is recorded in `docs/agent-catalog-acceptance.md`, not by a scripted tool response.
+## Scoped Supervisor tools
+
+Role definitions can set a versioned `toolAllowlist` for Supervisor investigations. Named agents inherit the restriction from their base role. For example:
+
+```yaml
+toolAllowlist:
+  version: 1
+  tools: [supervisor_read_session, supervisor_read_file]
+```
+
+Omitting the field uses the Supervisor defaults. An empty `tools: []` exposes no tools. The Supervisor runtime intersects the selection with its available read providers, the subject's grants, and the active Subagent Sandbox permissions. The accepted launch records the role selection and the actual tools. Each read checks the subject again at dispatch. Supported names are `supervisor_read_session`, `supervisor_read_file`, `supervisor_read_git`, `supervisor_read_ci`, and `supervisor_read_mcp`.
+
+Use `pi-agent-catalog inspect <id>` to inspect a role or its inheriting agent. Unknown names and versions block launch. A definition with this restriction requires a host that can enforce it during a scoped investigation. Existing definitions without the field keep their ordinary launch behavior.

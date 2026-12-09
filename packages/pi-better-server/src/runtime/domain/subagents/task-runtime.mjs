@@ -1,6 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-subagents/task-runtime.mjs. Do not edit directly.
 /** Trusted native entry point. Any failure before/inside guard installation is fatal. */
-import preflight from "./child-preflight.mjs";
+import preflight, { PREFLIGHT_ENV } from "./child-preflight.mjs";
+import { isSupervisorEvidenceProvider, SUPERVISOR_PREFLIGHT_NAME } from "./child-supervisor-evidence.mjs";
 import "./managed-launch-bootstrap.mjs";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -37,10 +38,11 @@ try {
     // SDK tool names belong to the first extension registering them. Reserve a
     // source before provider/trusted packages, but keep activation in the final guard.
     const ownerPath = fileURLToPath(new URL("./task-tool-owner.ts", import.meta.url));
+    const evidence = process.env[PREFLIGHT_ENV] && JSON.parse(readFileSync(process.env[PREFLIGHT_ENV], "utf8")).supervisorEvidence;
     await main(["--extension", ownerPath, ...args], {
-        extensionFactories: [...(process.env.PI_SUBAGENT_PREFLIGHT ? [{ name: "subagent-preflight", factory: preflight }] : []), { name: "task-sandbox", factory: async (pi) => {
+        extensionFactories: [...(process.env[PREFLIGHT_ENV] ? [{ name: SUPERVISOR_PREFLIGHT_NAME, factory: preflight }] : []), { name: "task-sandbox", factory: async (pi) => {
                     try {
-                        await guard(pi, policy, fail, true);
+                        await guard(pi, policy, fail, true, evidence && ((name, source) => evidence.tools.includes(name) && isSupervisorEvidenceProvider(source)));
                     }
                     catch (error) {
                         fail(error);

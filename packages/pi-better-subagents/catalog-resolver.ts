@@ -19,6 +19,7 @@ import {
 } from "./catalog-schema.ts";
 import type { CatalogEntry, CatalogScope, CatalogSnapshot } from "./catalog-store.ts";
 import { sessionPreferences } from "./agent-session-settings.ts";
+import type { SupervisorToolAllowlist } from "./supervisor-tool-policy.ts";
 
 export interface FieldValue<T> {
     value: T | null;
@@ -50,6 +51,7 @@ export interface EffectiveDefinition {
      * discovers the user catalog; `[]` means no skills; paths mean exactly those.
      */
     skills: FieldValue<readonly string[]>;
+    toolAllowlist?: SupervisorToolAllowlist;
     launchable: boolean;
     diagnostics: readonly Diagnostic[];
     source?: DefinitionOrigin;
@@ -107,6 +109,7 @@ export interface CatalogInspection {
         tier: FieldValue<string>;
     };
     skills?: FieldValue<readonly string[]>;
+    toolAllowlist?: SupervisorToolAllowlist;
     validation: readonly Diagnostic[];
     launchable: boolean;
     restrictions: readonly ExecutionRestriction[];
@@ -210,6 +213,7 @@ export function inspectCatalog(snapshot: CatalogSnapshot, id: string): CatalogIn
         instructions: effective?.instructions,
         fields: effective ? { model: effective.model, effort: effective.effort, tier: effective.tier } : undefined,
         skills: effective?.skills,
+        toolAllowlist: effective?.toolAllowlist,
         validation: resolved.diagnostics,
         launchable: resolved.launchable,
         restrictions: effective?.restrictions ?? entry.definition?.executionRestrictions ?? [],
@@ -292,6 +296,7 @@ function resolveRoleUncached(snapshot: CatalogSnapshot, roleId: string): Resolut
             effort: fieldFromRole(preferences.effort),
             tier: fieldFromRole(preferences.tier),
             skills: fieldFromRole(preferences.skills),
+            toolAllowlist: definition.toolAllowlist,
             launchable,
             diagnostics,
             source: originOf(entry),
@@ -393,6 +398,7 @@ function baseEffective(
         effort: inheritance ? inheritField(overrides, defaults, "effort") : absentField(),
         tier: inheritance ? inheritField(overrides, defaults, "tier") : absentField(),
         skills: inheritance ? inheritSkillPaths(overrides.skills, defaults.skills) : absentField(),
+        toolAllowlist: inheritance?.role.toolAllowlist,
         launchable: inheritance?.launchable ?? false,
         diagnostics,
         source: originOf(entry),

@@ -53,7 +53,7 @@ export function trustedToolRefusal(policy, name, sourcePath) {
         return `${name} comes from ${sourcePath}, not the trusted package ${entry.package}`;
     return undefined;
 }
-export default function taskGuard(pi, input, fatal, ownedTools = false) {
+export default function taskGuard(pi, input, fatal, ownedTools = false, admitsSupervisorEvidence) {
     const policy = parseTaskPolicy(input);
     const support = describeSandboxSupport();
     if (!support.supported)
@@ -102,7 +102,7 @@ export default function taskGuard(pi, input, fatal, ownedTools = false) {
         // The disposition tool performs no file or command I/O; only this inline registration is admitted.
         // Trusted tools are admitted by name and package (ADR 0009).
         admitExtensionTool: (name, _input, sourcePath) => ((name === DISPOSITION_TOOL || (name === "codemode" && codemode)) && sourcePath === TRUSTED_INLINE_SOURCE) ||
-            operationBridgeToolAllowed(policy, name, sourcePath) || trustedToolRefusal(policy, name, sourcePath) === undefined, });
+            admitsSupervisorEvidence?.(name, sourcePath) === true || operationBridgeToolAllowed(policy, name, sourcePath) || trustedToolRefusal(policy, name, sourcePath) === undefined, });
     // Defer owned registrations until after SDK duplicate-name diagnostics.
     // The final session_start handler still installs and verifies them before activation.
     let boundary = ownedTools ? undefined : installBoundary();

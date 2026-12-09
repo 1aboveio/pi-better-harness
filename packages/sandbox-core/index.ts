@@ -351,6 +351,8 @@ const BROAD_CREDENTIAL_LOCATIONS = [
     ".codex/auth.json", ".cargo/credentials.toml", ".cargo/credentials", ".pgpass", ".config/rclone",
 ] as const;
 
+export const STORED_CREDENTIAL_LOCATIONS = [...CREDENTIAL_LOCATIONS, ...BROAD_CREDENTIAL_LOCATIONS] as const;
+
 /**
  * Code that runs later: shell startup files, agent/harness configuration and
  * login agents. The broad-write profile keeps them readable (skills and
@@ -429,8 +431,9 @@ function compatibilityPaths(policy: SandboxWritePolicy, seams: SandboxSeams): st
 }
 
 /** Only known on-disk credentials: keychains, services and inherited env tokens are out of scope. */
-export function credentialFilePaths(home: string, seams: SandboxSeams = {}): string[] {
-    const paths = CREDENTIAL_LOCATIONS.map((name) => join(home, name));
+export function credentialFilePaths(home: string, seams: SandboxSeams = {}, { includeBroadStores = false } = {}): string[] {
+    const locations = includeBroadStores ? STORED_CREDENTIAL_LOCATIONS : CREDENTIAL_LOCATIONS;
+    const paths = locations.map((name) => join(home, name));
     const configuredAgentDir = process.env.PI_CODING_AGENT_DIR;
     if (configuredAgentDir) paths.push(join(configuredAgentDir.startsWith("~/")
         ? join(home, configuredAgentDir.slice(2)) : configuredAgentDir, "auth.json"));
@@ -594,7 +597,7 @@ function broadCredentialPaths(home: string, seams: SandboxSeams): string[] {
     const configuredAgentDir = process.env.PI_CODING_AGENT_DIR;
     return [...new Set([
         ...credentialFilePaths(home, seams),
-        ...[...CREDENTIAL_LOCATIONS, ...BROAD_CREDENTIAL_LOCATIONS].flatMap((name) => lexicalAndCanonical(home, name, seams)),
+        ...STORED_CREDENTIAL_LOCATIONS.flatMap((name) => lexicalAndCanonical(home, name, seams)),
         ...(configuredAgentDir ? [resolve(expandHome(configuredAgentDir, home), "auth.json"),
             ...symlinkHops(resolve(expandHome(configuredAgentDir, home), "auth.json"))] : []),
     ])].sort();
