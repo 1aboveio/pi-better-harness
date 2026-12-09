@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { openStore } from "../../operation-coordinator/src/store.ts";
 import { DaemonClient } from "../src/client.ts";
 import { WorkClient } from "../src/runtime/work-client.mjs";
 import { prepareSupervisorConsoleGrant } from "../src/runtime/supervisor-console-admission.ts";
@@ -171,6 +172,27 @@ test("isolated daemon admits live owners, consolidates decisions and honors live
   set(true, { scope: "all", sessionIds: ["a"] });
   const allLease = await stall(1, "begin");
   assert.equal((await stall(1, "finish", allLease.token)).status, "admitted");
+
+  await t.test("event-record returns reference metadata and scoped evidence drilldown retains content", async () => {
+    select("evidence-fixture", "a");
+    const source = { ...observation("retained-finding", "evidence-fixture"), subjectId: "a".repeat(64) };
+    await recipient(0, "event-record", { observation: source });
+    const store = openStore({ path: join(agent, "operation-coordinator.sqlite") });
+    try {
+      const journal = store.supervisorEvents();
+      const row = journal.get({ workspace: root, sessionId: "a" }, source.id)!;
+      const run = { version: 1, runId: "run-fixture", attemptId: "attempt-fixture", status: "running" } as const;
+      journal.startInvestigation(row, run);
+      journal.acceptInvestigation(row, { ...run, status: "accepted",
+        decision: { disposition: "no-action", summary: "Fixture summarized", evidence: ["reference-fixture"] },
+        evidence: [{ id: "reference-fixture", source: "file", target: "fixture.txt", excerpt: "Retained synthetic evidence" }] }, source.subjectId, false);
+    } finally { store.close(); }
+    const persisted = await recipient(0, "event-record", { observation: source });
+    assert.deepEqual(persisted.investigation.evidence, [{ id: "reference-fixture", source: "file", target: "fixture.txt" }]);
+    const evidence = await consoleReview("event-evidence", { workspace: root, sessionId: "a", subjectId: source.subjectId,
+      eventBranch: source.branch, eventId: source.id, evidenceId: "reference-fixture" });
+    assert.deepEqual([evidence.availability, evidence.excerpt, evidence.runId], ["retained", "Retained synthetic evidence", "run-fixture"]);
+  });
 
   const cpu = async () => { const result = once(child, "message"); child.send("cpu"); return (await result)[0]; };
   const snapshot = () => clients[0]!.request("runtime_get_snapshot", { scope: { cwd: root, limit: 1 } });
