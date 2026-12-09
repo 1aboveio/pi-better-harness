@@ -83,7 +83,7 @@ export default function (pi: ExtensionAPI) {
         user = messages.length - 1;
         while (user >= 0 && messages[user]?.role !== "user") user--;
       }
-      const repeatedReads = user >= 0 && /case=(correction|durable|live)$/.test(textOf(messages[user]!))
+      const repeatedReads = user >= 0 && /case=(correction|durable|live|burst)$/.test(textOf(messages[user]!))
         ? messages.slice(user + 1).filter(message => message.role === "toolResult" && message.toolName === "read").length : -1;
       if (repeatedReads >= 0 && repeatedReads < 3) {
         content = [{ type: "toolCall", id: `archive-read-${repeatedReads}`, name: "read", arguments: { path: "archive.txt" } }];

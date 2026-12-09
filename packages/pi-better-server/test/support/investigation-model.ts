@@ -12,7 +12,8 @@ export default function fixture(pi: ExtensionAPI) {
     streamSimple(model, context, options) {
       assert.deepEqual(pi.getActiveTools(), ["supervisor_read_session", "supervisor_read_file"]);
       const stream = createAssistantMessageEventStream();
-      const prompt = JSON.stringify(context.messages.find(message => message.role === "user")?.content);
+      const userContent = context.messages.find(message => message.role === "user")?.content;
+      const prompt = JSON.stringify(userContent);
       const mode = /case=([a-z-]+)/.exec(prompt)?.[1];
       assert.ok(mode, "the worker receives the owner's instruction");
       const observed = context.messages.find(message => message.role === "toolResult" && message.toolCallId === "source");
@@ -35,6 +36,17 @@ export default function fixture(pi: ExtensionAPI) {
         const followUp = prompt.includes("outstandingCheck");
         decision.followUp.earliestAt = followUp ? Date.now() + 20 * 60_000 : Number(readFileSync(join(process.cwd(), "check-due"), "utf8"));
         if (observed) appendFileSync(join(process.cwd(), "model-runs"), `${followUp ? "follow-up" : "immediate"}\n`);
+      }
+      if (process.env.PI_BASELINE_INVESTIGATION_MATRIX === "1") {
+        const text = typeof userContent === "string" ? userContent : userContent?.find(block => block.type === "text")?.text;
+        assert.ok(text?.includes("\n\n{"), "missing scoped worker input");
+        const input = JSON.parse(text.slice(text.lastIndexOf("\n\n{") + 2));
+        if (mode === "burst" && !input.outstandingCheck) {
+          decision.followUp.earliestAt = Number(readFileSync(join(process.cwd(), "check-due"), "utf8"));
+        }
+        if (observed) appendFileSync(join(process.cwd(), "matrix-model-runs.jsonl"), JSON.stringify({
+          pid: process.pid, sessionId: input.sessionId, instruction: input.taskInstruction, followUp: !!input.outstandingCheck,
+        }) + "\n");
       }
       const response: AssistantMessage = {
         role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason,

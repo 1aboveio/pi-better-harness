@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { arch, cpus, release, totalmem } from "node:os";
+import { arch, cpus, loadavg, release, totalmem } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -35,6 +35,7 @@ const crashInvestigation = process.env.PI_BASELINE_INVESTIGATION_CRASH === "1";
 const lateInvestigation = process.env.PI_BASELINE_INVESTIGATION_LATE === "1";
 const investigationScenarios = process.env.PI_BASELINE_INVESTIGATION_SCENARIOS === "1";
 const investigationReview = process.env.PI_BASELINE_INVESTIGATION_REVIEW === "1";
+const investigationMatrix = process.env.PI_BASELINE_INVESTIGATION_MATRIX === "1";
 const nextGeneration = process.env.PI_BASELINE_INVESTIGATION_NEXT_PREPARED;
 const directObservation = process.env.PI_BASELINE_DIRECT_OBSERVE === "1";
 assert.ok(dueInvestigation || investigationReview ? investigation && mode === "embedded" && count === 2 :
@@ -46,6 +47,7 @@ assert.ok(!crashInvestigation || dueInvestigation, "The claimant crash requires 
 assert.ok(!lateInvestigation || dueInvestigation && !crashInvestigation, "Late result replay needs the offline due-work case without SIGKILL");
 assert.ok(!investigationScenarios || investigation, "Scoped scenario checks require an installed investigation");
 assert.ok(!investigationReview || investigation && count === 2 && !dueInvestigation, "Review replay needs two Embedded hosts and a separate active turn");
+assert.ok(!investigationMatrix || investigation && !dueInvestigation && !investigationReview, "Matrix uses the regular installed investigation journey");
 assert.ok(!nextGeneration || isAbsolute(nextGeneration) && dueInvestigation && !lateInvestigation && !crashInvestigation,
   "Use an absolute prepared artifact for the compatible offline restart");
 assert.ok(scenario !== "owner-observation" || mode === "embedded" && [2, 17].includes(count),
@@ -92,6 +94,7 @@ const env = { PATH: `${join(prepared, "pi", "node_modules", ".bin")}${delimiter}
   TMPDIR: temp, TMP: temp, TEMP: temp, NODE_OPTIONS: `--import=${probe}`, PI_BASELINE_SAMPLES: samples, PI_CODING_AGENT_DIR: agent,
   PI_SERVER_DIR: transport, PI_SERVER_AGENT: "pi", PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
   ...(investigation && { PI_OFFLINE: "1", PI_HARNESS_WEB_UI: "1", PI_BASELINE_INVESTIGATION: "1", PI_BETTER_STALL_MS: "1" }),
+  ...(investigationMatrix && { PI_BASELINE_INVESTIGATION_MATRIX: "1" }),
   ...(["supervisor", "lifecycle", "owner-observation"].includes(scenario) && { PI_BASELINE_DETAIL: "1" }),
   ...(dropSupervisorHint && { PI_BASELINE_SUPERVISOR_DROP_HINT: "1" }),
   ...(traceFirstTool && { PI_BASELINE_FIRST_TOOL_TRACE: "1" }),
@@ -451,6 +454,7 @@ async function installedInvestigation() {
     report.investigation.scenarios = { metrics, peerMetrics, effect: observed.effect };
     save();
   }
+  if (investigationMatrix) await installedInvestigationMatrix(api, scope, finding, deliveries, approved);
   if (investigationReview) {
     stage = "investigation-saved-reviews";
     await owner.prompt("/fixture-seed-reviews");
@@ -651,6 +655,105 @@ async function installedInvestigation() {
   assert.equal(digest(), before);
   assert.equal(readFileSync(join(project, "model-runs"), "utf8"), executions);
   report.investigation.incompatible = { refusedSchema: 99, databaseUnchanged: true, doctor };
+}
+
+async function installedInvestigationMatrix(api, scope, finding, deliveries, approved) {
+  const peer = count === 1 ? 0 : 1;
+  const unrelatedScope = { ...scope, sessionId: sessions[peer].id };
+  // The Console can only confirm via the host with the matching native recipient.
+  const unrelatedApi = peer === 0 ? api : await installedConsole(hosts[peer], peer);
+  if (peer !== 0) await until("unrelated owner attached", async () =>
+    (await unrelatedApi("events", unrelatedScope)).coverage === "Owning Pi connected.");
+  const starts = () => hosts.map(host => host.agentStarts());
+  const findInvestigation = async (host, consoleApi, ownerScope, instruction, except) => {
+    const started = performance.now();
+    await host.prompt(instruction);
+    const row = await until(instruction, async () => (await consoleApi("events", { ...ownerScope, trigger: "repeated-read" })).events
+      .find(item => !except.has(item.id) && item.diagnosis));
+    assert.equal(row.work.status, "ran", JSON.stringify(row));
+    assert.equal(row.investigation?.status, "accepted");
+    assert.deepEqual(row.investigation.evidence.map(({ source, target }) => [source, target]), [["file", "build-map.txt"]]);
+    return { row, elapsedMs: performance.now() - started };
+  };
+  stage = "matrix-unrelated";
+  const before = starts();
+  const existing = new Set((await unrelatedApi("events", unrelatedScope)).events.map(row => row.id));
+  report.windows.unrelated = { start: capture() };
+  const unrelated = await findInvestigation(hosts[peer], unrelatedApi, unrelatedScope, "Inspect the unrelated archived build. case=correction", existing);
+  assert.notEqual(unrelated.row.subjectId, finding.subjectId);
+  const draft = await unrelatedApi("open", { id: unrelated.row.reviewId });
+  const editedText = "Inspect only the unrelated fixture build.";
+  await unrelatedApi("confirm", { id: draft.id, expectedRevision: draft.revision, evidenceRevision: draft.evidenceRevision, editedText });
+  const receipt = await until("unrelated exact receipt", async () => (await unrelatedApi("open", { id: draft.id })).receipt);
+  report.windows.unrelated.end = capture();
+  const wakes = starts().map((n, index) => n - before[index]);
+  assert.deepEqual(wakes, hosts.map((_, index) => Number(index === peer)));
+  assert.equal((await api("event-detail", { ...scope, eventId: finding.id })).delivery.receipt.entryId, approved.receipt.entryId);
+  const expectedReceipts = hosts.map((_, index) => [
+    ...(index === 0 ? [{ id: approved.receipt.entryId, content: approved.approvedText }] : []),
+    ...(index === peer ? [{ id: receipt.entryId, content: editedText }] : []),
+  ]);
+  const assertReceipts = () => assert.deepEqual(hosts.map((_, index) => deliveries(index).map(({ id, content }) => ({ id, content }))), expectedReceipts);
+  assertReceipts();
+  report.investigation.matrix = { unrelated: { ...unrelated, owner: unrelatedScope, receipt, wakes, expectedReceipts } };
+  save();
+
+  stage = "matrix-burst-setup";
+  const due = Date.now() + 16000;
+  writeFileSync(join(project, "check-due"), String(due));
+  const previous = new Set((await api("events", scope)).events.map(row => row.id));
+  const parents = [];
+  for (const instruction of ["Check the earlier build. case=burst", "Check the current burst build. case=burst"]) {
+    const { row } = await findInvestigation(hosts[0], api, scope, instruction, previous);
+    previous.add(row.id);
+    assert.equal(row.nextCheck.status, "queued");
+    assert.equal(row.nextCheck.due, due);
+    parents.push(row);
+  }
+  assert.notEqual(parents[0].subjectId, parents[1].subjectId);
+  const expected = ["cancelled", "ran"];
+  const checks = parents.map(row => row.nextCheck.id);
+  const beforeBurst = starts();
+  report.investigation.matrix.burst = { due, parents, checks, expected };
+  save();
+  stage = "matrix-burst";
+  assert.ok(Date.now() < due);
+  await delay(Math.max(0, due - Date.now() - 500));
+  report.windows.dueBurst = { start: capture() };
+  assert.ok(report.windows.dueBurst.start.at < due, "burst capture must begin before the common deadline");
+  const results = await Promise.all(checks.map(id => until(`due disposition ${id}`, async () => {
+    const row = await api("event-detail", { ...scope, eventId: id });
+    return !["queued", "running"].includes(row.work?.status) && { row, observedAt: Date.now() };
+  })));
+  report.windows.dueBurst.end = capture();
+  assert.deepEqual(results.map(({ row }) => row.work.status), expected);
+  assert.deepEqual(results.map(({ row }) => row.investigation?.status), [undefined, "accepted"]);
+  assert.equal(new Set([...parents.map(row => row.investigation.runId), results[1].row.investigation.runId]).size, 3);
+  assert.deepEqual(starts(), beforeBurst);
+  assertReceipts();
+  Object.assign(report.investigation.matrix.burst, { results, wakes: starts().map((n, i) => n - beforeBurst[i]) });
+  const modelRuns = readFileSync(join(project, "matrix-model-runs.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  const runIds = [finding, unrelated.row, ...parents, results[1].row].map(row => row.investigation.runId);
+  assert.equal(new Set(runIds).size, 5, "Each accepted decision must have its own managed run");
+  assert.deepEqual(modelRuns.map(({ sessionId, followUp }) => [sessionId, followUp]), [
+    [scope.sessionId, false], [unrelatedScope.sessionId, false], [scope.sessionId, false], [scope.sessionId, false], [scope.sessionId, true],
+  ]);
+  assert.equal(new Set(modelRuns.map(row => row.pid)).size, runIds.length);
+  report.investigation.matrix.modelRuns = await until("lifetime CPU for every managed model process", () => {
+    const runs = modelRuns.map((row, index) => {
+      const path = join(samples, `${row.pid}-0.jsonl`);
+      if (!existsSync(path)) return;
+      const log = readFileSync(path, "utf8").trim().split("\n").map(JSON.parse);
+      const final = log.at(-1);
+      if (final.final && final.cpu) return { ...row, runId: runIds[index], firstAt: log[0].at, endedAt: final.at, cpu: final.cpu };
+    });
+    return runs.every(Boolean) && runs;
+  });
+  for (const [name, index] of [["investigation", 0], ["unrelated", 1], ["dueBurst", 4]]) {
+    const worker = report.investigation.matrix.modelRuns[index];
+    const { start, end } = report.windows[name];
+    assert.ok(start.at <= worker.firstAt && worker.endedAt <= end.at, `Managed worker escaped ${name} window`);
+  }
 }
 
 function supervisorCounters() {
@@ -970,7 +1073,7 @@ function capture() {
       } else row.memoryError = "smaps_rollup fields unavailable";
     } catch (error) { row.memoryError = error.code ?? String(error); }
   }
-  return { at, processes };
+  return { at, processes, ...(investigationMatrix && { load: loadavg() }) };
 }
 
 function launchStagedDaemon(npm) {
@@ -1015,7 +1118,7 @@ function installPackages(input, expectedArtifact, logName) {
       npm_config_globalconfig: join(root, "global-npmrc") }, stdio: ["ignore", fd, fd], timeout: 30000 });
   } catch (error) { throw new Error(`${error.message}\n${readFileSync(log, "utf8").slice(-2500)}`, { cause: error }); }
   finally { closeSync(fd); }
-  if (nextGeneration) {
+  if (nextGeneration || investigationMatrix) {
     const lock = json(join(npm, "node_modules/.package-lock.json")).packages;
     for (const [name, expected] of Object.entries(expectedArtifact.packages)) {
       assert.equal(lock[`node_modules/${name}`].integrity, expected.integrity);

@@ -8,6 +8,28 @@ import { isMainThread, threadId } from "node:worker_threads";
 import { recipientReviewRead } from "./installed-runtime-observations.mjs";
 
 const counters = { opened: 0, closed: 0, statements: {}, exec: 0, busy: 0 };
+const scopedReads = process.env.PI_BASELINE_INVESTIGATION_MATRIX === "1" ? {} : undefined;
+const sessionId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+function recordScopedRead(sql, args) {
+  if (sql.includes("json_each(?) s")) {
+    const scopes = JSON.parse(args.at(-1));
+    for (const { sessionId } of scopes) incrementScope(sessionId, "queueProbes");
+    return;
+  }
+  for (const [index, value] of args.entries()) {
+    if (typeof value === "string" && value.startsWith("/") && sessionId.test(args[index + 1] ?? "")) {
+      incrementScope(args[index + 1], "ownerReads");
+      return;
+    }
+  }
+  incrementScope("unattributed", "reads");
+}
+
+function incrementScope(scope, kind) {
+  const counts = scopedReads[scope] ??= {};
+  counts[kind] = (counts[kind] ?? 0) + 1;
+}
 const detail = process.env.PI_BASELINE_DETAIL === "1" ? { fullReviewList: {}, targetedReviewRead: {}, recipientRevisionRead: {},
   sharedDirectoryEvents: {}, walCallbacks: 0, recipientHintCallbacks: 0, executionOwnerProbes: 0 } : undefined;
 function measure(operation) {
@@ -124,6 +146,9 @@ sqlite.DatabaseSync = class extends DatabaseSync {
       statement[method] = (...args) => {
         const key = `${verb}.${method}`;
         counters.statements[key] = (counters.statements[key] ?? 0) + 1;
+        if (scopedReads && method !== "run" && (verb === "SELECT" || verb === "WITH") && /\bsupervisor_/.test(sql)) {
+          recordScopedRead(sql, args);
+        }
         // Recipient review reads bind workspace and session ID in that order.
         if (reviewRead && method !== "run" && typeof args[1] === "string") {
           const counts = detail[reviewRead];
@@ -184,7 +209,7 @@ const sample = (final = false) => {
   appendFileSync(path, JSON.stringify({ at: Date.now(), pid: process.pid, ppid: process.ppid, threadId,
     ...(final && { final }),
     ...(isMainThread && { argv: process.argv.slice(0, 2), node: process.version, cpu: process.cpuUsage(), rss: process.memoryUsage.rss() }),
-    sqlite: counters, ...(detail && { detail }), lagP99Ms: lag.count ? lag.percentile(99) / 1e6 : null }) + "\n");
+    sqlite: counters, ...(detail && { detail }), ...(scopedReads && { scopedReads }), lagP99Ms: lag.count ? lag.percentile(99) / 1e6 : null }) + "\n");
   lag.reset();
 };
 sample();
