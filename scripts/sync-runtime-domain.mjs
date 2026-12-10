@@ -36,6 +36,14 @@ const emittedOnlySubagents = new Set([
   "managed-launch-recovery.ts",
   "sandbox.ts",
 ]);
+// These TypeScript paths are used by worker extensions. Keep the paths and
+// reuse the Server copy only when the two implementations are identical.
+const sharedSettingsSources = new Set([
+  "shared-harness-commands.ts",
+  "shared-harness-menu.ts",
+  "shared-harness-page.ts",
+  "shared-harness-registry.ts",
+]);
 function copyLaunchDomain(source, destination, { copyTypeScript = true } = {}) {
   mkdirSync(destination, { recursive: true });
   for (const entry of readdirSync(source, { withFileTypes: true })) {
@@ -49,7 +57,15 @@ function copyLaunchDomain(source, destination, { copyTypeScript = true } = {}) {
     if (destination === join(backgroundService, "supervisor") && entry.name === "emit-runner.mjs") continue;
     if (!/\.(ts|mjs|md)$/.test(entry.name) && !["config.json", "package.json"].includes(entry.name)) continue;
     const emittedOnly = destination === subagents && emittedOnlySubagents.has(entry.name);
-    if (!emittedOnly && (copyTypeScript || !entry.name.endsWith(".ts"))) cpSync(from, to);
+    if (!emittedOnly && (copyTypeScript || !entry.name.endsWith(".ts"))) {
+      const canonical = join(target, "../../", entry.name);
+      if (destination === subagents && sharedSettingsSources.has(entry.name) &&
+          existsSync(canonical) && readFileSync(from).equals(readFileSync(canonical))) {
+        writeFileSync(to, `export * from "../../../${entry.name}";\n`);
+      } else {
+        cpSync(from, to);
+      }
+    }
     if (!/\.(ts|mjs)$/.test(entry.name)) continue;
     const output = ts.transpileModule(readFileSync(from, "utf8"), {
       // TypeScript source remains beside its generated JavaScript. Keep comments
