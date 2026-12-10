@@ -1,7 +1,7 @@
 param([switch] $RunProfileOwner)
 
 if (!('WindowsProductFixtureAccount' -as [type])) {
-    Add-Type -Path (Join-Path $PSScriptRoot 'windows-product-account.cs')
+    Add-Type -Path @((Join-Path $PSScriptRoot 'windows-product-account.cs'), (Join-Path $PSScriptRoot 'windows-corporate-capture.cs'))
 }
 
 function Get-WindowsProductProfileState([string] $Sid, $Profile) {
@@ -73,7 +73,7 @@ function Remove-WindowsProductProfile([string] $Sid, [string] $ExpectedPath, [Da
 
 function Invoke-WindowsProductFixture(
     [string] $Root, [string] $Sid, [string] $ProfilePath,
-    [string[]] $ProductArguments, [int] $TimeoutSeconds
+    [string[]] $ProductArguments, [int] $TimeoutSeconds, [string] $Timeline
 ) {
     if (@([WindowsProductFixtureAccount]::Rights($Sid)).Count) { throw 'Unexpected explicit rights for the disposable product SID.' }
     $launch = Join-Path $Root 'ordinary-launch'
@@ -95,7 +95,7 @@ function Invoke-WindowsProductFixture(
     try {
         [WindowsProductFixtureAccount]::SetBatchLogon($Sid, $true)
         if (([WindowsProductFixtureAccount]::Rights($Sid) -join ',') -ne 'SeBatchLogonRight') { throw 'Unexpected batch-logon grant.' }
-        $result = Invoke-WindowsProductProfileOwner $Root $Sid $TimeoutSeconds
+        $result = Invoke-WindowsProductProfileOwner $Root $Sid $TimeoutSeconds $Timeline
     } catch {
         $result = @{ Failure=$_.Exception.Message }
     } finally {
@@ -119,7 +119,7 @@ function Invoke-WindowsProductFixture(
     return $result.ExitCode
 }
 
-function Invoke-WindowsProductProfileOwner([string] $Root, [string] $Sid, [int] $TimeoutSeconds) {
+function Invoke-WindowsProductProfileOwner([string] $Root, [string] $Sid, [int] $TimeoutSeconds, [string] $Timeline) {
     # Task Scheduler supplies launch privileges to this helper. It never logs on as the ordinary account.
     $name = 'PiProductProfileOwner-' + [guid]::NewGuid()
     $private = Join-Path $env:ProgramFiles $name
@@ -136,8 +136,8 @@ function Invoke-WindowsProductProfileOwner([string] $Root, [string] $Sid, [int] 
         New-Item -ItemType Directory -Path $private | Out-Null
         icacls.exe $private /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Could not protect the privileged fixture launcher.' }
-        Copy-Item -LiteralPath $PSCommandPath,"$PSScriptRoot/windows-product-account.cs" -Destination $private
-        @{ root=$Root; sid=$Sid; timeoutMs=1000*$TimeoutSeconds; cleanupMs=1000*$cleanupSeconds } | ConvertTo-Json -Compress |
+        Copy-Item -LiteralPath $PSCommandPath,"$PSScriptRoot/windows-product-account.cs","$PSScriptRoot/windows-corporate-capture.cs" -Destination $private
+        @{ root=$Root; sid=$Sid; timeoutMs=1000*$TimeoutSeconds; cleanupMs=1000*$cleanupSeconds; timeline=$Timeline } | ConvertTo-Json -Compress |
             Set-Content -LiteralPath "$private/input.json" -Encoding UTF8
         $scheduler = New-Object -ComObject 'Schedule.Service'
         $scheduler.Connect()
@@ -203,7 +203,7 @@ if ($RunProfileOwner) {
             Set-LocalUser -SID $account.SID -Password $password
             Enable-LocalUser -SID $account.SID
             $result = [WindowsProductFixtureAccount]::RunProduct($account.Name, $env:COMPUTERNAME, $request.sid,
-                $password, $request.root, $request.timeoutMs, $request.cleanupMs)
+                $password, $request.root, $request.timeoutMs, $request.cleanupMs, $request.timeline)
         } finally { $password.Dispose() }
     } catch { $result = @{ Failure=$_.Exception.Message } }
     $result | ConvertTo-Json -Compress | Set-Content -LiteralPath "$PSScriptRoot/result.json" -Encoding UTF8

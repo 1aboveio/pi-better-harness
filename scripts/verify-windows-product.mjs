@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { release, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { corporateTimeline } from "./fixtures/windows-corporate-timeline.mjs";
 
 assert.equal(process.platform + "-" + process.arch, "win32-x64");
 const { homedir, username } = userInfo();
@@ -14,6 +15,8 @@ assert.doesNotMatch(execFileSync("whoami.exe", ["/groups", "/fo", "csv"], { enco
 const registry = process.argv[2] === "--registry";
 const sandboxBaseline = process.argv.includes("--sandbox-baseline");
 const corporate = process.argv.includes("--corporate-profile");
+const timelineEnabled = corporate && process.argv.includes("--corporate-timeline");
+const record = corporateTimeline("product", timelineEnabled);
 const baseline = process.argv.includes("--baseline");
 const directOnly = process.argv.includes("--direct-only");
 const directSuite = process.argv.find(arg => arg.startsWith("--direct-suite="))?.slice("--direct-suite=".length);
@@ -98,10 +101,14 @@ function verify(directory, mode = "fresh") {
     ["./fixtures/subagent-console.ps1", "subagent-console.ps1"],
     ["../packages/pi-better-server/test/support/subagent-offline-model.ts", "subagent-offline-model.mts"],
   ];
-  for (const [source, name] of fixtures) {
-    copyFileSync(fileURLToPath(new URL(source, import.meta.url)), join(directory, name));
-  }
+  record("fresh-fixture-copy", () => {
+    for (const [source, name] of fixtures) {
+      copyFileSync(fileURLToPath(new URL(source, import.meta.url)), join(directory, name));
+    }
+    copyFileSync(fileURLToPath(new URL("./fixtures/windows-corporate-timeline.mjs", import.meta.url)), join(directory, "windows-corporate-timeline.mjs"));
+  });
   const flags = process.argv.includes("--batch-session") ? ["--batch-session"] : [];
+  if (timelineEnabled) flags.push("--corporate-timeline=" + (mode === "offline" ? (directory.endsWith("clean reinstall") ? "reinstall" : "upgrade") : mode));
   if (sandboxBaseline) flags.push("--sandbox-baseline");
   if (mode !== "fresh") flags.push("--recover");
   if (mode === "switch-cache") flags.push("--switch-cache");
@@ -109,9 +116,9 @@ function verify(directory, mode = "fresh") {
   let launchEnv = env;
   if (mode === "fallback") launchEnv = { ...env, PI_SERVER_RUNTIME_ROOT: join(ancestor, "rejected-cache") };
   else if (mode !== "fresh" && approvedCache) launchEnv = { ...env, LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: approvedCache };
-  execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...flags], {
+  record("fresh-public-tools", () => execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...flags], {
     cwd: directory, env: launchEnv, stdio: "inherit", windowsHide: true, timeout: 840000,
-  });
+  }));
 }
 function verifyDirect(directory, entry, backgroundEntry) {
   for (const path of ["scripts/smoke-direct-subagents.mjs", "packages/pi-better-server/package.json", "packages/pi-better-server/test/support/subagent-offline-model.ts"]) {
@@ -253,8 +260,10 @@ function verifyEmbedded(directory) {
 }
 try {
   if (directSuite !== "standalone") {
-    mkdirSync(install);
-    npmRun(install, ["install", ...candidates, ...sdk]);
+    record("npm-candidate", () => {
+      mkdirSync(install);
+      npmRun(install, ["install", ...candidates, ...sdk]);
+    });
     if (directSuite === "harness") {
       const failures = [];
       for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration], ["runtime-embedded", verifyEmbedded]]) {
@@ -268,7 +277,7 @@ try {
         }
       }
       if (failures.length) throw failures[0];
-    } else if (!registry && !baseline) verifyDoctor(install);
+    } else if (!registry && !baseline) record("doctor", () => verifyDoctor(install));
   }
   if (directOnly) {
     if (directSuite !== "standalone") {
@@ -283,51 +292,58 @@ try {
       verifyStartupProfile(standalone, ["node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts"], ["auto"]);
     }
   } else {
-    if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
     const manifest = join(install, "node_modules/pi-better-harness/package.json");
-    const harness = JSON.parse(readFileSync(manifest));
-    const installed = createRequire(manifest);
-    if (registry) assert.equal(harness.version, process.argv[3]);
-    console.log("Installed Harness", harness.version, "as", username, homedir, "on", release(), "from", candidates);
-    for (const name of ["pi-better-subagents", "pi-better-background-tasks", "pi-better-server"]) {
-      const dependency = JSON.parse(readFileSync(installed.resolve(name + "/package.json")));
-      assert.equal(dependency.version, harness.dependencies[name]);
-      console.log(name, dependency.version);
-    }
+    const installed = record("installed-package-checks", () => {
+      if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
+      const harness = JSON.parse(readFileSync(manifest));
+      const resolveInstalled = createRequire(manifest);
+      if (registry) assert.equal(harness.version, process.argv[3]);
+      console.log("Installed Harness", harness.version, "as", username, homedir, "on", release(), "from", candidates);
+      for (const name of ["pi-better-subagents", "pi-better-background-tasks", "pi-better-server"]) {
+        const dependency = JSON.parse(readFileSync(resolveInstalled.resolve(name + "/package.json")));
+        assert.equal(dependency.version, harness.dependencies[name]);
+        console.log(name, dependency.version);
+      }
+      return resolveInstalled;
+    });
     if (!baseline && sandboxBaseline) {
       const pi = JSON.parse(readFileSync(join(install, "node_modules/@earendil-works/pi-coding-agent/package.json")));
       console.log("Host Node", process.version, process.arch, "Pi", pi.version);
       verify(install);
     } else if (!baseline) {
       if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
-      verify(install);
+      record("managed-fresh", () => verify(install));
       if (defaultCache) {
-        assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache");
-        verifyDirectBackground(install, ["node_modules/pi-better-harness/extensions/background-tasks/index.ts"]);
-        verify(install, "fallback");
-        assert.equal(existsSync(join(approvedCache, "releases")), false);
-        verify(install, "switch-cache");
-        assert.ok(readdirSync(join(approvedCache, "releases")).length, "cold start did not populate the override cache");
+        record("managed-cache-populated", () => assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache"));
+        record("direct-background", () => verifyDirectBackground(install, ["node_modules/pi-better-harness/extensions/background-tasks/index.ts"]));
+        record("managed-fallback", () => verify(install, "fallback"));
+        record("managed-approved-cache-empty", () => assert.equal(existsSync(join(approvedCache, "releases")), false));
+        record("managed-cache-switch", () => verify(install, "switch-cache"));
+        record("managed-approved-cache-populated", () => assert.ok(readdirSync(join(approvedCache, "releases")).length, "cold start did not populate the override cache"));
       }
       const reinstall = join(packages, "clean reinstall");
-      mkdirSync(reinstall);
-      npmRun(reinstall, ["install", ...candidates, ...sdk]);
-      verify(reinstall, "offline");
+      record("npm-reinstall", () => {
+        mkdirSync(reinstall);
+        npmRun(reinstall, ["install", ...candidates, ...sdk]);
+      });
+      record("reinstall-offline", () => verify(reinstall, "offline"));
 
       const upgrade = join(packages, "registry upgrade");
-      mkdirSync(upgrade);
-      npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
-      npmRun(upgrade, ["install", ...candidates]);
-      verify(upgrade, "offline");
+      record("npm-upgrade-old", () => {
+        mkdirSync(upgrade);
+        npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
+      });
+      record("npm-upgrade-new", () => npmRun(upgrade, ["install", ...candidates]));
+      record("upgrade-offline", () => verify(upgrade, "offline"));
     }
     // Finish Managed acceptance before the ACL fixture uses the same runner and test volume.
     if (corporate) {
-      verifyCorporateAuto(install, "node_modules/pi-better-harness/extensions/subagents/index.ts",
-        dirname(installed.resolve("pi-better-subagents/package.json")), "harness");
-      const standalone = installStandalone(packages);
-      verifyCorporateAuto(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-subagents", "standalone");
+      record("auto-harness", () => verifyCorporateAuto(install, "node_modules/pi-better-harness/extensions/subagents/index.ts",
+        dirname(installed.resolve("pi-better-subagents/package.json")), "harness"));
+      const standalone = record("npm-standalone", () => installStandalone(packages));
+      record("auto-standalone", () => verifyCorporateAuto(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-subagents", "standalone"));
       if (!baseline && !sandboxBaseline && defaultCache) {
-        verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts"]);
+        record("direct-background", () => verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts"]));
       }
     }
     if (baseline) console.log("Baseline observation complete");
@@ -338,7 +354,7 @@ try {
 } finally {
   // The service releases its logs and SQLite handles after the idle timeout.
   for (const path of new Set([root, packages])) {
-    try { rmSync(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 }); }
+    try { record("ordinary-cleanup", () => rmSync(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 })); }
     catch (error) { console.error("Installed-package cleanup failed", path, error); process.exitCode = 1; }
   }
 }

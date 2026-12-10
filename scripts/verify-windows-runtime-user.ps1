@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory,ParameterSetName='Provision')][string] $Packs,
     [Parameter(ParameterSetName='Provision')][switch] $Product,
     [Parameter(ParameterSetName='Provision')][switch] $CorporateProfile,
+    [Parameter(ParameterSetName='Provision')][string] $CorporateEvidenceDirectory,
     [Parameter(ParameterSetName='Provision')][switch] $CorporateBaseline,
     [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(ParameterSetName='Provision')][ValidateSet('harness', 'standalone')][string] $DirectSuite,
@@ -12,6 +13,10 @@ param(
     [Parameter(Mandatory,ParameterSetName='Peer')][string] $ObservePipeIn
 )
 $ErrorActionPreference = 'Stop'
+if ($CorporateEvidenceDirectory -and (!$Product -or !$CorporateProfile -or
+    $CorporateEvidenceDirectory -cne 'C:\ProgramData\PiQualification1146\evidence\candidate-corporate')) {
+    throw 'Expected the provisioner-owned corporate evidence directory.'
+}
 if ($CorporateBaseline -and (!$Product -or !$CorporateProfile)) { throw 'CorporateBaseline requires Product and CorporateProfile.' }
 if ($SealedRuntimeProbe -and $Product) { throw 'SealedRuntimeProbe requires the packaged staging fixture.' }
 if ($DirectSuite -and (!$Product -or !$DirectOnly -or $CorporateProfile)) { throw 'DirectSuite requires Product and DirectOnly without CorporateProfile.' }
@@ -47,8 +52,33 @@ $name = if ($Product) { 'Pi Product Test' } else { 'Pi Runtime Test' }
 $password = [Security.SecureString]::new()
 foreach ($character in (([guid]::NewGuid().ToString('N')) + 'z9A!').ToCharArray()) { $password.AppendChar($character) }
 $password.MakeReadOnly()
+$timeline = $null
+$temporaryEvidence = $null
+function Write-CorporatePhase([string] $Name, [string] $Phase, [long] $Elapsed = 0) {
+    if ($timeline) { [WindowsCorporateCapture]::Owner($timeline, $Name, $Phase, $Elapsed, $null) }
+}
 if ($Product) {
     . "$PSScriptRoot/fixtures/windows-product-launch.ps1"
+    if ($CorporateProfile) {
+        try {
+            $destination = $CorporateEvidenceDirectory
+            if (!$destination) {
+                $temporaryEvidence = Join-Path $env:ProgramFiles ('PiCorporateEvidence-' + [guid]::NewGuid())
+                $null = New-Item -ItemType Directory -Path $temporaryEvidence
+                icacls.exe $temporaryEvidence /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'Could not protect corporate evidence.' }
+                $destination = $temporaryEvidence
+            }
+            $directory = Get-Item -LiteralPath $destination -Force
+            if (!$directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected corporate evidence directory.' }
+            $timeline = Join-Path $destination 'corporate-timeline-live.tsv'
+            $stream = [IO.File]::Open($timeline, 'CreateNew', 'Write', 'ReadWrite')
+            $stream.Dispose()
+        } catch {
+            $timeline = $null
+            Write-Host 'Corporate timeline unavailable during provisioner setup.'
+        }
+    }
     try { $user = New-LocalUser -Name $name -Password $password -Disabled }
     finally { $password.Dispose() }
 } else {
@@ -57,7 +87,9 @@ if ($Product) {
 $profilePath = $null
 $startedAt = [DateTime]::UtcNow
 $acceptanceFailed = $false
+$corporateClock = [Diagnostics.Stopwatch]::StartNew()
 try {
+    Write-CorporatePhase 'profile-and-fixture-staging' 'start'
     if ($Product) {
         $users = Get-LocalGroup -SID 'S-1-5-32-545'
         if (!(Get-LocalGroupMember $users | Where-Object SID -eq $user.SID)) { Add-LocalGroupMember -Group $users -Member $user }
@@ -98,6 +130,9 @@ try {
     if ($Product) {
         $productArgs = @('scripts/verify-windows-product.mjs','packs')
         if ($CorporateProfile) {
+            Write-CorporatePhase 'profile-and-fixture-staging' 'end' $corporateClock.ElapsedMilliseconds
+            $corporateClock.Restart()
+            Write-CorporatePhase 'volume-and-policy-staging' 'start'
             $image = Join-Path $env:TEMP ("pi-runtime-" + [guid]::NewGuid() + ".vhdx")
             $diskScript = $image + '.txt'
             @("create vdisk file=`"$image`" maximum=6144 type=expandable","attach vdisk") | Set-Content -Encoding ASCII $diskScript
@@ -138,15 +173,15 @@ try {
             $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($unknown,'ReadAndExecute,Write','ContainerInherit,ObjectInherit','None','Allow'))
             Set-Acl -LiteralPath $autoPolicy.FullName -AclObject $acl
             $autoBefore = (Get-Acl $autoPolicy.FullName).Sddl
-            Write-Host "Synthetic Auto ancestor ACL before: $autoBefore"
-            $productArgs += '--corporate-profile','--batch-session'
+            Write-CorporatePhase 'volume-and-policy-staging' 'end' $corporateClock.ElapsedMilliseconds
+            $productArgs += '--corporate-profile','--batch-session','--corporate-timeline'
             if ($CorporateBaseline) { $productArgs += '--baseline' }
         }
         Copy-Item "$PSScriptRoot/verify-windows-product.mjs" $scripts.FullName
         $fixtures = New-Item -ItemType Directory -Path "$scripts/fixtures"
         $support = New-Item -ItemType Directory -Path "$root/packages/pi-better-server/test/support" -Force
         Copy-Item "$PSScriptRoot/fixtures/windows-public-tools.mjs","$PSScriptRoot/fixtures/direct-background-tools.mjs","$PSScriptRoot/fixtures/subagent-console.ps1" $fixtures.FullName
-        Copy-Item "$PSScriptRoot/fixtures/windows-public-recovery-probe.mjs" $fixtures.FullName
+        Copy-Item "$PSScriptRoot/fixtures/windows-public-recovery-probe.mjs","$PSScriptRoot/fixtures/windows-corporate-timeline.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/fixtures/windows-auto-subagents.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/fixtures/startup-runtime-profile.mjs" $fixtures.FullName
         if ($DirectSuite -eq 'harness') {
@@ -171,10 +206,12 @@ try {
         if ($DirectSuite) { $productArgs += "--direct-suite=$DirectSuite" }
         if ($SeedNpmCache) { $productArgs += '--seeded-npm-cache' }
         $timeoutSeconds = if ($CorporateProfile) { 2100 } else { 900 }
-        $exitCode = Invoke-WindowsProductFixture $root $user.SID.Value $profilePath $productArgs $timeoutSeconds
+        $corporateClock.Restart()
+        Write-CorporatePhase 'ordinary-launcher' 'start'
+        $exitCode = Invoke-WindowsProductFixture $root $user.SID.Value $profilePath $productArgs $timeoutSeconds $timeline
+        Write-CorporatePhase 'ordinary-launcher' 'end' $corporateClock.ElapsedMilliseconds
         if ($CorporateProfile) {
             $autoAfter = (Get-Acl $autoPolicy.FullName).Sddl
-            Write-Host "Synthetic Auto ancestor ACL after: $autoAfter"
             if ($autoAfter -ne $autoBefore -or (Get-Acl $policy.FullName).Sddl -ne $before) {
                 if ($exitCode -ne 0) { Write-Host "Installed Windows public tools first failed with exit $exitCode." }
                 throw 'Corporate fixture ACL changed.'
@@ -211,8 +248,12 @@ try {
         }
         $child.Dispose()
     }
-    if (Test-Path "$root/out.log") { Get-Content "$root/out.log" }
-    if (Test-Path "$root/err.log") { Get-Content "$root/err.log" }
+    if (!$CorporateProfile) {
+        if (Test-Path "$root/out.log") { Get-Content "$root/out.log" }
+        if (Test-Path "$root/err.log") { Get-Content "$root/err.log" }
+    }
+    $corporateClock.Restart()
+    Write-CorporatePhase 'provisioner-cleanup' 'start'
     $cleanupErrors = @()
     try {
         if ($Product -and (Get-LocalUser -SID $user.SID).Enabled) { Disable-LocalUser -SID $user.SID }
@@ -245,6 +286,13 @@ try {
         if ($root -and (Test-Path -LiteralPath $root)) { Remove-Item -LiteralPath $root -Recurse -Force }
     } catch { $cleanupErrors += $_.Exception.Message }
     if (!$Product) { $password.Dispose() }
+    Write-CorporatePhase 'provisioner-cleanup' $(if ($cleanupErrors.Count) { 'failed' } else { 'end' }) $corporateClock.ElapsedMilliseconds
+    if ($temporaryEvidence) {
+        try {
+            if ($timeline) { Get-Content -LiteralPath $timeline | Write-Host }
+        } catch { Write-Host 'Corporate timeline could not be printed.' }
+        finally { Remove-Item -LiteralPath $temporaryEvidence -Recurse -Force -ErrorAction SilentlyContinue }
+    }
     if ($cleanupErrors.Count) {
         $cleanupMessage = 'Windows acceptance cleanup failed: ' + ($cleanupErrors -join ' | ')
         if (!$Product -or !$acceptanceFailed) { throw $cleanupMessage }

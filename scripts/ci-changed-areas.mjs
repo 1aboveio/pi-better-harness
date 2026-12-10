@@ -81,6 +81,8 @@ const AREA_PATTERNS = {
     "scripts/fixtures/windows-doctor-policy.*",
     "scripts/fixtures/windows-product-*.ps1",
     "scripts/fixtures/windows-product-account.cs",
+    "scripts/fixtures/windows-corporate-*",
+    "scripts/fixtures/windows-public-tools.mjs",
     "scripts/fixtures/direct-background-tools.mjs",
     "scripts/fixtures/windows-auto-subagents.mjs",
     "scripts/fixtures/windows-runtime-generation.mjs",

@@ -104,6 +104,10 @@ test("Windows checks follow their packages, shared sources and generation script
     "scripts/sync-task-sandbox.mjs",
     "scripts/sync-shared-ssh-core.mjs",
     "scripts/fixtures/windows-auto-subagents.mjs",
+    "scripts/fixtures/windows-public-tools.mjs",
+    "scripts/fixtures/windows-corporate-capture.cs",
+    "scripts/fixtures/windows-corporate-export.ps1",
+    "scripts/fixtures/windows-corporate-timeline.mjs",
     "scripts/fixtures/windows-runtime-generation.mjs",
     "scripts/verify-windows-runtime-user.ps1",
   ]) assert.equal(selectAreas([path]).windows, true, path);
@@ -111,7 +115,6 @@ test("Windows checks follow their packages, shared sources and generation script
   for (const path of [
     "packages/pi-better-server/src/remote/context.ts", "CONTRIBUTING.md",
     "scripts/smoke-subagent-bootstrap.mjs",
-    "scripts/fixtures/windows-public-tools.mjs",
     "scripts/fixtures/subagent-console.ps1",
     "scripts/fixtures/subagent-console.mjs",
     "scripts/verify-windows-managed-artifact.mjs",

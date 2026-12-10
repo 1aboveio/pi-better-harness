@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.Principal;
@@ -197,15 +198,19 @@ public static class WindowsProductFixtureAccount {
         return true;
     }
 
-    static ProcessInfo StartInJob(IntPtr token, IntPtr job, IntPtr environment, string root) {
+    static ProcessInfo StartInJob(IntPtr token, IntPtr job, IntPtr environment, string root,
+        IntPtr input, IntPtr output) {
         const int JobListAttribute = 0x0002000d;
+        const int HandleListAttribute = 0x00020002, UseStdHandles = 0x100;
         const uint ExtendedStartupInfo = 0x00080000, UnicodeEnvironment = 0x00000400, NoWindow = 0x08000000;
+        bool capture = output != IntPtr.Zero;
+        int count = capture ? 2 : 1;
         IntPtr size = IntPtr.Zero;
-        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+        InitializeProcThreadAttributeList(IntPtr.Zero, count, 0, ref size);
         if (size == IntPtr.Zero) throw LastError("Size process attributes");
-        IntPtr attributes = Marshal.AllocHGlobal(checked(size.ToInt32() + IntPtr.Size));
+        IntPtr attributes = Marshal.AllocHGlobal(checked(size.ToInt32() + 3 * IntPtr.Size));
         try {
-            if (!InitializeProcThreadAttributeList(attributes, 1, 0, ref size)) throw LastError("Initialize process attributes");
+            if (!InitializeProcThreadAttributeList(attributes, count, 0, ref size)) throw LastError("Initialize process attributes");
             try {
                 // Assign at creation so the fixture cannot run outside its job even if the owner exits.
                 IntPtr jobList = IntPtr.Add(attributes, size.ToInt32());
@@ -216,13 +221,26 @@ public static class WindowsProductFixtureAccount {
                     startup = new StartupInfo { size = Marshal.SizeOf(typeof(StartupInfoEx)), desktop = "" },
                     attributes = attributes
                 };
+                if (capture) {
+                    // Only these two handles cross the token boundary. The sink
+                    // and read end remain private to the LocalSystem task.
+                    IntPtr handles = IntPtr.Add(jobList, IntPtr.Size);
+                    Marshal.WriteIntPtr(handles, input);
+                    Marshal.WriteIntPtr(handles, IntPtr.Size, output);
+                    if (!UpdateProcThreadAttribute(attributes, 0, new IntPtr(HandleListAttribute), handles,
+                            new IntPtr(2 * IntPtr.Size), IntPtr.Zero, IntPtr.Zero)) throw LastError("Set fixture pipe handles");
+                    startup.startup.flags = UseStdHandles;
+                    startup.startup.stdin = input;
+                    startup.startup.stdout = startup.startup.stderr = output;
+                }
                 string system = Environment.GetFolderPath(Environment.SpecialFolder.System);
                 string cmd = Path.Combine(system, "cmd.exe");
                 string shell = Path.Combine(system, @"WindowsPowerShell\v1.0\powershell.exe");
                 var command = new StringBuilder("\"" + cmd + "\" /d /s /c \"\"" + shell +
-                    "\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ordinary-launch\\windows-product-child.ps1 > out.log 2> err.log\"");
+                    "\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ordinary-launch\\windows-product-child.ps1" +
+                    (capture ? "\"" : " > out.log 2> err.log\""));
                 ProcessInfo process;
-                if (!CreateProcessAsUserW(token, cmd, command, IntPtr.Zero, IntPtr.Zero, false,
+                if (!CreateProcessAsUserW(token, cmd, command, IntPtr.Zero, IntPtr.Zero, capture,
                         ExtendedStartupInfo | UnicodeEnvironment | NoWindow, environment, root, ref startup, out process))
                     throw LastError("CreateProcessAsUserW");
                 return process;
@@ -237,7 +255,7 @@ public static class WindowsProductFixtureAccount {
     }
 
     public static RunResult RunProduct(string user, string domain, string sid, SecureString password, string root,
-        int timeoutMs, int cleanupMs) {
+        int timeoutMs, int cleanupMs, string timeline) {
         const int BatchLogon = 4, DefaultProvider = 0, NoProfileUi = 1;
         const int ExtendedLimitInformation = 9;
         const uint KillOnJobClose = 0x2000, WaitTimeout = 258;
@@ -245,7 +263,11 @@ public static class WindowsProductFixtureAccount {
         IntPtr token = IntPtr.Zero, environment = IntPtr.Zero, job = IntPtr.Zero;
         var profile = new ProfileInfo { size = Marshal.SizeOf(typeof(ProfileInfo)), flags = NoProfileUi, user = user };
         bool loaded = false, drained = true;
+        AnonymousPipeServerStream pipe = null, stdin = null;
+        WindowsCorporateCapture capture = null;
+        var ownerClock = Stopwatch.StartNew();
         try {
+            WindowsCorporateCapture.Owner(timeline, "batch-logon", "start", 0, null);
             IntPtr clear = Marshal.SecureStringToGlobalAllocUnicode(password);
             try {
                 if (!LogonUserW(user, domain, clear, BatchLogon, DefaultProvider, out token)) throw LastError("LogonUserW (batch)");
@@ -253,8 +275,12 @@ public static class WindowsProductFixtureAccount {
             using (var identity = new WindowsIdentity(token)) {
                 if (identity.User.Value != sid) throw new InvalidOperationException("Batch token SID did not match the fixture account.");
             }
+            WindowsCorporateCapture.Owner(timeline, "batch-logon", "end", ownerClock.ElapsedMilliseconds, null);
+            ownerClock.Restart();
+            WindowsCorporateCapture.Owner(timeline, "profile-load", "start", 0, null);
             if (!LoadUserProfileW(token, ref profile)) throw LastError("LoadUserProfileW");
             loaded = true;
+            WindowsCorporateCapture.Owner(timeline, "profile-load", "end", ownerClock.ElapsedMilliseconds, null);
             if (!CreateEnvironmentBlock(out environment, token, false)) throw LastError("CreateEnvironmentBlock");
             job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
             if (job == IntPtr.Zero) throw LastError("CreateJobObjectW");
@@ -262,8 +288,38 @@ public static class WindowsProductFixtureAccount {
             if (!SetInformationJobObject(job, ExtendedLimitInformation, ref limits, Marshal.SizeOf(typeof(JobLimits))))
                 throw LastError("Set job limits");
 
+            if (!String.IsNullOrEmpty(timeline)) {
+                try {
+                    pipe = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
+                    stdin = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
+                    capture = new WindowsCorporateCapture(pipe, timeline);
+                } catch (Exception error) {
+                    if (!(error is IOException) && !(error is UnauthorizedAccessException)) throw;
+                    if (pipe != null) pipe.Dispose();
+                    if (stdin != null) stdin.Dispose();
+                    pipe = stdin = null;
+                    WindowsCorporateCapture.Owner(timeline, "pipe-capture", "unavailable", 0, null);
+                }
+            }
             var elapsed = Stopwatch.StartNew();
-            ProcessInfo process = StartInJob(token, job, environment, root);
+            WindowsCorporateCapture.Owner(timeline, "ordinary-process", "start", 0, null);
+            ProcessInfo process;
+            try {
+                try {
+                    process = StartInJob(token, job, environment, root,
+                        stdin == null ? IntPtr.Zero : stdin.ClientSafePipeHandle.DangerousGetHandle(),
+                        pipe == null ? IntPtr.Zero : pipe.ClientSafePipeHandle.DangerousGetHandle());
+                } catch (Win32Exception error) {
+                    if (capture == null || Array.IndexOf(new int[] { 5, 6, 50, 87, 1314 }, error.NativeErrorCode) < 0) throw;
+                    // The native create failed before starting a process. Fall
+                    // back to the original launch without collecting its files.
+                    WindowsCorporateCapture.Owner(timeline, "pipe-capture", "unavailable", 0, error.NativeErrorCode);
+                    process = StartInJob(token, job, environment, root, IntPtr.Zero, IntPtr.Zero);
+                }
+            } finally {
+                if (pipe != null) pipe.DisposeLocalCopyOfClientHandle();
+                if (stdin != null) stdin.Dispose();
+            }
             drained = false;
             CloseHandle(process.thread);
             try {
@@ -273,13 +329,19 @@ public static class WindowsProductFixtureAccount {
                 int exitCode;
                 if (!GetExitCodeProcess(process.process, out exitCode)) throw LastError("Read ordinary product exit code");
                 result.ExitCode = exitCode;
+                WindowsCorporateCapture.Owner(timeline, "ordinary-process", "end", elapsed.ElapsedMilliseconds, exitCode);
             } finally { CloseHandle(process.process); }
             if (result.ExitCode == 0) {
                 drained = WaitForEmptyJob(job, elapsed, timeoutMs);
                 if (!drained) throw new TimeoutException("Ordinary Windows product descendants survived the fixture deadline.");
             }
-        } catch (Exception error) { result.Failure = error.Message; }
+        } catch (Exception error) {
+            result.Failure = error.Message;
+            WindowsCorporateCapture.Owner(timeline, "profile-owner", "failed", ownerClock.ElapsedMilliseconds, error.HResult);
+        }
         finally {
+            ownerClock.Restart();
+            WindowsCorporateCapture.Owner(timeline, "job-drain-and-profile-release", "start", 0, null);
             if (!drained) {
                 try {
                     if (ActiveProcesses(job) != 0 && !TerminateJobObject(job, 1)) throw LastError("Terminate ordinary product job");
@@ -295,6 +357,11 @@ public static class WindowsProductFixtureAccount {
                 if (!result.ProfileReleased) result.CleanupFailure = LastError("UnloadUserProfile").Message;
             }
             if (token != IntPtr.Zero) CloseHandle(token);
+            // Use the existing owner cleanup allowance after the process job closes.
+            if (capture != null && !capture.Finish((int)Math.Min(500, Math.Max(0, cleanupMs - ownerClock.ElapsedMilliseconds))))
+                WindowsCorporateCapture.Owner(timeline, "pipe-capture", "pending", 0, null);
+            WindowsCorporateCapture.Owner(timeline, "job-drain-and-profile-release",
+                result.CleanupFailure == null ? "end" : "failed", ownerClock.ElapsedMilliseconds, null);
         }
         return result;
     }
