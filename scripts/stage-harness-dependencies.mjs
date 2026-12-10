@@ -16,7 +16,6 @@ export const stagedPackageNames = [
   "pi-better-background-tasks",
   "pi-better-goal",
   "pi-better-sandbox",
-  "pi-better-ssh",
   "pi-better-subagents",
 ];
 
