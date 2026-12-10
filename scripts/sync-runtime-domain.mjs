@@ -37,6 +37,7 @@ function copyLaunchDomain(source, destination, { copyTypeScript = true } = {}) {
       if (["roles", "shared-operation-coordinator", "src", "supervisor", "shared-ssh-core", "generated"].includes(entry.name)) copyLaunchDomain(from, to, { copyTypeScript });
       continue;
     }
+    if (destination === join(backgroundService, "supervisor") && entry.name === "emit-runner.mjs") continue;
     if (!/\.(ts|mjs|md)$/.test(entry.name) && !["config.json", "package.json"].includes(entry.name)) continue;
     if (copyTypeScript || !entry.name.endsWith(".ts")) cpSync(from, to);
     if (!/\.(ts|mjs)$/.test(entry.name)) continue;
@@ -69,7 +70,7 @@ const scopeSource = readFileSync(join(subagents,"workspace-scope.ts"),"utf8");
 writeFileSync(join(subagents,"workspace-scope.domain.d.mts"), ts.transpileDeclaration(scopeSource, {
   compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext},
 }).outputText);
-copyLaunchDomain(backgroundSource, backgroundService);
+copyLaunchDomain(backgroundSource, backgroundService, { copyTypeScript: false });
 // Build the Server's copy without rewriting the checked-in Background closure.
 execFileSync(process.execPath, [join(backgroundSource, "supervisor/emit-runner.mjs"), join(backgroundService, "supervisor/generated")]);
 // The Server consumes the emitted Sandbox policy modules. The editable
