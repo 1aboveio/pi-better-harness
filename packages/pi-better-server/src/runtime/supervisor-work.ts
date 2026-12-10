@@ -5,7 +5,7 @@ import type { SupervisorWork, SupervisorWorkClaim } from "../../../operation-coo
 // @ts-expect-error Generated canonical coordinator.
 import { supervisorLaunchBudget, supervisorWorkBatch } from "./domain/coordinator/src/supervisor-work.mjs";
 import { readSupervisorSettings, type SupervisorAdmission } from "./supervisor-admission.ts";
-import { canonicalSupervisorSessionFile, investigationPrompt, readInvestigationDecision, type InvestigationSources, type SupervisionRequest } from "./supervisor-investigation.ts";
+import { canonicalSupervisorSessionFile, investigationLogLinks, investigationPrompt, readInvestigationDecision, type InvestigationSources, type SupervisionRequest } from "./supervisor-investigation.ts";
 import type { SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
 import { supervisorSubject } from "./supervisor-scope.ts";
 
@@ -129,11 +129,12 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
         }
         const { runId, attemptId } = launch;
         stopRun = () => launchedBy.stopSupervision(input, runId);
-        if (!queue.recordLaunch(claim, attempt.slot, launch)) {
+        const links = investigationLogLinks({ workspace: row.workspace, sessionId: row.sessionId }, attempt.branch, launch.sessionId);
+        if (!queue.recordLaunch(claim, attempt.slot, launch, links)) {
           if (settleInvalid()) return;
           throw new Error("Supervisor launch evidence does not match the original request");
         }
-        runningResult = { version: 1, runId, attemptId, status: "running" };
+        runningResult = { version: 1, runId, attemptId, status: "running", ...links };
         while (["running", "orphaned"].includes(host.readSupervisionStatus(input, runId))) {
           await delay(300, undefined, { signal });
           assertCurrent();

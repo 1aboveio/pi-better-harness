@@ -23,7 +23,7 @@ type LaunchHost = {
   release?(): void;
   launchSupervision(input: SupervisionRequest & { prompt: string; maxMinutes: number; limits?: { modelRounds: number; toolCalls: number } }): Promise<unknown>;
   reconcileSupervision(input: SupervisionRequest): { state: "absent" | "pending" | "not_launched" } |
-    { state: "attempt"; runId: string; attemptId: string; sessionFile?: string };
+    { state: "attempt"; runId: string; attemptId: string; sessionFile?: string; sessionId?: string };
   readSupervisionStatus(input: SupervisionRequest, runId: string): string;
   readSupervisionResult(input: SupervisionRequest, runId: string): { status: string; elapsedMs?: number; timingStop?: string; interrupted?: boolean;
     decision?: SupervisorInvestigation["decision"]; evidence: NonNullable<SupervisorInvestigation["evidence"]> };
@@ -35,6 +35,13 @@ export type InvestigationSources = {
   allowed(sessionId: string): boolean;
   log(message: string): void;
 };
+
+export function investigationLogLinks(scope: Scope, entryId: string, investigationSessionId?: string) {
+  return {
+    targetLog: { workspace: scope.workspace, sessionId: scope.sessionId, branchId: entryId, entryId },
+    ...(investigationSessionId && { investigationLog: { workspace: scope.workspace, sessionId: investigationSessionId } }),
+  };
+}
 
 export function investigationPrompt(sessionId: string, taskInstruction: string, row?: SupervisorEvent, historical = false, outstandingCheck?: unknown) {
   const focus = historical ? "\nReconsider the historical observation within its recorded scope. Assess whether its evidence justified advice at the time." : "";
@@ -151,7 +158,7 @@ export function supervisorInvestigationRuntime(root: string, journal: Supervisor
         const attempt = host.reconcileSupervision(input);
         if (attempt.state !== "attempt") return { status: "unavailable" };
         const { runId, attemptId } = attempt;
-        investigation = { version: 1, runId, attemptId, status: "running" };
+        investigation = { version: 1, runId, attemptId, status: "running", ...investigationLogLinks(scope, branchId, attempt.sessionId) };
         assertCurrent();
         while (["running", "orphaned"].includes(host.readSupervisionStatus(input, runId))) {
           await delay(300, undefined, { signal });

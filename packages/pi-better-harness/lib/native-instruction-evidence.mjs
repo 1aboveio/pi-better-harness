@@ -1,0 +1,107 @@
+import { nativeInstructionEntry } from "pi-better-subagents/native-instruction-recording.mjs";
+
+const maxEntries = 50_000;
+const codexPin = "pi-better-harness:official-codex-release";
+
+/** Read an already authorized native SessionManager at an inclusive branch point. */
+export function reconstructNativeInstructions(manager, source, verifiedRequest) {
+  const result = { source, fidelity: "incomplete", sections: [], tools: [], gaps: [] };
+  function gap(code, blocking = true, entryId) {
+    result.gaps.push({ code, blocking, ...(entryId && { entryId }) });
+    return result;
+  }
+  if (!manager) return gap("session-unavailable");
+  if (manager.getSessionId() !== source.sessionId || manager.getCwd() !== source.workspace) return gap("session-scope-mismatch");
+  if (!source.branchId || (source.entryId !== undefined) === (source.at !== undefined) ||
+      (source.at !== undefined && !Number.isFinite(source.at))) return gap("invalid-cutoff");
+
+  const branch = [];
+  let cursor = source.branchId;
+  let reached = source.entryId === undefined;
+  let count = 0;
+  while (cursor !== null) {
+    if (++count > maxEntries) return gap("branch-limit");
+    const entry = manager.getEntry(cursor);
+    if (!entry) return gap("branch-entry-unavailable", true, cursor);
+    reached ||= entry.id === source.entryId;
+    if (reached) branch.push(entry);
+    cursor = entry.parentId;
+  }
+  if (!reached) return gap("entry-outside-branch");
+  branch.reverse();
+
+  const sections = new Map();
+  const tools = new Map();
+  const content = [];
+  let codex;
+  let recorded;
+  let native;
+  let checkpointMissing;
+  function apply(message, entryId) {
+    native = entryId;
+    const text = typeof message.content === "string" ? message.content
+      : message.content?.filter(part => part.type === "text").map(part => part.text).join("\n");
+    if (text) content.push({ name: "system", text, entryId });
+    for (const [name, text] of Object.entries(message.sections ?? {})) {
+      if (text === null) sections.delete(name);
+      else sections.set(name, { name, text, entryId, ...(name === "model_instructions" && codex && { revision: codex }) });
+    }
+    for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
+    for (const tool of message.toolsAdded ?? []) tools.set(tool.name, { declaration: tool, entryId });
+  }
+  for (const entry of branch) {
+    if (source.at !== undefined) {
+      const at = Date.parse(entry.timestamp);
+      if (!Number.isFinite(at)) return gap("entry-time-unavailable", true, entry.id);
+      if (at > source.at) break;
+    }
+    result.entryId = entry.id;
+    if (entry.type === "custom") {
+      if (entry.customType === nativeInstructionEntry) recorded = entry;
+      if (entry.customType === codexPin && typeof entry.data?.tag === "string") codex = { tag: entry.data.tag, entryId: entry.id };
+    } else if (entry.type === "model_change") {
+      result.model = { provider: entry.provider, id: entry.modelId, entryId: entry.id };
+    } else if (entry.type === "thinking_level_change") {
+      result.effort = { level: entry.thinkingLevel, entryId: entry.id };
+    } else if (entry.type === "compaction") {
+      sections.clear();
+      tools.clear();
+      content.length = 0;
+      native = undefined;
+      checkpointMissing = entry.systemMessage ? undefined : entry.id;
+      if (entry.systemMessage) apply(entry.systemMessage, entry.id);
+    } else if (entry.type === "message" && entry.message?.role === "system") {
+      apply(entry.message, entry.id);
+    }
+  }
+
+  // A caller can supply a separately verified, immutable original capture.
+  // Bind it to the resolved cut point; do not use a later request on this branch.
+  if (verifiedRequest?.sessionId === source.sessionId && verifiedRequest.workspace === source.workspace &&
+      verifiedRequest.branchId === source.branchId && verifiedRequest.entryId === result.entryId && result.entryId &&
+      typeof verifiedRequest.captureId === "string" && verifiedRequest.captureId && typeof verifiedRequest.systemPrompt === "string") {
+    result.fidelity = "exact";
+    result.sections = [{ name: "system", text: verifiedRequest.systemPrompt, entryId: result.entryId, captureId: verifiedRequest.captureId }];
+    result.tools = Array.isArray(verifiedRequest.tools) ? verifiedRequest.tools.map(declaration => ({ declaration, entryId: result.entryId })) : [];
+    return result;
+  }
+
+  const record = recorded?.data;
+  result.tools = [...tools.values()];
+  if (recorded && (record?.version !== 1 || !["native", "forced", "legacy"].includes(record.mode))) {
+    return gap("unsupported-instruction-record", true, recorded.id);
+  }
+  if (record && record.mode !== "native") {
+    if (record.gap || typeof record.text !== "string") return gap(record.gap ?? "system-prompt-unavailable", true, recorded.id);
+    result.sections = [{ name: "system", text: record.text, entryId: recorded.id, boundary: record.boundary }];
+    gap("instruction-sections-unavailable", false, recorded.id);
+    if (record.mode === "legacy") gap("legacy-tool-declarations-unavailable", false, recorded.id);
+  } else {
+    if (!native) return gap(checkpointMissing ? "compaction-system-checkpoint-unavailable" : "system-prompt-unavailable", true, checkpointMissing);
+    result.sections = [...content, ...sections.values()];
+    if (sections.has("addendum")) gap("addendum-source-unavailable", false, sections.get("addendum").entryId);
+    if (!recorded) gap("forced-prompt-coverage-unavailable", false, native);
+  }
+  result.fidelity = "reconstructed";
+  return gap("provider-request-not-retained", false);
+}

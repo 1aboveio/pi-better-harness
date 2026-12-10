@@ -34,6 +34,7 @@ function observation(value: unknown): SupervisorObservation {
       verificationPath.split("/").some(part => !part || part === "." || part === ".."))) throw new Error("Invalid Supervisor verification path.");
   if (row.subjectId !== undefined && !/^[a-f0-9]{64}$/.test(row.subjectId)) throw new Error("Invalid Supervisor subject ID.");
   return { id: text(row.id, "event ID"), trigger, at: row.at, branch: text(row.branch, "branch"),
+    ...(row.evidenceEntryId !== undefined && { evidenceEntryId: text(row.evidenceEntryId, "evidence entry ID") }),
     subjectId: row.subjectId,
     outcome: text(row.outcome, "Outcome"), outcomeRevision: text(row.outcomeRevision, "Outcome revision"),
     evidenceRevision: text(row.evidenceRevision, "evidence revision"), settingsRevision: text(row.settingsRevision, "settings revision"),

@@ -7,12 +7,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { openStore } from "../../operation-coordinator/index.ts";
+import { findSavedConversation } from "../../pi-better-subagents/continuation.ts";
 import { supervisorSubject } from "../src/runtime/supervisor-scope.ts";
 import { makeEnv, waitFor } from "./helpers.ts";
 
 test("Daemon resumes immediate and due Supervisor work across claim and decision crashes", { timeout: 85_000 }, async t => {
   const env = makeEnv();
   const { agentDir, cwd: workspace } = env;
+  const investigationStore = join(env.root, "investigation-conversations");
   const scope = { workspace, sessionId: "91d9e04a-b0e1-4e08-b8a3-4f768c65cac9" };
   const subjectOwner = { ...scope, agentDir };
   const timestamp = new Date().toISOString();
@@ -39,7 +41,8 @@ test("Daemon resumes immediate and due Supervisor work across claim and decision
     const childEnv = { ...process.env, ...env.vars };
     for (const key of ["PI_SERVER_ACTIVATION_ID", "PI_SERVER_RUNTIME_MANIFEST", "PI_SERVER_GUARDIAN_REBIND", "PI_SERVER_GUARDED_CHILD"]) delete childEnv[key];
     const child = fork(new URL("./support/work-daemon.ts", import.meta.url), [], { execArgv: ["--import", "tsx"],
-      env: { ...childEnv, PI_TEST_SUPERVISOR_WORK_CRASH: crash, PI_TEST_SUPERVISOR_WORK_CRASH_MARKER: crash && join(env.root, `crash-${crash}`),
+      env: { ...childEnv, PI_SUBAGENT_DURABLE_DIR: investigationStore, PI_TEST_SUPERVISOR_WORK_CRASH: crash,
+        PI_TEST_SUPERVISOR_WORK_CRASH_MARKER: crash && join(env.root, `crash-${crash}`),
         PI_TEST_SUPERVISOR_WORK_LOG: "1" }, stdio: ["ignore", "ignore", "inherit", "ipc"] });
     const exited = once(child, "exit");
     const ready = Promise.race([once(child, "message").then(() => true), exited.then(() => false)]);
@@ -72,6 +75,14 @@ test("Daemon resumes immediate and due Supervisor work across claim and decision
   const parent = events.get(scope, immediate.id)!;
   assert.equal(parent.work?.status, "ran", JSON.stringify(parent));
   assert.equal(parent.investigation?.decision?.disposition, "propose-steering");
+  assert.deepEqual(parent.targetLog, { ...scope, branchId: branch[0]!.id, entryId: branch[0]!.id });
+  assert.deepEqual(parent.investigation?.targetLog, parent.targetLog);
+  const investigationLog = parent.investigation!.investigationLog!;
+  assert.equal(investigationLog.workspace, workspace);
+  assert.notEqual(investigationLog.sessionId, scope.sessionId);
+  const conversation = findSavedConversation({ ...investigationLog, expectedCwd: workspace,
+    sessionDir: join(investigationStore, "sessions") });
+  assert.equal(conversation.kind, "ok", JSON.stringify(conversation));
   const parentReviewId = await waitFor("publication of the immediate review", () => events.get(scope, immediate.id)?.reviewId);
   const next = parent.nextCheck!;
   assert.equal(next.due, due);
