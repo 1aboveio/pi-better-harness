@@ -8,6 +8,8 @@ See the current step in a live Todo list. Run builds and tests in the background
 
 Install with `npx pi-better-harness install`, then start `pi`. [Install options](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-harness#install) · [Feature index for agents](https://github.com/1aboveio/pi-better-harness/blob/main/llms.txt) · [Compare Pi extensions](https://github.com/1aboveio/pi-better-harness/blob/main/docs/extension-comparison.md)
 
+Join the [Agentier Discord community](https://agentier.app/community) for help with Pi Better Harness, feature discussions, and workflow examples. Report bugs in [GitHub Issues](https://github.com/1aboveio/pi-better-harness/issues).
+
 ## Quick Answer
 
 Use `pi-better-harness` when you want the full working set for Pi. It manages:

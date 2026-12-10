@@ -1,5 +1,7 @@
 # Contributing
 
+Use the [Agentier Discord community](https://agentier.app/community) for questions, feature discussions, and workflow examples. Track bugs and implementation work in [GitHub Issues](https://github.com/1aboveio/pi-better-harness/issues).
+
 ## Editing the project homepage
 
 Keep the root README focused on a first visit. It opens with the logo and a widescreen recording of a single Harness session, followed by the three feature comparisons, installation and resources. Document new commands, settings and release details in the owning package. Add a link to [the agent index](llms.txt) when it helps readers find them.

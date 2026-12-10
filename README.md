@@ -42,6 +42,8 @@ For a longer task, save a Goal with acceptance criteria and start it with `/goal
 
 [More installation options](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/docs/usage.md#install) · [Settings](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#harness-settings) · [Platform support](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#compatibility)
 
+Join the [Agentier Discord community](https://agentier.app/community) for help with Pi Better Harness, feature discussions, and workflow examples. Report bugs in [GitHub Issues](https://github.com/1aboveio/pi-better-harness/issues).
+
 <a name="watch-native-pi-and-harness-side-by-side"></a><a name="core-features"></a>
 
 ## Features
