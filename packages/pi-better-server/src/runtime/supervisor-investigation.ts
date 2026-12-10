@@ -43,7 +43,7 @@ export function investigationLogLinks(scope: Scope, entryId: string, investigati
   };
 }
 
-export function investigationPrompt(sessionId: string, taskInstruction: string, row?: SupervisorEvent, historical = false, outstandingCheck?: unknown) {
+export function investigationPrompt(sessionId: string, taskInstruction: string, row?: Pick<SupervisorEvent, "evidence" | "trigger">, historical = false, outstandingCheck?: unknown) {
   const focus = historical ? "\nReconsider the historical observation within its recorded scope. Assess whether its evidence justified advice at the time." : "";
   const check = outstandingCheck ? "\nAnswer the outstanding question using current evidence. If it still needs another check, propose the same question." : "";
   return `${instructions}${focus}${check}\n\n${JSON.stringify({ sessionId, taskInstruction,

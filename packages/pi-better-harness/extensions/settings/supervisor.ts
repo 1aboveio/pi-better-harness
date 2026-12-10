@@ -22,7 +22,7 @@ type TriggerCondition = typeof triggerConditions[number];
 const defaultConditions: TriggerCondition[] = ["repeated-read", "commit-change", "tool-error", "no-progress"];
 export const defaultGate = { mode: "Auto" as ClassifierMode, classifier: "", cooldownSeconds: 45, conditions: defaultConditions };
 
-function gateSettings(raw: unknown) {
+export function gateSettings(raw: unknown) {
   if (typeof raw !== "object" || raw === null) throw Error("Invalid Supervisor trigger settings.");
   const { mode, classifier, cooldownSeconds, conditions } = raw as typeof defaultGate;
   if (mode !== "Auto" && mode !== "Decision" && mode !== "Rule") throw Error("Choose Auto, Decision or Rule.");
