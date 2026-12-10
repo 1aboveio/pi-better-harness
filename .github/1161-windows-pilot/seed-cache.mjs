@@ -13,7 +13,7 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 const pins = JSON.parse(readFileSync(join(here, 'pins.json')));
 const entries = new Map();
 const compatible = (restriction, value) => !restriction || restriction.includes(value);
-for (const [side, hash] of [['pi', pins.piLock], ['baseline', pins.baseline.clientLock], ['candidate', pins.candidate.clientLock]]) {
+for (const [side, hash] of [['pi', pins.piLock], ['candidate', pins.candidate.clientLock]]) {
   const bytes = readFileSync(join(here, side, 'package-lock.json'));
   assert.equal(createHash('sha256').update(bytes).digest('hex'), hash, `${side} lock hash`);
   for (const [path, row] of Object.entries(JSON.parse(bytes).packages)) {
