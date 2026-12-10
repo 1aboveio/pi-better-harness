@@ -7,6 +7,7 @@ const sections = [
   ["supervisor/events", "Supervisor Events", "list"],
   ["supervisor/settings", "Supervisor Settings", "sliders-horizontal"],
   ["prompts/edit", "Prompts", "sliders-horizontal"], ["catalog", "Agent Catalog", "layout-grid"],
+  ["experiments", "Experiments", "flask-conical"],
   ["mcp", "MCP", "network"], ["skills", "Skills", "list"], ["tools", "Tools", "square-terminal"],
   ["settings", "Settings", "sliders-horizontal"]
 ];

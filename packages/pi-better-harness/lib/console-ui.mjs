@@ -17,6 +17,7 @@ const pages = {
   "supervisor-pending": ["Supervisor Pending", "Steering reviews and operation authorizations"],
   "supervisor-settings": ["Supervisor Settings", "Agent directory preferences"],
   catalog: ["Agent Catalog", "Roles and named agents"],
+  experiments: ["Experiments", ""],
   mcp: ["MCP", "Servers configured on this host"],
   skills: ["Skills", "Skills installed on this host"],
   tools: ["Tools", "Tools available on this host"],
@@ -748,7 +749,10 @@ async function overview(action = "console_status") {
   sessionList?.updateDaemon(data);
   if (data.status !== "Running" && !inspect) { el("notice").textContent = data.reason || data.status; return; }
 }
-if (page === "settings") {
+if (page === "experiments") {
+  if (token) loadReviews().catch(() => {});
+  import("/experiments-ui.mjs").then(({mountExperiments}) => mountExperiments({content, controls, api})).catch(report);
+} else if (page === "settings") {
   const appearance = box("section", "settings-appearance");
   appearance.setAttribute("aria-labelledby", "settings-appearance-title");
   const heading = node("h2", "Appearance"); heading.id = "settings-appearance-title";

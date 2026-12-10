@@ -402,6 +402,8 @@ async function showTemplate(reloadCatalog = false) {
     el("template-upstream").textContent = result.tag + " · " + result.commit.slice(0, 10);
     el("template-upstream").href = "https://github.com/openai/codex/blob/" + encodeURIComponent(result.commit) + "/codex-rs/models-manager/models.json";
     el("template-text").textContent = result.text;
+    el("template-experiment").href = "/experiments/replay?" + new URLSearchParams({target:"instruction", kind:"model-template",
+      tag:result.tag, candidate:result.model, revision:result.sha256});
     message.textContent = ""; el("template-result").hidden = false;
   } catch (e) {
     if (request === templateRequest) message.textContent = e.message;

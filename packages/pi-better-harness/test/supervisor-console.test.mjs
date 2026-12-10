@@ -42,6 +42,26 @@ function consoleBrowser(t, name) {
   return browser;
 }
 
+test("Experiments opens the selected Model Template without starting replay", {
+  skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:40000,
+}, async t => {
+  const web = await consoleServer(t);
+  const browser = consoleBrowser(t, "w4");
+  await browser("open", `${new URL(web.url).origin}/prompts/templates#${web.token}`);
+  await browser("wait", "#template-result:not([hidden])");
+  const candidate = await browser("get", "text", "#template-title");
+  await browser("network", "requests", "--clear");
+  await browser("find", "role", "link", "click", "--name", "Compare templates", "--exact");
+  await browser("wait", 'nav[aria-label="Experiments pages"] [aria-current="page"]');
+  assert.equal(await browser("get", "text", '.rail [aria-current="page"]'), "Experiments");
+  assert.equal(await browser("get", "text", '.tabs [aria-current="page"]'), "Replay");
+  assert.equal(new URL(await browser("get", "url")).searchParams.get("candidate"), candidate);
+  const requests = await browser("network", "requests");
+  assert.doesNotMatch(requests, /start_experiment|run_experiment/);
+  await browser("back");
+  await browser("wait", "#template-result:not([hidden])");
+});
+
 test("Daemon investigates an instruction-only stall and the Console delivers the edited decision", {timeout:120000}, async t => {
   register();
   const { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
