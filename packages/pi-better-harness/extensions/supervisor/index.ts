@@ -464,6 +464,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     if (observations.has(id)) return;
     observations.add(id);
     const at = Date.now();
+    const evidenceEntryId = ctx.sessionManager.getLeafId() ?? undefined;
     const mode = setting.gate.mode;
     const generation = observationGeneration;
     const rule: SupervisorObservation["gate"] = scope && candidate.ruleReview ? { source: "Rule", result: "review", reason: candidate.ruleReview } :
@@ -503,7 +504,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
         }
       }
       if (!fresh()) gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed during classification." };
-      const observation: SupervisorObservation = { id, at, branch, subjectId: scope?.id, trigger: candidate.trigger, outcome: scope?.revision ?? "none",
+      const observation: SupervisorObservation = { id, at, branch, evidenceEntryId, subjectId: scope?.id, trigger: candidate.trigger, outcome: scope?.revision ?? "none",
         outcomeRevision: scope?.revision ?? "none", settingsRevision: setting.revision, evidenceRevision: digest(id),
         evidence: candidate.evidence, timing: candidate.timing, gate, ...(candidate.verificationPath && { verificationPath: candidate.verificationPath }) };
       const row: SupervisorEvent = await attachRecipient.eventRequest("event-record", { observation });

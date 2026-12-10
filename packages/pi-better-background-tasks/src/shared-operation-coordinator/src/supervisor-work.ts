@@ -176,13 +176,13 @@ export class SupervisorWork {
         });
     }
 
-    recordLaunch(claim: SupervisorWorkClaim, slot: number, launch: Attempt) {
+    recordLaunch(claim: SupervisorWorkClaim, slot: number, launch: Attempt, links?: Pick<SupervisorInvestigation, "targetLog" | "investigationLog">) {
         return this.ctx.transaction(() => {
             const current = this.attempt(claim);
             if (this.check(claim) !== "current" || current?.slot !== slot) return false;
             if (current.launch) return current.launch.runId === launch.runId && current.launch.attemptId === launch.attemptId;
             run(this.ctx, "UPDATE supervisor_work_attempts SET launch_json=? WHERE work=? AND slot=?", JSON.stringify(launch), claim.id, slot);
-            const investigation = { version: 1, runId: launch.runId, attemptId: launch.attemptId, status: "running" };
+            const investigation = { version: 1, runId: launch.runId, attemptId: launch.attemptId, status: "running", ...links };
             run(this.ctx, "UPDATE supervisor_events SET observation_json=json_set(observation_json,'$.investigation',json(?)) WHERE id=?",
                 JSON.stringify(investigation), claim.id);
             return true;

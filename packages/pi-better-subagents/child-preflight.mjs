@@ -2,6 +2,7 @@
 import { readFileSync, writeSync } from 'node:fs';
 import { checkChildPreflight } from './child-dependencies.mjs';
 import { activateSupervisorEvidence, registerSupervisorEvidence } from './child-supervisor-evidence.mjs';
+import { registerNativeInstructionRecording } from './native-instruction-recording.mjs';
 export const PREFLIGHT_ENV = 'PI_SUBAGENT_PREFLIGHT';
 const supervisionDecisionInstructions = `Return one JSON object as the final answer, with no Markdown. Include disposition (no-action, insufficient-evidence, escalate, or propose-steering), a summary string, and an evidence array of reference strings. For propose-steering include steering with text, expectedResult, and verification strings. If another check is warranted, include followUp with earliestAt (Unix time in milliseconds), reason, question, and an evidence array.`;
 
@@ -12,6 +13,7 @@ export default function childPreflight(pi) {
   };
   let plan;
   try { plan = JSON.parse(readFileSync(process.env[PREFLIGHT_ENV], 'utf8')); } catch (error) { fail(error); }
+  registerNativeInstructionRecording(pi);
   if (plan.supervisorEvidence) {
     try { registerSupervisorEvidence(pi, plan.supervisorEvidence); } catch (error) { fail(error); }
     const { modelRounds, toolCalls } = plan.supervisorBudget ?? { modelRounds: 8, toolCalls: 16 };

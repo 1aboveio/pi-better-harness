@@ -5,12 +5,15 @@ import { SUPERVISOR_EVENT_BRANCH, SUPERVISOR_EVENT_SUBJECT, SUPERVISOR_PENDING_P
 import { SupervisorReviews } from "./supervisor-reviews.domain.mjs";
 function event(row) {
     const { publishReview: _, ...observation } = columnJson(row, "observation_json");
+    const workspace = row.workspace;
+    const sessionId = row.session_id;
+    const entryId = observation.evidenceEntryId ?? observation.branch;
     return {
         ...observation,
         subjectId: observation.subjectId ?? observation.outcomeRevision,
         sequence: row.seq,
-        workspace: row.workspace,
-        sessionId: row.session_id,
+        workspace, sessionId,
+        targetLog: { workspace, sessionId, branchId: entryId, entryId },
         diagnosis: row.diagnosis,
         requested: row.requested === 1,
         reviewId: row.review_id,
