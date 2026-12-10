@@ -56,6 +56,7 @@ function foreground(label, session, extraEnv = {}) {
   const exit = opened(child), log = join(root, `${label}.log`), events = [];
   const start = performance.now();
   let sequence = 0;
+  let toolSequence = 0;
   createInterface({ input: child.stdout }).on("line", line => {
     appendFileSync(log, `${line}\n`);
     try { events.push(JSON.parse(line)); } catch { /* Startup diagnostics are kept in the log. */ }
@@ -73,7 +74,8 @@ function foreground(label, session, extraEnv = {}) {
     assert.equal(reply.success, true, JSON.stringify(reply));
     return reply.data;
   };
-  const tool = async (name, params, key) => {
+  // Foregrounds can resume the same session with the same transcript length.
+  const tool = async (name, params, key = `${label}-tool-${++toolSequence}`) => {
     const after = events.length;
     await rpc("prompt", { message: `background fixture ${JSON.stringify({ name, params, key })}` });
     const done = await find(event => event.type === "tool_execution_end" && event.toolName === name, after);

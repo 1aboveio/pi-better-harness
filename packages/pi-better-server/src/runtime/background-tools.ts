@@ -19,7 +19,12 @@ import { SHARED_EXECUTION_CAPACITY } from './domain/coordinator/src/shared-subag
 export async function createBackgroundTools(root: string, instance: string, draining: () => boolean = () => false, observe?: (scope: Record<string, unknown>) => Promise<any>, verificationMs = 30000,
     trace?: (slot: number, phase: 'queued' | 'executing' | 'recovery' | 'read-pending' | 'read-returned' | 'tool-pending' | 'tool-returned' | 'settled') => void,
     catalog = new CatalogSources(), recoveryDependencies?: Partial<RecoveryDependencies>,
-    openCancellationClient?: () => Pick<WorkClient, 'ready' | 'request' | 'close'>, shared?: SharedBackground, generationLease?: number) {
+    { openCancellationClient, openObservationClient, shared, generationLease }: {
+        openCancellationClient?: () => Pick<WorkClient, 'ready' | 'request' | 'close'>;
+        openObservationClient?: () => WorkClient;
+        shared?: SharedBackground;
+        generationLease?: number;
+    } = {}) {
     shared?.verify();
     const load = (file: string) => import(`./domain/background-service/${file}.domain.mjs`);
     const [{ createObservedWaitHost }, { registerTools }, { createBackgroundTaskRuntime }, sandbox, authority, permissions, registry, navigator, failures, reviewSettings] = await Promise.all([
@@ -33,6 +38,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
     const unknownWriters = new Map<string, number>();
     let journal: ReturnType<typeof lease.store.backgroundRequests>;
     let pi: any, service: any, session: any, runtime: any, current: any;
+    let observationClient: WorkClient | undefined;
     let tail: Promise<unknown> = Promise.resolve(), pending = 0;
     let traceSlot = 0;
     const projections = new Map<string, any>(), metrics = { scopeRefreshes: 0, exactDetailReads: 0, reconciles: 0 };
@@ -157,6 +163,15 @@ export async function createBackgroundTools(root: string, instance: string, drai
             extensionFactories: [(api: any) => {
                     pi = new Proxy(api, { get(target, key) { if (key === 'sendMessage')
                             return () => { throw new Error('Native parent transcript delivery requires authenticated frontend'); }; const value = Reflect.get(target, key); return typeof value === 'function' ? value.bind(target) : value; } });
+                    // The Daemon owns these reads. A foreground socket would retain the Daemon itself.
+                    if (openObservationClient) pi.events.on('pi-better-runtime:connect', (request: {
+                        accept(client: WorkClient): void; reject(error: unknown): void;
+                    }) => {
+                        try {
+                            if (!observationClient || observationClient.closed) observationClient = openObservationClient();
+                            request.accept(observationClient);
+                        } catch (error) { request.reject(error); }
+                    });
                     runtime = createBackgroundTaskRuntime(failures.createFailureAttention((origin:any,event:any)=>new Promise<boolean>(resolve=>notifyParent({origin,taskId:event.inspectId??event.id,status:event.status,urgent:true,event:{...event,isDelivered:undefined,getSuppressionReason:undefined,onDelivered:undefined}},
               {receiptId:event.receiptId,delivered:()=>{event.onDelivered?.(Date.now());resolve(true);},defer:()=>resolve(false)}))), (origin: any, event: any) => notifyParent({ origin, taskId: event.id, status: event.status, outcome: event.outcome, event: { ...event, isDelivered: undefined, getSuppressionReason: undefined, onDelivered: undefined, onSuppressed: undefined } }, { receiptId: event.receiptId, delivered: () => event.onDelivered?.(Date.now()), defer: () => undefined }), { assert: assertAdmission,
                         prepared: (id: string) => journal.operation(current.ownerKey, current.record.key, { operationId: `legacy:${id}`, taskId: id, token: current.record.key }) },
@@ -215,6 +230,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
     }
     catch (error) {
         try {
+            observationClient?.close();
             service?.close();
             runtime?.suspendScheduledWork();
             session?.dispose();
@@ -612,7 +628,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
             tail = request;
             return request;
         },
-        async close() { await tail.catch(() => undefined); recoveryHistory.clear(); await recovery.close(); for (const item of deliveries.values())
+        async close() { await tail.catch(() => undefined); observationClient?.close(); recoveryHistory.clear(); await recovery.close(); for (const item of deliveries.values())
             item.delivery.defer('Runtime closing'); deliveries.clear(); try {
             service.close();
             runtime.suspendScheduledWork();
