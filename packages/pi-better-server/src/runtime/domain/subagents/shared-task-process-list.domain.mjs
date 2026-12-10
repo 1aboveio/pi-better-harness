@@ -1,6 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-task-process-list.ts. Do not edit directly.
-// Generated from packages/task-sandbox/process-list.ts. Do not edit directly.
-/** Fixed, read-only current-user process inventory. Never accepts command arguments. */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
@@ -39,8 +37,6 @@ function executableIdentity() {
     try {
         if (realpathSync.native(EXECUTABLE) !== EXECUTABLE)
             throw new Error("non-canonical executable path");
-        // Root-owned, non-replaceable ancestors prevent task users retargeting the
-        // checked path. Normal Linux utilities need no filesystem immutable flag.
         for (const path of ["/", "/usr", "/usr/bin", EXECUTABLE]) {
             const info = lstatSync(path, { bigint: true });
             if (info.uid !== 0n || (info.mode & 18n) !== 0n ||
@@ -69,8 +65,6 @@ function parseInventory(stdout, name, limit) {
     for (const line of stdout.toString("utf8").split("\n")) {
         if (!line)
             continue;
-        // pgrep -l (without -f/-a) emits PID, one separator, and the comm/name.
-        // Keep spaces in names; never interpret the model's filter as a regex.
         const match = /^[ \t]*([0-9]+)[ \t](.+)$/.exec(line);
         const pid = match ? Number(match[1]) : NaN;
         if (!match || !Number.isSafeInteger(pid) || pid <= 0 || seen.has(pid) || /[\x00-\x1f\x7f]/.test(match[2])) {
@@ -106,7 +100,6 @@ function run(file, argv, cwd, home, signal) {
             if (closed || failure)
                 return;
             failure = error;
-            // Only the owned helper's detached group, never an inventory PID.
             if (child.pid !== undefined) {
                 try {
                     process.kill(-child.pid, "SIGKILL");

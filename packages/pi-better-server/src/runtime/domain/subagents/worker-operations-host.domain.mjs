@@ -1,18 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/worker-operations-host.ts. Do not edit directly.
-/**
- * Trusted parent-hosted local transport for worker operations.
- *
- * The host runs in the parent Pi process (or a supervisor process the parent
- * owns). A child receives only an endpoint and a per-run bearer token through
- * its environment. The host binds every request to the run registered for that
- * token and conversation, validates shape, size, cwd and task ownership, and
- * invokes injectable handlers.
- *
- * This module does NOT decide permissions. The handlers are the seam where the
- * coordinator intersects the worker's captured task authority with the current
- * Background profile. Passing a token proves only that this is the registered
- * child; it does not grant the right to launch or observe anything.
- */
 import { listenPrivateWindowsPipe } from "./shared-windows-native.mjs";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { createServer } from "node:net";
@@ -74,7 +60,7 @@ export async function createOperationBridgeHost(options = {}) {
             try {
                 chmodSync(socketDir, 0o700);
             }
-            catch { /* best effort on platforms without POSIX modes */ }
+            catch { }
         }
         if (Buffer.byteLength(socketPath) > UNIX_PATH_LIMIT) {
             throw new Error(`Unix socket path is too long (${Buffer.byteLength(socketPath)} bytes): ${socketPath}`);
@@ -89,8 +75,6 @@ export async function createOperationBridgeHost(options = {}) {
     server.on("connection", (socket) => {
         connectionRuns.delete(socket);
         sockets.add(socket);
-        // Accepted sockets are transport for an active session, never a reason
-        // for an otherwise finished foreground SDK/CLI process to stay alive.
         socket.unref?.();
         handleConnection(socket);
     });
@@ -107,7 +91,7 @@ export async function createOperationBridgeHost(options = {}) {
             try {
                 rmSync(socketDir, { recursive: true, force: true });
             }
-            catch { /* best effort */ }
+            catch { }
         }
         throw error;
     }
@@ -115,16 +99,13 @@ export async function createOperationBridgeHost(options = {}) {
         try {
             chmodSync(socketPath, 0o600);
         }
-        catch { /* best effort */ }
+        catch { }
     }
     else {
         const address = server.address();
         if (address && typeof address === "object")
             endpoint = `tcp://127.0.0.1:${address.port}`;
     }
-    // Unref only after the listen promise has resolved. The bridge still serves
-    // while the foreground session has work; it must not hold a finished
-    // process open, and v1 has no unattended model daemon.
     server.unref?.();
     logger({ event: "listen", ok: true });
     const frozenLimits = Object.freeze(limits);
@@ -244,8 +225,6 @@ export async function createOperationBridgeHost(options = {}) {
         run.launchClaims.clear();
         run.issuedWaits.clear();
         logger({ event: "revoke", runId, ok: true });
-        // Keep live connections so the next request can receive a structured
-        // `run-revoked` refusal. No handler is reachable after this point.
     }
     function unregisterRun(runId) {
         revokeRun(runId, "run unregistered");
@@ -577,8 +556,6 @@ export async function createOperationBridgeHost(options = {}) {
                     });
                     return;
                 }
-                // The launch completed, but its result was evicted. Never run it
-                // again; the caller must reconcile the existing operation.
                 sendError(socket, envelope.id, {
                     code: "idempotency-evicted",
                     message: "this launch already completed and its cached result was evicted; reconcile instead of retrying",
@@ -657,10 +634,6 @@ export async function createOperationBridgeHost(options = {}) {
                 throw new OperationBridgeError("bridge-env-leak", `handler result contains bridge credential ${resultEnvironmentField}`);
             }
             const cloned = cloneJson(result);
-            // Every tool result is checked before any side effect (wait
-            // registration, idempotency cache, or send). A read or wait handler
-            // must not be able to return a foreign task the requested id did not
-            // authorize.
             const resultTaskIds = extractResultTaskIds(cloned);
             for (const taskId of resultTaskIds) {
                 if (!isValidTaskId(taskId)) {
@@ -698,8 +671,6 @@ export async function createOperationBridgeHost(options = {}) {
         catch (error) {
             const body = operationBridgeErrorBody(error, envelope.token);
             if (idempotencyKey && launchClaim) {
-                // A timeout is ambiguous: the handler may already have launched.
-                // Keep the claim so a transport replay cannot start a second one.
                 if (body.code === "handler-timeout")
                     launchClaim.state = "unknown";
                 else
@@ -795,8 +766,6 @@ export async function createOperationBridgeHost(options = {}) {
         }
         const handler = run.registration.handlers.park_failed;
         if (typeof handler !== "function") {
-            // A failed park is still explicit: the child has been told it may not
-            // shut down. The parent log is the fallback when no handler is wired.
             sendError(socket, envelope.id, { code: "unsupported", message: "this run cannot record park failures" });
             return;
         }
@@ -881,13 +850,13 @@ export async function createOperationBridgeHost(options = {}) {
                     if (existsSync(socketPath))
                         unlinkSync(socketPath);
                 }
-                catch { /* best effort */ }
+                catch { }
             }
             if (ownsSocketDir && socketDir) {
                 try {
                     rmSync(socketDir, { recursive: true, force: true });
                 }
-                catch { /* best effort */ }
+                catch { }
             }
             logger({ event: "close", ok: true });
         });
@@ -966,7 +935,6 @@ function validateToken(token) {
 function tokenHashKey(hash) {
     return hash.toString("hex");
 }
-/** Keeps the Unix socket under the platform path limit even when TMPDIR is deeply nested. */
 function createDefaultSocketDir() {
     const candidates = [tmpdir(), "/tmp", "/var/tmp"];
     let lastError;
@@ -978,7 +946,7 @@ function createDefaultSocketDir() {
             try {
                 rmSync(dir, { recursive: true, force: true });
             }
-            catch { /* best effort */ }
+            catch { }
         }
         catch (error) {
             lastError = error;

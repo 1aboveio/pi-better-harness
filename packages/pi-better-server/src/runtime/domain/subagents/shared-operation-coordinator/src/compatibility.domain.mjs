@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/compatibility.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/compatibility.ts. Do not edit directly.
 import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { StoreError } from "./errors.domain.mjs";
@@ -52,8 +51,6 @@ export function verifyCoordination(ctx, protocol, sharedBackground) {
 export function revisionTable(schema) {
     return schema === CONTRACTED_SCHEMA ? "operation_record_revisions" : "operation_record_revisions_v1";
 }
-// Read and write paths use the same state vocabulary. In layout 1 the SQL
-// guards also apply to already-open legacy connections, which know no protocol.
 export const RECORD_STATES = {
     owner: ["parent-session", "worker-conversation"],
     operation: ["running", "terminal"],
@@ -107,7 +104,6 @@ function guardTable(ctx, table, columns = {}, managedLaunch = false) {
     }
 }
 function installManagedLaunchJournal(ctx) {
-    // The prior client can create these tables as soon as expansion commits.
     ctx.db.exec(`CREATE TABLE IF NOT EXISTS subagent_launch_intents (
         owner TEXT NOT NULL, request_key TEXT NOT NULL, digest TEXT NOT NULL,
         epoch INTEGER NOT NULL, state TEXT NOT NULL, attempts TEXT NOT NULL, result TEXT,
@@ -125,9 +121,6 @@ export function assertManagedLaunchRecoveryRecords(ctx) {
     }
 }
 function installManagedLaunchRecoveryGuard(ctx) {
-    // The pinned manager must advance the epoch before touching task files or
-    // claims. It can recover an empty admission, but cannot prove task ownership.
-    // The current manager admits its exact epoch inside the ownership transaction.
     ctx.db.exec(`CREATE TABLE IF NOT EXISTS subagent_recovery_admission (epoch INTEGER PRIMARY KEY, instance TEXT NOT NULL);
         CREATE TRIGGER IF NOT EXISTS coordination_subagent_recovery_insert BEFORE INSERT ON subagent_management
         WHEN NOT EXISTS (SELECT 1 FROM subagent_recovery_admission WHERE epoch=NEW.epoch AND instance=NEW.instance)
@@ -169,9 +162,6 @@ function managedLaunchOwnerAvailable(path, instance, journalAccess) {
         return false;
     }
 }
-/** Called with the SQLite write lock. The registered daemon claims its transport
- * before opening SQLite and holds it through recovery and shutdown. A daemon
- * starting after this check will see the guard before acquiring its epoch. */
 export function installManagedLaunchAuthority(ctx, path, journal) {
     const installed = getRow(ctx, "SELECT value FROM schema_meta WHERE key=?", AUTHORITY_GUARDS)?.value === "5";
     if ((!installed || journal) && !managedLaunchOwnerAvailable(path, journal?.instance, journal !== undefined))
@@ -234,13 +224,11 @@ export function installCoordination(ctx, schema, protocol) {
         CREATE VIEW subagent_management(singleton,instance,epoch) AS SELECT NULL,NULL,NULL WHERE 0;
         CREATE VIEW subagent_launch_intents(owner,request_key,digest,epoch,state,attempts,result)
             AS SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL WHERE 0`);
-        // Only creation can prove the raw worker path was excluded from the beginning.
         run(ctx, "INSERT INTO schema_meta VALUES (?, '1')", WORKER_EXCLUSION);
     }
     run(ctx, "INSERT INTO schema_meta VALUES (?, '1'), (?, '1'), (?, ?)", LAYOUT, PROTOCOL_FLOOR, RECORD_VERSION, String(OPERATION_RECORD_VERSION));
     installAuthorityGuards(ctx);
 }
-/** Only ESRCH proves absence. Live reused PIDs and uninspectable processes defer. */
 function processAbsent(pid) {
     if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 2147483647)
         return false;
@@ -300,7 +288,6 @@ export function contractCoordination(ctx, consumerId) {
         run(ctx, "UPDATE schema_meta SET value='2' WHERE key IN (?, ?)", LAYOUT, PROTOCOL_FLOOR);
         return true;
     });
-    // Keep verified cleanup committed while leaving the layout unchanged on refusal.
     if (typeof result === "string")
         throw new StoreError("migration-deferred", result);
     return result;

@@ -9,7 +9,6 @@ export const WORKER_HANDOFF_SECTION = "worker_handoff";
 const REFUSAL = "Worker ownership: CI/PR monitoring belongs to the coordinator. Return the PR/run ID, pushed HEAD and current evidence with CI pending; do not retry the watcher through another tool or script. Local tests/builds and short diagnostic status/log reads remain allowed.";
 const WATCH_SCRIPTS = new Set(["watch-pr-delivery.mjs", "watch-delivery.mjs", "watch-candidate-delivery.mjs"]);
 const nameOf = (value) => value.replaceAll("\\", "/").split("/").at(-1).replace(/\.exe$/i, "");
-// Preserve command boundaries without treating multiline strings or heredoc data as commands.
 function commandLines(command) {
     const lines = [];
     const documents = [];
@@ -54,7 +53,7 @@ function commandLines(command) {
                     }
                 }
             }
-            catch { /* The command tool, not this operational guard, validates shell syntax. */ }
+            catch { }
             out = "";
         }
     }
@@ -145,7 +144,6 @@ function argvWatcher(input, depth = 0) {
     }
     return false;
 }
-/** Recognizes supported watcher entrypoints, not arbitrary program semantics or a security boundary. */
 export function workerMonitoringRefusal(toolName, input) {
     if (!input || typeof input !== "object")
         return;
@@ -155,8 +153,6 @@ export function workerMonitoringRefusal(toolName, input) {
         ? [value.executable, ...(value.args ?? [])] : undefined;
     if (argv && argvWatcher(argv))
         return REFUSAL;
-    // A batch carries no shared command or argv, so every job has to be inspected
-    // on its own; otherwise one job can run a monitor past this refusal.
     if (toolName === "bg_task_spawn_batch") {
         for (const job of Array.isArray(value.jobs) ? value.jobs : []) {
             if (!job || typeof job !== "object")
@@ -177,17 +173,11 @@ export function workerMonitoringRefusal(toolName, input) {
     }
 }
 export default function childOwnership(pi, env = process.env) {
-    // The child keeps the parent's cwd, so a linked worktree is its project root:
-    // send that worktree's context file, not the main checkout's ancestor files.
     pi.on("before_agent_start", (event) => {
         restrictContextFilesToWorktree(event.systemPromptOptions, getAgentDir());
     });
-    // This marker is supplied by the parent on every child launch, including clean/unsandboxed runs.
     if (!env[STEER_FILE_ENV])
         return;
-    // A section on hosts that render them; appended text on hosts that do not.
-    // Returning a prompt on a modern host would set forceSystemPrompt, and the
-    // request would carry a snapshot, so later sections never arrive.
     pi.on("before_agent_start", (event) => {
         if (!supportsPromptSections(event.systemPromptOptions)) {
             return { systemPrompt: `${event.systemPrompt}\n\n${WORKER_HANDOFF}` };

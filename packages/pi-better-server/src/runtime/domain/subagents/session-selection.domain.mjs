@@ -1,12 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-subagents/session-selection.ts. Do not edit directly.
-/** Exact-name selection of saved conversations; attempt IDs never become session IDs. */
 import { discoveryWorkspace } from "./workspace-scope.domain.mjs";
-/**
- * Select a single conversation in the caller's workspace scope. Several attempts
- * of one conversation count once; distinct conversations with the same display
- * name must be disambiguated by session_id. Admission/status/lease checks remain
- * the launcher's responsibility, including refusal of an active conversation.
- */
 export function selectSessionByName(metas, name, inWorkspace) {
     const requested = name.trim();
     if (!requested)

@@ -1,17 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/operations.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/operations.ts. Do not edit directly.
-/**
- * Operation registration, supervision updates and terminal outcomes.
- *
- * Launch identity is immutable. Registering the same launch twice is an
- * idempotent replay; changing any of it is refused, because a store that
- * rewrites an owner or a task binding cannot be used to prove who owns a wait.
- *
- * A terminal outcome is recorded once per operation (`terminalRevision` 1) with
- * the supervisor's event id. A replay with the same event id returns the
- * recorded revision without side effects; a different terminal event for the
- * same operation is refused instead of overwriting the first evidence.
- */
 import { StoreError } from "./errors.domain.mjs";
 import { mapOperation, ownerFromRow, readOperation, requireOperation } from "./rows.domain.mjs";
 import { columnJson, columnText, getRow, getRows, isUniqueViolation, run, } from "./sqlite.domain.mjs";
@@ -137,9 +124,6 @@ export function registerOperation(ctx, input) {
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'active', NULL, 0, ?, ?)`, operationId, taskId, launchToken, owner.kind, owner.sessionId, owner.workspace, owner.branchId ?? null, owner.goalId ?? null, assignmentAttemptId ?? null, observer.kind, observer.version, supervision ? JSON.stringify(supervision) : null, supervision?.hostId ?? null, authorityRef, intentRef, at, at);
         }
         catch (error) {
-            // Another process may have registered the same launch (or the same task)
-            // between the check above and this insert. Re-read and report the same
-            // typed outcome instead of leaking a raw constraint error.
             if (!isUniqueViolation(error, "operations.task_id", "operations.operation_id"))
                 throw error;
             const raced = readOperation(ctx, operationId);
@@ -154,10 +138,6 @@ export function registerOperation(ctx, input) {
         return { operation: requireOperation(ctx, operationId), created: true };
     });
 }
-/**
- * Replace the supervision identity and/or observer health. A replacement host
- * may take over observation; ownership and launch identity stay untouched.
- */
 export function recordSupervision(ctx, input) {
     const operationId = requireId("operationId", input.operationId);
     const owner = normalizeOwner("owner", input.owner);
@@ -202,13 +182,6 @@ export function recordSupervision(ctx, input) {
         return requireOperation(ctx, operationId);
     });
 }
-/**
- * Release a closed host's supervision authority without clearing a newer
- * holder. The update is conditional on the exact recorded host, so a host that
- * shut down while another process already took over cannot erase the takeover.
- * A terminal operation keeps its final supervision record; only running work
- * becomes explicitly unmonitored for the next host.
- */
 export function releaseSupervision(ctx, input) {
     const operationId = requireId("operationId", input.operationId);
     const owner = normalizeOwner("owner", input.owner);
@@ -258,8 +231,6 @@ export function recordTerminalOutcome(ctx, input) {
             }
             throw new StoreError("terminal-conflict", `Operation ${operationId} already recorded terminal event ${operation.terminalEventId} (${operation.terminalOutcome}). Event ${eventId} is a different terminal event and cannot replace it; a replayed event must reuse its original event id.`);
         }
-        // A replay may omit evidence: the recorded revision already holds it. Only a
-        // new terminal revision must be interpretable on its own.
         if (evidence.length === 0 && reason === null) {
             throw new StoreError("validation", "Invalid reason: a terminal outcome without evidence must record why (for example lost supervision), so the result is interpretable.");
         }
@@ -326,7 +297,6 @@ export function listAssignmentCleanupOperations(ctx, limit, afterOperationId, ho
         ORDER BY p.operation_id LIMIT ?`, ...params, cursor, Math.min(requested, ASSIGNMENT_CLEANUP_PAGE_MAX))
         .map(row => ({ ...mapOperation(row), resultManaged: Number(row.result_managed) === 1 }));
 }
-/** Running operations assigned to one supervising host, using the phase/host index. */
 export function listRunningSupervisedBy(ctx, hostId) {
     return getRows(ctx, "SELECT *, EXISTS(SELECT 1 FROM coordinator_state s WHERE s.key = 'result-supervision-v1:' || operations.operation_id) AS result_managed FROM operations WHERE phase = 'running' AND supervision_host_id = ? ORDER BY created_at, operation_id", requireId("hostId", hostId)).map(row => ({ ...mapOperation(row), resultManaged: Number(row.result_managed) === 1 }));
 }

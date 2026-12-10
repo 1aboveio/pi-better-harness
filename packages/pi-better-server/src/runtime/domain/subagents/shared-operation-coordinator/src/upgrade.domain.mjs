@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/upgrade.ts. Do not edit directly.
-/** Persistent admission fence also enforced against older bundled writers. */
 export function setUpgradeFence(ctx, epoch) {
     ctx.transaction(() => {
         ctx.db.exec(`CREATE TRIGGER IF NOT EXISTS runtime_upgrade_admission_v1 BEFORE INSERT ON operations

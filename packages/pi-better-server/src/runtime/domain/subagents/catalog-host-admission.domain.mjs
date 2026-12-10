@@ -12,7 +12,6 @@ function hostScope(ctx, overlay) {
         branchId: ctx.sessionManager?.getLeafId?.() ?? "root", projectTrusted: typeof ctx.isProjectTrusted === "function" && ctx.isProjectTrusted(),
         overlayDigest: overlayDigest(overlay) };
 }
-/** Issue the existing private host credential on a caller-owned transport. */
 export function prepareCatalogHostGrant(agentDir, instanceId, ctx, overlay = {}, sessionFile = false) {
     const scope = hostScope(ctx, overlay);
     const root = join(realpathSync(agentDir), "catalog-host-admission");
@@ -44,7 +43,6 @@ export function createCatalogHostAdapter() {
     let pendingConnection;
     let refreshPending = false;
     let admitting = Promise.resolve(undefined);
-    /** Fixed Pi adapter only. Never exposed as a tool or socket issuance operation. */
     function noteCatalogHostContext(ctx, overlay) {
         current = { ctx, overlay };
     }

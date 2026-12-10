@@ -1,9 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/role-assignment.ts. Do not edit directly.
-/**
- * One run gets one role. Two roles ask the user to choose one or split the
- * work. This helper never launches a child and never writes a definition.
- * Lifecycle calls it before spawn; headless callers receive clarification-needed.
- */
 const IMPLICIT_JOB = "run";
 export function assessRoleAssignment(assignments) {
     if (assignments.length === 0) {

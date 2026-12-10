@@ -14,7 +14,6 @@ const actions = ["INSERT", "UPDATE", "DELETE"];
 const owners = await Promise.all([
     "../src/assignment-changes.ts",
     "../../pi-better-background-tasks/src/shared-operation-coordinator/src/assignment-changes.ts",
-    "../../pi-better-server/src/runtime/domain/background-service/shared-operation-coordinator/src/assignment-changes.ts",
     "../../pi-better-server/src/runtime/domain/background-service/shared-operation-coordinator/src/assignment-changes.domain.mjs",
     "../../pi-better-server/src/runtime/domain/subagents/shared-operation-coordinator/src/assignment-changes.ts",
     "../../pi-better-server/src/runtime/domain/subagents/shared-operation-coordinator/src/assignment-changes.domain.mjs",

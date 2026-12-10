@@ -339,7 +339,9 @@ jobs:
           New-Item -ItemType Directory packs | Out-Null
           npm pack -w pi-better-server --pack-destination packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm pack -w pi-better-subagents -w pi-better-background-tasks --pack-destination packs
+          npm pack -w pi-better-subagents --pack-destination packs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run pack:compact-background -- packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($env:SUITE -eq 'harness') {
             npm pack -w pi-better-harness --pack-destination packs
@@ -749,14 +751,6 @@ jobs:
             extensions/harness-instructions/modules/ownership.md \
             extensions/harness-instructions/modules/verification.md \
             extensions/harness-instructions/modules/collaboration.md \
-            node_modules/pi-better-sandbox/index.ts \
-            node_modules/pi-better-sandbox/shared-sandbox-core.ts \
-            node_modules/pi-better-sandbox/shared-sandbox-diagnostics.ts \
-            node_modules/pi-better-sandbox/diagnostics-command.ts \
-            node_modules/pi-better-sandbox/shared-task-sandbox.ts \
-            node_modules/pi-better-sandbox/shared-task-files.ts \
-            node_modules/pi-better-sandbox/shared-task-exec.ts \
-            node_modules/pi-better-sandbox/shared-task-application.ts \
             node_modules/pi-better-subagents/index.ts \
             node_modules/pi-better-subagents/shared-navigator.ts \
             node_modules/pi-better-subagents/shared-sandbox-core.ts \
@@ -788,9 +782,6 @@ jobs:
             node_modules/pi-better-background-tasks/src/observed-waits.ts \
             node_modules/pi-better-background-tasks/src/supervisor/generated/runner.mjs \
             node_modules/pi-better-background-tasks/src/supervisor/generated/store.mjs \
-            node_modules/pi-better-ssh/src/index.ts \
-            node_modules/pi-better-ssh/src/shared-ssh-core/index.ts \
-            node_modules/pi-better-goal/src/index.ts \
             extensions/task-context/index.ts \
             extensions/project-context/index.ts \
             extensions/worktree-context.ts

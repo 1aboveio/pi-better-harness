@@ -3,15 +3,6 @@ import { existsSync } from "node:fs";
 import { readRetainedResult } from "./retained-result.domain.mjs";
 import { worktreeDenialText } from "./worktree-feedback.domain.mjs";
 import { workspaceDelivery } from "./isolated-workspace.domain.mjs";
-/**
- * Model-facing subagent payloads (#312).
- *
- * One assembler path for list / output / result / raw evidence. Budgets,
- * cursors, and envelopes come from shared log-utils; incident rendering and
- * paging come from shared failure-observations; lifecycle stays with its owner
- * (ADR 0006). Ordinary tool-name sequences and usage/cost boilerplate are
- * omitted. Every cursor is bound to the selected session scope.
- */
 import { assignmentFor, assignmentDiagnostic } from "./assignment-projection.mjs";
 import { statSync } from "node:fs";
 import { assemblePriorityEnvelope, budgetFor, cursorKind, formatUnchangedEvidence, inspectStatusRevision, lifecycleContentRevision, OUTPUT_PAGE_DEFAULTS, pageRetainedFile, pageRows, pageVerbatimText, readOutputInclude, revisionOf, sessionScopeKey, } from "./shared-log-utils.domain.mjs";
@@ -21,7 +12,6 @@ import { parseRun, parseRunForLifecycle } from "./parse.domain.mjs";
 import { ABANDONED_LAUNCH_GRACE_MS, belongsToOrigin, effectiveStatus, inspectRunMeta, runDir, evidenceLogPath, originOf, } from "./registry.domain.mjs";
 import { actionableFailures, failureJournalFingerprint, fileChangeIdentity, failureRevision, formatIncidentSummary, formatTerminalIncidentSummary, incidentCursorScope, incidentPageHeading, incidentResource as sharedIncidentResource, incidentVerbatimPage, isIncidentCursor, requiresAction, scopedFailures, } from "./shared-failure-observations.domain.mjs";
 import { fmtElapsed, fmtSpend } from "./widget.domain.mjs";
-/** Bytes of a continuation answer page left for the incident count line. */
 const CONTINUATION_FAILURE_BYTES = 320;
 function positiveInt(value) {
     const n = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
@@ -32,11 +22,6 @@ function positiveInt(value) {
 function isAll(value) {
     return value === true || String(value ?? "").trim().toLowerCase() === "true";
 }
-/**
- * Distinguish a missing run from unreadable, corrupt, or absent metadata
- * beside retained run evidence (AC5). Only a run with neither metadata nor a
- * run directory is missing.
- */
 export function loadRunRecord(id) {
     const live = inspectRunMeta(id);
     if (live.kind === "unreadable" || (live.kind === "ok" && existsSync(runDir(id))))
@@ -48,8 +33,6 @@ export function isRawMode(mode) {
     return String(mode ?? "").trim().toLowerCase() === "raw";
 }
 export function listScopeKey(all, origin, parentPid, sessionAvailable = true) {
-    // Shared with background tasks (log-utils): an origin exists only when the
-    // session is available, so the shared precedence yields the same keys.
     return sessionScopeKey({ all, unavailable: !sessionAvailable && !origin, origin, fallback: `parent:${parentPid}` });
 }
 export function resolveActiveOrigin(session) {
@@ -61,15 +44,10 @@ export function resolveActiveOrigin(session) {
         return { wired: true, available: false };
     return { origin, wired: true, available: true };
 }
-/** Scope key for a tool call, shared by list and direct reads. */
 export function requestScopeKey(request, session, parentPid = process.pid) {
     const resolved = resolveActiveOrigin(session);
     return listScopeKey(isAll(request.all), resolved.origin, parentPid, !(resolved.wired && !resolved.available));
 }
-/**
- * Current-session list scope. When session identity is wired but unavailable,
- * no run's ownership can be verified, so none is in the default scope.
- */
 export function runInListScope(meta, options, origin, parentPid, sessionAvailable = true) {
     if (options.all)
         return true;
@@ -79,11 +57,6 @@ export function runInListScope(meta, options, origin, parentPid, sessionAvailabl
         return false;
     return meta.spawnPid === parentPid;
 }
-/**
- * Current-session ownership. Without a current session id, ownership is only
- * verified for a run this process launched with the same sessionless origin;
- * a legacy run with no recorded origin is never assumed to be ours.
- */
 export function ownership(meta, origin, parentPid = process.pid) {
     const recorded = meta.callbackOrigin;
     if (!origin.sessionId) {
@@ -97,7 +70,6 @@ export function ownership(meta, origin, parentPid = process.pid) {
         return "own";
     return recorded ? "foreign" : "unavailable";
 }
-/** Lifecycle metadata and log identity. A metadata-only transition is a change. */
 function contentRevisionFor(id, meta) {
     return lifecycleContentRevision([
         assignmentFor(meta, effectiveStatus(meta)).revision,
@@ -176,10 +148,6 @@ function callContext(id, meta, request, scopeKey, surface, terminal) {
 function incidentResource(ctx) {
     return sharedIncidentResource(ctx.scopeKey, ctx.id);
 }
-/**
- * Shared failure section: whole rows when they fit, otherwise exact counts plus a resuming cursor.
- * Terminal runs list only actionable/incomplete rows and count unclassified history (#315).
- */
 function failureSection(ctx, cap, detail = "compact") {
     const summarize = ctx.terminal ? formatTerminalIncidentSummary : formatIncidentSummary;
     if (!summarize(ctx.state, { maxBytes: Number.MAX_SAFE_INTEGER }).text)
@@ -191,11 +159,9 @@ function failureSection(ctx, cap, detail = "compact") {
         detail,
     }).text || undefined;
 }
-/** An explicit history request: `history: true`. */
 function wantsHistory(request) {
     return isAll(request.history);
 }
-/** An incident page is served for an incident cursor or an explicit history request. */
 function wantsIncidentPage(request) {
     return isIncidentCursor(request.cursor) || wantsHistory(request);
 }
@@ -225,7 +191,6 @@ function assembleIncidentPage(ctx, identity) {
         statusCursor: ctx.statusCursor,
     });
 }
-/** Caller-owned status cursor: unchanged → a small no-change response. */
 function maybeUnchanged(ctx, identity) {
     const cursor = ctx.request.cursor;
     if (!cursor || cursorKind(cursor) !== "s")
@@ -247,7 +212,6 @@ function maybeUnchanged(ctx, identity) {
         statusCursor: inspected.nextCursor,
     });
 }
-/** Status-change facts for a status cursor that did not match. */
 function changeDiagnostics(ctx) {
     const cursor = ctx.request.cursor;
     if (!cursor || cursorKind(cursor) !== "s")
@@ -264,7 +228,6 @@ function changeDiagnostics(ctx) {
         return "reset=stale-cursor (status cursor from another run, surface, or scope)";
     return "change=content";
 }
-/** Page cursor for answer/raw pagers; status cursors start a fresh page. */
 function pageCursorFor(cursor) {
     if (!cursor)
         return undefined;
@@ -273,7 +236,6 @@ function pageCursorFor(cursor) {
 function isContinuationPage(cursor) {
     return cursorKind(cursor) === "t";
 }
-/** An explicit end-anchored raw read: `tail: true`. */
 function wantsTail(request) {
     return isAll(request.tail);
 }
@@ -284,8 +246,6 @@ function rawPage(ctx, cursor, remaining) {
         resource: `raw:${ctx.scopeKey}:${ctx.id}`,
         ...(wantsTail(ctx.request) ? { direction: "backward" } : {}),
     });
-    // A forward raw page points at the end-anchored read: a multi-MB retained
-    // log must not cost one round-trip per page to reach its newest bytes (#618).
     if (page.direction === "backward" || !page.hasMore)
         return page;
     return { ...page, via: "tail:true reads the newest bytes first" };
@@ -298,23 +258,15 @@ function answerPage(ctx, text, cursor, remaining, maxLines) {
         resource: `answer:${ctx.scopeKey}:${ctx.id}`,
     });
 }
-/** Answer pages keep half the budget on first pages and nearly all on continuations. */
 function answerReserve(maxBytes, cursor) {
     return isContinuationPage(cursor) ? maxBytes - CONTINUATION_FAILURE_BYTES : Math.floor(maxBytes / 2);
 }
 function outputLineCap(request) {
     return positiveInt(request.lines) ?? OUTPUT_PAGE_DEFAULTS.logLines;
 }
-/** Answer-page line cap for subagent_result: only an explicit `lines` request caps it. */
 function answerLineCap(request) {
     return positiveInt(request.lines);
 }
-/**
- * Explicit opt-in facts (#321). Ordinary payloads omit spend and tool
- * activity; `include: ["cost"]` adds one spend line and `include: ["tools"]`
- * one tool-call count line (with the distinct tool names), both computed from
- * the same parse as the rest of the payload.
- */
 function optInFacts(run, request) {
     const { include, unknown } = readOutputInclude(request.include);
     const lines = [];
@@ -366,10 +318,6 @@ export function resolveRunAccess(id, request, session) {
     if (isAll(request.all))
         return loaded;
     const resolved = resolveActiveOrigin(session);
-    // Unwired factories (no session provider) exist only for unit tests that
-    // build a tool without the extension. index.ts always passes a provider,
-    // so registered tools never take this branch; see the
-    // "registered tools fail closed" test in subagent_output_budget.test.mjs.
     if (!resolved.wired)
         return loaded;
     if (!resolved.available || !resolved.origin) {
@@ -421,7 +369,6 @@ function assembleRaw(id, meta, status, request, surface, scopeKey) {
     return envelopeText({
         maxBytes,
         identity: `${identity} raw retained log${wantsTail(request) ? " · newest first" : ""}`,
-        // Raw evidence keeps whole excerpts and evidence paths.
         failure: failureSection(ctx, continuing ? CONTINUATION_FAILURE_BYTES : 1024, "full"),
         diagnostics: joinSections([projectionDiagnostic(meta), changeDiagnostics(ctx), optInFacts(run, request), parserDiagnostics(run)]),
         gaps: logGaps(id),
@@ -627,13 +574,6 @@ export function assembleSubagentResult(id, meta, request = {}, healthLine = "", 
         statusCursor: ctx.statusCursor,
     });
 }
-/**
- * Per-run incident counts for list rows, cached by a fingerprint of everything
- * they derive from: the child log's identity (a scan source), the failure
- * journal's fingerprint (appends, truncation, deletion, pending in-process
- * records), and the terminal flag. A list call recomputes only runs whose log
- * or journal changed, so an idle registry is not rescanned on every call.
- */
 const listIncidentCache = new Map();
 const LIST_INCIDENT_CACHE_MAX = 4096;
 let listIncidentComputations = 0;
@@ -648,11 +588,8 @@ export function listIncidentCount(id, cwd, terminal) {
         return hit.value;
     const state = collectRunFailures(id, cwd, terminal);
     listIncidentComputations += 1;
-    // List rows count what needs action; unclassified and expected failures are history.
     const active = actionableFailures(state);
     const value = { count: active.length, actionRequired: active.filter(requiresAction).length, revision: failureRevision(state) };
-    // Cache only a stable read: when the scan (or a concurrent writer) changed
-    // the log or journal meanwhile, the next call recomputes and caches then.
     listIncidentCache.delete(cacheId);
     if (listIncidentKey(id, terminal) !== before)
         return value;
@@ -661,11 +598,9 @@ export function listIncidentCount(id, cwd, terminal) {
         listIncidentCache.delete(listIncidentCache.keys().next().value);
     return value;
 }
-/** Test seam: how many list incident counts were computed rather than served from cache. */
 export function listIncidentComputationCount() {
     return listIncidentComputations;
 }
-/** Drop cached list incident counts (all, or one run). */
 export function resetListIncidentCache(id) {
     if (id === undefined)
         listIncidentCache.clear();
@@ -683,10 +618,6 @@ export function listIncidentLabel(id, cwd, terminal) {
     const { count, actionRequired } = listIncidentCount(id, cwd, terminal);
     return formatIncidentLabel(count, actionRequired);
 }
-/**
- * Status revisions for a list: every row's lifecycle facts (content) and
- * every row's full failure signature (failure-only changes).
- */
 export function listRevisions(items, failureSignatures, assignmentOf = (meta) => assignmentFor(meta, effectiveStatus(meta))) {
     return {
         contentRevision: revisionOf(items.map((item) => [
@@ -764,7 +695,6 @@ export function assembleSubagentListPayload(input) {
                 keyOf: (item) => ({ time: item.meta.startedAt, id: item.meta.id }),
                 render: input.render,
             }),
-        // List rows always get half the page; the lead-in is a pointer.
         verbatimReserve: Math.floor(maxBytes / 2),
         statusCursor: status.nextCursor,
     });
@@ -772,7 +702,6 @@ export function assembleSubagentListPayload(input) {
 export function unknownRunError(id) {
     return new Error(`Unknown run id: ${id}`);
 }
-/** Human-readable grace period for abandoned launch records. */
 function describeAbandonedLaunchGrace() {
     const minutes = Math.round(ABANDONED_LAUNCH_GRACE_MS / 60_000);
     if (minutes % 60 === 0) {

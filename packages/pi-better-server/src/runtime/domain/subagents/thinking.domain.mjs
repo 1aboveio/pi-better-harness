@@ -6,7 +6,6 @@ export function assertThinkingLevel(value, label = "thinking") {
         return;
     throw new Error(`${label} must be one of: ${THINKING_LEVELS.join(", ")}; got ${JSON.stringify(value)}.`);
 }
-/** Resolve the convenient `model@effort` shorthand used by subagent callers. */
 export function parseModelThinking(model, thinking) {
     if (!model)
         return { model, thinking };

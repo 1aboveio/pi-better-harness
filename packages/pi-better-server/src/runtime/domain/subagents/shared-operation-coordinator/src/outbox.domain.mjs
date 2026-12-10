@@ -1,25 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/outbox.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/outbox.ts. Do not edit directly.
-/**
- * Durable result delivery.
- *
- * The outbox is addressed to the wait's owner identity, not to a process. One
- * event exists per terminal revision per wait generation, so duplicate terminal
- * events, reload replay and repeated reconciliation cannot enqueue a second
- * event for the same result.
- *
- * Delivery itself is at-least-once, not exactly-once. The unique event and its
- * unique index make enqueue idempotent, but `markOutboxDelivered` commits after
- * the caller emitted the result: a crash between emission and that write leaves
- * the event claimed, and a reconciled host may emit it again. Recipients must
- * key on the event id (or operation, revision, wait and generation) instead of
- * assuming a result is emitted once.
- *
- * Delivery and interpretation are separate: a dispatched or delivered event is
- * not a consumed result. Only `acknowledgeResult` marks the generation consumed,
- * and only an acknowledgement releases the evidence pins that kept the terminal
- * evidence alive.
- */
 import { randomUUID } from "node:crypto";
 import { StoreError } from "./errors.domain.mjs";
 import { dependencyState, mapOutbox, ownerFromRow, readOperationEvidence, readOutboxRow, requireWaitRow, } from "./rows.domain.mjs";
@@ -32,17 +11,11 @@ const OUTBOX_STATES = [
     "acknowledged",
     "voided",
 ];
-/** Delivery is only meaningful once the generation can act on the evidence. */
 const DELIVERABLE_WAIT_PHASES = ["ready", "resuming"];
 const UNCONSUMED_OUTBOX_STATES = ["pending", "claimed", "delivered"];
 function placeholders(count) {
     return new Array(count).fill("?").join(", ");
 }
-/**
- * Enqueue one event per settled dependency at its terminal revision, and pin the
- * evidence that event refers to. Idempotent: the unique
- * (operation, revision, wait, generation) index decides whether anything is new.
- */
 export function enqueueGenerationOutbox(ctx, waitId, generation, recipient, dependencies, at) {
     const inserted = [];
     for (const dependency of dependencies) {
@@ -68,7 +41,6 @@ export function enqueueGenerationOutbox(ctx, waitId, generation, recipient, depe
     }
     return inserted;
 }
-/** Enqueue for a generation that just became ready, reading its dependencies. */
 export function enqueueReadyGeneration(ctx, waitId, generation, at) {
     const row = requireWaitRow(ctx, waitId, generation);
     const recipient = {
@@ -84,7 +56,6 @@ export function enqueueReadyGeneration(ctx, waitId, generation, at) {
     }
     return enqueueGenerationOutbox(ctx, waitId, generation, recipient, state.dependencies, at);
 }
-/** Release the pins of a generation; used by acknowledgement and cancellation. */
 export function releaseGenerationPins(ctx, waitId, generation, reason, at) {
     const rows = getRows(ctx, "SELECT pin_id FROM evidence_pins WHERE wait_id = ? AND generation = ? AND released_at IS NULL", waitId, generation);
     const ids = rows.map((row) => columnText(row, "pin_id"));
@@ -94,7 +65,6 @@ export function releaseGenerationPins(ctx, waitId, generation, reason, at) {
          WHERE wait_id = ? AND generation = ? AND released_at IS NULL`, at, reason, waitId, generation);
     return ids;
 }
-/** Void unconsumed deliveries of a generation; cancellation resolves the wait, not the result. */
 export function voidGenerationOutbox(ctx, waitId, generation, reason, at) {
     const rows = getRows(ctx, `SELECT event_id FROM outbox_events
          WHERE wait_id = ? AND generation = ? AND state IN (${placeholders(UNCONSUMED_OUTBOX_STATES.length)})`, waitId, generation, ...UNCONSUMED_OUTBOX_STATES);
@@ -105,7 +75,6 @@ export function voidGenerationOutbox(ctx, waitId, generation, reason, at) {
          WHERE wait_id = ? AND generation = ? AND state IN (${placeholders(UNCONSUMED_OUTBOX_STATES.length)})`, at, reason, waitId, generation, ...UNCONSUMED_OUTBOX_STATES);
     return ids;
 }
-/** Mark the generation's deliveries consumed by interpretation. */
 export function acknowledgeGenerationOutbox(ctx, waitId, generation, at) {
     const rows = getRows(ctx, `SELECT event_id FROM outbox_events
          WHERE wait_id = ? AND generation = ? AND state IN (${placeholders(UNCONSUMED_OUTBOX_STATES.length)})`, waitId, generation, ...UNCONSUMED_OUTBOX_STATES);
@@ -156,14 +125,12 @@ export function listOutbox(ctx, filter = {}) {
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     return getRows(ctx, `SELECT * FROM outbox_events ${where} ORDER BY created_at, event_id`, ...params).map((row) => mapOutbox(ctx, row));
 }
-/** Check a wait handoff without loading the retained evidence for its generations. */
 export function hasDeliveredWaitDependency(ctx, operationId, terminalRevision, recipient) {
     const owner = ownerClause("recipient", recipient);
     return getRows(ctx, `SELECT 1 FROM outbox_events
         WHERE operation_id = ? AND terminal_revision = ? AND event_type = 'dependency-ready'
           AND delivered_at IS NOT NULL AND ${owner.sql} LIMIT 1`, requireId("operationId", operationId), requireCounter("terminalRevision", terminalRevision), ...owner.params).length > 0;
 }
-/** Find recipients with deliverable dependencies without loading each event's evidence. */
 export function listDispatchableOutboxRecipients(ctx) {
     return getRows(ctx, `SELECT recipient_kind, recipient_session_id, recipient_workspace, recipient_branch_id, recipient_goal_id,
                 count(*) AS pending_count
@@ -189,10 +156,6 @@ function assertDispatchTokenUnused(ctx, claimToken) {
         }
     }
 }
-/**
- * Claim pending deliveries for dispatch. Claiming records an attempt but does not
- * consume the result: an event that is never acknowledged stays visible.
- */
 export function claimOutbox(ctx, input) {
     const claimToken = requireId("claimToken", input.claimToken);
     const claimedBy = requireText("claimedBy", input.claimedBy, 200);
@@ -274,10 +237,6 @@ export function markOutboxDelivered(ctx, input) {
         return mapOutbox(ctx, updated);
     });
 }
-/**
- * Return a claimed delivery to the queue with a recorded reason. Attempts and the
- * recovery reason are retained, and the result stays unconsumed.
- */
 export function releaseOutbox(ctx, input) {
     const reason = requireText("reason", input.reason, 1024);
     return ctx.transaction(() => {

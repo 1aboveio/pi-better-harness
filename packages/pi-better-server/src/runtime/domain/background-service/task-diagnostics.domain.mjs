@@ -2,7 +2,6 @@
 import { execFileSync } from "node:child_process";
 const LIMIT = "One process snapshot cannot prove useful work or a hang; descendants and network requests are not inspected.";
 const normalized = (value) => value.trim().replace(/\s+/g, " ");
-/** Fixed, bounded probe of one registered task PID. Never reads argv, environment or paths. */
 function sampleProcess(pid) {
     if (process.platform !== "darwin" && process.platform !== "linux")
         throw new Error("unsupported platform");

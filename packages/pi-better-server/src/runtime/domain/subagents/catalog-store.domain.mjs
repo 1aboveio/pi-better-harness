@@ -1,16 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/catalog-store.ts. Do not edit directly.
-/**
- * Filesystem catalog: project, personal, and bundled sources.
- *
- * Discovery is deterministic. Direct callers read disk on every call; the server
- * can supply bounded source reuse after admission. Callers launching a batch retain the snapshot
- * and reuse that object for every job.
- *
- * Project files are read only when `projectTrusted` is true. Pass Pi's
- * `ctx.isProjectTrusted()` and `CONFIG_DIR_NAME` from the host; this module
- * does not import Pi. Writes default to the personal root. Project scope is
- * explicit and refused when the project is untrusted. Bundled files are immutable.
- */
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeSync, } from "node:fs";
 import { homedir } from "node:os";
@@ -37,7 +25,6 @@ class FrozenMap extends Map {
         throw new TypeError("Catalog snapshot is immutable.");
     }
 }
-/** Rebuild the same immutable domain value after a JSON socket round trip. */
 export function catalogSnapshotFromWire(wire) {
     return deepFreeze({ ...wire, roles: FrozenMap.fill(wire.roles), agents: FrozenMap.fill(wire.agents) });
 }
@@ -59,7 +46,6 @@ export function userCatalogPaths(userRoot) {
 export function contentDigest(raw) {
     return createHash("sha256").update(raw).digest("hex");
 }
-/** Import matching needs every source in the destination scope, including shadowed IDs. */
 export function listScopedAgents(input, scope) {
     const diagnostics = [];
     if (scope === "project" && !input.projectTrusted)
@@ -74,7 +60,6 @@ export function listScopedAgents(input, scope) {
         ? [{ path: item.path, definition: item.parse.definition }] : []);
     return { agents, diagnostics };
 }
-/** Discover authorized sources. Identical bytes produce the same content digest. */
 export function loadCatalog(input) {
     const loadedAt = new Date().toISOString();
     const diagnostics = [];
@@ -190,15 +175,12 @@ export function refreshCatalog(input) {
 export function createDefinition(input) {
     return saveDefinition({ ...input, replace: input.replace ?? false });
 }
-/** Archive one displayed user override, preserving its model and effort preferences. */
 export function resetUserDefinition(input) {
     return resetDefinition(input, false);
 }
-/** Restore bundled defaults, archiving a user definition and clearing only this id's user preferences. */
 export function resetToBundled(input) {
     return resetDefinition(input, true);
 }
-/** Restore bundled model and effort while keeping every Markdown definition intact. */
 export function resetRuntimeToBundled(input) {
     return resetDefinition(input, true, true);
 }
@@ -255,7 +237,6 @@ function resetDefinition(input, clearPreferences, runtimeOnly = false) {
             ...(legacy?.model !== undefined ? { model: legacy.model } : bundledPreferences?.model !== undefined ? { model: null } : {}),
             ...(legacy?.effort !== undefined ? { effort: legacy.effort } : bundledPreferences?.effort !== undefined ? { effort: null } : {}),
         };
-        // Clearing JSON alone would reveal legacy runtime choices in user Markdown.
         const runtimePreferences = entry.scope === "user" ? { bundled: true } : {};
         const assertBundledUnchanged = () => {
             if (lstatSync(bundledRoot).isSymbolicLink())
@@ -272,7 +253,6 @@ function resetDefinition(input, clearPreferences, runtimeOnly = false) {
             previous = current;
             return runtimeOnly ? runtimePreferences : clearPreferences ? {} : current.bundled ? current : { ...legacyPreferences, ...current };
         });
-        // Discovery skips hidden files. Keep the original bytes for manual recovery.
         const backupPath = entry.scope === "user" && !runtimeOnly
             ? join(directory, `.${basename(entry.path)}.${randomBytes(12).toString("hex")}.backup`)
             : undefined;
@@ -296,7 +276,6 @@ function resetDefinition(input, clearPreferences, runtimeOnly = false) {
                 renameSync(entry.path, backupPath);
         }
         catch (error) {
-            // Compare and roll back under the same lock; preserve any later edit.
             try {
                 writeCatalogPreferences(root, input.id, current => JSON.stringify(current) === JSON.stringify(saved.settings[input.id] ?? {}) ? previous : current);
             }
@@ -405,8 +384,6 @@ function collectDirectory(directory, scope, directoryKind, into, diagnostics, so
         names = readdirSync(directory);
     }
     catch (error) {
-        // lstat can succeed and readdir still fail: mode 000, or the directory
-        // disappearing between the two calls. Keep the failure on this path.
         diagnostics.push(diagnostic(DiagnosticCodes.ioError, `Could not read ${directory}: ${error.message}`, {
             scope,
             path: directory,

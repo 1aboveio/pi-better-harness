@@ -3,7 +3,6 @@ import { existsSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { Type } from 'typebox';
-/** Domain observation uses the installed stateful watcher, never a generated polling predicate. */
 export function resolveDeliveryWatcher(agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent')) {
     const candidates = [
         join(agentDir, 'skills', 'mergify', 'scripts', 'watch-pr-delivery.mjs'),

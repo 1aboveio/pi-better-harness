@@ -1,15 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-sandbox/state.ts. Do not edit directly.
-/**
- * Session-local foreground sandbox state.
- *
- * One controller per Pi session owns three things: the canonical project root
- * captured at session start, the persisted default plus session override, and
- * the *effective* status derived from live runtime evidence (which backend this
- * platform actually resolves, not what the package intended).
- *
- * The extension persists permission snapshots in Pi custom entries and restores
- * the active branch after `beginSession` resets this in-memory controller.
- */
 import { getAgentDir, getPackageDir } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -20,7 +9,6 @@ import { createTaskScratch, ensureHarnessRuntimeDirectories, harnessRuntimeDirec
 import { parseSandboxPermissions } from "./permissions.domain.mjs";
 import { canonicalizePath, describeSandboxSupport, } from "./shared-sandbox-core.domain.mjs";
 import { describeUnsafeProjectRoot, PACKAGED_DENY_WRITE_TEMPLATES, resolveDenyWriteTemplates, } from "./policy.domain.mjs";
-/** Thrown when a protected operation must be blocked instead of run unconfined. */
 export class ForegroundSandboxBlockedError extends Error {
     status;
     constructor(status) {
@@ -29,12 +17,6 @@ export class ForegroundSandboxBlockedError extends Error {
         this.status = status;
     }
 }
-/**
- * What an operator can do about a missing backend on a foreground surface.
- *
- * `sandbox:false` is the subagent tool's opt-out and means nothing here; the
- * only lever on a session is the slash command.
- */
 export const FOREGROUND_SANDBOX_REMEDY = "Run unconfined on purpose with /harness-settings sandbox off, or work in a session that has a backend.";
 const NO_SESSION_REASON = "No session has started yet, so no canonical project root has been captured.";
 export class ForegroundSandboxController {
@@ -53,10 +35,6 @@ export class ForegroundSandboxController {
     constructor(seams = {}) {
         this.#seams = seams;
     }
-    /**
-     * Capture the canonical launch directory and apply the persisted default.
-     * The extension then restores any permissions on the active session branch.
-     */
     beginSession(cwd, defaultEnabled = false) {
         const projectRoot = canonicalizePath(cwd, this.#seams);
         this.#projectRoot = projectRoot;
@@ -70,28 +48,23 @@ export class ForegroundSandboxController {
         this.#policyProblem = undefined;
         return this.status();
     }
-    /** Re-enable protection for operations launched from now on. */
     enable() {
         this.#sessionOverride = true;
         return this.status();
     }
-    /** Turn protection off for this session; persistence belongs to the extension. */
     disable() {
         this.#sessionOverride = false;
         this.#policyProblem = undefined;
         return this.status();
     }
-    /** Apply a newly persisted default immediately and clear the session override. */
     applyDefault(defaultEnabled) {
         this.#defaultEnabled = defaultEnabled;
         this.#sessionOverride = undefined;
         return this.status();
     }
-    /** Whether a human has left protection switched on. */
     isUserEnabled() {
         return this.#sessionOverride ?? this.#defaultEnabled;
     }
-    /** Apply human-selected profiles. Disabled profiles keep their detail values. */
     setPermissionSettings(settings) {
         this.#permissions = parseSandboxPermissions(settings);
         this.#policyProblem = undefined;
@@ -110,15 +83,9 @@ export class ForegroundSandboxController {
             main: { ...this.#permissions.main, enabled: this.isUserEnabled() },
         });
     }
-    /** The deny-write templates currently in force (packaged defaults for now). */
     denyWriteTemplates() {
         return this.#denyTemplates;
     }
-    /**
-     * Replace the deny-write template set and recompile it against the current
-     * project root. Persistence and validation of user overrides belong to the
-     * deny-rule unit; this is the single place a new set takes effect.
-     */
     setDenyWriteTemplates(templates) {
         this.#denyTemplates = Object.freeze([...templates]);
         if (this.#projectRoot !== undefined && this.#unsafeRootReason === undefined) {
@@ -126,15 +93,12 @@ export class ForegroundSandboxController {
         }
         return this.status();
     }
-    /** Host-discovered runtime code, never task-supplied permission grants. */
     protectRuntimePaths(paths) {
         this.#runtimePaths = Object.freeze(paths.map((path) => canonicalizePath(path, this.#seams)));
     }
-    /** The current effective status, recomputed from live runtime evidence. */
     status() {
         return this.#status("main");
     }
-    /** Background launches use their own switch and the same safety checks as Main. */
     backgroundStatus() {
         return this.#status("background");
     }
@@ -239,12 +203,6 @@ export class ForegroundSandboxController {
                 : `Writes are confined to ${this.#projectRoot} by ${support.backend} (${support.executable}).`,
         });
     }
-    /**
-     * Decide how to launch one protected operation.
-     *
-     * Returns an unconfined plan while the sandbox is inactive or explicitly
-     * disabled. Once enabled, missing or unusable backends fail closed.
-     */
     requireLaunchPlan() {
         const status = this.status();
         if (status.state === "inactive" || status.state === "disabled")
@@ -252,13 +210,6 @@ export class ForegroundSandboxController {
         if (status.state !== "enabled" || status.writableRoot === undefined) {
             throw new ForegroundSandboxBlockedError(status);
         }
-        // The generated profiles live in a temp directory, and both backends
-        // leave temp writable by design (pi's own tooling needs it). A confined
-        // command that could rewrite the profile the next one is launched under
-        // would be choosing its own confinement, so the directory holding them
-        // is denied to everything the sandbox launches. It stays out of the
-        // published status: this is the mechanism protecting itself, not a rule
-        // the operator wrote or can remove.
         const profileDir = this.#profileDirectory();
         ensureHarnessRuntimeDirectories();
         this.#taskScratch ??= createTaskScratch();
@@ -272,7 +223,6 @@ export class ForegroundSandboxController {
         };
         return { confined: true, policy, profilePath: this.#profilePathFor(policy) };
     }
-    /** Drop the generated profiles this session created. */
     dispose() {
         if (this.#taskScratch) {
             rmSync(this.#taskScratch.path, { recursive: true, force: true });
@@ -285,13 +235,6 @@ export class ForegroundSandboxController {
         }
         this.#profileDir = undefined;
     }
-    /**
-     * Name the generated profile after the policy it encodes.
-     *
-     * Two commands launching concurrently under the same policy write identical
-     * bytes to the same path, and a policy change lands on a different path
-     * instead of rewriting the profile a starting command is about to read.
-     */
     #profilePathFor(policy) {
         const digest = createHash("sha256")
             .update(JSON.stringify(policy))

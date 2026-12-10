@@ -8,7 +8,6 @@ export default function taskToolOwner(pi) {
         claim(pi.registerTool.bind(pi));
     });
 }
-/** Hand registration to the final guard without changing the SDK's source attribution. */
 export function claimTaskToolOwner(pi) {
     let register;
     pi.events.emit(CLAIM_CHANNEL, (owner) => { register = owner; });

@@ -3,10 +3,8 @@ import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-// Optional peers share only this synchronous wire contract, not a runtime import.
 const REQUEST_CHANNEL = "pi-better-background-tasks:adapter-request";
 const VERSION = 1;
-/** Resolve trusted entries from this installation, never from event-bus claims. */
 function trustedBackgroundEntries() {
     const own = fileURLToPath(import.meta.url);
     const base = dirname(own);
@@ -20,18 +18,17 @@ function trustedBackgroundEntries() {
         try {
             candidates.push(require.resolve(specifier));
         }
-        catch { /* Optional package is absent. */ }
+        catch { }
     }
     const entries = new Set();
     for (const path of candidates) {
         try {
             entries.add(realpathSync(path));
         }
-        catch { /* Absent entries cannot own tools. */ }
+        catch { }
     }
     return entries;
 }
-/** A familiar name is only a candidate, not evidence that its implementation is safe. */
 export function isBackgroundLaunch(name, input) {
     const action = input?.action;
     return name === "bg_task_spawn" || name === "bg_task_spawn_batch" || name === "bg_task_watch" ||
@@ -58,9 +55,6 @@ export function createBackgroundAdmission(pi, requiresExecutionControls = () => 
                 (sourcePath !== undefined && sourcePath !== source))
                 return;
             let admission;
-            // No cache: late loads and reloads must prove the current registration.
-            // The bus proves compatibility only. Source and schema identity tie the
-            // reply to the owning registration, just like the shared task guard.
             pi.events.emit(REQUEST_CHANNEL, {
                 version: VERSION, name, input, executionControls,
                 reply(value) {

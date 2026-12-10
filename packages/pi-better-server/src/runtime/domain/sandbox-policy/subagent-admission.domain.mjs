@@ -18,18 +18,17 @@ function trustedEntries() {
         try {
             candidates.push(require.resolve(specifier));
         }
-        catch { /* Optional peer is absent. */ }
+        catch { }
     }
     const entries = new Set();
     for (const path of candidates) {
         try {
             entries.add(realpathSync(path));
         }
-        catch { /* Missing entries cannot own a tool. */ }
+        catch { }
     }
     return entries;
 }
-/** Restrictive launch policies require the current host-owned source and schema. */
 export function createSubagentExecutionAdmission(pi) {
     const trusted = trustedEntries();
     return (name) => {
@@ -57,7 +56,6 @@ export function createSubagentExecutionAdmission(pi) {
         }
     };
 }
-/** Explicit opt-in uses the retained profile even when its default switch is Off. */
 export function requestsSubagentSandbox(name, input) {
     const value = input;
     if (name === "subagent_spawn")

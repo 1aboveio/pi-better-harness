@@ -19,10 +19,6 @@ function stateLabel(entry) {
 function modelLabel(entry) {
     return entry.actualModel ?? entry.requestedModel ?? entry.fields?.model.value ?? "not resolved";
 }
-/**
- * The definition's visible skill mode. `inherit` is not discovery: an absent
- * value or an explicit null still falls through the global default first.
- */
 export function skillsValueLabel(skills) {
     if (!skills)
         return "(unknown)";
@@ -33,7 +29,6 @@ export function skillsValueLabel(skills) {
         return "no skill catalog";
     return `${skills.value.length} selected · ${skills.value.join(", ")}`;
 }
-/** Where the effective value comes from: agent override, base role, global config, or discovery. */
 export function skillsOriginLabel(skills, kind) {
     if (!skills)
         return "unknown";
@@ -53,7 +48,6 @@ function skillsSettingLines(entry, width, marker = "  ", theme) {
         return [];
     return settingLines("Skills", skillsValueLabel(entry.skills), skillsOriginLabel(entry.skills, entry.identity.kind), width, marker, theme);
 }
-/** The picker starts on the definition's own choice, not the inherited effective value. */
 function skillChoiceIndex(entry) {
     const skills = entry.skills;
     if (!skills || skills.value === null)
@@ -224,7 +218,6 @@ export function createCatalogComponent(catalog, theme, requestRender, close, ini
             report(cause instanceof Error ? cause.message : String(cause), true);
         }
     }
-    /** Selectable setting rows in display order; Reset is a row, not a save action. */
     function settingKeys(entry) {
         if (webManaged(entry))
             return [];
@@ -246,9 +239,6 @@ export function createCatalogComponent(catalog, theme, requestRender, close, ini
         picker = undefined;
         search.focused = false;
         message = "";
-        // Only the definition's own list is prefilled. An inherited list is shown
-        // in the picker; ticking creates an override instead of silently copying
-        // the role's value into this definition.
         const own = current.identity.kind === "agent"
             ? current.skills?.source === "agent-override" ? current.skills.value ?? [] : []
             : current.skills?.value ?? [];
@@ -347,8 +337,6 @@ export function createCatalogComponent(catalog, theme, requestRender, close, ini
             return;
         }
         const setting = key === "model" ? "model" : "effort";
-        // Pi treats an empty scope as unrestricted. Scoped choices never include
-        // an out-of-scope saved value; the detail view still displays it.
         const choices = setting === "model"
             ? catalogModelChoices({ scoped: editor.scopedModels?.(), available: editor.models(), current: current.fields?.model.value })
             : undefined;
@@ -377,9 +365,6 @@ export function createCatalogComponent(catalog, theme, requestRender, close, ini
             picker.onSelect = onSelect;
         };
         filterPicker("");
-        // A saved value the scope does not offer is not in the list. Highlight
-        // the first offered model instead of "Inherit" so Enter does not clear
-        // the saved preference by accident.
         const currentIndex = items.findIndex((item) => item.value === current.fields?.[setting].value);
         picker.setSelectedIndex(Math.max(0, currentIndex >= 0 ? currentIndex : choices && choices.scope === "scoped" ? 1 : 0));
     }

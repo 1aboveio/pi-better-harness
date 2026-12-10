@@ -1,9 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/agents-catalog-tool.ts. Do not edit directly.
-/**
- * Read-only `agents_catalog` tool. List and inspect are the only actions.
- * Creation, import, and reload stay on `/harness-settings agents`, where confirmation can be
- * collected. This module does not write files.
- */
 import { presentCatalog, presentCatalogEntry } from "./agent-inspection.domain.mjs";
 import { canonicalCatalogId } from "./catalog-schema.domain.mjs";
 import { defaultUserRoot, loadCatalog } from "./catalog-store.domain.mjs";

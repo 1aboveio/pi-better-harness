@@ -1,12 +1,10 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/result-supervision.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/result-supervision.ts. Do not edit directly.
 import { isDeepStrictEqual } from "node:util";
 import { getRow, run } from "./sqlite.domain.mjs";
 import { getOperation, recordSupervision, recordTerminalOutcome } from "./operations.domain.mjs";
 import { mapOperation } from "./rows.domain.mjs";
 import { requireCounter, requireId, requirePath } from "./validate.domain.mjs";
 const PREFIX = "result-supervision-v1:";
-/** A bounded observation page. A gap requires restoring active authority, not history. */
 export function resultSupervisionChanges(ctx, after) {
     const generation = String(ctx.db.prepare("SELECT generation FROM assignment_change_source WHERE singleton=1").get().generation);
     const bounds = ctx.db.prepare("SELECT min(seq) AS first, max(seq) AS last FROM assignment_changes").get();
@@ -19,8 +17,6 @@ export function resultSupervisionChanges(ctx, after) {
         operationIds: [...new Set(rows.filter(row => row.entity === "background:operation").map(row => String(row.entity_id)))] };
 }
 export function activeResultSupervisionPage(ctx, limit, after = 0) {
-    // Page the running index before looking up grants. Rows without grants still
-    // advance the cursor, so pending admissions cannot starve later recovery.
     const pageSize = Math.min(128, requireCounter("limit", limit));
     const rows = ctx.db.prepare(`WITH page AS MATERIALIZED (
         SELECT rowid, operation_id, task_id FROM operations INDEXED BY operations_phase
@@ -45,16 +41,13 @@ export function resultSupervision(ctx, operationId) {
     const row = getRow(ctx, "SELECT value FROM coordinator_state WHERE key = ?", PREFIX + requireId("operationId", operationId));
     return row ? JSON.parse(String(row.value)) : null;
 }
-/** Changes that can make a server cleanup candidate eligible behind an idle scan cursor. */
 export function serverAssignmentCleanupRevision(ctx) {
     return Number(ctx.db.prepare("SELECT value FROM coordinator_state WHERE key='server-assignment-cleanup-revision'").get()?.value ?? 0);
 }
-/** Pending cleanup under the root daemon's result authority, including past epochs. */
 export function serverAssignmentCleanup(ctx, limit, after) {
     const host = after ? requireId("hostId", after.hostId) : "server:";
     if (!host.startsWith("server:"))
         throw new Error("Expected a server cleanup cursor");
-    // 'server;' is the exclusive upper bound of the 'server:' prefix in SQLite binary order.
     const rows = ctx.db.prepare(`SELECT op.*, CASE WHEN json_valid(s.value) THEN s.value END AS grant_json
         FROM assignment_cleanup_pending p
         CROSS JOIN operations op ON op.operation_id = p.operation_id
@@ -63,7 +56,6 @@ export function serverAssignmentCleanup(ctx, limit, after) {
         ORDER BY p.supervision_host_id, p.operation_id LIMIT ?`).all(PREFIX, host, after ? requireId("operationId", after.operationId) : "", Math.min(256, requireCounter("limit", limit)));
     return rows.map(row => ({ operation: mapOperation(row), grant: JSON.parse(String(row.grant_json)) }));
 }
-/** The admitting host has stopped its local route before this exact-owner CAS. */
 export function handoffResultSupervision(ctx, input) {
     const operationId = requireId("operationId", input.operationId);
     const hostId = requireId("hostId", input.hostId);
@@ -89,7 +81,6 @@ export function handoffResultSupervision(ctx, input) {
         return grant;
     });
 }
-/** A wait's dependency set transfers together, or none of it does. */
 export function handoffResultSupervisions(ctx, inputs) {
     return ctx.transaction(() => inputs.map(input => handoffResultSupervision(ctx, input)));
 }
@@ -103,8 +94,6 @@ export function handoffResultScope(ctx, input) {
             throw new Error("supervision-conflict: discovery owner changed during handoff");
         }
         const grants = handoffResultSupervisions(ctx, input.grants);
-        // Registration precedes sidecar creation. Check durable records inside
-        // this transaction, including old records whose scope is unknown.
         const stranded = getRow(ctx, `SELECT operation_id FROM operations o
             WHERE phase = 'running' AND observer_kind = 'local-supervisor'
             AND COALESCE(json_extract(supervision_json, '$.resultAdapter'), 0) != 1
@@ -119,7 +108,6 @@ export function handoffResultScope(ctx, input) {
         return grants;
     });
 }
-/** Called by the singleton server after proving the preceding server has exited. */
 export function recoverResultSupervision(ctx, input) {
     ctx.transaction(() => {
         const previous = resultSupervision(ctx, input.operationId);

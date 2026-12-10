@@ -1,20 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/child-operations.ts. Do not edit directly.
-/**
- * Child-side operation bridge.
- *
- * The child receives an endpoint and a per-run token from the parent through
- * its environment. It exposes only the tools named by the parent's handshake
- * descriptor and forwards each call to the trusted parent host. It loads no
- * background runner, task registry or shell-spawn path of its own, so a worker
- * cannot widen execution by importing this module.
- *
- * Parking is deliberately fail-closed. A `wait_for_operations` result that asks
- * the worker to park is not enough to exit: after the tool result is part of the
- * saved native conversation, `completePendingPark` verifies that durable
- * checkpoint, records it with the host, and only then calls the public SDK's
- * `ctx.shutdown()`. If any step cannot be proven, the child reports a park
- * failure and keeps running; it never simulates a successful park.
- */
 import { randomBytes } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { connectRuntimeSocket } from "./shared-windows-native.mjs";
@@ -24,9 +8,7 @@ import { captureParkCheckpoint } from "./park-checkpoint.domain.mjs";
 import { supportsPromptSections } from "./shared-execution-policy.domain.mjs";
 import { ACKNOWLEDGE_OPERATION_TOOL, OPERATION_BRIDGE_ENV_KEYS, OPERATION_BRIDGE_TOOL_NAMES, OPERATION_BRIDGE_VERSION, OPERATIONS_ATTEMPT_ID_ENV, OPERATIONS_CHILD_ID_ENV, OPERATIONS_CONVERSATION_ID_ENV, OPERATIONS_DEADLINE_AT_ENV, OPERATIONS_ENABLED_ENV, OPERATIONS_ENDPOINT_ENV, OPERATIONS_RUN_ID_ENV, OPERATIONS_TOKEN_ENV, OPERATIONS_WRITER_LEASE_ID_ENV, WAIT_OPERATIONS_TOOL, assertWaitToolDependencies, OperationBridgeError, OperationToolError, cloneJson, deepFreeze, descriptorFingerprint, findBridgeEnvironmentKey, isLaunchTool, normalizeWaitForOperationsResult, requiresParkCheckpoint, parseBridgeEndpoint, validateJsonSchemaSupport, validateJsonSchema, redactSecret, } from "./operation-bridge-types.domain.mjs";
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/;
-/** Namespace access keeps an older SDK without a VERSION export from failing at import time. */
 const PI_CODING_AGENT_VERSION = piSdk.VERSION;
-/** First SDK line with the public `terminate` tool-result boundary used for parking. */
 export const MIN_PARKING_SDK_VERSION = "0.82.1";
 export function supportsParkingBoundary(version = PI_CODING_AGENT_VERSION) {
     if (typeof version !== "string")
@@ -45,7 +27,6 @@ export function supportsParkingBoundary(version = PI_CODING_AGENT_VERSION) {
     }
     return true;
 }
-/** Reads the parent-provided child environment without touching any other session source. */
 export function readChildOperationBridgeConfig(env = process.env) {
     if (env[OPERATIONS_ENABLED_ENV] === "direct") {
         return { status: "disabled", reason: "Direct Subagents cannot use the worker operation bridge. Ask the owning foreground session to run ordinary background tasks, or use Managed Subagents and Background Tasks for supervised operations and durable waits." };
@@ -154,9 +135,6 @@ export function createOperationBridgeClient(config, options = {}) {
                 return await sendOnce(method, params, idempotencyKey, requestOptions);
             }
             catch (error) {
-                // Only a transport interruption is retried. A handler timeout can
-                // mean the parent already started the operation, so retrying it
-                // without an authoritative launch claim could duplicate work.
                 const retry = !retried && idempotencyKey && error instanceof OperationBridgeError &&
                     error.code === "closed";
                 if (!retry)
@@ -308,9 +286,6 @@ export function createOperationBridgeClient(config, options = {}) {
             const code = typeof response.error?.code === "string" ? response.error.code : "handler-error";
             const message = typeof response.error?.message === "string" ? response.error.message : "operation bridge request failed";
             rejectAllPending(new OperationBridgeError(code, redactSecret(message), response.error?.retryable === true));
-            // The host answers framing failures without a request id, then may
-            // close the connection. Never reuse that half-closed socket for the
-            // next call; reconnect and handshake first.
             socket?.destroy();
             socket = undefined;
             connectPromise = undefined;
@@ -368,7 +343,6 @@ function positive(value, fallback) {
         throw new Error("operation bridge timeout must be a positive integer");
     return value;
 }
-/** Rejects an endpoint that tries to add tools or change the advertised contract. */
 export function verifyDescriptor(value, config) {
     if (!value || typeof value !== "object")
         throw new OperationBridgeError("invalid-request", "parent handshake is not an object");
@@ -476,12 +450,6 @@ function validateLimits(value) {
         requestTimeoutMs: record.requestTimeoutMs,
     });
 }
-/**
- * Default verifier: the wait result must be the last persisted conversation
- * message, and the session file must contain that exact prefix. This is the same
- * evidence shape the park/finalization code uses, so the parent can verify it
- * again after a restart instead of trusting an in-memory flag.
- */
 export function verifyToolResultCheckpoint(input) {
     try {
         const manager = input.ctx.sessionManager;
@@ -494,9 +462,6 @@ export function verifyToolResultCheckpoint(input) {
         if (input.sessionFileValidator && !input.sessionFileValidator(resolved)) {
             return { certified: false, reason: "the session file is not on the trusted native-session path" };
         }
-        // The persisted file is the authority. Reuse the parent's helper so
-        // tool name, error state, wait generation, call/result pairing and the
-        // saved prefix all come from disk, not from the in-memory view.
         const proof = captureParkCheckpoint({
             sessionId,
             sessionFile: resolved,
@@ -538,11 +503,6 @@ export function verifyToolResultCheckpoint(input) {
         };
     }
 }
-/**
- * Called after `agent_settled`, when Pi has persisted the wait tool result.
- * The order is fixed: certify, tell the host, then request shutdown. A failure
- * before the host acknowledgement keeps the attempt alive and records why.
- */
 export async function completePendingPark(options) {
     const verify = options.verifier ?? verifyToolResultCheckpoint;
     let verification;
@@ -610,14 +570,8 @@ async function reportParkFailure(options, reason) {
         }, { timeoutMs: 5_000 });
     }
     catch {
-        // The child still keeps running. A lost park-failure notice becomes a
-        // held/monitored record on the parent side, never a simulated park.
     }
 }
-/**
- * Parent-owned integration calls this once from a child extension loader. It
- * registers no tools until a compatible parent handshake succeeds.
- */
 export function installChildOperationBridge(pi, options = {}) {
     const state = {
         status: "disabled",
@@ -812,8 +766,6 @@ export function installChildOperationBridge(pi, options = {}) {
             state.status = result.parked ? "parked" : "park-failed";
             if (!result.parked)
                 state.lastError = result.reason;
-            // A failed park is not retried in a loop. The parent receives the
-            // explicit failure and decides whether to hold or re-register.
             state.pendingPark = undefined;
         }
         finally {
@@ -926,9 +878,6 @@ export function installChildOperationBridge(pi, options = {}) {
         return {
             content: [{ type: "text", text: formatToolText(details) }],
             details,
-            // AgentToolResult.terminate stops the loop only when every result in
-            // the batch sets it. installChildOperationBridge therefore refuses a
-            // wait that shares an assistant message with another tool call.
             ...(shouldPark ? { terminate: true } : {}),
         };
     }
@@ -991,6 +940,4 @@ function formatToolText(value) {
 export default function childOperationsExtension(pi) {
     installChildOperationBridge(pi);
 }
-// Keep these exports used and available to the parent integration without
-// widening the child's execution surface.
 export { ACKNOWLEDGE_OPERATION_TOOL, WAIT_OPERATIONS_TOOL };

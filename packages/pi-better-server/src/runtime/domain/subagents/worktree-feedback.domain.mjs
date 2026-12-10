@@ -1,8 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-subagents/worktree-feedback.ts. Do not edit directly.
 import { join } from "node:path";
 import { evaluateDeleteAccess, evaluateWriteAccess } from "./shared-sandbox-core.domain.mjs";
-// Require all three observations: an actual failed Git call, Git naming the index
-// and OS denial, and the captured policy refusing that specific filesystem operation.
 export function deniedGitOperation(event, gitDir, policy) {
     if (!event.isError)
         return;
@@ -14,7 +12,6 @@ export function deniedGitOperation(event, gitDir, policy) {
         operation = event.input.args[0];
     }
     else if (event.toolName === "bash" && typeof event.input.command === "string") {
-        // A compound shell command can print diagnostics from a different program.
         const command = event.input.command.trim();
         if (!/[;&|<>$`\n]/.test(command))
             operation = /^(?:\/usr\/bin\/|\/bin\/)?git\s+([a-z-]+)(?:\s|$)/.exec(command)?.[1];

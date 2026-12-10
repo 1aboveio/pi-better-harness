@@ -1,47 +1,14 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/supervisor/store.ts. Do not edit directly.
-/**
- * Durable record storage for the detached local supervisor.
- *
- * Layout (all under the caller-configured directory):
- *
- * ```
- * tasks/<taskId>/launch.json    written once by the caller, before execution
- * tasks/<taskId>/claim.json     created exclusively by the runner before it runs anything
- * tasks/<taskId>/command.json   identity of the live command or watch check
- * tasks/<taskId>/stop.json      stop request, readable from any process
- * tasks/<taskId>/result.json    runner-attested (or stop-attested) terminal evidence
- * tasks/<taskId>/lost.json      no terminal evidence exists and none can appear
- * tasks/<taskId>/stdout.log     raw stdout bytes
- * tasks/<taskId>/stderr.log     raw stderr bytes
- * tasks/<taskId>/events.log     runner lifecycle lines plus inherited runner stderr
- * ```
- *
- * Two rules hold everywhere here:
- *
- * 1. **Claims are exclusive.** `claim.json` is opened with `O_EXCL`, so two
- *    runners for one token cannot both execute. Duplicate launches reconcile
- *    against the existing record instead of running again.
- * 2. **Terminal evidence is written once.** `result.json`/`lost.json` are
- *    exclusive too; the first terminal record wins and a later write cannot
- *    rewrite it as success.
- *
- * This module is imported by the runner executable, so it must stay runnable
- * under Node's own TypeScript type stripping: only erasable syntax, and every
- * relative import names the real `.ts` file. `../conditions.ts` qualifies
- * because its only import is type-only.
- */
 import { createHash, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { appendFileSync, closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync, } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { validateCondition } from "../conditions.domain.mjs";
 import { SUPERVISOR_FENCE_WAIT_MS, SUPERVISOR_RECORD_VERSION, SUPERVISOR_TASK_ID_PATTERN, SUPERVISOR_TASK_ID_PREFIX, } from "./types.domain.mjs";
-/** The task id is derived from the token, so one token can only ever name one execution. */
 export function supervisorTaskIdForToken(token) {
     const digest = createHash("sha256").update(token, "utf8").digest("hex");
     return `${SUPERVISOR_TASK_ID_PREFIX}${digest.slice(0, 20)}`;
 }
-/** Refuse an id that did not come from {@link supervisorTaskIdForToken}; it is also a path segment. */
 export function assertSupervisorTaskId(taskId) {
     if (!SUPERVISOR_TASK_ID_PATTERN.test(taskId)) {
         throw new Error(`Invalid supervisor task id ${JSON.stringify(taskId)}; expected ${SUPERVISOR_TASK_ID_PREFIX}<20 hex>.`);
@@ -76,7 +43,6 @@ export function ensureSupervisorTaskDir(directory, taskId) {
     mkdirSync(paths.dir, { recursive: true });
     return paths;
 }
-/** Deterministic JSON so a request hash never depends on property order. */
 export function stableStringify(value) {
     if (value === null || typeof value !== "object")
         return JSON.stringify(value) ?? "null";
@@ -91,11 +57,9 @@ export function stableStringify(value) {
 export function launchRequestHash(request) {
     return createHash("sha256").update(stableStringify(request), "utf8").digest("hex");
 }
-// --- low-level durable writes -------------------------------------------------
 function ensureParent(path) {
     mkdirSync(dirname(path), { recursive: true });
 }
-/** Best effort: the rename is what makes the file atomic; the directory fsync only adds durability. */
 function fsyncDirectoryOf(path) {
     try {
         const fd = openSync(dirname(path), "r");
@@ -107,15 +71,11 @@ function fsyncDirectoryOf(path) {
         }
     }
     catch {
-        // Some platforms refuse fsync on a directory fd; atomicity is unaffected.
     }
 }
 function tempPathFor(path) {
-    // `basename`, not `split("/")`: a Windows path has no `/`, so the whole path
-    // would become the temp file name.
     return join(dirname(path), `.${basename(path)}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`);
 }
-/** Write a durable temp file; the caller publishes it. */
 function writeDurableTemp(path, text) {
     ensureParent(path);
     const temp = tempPathFor(path);
@@ -129,7 +89,6 @@ function writeDurableTemp(path, text) {
     }
     return temp;
 }
-/** Write a complete file atomically and durably: temp file, fsync, rename. */
 export function writeTextAtomic(path, text) {
     const temp = writeDurableTemp(path, text);
     try {
@@ -139,29 +98,17 @@ export function writeTextAtomic(path, text) {
         try {
             unlinkSync(temp);
         }
-        catch { /* best effort */ }
+        catch { }
         throw error;
     }
     fsyncDirectoryOf(path);
 }
-/**
- * Publish a file only if it does not exist yet, atomically across processes.
- *
- * `open(path, "wx")` is exclusive but publishes an empty file before its bytes
- * arrive, so a concurrent reader can observe a partial record. A hard link from
- * a fully written temp file is atomic in both directions: the target either
- * holds the complete record or does not exist. False means another writer won.
- *
- * A filesystem without hard links fails closed: there is no fallback that would
- * make an exclusive publication atomic, and a known path to a partial record is
- * worse than a refused write.
- */
 export function writeTextExclusive(path, text) {
     const temp = writeDurableTemp(path, text);
     const cleanupTemp = () => { try {
         unlinkSync(temp);
     }
-    catch { /* best effort */ } };
+    catch { } };
     try {
         linkSync(temp, path);
     }
@@ -177,11 +124,6 @@ export function writeTextExclusive(path, text) {
     fsyncDirectoryOf(path);
     return true;
 }
-/**
- * A transition could not be applied because the state fence was held longer than
- * the bounded wait (`busy`), or because `node:sqlite` is unavailable
- * (`unavailable`). Callers never take a live holder's lock; they report or retry.
- */
 export class SupervisorFenceBusyError extends Error {
     taskId;
     verdict;
@@ -192,13 +134,6 @@ export class SupervisorFenceBusyError extends Error {
         this.verdict = verdict;
     }
 }
-/**
- * `node:sqlite` is built into Node 22.5+, but a static import would make this
- * module unloadable on an older runtime. It is therefore resolved on first use;
- * when it is unavailable the fence fails closed and no transition is applied.
- * Loading it adds no permission: SQLite only opens the database under the
- * supervisor directory this module already owns.
- */
 let sqliteModule;
 function loadSqlite() {
     if (sqliteModule !== undefined)
@@ -212,7 +147,6 @@ function loadSqlite() {
     }
     return sqliteModule ?? undefined;
 }
-/** SQLite reports lock contention as SQLITE_BUSY (errcode 5) / "database is locked". */
 function isSqliteBusy(error) {
     const candidate = error;
     if (candidate?.errcode === 5)
@@ -226,24 +160,6 @@ function fenceFailure(taskId, busyMs, error) {
         return error;
     return new SupervisorFenceBusyError(taskId, "busy", `Another process held the fence for longer than ${busyMs}ms; it is still alive, so nothing was taken over.`);
 }
-/**
- * Serialize a state transition across processes (claim vs lost publication, and
- * supervisor-attested terminal writes).
- *
- * The fence is a SQLite `BEGIN IMMEDIATE` transaction on a per-task database.
- * That primitive already provides exactly the two guarantees this needs:
- *
- * - **Exclusion** is decided by the database's write lock, so two contenders can
- *   never both be inside the critical section — there is no observation window
- *   between "is it held?" and "take it".
- * - **Dead-owner release** is the operating system releasing the file lock when
- *   the holder's process ends; SQLite rolls the open transaction back. No age,
- *   identity or quarantine heuristic participates, because a live holder is
- *   simply waited for (up to `busy_timeout`) and then reported busy.
- *
- * `fn` is synchronous and runs inside the transaction. Any error rolls back and
- * propagates unchanged, so a transition is applied atomically or not at all.
- */
 export function withStateFence(directory, taskId, fn, options = {}) {
     const paths = supervisorPaths(directory, taskId);
     mkdirSync(paths.dir, { recursive: true });
@@ -270,7 +186,7 @@ export function withStateFence(directory, taskId, fn, options = {}) {
             try {
                 db.exec("ROLLBACK");
             }
-            catch { /* the transaction may already be gone */ }
+            catch { }
             throw error;
         }
         try {
@@ -280,7 +196,7 @@ export function withStateFence(directory, taskId, fn, options = {}) {
             try {
                 db.exec("ROLLBACK");
             }
-            catch { /* best effort */ }
+            catch { }
             throw fenceFailure(taskId, busyMs, error);
         }
         return result;
@@ -289,16 +205,9 @@ export function withStateFence(directory, taskId, fn, options = {}) {
         try {
             db?.close();
         }
-        catch { /* the OS releases the lock with the connection */ }
+        catch { }
     }
 }
-/**
- * Claim a launch token only if nothing terminal and nothing lost was published.
- *
- * The fence is what removes the check-then-write race: a lost attestation
- * published first makes this claim fail, and a claim published first makes the
- * reconciler see a live execution instead of recording a loss.
- */
 export function claimLaunch(directory, taskId, claim) {
     return withStateFence(directory, taskId, () => {
         const result = readTerminalRecord(directory, taskId).value;
@@ -351,7 +260,6 @@ export function appendEvent(eventsPath, message) {
         appendFileSync(eventsPath, `${new Date().toISOString()} ${message}\n`);
     }
     catch {
-        // A log we cannot write must never decide the verdict; the terminal record carries it.
     }
 }
 export function appendStreamBytes(path, chunk) {
@@ -362,10 +270,8 @@ export function appendStreamBytes(path, chunk) {
         appendFileSync(path, chunk);
     }
     catch {
-        // Same rule as appendEvent: losing log detail must not fail the task.
     }
 }
-// --- shape validation ---------------------------------------------------------
 function isObject(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -451,11 +357,9 @@ function launchRecordProblem(taskId) {
 export function readLaunchRecord(directory, taskId) {
     return readJsonRecord(supervisorPaths(directory, taskId).launch, launchRecordProblem(taskId));
 }
-/** True when this caller wrote the launch record; false when another launch already owns the token. */
 export function writeLaunchRecord(directory, record) {
     return writeTextExclusive(supervisorPaths(directory, record.taskId).launch, `${JSON.stringify(record, null, 2)}\n`);
 }
-// --- claim --------------------------------------------------------------------
 function claimRecordProblem(taskId) {
     return (value) => {
         if (!isObject(value))
@@ -476,11 +380,9 @@ function claimRecordProblem(taskId) {
 export function readClaimRecord(directory, taskId) {
     return readJsonRecord(supervisorPaths(directory, taskId).claim, claimRecordProblem(taskId));
 }
-/** Durably claim a token before executing. False means another runner already owns it. */
 export function writeClaimRecord(directory, record) {
     return writeTextExclusive(supervisorPaths(directory, record.taskId).claim, `${JSON.stringify(record, null, 2)}\n`);
 }
-// --- live command identity ----------------------------------------------------
 function commandRecordProblem(taskId) {
     return (value) => {
         if (!isObject(value))
@@ -501,11 +403,9 @@ function commandRecordProblem(taskId) {
 export function readCommandRecord(directory, taskId) {
     return readJsonRecord(supervisorPaths(directory, taskId).command, commandRecordProblem(taskId));
 }
-/** Overwritten per attempt, so a stop can verify the live command identity. */
 export function writeCommandRecord(directory, record) {
     writeTextAtomic(supervisorPaths(directory, record.taskId).command, `${JSON.stringify(record, null, 2)}\n`);
 }
-// --- stop requests ------------------------------------------------------------
 function stopRequestProblem(taskId) {
     return (value) => {
         if (!isObject(value))
@@ -522,7 +422,6 @@ function stopRequestProblem(taskId) {
 export function readStopRequest(directory, taskId) {
     return readJsonRecord(supervisorPaths(directory, taskId).stop, stopRequestProblem(taskId)).value;
 }
-/** Keep the earliest request time when a stop is repeated. */
 export function writeStopRequest(directory, request) {
     const existing = readStopRequest(directory, request.taskId);
     const effective = existing && existing.requestedAt <= request.requestedAt
@@ -531,7 +430,6 @@ export function writeStopRequest(directory, request) {
     writeTextAtomic(supervisorPaths(directory, request.taskId).stop, `${JSON.stringify(effective, null, 2)}\n`);
     return effective;
 }
-// --- terminal and lost evidence ----------------------------------------------
 function terminalRecordProblem(taskId) {
     return (value) => {
         if (!isObject(value))
@@ -556,7 +454,6 @@ function terminalRecordProblem(taskId) {
 export function readTerminalRecord(directory, taskId) {
     return readJsonRecord(supervisorPaths(directory, taskId).result, terminalRecordProblem(taskId));
 }
-/** First terminal writer wins; a later write can never turn evidence into a different outcome. */
 export function writeTerminalRecord(directory, record) {
     return writeTextExclusive(supervisorPaths(directory, record.taskId).result, `${JSON.stringify(record, null, 2)}\n`);
 }
@@ -599,7 +496,6 @@ function cleanupRecordProblem(taskId) {
 export function readCleanupRecord(directory, taskId) {
     return readJsonRecord(supervisorPaths(directory, taskId).cleanup, cleanupRecordProblem(taskId)).value;
 }
-/** Latest explicit-stop cleanup wins; this is evidence about an action, not a verdict. */
 export function writeCleanupRecord(directory, record) {
     writeTextAtomic(supervisorPaths(directory, record.taskId).cleanup, `${JSON.stringify(record, null, 2)}\n`);
 }

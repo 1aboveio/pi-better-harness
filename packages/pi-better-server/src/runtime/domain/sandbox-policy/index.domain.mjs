@@ -1,19 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-sandbox/index.ts. Do not edit directly.
 import { withHarnessCommands } from "./shared-harness-commands.domain.mjs";
-/**
- * pi-better-sandbox - an opt-in write sandbox for foreground tool execution.
- *
- * Installing this package loads an extension; it ships no launcher, so users
- * keep starting Pi with plain `pi`. While enabled, the built-in `bash` tool and
- * user-entered `!` / `!!` commands run under macOS Seatbelt or Linux Bubblewrap
- * with one writable root — the canonical directory Pi was launched from — and
- * the packaged write-denied paths carved back out of it. Selected file,
- * credential-file, command, and network permissions apply to protected tools.
- * File-tool syscalls and shell commands run under the same kernel policy.
- *
- * This is a tool-execution sandbox. Pi's own process, `pi.exec` calls, and
- * unrelated third-party extension code are not confined by it.
- */
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SettingsManager, } from "@earendil-works/pi-coding-agent";
@@ -55,8 +41,6 @@ function piBetterSandbox(pi) {
         policy: () => controller.status(), backend: () => controller.status().backend,
         onError: (error) => diagnosticsWarning?.(error),
     });
-    // Pi's shell setting is only readable once a session directory is known, so
-    // it is resolved lazily and re-read on every session start.
     let shellPath;
     const ownEntry = fileURLToPath(import.meta.url);
     const backgroundAdmission = createBackgroundAdmission(pi, () => {
@@ -87,7 +71,6 @@ function piBetterSandbox(pi) {
             (child.shell === false || child.commandTimeoutSeconds != null) && !subagentExecutionAdmission(name)) {
             return block("Sandbox: subagent launch has no compatible application execution adapter. Update pi-better-subagents before using Shell scripts or Command time limit restrictions.", "tool-admission");
         }
-        // Main Off must not let an old consumer ignore the independent Background profile.
         if (backgroundLaunch && controller.backgroundStatus().permissions?.enabled && admission !== "local-launch") {
             return block("Sandbox: background launch has no verified compatible local adapter. Update the background extension; structured SSH is not a confined execution surface.", "tool-admission");
         }
@@ -114,17 +97,11 @@ function piBetterSandbox(pi) {
     const announce = (status) => {
         publishForegroundSandboxPolicy(pi.events, status, controller.backgroundStatus());
     };
-    // A consumer that loaded after the last publication can ask for the current
-    // policy instead of waiting for the next change.
     pi.events.on(FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL, () => {
         publishForegroundSandboxPolicy(pi.events, controller.status(), controller.backgroundStatus());
     });
-    // The one validation and persistence path for write-deny rules, shared by
-    // `/harness-settings sandbox deny ...` and the `/harness-settings sandbox rules` page.
     const denyRules = new DenyRuleManager({ controller, onStateChange: announce });
     const restorePermissions = (ctx) => {
-        // Session policy takes precedence over global defaults. Never skip an
-        // invalid latest entry to recover an older, potentially broader policy.
         let settings = defaultSandboxPermissions();
         let hasSessionPolicy = false;
         try {
@@ -162,10 +139,6 @@ function piBetterSandbox(pi) {
         controller.setPermissionSettings(settings);
         if (!hasSessionPolicy)
             controller.applyDefault(settings.main.enabled);
-        // Then the rules are re-read and re-resolved, because the same global
-        // template set means different absolute paths in a different project.
-        // Loading announces the session's first policy, so consumers never see
-        // the pre-rule state.
         const report = denyRules.load();
         const status = report.status;
         if (report.overrideProblem !== undefined) {
@@ -211,7 +184,6 @@ function piBetterSandbox(pi) {
                 announce(controller.setPermissionSettings(settings));
             },
             save: (settings) => writePermissionSettings(settings),
-            // Report every capability loosened by saving these defaults.
             loosening: (settings) => {
                 let previous;
                 try {
@@ -273,8 +245,6 @@ function resolveShellPath(cwd) {
         return SettingsManager.create(cwd).getShellPath();
     }
     catch {
-        // A malformed or unreadable settings file must not decide whether the
-        // sandbox runs; fall back to Pi's own shell resolution.
         return undefined;
     }
 }

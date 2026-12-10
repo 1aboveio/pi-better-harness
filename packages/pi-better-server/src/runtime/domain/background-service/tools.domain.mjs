@@ -27,11 +27,6 @@ const ConditionSchema = Type.Union([
     Type.Object({ type: Type.Literal("json_path_equals"), path: JsonPathSchema, value: Type.Any() }),
     Type.Object({ type: Type.Literal("json_path_exists"), path: JsonPathSchema }),
 ]);
-/**
- * String-to-string map declared with additionalProperties. Equivalent to
- * Type.Record(Type.String(), Type.String()) for accepted values; kept as the
- * plainer JSON Schema form.
- */
 function StringMap(description) {
     return Type.Unsafe({ type: "object", additionalProperties: { type: "string" }, description });
 }
@@ -52,11 +47,6 @@ const RemoteSchema = Type.Object({
 }, {
     description: "Remote execution controls used with ssh. Omit session for SSH spawn to get the durable tmux default; SSH watch runs direct one-shot polls regardless of session and does not install tmux.",
 });
-// Structured intent (#325). Validated in code before launch (no uniqueItems/pattern: some providers reject them).
-// Each field also admits null, which means "not declared": models send optional fields as explicit
-// null, and readTaskIntent treats null exactly like an omitted field on every Pi version. Plain
-// JSON Schema `anyOf` (Type.Unsafe), not Type.Union: Pi 0.82 converts a null to "" or [] through a
-// TypeBox union, and a Null-first union reports a malformed array as "must be null".
 const IntentFields = {
     operation_id: Type.Optional(Type.Unsafe({ anyOf: [{ type: "null" }, { type: "string" }], description: "Optional stable id (letters, digits, . _ : / -; up to 64) for one logical operation. Reuse it when you retry with a changed command, scope, or timeout: when a later task with the same operation_id succeeds, earlier failures of that operation in this session are recovered." })),
     expected_exit_codes: Type.Optional(Type.Unsafe({ anyOf: [{ type: "array", items: { type: "integer", minimum: 0, maximum: 255 }, minItems: 1, maxItems: 16 }, { type: "null" }], description: "Optional distinct non-zero exit codes that are intentional for this command (e.g. [1] for a no-match probe). 0 is allowed and ignored: exit 0 is already success. Declared before launch; recorded as expected failures, not incidents needing action. Signals and timeouts are never expected." })),
@@ -75,21 +65,10 @@ const CommandFields = {
     remote: Type.Optional(RemoteSchema),
     ...IntentFields,
 };
-/**
- * Opt-in step gate (#619). Chained shell commands report only the last command's
- * status, so a failing test run followed by summary commands reads as success at
- * the status surface. The gate runs the command under bash errexit so its first
- * unhandled failing step decides the task's exit code.
- */
 const StepGateField = Type.Optional(Type.Boolean({
     description: "Spawn only: opt in to a step gate for a shell command. The command runs under bash errexit, so its first unhandled failing step ends the task with that step's exit code and a later command cannot mask it; status reports that exit with `(step gate)` and names the failing step. Handled failures (`|| true`, `if`/`while`/`until` conditions, `!`) are not gate failures. Not supported with shell:false or ssh. Default false (ordinary shell semantics).",
 }));
 const SpawnParams = Type.Object({ ...CommandFields, require_successful_steps: StepGateField });
-/**
- * Batch launch. A job is exactly a spawn, so the job schema is the spawn schema;
- * `shared` is that schema minus per-job identity, and a shared `name`/`command`/
- * `argv` is refused here rather than silently applied to every job that omits it.
- */
 const BatchJobParams = Type.Object({
     ...CommandFields,
     require_successful_steps: StepGateField,
@@ -108,10 +87,6 @@ const BatchParams = Type.Object({
     }),
 });
 const BlindChecksField = Type.Optional(Type.Integer({ minimum: 0, description: "Flag the watch as possibly blind after this many checks in a row exit 0, write stderr, and match neither success_when nor failure_when: one incident that needs action, with the latest stderr line. The watch keeps running; a check with no stderr or a matched condition recovers it. Default 3; 0 turns it off." }));
-/**
- * How to write a watch check (#359): a check that swallows its own errors reports "pending"
- * forever. Shared by bg_task_watch and the bg_task wrapper.
- */
 const WATCH_CHECK_GUIDANCE = "Waits up to 15s for the first check and returns its exit code with stdout and stderr tails; if it is still running, says so. "
     + "Write the check so a broken check is visible: do not end it with `exit 0` or `|| true`, because a check that exits non-zero is recorded and escalates. "
     + "Map an unknown or unparseable state to failure (exit non-zero), not to pending. Prefer structured output, e.g. `--format=json | jq -er '.status'`, over fragile format strings. "
@@ -240,7 +215,6 @@ export function registerTools(pi, runtime, refreshNavigator = refreshBackgroundT
     const getActiveSession = () => activeSession;
     const schemas = new Map();
     const register = (definition) => {
-        // A reload must not share schema identity with the previous registration.
         const parameters = { ...definition.parameters };
         schemas.set(definition.name, parameters);
         pi.registerTool({ ...definition, parameters });
@@ -556,7 +530,6 @@ function launchReceipt(launch) {
     return launch ? { id: launch.id, operationId: launch.operationId, kind: launch.kind,
         owner: launch.owner, started: launch.started, claimed: launch.claimed } : undefined;
 }
-/** Requested byte budget: canonical `max_bytes`, else the deprecated `maxBytes` alias (#321). */
 function requestedMaxBytes(params) {
     const value = readOutputControls(params).maxBytes;
     return typeof value === "number" ? value : undefined;
@@ -578,14 +551,12 @@ function taskStatus(pi, id, params, options) {
     if (params.diagnostics === true && !options.history && (!kind || kind === "s" || kind === "t") &&
         inspection.meta && classifyOwnership(inspection.meta, options) === "allow") {
         enriched.processDiagnostics = inspectTaskProcess(inspection.meta, backgroundProcessDiagnosticsAccess(pi));
-        // Fresh samples bypass status suppression, not raw or incident pagination.
         if (kind === "s")
             enriched.cursor = undefined;
     }
     return formatStatus(inspection, enriched);
 }
 function logOptions(params, origin) {
-    // Canonical `lines`, else the deprecated `tail_lines` alias (#321).
     const lines = readOutputControls(params).lines;
     return {
         tailLines: typeof lines === "number" ? lines : undefined,
@@ -606,7 +577,6 @@ function listOptions(params, origin) {
         ...scopeOptions(origin),
     };
 }
-/** Combine one indexed Managed page with the owning foreground's in-memory Direct rows. */
 export async function mixedBackgroundList(pi, params, ctx, direct, signal) {
     const options = listOptions(params, getCallbackOrigin(ctx));
     const records = selectDirectListRecords(direct.records(), options);
@@ -694,7 +664,6 @@ async function runAction(pi, params, ctx, callbackOrigin, getActiveSession, sign
             return `Unknown action: ${String(params.action)}`;
     }
 }
-/** Ordinary lists reuse retained activity; explicit filtered/paged lists open history. */
 async function durableAwareList(pi, params, origin, ctx) {
     const options = listOptions(params, origin);
     if (directRegistry.getStore())
@@ -733,7 +702,6 @@ async function durableAwareList(pi, params, origin, ctx) {
         legacy,
     ].join("\n");
 }
-/** Dismiss matching terminal durable operations without touching the legacy registry. */
 function dismissDurableForClear(pi, params, origin) {
     const host = getObservedWaitHost(pi);
     if (!host?.available || !origin)
@@ -764,14 +732,6 @@ function dismissDurableForClear(pi, params, origin) {
 function readableError(error) {
     return error instanceof Error ? error.message : String(error);
 }
-/**
- * Route a local launch through the durable supervisor when the observed-waits
- * host is installed. `undefined` means "use the legacy task route": remote/SSH
- * work, an extension without the durable host, or a session not yet activated.
- * A failed activation is never permission to start a second legacy command.
- * Admission and sandboxing happen inside the host, through the
- * same `resolve*SandboxPlan` helpers the legacy route uses.
- */
 async function durableLaunchText(pi, kind, params, ctx, onLaunch) {
     if (directRegistry.getStore())
         return undefined;
@@ -826,8 +786,6 @@ async function durableLogText(pi, id, params, ctx) {
         await host.settledStatusForParent(ctx, id);
         const requested = typeof params.lines === "number" ? params.lines
             : typeof params.tail_lines === "number" ? params.tail_lines : 40;
-        // `lines: 0` means the retained raw log on the legacy route; the durable
-        // store keeps the bounded tails, so show a wider tail instead of an empty page.
         const lines = requested === 0 ? 200 : Math.max(1, Math.floor(requested));
         return host.formatLog(host.logForParent(ctx, id, { lines }));
     }
@@ -849,12 +807,6 @@ async function durableStopText(pi, id, ctx, requestId) {
         return readableError(error);
     }
 }
-/**
- * Report a launch, or why the foreground sandbox refused it.
- *
- * A blocked launch is an operator-facing answer, not a tool crash: the task was
- * never started, and nothing about it is retried unconfined.
- */
 function reportLaunch(launch) {
     try {
         return formatLaunch(launch());
@@ -865,10 +817,6 @@ function reportLaunch(launch) {
         throw error;
     }
 }
-/**
- * Start a watch and wait, bounded by `waitMs`, for its first check, so the launch result
- * shows what the check really prints (#359). Local and SSH watches share this path.
- */
 export async function launchWatch(pi, params, cwd, callbackOrigin, getActiveSession, waitMs = FIRST_WATCH_CHECK_WAIT_MS, signal, runtime) {
     const { startWatchTask, awaitFirstWatchCheck } = runtime ?? await import("./runtime.domain.mjs");
     let meta;
@@ -880,14 +828,12 @@ export async function launchWatch(pi, params, cwd, callbackOrigin, getActiveSess
             return error.message;
         throw error;
     }
-    // Esc (the tool's abort signal) ends the wait at once; the watch itself keeps running.
     const outcome = await awaitFirstWatchCheck(meta.id, waitMs, signal);
     const latest = readMeta(meta.id) ?? meta;
     if (outcome && !("pending" in outcome && isTerminalStatus(latest.status)))
         return formatLaunch(latest, outcome);
     return formatLaunch(latest);
 }
-/** Origins whose session identity could not be read (the host threw). */
 const unavailableSessionOrigins = new WeakSet();
 function getCallbackOrigin(ctx) {
     let sessionId;
@@ -981,15 +927,6 @@ function renderLines(lines, mode = "truncate") {
         invalidate() { },
     };
 }
-/**
- * Split one display line into rows of at most `width` terminal columns.
- *
- * Measures columns rather than characters: a CJK grapheme or emoji occupies two,
- * so counting characters emitted rows wider than the width Pi asked for. Pi
- * asserts every rendered line fits the terminal and exits the process when one
- * does not, which turned any log holding double-width text into a crash that
- * replayed on resume, because the tool result stays in session history.
- */
 function wrapLineToVisibleWidth(line, width) {
     const str = String(line ?? "");
     const max = Math.max(1, Number(width) || 80);
@@ -1002,7 +939,6 @@ function truncateToVisibleWidth(value, width) {
     const max = Math.max(0, Math.floor(width || 0));
     return fitToVisibleWidth(String(value ?? ""), max);
 }
-/** Last resort for anything a wrap missed: never return a line wider than `max`. */
 function fitToVisibleWidth(value, max) {
     const str = String(value ?? "");
     const limit = Math.max(0, Math.floor(max || 0));
@@ -1017,8 +953,6 @@ async function formatStop(pi, id, _ctx, getActiveSession, options = {}, runtime)
         return formatStopResult(existing, options);
     if (!existing.meta)
         return formatMissingTask(existing, options);
-    // Same ownership rule as reads (#322): only a task owned by the current
-    // session stops unless the caller passes all:true.
     const ownership = classifyOwnership(existing.meta, options);
     if (ownership !== "allow")
         return formatMutationRefusal(id, ownership, "stop", options);
@@ -1027,12 +961,6 @@ async function formatStop(pi, id, _ctx, getActiveSession, options = {}, runtime)
         return formatStopResult({ id, found: existing.found, readable: false, error: existing.error }, options);
     return formatStopResult({ id: meta.id, meta, found: true, readable: true }, options);
 }
-/**
- * Dismiss terminal tasks with the same ownership rule as reads (#322). Bulk
- * clear never crosses the current session scope (stricter than reads, which
- * accept all:true for a list); clear with an id honours all:true like a read
- * by id. Tasks whose ownership cannot be verified are counted, not dismissed.
- */
 function formatClear(params, options) {
     if (typeof params.id === "string" && params.id)
         return formatClearById(params.id, options);

@@ -12,8 +12,6 @@ function sdkMainIn(dist) {
     }
 }
 export function resolveSharedSdkMain() {
-    // An SDK host may load an extension through DefaultResourceLoader while
-    // Node resolves its retained .mjs dependencies in a separate package tree.
     for (const { scriptName } of util.getCallSites?.(32) ?? []) {
         if (!scriptName.startsWith("file:"))
             continue;
@@ -28,7 +26,6 @@ export function resolveSharedSdkMain() {
         if (main)
             return main;
     }
-    // Bundled Pi supplies its own SDK modules to the extension loader.
     const entry = process.argv[1];
     if (entry && existsSync(entry)) {
         const cli = realpathSync(entry);

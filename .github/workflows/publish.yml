@@ -162,6 +162,11 @@ jobs:
           if [[ -n "${HARNESS_DOCS_TARBALL:-}" ]]; then
             tarball="$HARNESS_DOCS_TARBALL"
             npm pack "$tarball" --dry-run --json --registry=https://registry.npmjs.org/ > /tmp/package-pack.json
+          elif [[ "$PACKAGE" == pi-better-background-tasks ]]; then
+            pack_dir=$(mktemp -d)
+            npm run pack:compact-background -- "$pack_dir"
+            tarball="$pack_dir/$PACKAGE-$VERSION.tgz"
+            npm pack "$tarball" --dry-run --ignore-scripts --json --registry=https://registry.npmjs.org/ > /tmp/package-pack.json
           else
             pack_dir=$(mktemp -d)
             npm pack -w "$WORKSPACE" --json --pack-destination "$pack_dir" --registry=https://registry.npmjs.org/ > /tmp/package-pack.json
@@ -182,6 +187,8 @@ jobs:
               check_pack_file /tmp/package-pack.json src/observed-waits.ts
               check_pack_file /tmp/package-pack.json src/supervisor/generated/runner.mjs
               check_pack_file /tmp/package-pack.json src/supervisor/generated/store.mjs
+              check_pack_file /tmp/package-pack.json src/shared-log-utils.compact.mjs
+              check_pack_file /tmp/package-pack.json src/shared-log-utils.compact.d.mts
               ;;
             pi-better-sandbox)
               check_pack_file /tmp/package-pack.json index.ts
@@ -281,14 +288,6 @@ jobs:
                 extensions/harness-instructions/modules/verification.md \
                 extensions/harness-instructions/modules/collaboration.md \
                 extensions/execution-policy.ts \
-                node_modules/pi-better-sandbox/index.ts \
-                node_modules/pi-better-sandbox/shared-sandbox-core.ts \
-                node_modules/pi-better-sandbox/shared-sandbox-diagnostics.ts \
-                node_modules/pi-better-sandbox/diagnostics-command.ts \
-                node_modules/pi-better-sandbox/shared-task-sandbox.ts \
-                node_modules/pi-better-sandbox/shared-task-files.ts \
-                node_modules/pi-better-sandbox/shared-task-exec.ts \
-                node_modules/pi-better-sandbox/shared-task-application.ts \
                 node_modules/pi-better-subagents/index.ts \
                 node_modules/pi-better-subagents/shared-sandbox-core.ts \
                 node_modules/pi-better-subagents/shared-sandbox-diagnostics.ts \
@@ -315,10 +314,7 @@ jobs:
                 node_modules/pi-better-background-tasks/src/shared-operation-coordinator/index.ts \
                 node_modules/pi-better-background-tasks/src/observed-waits.ts \
                 node_modules/pi-better-background-tasks/src/supervisor/generated/runner.mjs \
-                node_modules/pi-better-background-tasks/src/supervisor/generated/store.mjs \
-                node_modules/pi-better-ssh/src/index.ts \
-                node_modules/pi-better-ssh/src/shared-ssh-core/index.ts \
-                node_modules/pi-better-goal/src/index.ts
+                node_modules/pi-better-background-tasks/src/supervisor/generated/store.mjs
               do
                 check_pack_file /tmp/package-pack.json "$required"
               done

@@ -1,15 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-sandbox/status.ts. Do not edit directly.
-/**
- * How the effective sandbox status is shown to a human.
- *
- * Both surfaces read the same snapshot, so the footer chip and the `/harness-settings sandbox`
- * report can never disagree, and neither can present configured intent as
- * active kernel enforcement: every line below is rendered from evidence the
- * controller collected at call time.
- */
 import { basename } from "node:path";
 const plain = (_tone, text) => text;
-/** The tone the footer uses for a given state. */
 export function footerTone(status) {
     if (status.state === "enabled")
         return "accent";
@@ -19,12 +10,6 @@ export function footerTone(status) {
         return "warning";
     return "error";
 }
-/**
- * The compact footer chip.
- *
- * `sandbox · on · <project>` when protection is active; anything else is
- * visually prominent, because the absence of protection is the surprising case.
- */
 export function formatFooterStatus(status, paint = plain) {
     const tone = footerTone(status);
     if (status.state === "enabled" && status.writableRoot !== undefined) {
@@ -39,7 +24,6 @@ export function formatFooterStatus(status, paint = plain) {
         return paint(tone, "sandbox · UNAVAILABLE");
     return paint(tone, "sandbox · FAILED");
 }
-/** The full `/harness-settings sandbox` report. */
 export function formatSandboxReport(status) {
     const lines = [
         `Foreground sandbox: ${status.state.toUpperCase()}`,

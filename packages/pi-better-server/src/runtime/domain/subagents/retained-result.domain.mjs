@@ -3,8 +3,6 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameS
 import { dirname, join } from "node:path";
 import { copyTree, snapshotTree, verifyTree } from "./workspace-files.domain.mjs";
 import { resultDir } from "./session-store.domain.mjs";
-// Published only while retiring a quiescent attempt. A result record can answer reads,
-// but cannot authorize admission, revive a writer or make a failed attempt resumable.
 export function retainResult(meta, logPath, scratch) {
     const dir = resultDir(meta.id);
     if (!dir)

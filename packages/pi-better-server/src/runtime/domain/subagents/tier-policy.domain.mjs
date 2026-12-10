@@ -1,8 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/tier-policy.ts. Do not edit directly.
-/**
- * Approved model membership only. `openai/gpt-6.1-sol`, `openai/gpt-6-luna`, and
- * `openai/gpt-6-astra` are not fallbacks for each other.
- */
 export const DEFAULT_TIER_POLICY = {
     tiers: {
         efficient: { members: ["openai/gpt-6-luna"], candidates: [] },
@@ -10,7 +6,6 @@ export const DEFAULT_TIER_POLICY = {
         frontier: { members: ["openai/gpt-6-astra"], candidates: [] },
     },
 };
-/** Replace named tiers. Unmentioned built-in tiers stay as in `base`. */
 export function configureTierPolicy(overrides, base = DEFAULT_TIER_POLICY) {
     return {
         tiers: {

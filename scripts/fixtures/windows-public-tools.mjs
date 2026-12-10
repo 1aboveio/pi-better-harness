@@ -23,7 +23,7 @@ const timelineMode = process.argv.find(flag => flag.startsWith("--corporate-time
 const record = corporateTimeline("public-tools-" + timelineMode, Boolean(timelineMode));
 const permissions = await record("fresh-prepare", async () => {
   mkdirSync(agent, { recursive: true }); mkdirSync(workspace, { recursive: true });
-  const { defaultSandboxPermissions } = await import(pathToFileURL(join(harness, "node_modules/pi-better-sandbox/permissions.ts")));
+  const { defaultSandboxPermissions } = await import(pathToFileURL(installed.resolve("pi-better-sandbox/permissions.ts")));
   return defaultSandboxPermissions();
 });
 const sandboxBaselineRun = process.argv.includes("--sandbox-baseline");

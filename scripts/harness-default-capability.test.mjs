@@ -59,8 +59,8 @@ test("the installer and bundle declare the same managed components", () => {
 
   assert.deepEqual(
     [...componentPackages].sort(),
-    [...harnessManifest.bundledDependencies, "pi-better-server"].sort(),
-    "the installer manages the bundled extensions and the shared server dependency",
+    Object.keys(harnessManifest.dependencies).filter(name => name.startsWith("pi-better-")).sort(),
+    "the installer manages every Harness component dependency",
   );
   assert.ok(componentPackages.includes("pi-better-server"));
   for (const consumer of ["pi-better-subagents", "pi-better-background-tasks"]) {
@@ -265,14 +265,14 @@ test("the bundled tarball loads the default extensions and shares one verified s
       "extensions/task-context/workflow-plan-update.ts",
       "extensions/task-context/cancelled-rows.ts",
       "extensions/task-context/types.ts",
-      "node_modules/pi-better-sandbox/index.ts",
-      "node_modules/pi-better-sandbox/shared-sandbox-core.ts",
       "node_modules/pi-better-subagents/shared-sandbox-core.ts",
       "node_modules/pi-better-background-tasks/src/shared-sandbox-core.ts",
-      "node_modules/pi-better-ssh/src/index.ts",
-      "node_modules/pi-better-ssh/src/shared-ssh-core/index.ts",
     ]) {
       carries(path);
+    }
+
+    for (const name of ["pi-better-ssh", "pi-better-goal", "pi-better-sandbox"]) {
+      assert.ok(!packed.some(path => path.startsWith(`node_modules/${name}/`)), `npm installs ${name} from its own package`);
     }
 
     // Plan is retired: no staged package and no extension shim may come back.
@@ -287,7 +287,6 @@ test("the bundled tarball loads the default extensions and shares one verified s
     // owns; a drifted copy would confine differently in the tarball than in tests.
     const canonical = readFileSync(join(repoRoot, "packages/sandbox-core/index.ts"), "utf8");
     for (const staged of [
-      "node_modules/pi-better-sandbox/shared-sandbox-core.ts",
       "node_modules/pi-better-subagents/shared-sandbox-core.ts",
       "node_modules/pi-better-background-tasks/src/shared-sandbox-core.ts",
     ]) {
@@ -297,11 +296,6 @@ test("the bundled tarball loads the default extensions and shares one verified s
         `${staged} in the packed tarball is not the canonical sandbox-core source`,
       );
     }
-
-    assert.ok(
-      !packed.some((path) => path.startsWith("node_modules/pi-better-sandbox/bin/")),
-      "the bundled sandbox must ship no launcher executable",
-    );
 
     await t.test("managed runtime clients distinguish an unsupported host from a broken installation before startup", () => {
       const agentDir = join(workDir, "runtime-agent");

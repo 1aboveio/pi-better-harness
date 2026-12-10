@@ -27,21 +27,34 @@ const subagents = join(target, "subagents");
 const backgroundSource = join(root, "packages/pi-better-background-tasks/src");
 const backgroundService = join(target, "background-service");
 mkdirSync(subagents, { recursive: true });
-function copyLaunchDomain(source, destination) {
+// These Subagents modules are loaded through their emitted .domain.mjs files.
+// Keep the other TypeScript copies, including the worker extension entrypoints.
+const emittedOnlySubagents = new Set([
+  "continuation-authority.ts",
+  "managed-launch-host.ts",
+  "managed-launch-ownership.ts",
+  "managed-launch-recovery.ts",
+  "sandbox.ts",
+]);
+function copyLaunchDomain(source, destination, { copyTypeScript = true } = {}) {
   mkdirSync(destination, { recursive: true });
   for (const entry of readdirSync(source, { withFileTypes: true })) {
     const from = join(source, entry.name), to = join(destination, entry.name);
     if ((destination.includes("background-service") || destination.includes("sandbox-policy")) && /\.test\./.test(entry.name)) continue;
     if (entry.isDirectory()) {
       if (to === join(backgroundService, "supervisor", "generated")) continue;
-      if (["roles", "shared-operation-coordinator", "src", "supervisor", "shared-ssh-core", "generated"].includes(entry.name)) copyLaunchDomain(from, to);
+      if (["roles", "shared-operation-coordinator", "src", "supervisor", "shared-ssh-core", "generated"].includes(entry.name)) copyLaunchDomain(from, to, { copyTypeScript });
       continue;
     }
+    if (destination === join(backgroundService, "supervisor") && entry.name === "emit-runner.mjs") continue;
     if (!/\.(ts|mjs|md)$/.test(entry.name) && !["config.json", "package.json"].includes(entry.name)) continue;
-    cpSync(from, to);
+    const emittedOnly = destination === subagents && emittedOnlySubagents.has(entry.name);
+    if (!emittedOnly && (copyTypeScript || !entry.name.endsWith(".ts"))) cpSync(from, to);
     if (!/\.(ts|mjs)$/.test(entry.name)) continue;
     const output = ts.transpileModule(readFileSync(from, "utf8"), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+      // TypeScript source remains beside its generated JavaScript. Keep comments
+      // in the source copy, and keep hand-written MJS comments in place.
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, removeComments: entry.name.endsWith(".ts") },
       transformers: { before: [context => node => {
         const path = value => {
           if (!ts.isStringLiteral(value) || !value.text.startsWith(".")) return value;
@@ -67,10 +80,12 @@ const scopeSource = readFileSync(join(subagents,"workspace-scope.ts"),"utf8");
 writeFileSync(join(subagents,"workspace-scope.domain.d.mts"), ts.transpileDeclaration(scopeSource, {
   compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext},
 }).outputText);
-copyLaunchDomain(backgroundSource, backgroundService);
+copyLaunchDomain(backgroundSource, backgroundService, { copyTypeScript: false });
 // Build the Server's copy without rewriting the checked-in Background closure.
 execFileSync(process.execPath, [join(backgroundSource, "supervisor/emit-runner.mjs"), join(backgroundService, "supervisor/generated")]);
-copyLaunchDomain(join(root, "packages/pi-better-sandbox"), join(target, "sandbox-policy"));
+// The Server consumes the emitted Sandbox policy modules. The editable
+// TypeScript sources stay in pi-better-sandbox.
+copyLaunchDomain(join(root, "packages/pi-better-sandbox"), join(target, "sandbox-policy"), { copyTypeScript: false });
 const catalog = join(target, "catalog");
 mkdirSync(catalog, { recursive: true });
 cpSync(join(root, "packages/pi-better-subagents/roles"), join(catalog, "roles"), { recursive: true });

@@ -1,17 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/sqlite.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/sqlite.ts. Do not edit directly.
-/**
- * `node:sqlite` access for the coordinator store.
- *
- * The runtime provides SQLite (Node 24+). When it does not, the store refuses to
- * open instead of degrading to an in-memory approximation: durability is the
- * whole point of these records.
- *
- * Writes use `BEGIN IMMEDIATE` so a mutation queue is serialised by SQLite's own
- * reserved lock rather than by a second locking scheme. Nested calls join the
- * outer transaction, which lets one logical step (record terminal outcome → mark
- * waits ready → enqueue delivery) commit atomically.
- */
 import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -59,7 +46,6 @@ export function openDatabase(path, options) {
         options.validate?.(db);
         if (path !== ":memory:")
             db.exec("PRAGMA journal_mode = WAL");
-        // A terminal revision must survive an ordinary process crash.
         db.exec("PRAGMA synchronous = FULL");
         db.exec("PRAGMA foreign_keys = ON");
     }
@@ -67,7 +53,7 @@ export function openDatabase(path, options) {
         try {
             db.close();
         }
-        catch { /* preserve the pragma failure */ }
+        catch { }
         throw error;
     }
     return db;
@@ -112,7 +98,6 @@ export function createContext(db, options = {}) {
                     db.exec("ROLLBACK");
                 }
                 catch {
-                    // A rollback failure must not hide the refusal that caused it.
                 }
                 throw error;
             }
@@ -123,17 +108,12 @@ export function createContext(db, options = {}) {
     };
     return context;
 }
-/**
- * Detect a uniqueness refusal (a concurrent process won the same insert).
- * SQLite names either the columns or the partial index that rejected the write.
- */
 export function isUniqueViolation(error, ...markers) {
     const message = error instanceof Error ? error.message : String(error);
     if (!/UNIQUE constraint failed/i.test(message))
         return false;
     return markers.length === 0 || markers.some((marker) => message.includes(marker));
 }
-/** Run one statement. `changes` is normalised to a number for callers. */
 export function run(ctx, sql, ...params) {
     const result = ctx.db.prepare(sql).run(...params);
     return Number(result.changes);
@@ -144,7 +124,6 @@ export function getRow(ctx, sql, ...params) {
 export function getRows(ctx, sql, ...params) {
     return ctx.db.prepare(sql).all(...params);
 }
-/** Strict column readers: a stored row that cannot be read back is corruption, not a guess. */
 export function columnText(row, column) {
     const value = row[column];
     if (typeof value !== "string")
@@ -181,7 +160,6 @@ export function columnBoolean(row, column) {
     const value = columnNumber(row, column);
     return value !== 0;
 }
-/** Parse a JSON column; a corrupt payload is reported, never replaced. */
 export function columnJson(row, column) {
     const raw = columnNullableText(row, column);
     if (raw === null)

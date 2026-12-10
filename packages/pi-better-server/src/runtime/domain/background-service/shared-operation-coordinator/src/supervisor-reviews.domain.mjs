@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/supervisor-reviews.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/supervisor-reviews.ts. Do not edit directly.
 import { randomUUID } from "node:crypto";
 import { StoreError } from "./errors.domain.mjs";
 import { hintSupervisorRecipient } from "./supervisor-recipient-hint.domain.mjs";
@@ -94,7 +93,6 @@ function revisionsMatch(record, current) {
     const evidenceRevision = requireId("current.evidenceRevision", current?.evidenceRevision);
     return record.outcomeRevision === outcomeRevision && record.evidenceRevision === evidenceRevision;
 }
-/** Daemon-facing journal. Callers establish the operator and recipient authority. */
 export class SupervisorReviews {
     ctx;
     alive;
@@ -104,11 +102,9 @@ export class SupervisorReviews {
         this.alive = alive;
         this.database = database;
     }
-    /** Replaying the same source binding returns the original history entry. */
     recordReview(input) {
         return this.record(input, "review", requireMessageText("originalText", input.originalText, 8192), requireMessageText("verification", input.verification, 2048));
     }
-    /** Finalize a model draft only while the fallback has not been used for a decision or feedback. */
     finalizeUnopenedDraft(ref, expectedRevision, draft) {
         const reason = oneLine("reason", draft.reason, 1024);
         const text = requireMessageText("originalText", draft.originalText, 8192);
@@ -120,7 +116,6 @@ export class SupervisorReviews {
             run(this.ctx, `UPDATE supervisor_reviews SET reason = ?, original_text = ?, verification = ?, revision = revision + 1 WHERE seq = ?`, reason, text, verification, record.sequence);
         });
     }
-    /** Use the event's stable revision and event timestamp for a missed trigger. */
     recordMissedTrigger(input) {
         return this.record(input, "missed-trigger", null, null);
     }
@@ -158,7 +153,6 @@ export class SupervisorReviews {
         const row = this.findRow(ref);
         return row ? readRecord(row) : null;
     }
-    /** Only for authenticated agent-directory administration. Mutations still require the stored owner. */
     getById(id) {
         this.alive();
         const row = getRow(this.ctx, `${DETAIL_QUERY} WHERE r.id = ?`, requireId("id", id));
@@ -167,7 +161,6 @@ export class SupervisorReviews {
     list(options = {}) {
         this.alive();
         const owner = options.owner === undefined ? [] : [ownerJson(options.owner)];
-        // A pending review has no dispatch. Skip the delivery join on that path.
         const from = options.pendingOnly
             ? `NULL AS status ${owner.length ? PENDING_SUPERVISOR_OWNER_FROM : PENDING_SUPERVISOR_FROM}`
             : `d.status FROM supervisor_reviews r LEFT JOIN supervisor_review_deliveries d ON d.review_seq = r.seq
@@ -233,12 +226,10 @@ export class SupervisorReviews {
                 enqueued = record.owner.kind === "parent-session" && record.owner.assignmentId == null;
             }
         });
-        // A nested writer leaves propagation to the cursor, which commits with its outer transaction.
         if (enqueued && this.ctx.transactionDepth === 0)
             hintSupervisorRecipient(this.database, updated.owner);
         return updated;
     }
-    /** Apply a trusted observation of superseding evidence or Outcome. */
     invalidate(ref, current) {
         return this.update(ref, (record) => {
             if (!revisionsMatch(record, current))
@@ -251,14 +242,12 @@ export class SupervisorReviews {
             FROM supervisor_review_deliveries d INDEXED BY supervisor_pending_deliveries JOIN supervisor_reviews r ON r.seq = d.review_seq
             WHERE d.status = 'pending' AND d.review_seq > ? ORDER BY d.review_seq LIMIT ?`, counter("after", options.after ?? 0), counter("limit", options.limit ?? 64, 1, 128)).map(readDelivery);
     }
-    /** One primary-key lookup independent of this session's review history. */
     recipientRevision(scope) {
         this.alive();
         const row = getRow(this.ctx, `SELECT CAST(value AS INTEGER) AS revision FROM coordinator_state
             WHERE key = 'supervisor-recipient:' || json_array(?, ?)`, scope.workspace, requireId("sessionId", scope.sessionId));
         return row ? columnNumber(row, "revision") : 0;
     }
-    /** Recovery is scoped to one attached Pi session. Stale claims can still have a receipt. */
     recipientDeliveries(scope, options = {}) {
         this.alive();
         const recipient = `r.decision = 'confirmed' AND json_extract(r.owner_json, '$.kind') = 'parent-session'
@@ -267,17 +256,14 @@ export class SupervisorReviews {
         const query = `${DETAIL_QUERY} WHERE ${recipient} AND (d.status = 'pending' OR (d.status = 'stale' AND d.attempts > 0))`;
         return getRows(this.ctx, `${query}${options.id === undefined ? " AND r.seq > ? ORDER BY r.seq LIMIT 16" : " AND r.id = ?"}`, scope.workspace, requireId("sessionId", scope.sessionId), options.id === undefined ? counter("after", options.after ?? 0) : requireId("id", options.id)).map(readRecord);
     }
-    /** A new attempt journals a handoff. The adapter reconciles by delivery ID before any send. */
     startDeliveryAttempt(ref, input) {
         return this.startAttempt(ref, input, false);
     }
-    /** An earlier attempt consumes the send grant. Only a fenced claim can be released before send. */
     claimDelivery(ref, current, writerId, reserve = false) {
         const fence = writerId === undefined ? undefined : { claimId: `${reserve ? "reserved:" : ""}${randomUUID()}`, writerId: requireId("writerId", writerId) };
         const attempt = this.startAttempt(ref, { attemptId: ref.deliveryId, current }, true, fence);
         return attempt.started && fence ? { ...attempt, claimId: fence.claimId } : attempt;
     }
-    /** A reserved claim cannot send until this transition has committed. Legacy claims are already armed. */
     armSteeringClaim(ref, claim) {
         const claimId = requireId("claimId", claim.claimId);
         const writerId = requireId("writerId", claim.writerId);
@@ -305,7 +291,6 @@ export class SupervisorReviews {
         return delivery.attempts === 1 && !!getRow(this.ctx, `SELECT 1 FROM supervisor_delivery_claims
             WHERE review_seq = ? AND claim_id = ? AND writer_id = ?`, record.sequence, claimId, writerId);
     }
-    /** The recipient holds the current writer fence. Only an unarmed reservation can be recovered from an older writer. */
     recoverSteeringReservation(ref, currentWriter) {
         const writerId = requireId("writerId", currentWriter);
         return this.update(ref, record => {
@@ -347,7 +332,6 @@ export class SupervisorReviews {
         });
         return { started, delivery: record.delivery };
     }
-    /** Only the original authenticated writer may attest that this exact claim stopped before send. */
     releaseUnsentDeliveryClaim(ref, claim) {
         const claimId = requireId("claimId", claim.claimId);
         const writerId = requireId("writerId", claim.writerId);
@@ -367,7 +351,6 @@ export class SupervisorReviews {
         });
         return released;
     }
-    /** Only the adapter that verified the recipient's durable message supplies this evidence. */
     recordDeliveryReceipt(ref, evidence) {
         const recipient = ownerJson(evidence?.recipient);
         const entryId = requireId("entryId", evidence.entryId);
@@ -389,8 +372,6 @@ export class SupervisorReviews {
             if (delivery.attempts === 0 || deliveredAt < delivery.queuedAt) {
                 throw new StoreError("review-state", "The recipient evidence does not follow a recorded dispatch attempt.");
             }
-            // A superseded dispatch can already have crossed the recipient boundary.
-            // Reconciliation preserves the historical fact without scheduling a retry.
             run(this.ctx, `UPDATE supervisor_review_deliveries SET status = 'delivered', entry_id = ?, delivered_at = ?, receipted_at = ?
                 WHERE review_seq = ?`, entryId, deliveredAt, this.ctx.now(), record.sequence);
             run(this.ctx, `DELETE FROM supervisor_delivery_claims WHERE review_seq = ?`, record.sequence);

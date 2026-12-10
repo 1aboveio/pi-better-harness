@@ -2,25 +2,7 @@
 import { windowsProcessStart } from "./shared-windows-native.mjs";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-/**
- * Process start-token reads.
- *
- * `ps` is a process spawn. Reading it on a rendering path — once per task, per
- * frame, for every terminal task kept in the panel — is a measurable CPU drain
- * on its own, and it competes with the very commands the panel is showing.
- *
- * Two rules keep that bounded:
- *
- * 1. A pid's start token is immutable for the life of that pid, so a short-lived
- *    memo is safe. Entries expire so a recycled pid is re-read rather than
- *    mistaking the previous owner's token for the current one, and failures are
- *    memoized too, so a pid that cannot be read is not retried on every frame.
- * 2. Callers that decide to *signal* a pid can ask for a fresh read. Liveness
- *    display may use the memo; authorization may not.
- */
-/** How long one pid→token answer is trusted. Short enough to bound pid reuse. */
 const TOKEN_MEMO_TTL_MS = 1_000;
-/** Bound on memo entries; the panel is small, but a long session is not. */
 const TOKEN_MEMO_MAX_ENTRIES = 512;
 const tokenMemo = new Map();
 function readTokenUncached(pid, admission = false) {
@@ -41,7 +23,6 @@ function readTokenUncached(pid, admission = false) {
         return undefined;
     }
 }
-// Admission crosses process environments; stored task tokens retain their original format.
 export function readAdmissionStartToken(pid) {
     if (process.platform !== "linux")
         return readTokenUncached(pid, true);
@@ -49,7 +30,6 @@ export function readAdmissionStartToken(pid) {
         return undefined;
     try {
         const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-        // Fields after the parenthesized command start at field 3. Start time is field 22.
         const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
         return start && /^\d+$/.test(start) ? start : undefined;
     }
@@ -59,7 +39,6 @@ export function readAdmissionStartToken(pid) {
 }
 function remember(pid, token, now) {
     if (tokenMemo.size >= TOKEN_MEMO_MAX_ENTRIES) {
-        // Drop expired entries first; only evict live ones if that was not enough.
         for (const [candidate, entry] of tokenMemo) {
             if (now - entry.readAt >= TOKEN_MEMO_TTL_MS)
                 tokenMemo.delete(candidate);
@@ -72,12 +51,6 @@ function remember(pid, token, now) {
     }
     tokenMemo.set(pid, { token, readAt: now });
 }
-/**
- * Start token for `pid`, memoized for {@link TOKEN_MEMO_TTL_MS}.
- *
- * Suitable for liveness and display. A caller that is about to send a signal
- * must use {@link readProcessStartTokenFresh} instead.
- */
 export function readProcessStartToken(pid) {
     if (!Number.isInteger(pid) || pid <= 0)
         return undefined;
@@ -89,12 +62,6 @@ export function readProcessStartToken(pid) {
     remember(pid, token, now);
     return token;
 }
-/**
- * Start token for `pid`, always read from the OS.
- *
- * Used where the answer authorizes a signal, so a recycled pid cannot inherit
- * a memoized identity.
- */
 export function readProcessStartTokenFresh(pid) {
     if (!Number.isInteger(pid) || pid <= 0)
         return undefined;
@@ -102,7 +69,6 @@ export function readProcessStartTokenFresh(pid) {
     remember(pid, token, Date.now());
     return token;
 }
-/** Drop every memoized identity. Tests and reloads start from a clean slate. */
 export function clearProcessIdentityMemo() {
     tokenMemo.clear();
 }

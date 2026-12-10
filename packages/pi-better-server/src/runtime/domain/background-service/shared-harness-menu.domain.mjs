@@ -3,7 +3,6 @@ import * as Tui from "@earendil-works/pi-tui";
 export function settingsHeight(terminalRows) {
     return Math.max(1, Math.floor(terminalRows * 2 / 3));
 }
-// Keep the footer in place while selection moves through the scrollable rows.
 export function settingsViewport(height, header, body, selectedStart, selectedEnd, footer) {
     const selectedHeight = Math.min(height, Math.max(1, selectedEnd - selectedStart));
     const head = header.slice(0, Math.max(0, height - selectedHeight));

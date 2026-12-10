@@ -1,49 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-subagents/timing.ts. Do not edit directly.
-/**
- * Harness-owned run timing: optional elapsed-time limits and default-on
- * no-progress (stuck) detection for every subagent run.
- *
- * Timeout control belongs to the harness, not to the prompt or the skill that
- * launched the run: an orchestrator's "30-minute attempt" written in prose is
- * enforced by nothing, and a parent that only notices at 38 minutes kills a
- * child that was still making progress. This module keeps the policy pure:
- *
- * - `resolveRunTiming` turns spawn parameters, settings, and environment into
- *   the durable `RunMeta.timing` record written at launch (so /reload keeps it);
- * - `foldProgress` reads the child's own `--mode json` event stream into a
- *   progress state (what counts as progress is defined once, below);
- * - `decideTiming` says what is due at `now` (steer, a parent wake, a stop);
- * - `describeTiming` renders the reason for list/output/result/callbacks.
- *
- * The host (index.ts) performs the side effects: writing the steer request the
- * child's control extension delivers, the urgent parent wake, and the stop.
- *
- * Progress, defined simply: any successful tool call that is not an exact
- * repeat of an earlier call in this run (same tool name and same arguments,
- * with null/absent optional fields treated alike as in #336). A successful
- * `edit`/`write`, a `git commit`, and a success directly after a failure always
- * count, even when repeated. Re-reading the same file or re-running the same
- * command with the same arguments does not. Time spent waiting on a running
- * tool call does not count toward the stuck window, so a child in the middle
- * of a 20-minute test run is not stuck. A caller that needs to bound a
- * possibly hung command can opt into a ceiling.
- *
- * Because silence inside a running call is waiting, not being stuck, the
- * parent also records the calls it saw open in the durable timing record
- * (`openCalls`, with `inFlight` retained for older records). A later parent
- * (after `/reload`, or after a log rewrite) that can only read a bounded window
- * may not see a call's start; the record is the still-alive evidence that keeps
- * a silent build from being reported as stuck or stopped mid-call (#620).
- *
- * Waiting itself is still reportable: independently of the stuck window, one
- * tool call that remains open for `toolWaitMs` (default 5 minutes) gets one
- * factual parent wake. The once-per-call marker is durable, so a reload does
- * not repeat it, and parallel calls alert independently. The wake never stops,
- * cancels, or restarts the run.
- */
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.domain.mjs";
 import { createHash } from "node:crypto";
-/** Built-in defaults, in minutes. `0` disables that control. */
 export const DEFAULT_TIMING_MINUTES = Object.freeze({
     deadline: 0,
     grace: 5,
@@ -51,7 +8,6 @@ export const DEFAULT_TIMING_MINUTES = Object.freeze({
     toolWait: 5,
     stuck: 10,
 });
-/** Carry a parked run's remaining limits, including an explicitly disabled ceiling. */
 export function continuationTimingParams(timing, now) {
     const remaining = (at) => Math.max(1, at - now) / 60_000;
     return {
@@ -72,13 +28,10 @@ export const TIMING_ENV = Object.freeze({
 const PARAM_KEYS = ["deadline_minutes", "grace_minutes", "max_minutes", "tool_wait_minutes", "stuck_minutes"];
 const MAX_MINUTES = 7 * 24 * 60;
 const MINUTE = 60_000;
-/** Largest accepted timing value, in minutes. */
 export const MAX_TIMING_MINUTES = MAX_MINUTES;
-/** Whether a value is a valid setting: finite minutes from 0 through one week. */
 export function isTimingMinutes(value) {
     return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= MAX_MINUTES;
 }
-/** Validate one explicit setting value. `0` disables; strings are accepted for env input. */
 export function validatedTimingMinutes(value, label = "minutes") {
     const parsed = minutes(value, label);
     if (parsed === undefined) {
@@ -99,22 +52,16 @@ function minutes(value, label) {
     }
     return value;
 }
-/** Validate the four spawn timing parameters without resolving them. Throws on a bad value. */
 export function assertTimingParams(params, label = "") {
     for (const key of PARAM_KEYS)
         minutes(params?.[key], `${label}${key}`);
 }
-/**
- * Effective minutes for one control: spawn parameter, then environment, then
- * settings (config.json), then the built-in default.
- */
 function pick(param, env, setting, fallback, names) {
     return minutes(param, names[0]) ?? minutes(env, names[1]) ?? minutes(setting, names[2]) ?? fallback;
 }
 export function configuredMaxMinutes(params, settings, env) {
     return pick(params.max_minutes, env[TIMING_ENV.max], settings.maxMinutes, DEFAULT_TIMING_MINUTES.max, ["max_minutes", TIMING_ENV.max, "maxMinutes"]);
 }
-/** The durable timing record for a run starting at `startedAt`. */
 export function resolveRunTiming(input) {
     const p = input.params ?? {};
     const s = input.settings ?? {};
@@ -132,7 +79,6 @@ export function resolveRunTiming(input) {
         ...(stuck > 0 ? { stuckMs: Math.round(stuck * MINUTE) } : {}),
     };
 }
-// ---- tool parameters -------------------------------------------------------
 const TIMING_DESCRIPTIONS = {
     deadline_minutes: "Optional soft deadline in minutes (default: none; 0 = none; null or omitted = inherit: in a batch job the shared value, otherwise the default). At the deadline the child is told to stop starting new work, commit what is done, and report, and you get one wake. Grace starts when the message reaches the child (after its current tool call); if it has not finished by then, the harness stops it with reason deadline.",
     grace_minutes: "Minutes after the wrap-up message reaches the child before the run is stopped (default 5; null or omitted = inherit).",
@@ -140,15 +86,7 @@ const TIMING_DESCRIPTIONS = {
     tool_wait_minutes: "Tool-call wait alert in minutes (default 5; 0 = off; null or omitted = inherit). While a tool call stays open this long you get one factual wake for that call, including a normal long test. Parallel calls alert independently. The alert does not stop or cancel the run.",
     stuck_minutes: "No-progress window in minutes (default 10; 0 = off; null or omitted = inherit). Progress is any successful tool call that is not an exact repeat of an earlier one (same tool, same arguments); edits, writes, commits, and a success after a failure always count. Time inside a running tool call does not count. Wakes you once per stuck spell; never stops the run.",
 };
-/**
- * The four timing parameters for subagent_spawn and each batch job / shared block.
- * Each admits an explicit null ("use the default"): plain JSON Schema `anyOf`
- * (Type.Unsafe), null first, because models send optional fields as null and
- * Pi 0.82 coerces a null through a TypeBox union (#336). No provider-rejected
- * keywords (scripts/provider-schema-compat.mjs).
- */
 export function timingParameterSchemas(Type) {
-    // Test hosts may stub a builder without Unsafe; the raw schema is the same JSON either way.
     const raw = (schema) => (typeof Type.Unsafe === "function" ? Type.Unsafe(schema) : schema);
     const field = (description) => Type.Optional(raw({ anyOf: [{ type: "null" }, { type: "number", minimum: 0 }], description }));
     return {
@@ -159,14 +97,6 @@ export function timingParameterSchemas(Type) {
         stuck_minutes: field(TIMING_DESCRIPTIONS.stuck_minutes),
     };
 }
-/**
- * Progress state for a run. `inFlight` seeds the open set from the durable
- * record: the parent knows the child is waiting on that call even when the
- * bounded log read no longer contains its start. It accepts either the legacy
- * single-call record or the current list of all open calls. A seeded entry
- * carries no arguments, so its result is never mistaken for progress; the
- * call's own result, or a later call's start, supersedes it.
- */
 export function emptyProgress(startedAt, inFlight) {
     const state = { startedAt, open: new Map(), seen: new Set(), pausedMs: 0, lastToolFailed: false };
     const seeds = Array.isArray(inFlight) ? inFlight : [inFlight ?? {}];
@@ -188,9 +118,7 @@ export function emptyProgress(startedAt, inFlight) {
     return state;
 }
 const GIT_COMMIT = /(^|[\s;&|(])git(\s+-[cC]\s+\S+)*\s+commit\b/;
-/** Most distinct calls remembered per run. Past the cap the oldest is forgotten, so a very old call repeated counts again. */
 export const MAX_SEEN_CALLS = 4096;
-/** Drop null/absent fields (recursively in objects), sort keys: one spelling per logical call (#336). */
 function normalizeArgs(value) {
     if (Array.isArray(value))
         return value.map(normalizeArgs);
@@ -206,7 +134,6 @@ function normalizeArgs(value) {
     }
     return value;
 }
-/** Stable identity of one tool call: hash of the tool name and its normalized arguments. */
 export function callKey(name, args) {
     return createHash("sha256").update(name).update("\u0000").update(JSON.stringify(normalizeArgs(args ?? {})) ?? "").digest("base64url").slice(0, 22);
 }
@@ -221,11 +148,6 @@ function remember(state, key) {
     }
     return true;
 }
-/**
- * File-mutating tools by name: edit, write, multi_edit, apply_patch, str_replace,
- * str_replace_editor, write_file, edit_file, and the like. A successful call always
- * counts as progress, even when it repeats an earlier one.
- */
 export function isMutatingTool(name) {
     return /(?:^|[_-])(?:edit|write|patch|replace)(?:$|[_-])|^multi_?edit$/i.test(name);
 }
@@ -236,12 +158,10 @@ function isProgressResult(name, command, afterFailure, novel) {
         return true;
     return name === "bash" && typeof command === "string" && GIT_COMMIT.test(command);
 }
-/** Cheap pre-filter: only these rows can change progress state. */
 export function isProgressRelevantLine(line) {
     const head = line.slice(0, 160);
     return head.includes('"tool_execution_start"') || head.includes('"tool_execution_end"') || head.includes('"message_end"');
 }
-/** Fold one parsed child event into the progress state. */
 export function foldProgress(state, event) {
     const type = event.type;
     if (type === "tool_execution_start") {
@@ -250,12 +170,6 @@ export function foldProgress(state, event) {
             return;
         const args = event.args;
         const name = String(event.toolName ?? "");
-        // Pi emits every tool start for one assistant batch before its results,
-        // and starts the next batch only after the previous one finished. So a
-        // retained assistant/message timestamp after a seed's start proves that
-        // seed's batch ended even when its own result fell outside the window.
-        // Seeds started in the current retained batch stay open (genuine
-        // parallel calls), and a seed for this same id is replaced below.
         const seedSince = state.inFlightSince;
         let supersededSeed = false;
         const boundary = state.lastEventAt;
@@ -281,8 +195,6 @@ export function foldProgress(state, event) {
         return;
     }
     if (type === "tool_execution_end" && typeof event.parentToolCallId === "string") {
-        // Nested calls do not get a transcript toolResult. The outer call still
-        // owns progress accounting through its timestamped result message.
         const id = event.toolCallId;
         if (typeof id === "string" && state.open.delete(id) && state.open.size === 0) {
             state.inFlightSince = undefined;
@@ -316,22 +228,14 @@ export function foldProgress(state, event) {
     }
     state.lastToolFailed = failed;
 }
-/**
- * Time without progress that counts toward the stuck window, or undefined
- * while a tool call is running (waiting on a command is not being stuck).
- */
 export function stuckAge(state, now, durableProgressAt) {
     if (state.open.size > 0)
         return undefined;
-    // pausedMs counts tool time since the folded progress; against a later durable anchor it can
-    // only overcount the pause, which delays a wake rather than inventing one.
     return Math.max(0, now - progressAnchor(state, durableProgressAt) - state.pausedMs);
 }
-/** The latest progress the parent knows of, falling back to the run start. */
 export function progressAnchor(state, durableProgressAt) {
     return Math.max(state.startedAt, state.lastProgressAt ?? 0, durableProgressAt ?? 0);
 }
-/** What is due for a running run at `now`. Pure. */
 export function decideTiming(timing, progress, now) {
     if (!timing || timing.stopReason)
         return {};
@@ -343,11 +247,6 @@ export function decideTiming(timing, progress, now) {
             actions.steer = true;
         if (timing.deadlineWakeSentAt === undefined)
             actions.deadlineWake = true;
-        // Grace starts when the steer enters the child's conversation, not when it was queued: Pi
-        // delivers a steer only after the current tool call, so a 20-minute test that began just
-        // before the deadline must not be killed mid-run. While the steer is undelivered and a tool
-        // call is open, the deadline stop is held (the ceiling still bounds the run). Undelivered
-        // with no tool open (e.g. a child without the steer extension), grace runs from the request.
         const deliveredAt = timing.steerDeliveredAt;
         if (deliveredAt !== undefined) {
             if (now >= deliveredAt + timing.graceMs)
@@ -357,7 +256,6 @@ export function decideTiming(timing, progress, now) {
             && now >= timing.steerRequestedAt + timing.graceMs) {
             actions.stop = "deadline";
         }
-        // Past the deadline the wrap-up flow governs; a stuck wake would only repeat it.
         return actions;
     }
     if (timing.toolWaitMs !== undefined && timing.toolWaitMs > 0 && progress) {
@@ -384,7 +282,6 @@ export function decideTiming(timing, progress, now) {
     }
     return actions;
 }
-// ---- rendering ---------------------------------------------------------------
 function fmtMinutes(ms) {
     const m = ms / MINUTE;
     return Number.isInteger(m) ? `${m}m` : m >= 1 ? `${m.toFixed(1)}m` : `${Math.max(1, Math.round(ms / 1000))}s`;
@@ -401,7 +298,6 @@ function lastProgressLine(now, lastProgressAt) {
 function evidenceLine(id, logPath) {
     return `Evidence: subagent_output id=${JSON.stringify(id)}${logPath ? `; log ${logPath}` : ""}.`;
 }
-/** One factual long-tool alert. It describes the wait; it does not direct a response. */
 export function toolWaitAlertText(facts) {
     const operation = facts.toolName
         ? `${facts.toolName}${facts.command ? `: ${oneLine(facts.command)}` : ""}`
@@ -414,7 +310,6 @@ export function toolWaitAlertText(facts) {
         "The run continues; this alert does not stop, cancel, or restart it.",
     ].join("\n");
 }
-/** One factual no-progress alert. It describes the observation; it does not direct a response. */
 export function stuckAlertText(facts) {
     return [
         `Subagent ${facts.label} · no progress`,
@@ -425,7 +320,6 @@ export function stuckAlertText(facts) {
         "The run continues; this alert does not stop, cancel, or restart it.",
     ].join("\n");
 }
-/** Wrap-up instruction delivered into the child session at the soft deadline. */
 export function steerText(timing, startedAt) {
     const limit = timing.deadlineAt !== undefined ? fmtMinutes(timing.deadlineAt - startedAt) : "the";
     const grace = timing.graceMs > 0 ? `about ${fmtMinutes(timing.graceMs)}` : "no time";
@@ -434,7 +328,6 @@ export function steerText(timing, startedAt) {
         `what is complete, what is not, and where the work is (branch, commit, files). ` +
         `You have ${grace} before this run is stopped.`;
 }
-/** The current timing reason for a run, if any. */
 export function timingReason(meta) {
     const t = meta.timing;
     if (!t)
@@ -447,10 +340,6 @@ export function timingReason(meta) {
         return "stuck";
     return undefined;
 }
-/**
- * One-line surface text: the reason plus what it means. Undefined when no
- * timing control has fired (limits alone are not news on every surface).
- */
 export function describeTiming(meta) {
     const t = meta.timing;
     const reason = timingReason(meta);
@@ -473,13 +362,11 @@ export function describeTiming(meta) {
         if (meta.status === "completed") {
             return { reason, short: "deadline: finished in grace", line: `Timing: deadline — passed its ${deadline} soft deadline and finished within the ${grace} grace.` };
         }
-        // Crashed, stopped by a user, orphaned, or lost after the deadline: the harness did not stop it.
         return { reason, short: "deadline: passed", line: `Timing: deadline — passed its ${deadline} soft deadline and was told to wrap up; it then ended ${meta.status} before the harness stopped it.` };
     }
     const window = t.stuckMs !== undefined ? fmtMinutes(t.stuckMs) : "?";
     return { reason, short: "stuck", line: `Timing: stuck — no progress (a successful tool call that is not an exact repeat of an earlier one) for ${window} outside running tool calls.` };
 }
-/** Short spawn-response line describing the limits in force. */
 export function formatTimingLimits(timing, startedAt) {
     const parts = [
         timing.deadlineAt !== undefined ? `soft deadline ${fmtMinutes(timing.deadlineAt - startedAt)} (+${fmtMinutes(timing.graceMs)} grace)` : "no soft deadline",

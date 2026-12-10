@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-harness-copy.ts. Do not edit directly.
-// Use stable contribution IDs so existing versions of the extensions get the same help.
 export const controlCopy = new Map([
     ["background-review-interval", {
             label: "Background wait reviews",

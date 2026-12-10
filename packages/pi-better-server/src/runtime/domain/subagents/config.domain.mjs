@@ -1,14 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/config.ts. Do not edit directly.
-/**
- * User config overrides the shipped `config.json` defaults for every subagent,
- * each overridable per `subagent_spawn` call. Saves never edit installed files.
- *
- *   { "defaultModel": "xai/grok-4.5", "defaultTools": "read, bash, web_fetch" }
- *
- * `defaultModel: null` / absent → inherit the foreground model.
- * `defaultTools` absent → the built-in SAFE_DEFAULT_TOOLS.
- * `defaultSkills` absent → the child discovers the user-level skills catalog.
- */
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, isAbsolute, join } from "node:path";
@@ -23,7 +13,6 @@ import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from ".
 import { readRuntimeModes, writeRuntimeMode } from "./shared-runtime-mode-settings.domain.mjs";
 import { legacySubagentsModePath, resolveRuntimeMode } from "./shared-runtime-mode.domain.mjs";
 export { EXECUTION_MODES, isExecutionMode } from "./shared-runtime-mode.domain.mjs";
-/** Concurrency cap when config.json sets none. */
 export const DEFAULT_MAX_CONCURRENT = 6;
 export function isConcurrencyCap(value) {
     return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -31,9 +20,7 @@ export function isConcurrencyCap(value) {
 export function normalizeConcurrencyCap(value) {
     return isConcurrencyCap(value) ? value : DEFAULT_MAX_CONCURRENT;
 }
-/** Built-in default tool set when config.json sets nothing. */
 export const SAFE_DEFAULT_TOOLS = "read, bash, edit, write, web_search, web_fetch, codemode";
-/** Safe default for a hermetic (clean) child where extension tools don't exist. */
 export const SAFE_CLEAN_TOOLS = "read, bash";
 let cached;
 let cachedIdentity;
@@ -41,14 +28,12 @@ let cachedMode;
 let configOverrideForTests = false;
 let configPathForTests;
 let bundledConfigPathForTests;
-/** Test seam. Pass undefined to reload config.json on the next loadConfig call. */
 export function setConfigForTests(next) {
     cached = next;
     cachedIdentity = undefined;
     cachedMode = undefined;
     configOverrideForTests = next !== undefined;
 }
-/** Test seam. Isolate user config, optionally supplying a package fallback. */
 export function setConfigPathForTests(path, bundledPath) {
     configPathForTests = path;
     bundledConfigPathForTests = bundledPath;
@@ -103,7 +88,6 @@ function configIdentity() {
         }
     }));
 }
-/** Saved user choices take precedence; missing/invalid files contribute no keys. */
 export function loadConfig() {
     if (configOverrideForTests)
         return cached;
@@ -114,14 +98,11 @@ export function loadConfig() {
     try {
         user = savedConfig();
     }
-    catch { /* retain package fallback */ }
+    catch { }
     cached = { ...bundledConfig(), ...user };
-    // Keep the pre-read identity: migration or a concurrent replacement must
-    // trigger another read rather than label an older value with a newer stat.
     cachedIdentity = identity;
     return cached;
 }
-/** Save the navigator's mode-only default without replacing the saved cap. */
 export function writeDelegationMode(mode, path = configPath()) {
     if (!isDelegationMode(mode))
         throw new Error(`Invalid delegation mode: ${String(mode)}`);
@@ -150,7 +131,6 @@ export function writeExecutionMode(mode) {
     writeRuntimeMode("subagents", mode, configSeams());
     setConfigForTests(undefined);
 }
-/** Save human-facing defaults together, preserving unrelated configuration. */
 export function writeSubagentSettings(settings, path = configPath()) {
     if (!isDelegationMode(settings.delegationMode))
         throw new Error("Invalid delegation mode.");
@@ -199,7 +179,6 @@ function writeConfigSettings(settings, path) {
     if (path === configPath())
         setConfigForTests(undefined);
 }
-/** Normalize a comma/space tool list to pi's bare comma form: "a, b" → "a,b". */
 export function normalizeTools(list) {
     return list.split(",").map((t) => t.trim()).filter(Boolean).join(",");
 }
@@ -207,11 +186,9 @@ export const ORDINARY_TOOL_PROVIDERS = {
     apply_patch: join(selfDir(), "child-apply-patch.ts"),
     process_list: join(selfDir(), "child-process-list.ts"),
 };
-/** Check the owning package even when a mapping points directly to one of its files. */
 export function supportedChildEntrypoint(name, pkg, path) {
     return supportsChildProvider(name, pkg, packageRoot(path) ?? path);
 }
-/** Capture exact user-installed entrypoints already active in the foreground. */
 export function activeChildProviders(pi) {
     const active = new Set(pi.getActiveTools?.() ?? []);
     const paths = new Map();
@@ -219,7 +196,6 @@ export function activeChildProviders(pi) {
     for (const tool of pi.getAllTools?.() ?? []) {
         if (!active.has(tool.name))
             continue;
-        // The SDK reports active names. Conflicting registrations have no unique owner.
         if (seen.has(tool.name)) {
             paths.delete(tool.name);
             continue;
@@ -236,7 +212,7 @@ export function activeChildProviders(pi) {
                 continue;
             paths.set(tool.name, path);
         }
-        catch { /* An unavailable entrypoint cannot supply a new worker. */ }
+        catch { }
     }
     return Object.fromEntries(paths);
 }
@@ -249,25 +225,12 @@ export function addEditablePatch(names, excluded) {
     if (editable && !excluded.has("apply_patch") && !names.includes("apply_patch"))
         names.push("apply_patch");
 }
-/** This package's own root — the extension dir, which is also `self`. */
 export function selfDir() {
     return dirname(fileURLToPath(import.meta.url));
 }
-/** Where pi installs npm packages (honors PI_CODING_AGENT_DIR). */
 function piAgentDir() {
     return process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
 }
-/**
- * Materialize an extension spec to an on-disk path pi's `-e` accepts.
- *
- *   "self"                 → this package's dir
- *   "npm:<pkg>"            → <agentDir>/npm/node_modules/<pkg>
- *   "/abs/path"            → as-is
- *
- * Returns undefined when the package is not installed, so the caller can report
- * a missing dependency instead of silently launching a child without it.
- * (`-e` accepts either a package directory or an entrypoint file — verified.)
- */
 export function resolveExtensionPath(spec, declaringRoot) {
     if (spec === SELF_SPEC)
         return selfDir();

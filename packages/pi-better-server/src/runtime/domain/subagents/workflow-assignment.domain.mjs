@@ -1,6 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-subagents/workflow-assignment.ts. Do not edit directly.
 export const WORKFLOW_ASSIGNMENT = "pi-better-subagents:workflow-assignment";
-/** Wrap only explicitly workflow-bound launches. The normal spawn path owns all execution permissions. */
 export async function launchWorkflowAssignment(pi, ctx, callId, params, launch) {
     const input = params;
     if (!input.workflow)

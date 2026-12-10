@@ -1,12 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/spawn.ts. Do not edit directly.
-/**
- * Detached child-process spawn with file-backed output.
- *
- * Self-contained (adapted from the pi-patty-bg-tasks process model): the kernel
- * writes the child's stdout+stderr straight to a log file with zero JS in the
- * data path, and the child is `detached` + `unref`'d so it is fully isolated
- * from the foreground pi turn. Progress is read back later by tailing the file.
- */
 import { execFileSync, spawn } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -27,7 +19,6 @@ export function windowsPiLauncher(getPackageDir) {
     }
     return launcher;
 }
-/** The active SDK owns its Windows npm bin. POSIX launchers keep their own interpreter. */
 export function childRuntimeCommand(directory, args, getPackageDir, retained = false) {
     let launcher;
     if (process.platform === "win32") {
@@ -46,7 +37,6 @@ export function childRuntimeCommand(directory, args, getPackageDir, retained = f
     }
     return { file: process.execPath, fileArgs: [join(directory, "child-runtime.mjs"), ...(retained ? ["--runtime-generation-lease"] : []), launcher, ...args] };
 }
-/** Spawn `file fileArgs`, streaming stdout+stderr to `logPath`. Detached. */
 export function spawnDetached(args) {
     mkdirSync(dirname(args.logPath), { recursive: true });
     const outFd = openSync(args.logPath, "w");
@@ -66,9 +56,6 @@ export function spawnDetached(args) {
     finally {
         closeSync(outFd);
     }
-    // Build the exit promise and attach the 'error' listener BEFORE any throw,
-    // so an async spawn failure (ENOENT / EMFILE / EAGAIN) can never surface as
-    // an uncaught exception that takes the foreground pi down.
     const exit = new Promise((resolve) => {
         let workerExit = null;
         if (args.foregroundOwned)
@@ -84,7 +71,7 @@ export function spawnDetached(args) {
         try {
             unlinkSync(args.logPath);
         }
-        catch { /* best-effort */ }
+        catch { }
         throw new Error("Failed to spawn subagent process");
     }
     const pid = proc.pid;
@@ -98,7 +85,6 @@ export function spawnDetached(args) {
         proc.channel?.unref();
     return { pid, exit, ...(process.platform === "win32" ? { stopOwnedChild: () => { proc.kill("SIGKILL"); } } : {}) };
 }
-/** Kill an entire process group via negative-PID signal; fall back to the PID. */
 export function killProcessTree(pid, signal = "SIGTERM") {
     if (typeof pid !== "number" || pid <= 0)
         return;
@@ -109,10 +95,9 @@ export function killProcessTree(pid, signal = "SIGTERM") {
         try {
             process.kill(pid, signal);
         }
-        catch { /* already dead */ }
+        catch { }
     }
 }
-/** Cheap liveness probe via signal 0. */
 export function processExists(pid) {
     if (typeof pid !== "number" || pid <= 0)
         return false;

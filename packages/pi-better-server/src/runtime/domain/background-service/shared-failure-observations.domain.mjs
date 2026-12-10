@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-failure-observations.ts. Do not edit directly.
-// Generated from packages/failure-observations/index.ts. Do not edit directly.
 import { appendFileSync, closeSync, existsSync, openSync, readFileSync, mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { createHash } from "node:crypto";
@@ -12,29 +11,15 @@ export function failureIdentity(...parts) {
     return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
 }
 function text(value, fallback) {
-    // The 400-unit cut can split a surrogate pair; a lone half would render as U+FFFD (#332).
     return dropLoneSurrogates((value || fallback).replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 400));
 }
-/** Agent tool attempts: the agent handles its own tool errors, so one failure is not yet actionable. */
 export const AGENT_TOOL_CATEGORY = "tool";
-/** A command the confined intent bash refused before running (malformed or reused intent). Agent-owned, never grouped. */
 export const REJECTED_INTENT_CATEGORY = "rejected-intent";
-/** The same unresolved agent tool operation failing this many times is treated as stuck. */
 export const REPEATED_FAILURE_THRESHOLD = 3;
-/** Caller-chosen intent identifiers: short, printable, no whitespace. */
 export const INTENT_ID_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$";
 const INTENT_ID = new RegExp(INTENT_ID_PATTERN);
 export const MAX_EXPECTED_EXIT_CODES = 16;
 const INTENT_FIELDS = ["operationId", "attemptId", "expectedExitCodes"];
-/**
- * Pi's own argument coercion for the intent fields (pi-ai `validateToolArguments` against the confined
- * bash schema, where each field is `anyOf: [field schema, null]`). Pi applies it before execute, but the
- * process log and session record keep the raw arguments; mirroring it lets the parent's replay read
- * the declaration the child executed with (#332).
- * - ids: a number or boolean becomes its string; `""` fails the pattern and falls through to null.
- * - exit codes: array items that read as integers become integers (null -> 0, true -> 1);
- *   a scalar `0`, `""`, or `false` falls through to null.
- */
 function coerceInteger(value) {
     if (value === null)
         return 0;
@@ -52,7 +37,6 @@ function normalizeIntentField(key, value) {
             return undefined;
         if (!Array.isArray(value))
             return value;
-        // 0 is a no-op declaration: exit 0 is already success. A list of only zeros declares nothing.
         const codes = value.map(coerceInteger).filter((code) => code !== 0);
         if (codes.length === 0 && value.length > 0)
             return undefined;
@@ -62,15 +46,6 @@ function normalizeIntentField(key, value) {
         return undefined;
     return typeof value === "number" || typeof value === "boolean" ? String(value) : value;
 }
-/**
- * The one normalization of intent-bearing arguments. An explicit `null` intent field means "not
- * declared", exactly like an omitted one: models routinely send optional fields as null, and Pi's
- * argument validation drops or nulls them before a tool runs, while the process log and session
- * record keep the raw arguments. Values Pi would coerce are coerced the same way, and `0` is dropped
- * from `expectedExitCodes`. Every reader of intent, the executing tool and the replay alike, and the
- * exact operation identity go through this, so all see the same declaration from the same input.
- * Malformed values are kept as they are for the validator to refuse.
- */
 export function withoutAbsentIntent(args) {
     if (!args || typeof args !== "object" || Array.isArray(args))
         return args;
@@ -90,11 +65,6 @@ export function withoutAbsentIntent(args) {
     }
     return (out ?? args);
 }
-/**
- * Validate structured intent fields after `withoutAbsentIntent`. Absent fields are fine; malformed
- * ones are an error, and the caller must not run the command. `names` renames fields in the error
- * (e.g. snake_case parameters). `0` in `expectedExitCodes` is accepted and dropped (#332).
- */
 export function readCommandIntent(args, names = {}) {
     const input = withoutAbsentIntent((args && typeof args === "object" ? args : {}));
     const intent = {};
@@ -117,15 +87,9 @@ export function readCommandIntent(args, names = {}) {
     }
     return { intent };
 }
-/** The one current incident with this id, if it is still in the reduced state. */
 export function findIncident(state, id) {
     return Object.values(state.observations).find((item) => item.id === id);
 }
-/**
- * Current actionability, derived only from reduced structured state. Lifecycle is not an input.
- * Agent tool failures need an explicit `open` disposition or a repeated failure of the same
- * operation; other producer failures (exit, model, supervision, watch) are actionable at once.
- */
 export function requiresAction(x) {
     if (x.status !== "unresolved" || x.category === "observation-incomplete")
         return false;
@@ -144,15 +108,9 @@ export function failureLabel(x) {
         return "Superseded";
     return requiresAction(x) ? "Action required" : "Unclassified failure observation";
 }
-/**
- * Whether an incident needs someone's action now: an unresolved `Action required` incident
- * (non-tool failure, repeated tool failure, or disposed `open`) or an observation gap. Unclassified
- * and expected failures are history: counted on every surface, listed only on explicit request.
- */
 export function needsAction(x) {
     return x.status === "unresolved" && (x.category === "observation-incomplete" || requiresAction(x));
 }
-/** Validate a disposition against the reduced state. Returns the rejection reason, or undefined. */
 export function validateDisposition(state, event) {
     if (event.kind !== "disposition")
         return "Not a disposition event";
@@ -201,13 +159,11 @@ export function validateDisposition(state, event) {
     }
     return undefined;
 }
-/** Pure transition. Lifecycle is deliberately not an input or an output. */
 export function reduceFailure(state, event, observedAt) {
     if (state.seen.includes(event.id))
         return state;
     if (event.permissionBlockers !== undefined && event.kind !== "disposition")
         return state;
-    // Invalid dispositions fail closed: nothing changes and the id is not consumed.
     if (event.kind === "disposition" && validateDisposition(state, event))
         return state;
     const next = { ...state, seen: [...state.seen, event.id],
@@ -239,7 +195,6 @@ export function reduceFailure(state, event, observedAt) {
     const key = failureIdentity(event.operation);
     const previous = state.observations[key];
     if (event.kind === "recovered") {
-        // Only an unresolved incident recovers; an expected one keeps its classification.
         if (previous && previous.status === "unresolved" && event.incidents?.includes(previous.id)) {
             next.observations[key] = { ...previous, status: "resolved", resolvedAt: event.at ?? observedAt };
             next.resolved = { ...state.resolved, [previous.id]: event.at ?? observedAt };
@@ -270,16 +225,13 @@ function priority(x) {
         return 3;
     return requiresAction(x) ? 1 : 2;
 }
-/** Current (not recovered or superseded) incidents in priority order. History is excluded. */
 export function activeFailures(state) {
     return Object.values(state.observations).filter((x) => x.status !== "resolved" && x.status !== "superseded")
         .sort((a, b) => priority(a) - priority(b) || (b.lastSequence ?? 0) - (a.lastSequence ?? 0) || b.lastObservedAt - a.lastObservedAt);
 }
-/** Incidents that need action now, priority order. */
 export function actionableFailures(state) {
     return activeFailures(state).filter(needsAction);
 }
-/** Only currently actionable reports, not closed history or arbitrary tool-result claims. */
 export function actionablePermissionBlockers(state) {
     const unique = new Map();
     for (const incident of actionableFailures(state)) {
@@ -293,7 +245,6 @@ export function actionablePermissionBlockers(state) {
 function closedOrder(a, b) {
     return (b.lastSequence ?? 0) - (a.lastSequence ?? 0) || b.lastObservedAt - a.lastObservedAt;
 }
-/** The incidents a scope lists, in the order rows render. */
 export function scopedFailures(state, scope = "actionable") {
     if (scope !== "all")
         return actionableFailures(state);
@@ -301,11 +252,9 @@ export function scopedFailures(state, scope = "actionable") {
     const closed = failureHistory(state).filter((x) => x.status === "resolved" || x.status === "superseded").sort(closedOrder);
     return [...active, ...closed];
 }
-/** Every incident ever reduced, current and closed. Nothing is removed. */
 export function failureHistory(state) {
     return [...Object.values(state.history ?? {}), ...Object.values(state.observations)];
 }
-/** Separate facts: current actionability, retained classification, and closed history. */
 export function failureCounts(state) {
     const counts = { actionRequired: 0, unclassified: 0, expected: 0, incomplete: 0, recovered: 0, superseded: 0 };
     for (const x of failureHistory(state)) {
@@ -327,10 +276,6 @@ export function failureCounts(state) {
 function plural(count, one, many = `${one}s`) {
     return `${count} ${count === 1 ? one : many}`;
 }
-/**
- * Counts of incidents that do not need action, as one short fragment, or undefined when there are
- * none: e.g. `8 unclassified tool errors · 2 expected · 1 recovered`.
- */
 export function historyCountsText(state) {
     const counts = failureCounts(state);
     const parts = [
@@ -341,45 +286,28 @@ export function historyCountsText(state) {
     ].filter(Boolean);
     return parts.length ? parts.join(" · ") : undefined;
 }
-/** One line for a run where nothing needs action but history exists. No cursor: history is explicit. */
 export function quietFailureLine(state) {
     if (actionableFailures(state).length)
         return undefined;
     const counts = failureCounts(state);
-    // Closed incidents alone are not worth a line on every surface; they ride along with current ones.
     if (!counts.unclassified && !counts.expected)
         return undefined;
     const history = historyCountsText(state);
     return history ? `No failures need action · ${history} (history)` : undefined;
 }
-/** Trailing history count after actionable rows, or undefined when there is none. */
 export function historyTailLine(state) {
     const history = historyCountsText(state);
     return history ? `Also in history: ${history}` : undefined;
 }
-/**
- * Current incident cursor prefix. The prefix is the cursor format: it replaced
- * the in-payload `x` version field so that two position witnesses fit in the
- * same space (these cursors are printed inside 1 KiB incident summaries, where
- * every byte competes with the count line). `i1.` cursors are still recognised
- * for routing but decode as stale.
- */
 const INCIDENT_CURSOR_PREFIX = "i2.";
 const LEGACY_INCIDENT_CURSOR_PREFIXES = ["i1."];
 const encoder = new TextEncoder();
-/** Longest summary or disposition-reason excerpt a compact row shows, in UTF-8 bytes. */
 export const COMPACT_EXCERPT_BYTES = 120;
 const TOOL_RESULT_WRAPPER = /\{"content":\[\{"type":"text","text":"/;
 const JSON_ESCAPES = { '"': '"', "\\": "\\", "/": "/", b: " ", f: " ", n: " ", r: " ", t: " " };
-/** Remove unpaired UTF-16 surrogates, which would otherwise encode as U+FFFD. */
 function dropLoneSurrogates(value) {
     return value.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
 }
-/**
- * A tool error recorded as its raw result JSON (`{"content":[{"type":"text","text":"…"}]}`, often
- * already cut mid-string) rendered as the text it carries. Decoding is tolerant of the cut; text
- * before the wrapper (e.g. `read failed: `) is kept.
- */
 export function unwrapToolResultText(value) {
     const match = TOOL_RESULT_WRAPPER.exec(value);
     if (!match)
@@ -409,12 +337,9 @@ export function unwrapToolResultText(value) {
         out += JSON_ESCAPES[next];
         i += 2;
     }
-    // A wrapper cut inside a surrogate pair, or an escape of one half, leaves a lone surrogate
-    // (rendered as U+FFFD); decoded control characters (e.g. an escaped NUL) are not shown either.
     const decoded = dropLoneSurrogates(out).replace(/[\x00-\x1f\x7f]/g, " ");
     return `${value.slice(0, match.index)}${decoded}`.replace(/\s+/g, " ").trim();
 }
-/** At most `max` UTF-8 bytes of `value`, whole code points, ending in `…` when cut. */
 export function capUtf8(value, max) {
     const bytes = encoder.encode(value);
     if (bytes.length <= max)
@@ -423,11 +348,6 @@ export function capUtf8(value, max) {
     const cut = utf8Prefix(bytes, Math.max(0, max - utf8Length(ellipsis)));
     return `${Buffer.from(bytes.subarray(0, cut)).toString("utf8").trimEnd()}${ellipsis}`;
 }
-/**
- * Evidence reference as a compact row shows it: an absolute path loses its directories
- * (`/private/var/…/runs/<id>/output.log#byte=N` → `output.log#byte=N`); the run or task id already
- * names the log. Full rows and the journal keep the whole reference.
- */
 export function shortEvidence(evidence) {
     const match = /^(?:[A-Za-z]:)?[\\/](?:[^#]*[\\/])?([^\\/#]+)(#.*)?$/.exec(evidence);
     return match ? `${match[1]}${match[2] ?? ""}` : evidence;
@@ -443,7 +363,6 @@ function failureRow(x, detail = "compact") {
         if (needsAction(x))
             annotation += " Changed worker settings require a fresh launch.";
     }
-    // Full rows (raw evidence) show the journal summary verbatim; compact rows unwrap and cap it.
     const summary = compact && permission ? "Permission access failure" : compact ? capUtf8(dropLoneSurrogates(unwrapToolResultText(x.summary)).replace(/\s+/g, " ").trim(), COMPACT_EXCERPT_BYTES) : x.summary;
     const reason = x.disposition ? text(x.disposition.reason, "") : "";
     const disposition = x.disposition ? ` · ${x.disposition.disposition}${compact && permission ? "" : `: ${compact ? capUtf8(reason, COMPACT_EXCERPT_BYTES) : reason}`}` : "";
@@ -451,11 +370,6 @@ function failureRow(x, detail = "compact") {
     const proof = !compact && permission && x.disposition?.evidence ? ` · disposition evidence: ${text(x.disposition.evidence, "")}` : "";
     return `${failureLabel(x)} · ${time} · ${summary}${x.count > 1 ? ` (${x.count} occurrences)` : ""}${disposition}${evidence ? ` · evidence: ${compact ? shortEvidence(evidence) : evidence}` : ""}${proof}${annotation}`;
 }
-/**
- * Incident rows in priority order. By default, only incidents that need action, as compact rows;
- * `scope: "all"` lists history too and `detail: "full"` keeps whole excerpts and evidence paths.
- * Consumers page these; they are not a lossy summary.
- */
 export function formatFailureLines(state, options = {}) {
     return scopedFailures(state, options.scope).map((x) => failureRow(x, options.detail));
 }
@@ -466,7 +380,6 @@ function closedHistoryLine(state) {
     const parts = [counts.recovered ? `${counts.recovered} recovered` : "", counts.superseded ? `${counts.superseded} superseded` : ""].filter(Boolean);
     return `Closed incidents retained in history: ${parts.join(" · ")}.`;
 }
-/** Shared priority text, placed BEFORE assistant progress on every consumer surface. */
 export function formatFailureSummary(state) {
     const lines = formatFailureLines(state);
     if (!lines.length)
@@ -479,7 +392,6 @@ export function formatFailureSummary(state) {
         rows.push(history);
     return rows.join("\n");
 }
-/** Incident rows for exactly `incidents`, priority order. Unknown ids fail closed. */
 export function pendingAttentionRows(state, incidents) {
     const wanted = new Set(incidents);
     const rows = activeFailures(state).filter((x) => wanted.has(x.id));
@@ -487,16 +399,11 @@ export function pendingAttentionRows(state, incidents) {
         throw new Error("Failure incident evidence is unavailable; defer notification delivery");
     return rows.map((x) => failureRow(x));
 }
-/** Count of other active incidents, which a notification references but never re-lists. */
 export function pendingAttentionNote(state, incidents) {
     const wanted = new Set(incidents);
     const others = activeFailures(state).filter((x) => !wanted.has(x.id)).length;
     return others > 0 ? `${others} other active failure observation${others === 1 ? " was" : "s were"} reported earlier or not actionable; not repeated here.` : undefined;
 }
-/**
- * Attention text for exactly `incidents` (normally `pending.incidents`). Earlier delivered or
- * non-actionable incidents are counted, never re-listed. Unknown ids fail closed.
- */
 export function formatPendingAttention(state, incidents, options = {}) {
     const rows = pendingAttentionRows(state, incidents);
     const max = options.maxRows ?? 5;
@@ -508,12 +415,7 @@ export function formatPendingAttention(state, incidents, options = {}) {
         lines.push(note);
     return lines.join("\n");
 }
-/** The terminal fact that lifecycle success is not evidence of correct work. Kept whenever it fits and never cut mid-sentence (#325). */
 export const CORRECTNESS_NOTE = "Work correctness was not inferred from lifecycle alone.";
-/**
- * Terminal/completion facts: actionable and incomplete incidents from `incidents` as rows,
- * unclassified agent tool failures as a count. Lifecycle is reported by the caller, separately.
- */
 export function terminalFailureParts(state, incidents = []) {
     const wanted = new Set(incidents);
     const reportable = (x) => requiresAction(x) || x.category === "observation-incomplete";
@@ -543,34 +445,25 @@ export function formatTerminalFailureFacts(state, incidents = []) {
         lines.push(`${rows.length - 5} additional actionable incidents retained in the failure journal.`);
     return [...lines, ...notes].join("\n");
 }
-/**
- * Signature of every observation's reportable state. A change here is a
- * failure-only change even when log bytes are unchanged; receipts and replay
- * bookkeeping do not change it.
- */
 export function failureRevision(state) {
     return failureIdentity(Object.values(state.observations)
         .map((item) => [item.id, item.status, item.category, item.count, item.lastSequence ?? 0, item.summary, item.evidence ?? "",
         ...(item.permissionBlockers ? [item.permissionBlockers.map(permissionBlockerKey).sort()] : [])])
         .sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
 }
-/** Digest of the rows a cursor pages. Scope and detail are part of it: the same incidents render different bytes. */
 function incidentRevision(state, scope = "actionable", detail = "compact") {
     return failureIdentity(scope, detail, scopedFailures(state, scope).map((item) => [item.id, item.status, item.count, item.summary, item.evidence ?? "",
         ...(item.permissionBlockers ? [item.permissionBlockers.map(permissionBlockerKey).sort()] : [])])).slice(0, 16);
 }
-/** Cursors carry a digest of their resource/scope, not the scope text. */
 function resourceTag(resource) {
     return resource === undefined ? undefined : createHash("sha256").update(resource).digest("base64url").slice(0, 16);
 }
 function incidentDigest(domain, revision, o, b) {
     return createHash("sha256").update(`${domain}\0${revision}\0${o}\0${b}`).digest("base64url");
 }
-/** Digest of this page set at this row and byte offset. */
 function incidentPositionDigest(revision, o, b) {
     return incidentDigest("v", revision, o, b).slice(0, 16);
 }
-/** Independent witness of the same position, so damage to either digest alone stays usable. */
 function incidentPositionWitness(revision, o, b) {
     return incidentDigest("w", revision, b, o).slice(0, 4);
 }
@@ -597,7 +490,7 @@ function decodeIncidentCursor(cursor) {
                 } };
         }
     }
-    catch { /* stale */ }
+    catch { }
     return undefined;
 }
 export function isIncidentCursor(cursor) {
@@ -605,7 +498,6 @@ export function isIncidentCursor(cursor) {
         return false;
     return cursor.startsWith(INCIDENT_CURSOR_PREFIX) || LEGACY_INCIDENT_CURSOR_PREFIXES.some((prefix) => cursor.startsWith(prefix));
 }
-/** The scope an incident cursor pages, or undefined for anything that is not an incident cursor. */
 export function incidentCursorScope(cursor) {
     const parsed = decodeIncidentCursor(cursor)?.cursor;
     return parsed ? (parsed.h ? "all" : "actionable") : undefined;
@@ -613,7 +505,6 @@ export function incidentCursorScope(cursor) {
 function utf8Length(value) {
     return encoder.encode(value).byteLength;
 }
-/** Largest prefix of `bytes` within `room` that does not split a code point. */
 function utf8Prefix(bytes, room) {
     if (room <= 0)
         return 0;
@@ -624,17 +515,7 @@ function utf8Prefix(bytes, room) {
         end -= 1;
     return end;
 }
-/**
- * Caller-owned incident pages. Whole rows are preferred; a row larger than the
- * page is split at a code-point boundary and resumes at that byte, so pages
- * reconstruct formatFailureLines() exactly (join with "\n" except after a page
- * that `endsPartial`). A page never exceeds `maxBytes`, so one smaller than the
- * next code point (up to 4 bytes) returns no text, `hasMore`, and a `nextCursor`
- * equal to `cursor`: the caller retries with a larger page, as with
- * pageVerbatimText. Consumers never ask for fewer than 4 bytes.
- */
 export function pageFailureIncidents(state, request = {}) {
-    // A cursor carries its view: following a history cursor stays in history without the flag.
     const decoded = request.cursor ? decodeIncidentCursor(request.cursor) : undefined;
     const parsed = decoded?.cursor;
     const scope = request.scope ?? (parsed?.h ? "all" : "actionable");
@@ -652,11 +533,6 @@ export function pageFailureIncidents(state, request = {}) {
             reset = corrupt ? "cursor-corrupt" : "stale-cursor";
         }
         else if (corrupt) {
-            // A hand-copied cursor is corruption, not a replaced source (#617), and
-            // its offset is never trusted on the payload's word. It resumes only
-            // when a witness recomputed from the current rows proves this exact
-            // position in this exact page set; otherwise it restarts at the first
-            // row, so a failure inserted ahead of the cursor is not skipped.
             reset = "cursor-corrupt";
             const witnessed = parsed.o <= total
                 && (parsed.v === incidentPositionDigest(revision, parsed.o, parsed.b)
@@ -723,21 +599,14 @@ export function pageFailureIncidents(state, request = {}) {
         endsPartial,
     };
 }
-/** Cursor resource for one task/run's incidents in one session scope. */
 export function incidentResource(scopeKey, id) {
     return `incidents:${scopeKey}:${id}`;
 }
-/** Heading for an explicit incident page. */
 export function incidentPageHeading(total, scope = "actionable") {
     return scope === "all"
         ? `History page of ${total} failure observation${total === 1 ? "" : "s"} (all, including those that need no action).`
         : `Incident page of ${total} active failure observation${total === 1 ? "" : "s"}.`;
 }
-/**
- * One explicit incident page shaped as an envelope verbatim page (log-utils
- * `VerbatimPage`): the shared body of every consumer's `incidentCursor`
- * response. Omitted counts are rows, never bytes.
- */
 export function incidentVerbatimPage(state, request = {}) {
     const page = pageFailureIncidents(state, request);
     const scope = request.scope ?? incidentCursorScope(request.cursor) ?? "actionable";
@@ -753,20 +622,9 @@ export function incidentVerbatimPage(state, request = {}) {
         ...(page.reset ? { reset: page.reset } : {}),
     };
 }
-/**
- * Cheap change fingerprint of a failure journal: the file's identity and size
- * (or its read error), whether the durable existence marker is present, and
- * how many records are still awaiting persistence in this process. Every
- * journal append, truncation, deletion, or pending in-memory record changes
- * it, so a cache keyed by it never serves stale incident counts.
- */
 export function failureJournalFingerprint(path) {
     return `${fileChangeIdentity(path)}|${existsSync(`${path}.observed`) ? 1 : 0}|${pendingWrites.get(path)?.length ?? 0}`;
 }
-/**
- * A file's identity and change stamp (device, inode, size, and nanosecond mtime/ctime), or its read
- * error. Any append, rewrite, replacement, or deletion changes it; for cache keys, never for trust.
- */
 export function fileChangeIdentity(path) {
     try {
         const stats = statSync(path, { bigint: true });
@@ -791,7 +649,6 @@ const MIN_PARTIAL_ROW_BYTES = 96;
 export function formatIncidentSummary(state, options) {
     const maxBytes = Math.max(0, Math.floor(options.maxBytes));
     const summary = actionableIncidentSummary(state, options);
-    // Nothing needs action: one short line, no cursor. History is listed only on request.
     if (summary.total === 0) {
         const quiet = quietFailureLine(state);
         return { text: quiet && utf8Length(quiet) <= maxBytes ? quiet : "", total: 0, represented: 0, omitted: 0 };
@@ -813,8 +670,6 @@ function actionableIncidentSummary(state, options) {
     let rowBudget = maxBytes - utf8Length(header(whole)) - 1;
     for (let attempt = 0; attempt < 6; attempt += 1) {
         let page = pageFailureIncidents(state, { maxBytes: Math.max(0, rowBudget), resource: options.resource, detail: options.detail });
-        // A few bytes of a clipped row are noise; show the count line alone and
-        // let the cursor start at that row.
         if (page.represented === 0 && page.endsPartial && utf8Length(page.text) < MIN_PARTIAL_ROW_BYTES) {
             page = pageFailureIncidents(state, { maxBytes: 0, resource: options.resource, detail: options.detail });
         }
@@ -828,8 +683,6 @@ function actionableIncidentSummary(state, options) {
             break;
         rowBudget -= overflow;
     }
-    // Not even the count line with its cursor fits. Never emit a clipped cursor:
-    // keep the exact counts and drop the cursor token whole, saying so.
     const empty = pageFailureIncidents(state, { maxBytes: 0, resource: options.resource, detail: options.detail });
     const withCursor = header(empty);
     if (utf8Length(withCursor) <= maxBytes) {
@@ -846,26 +699,12 @@ function actionableIncidentSummary(state, options) {
     }
     return { text: "", total: empty.total, represented: 0, omitted: empty.total };
 }
-/**
- * Terminal failure section for a byte budget (#315): lifecycle-independent facts. Actionable and
- * observation-incomplete incidents (which lead the priority order) are shown as whole rows;
- * unclassified, expected, and closed incidents are counts. When any active row is not shown, a
- * count line gives the exact total, shown, omitted, and an incident cursor at the first unshown row.
- *
- * The result never exceeds `maxBytes` and is made of whole lines (#325). Under a tight budget it
- * drops, in order: incident rows; the lower-priority notes (closed history, expected, earlier
- * reported); the cursor's retrieval hint; the unclassified count; the cursor; the count line.
- * The correctness note goes last, and only when it alone does not fit: it is never cut mid-sentence.
- */
 export function formatTerminalIncidentSummary(state, options) {
     const active = activeFailures(state);
-    // Counts, rows, and the cursor cover only incidents that need action; the rest is history.
     const lines = formatFailureLines(state, { detail: options.detail });
     const total = lines.length;
     const parts = terminalFailureParts(state, active.map((x) => x.id));
     const quiet = quietFailureLine(state);
-    // Nothing needs action: one short history line (no cursor) and, when tool failures stay
-    // unclassified, the correctness note.
     const notes = total === 0 && quiet ? [quiet, ...parts.notes.filter((x) => x === CORRECTNESS_NOTE)] : parts.notes;
     if (total === 0 && notes.length === 0)
         return { text: "", total: 0, represented: 0, omitted: 0 };
@@ -880,15 +719,11 @@ export function formatTerminalIncidentSummary(state, options) {
         return { text: parts.filter((x) => Boolean(x)).join("\n"), total, represented: shown, omitted,
             ...(omitted > 0 && mode !== "none" ? { nextCursor: incidentCursorAt(state, shown, options.resource, { detail: options.detail }) } : {}) };
     };
-    // 1. Drop incident rows, lowest priority first, keeping every note and the count line with its cursor.
     for (let shown = lines.length; shown >= 0; shown -= 1) {
         const parts = [header(shown, "full"), ...lines.slice(0, shown), ...notes];
         if (fits(parts))
             return done(parts, shown, "full");
     }
-    // 2. No rows. Then, in order: the lower-priority notes (history, expected, earlier reported), the
-    //    cursor's retrieval hint, the unclassified count, the cursor, and the count line. The
-    //    correctness note goes last, and only when it alone does not fit.
     const correctness = notes.filter((x) => x === CORRECTNESS_NOTE);
     const unclassified = notes.filter((x) => x === parts.unclassifiedNote);
     const low = notes.filter((x) => !correctness.includes(x) && !unclassified.includes(x));
@@ -906,12 +741,6 @@ export function formatTerminalIncidentSummary(state, options) {
     }
     return done([], 0, "none");
 }
-/**
- * Incidents due for a notification. Terminal: every current unresolved incident not yet delivered
- * (reported once, then receipted). Running: observation gaps immediately (unless the consumer
- * defers them to its terminal/health callback), actionable incidents after the grace period;
- * a single agent tool failure is left to the agent that owns it.
- */
 export function pendingFailureAttention(state, now, options = {}) {
     const due = activeFailures(state).filter((x) => x.status === "unresolved" && !Object.hasOwn(state.delivered, x.id) &&
         (options.terminal || (x.category === "observation-incomplete" ? !options.deferObservationGaps
@@ -930,8 +759,6 @@ const pendingWrites = new Map();
 const knownJournals = new Map();
 function appendRecord(path, record) {
     mkdirSync(dirname(path), { recursive: true });
-    // A durable existence marker distinguishes a lost journal from a run that has
-    // never observed a failure, including after a process restart.
     try {
         closeSync(openSync(`${path}.observed`, "wx", 0o600));
     }
@@ -941,8 +768,6 @@ function appendRecord(path, record) {
     }
     appendFileSync(path, "\n" + JSON.stringify(record) + "\n", { mode: 0o600 });
 }
-/** Retry unpersisted evidence and receipts on every observation/read. Pending
- * receipts count as handed off in this process, preventing notification storms. */
 export function readFailureState(path) {
     const pending = pendingWrites.get(path);
     while (pending?.length) {
@@ -962,7 +787,6 @@ export function readFailureState(path) {
         state = reduceFailure(state, record.event, record.observedAt);
     return remaining?.length ? storageProblem(state, "Failure evidence could not be persisted") : state;
 }
-/** Read-only projection: never retries or appends process-local pending writes. */
 export function readFailureStateReadOnly(path) { return readStoredState(path); }
 function readStoredState(path) {
     let source;
@@ -1024,7 +848,6 @@ export function observeFailures(path, events, now = Date.now()) {
             if (!prior || prior.status !== "unresolved" || !raw.incidents?.includes(prior.id))
                 continue;
         }
-        // Rejected dispositions are never journaled or marked seen.
         if (raw.kind === "disposition" && validateDisposition(state, raw))
             continue;
         if (raw.permissionBlockers !== undefined && raw.kind !== "disposition")
@@ -1059,11 +882,6 @@ export function failureAttentionHandled(state, incidents) {
 export function markFailureAttentionDelivered(path, pending, at = Date.now()) {
     return observeFailures(path, [{ id: `delivered:${pending.key}`, operation: "attention-delivery", kind: "delivered", incidents: pending.incidents }], at);
 }
-/**
- * Append one explicit disposition. Validation happens before the journal write; a rejected
- * request (unknown, already disposed, missing reason or evidence) writes nothing. Replaying an
- * already accepted event id is an idempotent success.
- */
 export function disposeIncidents(path, event, now = Date.now()) {
     const state = readFailureState(path);
     if (event.kind !== "disposition")

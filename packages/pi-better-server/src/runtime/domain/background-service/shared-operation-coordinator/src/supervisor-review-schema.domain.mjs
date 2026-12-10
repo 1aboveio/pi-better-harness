@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/supervisor-review-schema.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/supervisor-review-schema.ts. Do not edit directly.
 export const SUPERVISOR_RECIPIENT_INDEX = `CREATE INDEX IF NOT EXISTS supervisor_recipient ON supervisor_reviews(
     json_extract(owner_json, '$.workspace'), json_extract(owner_json, '$.sessionId'), seq)
     WHERE decision = 'confirmed' AND json_extract(owner_json, '$.kind') = 'parent-session'
@@ -9,7 +8,6 @@ export const SUPERVISOR_DELIVERY_CLAIMS_DDL = `CREATE TABLE IF NOT EXISTS superv
     claim_id TEXT NOT NULL,
     writer_id TEXT NOT NULL
 )`;
-// Install additively so a compatible older writer still advances the new recipient's cursor.
 export const SUPERVISOR_RECIPIENT_REVISION_DDL = `CREATE TRIGGER IF NOT EXISTS supervisor_recipient_enqueue
     AFTER INSERT ON supervisor_review_deliveries WHEN NEW.status = 'pending' BEGIN
     INSERT INTO coordinator_state(key, value)

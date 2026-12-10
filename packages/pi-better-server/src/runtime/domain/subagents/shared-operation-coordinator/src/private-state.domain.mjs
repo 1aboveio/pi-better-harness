@@ -1,11 +1,9 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/private-state.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/private-state.ts. Do not edit directly.
 import { closeSync, lstatSync, opendirSync, openSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { databaseSync } from "./sqlite.domain.mjs";
 import { StoreError } from "./errors.domain.mjs";
 import { windowsSharedState } from "./windows-shared-state.domain.mjs";
-/** Enrolled stores require a protected, canonical POSIX state directory. */
 export function prepareEnrolledPath(path) {
     const uid = process.getuid?.();
     const refuse = () => new StoreError("coordination-compatibility", "Enrolled coordination requires a canonical private POSIX state directory and private regular SQLite files.");
@@ -52,7 +50,6 @@ export function assertSharedBackgroundSupervisorState(path, initializing) {
         directory.closeSync();
     }
 }
-/** The ordinary coordinator name must remain unavailable to shared execution. */
 export function prepareSharedBackgroundPath(path) {
     const root = dirname(path);
     const uid = process.getuid?.();
@@ -76,7 +73,6 @@ export function prepareSharedBackgroundPath(path) {
         throw refuse();
     const existing = lstatSync(path, { throwIfNoEntry: false });
     for (const suffix of ["", "-wal", "-shm", "-journal"]) {
-        // Preserve data from the earlier pilot and any legacy state at its old filename.
         if (lstatSync(join(root, `operation-coordinator.sqlite${suffix}`), { throwIfNoEntry: false }))
             throw refuse();
         const stat = lstatSync(path + suffix, { throwIfNoEntry: false });

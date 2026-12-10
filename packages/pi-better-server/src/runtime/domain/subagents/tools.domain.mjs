@@ -1,19 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/tools.ts. Do not edit directly.
-/**
- * Model-facing tool definitions — the seam between pi registration and tests.
- *
- * index.ts registers EXACTLY the objects these factories return
- * (`pi.registerTool(subagentListTool(Type))`), so a test that invokes a
- * factory-built tool's `execute` exercises the same handler logic the model
- * reaches — there is no second, drift-prone copy of the list/output/result/
- * stop behavior.
- *
- * The factories take the `Type` schema builder as a parameter instead of
- * importing `@earendil-works/pi-ai` directly: that package only exists inside
- * the pi runtime, and keeping this module free of it lets `node --test` load
- * the handlers with a trivial stub (the parameters schema is inert data as
- * far as `execute` is concerned).
- */
 import { createHash } from "node:crypto";
 import { assignmentFor, projectAssignment, createAssignmentProjector, withAssignmentObservations } from "./assignment-projection.mjs";
 import { readMeta, listRunRecords, effectiveStatus, isFinalResultStatus } from "./registry.domain.mjs";
@@ -26,10 +11,7 @@ import { actionablePermissionBlockers } from "./shared-failure-observations.doma
 import { describeTiming } from "./timing.domain.mjs";
 import { extractChildEventFactsFromLog, loadHealthThresholdsFromConfig, observeRunHealth, } from "./health-observation.domain.mjs";
 import { formatHealthDiagnosticLine, statusThemeColor, truncateToVisibleWidth, } from "./health-surface.mjs";
-/** Observe one run for list/output/result diagnostics (#66/#67). Best-effort. */
 function observeMetaHealth(meta, now = Date.now()) {
-    // Observation uses durable RunStatus (orphaned/lost/running/…); transient
-    // effective "exited" falls back to meta.status so process liveness stays truthful.
     const eff = effectiveStatus(meta);
     const status = eff === "exited" ? meta.status : eff;
     const { facts, rawLog } = extractChildEventFactsFromLog(meta.id, { now });
@@ -42,17 +24,11 @@ function observeMetaHealth(meta, now = Date.now()) {
         startedAt: meta.startedAt,
     });
 }
-/** Health diagnostics plus the harness timing reason (deadline / ceiling / stuck), one line each. */
 function diagnosticLines(meta) {
     const status = String(effectiveStatus(meta));
     return [formatHealthDiagnosticLine(observeMetaHealth(meta)), describeTiming({ ...meta, status: status === "exited" ? meta.status : status })?.line]
         .filter(Boolean).join("\n");
 }
-/**
- * Resolve public output-control names (#321): canonical `max_bytes` / `lines`,
- * deprecated `maxBytes` / `tail_lines`; the canonical name wins when both are
- * given. The payload assemblers only see the normalized `maxBytes` / `lines`.
- */
 function normalizeOutputRequest(params) {
     const controls = readOutputControls(params);
     const { max_bytes: _canonicalBytes, tail_lines: _aliasLines, ...rest } = params;
@@ -66,9 +42,7 @@ const MAX_BYTES_ALIAS_DESCRIPTION = "Deprecated alias for max_bytes. max_bytes w
 const HISTORY_DESCRIPTION = "If true, return an incident page that also lists failure history: unclassified child tool errors, expected failures, and recovered or superseded incidents. Default output lists only failures that need action and counts the rest.";
 const TAIL_DESCRIPTION = "With mode=raw: read from the newest retained byte first instead of byte 0. The page is end-anchored and nextCursor then pages toward the oldest bytes; once the start is reached the cursor reads only bytes appended later. Use this to reach the end of a multi-MB log without paging from byte zero.";
 const INCLUDE_DESCRIPTION = "Explicit opt-in facts omitted by default: \"cost\" adds one token/cost spend line, \"tools\" adds one tool-call count line with the distinct tool names.";
-/** pi's tool-result text shape. */
 export const text = (t) => ({ content: [{ type: "text", text: t }] });
-/** Metadata has its own bounded allowance; it never embeds raw evidence or unbounded history. */
 function permissionDetails(id, maxBytes) {
     const all = actionablePermissionBlockers(readRunFailures(id));
     if (!all.length)
@@ -225,19 +199,12 @@ function displayThemeColor(status) {
     const color = statusThemeColor(status);
     return color === "danger" ? "error" : color;
 }
-/** The session provider bound to this tool call's host context. */
 function forCall(session, ctx) {
     const provider = session.getActiveOrigin;
     if (typeof provider !== "function")
         return session;
     return { ...session, getActiveOrigin: () => provider(ctx) };
 }
-/**
- * Folder this list call runs in. `ctx.cwd` is the foreground's live workspace
- * and wins; a readable origin is the fallback for hosts that omit it. Listing
- * by folder never needs a foreground session id, so an unavailable origin does
- * not narrow the default scope.
- */
 function listCwd(ctx, origin) {
     const ctxCwd = ctx?.cwd;
     if (typeof ctxCwd === "string" && ctxCwd !== "")
@@ -315,8 +282,6 @@ export function subagentListTool(Type, baseSession = {}) {
             const index = listRunRecords();
             const metas = index.metas;
             const resolved = resolveActiveOrigin(session);
-            // List scope is a folder, not a session: peers in the same folder
-            // are listed even when they were spawned by another foreground.
             const cwd = listCwd(ctx, resolved.origin);
             const scopeKey = listFolderScopeKey(p.all === true, cwd);
             const project = createAssignmentProjector();
@@ -384,7 +349,6 @@ export function subagentListTool(Type, baseSession = {}) {
         },
     };
 }
-// ---- subagent_output ------------------------------------------------------
 export function subagentOutputTool(Type, baseSession = {}) {
     return {
         name: "subagent_output",
@@ -430,7 +394,6 @@ export function subagentOutputTool(Type, baseSession = {}) {
         },
     };
 }
-// ---- subagent_result ------------------------------------------------------
 export function subagentResultTool(Type, baseSession = {}) {
     return {
         name: "subagent_result",
@@ -474,12 +437,8 @@ export function subagentResultTool(Type, baseSession = {}) {
             if (access.kind === "denied")
                 return subagentResultText(access.payload);
             const meta = access.meta;
-            // A saved result remains readable after its row leaves the live observation.
             const observed = access.retained ? undefined : await session.observeAssignment?.(meta.id);
             const outcome = meta.assignment ? baseSession.inspectOutcome?.(meta, params, ctx) : undefined;
-            // Exact inspection has already checked recipient and read authority.
-            // Its immutable terminal record supersedes an older shared projection
-            // without adding another read or changing the snapshot provenance.
             const inspected = outcome;
             const assignment = inspected?.outcome ? projectAssignment(meta, effectiveStatus(meta), {
                 verified: true, waits: inspected.dependencies ?? [], ...{ outcome: inspected.outcome },
@@ -513,13 +472,6 @@ export function subagentResultTool(Type, baseSession = {}) {
         },
     };
 }
-// ---- subagent_stop --------------------------------------------------------
-/**
- * Stop is the one tool with a UI side effect (widget redraw after a kill);
- * the caller injects it so the factory stays loadable without a TUI context.
- * The hook receives the run id so the host can also queue the run's one
- * terminal completion callback (#624).
- */
 export function subagentStopTool(Type, deps = {}) {
     return {
         name: "subagent_stop",
@@ -536,18 +488,12 @@ export function subagentStopTool(Type, deps = {}) {
         }),
         async execute(_id, params) {
             const p = params;
-            // Shared stop semantics with the TUI navigator close action (#44/#68):
-            // stopRun rereads meta + effective status from disk before acting.
             const outcome = stopRun(p.id);
             if (outcome.action === "purged") {
-                // No run record exists, so the stop hook's completion half is a
-                // no-op (#624); the widget/ticker refresh still applies.
                 deps.onStopped?.(p.id);
                 return text(`Removed abandoned launch record ${p.id} (no run metadata was written, so no child ever ran).`);
             }
             if (outcome.action === "preserved") {
-                // Nothing stopped: a live run owes no terminal completion, so the
-                // stop hook is deliberately not fired here (#624).
                 return text(outcome.status === "launching"
                     ? `Preserved ${p.id}: a launch is still preparing it (no metadata yet), so nothing was removed. Retry after it publishes, or after it fails.`
                     : `Preserved ${p.id}: a concurrent launch published this run (${outcome.status}), so nothing was removed. Call subagent_stop again to stop the run.`);

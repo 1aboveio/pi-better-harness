@@ -86,8 +86,6 @@ export function createDirectBackgroundFrontend(pi, observeTask) {
                 throw new DirectPreflightFailure("unsafe-trust-boundary", "direct-storage", `Unsafe Direct Background agent directory alias at ${configuredRoot}`);
             }
             const root = realpathSync(configuredRoot);
-            // Pi may create its config root with mode 0755. The root must reject
-            // other writers, and the directory holding task data must be private.
             const stat = lstatSync(root);
             if (!stat.isDirectory() || (process.platform === "win32"
                 ? !isPrivateRuntimePath(root, stat)
@@ -219,7 +217,6 @@ export function createDirectBackgroundFrontend(pi, observeTask) {
                     }
                 }
                 finally {
-                    // The stop path publishes terminal metadata while shutdown is draining.
                     offMeta();
                     clearTimeout(timer);
                     records.clear();

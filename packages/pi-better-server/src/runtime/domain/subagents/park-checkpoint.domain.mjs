@@ -1,7 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-subagents/park-checkpoint.ts. Do not edit directly.
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
-/** Proof of a saved tool result, never a request to rewrite native history. */
 export function captureParkCheckpoint(input) {
     if (!input.sessionId || !input.toolCallId || !input.waitId || !Number.isSafeInteger(input.generation) || input.generation < 1) {
         throw new Error('Invalid park checkpoint identity');
@@ -29,7 +28,7 @@ export function captureParkCheckpoint(input) {
     try {
         parsed = JSON.parse(text);
     }
-    catch { /* Structured details remain authoritative when present. */ }
+    catch { }
     const wait = marker ?? parsed?.operationWait;
     if (wait?.waitId !== input.waitId || wait?.generation !== input.generation)
         throw new Error('Persisted wait result does not match the registered wait generation');
@@ -41,7 +40,6 @@ export function captureParkCheckpoint(input) {
     return { version: 1, ...input, sessionFile, entryId: last.id, prefixBytes: bytes.length,
         prefixSha256: createHash('sha256').update(bytes).digest('hex') };
 }
-/** Appends are allowed after resume, but replacement/truncation cannot impersonate a checkpoint. */
 export function verifyParkCheckpoint(checkpoint) {
     if (checkpoint.version !== 1 || !Number.isSafeInteger(checkpoint.prefixBytes) || checkpoint.prefixBytes < 1 || checkpoint.prefixBytes > 64 * 1024 * 1024) {
         throw new Error('Unsupported park checkpoint');
