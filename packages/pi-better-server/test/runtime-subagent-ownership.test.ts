@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 
 test("management handoff refuses live legacy managers and unknown writers, and isolates other roots", async () => {
   const domain = "../src/runtime/domain/subagents/";
-  const { assertSubagentHandoff } = await import(domain + "managed-launch-ownership.ts");
+  const { assertSubagentHandoff } = await import(domain + "managed-launch-ownership.domain.mjs");
   // Only OS observations are substituted; the production handoff decision runs unchanged.
   const starts = new Map<number, string | undefined>([[10, "manager"], [20, "worker"]]);
   const probe = { pidExists: (pid: number) => starts.has(pid), startToken: (pid: number) => starts.get(pid) };
