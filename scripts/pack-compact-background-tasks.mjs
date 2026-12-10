@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { transformSync } from "esbuild";
 import ts from "typescript";
 import { selectPackedResult } from "./stage-harness-dependencies.mjs";
@@ -10,10 +10,9 @@ import { selectPackedResult } from "./stage-harness-dependencies.mjs";
 const root = resolve(import.meta.dirname, "..");
 const workspace = "pi-better-background-tasks";
 const packageDir = join(root, "packages", workspace);
-const modules = [
-  "src/observed-waits.ts", "src/runtime.ts", "src/tools.ts",
-  "src/shared-navigator.ts", "src/shared-log-utils.ts", "src/output.ts",
-];
+// Keep stateful TypeScript dependencies in Pi's TypeScript loader. A native
+// ESM sidecar may otherwise load another copy of the Direct task registry.
+const modules = ["src/shared-log-utils.ts"];
 
 function pack(cwd, destination, args) {
   const npmArgs = ["pack", "--dry-run=false", "--json", "--pack-destination", destination, ...args];
@@ -28,24 +27,18 @@ function pack(cwd, destination, args) {
   return result;
 }
 
-function resolveLocalImports(code, file) {
+function verifyLeafModule(code, file) {
   const parsed = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-  const replacements = [];
   function visit(node) {
     let specifier;
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) specifier = node.moduleSpecifier;
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) specifier = node.arguments[0];
-    if (specifier && ts.isStringLiteral(specifier) && /^(?:\.\/|\.\.\/).*\.js$/.test(specifier.text)) {
-      const typedPath = specifier.text.replace(/\.js$/, ".ts");
-      if (!existsSync(resolve(dirname(file), specifier.text)) && existsSync(resolve(dirname(file), typedPath))) {
-        replacements.push({ start: specifier.getStart(parsed), end: specifier.end, value: JSON.stringify(typedPath) });
-      }
+    if (specifier && (!ts.isStringLiteral(specifier) || !specifier.text.startsWith("node:"))) {
+      throw new Error(`Compact module must only import Node built-ins: ${file}`);
     }
     ts.forEachChild(node, visit);
   }
   visit(parsed);
-  for (const { start, end, value } of replacements.reverse()) code = code.slice(0, start) + value + code.slice(end);
-  return code;
 }
 
 if (process.argv.length !== 3) throw new Error("Usage: npm run pack:compact-background -- <output-directory>");
@@ -91,9 +84,10 @@ try {
     const specifier = JSON.stringify(`./${basename(runtime)}`);
     const typesPath = join(declarations, path.replace(/\.ts$/, ".d.ts"));
     const types = readFileSync(typesPath, "utf8");
-    // These six modules may be imported by their original paths by runtime and type consumers.
+    // Preserve the original path for runtime and type consumers.
     writeFileSync(source, `export * from ${specifier};\n${/\bexport default\b/.test(types) ? `export { default } from ${specifier};\n` : ""}`);
-    writeFileSync(join(stage, runtime), resolveLocalImports(code, source));
+    verifyLeafModule(code, runtime);
+    writeFileSync(join(stage, runtime), code);
     writeFileSync(join(stage, declaration), types);
     added.push(runtime, declaration);
   }

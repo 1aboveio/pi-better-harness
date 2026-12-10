@@ -187,10 +187,8 @@ jobs:
               check_pack_file /tmp/package-pack.json src/observed-waits.ts
               check_pack_file /tmp/package-pack.json src/supervisor/generated/runner.mjs
               check_pack_file /tmp/package-pack.json src/supervisor/generated/store.mjs
-              for module in observed-waits runtime tools shared-navigator shared-log-utils output; do
-                check_pack_file /tmp/package-pack.json "src/$module.compact.mjs"
-                check_pack_file /tmp/package-pack.json "src/$module.compact.d.mts"
-              done
+              check_pack_file /tmp/package-pack.json src/shared-log-utils.compact.mjs
+              check_pack_file /tmp/package-pack.json src/shared-log-utils.compact.d.mts
               ;;
             pi-better-sandbox)
               check_pack_file /tmp/package-pack.json index.ts
