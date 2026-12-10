@@ -38,10 +38,23 @@ export function sessionDetail(interactive, observeSession) {
   status.setAttribute("role","status"); foot.className = "detail-footer"; foot.append(status);
   panel.append(bar,screen,foot);
   const meta = element("dl"); info.append(element("h2","Session details"),meta); grid.append(panel,info);
+  const replay = element("a", "Replay from here");
+  replay.hidden = true;
+  info.append(replay);
   document.getElementById("content").append(grid);
   const observe = observeSession?.(info);
   function describe(row) {
     const id = observedSessionId(row);
+    replay.hidden = !id;
+    if (id) {
+      const selection = new URLSearchParams({target:"instruction", sessionId:id});
+      const page = new URLSearchParams(location.search);
+      for (const key of ["branchId", "entryId"]) {
+        const value = page.get(key) || row[key];
+        if (value) selection.set(key, value);
+      }
+      replay.href = "/experiments/replay?" + selection;
+    }
     const folder = row.cwd?.split("/").filter(Boolean).at(-1);
     const title = row.name && row.name !== id ? row.name : folder ? "Session in " + folder : "Session";
     document.getElementById("title").textContent = title;

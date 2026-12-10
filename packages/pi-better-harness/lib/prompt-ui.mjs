@@ -224,6 +224,7 @@ async function refresh(preferredEvidence) {
   el("active-id").title = state.active || "";
   if (previous !== selected) { rows = structuredClone(state.modules); focused = rows[0]; }
   options("revisions", state.records, selected);
+  el("prompt-experiment").href = "/experiments/replay?" + new URLSearchParams({target:"instruction", kind:"harness", candidate:selected});
   const fields = { Source: state.source, Active: state.active, Selected: selected, Parent: state.parent ?? "Bundled",
     Installed: state.installedRevision ?? state.source };
   const modelPrompt = state.session?.codexModelPrompt;
@@ -369,6 +370,7 @@ async function showTemplate(reloadCatalog = false) {
   const request = ++templateRequest;
   const message = el("template-message"), source = el("template-source"), model = el("template-model");
   el("template-result").hidden = true;
+  el("template-experiment").hidden = true;
   el("template-text").textContent = "";
   message.textContent = "Loading template…";
   try {
@@ -402,6 +404,9 @@ async function showTemplate(reloadCatalog = false) {
     el("template-upstream").textContent = result.tag + " · " + result.commit.slice(0, 10);
     el("template-upstream").href = "https://github.com/openai/codex/blob/" + encodeURIComponent(result.commit) + "/codex-rs/models-manager/models.json";
     el("template-text").textContent = result.text;
+    el("template-experiment").href = "/experiments/replay?" + new URLSearchParams({target:"instruction", kind:"model-template",
+      tag:result.tag, candidate:result.model, revision:result.sha256});
+    el("template-experiment").hidden = false;
     message.textContent = ""; el("template-result").hidden = false;
   } catch (e) {
     if (request === templateRequest) message.textContent = e.message;
@@ -410,6 +415,7 @@ async function showTemplate(reloadCatalog = false) {
 el("template-source").onchange = el("template-model").onchange = () => showTemplate();
 el("template-refresh").onclick = () => showTemplate(true);
 function tab(view) {
+  el("prompt-experiment-row").hidden = view === "templates";
   const returning = view === "edit" && el("edit").hidden;
   history.replaceState(null,"","/prompts/" + view);
   for (const b of document.querySelectorAll("[data-view]")) {

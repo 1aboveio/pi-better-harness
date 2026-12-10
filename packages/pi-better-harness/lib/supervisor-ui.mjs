@@ -538,6 +538,13 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     const heading = element("summary", label, "supervisor-event-heading");
     heading.append(element("span", `${row.gate.source} ${state(row.gate.result)}`, "pill"), instant(row.at));
     details.append(heading, element("p", row.gate.reason));
+    const experimentSource = new URLSearchParams({target:"supervisor", kind:"profile", sessionId:row.sessionId, eventId:row.id});
+    if (row.targetLog?.branchId) experimentSource.set("branchId", row.targetLog.branchId);
+    if (row.targetLog?.entryId) experimentSource.set("entryId", row.targetLog.entryId);
+    const experimentActions = element("div", undefined, "actions");
+    experimentActions.append(link("Replay event", "/experiments/replay?" + experimentSource),
+      link("Add to dataset", "/experiments/datasets?" + experimentSource));
+    details.append(experimentActions);
     if (row.gate.mode) appendRecord(details, "Gate", {
       Mode: row.gate.mode,
       ...(row.gate.failure && { [row.gate.mode === "Auto" ? "Fallback reason" : "Classifier failure"]: row.gate.failure }),

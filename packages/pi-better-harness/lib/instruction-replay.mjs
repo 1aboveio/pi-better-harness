@@ -43,23 +43,32 @@ function replaceOnce(text, before, after) {
   return text.replace(before, () => after);
 }
 
-function agentsFile(input, revision, scope) {
-  const { path } = revision;
+export function retainedAgentsFile(input, scope, path) {
   const root = scope === "global" ? input.agentDirectory : input.projectRoot;
-  if (!root || typeof path !== "string" || !isAbsolute(path) || !["AGENTS.md", "CLAUDE.md"].includes(basename(path)))
-    throw Error("Historical context file identity is unavailable");
-  const directory = relative(root, dirname(path));
-  const cwd = relative(dirname(path), input.workspace);
+  if (!root || !["global", "project", "directory"].includes(scope)) throw Error("Historical context file identity is unavailable");
+  const valid = file => typeof file === "string" && isAbsolute(file) && ["AGENTS.md", "CLAUDE.md"].includes(basename(file));
   const within = value => value !== ".." && !value.startsWith(`..${sep}`) && !isAbsolute(value);
-  if (scope === "directory" ? !directory || !within(directory) || !within(cwd) : !!directory)
-    throw Error("Selected context file is outside the historical instruction scope");
-  const section = input.sections.find(item => item.name === "project_context" || item.name === "system");
+  const inScope = file => {
+    const directory = relative(root, dirname(file));
+    return scope === "directory" ? !!directory && within(directory) && within(relative(dirname(file), input.workspace)) : !directory;
+  };
+  if (path !== undefined && !valid(path)) throw Error("Historical context file identity is unavailable");
+  if (path !== undefined && !inScope(path)) throw Error("Selected context file is outside the historical instruction scope");
+  const section = input.sections.find(item => item.name === "project_context") ?? input.sections.find(item => item.name === "system");
   const context = section?.name === "project_context" ? section.text : /<project_context>\n([\s\S]*?)\n<\/project_context>/.exec(section?.text ?? "")?.[1];
-  const header = `<project_instructions path="${path}">\n`;
-  const parts = context?.split(header);
-  if (parts?.length !== 2 || !parts[1].includes("\n</project_instructions>")) throw Error("Selected context file was not retained as loaded");
-  const loaded = parts[1].split("\n</project_instructions>")[0];
+  const matches = [...(context ?? "").matchAll(/^<project_instructions path="([^"\r\n]+)">\n([\s\S]*?)\n<\/project_instructions>$/gm)]
+    .filter(([, file]) => path === undefined ? valid(file) && inScope(file) : path === file);
+  if (!matches.length) throw Error("Selected context file was not retained as loaded");
+  if (matches.length > 1) throw Error("Selected context file is ambiguous in retained instructions. Choose a unique retained path.");
+  const [, file, loaded] = matches[0];
+  return { section, path:file, loaded };
+}
+
+function agentsFile(input, revision, scope) {
+  if (typeof revision.path !== "string") throw Error("Historical context file identity is unavailable");
+  const { section, path, loaded } = retainedAgentsFile(input, scope, revision.path);
   if (loaded !== revision.before) throw Error("Selected context file bytes differ from the historical load");
+  const header = `<project_instructions path="${path}">\n`;
   const trailer = "\n</project_instructions>";
   return { section, before: header + loaded + trailer, after: header + revision.after + trailer };
 }

@@ -139,6 +139,33 @@ mark { background: #d3eecf; color: var(--ink) }
 .revision-bar strong { font: 14px var(--mono) } .tabs { margin: 14px 0 18px; border-bottom: 1px solid var(--line) }
 .tabs button { border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; padding: 8px 12px }
 .tabs [aria-current=true] { border-color: var(--green); color: var(--green) }
+.experiment-tabs { display: flex; flex-wrap: wrap; gap: 4px }
+.experiment-tabs a { padding: 8px 12px; border-bottom: 3px solid transparent }
+.experiment-tabs a[aria-current=page] { color: var(--green); border-color: var(--green); font-weight: 650 }
+.experiment-tabs a:focus-visible, .experiments :focus-visible { outline: 2px solid var(--green); outline-offset: 2px }
+.experiments { display: grid; gap: 16px; overflow-wrap: anywhere; min-width: 0 }
+.experiment-panel { padding: 16px 20px; min-width: 0 }
+.experiment-panel h2 { margin: 0 0 12px }
+.experiment-panel label { display: block; min-width: 0; margin: 0 0 8px }
+.experiment-panel label :is(select,input:not([type=checkbox]),textarea) { display: block; width: 100%; min-width: 0; margin-top: 4px }
+.experiment-panel button { margin: 4px 8px 4px 0 }
+.experiment-panel p { white-space: pre-wrap }
+.experiment-panel pre { white-space: pre-wrap; overflow-wrap: anywhere }
+.experiment-split, .experiment-pair, .experiment-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px }
+.experiment-split { grid-template-columns: minmax(0,1.35fr) minmax(0,1fr) }
+.experiment-detail { margin-block: 8px; padding-block: 6px; border-block-end: 1px solid var(--line) }
+.experiment-history { margin: 0; padding: 0; list-style: none }
+.experiment-history li, .experiment-pair { padding: 10px 0; border-block-end: 1px solid var(--line) }
+.experiment-pair > div { min-width: 0 }
+.experiment-comparison { margin-top: 16px }
+.experiment-comparison time { display: block; margin-top: 10px; font-family: var(--mono) }
+.experiment-mobile-label { display: none }
+@media(max-width: 760px) {
+  .experiment-split, .experiment-pair, .experiment-fields { grid-template-columns: minmax(0,1fr) }
+  .experiment-panel { padding: 14px }
+  .experiment-comp-head { display: none }
+  .experiment-mobile-label { display: inline; font-weight: 650 }
+}
 .template-selectors { display: flex; flex-wrap: wrap; gap: 14px }
 .template-selectors label { display: grid; gap: 5px; max-width: 100% }
 .template-selectors select { max-width: 100% }
