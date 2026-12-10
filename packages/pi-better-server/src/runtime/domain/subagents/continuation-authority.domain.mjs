@@ -1,6 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-subagents/continuation-authority.ts. Do not edit directly.
 import { parseSubagentTools } from "./shared-task-tools.domain.mjs";
-/** Intersect captured permissions with the current mandatory profile. */
 export function intersectContinuationPermissions(captured, current) {
     if (!captured || !current)
         throw new Error("Continuation permission authority unavailable");

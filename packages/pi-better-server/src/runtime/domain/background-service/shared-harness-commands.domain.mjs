@@ -100,8 +100,6 @@ export function availableActions(actions, links, controls) {
     const contributed = new Set([...links, ...controls].map(item => item.id));
     return actions.filter(action => !action.link || !contributed.has(action.link));
 }
-// Pi may give each extension its own events facade. Discover the owner through
-// the session event bus, including when standalone packages load before Harness.
 export function harnessMenu(pi) {
     let found;
     const channel = "pi-better-harness:command-menu:host";
@@ -122,7 +120,6 @@ export function harnessMenu(pi) {
                 return items?.map(item => ({ ...item, value: match[1] + " " + item.value })) ?? null;
             }
             const partial = prefix.trim();
-            // An exact suggestion would consume Enter in Pi instead of running the action.
             if (host.commands.has(partial))
                 return null;
             return [...host.commands.keys()].filter(name => name.startsWith(partial)).sort().map(name => ({ value: name, label: name }));
@@ -146,7 +143,6 @@ export function harnessMenu(pi) {
                 await host.open(ctx, actions);
                 return;
             }
-            // A standalone installation uses the same grouped controls as the full bundle.
             const { chooseHarnessSetting } = await import("./shared-harness-page.domain.mjs");
             const { createSettingsRegistry } = await import("./shared-harness-registry.domain.mjs");
             const registry = createSettingsRegistry(pi);
@@ -184,7 +180,6 @@ export function harnessMenu(pi) {
         pi.registerCommand(name, entry);
     return host;
 }
-/** Preserve package tools and hooks. Only the package's own command registration is routed. */
 export function withHarnessCommands(install) {
     return (pi, ...args) => {
         if (!pi.registerCommand)

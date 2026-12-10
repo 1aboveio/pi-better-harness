@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-runtime-profile.ts. Do not edit directly.
-// Generated from packages/harness-settings/runtime-profile.ts. Do not edit directly.
 import { readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { managedStartupFailure, readRuntimeModeSnapshot, resolveRuntimeMode } from "./shared-runtime-mode.domain.mjs";
@@ -9,8 +8,6 @@ const key = Symbol.for("pi-better-harness.foreground-profile.v1");
 const profiles = globalThis[key] ??= new Map();
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 function canonicalRoot(agentDir) {
-    // Pi normally creates this directory before loading extensions. A missing
-    // root must not cause observational reads to create it.
     try {
         return realpathSync(agentDir);
     }
@@ -218,7 +215,6 @@ export function foregroundProfile(agentDir, component, participant) {
         profile.join(component, participant);
     return profile;
 }
-/** Inspect an existing decision without registering demand or reading settings. */
 export function observedProfile(agentDir) { return profiles.get(canonicalRoot(agentDir)); }
 export function isHostedRuntime(events) {
     let hosted = false;
@@ -231,7 +227,6 @@ export function managedUnavailable(managed) {
             : "Managed execution was not requested at startup. Select Managed or Auto and start a new Pi process.";
     return new Error(`Managed capability unavailable. ${reason}`);
 }
-/** Cancel the calling operation's wait. The process still owns its one startup. */
 export async function waitForProfile(profile, signal) {
     signal?.throwIfAborted();
     const pending = profile.start();
@@ -243,7 +238,6 @@ export async function waitForProfile(profile, signal) {
         void pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
     });
 }
-// All bundled clients share the last verified successor of a startup owner.
 const successorKey = Symbol.for("pi-better-harness.verified-successors.v1");
 const successors = globalThis[successorKey] ??= new WeakMap();
 export function verifyRuntimeOwner(expected, serverDir, instanceId, buildId) {
@@ -275,7 +269,7 @@ export function verifyRuntimeOwner(expected, serverDir, instanceId, buildId) {
                 }
             }
         }
-        catch { /* Missing or incomplete handoff evidence cannot authorize a different owner. */ }
+        catch { }
     }
     throw Object.assign(new Error("Managed runtime owner changed without a verified handoff to this connection."), { code: "RUNTIME_OWNER_CHANGED" });
 }

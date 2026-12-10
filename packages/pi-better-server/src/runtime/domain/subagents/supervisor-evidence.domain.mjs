@@ -132,7 +132,7 @@ export async function openSupervisorEvidence(scope, selection, permissions, asse
             try {
                 firstRecord = JSON.parse(firstLine);
             }
-            catch { /* Ordinary workspace text need not be JSON. */ }
+            catch { }
             if (firstRecord?.type === "session")
                 throw new Error("supervisor-path-refused");
             return result;
@@ -142,8 +142,6 @@ export async function openSupervisorEvidence(scope, selection, permissions, asse
             throw new Error("supervisor-adapter-refused");
         return grant.read(abort.signal);
     }
-    // Fixed, authenticated local transport. There is no worker-selected URL,
-    // provider entry point, or argument forwarding into a structured grant.
     const server = createServer({ requestTimeout: 5000, headersTimeout: 5000, maxHeaderSize: 4096 }, async (request, response) => {
         if (request.method !== "POST" || request.url !== "/read" || request.headers.authorization !== `Bearer ${token}`) {
             response.writeHead(403).end();

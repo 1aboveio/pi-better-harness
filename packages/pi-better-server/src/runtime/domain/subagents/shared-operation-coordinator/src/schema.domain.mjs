@@ -1,27 +1,9 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/schema.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/schema.ts. Do not edit directly.
-/**
- * Base schema for the durable operation coordinator.
- *
- * The store refuses to open a database whose recorded version it does not
- * understand, and leaves the file untouched. An unreadable or newer database
- * disables the feature; it never deletes records to recover.
- *
- * Uniqueness constraints carry lifecycle invariants into the database itself:
- *
- * - one durable operation per background task id;
- * - one pending wait generation per owner identity (partial unique index);
- * - one active resume claim per wait generation (partial unique index);
- * - one outbox event per terminal revision per wait generation;
- * - one evidence pin per reference and one evidence read per revision.
- */
 import { SCHEMA_VERSION } from "./types.domain.mjs";
 import { StoreError } from "./errors.domain.mjs";
 import { columnText, getRow, getRows, run } from "./sqlite.domain.mjs";
 import { SUPERVISOR_DELIVERY_CLAIMS_DDL, SUPERVISOR_EVENT_DDL, SUPERVISOR_HANDOFF_CHANGES, SUPERVISOR_MEMORY_DDL, SUPERVISOR_RECIPIENT_INDEX, SUPERVISOR_RECIPIENT_REVISION_DDL, SUPERVISOR_REVIEW_DDL } from "./supervisor-review-schema.domain.mjs";
 import { SUPERVISOR_WORK_DDL } from "./supervisor-work.domain.mjs";
-// Enforce the handoff even for an older process still using its bundled store.
-// Unknown legacy scopes conservatively conflict with any managed root scope.
 const RESULT_ADMISSION_FENCE = `CREATE TRIGGER IF NOT EXISTS result_scope_admission_v1
     BEFORE INSERT ON operations
     WHEN NEW.observer_kind = 'local-supervisor'
@@ -70,7 +52,6 @@ const EXPIRY_INDEXES = [
 const ASSIGNMENT_CLEANUP_INDEX = `CREATE INDEX IF NOT EXISTS operations_assignment_cleanup
     ON operations (operation_id, assignment_attempt_id)
     WHERE assignment_attempt_id IS NOT NULL`;
-// Terminal evidence is written before the operation's terminal revision in the same transaction.
 function needsAssignmentCleanup(row) {
     return `(${row}.terminal_revision = 0 OR ${row}.terminal_outcome = 'lost' OR EXISTS (
         SELECT 1 FROM operation_evidence e WHERE e.operation_id = ${row}.operation_id
@@ -80,7 +61,6 @@ function needsAssignmentCleanup(row) {
 const CLEANUP_FOR_ASSIGNMENT = `SELECT op.operation_id, op.supervision_host_id
     FROM assignment_attempts a JOIN operations op ON op.assignment_attempt_id = a.attempt_id
     WHERE a.assignment_id = NEW.assignment_id AND ${needsAssignmentCleanup("op")}`;
-// Triggers also cover older processes that still have an open coordinator connection.
 const PENDING_CLEANUP_DDL = [
     `CREATE TABLE IF NOT EXISTS assignment_cleanup_pending (
         operation_id TEXT PRIMARY KEY REFERENCES operations(operation_id),
@@ -106,7 +86,6 @@ const PENDING_CLEANUP_DDL = [
         DELETE FROM assignment_cleanup_pending WHERE operation_id = substr(NEW.key, length('assignment-cleanup-verified:') + 1);
     END`,
 ];
-// Legacy Windows clients can keep writing through an open connection after migration.
 const WINDOWS_CLEANUP_PROOF_GUARD = `CREATE TRIGGER assignment_cleanup_windows_proof BEFORE INSERT ON coordinator_state
     WHEN NEW.key GLOB 'assignment-cleanup-verified:*' AND NEW.value IS NOT (
         SELECT 'v2:' || launch_token FROM operations
@@ -172,9 +151,6 @@ const DDL = [
     `CREATE INDEX operations_phase ON operations (phase)`,
     `CREATE INDEX operations_running_supervisor ON operations (phase, supervision_host_id)`,
     ASSIGNMENT_CLEANUP_INDEX,
-    // Discovery leadership is separate from per-operation supervision. The token
-    // fences stale acquisition and release; the host id is checked with process
-    // identity before a replacement.
     `CREATE TABLE discovery_claims (
         scope TEXT PRIMARY KEY,
         host_id TEXT NOT NULL,
@@ -182,8 +158,6 @@ const DDL = [
         claimed_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
     )`,
-    // Small shared state for change notification. The table is additive so an
-    // older reader that understands schema version 1 can safely ignore it.
     `CREATE TABLE coordinator_state (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -222,7 +196,6 @@ const DDL = [
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (wait_id, generation)
     )`,
-    // At most one generation per owner identity (session + branch) may be pending.
     `CREATE UNIQUE INDEX waits_one_pending_per_owner
         ON waits (owner_kind, owner_session_id, coalesce(owner_branch_id, ''))
         WHERE phase NOT IN ('consumed', 'cancelled') AND dispatch_disarmed = 0`,
@@ -342,10 +315,6 @@ const SCHEMA_VERSION_KEY = "schema_version";
 function existingTables(ctx) {
     return getRows(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).map((row) => columnText(row, "name"));
 }
-/**
- * Create the schema on an empty database, or verify the recorded version.
- * Any mismatch refuses without modifying the file.
- */
 export function ensureSchema(ctx, initialSchema = SCHEMA_VERSION) {
     const tables = existingTables(ctx);
     const hasMeta = tables.includes("schema_meta");
@@ -376,7 +345,6 @@ export function ensureSchema(ctx, initialSchema = SCHEMA_VERSION) {
     }
     if (recorded < SCHEMA_VERSION) {
         ctx.transaction(() => {
-            // Another opener may have finished the upgrade before we acquired the write lock.
             const current = readSchemaVersion(ctx);
             if (current === SCHEMA_VERSION)
                 return;
@@ -453,7 +421,6 @@ function ensureAssignmentCleanupSchema(ctx) {
             return;
         if (createQueue) {
             ctx.db.exec(ASSIGNMENT_ATTEMPTS_DDL);
-            // Legacy writers leave the nullable provenance unset.
             if (!hasColumn())
                 ctx.db.exec(`ALTER TABLE operations ADD COLUMN ${ASSIGNMENT_ATTEMPT_COLUMN}`);
             ctx.db.exec(ASSIGNMENT_CLEANUP_INDEX);
@@ -462,7 +429,6 @@ function ensureAssignmentCleanupSchema(ctx) {
         }
         if (installGuard) {
             ctx.db.exec(WINDOWS_CLEANUP_PROOF_GUARD);
-            // Discard marks from writers which treated an unsupported Windows group probe as proof.
             ctx.db.exec(`DELETE FROM coordinator_state WHERE key GLOB 'assignment-cleanup-verified:*' AND value IS NOT (
                 SELECT 'v2:' || launch_token FROM operations
                 WHERE operation_id = substr(coordinator_state.key, length('assignment-cleanup-verified:') + 1))`);
@@ -475,14 +441,7 @@ function ensureAssignmentCleanupSchema(ctx) {
                 WHERE key = 'assignment-cleanup-verified:' || op.operation_id)`);
     });
 }
-/**
- * Schema version 1 is extended additively: older readers ignore the new column,
- * index and tables, so a live session on the previous build does not lose its
- * records during a rolling upgrade. Missing additions are created once on open.
- */
 function ensureAdditiveSchema(ctx) {
-    // Schema/index creation is atomic; legacy obligation seeding is performed
-    // separately in bounded batches by the canonical manager.
     ctx.transaction(() => { for (const statement of BACKGROUND_CALLBACK_DDL)
         ctx.db.exec(statement); });
     const hasColumn = () => getRows(ctx, "PRAGMA table_info(operations)").some((row) => columnText(row, "name") === "supervision_host_id");
@@ -526,7 +485,6 @@ function ensureAdditiveSchema(ctx) {
         ctx.db.exec(RESULT_ADMISSION_FENCE);
     });
 }
-/** Test and diagnostic seam: read the recorded schema version without opening a store. */
 export function readSchemaVersion(ctx) {
     const row = getRow(ctx, "SELECT value FROM schema_meta WHERE key = ?", SCHEMA_VERSION_KEY);
     return row ? Number(columnText(row, "value")) : null;

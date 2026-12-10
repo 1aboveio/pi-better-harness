@@ -1,30 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/sandbox.ts. Do not edit directly.
-/**
- * Background launch sandbox policy. New publishers provide a separate Background
- * tasks profile; older publishers retain the historical Main-policy behavior.
- * Every task keeps its policy snapshot for its whole lifetime.
- *
- * `pi-better-sandbox` owns the foreground policy and publishes an immutable
- * snapshot of it on `pi.events`. This module is the consumer side of that wire
- * contract: it mirrors the latest snapshot, and turns it into a confined
- * command at the moment a local task launches.
- *
- * Two rules make the behaviour predictable:
- *
- * 1. **Snapshot at launch, never a live reference.** The wrapped executable and
- *    argv are resolved once, when the task starts, and are what the task keeps
- *    running. A later `/harness-settings sandbox off` or deny-rule change therefore reaches only
- *    tasks launched after it.
- * 2. **Opt-in, then fail closed.** `inactive` and explicitly `disabled` states
- *    launch unconfined. Once foreground policy says confinement applies, a
- *    missing or unusable backend blocks the launch and is never retried
- *    unconfined behind the operator's back.
- *
- * The contract is duplicated here rather than imported: `pi-better-sandbox` is
- * an optional peer that this package must keep working without. Two channel
- * names and a payload shape are the entire coupling, and both packages own
- * tests that pin them.
- */
 import { accessSync, constants, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, resolve } from "node:path";
@@ -45,27 +19,13 @@ function backgroundDiagnostics(policy) {
         return undefined;
     }
 }
-/**
- * What an operator can do about a missing backend here.
- *
- * A background task inherits the session's foreground policy, so its remedy is
- * the session's: the slash command. `sandbox:false` is the subagent tool's
- * opt-out and means nothing on this surface. The text is duplicated rather than
- * imported for the same reason the rest of this contract is — `pi-better-sandbox`
- * is an optional peer.
- */
 export const FOREGROUND_SANDBOX_REMEDY = "Change the controlling Sandbox column in /harness-settings sandbox, or work in a session that has a backend.";
-/** Channel `pi-better-sandbox` publishes every effective-policy change on. */
 export const FOREGROUND_SANDBOX_POLICY_CHANNEL = "pi-better-sandbox:policy";
-/** Channel a consumer emits on to ask for the current policy. */
 export const FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL = "pi-better-sandbox:policy-request";
-/** Largest single-command cap a timer can hold: 2_147_483 seconds is 2_147_483_000 ms. */
 export const MAX_COMMAND_TIMEOUT_SECONDS = 2_147_483;
-/** A positive finite number of seconds no larger than {@link MAX_COMMAND_TIMEOUT_SECONDS}. */
 export function isCommandTimeoutSeconds(value) {
     return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= MAX_COMMAND_TIMEOUT_SECONDS;
 }
-/** Executables whose whole purpose is to interpret a shell command string. */
 const SHELL_EXECUTABLES = Object.freeze([
     "sh", "bash", "zsh", "dash", "ksh", "ksh93", "mksh", "pdksh", "ash", "csh", "tcsh", "fish",
     "yash", "posh", "rbash", "busybox", "pwsh", "powershell", "cmd",
@@ -77,15 +37,6 @@ function shellExecutableName(path) {
     const stem = name.endsWith(".exe") ? name.slice(0, -4) : name;
     return name.length > 0 && (SHELL_NAMES.has(name) || SHELL_NAMES.has(stem));
 }
-/**
- * Resolve an executable the way spawn will: a relative or bare name against the
- * launch cwd, and a bare name through the launch's PATH. A relative PATH entry
- * is itself resolved against the launch cwd, because the child changes directory
- * before it searches PATH.
- *
- * The candidate must be a regular file this process may execute, so a
- * non-executable shadow earlier on PATH does not stand in for the real target.
- */
 function resolvedExecutablePath(executable, env, cwd) {
     const value = String(executable ?? "");
     if (value.includes("/") || (process.platform === "win32" && value.includes("\\"))) {
@@ -102,18 +53,11 @@ function resolvedExecutablePath(executable, env, cwd) {
             accessSync(candidate, constants.X_OK);
             return candidate;
         }
-        catch { /* A PATH entry may vanish, or not be executable. */ }
+        catch { }
     }
     return undefined;
 }
 let shellIdentities;
-/**
- * Device/inode identities of the known shell binaries on this launch's PATH.
- *
- * A hardlink to a shell can carry any name, so a name check and a symlink's
- * canonical target cannot see it. This mirrors the confined executor's identity
- * check (`task-sandbox/exec.ts`), resolved against the launch cwd and PATH.
- */
 function knownShellIdentities(env, cwd) {
     const path = env.PATH ?? env.Path;
     const cached = shellIdentities;
@@ -127,23 +71,12 @@ function knownShellIdentities(env, cwd) {
                 if (info.isFile())
                     ids.add(`${info.dev}:${info.ino}`);
             }
-            catch { /* Not present in this directory. */ }
+            catch { }
         }
     }
     shellIdentities = { path, cwd, ids };
     return ids;
 }
-/**
- * True when `argv[0]` names a shell interpreter directly.
- *
- * With Shell scripts Off, a `shell: false` argv is still a way to ask a shell to
- * run a command (`["/bin/bash", "-c", ...]`). The requested name is checked
- * first, then the executable spawn would resolve against `cwd` and the launch's
- * PATH, then its canonical target, so a symlink or an alternate name pointing at
- * a shell is still refused. A hardlink to a shell is refused by inode identity.
- * Only a direct interpreter is refused: an application that happens to launch a
- * shell itself is a different capability from asking Pi to interpret a command.
- */
 export function isShellExecutable(executable, env = process.env, cwd = process.cwd()) {
     if (shellExecutableName(executable))
         return true;
@@ -164,10 +97,9 @@ export function isShellExecutable(executable, env = process.env, cwd = process.c
         if (knownShellIdentities(env, cwd).has(`${info.dev}:${info.ino}`))
             return true;
     }
-    catch { /* A missing file fails when the launch runs it. */ }
+    catch { }
     return false;
 }
-/** Thrown instead of launching a local task the foreground policy forbids. */
 export class ForegroundSandboxBlockedError extends Error {
     policy;
     constructor(policy, detail) {
@@ -194,11 +126,6 @@ function eventBusOf(pi) {
         return undefined;
     return candidate;
 }
-/**
- * Accept a published payload only when it carries a state this module
- * understands, so an unrelated extension emitting on the channel cannot clear a
- * real policy or invent one.
- */
 function readPolicy(data, profile = "Main") {
     if (!data || typeof data !== "object")
         return undefined;
@@ -235,8 +162,6 @@ function readPermissions(value) {
         (p.commandTimeoutSeconds !== undefined && p.commandTimeoutSeconds !== null &&
             !isCommandTimeoutSeconds(p.commandTimeoutSeconds)))
         return undefined;
-    // Copy only what the publisher sent: absent optional settings keep their
-    // documented default meaning instead of being invented here.
     return Object.freeze({
         enabled: p.enabled, commands: p.commands, network: p.network,
         projectFiles: p.projectFiles,
@@ -247,14 +172,6 @@ function readPermissions(value) {
         ...(p.commandTimeoutSeconds === undefined ? {} : { commandTimeoutSeconds: p.commandTimeoutSeconds }),
     });
 }
-/**
- * Start mirroring foreground policy on this session's event bus.
- *
- * Idempotent, and safe in either extension load order. If `pi-better-sandbox`
- * loaded first, its last publication is already gone (the bus has no replay), so
- * we ask for a fresh one on the request channel. If it loads later, its own
- * session-start publication reaches the subscription registered here.
- */
 export function observeForegroundSandboxPolicy(pi) {
     const events = eventBusOf(pi);
     if (!events || mirrors.has(events))
@@ -287,15 +204,6 @@ export function observeForegroundSandboxPolicy(pi) {
     });
     events.emit(FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL, undefined);
 }
-/**
- * The foreground policy as of right now, or `undefined` when no sandbox
- * extension is publishing one.
- *
- * Asks for a re-publication first. Pi's event bus dispatches synchronously, so
- * the answer to that request has already been mirrored by the time this
- * returns; if a future bus were to defer, the last published snapshot is still
- * returned rather than nothing.
- */
 export function currentForegroundSandboxPolicy(pi) {
     observeForegroundSandboxPolicy(pi);
     const events = eventBusOf(pi);
@@ -307,7 +215,6 @@ export function currentForegroundSandboxPolicy(pi) {
         throw mirror.error;
     return mirror?.policy;
 }
-/** Current diagnostics permissions are independent of the task's launch snapshot. */
 export function backgroundProcessDiagnosticsAccess(pi) {
     try {
         currentForegroundSandboxPolicy(pi);
@@ -334,17 +241,10 @@ export function sandboxProvenance(plan, remote = false) {
         policySummary: p ? `project=${p.projectFiles}; outside=${p.outsideProject}; credentials=${p.storedCredentials}; commands=${p.commands ? "on" : "off"}; network=${p.network ? "on" : "off"}`
             : "Project write confinement with protected paths.", changesAffectTask: false };
 }
-/**
- * Decide how a local launch must be confined, before the task has an id, a
- * directory, or a log.
- *
- * Throws for every state that is neither confinable nor intentionally
- * unconfined, which keeps a blocked launch from leaving task state behind.
- */
 export function resolveForegroundSandboxPlan(pi, remote = false, operation, tool = "bg_task_spawn") {
     const policy = currentForegroundSandboxPolicy(pi);
     if (remote && !policy?.permissions)
-        return capturePlan(UNCONFINED, policy); // Preserve legacy SSH behavior.
+        return capturePlan(UNCONFINED, policy);
     try {
         const plan = planFor(policy);
         if (remote && plan.confined) {
@@ -363,10 +263,7 @@ export function resolveForegroundSandboxPlan(pi, remote = false, operation, tool
         throw error;
     }
 }
-/** The plan for one already-read policy. Exposed for tests and reuse. */
 export function planFor(policy) {
-    // No sandbox extension is publishing: this package is installed on its own and
-    // keeps its historical unsandboxed behaviour.
     if (!policy)
         return UNCONFINED;
     if (policy.permissions?.enabled && !policy.permissions.commands) {
@@ -389,7 +286,6 @@ export function planFor(policy) {
     return { confined: true, writableRoot: policy.writableRoot, denyWrite: policy.denyWrite,
         ...(permissions ? { permissions } : {}) };
 }
-/** Thrown when a parent-supplied worker policy is malformed; nothing was launched. */
 export class InvalidWorkerSandboxPolicyError extends Error {
     constructor(detail) {
         super(`Invalid worker sandbox policy: ${detail}`);
@@ -398,12 +294,6 @@ export class InvalidWorkerSandboxPolicyError extends Error {
 }
 const FILE_ACCESS_RANK = Object.freeze({ off: 0, read: 1, write: 2, "read-write": 3 });
 const CREDENTIAL_ACCESS_RANK = Object.freeze({ off: 0, read: 1, "read-write": 2 });
-/**
- * Validate and normalize the parent-captured authority before anything else
- * happens. Levels are checked as a whole profile so a typo cannot narrow itself
- * silently, and a relative root or deny entry is refused rather than resolved
- * against Pi's own cwd.
- */
 function readWorkerAuthority(value) {
     if (value === null || value === undefined)
         return { confined: false };
@@ -435,7 +325,6 @@ function readWorkerAuthority(value) {
     if (p.enabled !== undefined && typeof p.enabled !== "boolean") {
         throw new InvalidWorkerSandboxPolicyError("permissions.enabled must be a boolean.");
     }
-    // A PermissionProfile that is not enabled grants no task authority at all.
     if (p.enabled === false)
         return { confined: false };
     if (typeof p.projectFiles !== "string" || !Object.hasOwn(FILE_ACCESS_RANK, p.projectFiles)) {
@@ -470,14 +359,12 @@ function readWorkerAuthority(value) {
     };
     return { confined: true, root, denyWrite: deny, permissions: Object.freeze(permissions) };
 }
-/** The weaker of two file-access levels; deletion is never broader than writes. */
 function weakerFileAccess(a, b) {
     return FILE_ACCESS_RANK[a] <= FILE_ACCESS_RANK[b] ? a : b;
 }
 function weakerCredentialAccess(a, b) {
     return CREDENTIAL_ACCESS_RANK[a] <= CREDENTIAL_ACCESS_RANK[b] ? a : b;
 }
-/** Intersect two already-validated capability profiles. */
 function intersectPermissions(background, worker) {
     const backgroundCap = isCommandTimeoutSeconds(background.commandTimeoutSeconds) ? background.commandTimeoutSeconds : undefined;
     const workerCap = isCommandTimeoutSeconds(worker.commandTimeoutSeconds) ? worker.commandTimeoutSeconds : undefined;
@@ -495,11 +382,6 @@ function intersectPermissions(background, worker) {
         ...(capGiven ? { commandTimeoutSeconds: cap ?? null } : {}),
     });
 }
-/**
- * The policy snapshot stored behind a worker-authored plan, so provenance and
- * {@link backgroundExecutionLimits} read the effective authority rather than
- * the parent's published profile.
- */
 function workerPlanPolicy(plan, reason) {
     return Object.freeze({
         state: "enabled",
@@ -510,22 +392,6 @@ function workerPlanPolicy(plan, reason) {
         policySource: "background",
     });
 }
-/**
- * Resolve how a worker-launched local background task must be confined.
- *
- * The effective authority is always the worker's captured task authority and
- * the current Background tasks profile, never the parent session's sibling Main
- * profile. When the publisher sends a Background column this reads that column;
- * a legacy publisher with one profile keeps its historical meaning, which is
- * already what Background tasks enforce.
- *
- * Validation runs before any task state exists. A malformed policy, an invalid
- * command cap or level, a disabled worker command capability, differing
- * canonical roots, or an unsupported intersection refuses the launch instead of
- * dropping a rule. The returned plan is an immutable snapshot: it is captured
- * through {@link capturePlan} so later command checks and
- * {@link backgroundExecutionLimits} keep the authority this launch started with.
- */
 export function resolveWorkerSandboxPlan(pi, workerPolicy, operation, tool = "bg_task_spawn") {
     const background = currentForegroundSandboxPolicy(pi);
     let worker;
@@ -536,12 +402,8 @@ export function resolveWorkerSandboxPlan(pi, workerPolicy, operation, tool = "bg
         backgroundDiagnostics(background)?.observe({ tool, operation, resource: "sandbox-backend", basis: "policy-refusal", outcome: "denied" });
         throw error;
     }
-    // No captured authority: the current Background tasks profile is the whole
-    // answer, exactly as it is for a parent-launched task.
     if (!worker.confined)
         return capturePlan(planFor(background), background);
-    // Commands Off is the worker's master switch, independent of Background being
-    // on or off. It is checked before any plan is built.
     if (worker.permissions && !worker.permissions.commands) {
         const snapshot = { writableRoot: worker.root, denyWrite: worker.denyWrite, permissions: worker.permissions };
         const policy = workerPlanPolicy(snapshot, "The worker task authority disables commands.");
@@ -550,8 +412,6 @@ export function resolveWorkerSandboxPlan(pi, workerPolicy, operation, tool = "bg
     }
     const backgroundOff = !background || background.state === "inactive" || background.state === "disabled";
     if (backgroundOff) {
-        // Preserve the worker's own confinement even though no Background profile is
-        // enforcing anything. Its settings are copied, never linked to the source.
         const plan = {
             confined: true,
             writableRoot: worker.root,
@@ -584,7 +444,6 @@ export function resolveWorkerSandboxPlan(pi, workerPolicy, operation, tool = "bg
     }
 }
 const UNLIMITED_EXECUTION = Object.freeze({ shell: true });
-/** Read the immutable application switches captured for `plan`. */
 export function backgroundExecutionLimits(plan) {
     const permissions = launchPolicies.get(plan)?.permissions;
     if (!permissions?.enabled)
@@ -597,22 +456,6 @@ export function backgroundExecutionLimits(plan) {
         ...(cap === undefined ? {} : { commandTimeoutSeconds: cap }),
     });
 }
-/**
- * Refuse a launch the captured Background tasks application switches forbid.
- *
- * Called before any task id, directory, log, or metadata exists, so a refused
- * launch leaves nothing behind. `commands: false` is still the master refusal
- * and is raised by {@link planFor}; this is the narrower shell rule. With Shell
- * scripts Off, only a direct executable through `shell: false` argv is allowed.
- * A shell command string and a direct shell interpreter in argv[0] would both
- * reintroduce shell interpretation, and structured SSH carries a remote shell
- * command, so all three are refused.
- *
- * `cwd` is the launch directory the task will actually run in. A relative
- * executable, a relative PATH entry, and an alias found only in that directory
- * are resolved exactly as the launch resolves them, never against Pi's own
- * process cwd.
- */
 export function assertBackgroundExecutionAllowed(spec, plan, options = {}) {
     const limits = backgroundExecutionLimits(plan);
     if (limits.shell)
@@ -634,23 +477,7 @@ export function assertBackgroundExecutionAllowed(spec, plan, options = {}) {
     };
     throw new ForegroundSandboxBlockedError(policy, detail);
 }
-/**
- * Wrap a local command in the platform's write sandbox.
- *
- * The result is an ordinary `CommandSpec` whose argv is the backend wrapper
- * around the exact executable and arguments the unconfined spec would have run,
- * so spawning, streaming, timeouts, process-group termination, and env handling
- * all stay on their existing code paths. The generated macOS profile is written
- * to `profilePath`, which callers put inside the task's own directory so a
- * resumed watch re-reads the policy it launched with.
- *
- * `seams` defaults to the real platform and PATH. It exists so a caller — in
- * practice a test — can prove the argv this produces for a backend other than
- * the one the host happens to have.
- */
-export function confineCommandSpec(spec, plan, profilePath, seams = {}, 
-/** Receives lines to show with the launch (e.g. a placeholder left in the user's files). */
-onNotice = () => { }, tool = "bg_task_spawn") {
+export function confineCommandSpec(spec, plan, profilePath, seams = {}, onNotice = () => { }, tool = "bg_task_spawn") {
     if (!plan.confined)
         return spec;
     const { execPath, execArgs } = commandExecution(spec);
@@ -658,22 +485,7 @@ onNotice = () => { }, tool = "bg_task_spawn") {
     const target = directOnly
         ? directApplicationTarget(execPath, execArgs, { ...process.env, ...spec.env }, false)
         : { execPath, execArgs };
-    // The generated profile is written here, so its directory must exist before
-    // the backend builds the command.
     mkdirSync(dirname(profilePath), { recursive: true });
-    // Task state is this package's control plane: `meta.json` carries the launch
-    // vector a resumed watch re-runs verbatim, and `sandbox.sb` is the profile the
-    // launch is confined by. It lives under the system temp directory, which both
-    // backends leave writable by design, so a confined task could otherwise
-    // rewrite what its own next poll executes and choose its own confinement.
-    //
-    // Denying the whole registry closes that without moving any state, and without
-    // costing the task anything it actually needs: pi writes the registry from
-    // outside the sandbox, and the task's log reaches it through a descriptor
-    // opened before the launch, which no later mount or profile can revoke.
-    //
-    // Created here rather than assumed, because the Linux backend materializes an
-    // absent denied path as an empty *file* and this one has to be a directory.
     const controlPlane = baseDir();
     mkdirSync(controlPlane, { recursive: true });
     const denyWrite = [...plan.denyWrite, controlPlane];
@@ -693,12 +505,7 @@ onNotice = () => { }, tool = "bg_task_spawn") {
             policy,
             ...target,
             ...(directOnly ? { internalHelperExecutable: true } : {}),
-        }, 
-        // `explicitSandbox` because the foreground state already said a sandbox
-        // applies: an absent or unusable backend must throw here rather than hand
-        // back an unwrapped command. The remedy is the foreground one: this policy
-        // came from the session, and the session is where it is switched off.
-        { sandboxEnabled: true, explicitSandbox: true, remedy: FOREGROUND_SANDBOX_REMEDY }, seams);
+        }, { sandboxEnabled: true, explicitSandbox: true, remedy: FOREGROUND_SANDBOX_REMEDY }, seams);
     }
     catch (error) {
         backgroundDiagnostics(plan)?.observe({ tool, operation: spec, resource: "sandbox-backend", basis: "policy-refusal", outcome: "denied" });
@@ -722,7 +529,6 @@ function blocked(plan, detail) {
         reason: detail,
     }, detail);
 }
-/** Fixed server adapter clears only its own scope mirror before publishing another captured grant. */
 export function clearForegroundSandboxPolicy(pi) {
     observeForegroundSandboxPolicy(pi);
     const events = eventBusOf(pi), mirror = events && mirrors.get(events);

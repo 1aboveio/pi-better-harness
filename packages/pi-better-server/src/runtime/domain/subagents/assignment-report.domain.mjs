@@ -41,20 +41,16 @@ function validateReportText(report) {
         requireText("report.evidence.explanation", evidence.explanation, 1024);
     requireText("report.outcome_reason", assignmentReportOutcomeReason(report), 8192);
 }
-/** Runs synchronously under the authenticated handler: no yield between authority and persistence. */
 export function recordAssignmentReport(id, input, assertAuthority, current) {
     const meta = assertAuthority();
     try {
         return retainAssignmentReport(id, input, meta, assertAuthority, current);
     }
     catch (error) {
-        // Refused input is not a committed report: the same writer may correct it.
-        // Recheck the live writer before retaining even diagnostic metadata.
         recordAssignmentReportRejection(error instanceof Error ? error.message : String(error), assertAuthority);
         throw error;
     }
 }
-/** Also used for authenticated bridge refusals that never enter the report handler. */
 export function recordAssignmentReportRejection(reason, assertAuthority) {
     const latest = assertAuthority();
     if (!latest.assignmentReport)
@@ -86,7 +82,6 @@ function retainAssignmentReport(id, input, meta, assertAuthority, current) {
     }
     if (meta.operations?.policy.sandbox && !current?.permissions)
         throw new Error("Current assignment evidence read authority unavailable.");
-    // Keep the legacy digest for whole-file reports without the additive fields.
     const request = [report.status, report.reason, report.evidence.map((e) => e.offset === undefined && e.max_bytes === undefined
             ? [e.path, e.explanation] : [e.path, e.explanation, e.offset ?? 0, e.max_bytes])];
     if (report.remaining_work || report.blocker)
@@ -189,8 +184,6 @@ export function readAssignmentReport(meta) {
             || e.range.offset + e.range.bytes > e.range.sourceBytes)))
             throw new Error("Retained assignment evidence changed.");
     }
-    // Older accepted reports may contain prose the terminal store cannot retain.
-    // Treat those as unverified evidence rather than throwing during finalization.
     validateReportText(report);
     return report;
 }

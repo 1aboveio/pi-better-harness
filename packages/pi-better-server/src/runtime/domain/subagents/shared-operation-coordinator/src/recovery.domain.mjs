@@ -1,12 +1,10 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/recovery.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/recovery.ts. Do not edit directly.
 import { createHash } from "node:crypto";
 import { StoreError } from "./errors.domain.mjs";
 import { getRow, getRows, columnText, run } from "./sqlite.domain.mjs";
 import { requireWait } from "./rows.domain.mjs";
 import { holdFailedResume } from "./waits.domain.mjs";
 import { getAssignmentOutcome, recordAssignmentOutcome } from "./assignment-outcomes.domain.mjs";
-/** The exact exit is fenced and the allowance committed in the same transaction. */
 export function repairFailedResume(ctx, input) {
     return ctx.transaction(() => {
         const wait = requireWait(ctx, input.waitId, input.generation);
@@ -28,7 +26,6 @@ export function repairFailedResume(ctx, input) {
             holdFailedResume(ctx, input);
             return { phase: "held", repaired: false };
         }
-        // Duplicate exit notifications cannot exhaust a repair that has not run.
         if (prior && columnText(prior, "claim_id") === input.claimId)
             return { phase: wait.phase, repaired: false };
         holdFailedResume(ctx, input);

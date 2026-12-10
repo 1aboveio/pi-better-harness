@@ -1,13 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/agent-inspection.ts. Do not edit directly.
-/**
- * Human and agent-facing inspection.
- *
- * Catalog validity, inheritance, and execution restrictions come from the
- * catalog resolver. Model availability, actual model, actual effort, and the
- * final launch decision are injected by the resolution unit. A valid
- * definition is not reported as launchable unless that enrichment says so,
- * and a catalog block stays not launchable even if enrichment disagrees.
- */
 import { inspectCatalog, listCatalog } from "./catalog-resolver.domain.mjs";
 import { formatDiagnostic, shortRoleName } from "./catalog-schema.domain.mjs";
 import { loadConfig, normalizeTools, SAFE_DEFAULT_TOOLS } from "./config.domain.mjs";
@@ -20,7 +11,6 @@ export const LEGACY_CAPABILITY_CONTROLS = [
     "nested delegation",
 ];
 export const CAPABILITY_NOTE = "Tool selection, extension loading, sandbox and workspace, and nested delegation stay on the existing spawn path. Skill exposure is the one launch value a definition carries (`defaults.skills` / `overrides.skills`) because the launcher reproduces it exactly; like those controls it grants no extra tools or permissions, it only narrows which skills the child can see. A role name or instruction that says read-only is not enforcement.";
-/** `model@effort`, `model`, or `effort <level>` when only an effort is set. Undefined when neither is set. */
 export function formatModelEffort(model, effort) {
     const m = typeof model === "string" && model.trim() !== "" ? model : undefined;
     const e = typeof effort === "string" && effort.trim() !== "" ? effort : undefined;
@@ -39,11 +29,6 @@ const STATIC_CAPABILITIES = {
     controls: LEGACY_CAPABILITY_CONTROLS,
     note: CAPABILITY_NOTE,
 };
-/**
- * Values `spawnSubagentRun` uses when a catalog launch omits tools, sandbox,
- * workspace, and nesting. A missing model does not invent provider extensions.
- * Without a published profile, sandboxing defaults to off.
- */
 export function describeDefaultLaunchCapabilities(input) {
     const rawTools = input.config.defaultTools ?? SAFE_DEFAULT_TOOLS;
     const toolAllowlist = typeof rawTools === "string" ? normalizeTools(rawTools) : "unknown";
@@ -76,7 +61,6 @@ export function describeDefaultLaunchCapabilities(input) {
         sandbox: {
             enabled,
             applied: enabled ? "unknown" : false,
-            // Profiles can permit outside writes or disallow project writes.
             writes: enabled ? "unknown" : "unconfined",
             ...(permissions ? { permissions } : {}),
         },
@@ -259,11 +243,6 @@ function renderHeader(view, shownId) {
         ...(view.defaults ? [`default ${view.defaults.label}`] : []),
     ].join(" ");
 }
-/**
- * One `agents_catalog` list line. A role shows its short name (`role developer
- * "Developer" …`), which is what the `role` field accepts; a named agent keeps
- * its full id. Inspect output and structured details keep the full id.
- */
 export function renderCatalogListLine(view) {
     return renderHeader(view, view.identity.kind === "role" ? shortRoleName(view.id) : view.id);
 }
@@ -341,13 +320,11 @@ function field(value) {
         inherited: value.source === "role-default",
     };
 }
-/** The child's observable skill modes: discovery, none, or exactly these paths. */
 function skillMode(value) {
     if (value === null)
         return "discovery";
     return value.length === 0 ? "none" : "explicit";
 }
-/** Saved global `defaultSkills`; a malformed or unreadable config stays visible as an error. */
 function configuredSkillDefaults() {
     try {
         const exposure = configuredSkillExposure(loadConfig().defaultSkills);
@@ -363,7 +340,6 @@ function configuredSkillDefaults() {
         };
     }
 }
-/** Where the active default resolves: session choice, saved global config, or discovery. */
 function defaultSkillSource(defaults) {
     if (defaults.source === "session")
         return "session";
@@ -371,12 +347,6 @@ function defaultSkillSource(defaults) {
         return "global";
     return "discovery";
 }
-/**
- * The exposure a launch with no `skills` option would resolve for this
- * definition. A definition's own list wins; otherwise an explicit null or an
- * absent key falls to the active default and then discovery. A session choice
- * that means discovery stays a session source, not a false discovery fallback.
- */
 function effectiveSkillExposure(field, defaults) {
     if (field.value !== null) {
         const paths = [...field.value];

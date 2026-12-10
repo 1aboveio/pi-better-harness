@@ -1,10 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/catalog-runtime.ts. Do not edit directly.
-/**
- * Launch-time catalog wiring. Definitions are refreshed before a single launch
- * and once for a whole batch. Model and effort are resolved before
- * `spawnSubagentRun`. This module does not grant tools, sandbox modes, or
- * extensions, and it does not read task prose for model choices.
- */
 import { describeDefaultLaunchCapabilities, formatModelEffort, LEGACY_CAPABILITY_CONTROLS } from "./agent-inspection.domain.mjs";
 import { inspectCatalog, resolveSelection } from "./catalog-resolver.domain.mjs";
 import { defaultUserRoot, loadCatalog } from "./catalog-store.domain.mjs";
@@ -23,7 +17,6 @@ export function hasCatalogSelector(input) {
         return false;
     return roleIdsOf(input).length > 0 || typeof input.agent === "string" && input.agent.trim() !== "";
 }
-/** Configured tier overrides join the built-in membership. Empty candidate lists stay empty. */
 export function tiersForLaunch(config) {
     if (!config?.tierPolicy)
         return DEFAULT_TIER_POLICY;
@@ -42,9 +35,6 @@ export function noteCatalogHost(next) {
         ...previous,
         ...next,
         userRoot: next.userRoot ?? previous?.userRoot,
-        // A key that is present wins, even when the value is missing. Falling
-        // through to the previous session kept a foreground, registry, or tier
-        // policy the current context had already cleared.
         registry: "registry" in next ? next.registry : previous?.registry,
         foregroundModel: "foregroundModel" in next ? next.foregroundModel : previous?.foregroundModel,
         configuredDefaultModel: "configuredDefaultModel" in next ? next.configuredDefaultModel : previous?.configuredDefaultModel,
@@ -62,7 +52,6 @@ export function loadLaunchSnapshot(host) {
         projectConfigDirName: host.projectConfigDirName,
     }), host.getSessionSettings?.() ?? host.sessionSettings);
 }
-/** Admit once per launch/batch; callers retain this frozen value for every job. */
 export async function loadSharedLaunchSnapshot(host) {
     const remote = await openSharedCatalog(host.cwd, host.userRoot, "catalog-launch", host.projectTrusted);
     try {
@@ -95,9 +84,6 @@ export function createLaunchEnricher(pi) {
         const config = loadConfig();
         const availability = readAvailability(host.registry);
         const context = resolutionContext(host, config);
-        // Digest alone is not launchability. Availability and the config that
-        // selects the default model or tier are part of the key so a later
-        // registry or config change cannot reuse the previous decision.
         const key = JSON.stringify({
             snapshotDigest,
             foregroundModel: context.foregroundModel ?? null,
@@ -153,8 +139,6 @@ export async function clarifyCatalogRequest(jobs, ui) {
     const clean = [];
     const pending = [];
     for (const item of normalized) {
-        // Saved conversations keep their launch recipe. Repeated selectors are
-        // checked against that recipe at admission, never clarified or expanded.
         if (item.continuation) {
             clean.push(item.job);
             continue;
@@ -195,16 +179,6 @@ export async function clarifyCatalogRequest(jobs, ui) {
     ordered.sort((left, right) => sortKey(left) - sortKey(right));
     return { status: "resolved", jobs: ordered.map(stripBookkeeping) };
 }
-/**
- * Launch-line note for a catalog run whose effective model or effort differs
- * from the role or agent default. The wording names the cause, so a fallback
- * or a capped effort is not mistaken for a caller override:
- * - override: `model openai/gpt-6-astra@high (role developer default openai/gpt-6.1-sol@high)`
- * - fallback: `model xai/grok-4.7@high (role developer default openai/gpt-6.1-sol@high unavailable; foreground fallback)`
- * - capped effort: `model openai/gpt-6.1-sol@medium (role developer default openai/gpt-6.1-sol@high; effort capped at medium by the model)`
- * Undefined for a non-catalog run, a definition with no default, or a launch
- * that matches the default. Only the fields the definition sets are compared.
- */
 export function catalogDefaultNote(record, model, thinking) {
     if (!record)
         return undefined;
@@ -221,7 +195,6 @@ export function catalogDefaultNote(record, model, thinking) {
     if (!modelDiffers && !effortDiffers)
         return undefined;
     const actual = formatModelEffort(model ?? "Pi default", thinking) ?? "Pi default";
-    // A role run names its short role (`role developer default …`); an agent run keeps `agent default …`.
     const owner = record.kind === "role" && record.id ? `role ${shortRoleName(record.id)}` : record.kind;
     const causes = [
         modelFallback ? `${owner} default ${defaultLabel} unavailable; ${FALLBACK_LABELS[modelSource] ?? modelSource} fallback` : `${owner} default ${defaultLabel}`,
@@ -229,7 +202,6 @@ export function catalogDefaultNote(record, model, thinking) {
     ];
     return `model ${actual} (${causes.join("; ")})`;
 }
-/** Model sources that mean the default could not be used, not that the caller chose another model. */
 const FALLBACK_SOURCES = new Set(["tier-candidate", "foreground", "configured-default"]);
 const FALLBACK_LABELS = {
     "tier-candidate": "same-tier",
@@ -237,14 +209,12 @@ const FALLBACK_LABELS = {
     "configured-default": "configured-default",
 };
 function sameModel(defaultModel, actual, source) {
-    // The resolver launched the definition's own preference: same model, however it was spelled.
     if (source === "role-default" || source === "agent-override")
         return true;
     if (actual === undefined)
         return false;
     if (defaultModel === actual)
         return true;
-    // A providerless default names the id; the resolved provider/id (the id may itself contain "/") still matches.
     return !defaultModel.includes("/") ? actual.endsWith(`/${defaultModel}`) : false;
 }
 export async function prepareCatalogJob(snapshot, job, host) {
@@ -465,8 +435,6 @@ async function displayNameFor(effective, job, host) {
     });
 }
 async function allocateDirectRoleLabel(input) {
-    // Static import. A dynamic import raced Pi's parallel tool execution and
-    // could observe an uninitialized registry binding (`baseDir`).
     const label = allocateCatalogLabel({
         roleId: input.roleId,
         roleName: input.roleName,
@@ -490,12 +458,6 @@ function composePrompt(instructions, task) {
 function agentIdOf(job) {
     return typeof job.agent === "string" && job.agent.trim() !== "" ? canonicalAgentId(job.agent) : undefined;
 }
-/**
- * Error text for a selector that is present but blank (`role: "  "`,
- * `agent: ""`, or an empty or blank role array). Absent or null means no
- * selector and returns undefined. `where` names the field's owner, such as
- * `shared` or `jobs[1]`.
- */
 export function blankCatalogSelector(input, where) {
     if (!input)
         return undefined;
@@ -524,9 +486,6 @@ function roleIdsOf(job) {
     for (const value of values) {
         if (typeof value !== "string")
             continue;
-        // A bare name (`developer`) and the prefixed id (`role.developer`) are
-        // the same role. The canonical id always starts with `role.`, so a
-        // role field never reaches an `agent.*` named agent.
         const id = canonicalRoleId(value);
         if (id && !ids.includes(id))
             ids.push(id);
@@ -571,7 +530,6 @@ function text(value) {
 function field(value) {
     return { value: value.value, source: value.source, explicit: value.explicit };
 }
-/** The catalog's skill exposure, frozen on the run record like model and effort. */
 function skillField(value) {
     return { value: value.value ? [...value.value] : null, source: value.source, explicit: value.explicit };
 }

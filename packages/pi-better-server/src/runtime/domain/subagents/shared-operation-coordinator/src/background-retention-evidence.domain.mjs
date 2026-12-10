@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/background-retention-evidence.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/background-retention-evidence.ts. Do not edit directly.
 import { readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
 import { getRow, getRows, run } from "./sqlite.domain.mjs";
@@ -9,7 +8,6 @@ const PATH_KEYS = "background_retention_path_keys_v2";
 function pathKey(path) {
     return process.platform === "win32" ? path.toLowerCase() : path;
 }
-/** Resolve existing aliases and follow dangling aliases to a removed file. */
 function physicalPath(path, links = 0) {
     try {
         const existing = realpathSync.native(path);
@@ -34,7 +32,6 @@ function physicalPath(path, links = 0) {
         const resolved = physicalPath(parent, links);
         return { ...resolved, path: join(resolved.path, basename(path)), verified: false };
     }
-    // A relative link target is interpreted from its physical containing directory.
     const resolved = physicalPath(isAbsolute(target) ? target : `${physicalPath(parent, links).path}/${target}`, links + 1);
     return { ...resolved, verified: false };
 }
@@ -53,15 +50,12 @@ function unresolvedPath(error) {
 }
 function evidencePaths(ref) {
     const resolved = physicalPath(ref);
-    // A symlink followed by `..` can make the lexical path name a different file.
     if (resolved.verified)
         return new Set([resolved.path]);
     const lexical = normalize(ref);
     const paths = new Set([lexical]);
     addPathKeys(paths, resolved);
     if (lexical !== ref && lexical !== resolved.path) {
-        // The lexical candidate can have a different existing ancestor. Resolve it
-        // separately so case fallback never folds either candidate's verified prefix.
         try {
             addPathKeys(paths, physicalPath(lexical));
         }
@@ -72,7 +66,6 @@ function evidencePaths(ref) {
     }
     return paths;
 }
-/** Resolve each active path at most once for this preview or deletion check. */
 export function pinnedArtifactPaths(ctx) {
     let pinned;
     return paths => {
@@ -110,8 +103,6 @@ function evidencePathKeys(ref) {
         for (let parent = dirname(path); parent !== dirname(parent); parent = dirname(parent))
             directories.add(parent);
     }
-    // Draft reservations made before paths were persisted cannot be recovered
-    // safely after deletion. Keep their original task-ID fence.
     const legacy = new Set();
     const registry = /(?:^|\/)pi-better-background-tasks[^/]*\/supervisor\/(?:tasks\/(bgs_[0-9a-f]{20})(?:\/|$)|observed\/(bgs_[0-9a-f]{20})\.json$)/;
     for (const path of paths) {
@@ -135,7 +126,6 @@ function fenced(ref) {
 export function recordRetainedPaths(ctx, operationId, paths) {
     run(ctx, `INSERT INTO ${PATHS} (path_key, operation_id, subtree) VALUES (?,?,1),(?,?,0)`, paths.taskDirectory, operationId, paths.sidecar, operationId);
 }
-/** Fence both Coordinator publication and direct SQLite pin and evidence writes. */
 export function installEvidencePathFence(ctx) {
     if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", PATHS))
         return;

@@ -1,18 +1,13 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-task-files.ts. Do not edit directly.
-// Generated from packages/task-sandbox/files.ts. Do not edit directly.
-/** Kernel-confined operations for Pi's built-in file tools. */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants, realpathSync } from "node:fs";
 import { access, lstat, mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { canonicalizePath, compileWritePolicy, evaluateDeleteAccess, evaluateReadAccess, evaluateWriteAccess, maybeBuildSandboxCommand, } from "./shared-sandbox-core.domain.mjs";
-// The SDK truncates display output after reading. This separate operation cap
-// bounds worker memory and pipe traffic, and rejects rather than truncates files.
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 12 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 12 * 1024 * 1024;
-// Fixed program: tool-supplied path/content are JSON on stdin, never argv/code.
 const FILE_WORKER = String.raw `
 const fs = require('node:fs/promises');
 const { constants } = require('node:fs');
@@ -80,13 +75,6 @@ function refusal(verb, decision) {
     const detail = !decision.allowed && decision.deniedBy ? ` (protected by ${decision.deniedBy})` : "";
     return new Error(`Task sandbox refused to ${verb} ${decision.path}: ${decision.allowed ? "" : decision.reason}${detail}.`);
 }
-/**
- * Removing an entry is judged on both its resolved target and its own directory
- * entry, so a link can neither remove a protected file nor hide a protected entry.
- * The entry is evaluated without following its final component: the parent is
- * canonicalized, the leaf is taken literally. Otherwise a link planted in
- * `~/.ssh` or a sibling repository would be judged by its (deletable) target.
- */
 export function removeDecision(path, policy) {
     const target = evaluateDeleteAccess(path, policy);
     if (!target.allowed)
@@ -151,7 +139,7 @@ export function createTaskFileOperations(controller, diagnostics, toolOverride) 
         try {
             diagnostics?.observe({ tool, operation: { operation, path }, resource: resource(path, policy), basis, outcome });
         }
-        catch { /* Diagnostics must never change the operation's outcome. */ }
+        catch { }
     };
     async function run(operation, path, content, tool = "read") {
         tool = toolOverride ?? tool;
@@ -160,7 +148,7 @@ export function createTaskFileOperations(controller, diagnostics, toolOverride) 
             diagnostics?.observe({ tool, operation: { operation, path }, resource: "unknown",
                 basis: "os-permission-error", outcome: "succeeded" });
         }
-        catch { /* Observation is nonfatal. */ }
+        catch { }
         return result;
     }
     async function perform(operation, path, content, tool = "read") {
@@ -207,13 +195,11 @@ export function createTaskFileOperations(controller, diagnostics, toolOverride) 
         const decision = writing ? evaluateWriteAccess(path, policy) : evaluateReadAccess(path, policy);
         if (!decision.allowed && operation !== "existing-directory") {
             if (operation === "mkdir" && decision.reason === "permission-denied") {
-                // SDK write prepares the parent even when it already exists.
-                // Confirm that no-op inside confinement; never grant mkdir.
                 try {
                     await run("existing-directory", path, undefined, tool);
                     return;
                 }
-                catch { /* Preserve the original refusal. */ }
+                catch { }
             }
             const detail = "deniedBy" in decision ? ` (protected by ${decision.deniedBy})` : "";
             observe(tool, operation, path, policy, "policy-refusal", "denied");
@@ -232,7 +218,6 @@ export function createTaskFileOperations(controller, diagnostics, toolOverride) 
         const payload = Buffer.from(JSON.stringify({ operation, path, content }), "utf8");
         if (payload.length > MAX_REQUEST_BYTES)
             throw new Error("File operation request exceeds 12 MiB");
-        // Internal helper privilege only: never alter file/credential rules.
         const helperPolicy = {
             ...plan.policy,
             permissions: {
@@ -273,7 +258,7 @@ export function createTaskFileOperations(controller, diagnostics, toolOverride) 
                     chunks.push(chunk);
             });
             child.stderr.on("data", (chunk) => { stderr = (stderr + chunk.toString()).slice(-2048); });
-            child.stdin.on("error", () => { }); // An early sandbox failure may close stdin.
+            child.stdin.on("error", () => { });
             child.on("error", (error) => {
                 if (["EACCES", "EPERM"].includes(error.code ?? "")) {
                     observe(tool, operation, path, policy, "os-permission-error", "denied");

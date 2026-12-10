@@ -1,16 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-sandbox/shared-task-application.ts. Do not edit directly.
-// Generated from packages/task-sandbox/application.ts. Do not edit directly.
-/**
- * Guarded direct application execution.
- *
- * `run_application` starts one executable with a literal argument list through
- * the same confined executor as bash: no shell parses the arguments, the task
- * environment and scratch directory apply, and cancellation, timeouts and the
- * process group behave identically. The profile's commands switch gates it like
- * any other command path, and while Shell scripts is Off a shell interpreter is
- * refused by requested and resolved identity. Descendants of an application can
- * still start a shell: this is an interface restriction, not an OS exec deny.
- */
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 const { createBashToolDefinition, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } = PiCodingAgent;
 import { validateTimeout } from "./shared-task-exec.domain.mjs";
@@ -42,7 +30,6 @@ export function validateRunApplicationParams(params) {
         Reflect.ownKeys(params).some((key) => key !== "executable" && key !== "args" && key !== "timeout")) {
         throw new Error("run_application accepts only executable, args, and timeout.");
     }
-    // Models send optional fields as explicit null; null means "not declared".
     const { executable, args: declaredArgs, timeout: declaredTimeout } = params;
     const args = declaredArgs ?? undefined;
     const timeout = declaredTimeout ?? undefined;
@@ -70,8 +57,6 @@ export function createRunApplicationToolDefinition(cwd, run) {
         async execute(id, params, signal, onUpdate, ctx) {
             const { executable, args, timeout } = validateRunApplicationParams(params);
             let exitCode = null;
-            // The SDK owns streaming, truncation and spill files, including in its
-            // standalone binary. The operation runs the captured argv directly.
             const output = createBashToolDefinition(cwd, {
                 exposeSessionEnvironment: false,
                 operations: { async exec(_command, directory, options) {
@@ -83,7 +68,6 @@ export function createRunApplicationToolDefinition(cwd, run) {
             const command = timeout === undefined ? { command: executable } : { command: executable, timeout };
             const result = await output.execute(id, command, signal, onUpdate, ctx);
             const text = result.content.find(block => block.type === "text")?.text ?? "(no output)";
-            // Some SDK versions return a tool error and others throw it.
             if (exitCode !== null && exitCode !== 0)
                 throw new Error(text);
             return { content: [{ type: "text", text }], details: { ...result.details, exitCode } };

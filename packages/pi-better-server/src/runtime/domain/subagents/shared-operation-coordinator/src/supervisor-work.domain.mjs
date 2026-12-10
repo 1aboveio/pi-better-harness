@@ -1,12 +1,10 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/supervisor-work.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/supervisor-work.ts. Do not edit directly.
 import { randomUUID } from "node:crypto";
 import { columnJson, getRow, getRows, run } from "./sqlite.domain.mjs";
 import { SupervisorEvents } from "./supervisor-events.domain.mjs";
 import { SUPERVISOR_ACCEPTED_FINDING, SUPERVISOR_EVENT_SCOPE_REVISION, SUPERVISOR_EVENT_SUBJECT } from "./supervisor-review-schema.domain.mjs";
 const leaseMs = 10_000;
 const lifetimeMs = 24 * 60 * 60_000;
-// Charge the managed launch ceiling before dispatch, including ambiguous attempts.
 const attemptsPerChain = 3;
 export const supervisorLaunchBudget = { modelRounds: 8, toolCalls: 16 };
 export const supervisorWorkBatch = 8;
@@ -121,7 +119,6 @@ export class SupervisorWork {
                 return "superseded";
         }
         else {
-            // A late result for an older observation cannot hide a newer accepted finding.
             const newer = getRow(this.ctx, `SELECT 1 FROM supervisor_events WHERE workspace=? AND session_id=? AND ${SUPERVISOR_EVENT_SUBJECT}=?
                 AND ${SUPERVISOR_EVENT_SCOPE_REVISION}=? AND seq>? AND ${SUPERVISOR_ACCEPTED_FINDING} LIMIT 1`, workspace, sessionId, subjectId, outcomeRevision, sequence);
             if (newer)
@@ -177,7 +174,6 @@ export class SupervisorWork {
         return this.ctx.transaction(() => {
             if (!this.owned(claim))
                 return;
-            // Keep the in-progress projection and original attempt for handoff.
             run(this.ctx, "UPDATE supervisor_work SET owner=NULL,lease_until=NULL,ready=min(expires,?) WHERE id=?", this.ctx.now() + ms, claim.id);
         });
     }

@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/outage-observations.ts. Do not edit directly.
-/** Versioned reconciliation evidence in the existing durable conversation store. */
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -30,7 +29,7 @@ function publish(path, value) {
         try {
             unlinkSync(temporary);
         }
-        catch { /* Already published. */ }
+        catch { }
     }
 }
 export function assertObservationStorage() {

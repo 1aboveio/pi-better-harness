@@ -5,7 +5,6 @@ import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
 import { catalogSnapshotFromWire, defaultUserRoot } from "./catalog-store.domain.mjs";
 import { catalogHostAuthority } from "./catalog-host-admission.domain.mjs";
 import { managedUnavailable, observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
-/** Raised only during runtime startup or connection, before application requests. */
 export class ManagedRuntimeUnavailable extends Error {
     phase;
     constructor(phase, cause) {
@@ -22,7 +21,6 @@ export function classifyRuntimeConnectionError(error, phase) {
         throw new ManagedRuntimeUnavailable(phase, error);
     throw error;
 }
-/** Short-lived catalog connection. No transcript or permission authority travels here. */
 export async function openSharedCatalog(cwd, userRoot = defaultUserRoot(), sessionId = "catalog", projectAccess, signal, hostAuthority = catalogHostAuthority, observeOnly = false) {
     signal?.throwIfAborted();
     const agentDir = realpathSync(userRoot);
@@ -96,14 +94,12 @@ export async function openSharedCatalog(cwd, userRoot = defaultUserRoot(), sessi
         close: () => client.close(),
     };
 }
-/** Retry connection establishment only; never replay a Catalog edit or authorization failure. */
 export async function connectCatalogClient(agentDir, serverDir, recover, signal) {
     return connectWorkClient(socketPathFor(serverDir), agentDir, ["runtime-catalog-v1"], {
         signal, timeoutMs: 2500,
         ...(recover && { recover: ({ timeoutMs, signal }) => recover(agentDir, serverDir, timeoutMs, signal) }),
     });
 }
-/** Cancel an individual wait without revoking a Catalog authority shared with other callers. */
 export function waitForCatalogSetup(pending, signal) {
     if (!signal)
         return pending;

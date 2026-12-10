@@ -7,16 +7,11 @@ function positiveMs(value, fallback) {
     const parsed = Number(value);
     return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
 }
-/** Normalize caller config and ensure quiet never exceeds the stall threshold. */
 export function resolveStallThresholds(partial) {
     const quietMs = positiveMs(partial?.quietMs, DEFAULT_STALL_THRESHOLDS.quietMs);
     const stallMs = positiveMs(partial?.stallMs, DEFAULT_STALL_THRESHOLDS.stallMs);
     return { quietMs: Math.min(quietMs, stallMs), stallMs: Math.max(quietMs, stallMs) };
 }
-/**
- * Classify the age of observable progress. This is deliberately observational:
- * it does not claim a live process is broken and never performs recovery.
- */
 export function observeStall(input) {
     const thresholds = resolveStallThresholds(input.thresholds);
     const observedAt = input.lastProgressAt ?? input.startedAt;

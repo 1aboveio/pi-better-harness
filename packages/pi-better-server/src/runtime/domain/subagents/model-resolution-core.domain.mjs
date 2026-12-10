@@ -1,17 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/model-resolution-core.ts. Do not edit directly.
-/**
- * Model and effort resolution for one catalog launch, or for a catalog-free call.
- *
- * The runtime does not read task prose. Callers translate an authoritative
- * workflow or skill instruction into `invocation` / `authoritative` before
- * this runs. Spawn only `decision.launch` when `status` is `"ready"`.
- *
- * Effort support comes from the host adapter. Inherited substitution uses nearest distance on the ordered effort
- * list and breaks ties toward the lower effort. That is intentional: Pi's
- * `clampThinkingLevel` walks upward first and is not the catalog rule.
- * Availability is the foreground registry snapshot only. This module does not
- * call a provider, retry, or substitute after a later startup failure.
- */
 import { resolveSelection } from "./catalog-resolver.domain.mjs";
 import { THINKING_LEVELS, parseModelThinking } from "./thinking.domain.mjs";
 import { normalizeTierPolicy, DEFAULT_TIER_POLICY, } from "./tier-policy.domain.mjs";
@@ -50,7 +37,6 @@ export function resolveModel(input) {
     }
     return resolveCatalog(input.effective, input, registry.index);
 }
-/** Spawn helper. Throws when resolution blocked, so a child cannot start from a failed decision. */
 export function launchParameters(decision) {
     if (decision.status !== "ready" || decision.launch === null) {
         const detail = decision.diagnostics.map((item) => item.message).join(" ") || "Model resolution blocked launch.";
@@ -107,10 +93,6 @@ export function assessCatalog(snapshot, context) {
     attachments.sort((left, right) => left.id.localeCompare(right.id));
     return attachments;
 }
-/**
- * Nearest supported effort. Equal distance keeps the lower level.
- * `supported` should be Pi's `getSupportedThinkingLevels` result.
- */
 export function nearestSupportedEffort(requested, supported) {
     const supportedSet = THINKING_LEVELS.filter((level) => supported.includes(level));
     const requestedIndex = THINKING_LEVELS.indexOf(requested);

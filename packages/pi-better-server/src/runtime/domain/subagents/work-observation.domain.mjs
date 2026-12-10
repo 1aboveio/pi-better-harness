@@ -58,7 +58,6 @@ function reconnectLater(current) {
     retry.unref?.();
     backoff = Math.min(2000, backoff * 2);
 }
-// Every page is bounded; a conversation anchor fences collection across filtered queries.
 async function collect(candidate, current) {
     if (collectionRetry)
         clearTimeout(collectionRetry);
@@ -82,8 +81,6 @@ async function collect(candidate, current) {
                     if (first.status === "rebuilding") {
                         snapshot = { ...first, rows: snapshot?.rows ?? [] };
                         refresh();
-                        // A newer publication may already be owed while this page
-                        // was in flight. Drain that demand, but never poll for it.
                         break;
                     }
                     const rows = [...first.rows];
@@ -95,8 +92,6 @@ async function collect(candidate, current) {
                         rows.push(...page.rows);
                         cursor = page.nextCursor;
                     }
-                    // Cover the disconnect interval, not merely the last 30 s of
-                    // worker time. The navigator starts its own visibility clock.
                     const endedAfter = Math.min(Date.now() - TERMINAL_NAVIGATOR_RETENTION_MS, snapshot?.observedAtLocal ?? Date.now());
                     const history = await candidate.get({ ...context.origin, active: false, endedAfter, limit: 200 });
                     if (history.instanceId !== first.instanceId)
@@ -145,8 +140,6 @@ async function collect(candidate, current) {
                         degraded(error);
                         if (current !== generation || candidate !== client || candidate.closed)
                             return;
-                        // Retry the outstanding notification after transient transport or
-                        // consistency failures, even when the terminal source sends no more events.
                         const message = error instanceof Error ? error.message : String(error);
                         if (!dirty && /^(?:runtime-(?:timeout|overloaded|unhealthy)|resync_required):/.test(message) && collectionFailures < 3) {
                             const wait = 100 * 2 ** collectionFailures++;
@@ -158,9 +151,6 @@ async function collect(candidate, current) {
                             }, wait);
                             collectionRetry.unref?.();
                         }
-                        // A notification received during these page reads is
-                        // still owed a coherent collection. Drain only that
-                        // demand through the outer loop; do not start a poller.
                         break;
                     }
                 }
@@ -208,7 +198,6 @@ function getTransport() {
     }, forget);
     return pending;
 }
-// Fresh sessions warm only the socket. Task tools and Navigator activate the subscription.
 export function warmWorkRuntime() {
     if (context)
         void getTransport().catch(() => { });
@@ -267,8 +256,6 @@ async function connectObservation(current) {
     }
 }
 export function configureWorkObservation(agentDir, origin, changed, owner) {
-    // The session already cleared its previous observation at startup. The
-    // first bind must keep queries that are waiting for this startup alive.
     if (context)
         stopWorkObservation();
     context = { agentDir, origin, owner };
@@ -320,8 +307,6 @@ async function query(scope, exact = false) {
     if (current !== generation)
         throw new Error("runtime-unavailable: observation closed");
     if (!context) {
-        // An explicit status/history request may inspect an existing daemon.
-        // It does not activate a session subscription or start a daemon.
         const owner = startup?.managed.status === "available" ? startup.managed.owner : undefined;
         const candidate = await openTransport(root, signal, owner, true);
         try {
@@ -353,8 +338,6 @@ async function query(scope, exact = false) {
 export async function observedAssignment(id) {
     const observation = await query({ id, limit: 1 }, true);
     const row = observation.rows[0];
-    // Result reads already checked run access and can inspect the persisted
-    // outcome while this verified owner's projection is rebuilding.
     if (!row && observation.status === "rebuilding")
         return { assignment: undefined, snapshot: observation };
     if (!row)
@@ -394,7 +377,6 @@ function detailRow(value) {
     const row = value.rows[0];
     return value.status === "degraded" ? { ...row, observationError: value.reason } : row;
 }
-/** The runtime allows one subscription per socket. Only the open detail uses a second socket. */
 export function observeWorkDetail(id, changed) {
     selectedDetail?.stop();
     if (!context)

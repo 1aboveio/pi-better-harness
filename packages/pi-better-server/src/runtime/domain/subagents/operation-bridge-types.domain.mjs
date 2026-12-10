@@ -1,21 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-subagents/operation-bridge-types.ts. Do not edit directly.
-/**
- * Shared contracts for the trusted parent-hosted worker operation bridge.
- *
- * The bridge is a local transport, not a permission system. The host validates
- * transport identity, request shape and the run's task ownership callback, then
- * invokes injectable handlers. Those handlers must intersect the worker's task
- * authority with the current Background profile; this module deliberately does
- * not implement or claim that authorization decision.
- *
- * No function in this module reads credentials from a request body. The only
- * secret is the per-run bearer token, which is compared by hash and never
- * copied into a result, wait record, checkpoint or diagnostic event.
- */
 import { createHash, randomBytes } from "node:crypto";
 import { resolve, sep } from "node:path";
 export const OPERATION_BRIDGE_VERSION = 1;
-/** Parent-to-child environment. The child uses these instead of reading the parent process. */
 export const OPERATIONS_ENABLED_ENV = "PI_BETTER_OPERATIONS_ENABLED";
 export const OPERATIONS_ENDPOINT_ENV = "PI_BETTER_OPERATIONS_ENDPOINT";
 export const OPERATIONS_TOKEN_ENV = "PI_BETTER_OPERATIONS_TOKEN";
@@ -25,12 +11,6 @@ export const OPERATIONS_ATTEMPT_ID_ENV = "PI_BETTER_OPERATIONS_ATTEMPT_ID";
 export const OPERATIONS_WRITER_LEASE_ID_ENV = "PI_BETTER_OPERATIONS_WRITER_LEASE_ID";
 export const OPERATIONS_CHILD_ID_ENV = "PI_BETTER_OPERATIONS_CHILD_ID";
 export const OPERATIONS_DEADLINE_AT_ENV = "PI_BETTER_OPERATIONS_DEADLINE_AT";
-/**
- * Parent-provided bridge environment. A launched background task must not
- * inherit any of these names: the token authorizes this child, not a shell it
- * starts. The host rejects them in request bodies and result details; the
- * parent must also strip them from the environment it passes to a spawned task.
- */
 export const OPERATION_BRIDGE_ENV_KEYS = Object.freeze([
     OPERATIONS_ENABLED_ENV,
     OPERATIONS_ENDPOINT_ENV,
@@ -66,7 +46,6 @@ export function findBridgeEnvironmentKey(value, seen = new Set()) {
     }
     return undefined;
 }
-/** Tools a child may expose. An endpoint cannot add names outside this list. */
 export const OPERATION_BRIDGE_TOOL_NAMES = [
     "bg_task_spawn",
     "bg_task_watch",
@@ -76,7 +55,6 @@ export const OPERATION_BRIDGE_TOOL_NAMES = [
     "acknowledge_operation_result",
     "report_assignment_result",
 ];
-/** Tools whose successful call starts one physical operation and therefore needs replay idempotency. */
 export const OPERATION_LAUNCH_TOOL_NAMES = ["bg_task_spawn", "bg_task_watch"];
 export const WAIT_OPERATIONS_TOOL = "wait_for_operations";
 export const ACKNOWLEDGE_OPERATION_TOOL = "acknowledge_operation_result";
@@ -98,7 +76,6 @@ export class OperationBridgeError extends Error {
         this.retryable = retryable;
     }
 }
-/** A handler may throw this to return a model-facing tool error without exposing an internal stack. */
 export class OperationToolError extends Error {
     code;
     constructor(message, code = "tool-error") {
@@ -116,7 +93,6 @@ export function generateOperationBridgeToken() {
 export function hashOperationBridgeToken(token) {
     return createHash("sha256").update(token, "utf8").digest();
 }
-/** Deterministic JSON used for fingerprints. Objects with `undefined` are not accepted. */
 export function canonicalJson(value) {
     return JSON.stringify(sortJson(value));
 }
@@ -158,11 +134,6 @@ const SUPPORTED_SCHEMA_KEYWORDS = new Set([
     "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minItems", "maxItems", "uniqueItems",
     "items", "required", "properties", "additionalProperties", "minProperties", "maxProperties",
 ]);
-/**
- * Preflight the whole schema, including branches a particular value would not
- * visit. Without this, `{not:{properties:{x:{$ref:...}}}}` with `{}` could pass
- * because the unsupported subschema was never selected.
- */
 function scanSchemaSupport(schema, path) {
     if (schema === true || schema === undefined || schema === false)
         return { ok: true };
@@ -236,21 +207,9 @@ function scanSchemaSupport(schema, path) {
     }
     return { ok: true };
 }
-/** Checks schema support without requiring a value, so bad descriptors fail early. */
 export function validateJsonSchemaSupport(schema) {
     return scanSchemaSupport(schema, "$");
 }
-/**
- * A deliberately small JSON Schema subset. It covers the TypeBox schemas the
- * parent hands over without importing TypeBox into the child and without ever
- * evaluating code from an endpoint. Unsupported keywords that can change
- * acceptance are refused instead of being treated as permissive.
- *
- * A `schemaError` result means the validator could not understand part of the
- * schema. It must never be treated as "the value did not match this branch";
- * composition keywords propagate it so an unsupported subschema cannot make a
- * value pass.
- */
 export function validateJsonSchema(schema, value, path = "$") {
     const support = scanSchemaSupport(schema, path);
     if (!support.ok)
@@ -421,7 +380,6 @@ export function validateJsonSchema(schema, value, path = "$") {
             "items", "required", "properties", "additionalProperties", "minProperties", "maxProperties",
         ].includes(key))
             continue;
-        // A descriptor from a newer production schema must not silently weaken validation.
         return schemaFailure(path, `unsupported schema keyword ${key}`);
     }
     return { ok: true };
@@ -438,7 +396,6 @@ function matchesJsonType(type, value) {
         default: return false;
     }
 }
-// ---- canonical tool schemas -------------------------------------------------
 const string = (extra = {}) => ({ type: "string", ...extra });
 const object = (properties, required = [], extra = {}) => ({
     type: "object",
@@ -564,8 +521,6 @@ const TOOL_GUIDELINES = {
     wait_for_operations: ["Call wait_for_operations only when no independent work remains. A final answer that says you are waiting is not a park request."],
 };
 export function createToolDescriptor(name, overrides = {}) {
-    // The wait/acknowledge schemas are fixed here; a parent descriptor may not
-    // loosen the contract that decides when a worker parks or consumes evidence.
     const parameters = name === WAIT_OPERATIONS_TOOL || name === ACKNOWLEDGE_OPERATION_TOOL || name === "report_assignment_result"
         ? canonicalToolSchema(name)
         : (overrides.parameters ?? canonicalToolSchema(name));
@@ -589,10 +544,6 @@ export function descriptorsForCapabilities(capabilities) {
         ...(capabilities.acknowledge ? [createToolDescriptor("acknowledge_operation_result")] : []),
     ]);
 }
-/**
- * Validates and freezes a descriptor set. Unknown tool names are a handshake
- * failure, not a reason to expose an extra tool.
- */
 export function normalizeToolDescriptors(tools, capabilities) {
     assertWaitToolDependencies(capabilities, tools.map(tool => tool.name));
     const seen = new Set();
@@ -609,8 +560,6 @@ export function normalizeToolDescriptors(tools, capabilities) {
             throw new OperationBridgeError("invalid-request", `${tool.name} is not enabled by the run capabilities`);
         normalized.push(createToolDescriptor(tool.name, tool));
     }
-    // A capability without a descriptor would let the child believe a tool
-    // exists while the host rejects it. Reject the inconsistent registration.
     for (const name of OPERATION_BRIDGE_TOOL_NAMES) {
         if (!seen.has(name) && capabilityForTool(name, capabilities)) {
             throw new OperationBridgeError("invalid-request", `${name} is enabled but has no descriptor`);
@@ -618,7 +567,6 @@ export function normalizeToolDescriptors(tools, capabilities) {
     }
     return deepFreeze(normalized.sort((a, b) => a.name.localeCompare(b.name)));
 }
-/** A parked conversation must be able to read and interpret its terminal evidence. */
 export function assertWaitToolDependencies(capabilities, names) {
     if (!capabilities.wait && !capabilities.parking && !names.includes(WAIT_OPERATIONS_TOOL))
         return;
@@ -652,7 +600,6 @@ export function createBridgeDescriptor(runId, conversationId, tools, capabilitie
         limits: { ...limits },
     });
 }
-// ---- identity, authority and task helpers -------------------------------------------------
 const AUTHORITY_FIELDS = new Set([
     "run_id", "runId", "conversation_id", "conversationId", "owner", "owner_id", "ownerId",
     "session_id", "sessionId", "endpoint", "token", "access_token", "accessToken",
@@ -660,7 +607,6 @@ const AUTHORITY_FIELDS = new Set([
     "permissions", "permission", "parent", "parent_id", "parentId", "child_id", "childId",
     "workspace_root", "workspaceRoot",
 ]);
-/** Caller fields that would override parent-owned authority are refused, never merged. */
 export function findAuthorityField(params) {
     for (const key of Object.keys(params)) {
         if (AUTHORITY_FIELDS.has(key))
@@ -674,7 +620,6 @@ const SECRET_FIELDS = new Set([
     "client_secret", "clientSecret", "password", "passwd", "private_key", "privateKey",
     "credential", "credentials",
 ]);
-/** Shallow and nested scan used to keep secrets out of child-visible results and checkpoint records. */
 export function findSecretField(value, seen = new Set()) {
     if (!value || typeof value !== "object")
         return undefined;
@@ -729,7 +674,6 @@ export function extractTaskIds(tool, params) {
     }
     return [...new Set(flattened)];
 }
-/** Task ids the supervisor returned for a launch; used to reject a handler that claimed a foreign task. */
 export function extractResultTaskIds(value, seen = new Set()) {
     const found = [];
     if (!value || typeof value !== "object")
@@ -754,9 +698,6 @@ export function extractResultTaskIds(value, seen = new Set()) {
                     found.push(item);
         }
     }
-    // A read result may expose the task as `id`, and a list-shaped result may
-    // put task ids under `task`/`tasks`. Treat only background-task-shaped ids
-    // as tasks so operation and request ids are not mistaken for them.
     if (looksLikeTaskId(record.id))
         found.push(record.id);
     for (const key of ["task", "tasks"]) {
@@ -781,8 +722,6 @@ export function isValidTaskId(value) {
 export function isLaunchTool(tool, params) {
     if (OPERATION_LAUNCH_TOOL_NAMES.includes(tool))
         return true;
-    // Wrapper names are not exposed by this bridge, but keeping the classifier
-    // correct makes the host safe if the parent later adds one to the handshake.
     if (tool === "bg_task" || tool === "bg_status")
         return params.action === "spawn" || params.action === "watch";
     return false;
@@ -792,7 +731,6 @@ export function isInsideWorkspace(workspace, candidate) {
     const path = resolve(root, candidate);
     return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 }
-// ---- request envelope and wait-result validation -------------------------------------------------
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/;
 const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}$/;
@@ -854,7 +792,6 @@ export function validateHandshakeParams(params) {
             : {}),
     };
 }
-/** Settled dependencies do not bypass a checkpoint while the writer is still parking. */
 export function requiresParkCheckpoint(wait) {
     return wait.park && (wait.phase === "parking" || !wait.settled);
 }
@@ -952,7 +889,6 @@ export function validateParkFailedParams(params) {
         return { ok: false, message: result.message };
     return { ok: true, value: cloneJson(params) };
 }
-// ---- cloning and freezing -------------------------------------------------
 export function cloneJson(value) {
     if (value === undefined)
         return value;
@@ -1005,7 +941,6 @@ export function parseBridgeEndpoint(endpoint) {
     }
     throw new OperationBridgeError("invalid-request", "endpoint must be unix://, pipe:// or tcp://");
 }
-/** Redacts a known token or token-shaped assignment from a model-facing error string. */
 export function redactSecret(message, token) {
     let redacted = message.replace(/\b(authorization|token|access_token|secret|password)\s*[:=]\s*\S+/gi, "$1=[redacted]");
     if (token && token.length >= 8)

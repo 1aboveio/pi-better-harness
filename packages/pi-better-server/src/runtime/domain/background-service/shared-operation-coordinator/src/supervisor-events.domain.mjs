@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/supervisor-events.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/supervisor-events.ts. Do not edit directly.
 import { setImmediate } from "node:timers/promises";
 import { columnJson, getRow, getRows, run } from "./sqlite.domain.mjs";
 import { SUPERVISOR_EVENT_BRANCH, SUPERVISOR_EVENT_SUBJECT, SUPERVISOR_PENDING_PUBLICATION } from "./supervisor-review-schema.domain.mjs";
@@ -21,7 +20,6 @@ function event(row) {
 function approvedReadPath(draft, approved, proposed) {
     if (draft === approved)
         return proposed;
-    // An edit can be verified only when it specifies one unambiguous local Markdown read.
     const action = /^read[ \t]+(`?)([a-z0-9][\w./-]{0,156}\.md)\1(?:[ \t]+only)?\.?$/i.exec(approved.trim());
     const path = action?.[2];
     if (path && path.split("/").every(part => part && part !== "." && part !== ".."))
@@ -63,7 +61,6 @@ export class SupervisorEvents {
             return { events: [...new Map(page.map(row => [row.id, event(row)])).values()],
                 cursor: page.at(-1)?.change_seq ?? cursors.after, hasMore: rows.length > limit };
         }
-        // Read the watermark before the snapshot. An intervening commit can only cause an idempotent upsert on catch-up.
         const cursor = getRow(this.ctx, "SELECT COALESCE(MAX(seq), 0) AS seq FROM supervisor_event_changes").seq;
         const rows = getRows(this.ctx, `SELECT source.* FROM supervisor_events source
             ${[...where, ...(cursors.before === undefined ? [] : ["source.seq < ?"])].map((clause, index) => (index ? "AND " : "WHERE ") + clause).join(" ")}
@@ -143,7 +140,6 @@ export class SupervisorEvents {
         run(this.ctx, `UPDATE supervisor_events SET observation_json = json_set(observation_json, '$.investigation', json(?))
             WHERE seq = ? AND diagnosis IS NULL AND json_extract(observation_json, '$.investigation') IS NULL`, JSON.stringify(investigation), row.sequence);
     }
-    /** Persist the validated decision and its publication intent before attempting the review. */
     acceptInvestigation(row, result, subjectId, publishReview) {
         this.alive();
         if (result.status !== "accepted" || !result.decision || publishReview && !result.decision.steering) {
@@ -159,7 +155,6 @@ export class SupervisorEvents {
             return this.get(row, row.id);
         });
     }
-    /** The stable review source key reconciles a review already created for this event. */
     publishInvestigationReview(scope, id) {
         this.alive();
         return this.ctx.transaction(() => {
@@ -185,7 +180,6 @@ export class SupervisorEvents {
     }
     async recoverInvestigationReviews(onError) {
         this.alive();
-        // Recover intents present at startup. Live publishers own intents accepted after this watermark.
         const newest = getRow(this.ctx, `SELECT seq FROM supervisor_events WHERE ${SUPERVISOR_PENDING_PUBLICATION} ORDER BY seq DESC LIMIT 1`);
         const through = newest?.seq ?? 0;
         let after = 0;
@@ -196,7 +190,6 @@ export class SupervisorEvents {
             for (const pending of page) {
                 if (pending.sequence > through)
                     return;
-                // A failed intent remains durable, and later intents still get a turn on this startup.
                 after = pending.sequence;
                 try {
                     this.publishInvestigationReview(pending, pending.id);

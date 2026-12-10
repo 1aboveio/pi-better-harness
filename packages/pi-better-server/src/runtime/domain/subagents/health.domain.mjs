@@ -1,27 +1,10 @@
 // Generated fixed launch domain from packages/pi-better-subagents/health.ts. Do not edit directly.
 import { windowsProcessStart } from "./shared-windows-native.mjs";
-/**
- * Subagent health reconciliation (issue #63) — durable supervision statuses.
- *
- * Process-group-only contract (ADR 0002): `reconcileRun` takes run metadata
- * plus a `ProcessProbe` and decides the next durable status. A supervised run
- * stays `running`; a run whose recorded child is gone but whose captured
- * process group still has live members becomes durable non-terminal
- * `orphaned`; a run with no credible process-group evidence becomes durable
- * terminal `lost`. Escaped/reparented descendants are out of contract — this
- * slice never scans the process tree for related work. Nothing here kills
- * processes — reconciliation only writes truth.
- *
- * `realProcessProbe` is the OS-backed probe used in production; unit tests
- * inject fakes so supervised/orphaned/lost/recycled cases are deterministic.
- */
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { processExists } from "./spawn.domain.mjs";
 import { ownedByThisParent } from "./registry.domain.mjs";
-/** Consecutive pid-gone ticks required before OLD metadata may be written `lost`. */
 export const OLD_METADATA_LOST_CONFIRM_TICKS = 2;
-/** Capture process identity for a freshly spawned child. Never throws. */
 export function captureProcessIdentity(pid, probe = realProcessProbe) {
     const identity = {};
     try {
@@ -29,20 +12,15 @@ export function captureProcessIdentity(pid, probe = realProcessProbe) {
         if (typeof pgid === "number" && pgid > 0)
             identity.pgid = pgid;
     }
-    catch { /* unavailable */ }
+    catch { }
     try {
         const token = probe.startToken(pid);
         if (typeof token === "string" && token !== "")
             identity.pidStartTime = token;
     }
-    catch { /* unavailable */ }
+    catch { }
     return identity;
 }
-/**
- * Supervised ⇔ the recorded pid exists AND its start-time identity still
- * matches when both sides of the comparison are available. A missing recorded
- * token (old metadata) or an unavailable probe token can disprove nothing.
- */
 function isSupervised(meta, probe) {
     if (!probe.pidExists(meta.pid))
         return false;
@@ -53,34 +31,15 @@ function isSupervised(meta, probe) {
         return true;
     return token === meta.pidStartTime;
 }
-/**
- * Related work for #63 is live process-group evidence only.
- *
- * Uses the recorded pgid, falling back to the pid itself — detached children
- * are expected to be process-group leaders (pgid == pid), so the fallback is
- * valid for old metadata too. That inference is conservative: it may delay
- * `lost`, but it never manufactures completion or failure. No process-tree /
- * descendant scan is consulted.
- */
 function hasProcessGroupEvidence(meta, probe) {
     const pgid = meta.pgid ?? meta.pid;
     return typeof pgid === "number" && pgid > 0 && probe.groupAlive(pgid);
 }
-/**
- * Reconcile one run's durable status against process reality. Pure: the
- * caller persists. Only `running` and `orphaned` are reconciled — `lost`,
- * `completed`, `failed`, and `killed` are durable terminal and never revert.
- */
 export function reconcileRun(meta, probe, now) {
     const stay = (reason) => ({ status: meta.status, changed: false, transition: false, patch: {}, reason });
     if (meta.status !== "running" && meta.status !== "orphaned") {
         return stay("terminal-untouched");
     }
-    // Orphaned is durable non-terminal: it never auto-reverts to running. It
-    // only advances to lost when the last process-group evidence disappears.
-    // A live, identity-matched child is itself conclusive related evidence —
-    // an earlier orphaned write based on a transient probe failure must never
-    // degrade a supervised-alive child to lost.
     if (meta.status === "orphaned") {
         if (isSupervised(meta, probe) || hasProcessGroupEvidence(meta, probe)) {
             return stay("orphaned-kept");
@@ -107,10 +66,6 @@ export function reconcileRun(meta, probe, now) {
             reason: "orphaned-group-alive",
         };
     }
-    // No process-group evidence. Metadata WITH recorded process identity is
-    // conclusive on its own; OLD metadata (no pgid, no start token) must
-    // confirm the loss across health ticks before the terminal write.
-    // Evidence quality — not file age — drives that confirmation.
     const hasIdentity = meta.pgid !== undefined || meta.pidStartTime !== undefined;
     if (hasIdentity) {
         return {
@@ -133,43 +88,14 @@ export function reconcileRun(meta, probe, now) {
         reason: "lost-suspected-old-metadata",
     };
 }
-/**
- * True while any current-parent run still needs the health ticker:
- * - `running` / `orphaned` for process-group reconciliation (#63), or
- * - `lost` without a successful health-callback handoff marker, so durable
- *   coordinator recovery can still fire after reload (#65).
- * The scheduler stops when false.
- */
-/**
- * True when the pi that spawned this run is provably gone, so no live process
- * can be its owner.
- *
- * Reconciliation is owner-gated (a pi must not adjudicate another pi's
- * children), and retention only ever retires TERMINAL records. Those two
- * correct rules trap a `running`/`orphaned` record whose parent died without a
- * clean shutdown: nobody is its owner, so nothing reconciles it to `lost`, so it
- * never becomes eligible for retention and lives forever. One such record was
- * observed holding 1.1 GB indefinitely.
- *
- * Deliberately conservative about liveness. `pidExists` counts EPERM as
- * existing, so a pid owned by another user reads as alive, and an unavailable
- * start token proves nothing (per ProcessProbe's contract) — both push toward
- * "not abandoned", i.e. toward doing nothing. A recycled parent pid therefore
- * makes this return false and the record simply stays as it is, which is the
- * safe direction: this must never declare a LIVE session's parent dead.
- */
 export function isAbandonedByParent(meta, probe, parentPid = process.pid) {
     const spawnPid = meta.spawnPid;
-    // No recorded parent: abandonment is unprovable, so never assume it.
     if (typeof spawnPid !== "number" || spawnPid <= 0)
         return false;
-    // Our own runs are never abandoned — that is the owner path.
     if (spawnPid === parentPid)
         return false;
     if (!probe.pidExists(spawnPid))
         return true;
-    // The pid is alive. If both tokens are known and differ, the original parent
-    // exited and an unrelated process inherited the number.
     const recorded = meta.spawnPidStartTime;
     if (recorded === undefined)
         return false;
@@ -182,17 +108,13 @@ export function needsMonitoring(metas, parentPid = process.pid) {
     return metas.some((m) => ownedByThisParent(m, parentPid) && (m.status === "running"
         || m.status === "orphaned"));
 }
-// ---- real OS-backed probe -------------------------------------------------
-/** Linux: start-time identity from /proc/<pid>/stat field 22 (jiffies since boot). */
 function linuxStartToken(pid) {
     try {
         const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
-        // comm (field 2) may contain spaces/parens; fields resume after ") ".
         const close = stat.lastIndexOf(") ");
         if (close < 0)
             return undefined;
         const rest = stat.slice(close + 2).split(" ");
-        // rest[0] is field 3 (state); field 22 (starttime) is index 19.
         const starttime = rest[19];
         return starttime && /^\d+$/.test(starttime) ? starttime : undefined;
     }
@@ -200,7 +122,6 @@ function linuxStartToken(pid) {
         return undefined;
     }
 }
-/** Portable fallback: `ps -o lstart=` (locale-pinned, whitespace-normalized). */
 function psStartToken(pid) {
     try {
         const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
@@ -215,7 +136,6 @@ function psStartToken(pid) {
         return undefined;
     }
 }
-/** Run `ps <args>` and parse a single integer from stdout. undefined on failure. */
 function psNumber(args) {
     try {
         const out = execFileSync("ps", args, {
@@ -230,7 +150,6 @@ function psNumber(args) {
         return undefined;
     }
 }
-// Re-export observation seam so health consumers can import from one module.
 export { CHILD_EVENT_FACT_TYPES, DEFAULT_HEALTH_THRESHOLDS, extractChildEventFacts, extractChildEventFactsFromLog, loadHealthThresholdsFromConfig, mayAffectChildEventFacts, observeRunHealth, resetChildEventLogCursor, resolveHealthThresholds, } from "./health-observation.domain.mjs";
 export const realProcessProbe = {
     pidExists: (pid) => processExists(pid),
@@ -245,7 +164,6 @@ export const realProcessProbe = {
         catch {
             return undefined;
         }
-        // process.getpgid is missing on some builds (e.g. macOS); fall back to ps.
         return psNumber(["-o", "pgid=", "-p", String(pid)]);
     },
     groupAlive: (pgid) => {
@@ -256,8 +174,6 @@ export const realProcessProbe = {
             return true;
         }
         catch (err) {
-            // EPERM: the group exists but is not ours to signal — still alive,
-            // and "alive" is the safe direction (it can only delay `lost`).
             return err.code === "EPERM";
         }
     },

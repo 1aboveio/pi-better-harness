@@ -1,14 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/incident-model.ts. Do not edit directly.
-/**
- * Pure incident model shared by the parent's log scanner (failures.ts) and the child's
- * `failure_disposition` tool (child-incidents.ts). Both fold the same structured tool
- * records in the same order, so a disposition the child accepts is re-validated
- * identically by the parent before it is journaled (#315).
- *
- * Nothing here reads prose. Operation identity is either an explicit caller-declared
- * `operationId` or the exact tool/arguments/cwd hash; expected exits require a code
- * declared on the attempt before it ran and a structured exit code from the tool.
- */
 import { failureIdentity, findIncident, validateDisposition, INCIDENT_DISPOSITIONS, REJECTED_INTENT_CATEGORY, readCommandIntent, withoutAbsentIntent } from "./shared-failure-observations.domain.mjs";
 import { isPermissionResource } from "./shared-permission-blocker.domain.mjs";
 export const DISPOSITION_TOOL = "failure_disposition";
@@ -19,15 +9,12 @@ function stable(value) {
         return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, stable(v)]));
     return value;
 }
-/** Exact identity: tool name, full arguments, and working directory. */
 export function toolOperation(name, args, cwd) {
     return failureIdentity("tool", name, stable(args ?? {}), cwd);
 }
-/** Declared identity when an operationId is present, otherwise the exact rule. attemptId never affects identity. */
 export function attemptOperation(name, args, cwd, intent) {
     if (intent.operationId)
         return failureIdentity("operation", name, intent.operationId, cwd);
-    // An explicit-null intent field is an undeclared one: `{expectedExitCodes: null}` and `{}` are the same command.
     args = withoutAbsentIntent(args);
     if (args && typeof args === "object" && !Array.isArray(args) && "attemptId" in args) {
         const { attemptId: _attemptId, ...rest } = args;
@@ -41,7 +28,6 @@ export function evidenceText(value) {
     const raw = typeof value === "string" ? value : JSON.stringify(value);
     return raw?.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 300);
 }
-/** The text a tool result carries (its first text part, stderr, or error), not its JSON wrapper. */
 function resultText(result) {
     return evidenceText(result?.content?.find?.((x) => x?.type === "text")?.text ?? result?.stderr ?? result?.error ?? result);
 }
@@ -54,11 +40,6 @@ function time(row) {
     return typeof row.at === "number" && Number.isFinite(row.at) ? row.at :
         typeof row.message?.timestamp === "number" && Number.isFinite(row.message.timestamp) ? row.message.timestamp : undefined;
 }
-/**
- * `structuredIntent` is true only for runs whose tools are the trusted task runtime's
- * (intent bash + failure_disposition). Anywhere else the intent fields and disposition
- * requests are ignored and the exact-retry identity rule applies.
- */
 export function newIncidentModel(structuredIntent = false, runId) {
     return { structuredIntent, ...(runId ? { runId } : {}), sequence: 0, open: new Map(), finished: new Map(), attemptIds: new Map(), namedAttempts: new Set(), operationIds: new Map(),
         failed: new Map(), incidentSequence: new Map(), pendingDispositions: new Map() };
@@ -77,7 +58,6 @@ export function readDispositionRequest(args) {
     }
     if (typeof input.reason !== "string" || !input.reason.trim())
         return { error: "reason is required" };
-    // The SDK may drop optional nulls; the session/process log retains them. Both mean absent.
     const evidence = input.evidence ?? undefined;
     const permissionResource = input.permissionResource ?? undefined;
     if (evidence !== undefined && (typeof evidence !== "string" || !evidence.trim()))
@@ -96,12 +76,6 @@ function attemptRef(model, ref) {
 function attemptLabel(attempt) {
     return attempt.intent.attemptId ? `attempt ${attempt.intent.attemptId}` : `tool call ${attempt.toolCallId}`;
 }
-/**
- * Resolve a disposition request against the model and reduced state. Targets may be incident ids,
- * failed attempt ids / tool call ids, or declared operation ids with a current incident. Recovery
- * and supersession need evidence naming a successful attempt that started after the failures;
- * recovery additionally needs the same operation. Everything else fails closed.
- */
 export function resolveDisposition(model, state, request, requestId) {
     if (request.permissionResource !== undefined && (!model.structuredIntent || request.disposition !== "open" || !isPermissionResource(request.permissionResource))) {
         return { error: "Permission reports require trusted worker open dispositions" };
@@ -167,30 +141,22 @@ export function resolveDisposition(model, state, request, requestId) {
     const error = validateDisposition(state, event);
     return error ? { error } : { event };
 }
-/** Fold one tool execution start. Disposition requests are resolved here, at their start position. */
 export function foldToolStart(model, row, cwd, sink) {
     const toolCallId = String(row.toolCallId);
     const toolName = String(row.toolName ?? "unknown");
     const seq = ++model.sequence;
     if (!model.structuredIntent) {
-        // Unconfined: intent-looking fields are ordinary arguments; exact identity only.
-        // An explicit-null intent-named field is still normalized away, as on the confined path, so
-        // `{command, expectedExitCodes: null}` and `{command}` are one command (#332).
         model.open.set(toolCallId, { toolCallId, toolName, operation: toolOperation(toolName, withoutAbsentIntent(row.args), cwd), intent: {}, startSequence: seq });
         return;
     }
     const parsed = toolName === "bash" ? readCommandIntent(row.args) : { intent: {} };
     const intent = parsed.intent;
-    // Mirrors the child's check: any earlier bash start that named this attemptId, valid or not. The name
-    // is read after the same normalization the child applies, so `attemptId: ""` or `null` names nothing (#332).
     const namedArgs = toolName === "bash" ? withoutAbsentIntent(row.args) : undefined;
     const namedAttemptId = typeof namedArgs?.attemptId === "string" ? namedArgs.attemptId : undefined;
     const reused = namedAttemptId !== undefined && model.namedAttempts.has(namedAttemptId);
     if (namedAttemptId !== undefined)
         model.namedAttempts.add(namedAttemptId);
     const predictedRejection = parsed.error ?? (reused ? `attemptId ${intent.attemptId} was already used` : undefined);
-    // A predicted refusal falls back to exact identity: if the child ran the command after all, it is
-    // an ordinary failure of exactly that command, never a failure of the operation it named.
     const effective = predictedRejection ? {} : intent;
     const operation = attemptOperation(toolName, row.args, cwd, effective);
     const attempt = { toolCallId, toolName, operation, intent: effective, startSequence: seq,
@@ -213,19 +179,8 @@ export function foldToolStart(model, row, cwd, sink) {
             : { error: parsed.error });
     }
 }
-/** The confined intent bash's own pre-run refusal (child-incidents.ts), matched as the whole result text. */
 const INTENT_REFUSAL = /^Invalid command intent: ([\s\S]+)\. The command was not run\.$/;
-/**
- * Pi's pre-execution schema rejection of the bash call (pi-ai `validateToolArguments`), matched as its
- * whole shape: the header, one or more `  - path: message` lines, and the received arguments as
- * pretty-printed JSON ending the text, so a command that ran (and ends "Command exited with code N")
- * can never match. Nothing ran.
- */
 const SCHEMA_REFUSAL = /^Validation failed for tool "bash":\n(?:  - [^\n]*\n)+\nReceived arguments:\n(?:\{\}|\{(?:\n {2,}[^\n]*)*\n\})$/;
-/**
- * Why the child refused this bash call before running it, read from the end row the child
- * produced, never re-derived from the arguments. A command that ran and failed returns undefined.
- */
 function preRunRefusal(model, attempt, toolName, row) {
     if (!model.structuredIntent || toolName !== "bash" || row.isError !== true)
         return undefined;
@@ -236,13 +191,10 @@ function preRunRefusal(model, attempt, toolName, row) {
     const refused = INTENT_REFUSAL.exec(text);
     if (refused)
         return refused[1];
-    // Pi validates arguments against the intent schema before execute; that refusal is ours only
-    // when the intent fields themselves are what the shared validator rejects.
     if (attempt?.predictedRejection && !attempt.predictedRejection.includes("already used") && SCHEMA_REFUSAL.test(text))
         return attempt.predictedRejection;
     return undefined;
 }
-/** Fold one tool execution end: failures, declared expected exits, exact retry recovery, dispositions. */
 export function foldToolEnd(model, row, cwd, evidence, sink) {
     const toolCallId = String(row.toolCallId);
     const toolName = String(row.toolName ?? "unknown");
@@ -261,7 +213,6 @@ export function foldToolEnd(model, row, cwd, evidence, sink) {
     model.finished.set(toolCallId, finished);
     const refusal = preRunRefusal(model, attempt, toolName, row);
     if (refusal !== undefined) {
-        // Nothing ran: visible, but never grouped with (or escalating) the operation it named.
         if (attempt?.registered?.attemptId && model.attemptIds.get(attempt.registered.attemptId) === toolCallId)
             model.attemptIds.delete(attempt.registered.attemptId);
         if (attempt?.registered?.operationId)
@@ -302,7 +253,6 @@ export function foldToolEnd(model, row, cwd, evidence, sink) {
         }
     }
 }
-/** Open incidents a child can name, for actionable rejection messages. */
 export function describeOpenTargets(model, state, limit = 10) {
     const rows = [];
     for (const attempt of model.finished.values()) {

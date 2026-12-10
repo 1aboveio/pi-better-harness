@@ -37,10 +37,7 @@ const supervisionBudget = { modelRounds: 8, toolCalls: 16 };
 function supervisionOwner({ subject }) {
     return JSON.stringify(["supervision", subject.workspace, subject.sessionId, subject.branchId]);
 }
-// Revocation only: the journal remains the authority. A new same-process
-// manager revokes a previous worker before advancing the journal epoch.
 const failureFoldRevocations = new Map();
-/** One fixed SDK adapter per runtime, not a client-selected module or transcript writer. */
 export class ManagedSubagentHost {
     root;
     instance;
@@ -111,7 +108,7 @@ export class ManagedSubagentHost {
                 const info = statSync(meta.logPath, { bigint: true });
                 log = `${info.ino}:${info.size}:${info.mtimeNs}`;
             }
-            catch { /* No log yet. */ }
+            catch { }
             return JSON.stringify(meta) + log;
         };
         const schedule = () => {
@@ -209,7 +206,7 @@ export class ManagedSubagentHost {
             watcher.on("error", () => watcher.close());
             watchers.push(watcher);
         }
-        catch { /* Known active writers still have independent liveness deadlines. */ }
+        catch { }
         schedule();
         return this.healthClose = () => {
             closed = true;
@@ -223,8 +220,6 @@ export class ManagedSubagentHost {
     capacityFor = createOwnerCapacityGates(({ pid, start }) => listActiveMetasForParent(pid).filter(meta => meta.spawnPidStartTime === start && effectiveStatus(meta) === "running").length
         + this.journal.unresolvedAttempts().filter((attempt) => attempt.capacityOwner?.pid === pid && attempt.capacityOwner?.start === start && !readMeta(attempt.id)).length);
     managedCapacityAvailable(count, supervisor) {
-        // Ordinary-only operation keeps the original per-parent capacity domain.
-        // During mixed work share the configured daemon cap across foreground owners.
         if (!supervisor && ![...this.known.values()].some(meta => meta.purpose === "supervision"))
             return true;
         let running = 0, supervision = 0;
@@ -261,7 +256,6 @@ export class ManagedSubagentHost {
         this.current = { pid: process.pid, start: processStartToken(process.pid), owner: { workspace: root, sessionId: "runtime-recovery" } };
         this.path = shared?.path ?? join(root, "operation-coordinator.sqlite");
         if (shared) {
-            // The foreground SDK can live outside the retained extension tree.
             this.sharedSdkMain = shared.sdkMain ?? resolveSharedSdkMain();
             const { journal, owner } = shared;
             this.epoch = 1;
@@ -289,9 +283,6 @@ export class ManagedSubagentHost {
             opened.close();
         } };
         try {
-            // The daemon holds the registered transport's owner claim. Hold the
-            // journal write lock during inspection so bootstrap cannot publish a
-            // writer between the evidence check and the epoch change.
             const { epoch, verified } = this.journal.recoverEpoch(instance, (previous, nextEpoch, intents) => {
                 const owns = (meta) => meta.management?.root === root
                     && meta.management.instance === previous?.instance && meta.management.epoch === previous?.epoch;
@@ -345,8 +336,6 @@ export class ManagedSubagentHost {
             if (priorFold)
                 Atomics.store(priorFold, 0, 1);
             failureFoldRevocations.set(root, this.foldRevocation);
-            // An unpublished reservation cannot have dispatched task code. Release
-            // only a proven-dead manager's claim before SDK reconciliation sees it.
             for (const claim of sharedStore?.listResumeClaims() ?? []) {
                 if (!["claimed", "published"].includes(claim.state) || !verified.previous
                     || claim.lease?.ownerId !== `managed-subagents:${verified.previous.instance}`)
@@ -357,9 +346,6 @@ export class ManagedSubagentHost {
                 if (processExists(pid) && (!claim.lease.processStartToken || Buffer.from(processStartToken(pid) ?? "").toString("base64url") === claim.lease.processStartToken || !processStartToken(pid)))
                     continue;
                 if (claim.state === "published") {
-                    // This fixed adapter journals before spawning. Its exact old
-                    // manager is dead and its epoch fenced; absence of a journal
-                    // intent proves this publication never dispatched a child.
                     if (!claim.attemptId || this.journal.attempt(claim.attemptId) || readMeta(claim.attemptId))
                         continue;
                     const wait = sharedStore.getWait({ waitId: claim.waitId, generation: claim.generation });
@@ -588,8 +574,6 @@ export class ManagedSubagentHost {
                 published: meta => { if (!host.shared)
                     host.known.set(meta.id, meta); },
                 ...(host.shared && { observeExit(id, exit) {
-                        // Exit completion can reject after a terminal run file is
-                        // written, for example if assignment publication is busy.
                         void exit.catch(error => console.error("Shared Subagent finalization failed", error)).then(() => {
                             if (host.sharedClosed)
                                 return;
@@ -675,8 +659,6 @@ export class ManagedSubagentHost {
             if (this.continuationFailures.size >= 128 && !this.continuationFailures.has(retryKey))
                 this.continuationFailures.delete(this.continuationFailures.keys().next().value);
             this.continuationFailures.set(retryKey, { failures, retryAt: Date.now() + Math.min(30000, 1000 * 2 ** (failures - 1)), reason: String(error).slice(0, 500) });
-            // Let orchestration persist its existing pre-spawn hold. A skipped
-            // result would leave this exact generation ready despite refusal.
             if (!dispatched)
                 throw error;
             return "skipped";
@@ -697,7 +679,6 @@ export class ManagedSubagentHost {
             return Promise.reject(new Error("unsupported launch field"));
         return this.dispatch(() => this.grant(command.authority), command.authority, onAccepted);
     }
-    /** Trusted in-process entry point. Only the runtime can supply evidence grants. */
     async launchSupervision(input) {
         const { subject: { workspace, sessionId, branchId, sessionFile, sources }, requestId, prompt, maxMinutes = 1, sandbox } = input;
         const budget = { modelRounds: input.limits?.modelRounds ?? supervisionBudget.modelRounds,
@@ -729,7 +710,6 @@ export class ManagedSubagentHost {
             };
         }, undefined, undefined, subject);
     }
-    /** Reconcile a lost reply by request identity before deciding whether to retry. */
     reconcileSupervision(scope) {
         if (this.sharedClosed)
             throw new Error("Runtime supervision launch authority unavailable.");
@@ -743,7 +723,6 @@ export class ManagedSubagentHost {
         const frozen = attempt.recoveryMeta;
         const authority = attempt.launchAuthority;
         const subject = frozen?.supervision;
-        // W0 attempts have the same root and subject binding in their frozen metadata.
         const initiator = { kind: "runtime", root: this.root };
         if (extra || frozen?.purpose !== "supervision" || frozen.id !== attempt.id || frozen.sessionId !== attempt.sessionId
             || frozen.management?.root !== this.root || !frozen.catalog || !frozen.recipe || !subject
@@ -771,8 +750,6 @@ export class ManagedSubagentHost {
             || meta.management?.root !== this.root) {
             throw new Error("Runtime supervision run evidence unavailable.");
         }
-        // Shared recovery records an unknown outcome only after proving the writer is absent.
-        // A dead supervision writer can no longer replace its running metadata.
         const interrupted = (meta.status === "running" || meta.status === "orphaned")
             && this.shared?.journal.lookup(id)?.outcome === "outcome_unknown";
         return { attempt, meta, status: interrupted ? "failed" : meta.status, interrupted };
@@ -837,7 +814,6 @@ export class ManagedSubagentHost {
                     throw new Error("Shared Subagent continuation requires the exact session_id.");
                 }
             }
-            // A retried tool call keeps its accepted recipient even after Goal/branch edits.
             const ownerKey = supervisorScope ? supervisionOwner({ subject: supervisorScope, requestId: record.key })
                 : this.shared ? sharedSubagentOwnerKey(record.owner) : JSON.stringify([record.owner.workspace, record.owner.sessionId]);
             const limits = record.supervisorBudget;
@@ -916,7 +892,7 @@ export class ManagedSubagentHost {
                 try {
                     cursor = JSON.parse(Buffer.from(scope.cursor.slice(prefix.length), "base64url").toString());
                 }
-                catch { /* Refuse malformed cursors with the same diagnostic. */ }
+                catch { }
             }
             if (!Array.isArray(cursor) || cursor.length !== 3 || cursor[0] !== scopeKey || !record.branchIds.includes(cursor[1])
                 || typeof cursor[2] !== "string" || !/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(cursor[2])) {
@@ -929,7 +905,6 @@ export class ManagedSubagentHost {
         };
         const outcomes = Object.entries(terminalStatuses).filter(([, names]) => !statuses || names.some(name => statuses.has(name)))
             .map(([outcome]) => outcome);
-        // Active metadata can change before the terminal outcome is published.
         const candidates = statuses?.size === 0 ? [] : this.shared.journal.listPage(this.sharedOwnerKeys(record), [null, ...outcomes], before, scope.limit + 1);
         const scanned = candidates.slice(0, scope.limit);
         const rows = scanned.flatMap(({ id, outcome }) => {
@@ -1032,7 +1007,6 @@ export class ManagedSubagentHost {
         if (shared.journal.claimStop(id, shared.owner))
             stopRun(id);
     }
-    /** One root mechanical worker; no coordinator connection or query mutations. */
     foldTerminalFailures(ids) {
         let release;
         let physicalExit;
@@ -1079,7 +1053,6 @@ export class ManagedSubagentHost {
             try {
                 await new Promise((resolve, reject) => {
                     const onStall = () => {
-                        // This batch lost its worker. The journal owner can retry after it exits.
                         Atomics.store(cancelled, 0, 1);
                         physicalExit = this.failureWorkerExit = worker.terminate();
                         this.failureResponse = undefined;

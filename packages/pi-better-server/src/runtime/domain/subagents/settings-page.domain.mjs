@@ -198,7 +198,6 @@ export function createSubagentSettingsPage(theme, handlers, requestRender, close
                 pane?.activate(selected.item);
                 return;
             }
-            // Defaults may have changed in a second Pi session since this page opened.
             settings = handlers.get();
             if (selected.kind === "execution") {
                 const index = EXECUTION_OVERRIDES.indexOf(settings.runtimeMode?.requestedMode ?? "inherit");
@@ -399,7 +398,6 @@ export function createSubagentSettingsPage(theme, handlers, requestRender, close
             ];
             const title = theme.bold(theme.fg("text", "Subagent settings"));
             const header = !pane && height >= 6 ? [title, ""] : [];
-            // Reserve space for the focused control and validation before its help or shortcuts.
             const footerRoom = Math.max(0, height - header.length - (selectedEnd - selectedStart));
             const status = feedback.slice(0, footerRoom);
             const hints = wrap(hint, "dim");

@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/model-resolution.ts. Do not edit directly.
-/** Pi adapter for the portable catalog resolver. */
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import * as core from "./model-resolution-core.domain.mjs";
 import { THINKING_LEVELS } from "./thinking.domain.mjs";

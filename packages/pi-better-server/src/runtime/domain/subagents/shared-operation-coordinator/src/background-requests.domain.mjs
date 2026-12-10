@@ -1,9 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/background-requests.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/background-requests.ts. Do not edit directly.
 import { createHash } from 'node:crypto';
 const prefix = 'background-request-v1:';
-// A partial index excludes returned history. CASE protects other coordinator
-// records and makes corrupt request rows visible to recovery rather than hiding them.
 const pendingPredicate = "key GLOB 'background-request-v1:*' AND CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.state'), '') != 'returned' ELSE 1 END";
 export const BACKGROUND_PENDING_QUERY = `SELECT value FROM coordinator_state INDEXED BY background_requests_pending WHERE ${pendingPredicate} ORDER BY key LIMIT ?`;
 export function backgroundRequestStorageKey(owner, key) { return prefix + createHash('sha256').update(JSON.stringify([owner, key])).digest('hex'); }

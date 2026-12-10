@@ -9,7 +9,6 @@ const callbackDescription = (source) => [
     source === "session" ? "Using this session’s setting." : "Using the default.",
     "Changes apply to this session. Ctrl+S saves your default.",
 ].join("\n");
-// The order here is also the keyboard order within each tab.
 const groups = [
     ["Goals", "Execution", ["setting:goal-auto-start", "link:goal", "action:Goal execution settings"]],
     ["Goals", "Workflows", ["setting:dynamic-workflow", "action:Skill workflow", "action:Start or continue dynamic workflow"]],

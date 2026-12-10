@@ -12,7 +12,6 @@ import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST } from "./shared-runti
 import { waitForProfile } from "./shared-runtime-profile.domain.mjs";
 import { isDirectTaskId } from "./registry.domain.mjs";
 import { mixedBackgroundList } from "./tools.domain.mjs";
-/** Native transcript delivery and cached UI projections; no coordinator or supervisor. */
 export function createManagedBackgroundFrontend(pi, routing) {
     let directAvailability = { status: 'untested' };
     const profile = routing?.profile;
@@ -84,7 +83,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
         try {
             console.error('[background-handoff-frontend]', output);
         }
-        catch { /* diagnostics never own delivery */ }
+        catch { }
     };
     const active = (origin, branch) => Boolean(ctx && origin.cwd === ctx.cwd && origin.sessionId === ctx.sessionManager.getSessionId()
         && (!branch || ctx.sessionManager.getBranch().some(entry => entry.id === branch)));
@@ -105,7 +104,6 @@ export function createManagedBackgroundFrontend(pi, routing) {
             return;
         clearTimeout(handoffRetry);
         retryAt = Date.now() + delayMs;
-        // Poll again before attempting delivery: the task or its recipient may have changed.
         handoffRetry = setTimeout(() => {
             handoffRetry = undefined;
             retryAt = Infinity;
@@ -149,11 +147,8 @@ export function createManagedBackgroundFrontend(pi, routing) {
                 scheduleHandoffPoll(snapshot.retryAfterMs);
             if (snapshot.recoveryPending === true)
                 dirty = true;
-            // A rebuilding snapshot is not evidence that visible tasks vanished.
             if (snapshot.status !== 'rebuilding' && snapshot.status !== 'degraded') {
-                // Older servers include compact callback pointers in the task list.
                 rows = (snapshot.tasks ?? []).filter((task) => !task.callbackPending);
-                // Detail remains inspectable while Navigator retains a terminal row.
                 for (const task of rows) {
                     retainedTasks.delete(task.id);
                     retainedTasks.set(task.id, task);
@@ -176,8 +171,6 @@ export function createManagedBackgroundFrontend(pi, routing) {
                 });
                 if (!(recovery && recoveryProof()) && (type === 'background-task-stall' || type === 'background-wait-review' || recovery)
                     && (!rechecking?.has(item.receiptId) || !captured.isIdle())) {
-                    // Keep the candidate here while busy. Pi's followUp queue cannot
-                    // revalidate it when the current turn eventually ends.
                     deferredAttention.add(item.receiptId);
                     continue;
                 }
@@ -223,8 +216,6 @@ export function createManagedBackgroundFrontend(pi, routing) {
                         void Promise.resolve(handoff).then(ok => { if (!ok)
                             retry(); }, retry);
                     };
-                    // A workflow can asynchronously check its gate. Ordinary
-                    // completions and the foreground refresh must not wait on it.
                     if (recovery)
                         void requestCiRecoveryWake(pi, captured, n.branchId, n.validUntil).then(deliver).catch(retry);
                     else

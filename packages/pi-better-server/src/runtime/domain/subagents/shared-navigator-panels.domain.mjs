@@ -29,7 +29,7 @@ function disposePanels(s) {
         try {
             panel.component?.dispose?.();
         }
-        catch { /* stale UI cleanup is best effort */ }
+        catch { }
         panel.component = undefined;
     }
     s.ranges = [];
@@ -45,8 +45,6 @@ function buildPanels(s) {
     for (const panel of orderedPanels(s))
         panel.component ??= panel.factory(s.tui, s.theme, { availableRows: () => s.availableRows ?? Infinity });
 }
-// Count the editor, footer and other siblings following the host in regular mode.
-// Never render ancestors here: they contain this host and would recurse.
 function rowsAfter(root, target, width) {
     if (root === target)
         return 0;
@@ -119,7 +117,6 @@ function scheduleAnchor(s) {
         return;
     s.pendingAnchor = true;
     const generation = s.generation;
-    // Session writes cannot run inside a component render. Empty sessions stay untouched.
     queueMicrotask(() => {
         if (generation !== s.generation)
             return;
@@ -135,7 +132,7 @@ function clearHost(s) {
         if (s.mounted && isTui(s.ctx))
             s.ctx.ui.setWidget(NAVIGATOR_PANEL_WIDGET_KEY, undefined);
     }
-    catch { /* an old session context may already be detached */ }
+    catch { }
     disposePanels(s);
     s.mounted = false;
     s.tui = undefined;
@@ -216,8 +213,6 @@ export function initializeNavigatorPanels(pi) {
             const data = entry.data;
             if (data?.version !== 1 || !data.anchor)
                 return undefined;
-            // Pi reconstructs chat before session_start restores the visible branch.
-            // Keep the component mounted and resolve its active anchor at render time.
             return {
                 render: width => !s.sticky && data.anchor === s.anchor ? renderPanels(s, width) : [],
                 handleMouse: event => !s.sticky && data.anchor === s.anchor ? mouse(s, event) : undefined,
@@ -231,8 +226,6 @@ export function initializeNavigatorPanels(pi) {
     };
     const owner = { pi };
     s.owners.set(pi, owner);
-    // Use one stable contribution callback across vendored copies, but each owner
-    // cleans up its own event subscription when its extension is unloaded.
     const register = () => pi.events?.emit?.("harness-settings:register", s.control);
     owner.stop = pi.events?.on?.("harness-settings:request", register);
     register();

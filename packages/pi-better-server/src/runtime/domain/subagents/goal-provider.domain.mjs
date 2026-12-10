@@ -4,15 +4,6 @@ import { belongsToOrigin, effectiveStatus, isPendingPark, listMetasForParent, on
 const GOAL_READY_EVENT = "pi-better-goal:ready";
 const GOAL_REGISTER_PROVIDER_EVENT = "pi-better-goal:register-provider";
 const goalReadySubscriptions = new WeakSet();
-/**
- * Project a worker's park disposition for the Goal/navigator surface.
- *
- * A parked attempt is a completed ATTEMPT with an outstanding wait, not a
- * completed assignment (ADR 0020). The row therefore stays non-terminal, keeps
- * `status` as the attempt status, and carries the wait identity in `details` so
- * `waiting for <wait>` and `ready, awaiting slot` can be shown without a second
- * registry. A held or unattributable wait is unhealthy: it needs its owner.
- */
 function parkActivity(meta) {
     const record = meta.park ?? readParkRecord(meta.id);
     if (!record)
@@ -90,8 +81,6 @@ export function registerSubagentsGoalProvider(pi) {
                             ...(meta.name ? { label: meta.name } : {}),
                             status,
                             active,
-                            // A parked attempt keeps its assignment open: name and
-                            // evidence stay reachable, and it is not a finished row.
                             terminal: !active && park === undefined,
                             unhealthy: status === "orphaned" || held,
                             attention: status === "orphaned" || status === "failed" || status === "killed" || status === "lost" || status === "exited" || held,

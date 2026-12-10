@@ -15,7 +15,6 @@ import { verifyExistingManagedOwner } from "./shared-runtime-fallback-state.doma
 import { readManagedTaskOwner } from "./managed-task-owner.domain.mjs";
 import { isDefaultBackgroundList } from "./list-schema.domain.mjs";
 import { formatObservedList } from "./output.domain.mjs";
-/** Native host proof carries scope and captured policy. Watch evidence can reference the native session file. */
 export async function requestBackgroundTool(pi, ctx, key, tool, params, parameters, signal, existingTask = false) {
     if (signal?.aborted)
         throw new Error('Background request cancelled before admission');
@@ -34,8 +33,6 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
     }
     const hostedRead = !existingTask && selectedEmbedded && isDefaultBackgroundList(tool, params);
     if (!existingTask && list && backgroundListNeedsHistory(input)) {
-        // The root history index is shared. Wait on its read plane before acquiring
-        // a grant or entering the serialized tool queue, even for an all-session list.
         const snapshot = await backgroundObservation(pi, ctx, true, false, { limit: 1 }, { timeoutMs: 60000, signal });
         if (snapshot.status !== 'ready')
             throw new Error(snapshot.reason ?? `Background history is ${snapshot.status}`);
@@ -47,8 +44,6 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
     const frozenOwner = startup?.managed.status === 'available' ? startup.managed.owner : undefined;
     const exactAction = ['bg_task', 'bg_status'].includes(tool) ? input.action : tool.replace(/^bg_task_/, '');
     const exact = existingTask && typeof input.id === 'string' && input.id.length > 0 && ['status', 'log', 'stop'].includes(String(exactAction));
-    // Resolve an exact ID before writing a grant. An unavailable or denied
-    // request never selects another backend, and no request is replayed there.
     const legacyExact = selectedEmbedded && exact && !selectedEmbedded.hasBackgroundTask(input.id);
     const embedded = legacyExact ? undefined : selectedEmbedded;
     const existingOwner = legacyExact || existingTask && !embedded && !frozenOwner
@@ -58,8 +53,6 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
     if (!expectedSession)
         throw new Error('Background tools require a native session identity');
     const expectedWorkspace = realpathSync(ctx.cwd);
-    // An exact cross-backend request must match the task's launch receipt even
-    // when this foreground has never seen the original daemon or its absence.
     const originalOwner = exact && existingOwner
         ? readManagedTaskOwner(existingOwner.agentDir, expectedWorkspace, expectedSession, ctx.sessionManager.getBranch(), input.id) : undefined;
     if (originalOwner && originalOwner.instanceId !== existingOwner?.instanceId)

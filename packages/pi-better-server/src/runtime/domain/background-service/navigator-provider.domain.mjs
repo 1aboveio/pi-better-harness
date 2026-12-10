@@ -19,22 +19,17 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
     let piRef;
     let activeNavigatorOrigin;
     function ensureBackgroundTasksNavigatorProvider(pi) {
-        // Provider registration is deferred until an actual TUI session owns it, so a
-        // headless child sharing the cached module cannot replace the parent's provider.
         if (!navigatorContext) {
             piRef = pi;
             return;
         }
-        // A reloaded or replaced extension instance gets a fresh host. Re-register so
-        // the provider's durable-change subscription targets that host, not the one
-        // captured by the previous instance.
         if (piRef === pi && unregister)
             return;
         if (unregister) {
             try {
                 unregister();
             }
-            catch { /* ignore */ }
+            catch { }
             unregister = undefined;
         }
         piRef = pi;
@@ -63,8 +58,6 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
         navigatorContext = undefined;
     }
     function refreshBackgroundTasksNavigator(ctx) {
-        // This factory owns no navigator until a TUI session installs it; a refresh from
-        // a non-TUI tool context then repaints the stored owner context (main #332).
         const ownerCtx = navigatorContext;
         if (!ownerCtx)
             return;
@@ -181,8 +174,6 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
         const host = navigatorHost();
         if (!active || !host)
             return [];
-        // ObservedWaitHost caches unchanged projections and invalidates them on every
-        // durable notification, so a host redraw no longer re-queries per panel.
         const listed = host.listDurableTasks(active, { retentionMs: TERMINAL_NAVIGATOR_RETENTION_MS });
         return listed;
     }
@@ -362,7 +353,6 @@ function isExpiredTerminalNavigatorRow(meta, now) {
     return typeof endedAt === "number" && now - endedAt >= TERMINAL_NAVIGATOR_RETENTION_MS;
 }
 export function rowFromMeta(meta, now, readFailures = true) {
-    // Only a failure that needs action replaces the row's command; history stays in the detail view (#332).
     const view = readFailures ? failureView(meta.id) : undefined;
     const failure = view?.actionable ? view.text : "";
     const elapsed = formatDuration((meta.endedAt ?? now) - meta.startedAt);

@@ -12,18 +12,6 @@ import { RUNTIME_MODE_STATUS_REQUEST, canFallbackToDirect, isExecutionOverride }
 import { foregroundProfile, isHostedRuntime, waitForProfile } from "./shared-runtime-profile.domain.mjs";
 import { FOREGROUND_EXECUTION_POLICY_TEXT } from "./shared-execution-policy.domain.mjs";
 import { verifyManagedFallbackState } from "./managed-launch-client.domain.mjs";
-/**
- * pi-better-subagents — Claude Code-style async subagents for pi.
- *
- * Core semantic: launching a subagent IS the deliverable. `subagent_spawn`
- * starts a detached `pi -p` child and returns immediately with a run id; the
- * foreground session stays free for the human while it runs. When the child
- * finishes, its RESULT is posted back into the session (delivered as a followUp
- * so it never cuts into work in progress). The foreground is never BLOCKED on a
- * wait/poll loop — it's only nudged once, at completion, with the answer.
- *
- *   launch is the result · completion posts back · the foreground never blocks
- */
 import { createAssignmentProjector } from "./assignment-projection.mjs";
 import { historicalWaits, attentionRevision, attentionDismissed, dismissAttention } from "./historical-attention.domain.mjs";
 import { registerAssignmentAttempt, commitAssignmentTerminal, readOutcome, receiptOutcome, outcomeTranscriptReceipt, inspectOutcome, createOutcomeHost, closeOutcomeHost, claimOutcome } from "./assignment-outcomes.domain.mjs";
@@ -119,8 +107,6 @@ export function subagentsArgumentCompletions(argumentPrefix) {
     const matches = SUBAGENT_MODE_ACTIONS.filter((action) => action.value.startsWith(prefix));
     return matches.length > 0 ? [...matches] : null;
 }
-/** The tools this extension registers — excluded from children by default so a
- *  subagent cannot recursively spawn more subagents unless explicitly allowed. */
 const SUBAGENT_TOOLS = [
     "subagent_spawn",
     "subagent_spawn_batch",
@@ -145,25 +131,12 @@ const SUBAGENT_ORCHESTRATION_GUIDELINES = [
     "When a structured plan is active, follow the current delegation mode. Track delegated and foreground deliverables only when delegation is permitted and actually underway; continue unblocked foreground work and integrate results before marking work complete.",
     "Do not treat launching a subagent as completion of the parent milestone; relevant terminal results must be inspected and integrated before verification or completion.",
 ];
-// ---- retired live status widget ------------------------------------------
-//
-// The shared background-work navigator owns the active subagent list. This
-// legacy `subagents` widget key is now clear-only so users do not see the same
-// run twice (`background work · N` plus `Subagents · N running`). Pure widget
-// helpers remain for compatibility tests and older render contracts.
-/** Freshest UI-bearing context, captured from session_start / tool calls. */
 let uiCtx;
 let activeCallbackOrigin;
 let ticker;
 let widgetNavActive = false;
 let widgetNavSelectedId;
-/** Per-run spend/tool cache for the UI hot path. */
 const spendCache = new Map();
-/**
- * Per-run health-log parse cache — size/mtime gated and floored by
- * HOT_PATH_REFRESH_FLOOR_MS, so a child writing continuously cannot make every
- * frame re-read its log.
- */
 const healthLogCache = new Map();
 function logStatOf(id) {
     try {
@@ -187,7 +160,6 @@ function callbackOriginFromContext(ctx) {
     }
     return { cwd: ctx.cwd, sessionId, branchId: ctx.sessionManager?.getLeafId?.() ?? null };
 }
-/** Origin with a readable session id, or undefined when identity is unavailable. */
 function verifiedOriginFromContext(ctx) {
     if (!ctx?.sessionManager || typeof ctx.cwd !== "string")
         return undefined;
@@ -199,12 +171,6 @@ function verifiedOriginFromContext(ctx) {
         return undefined;
     }
 }
-/**
- * Instance-local suppression: this module has no active session, not the run.
- * A finalizer that runs after `/reload` (the process and its exit observer
- * survive the session) can report this even though the replacing session owns
- * the run, so it must never be written as a durable suppression (#625).
- */
 const NO_ACTIVE_SESSION_REASON = "active session identity is unavailable";
 function callbackSuppressionReason(meta, active = activeCallbackOrigin) {
     const origin = meta.callbackOrigin;
@@ -256,26 +222,7 @@ function belongsToOrigin(meta, active) {
 function hasSelfProcessIdentity(meta) {
     return meta.pid === process.pid || meta.pgid === process.pid;
 }
-/**
- * Runs this extension instance launched, so its in-memory exit observer is the
- * authority that finalizes them. A run adopted after `/reload` is absent here:
- * the instance that held the observer is gone, so supervision falls back to the
- * child's own log (see `finalizeInterruptedRunFromLog`).
- */
 const directlySupervisedRunIds = new Set();
-/**
- * Detach current-session live work instead of killing it (#625).
- *
- * Subagent children are detached process groups: they survive the foreground
- * process dying. The previous shutdown loop therefore made every controlled
- * `/reload` (and every clean quit) a silent, destructive end to in-flight work —
- * no drain, no warning, and the run recorded `killed`. Shutdown now only records
- * that this session's direct supervision ended; the child and all of its saved
- * state stay untouched, and the next session of the same pi process resumes
- * supervision and finalizes it from the child's own log.
- *
- * Returns the interrupted runs so the caller can warn the human.
- */
 function interruptCurrentSessionSubagents(reason, ctx) {
     const origin = callbackOriginFromContext(ctx);
     const now = Date.now();
@@ -289,12 +236,9 @@ function interruptCurrentSessionSubagents(reason, ctx) {
             continue;
         if (!belongsToOrigin(summary, origin))
             continue;
-        // Corrupt or synthetic metadata must never point the interruption record
-        // (or any later signal) at the foreground Pi process itself.
         if (hasSelfProcessIdentity(summary))
             continue;
         try {
-            // Re-read under the id: a run may have finished while shutdown ran.
             const meta = readMeta(summary.id);
             if (!meta || (meta.status !== "running" && meta.status !== "orphaned"))
                 continue;
@@ -303,14 +247,13 @@ function interruptCurrentSessionSubagents(reason, ctx) {
             writeMeta(meta);
             interrupted.push(meta);
         }
-        catch { /* a failed marker must never kill or block the child */ }
+        catch { }
         spendCache.delete(summary.id);
         healthLogCache.delete(summary.id);
         resetChildEventLogCursor(summary.id);
     }
     return interrupted;
 }
-/** Warn the human that a shutdown/reload left delegated work running (#625). */
 function warnInterruptedSubagents(ctx, interrupted, reason) {
     if (interrupted.length === 0)
         return;
@@ -324,15 +267,8 @@ function warnInterruptedSubagents(ctx, interrupted, reason) {
     try {
         ctx.ui.notify(`Subagent ${label} still running (${ids}) — ${verb} no longer kills delegated work. ${guidance}`, "warning");
     }
-    catch { /* no UI available (print/RPC/quit) */ }
+    catch { }
 }
-/**
- * True once this extension instance's `session_shutdown` has run. A late child
- * finalizer can still execute after `/reload` (the process and its exit
- * observer survive the session), and such a finalizer must not restart
- * supervision loops or durably suppress a callback just because THIS instance
- * no longer has a session.
- */
 let sessionTornDown = false;
 let outcomeHost = createOutcomeHost();
 const outcomeAdmission = new Map();
@@ -352,11 +288,6 @@ function finishRecipientRecovery(id, kind) {
     if (!pending?.size)
         pendingRecipientRecovery.delete(id);
 }
-/**
- * "The rightful conversation is not the active one", not "this notification is
- * dead" (#625). These reasons only defer delivery to whoever owns the run, so
- * they must never consume an interrupted run's owed completion.
- */
 function isConversationIdentityReason(reason) {
     return reason === NO_ACTIVE_SESSION_REASON
         || reason.startsWith("origin session ")
@@ -365,20 +296,11 @@ function isConversationIdentityReason(reason) {
         || reason.startsWith("legacy run cwd ");
 }
 function markCompletionCallbackSuppressed(id, reason, now = Date.now()) {
-    // A finalizer that runs after this instance was torn down cannot name the
-    // session that owns the run now. Suppressing durably would erase the
-    // pending marker the replacing session recovers (#625), so leave it.
     if (sessionTornDown && reason === NO_ACTIVE_SESSION_REASON)
         return;
     const meta = readMeta(id);
     if (!meta)
         return;
-    // An explicitly interrupted run owes its completion to the conversation that
-    // launched it (#625, DEV-226 criterion 5). An unrelated session merely being
-    // active — B opening before the original A returns — drops this delivery
-    // attempt but must keep the obligation: the pending marker stays, and A
-    // recovers it when it comes back. Records that never lost supervision keep
-    // today's durable suppression, so legacy/foreign notifications stay dead.
     writeMeta(meta, { patch: current => {
             if (current.completionCallbackSentAt !== undefined || current.completionCallbackSuppressedAt !== undefined)
                 return;
@@ -396,28 +318,24 @@ function markCompletionCallbackSent(id, now) {
             ? { completionCallbackSentAt: now } : undefined,
     });
 }
-/** Queue one durable ordinary terminal event on the host-shared batch. */
 function enqueueCompletionCallback(pi, id) {
     const meta = readMeta(id);
     if (meta?.assignment) {
         try {
             const outcome = commitAssignmentTerminal(meta);
-            // Persist mechanically even when the recipient is absent. Only its
-            // attached foreground may write or activate the parent transcript.
             if (managementPort)
                 return;
             if (outcome) {
                 void enqueueAssignmentOutcome(pi, meta);
                 return;
             }
-            // An unresolved assignment exit belongs to repair, not legacy delivery.
             return;
         }
         catch (error) {
             try {
                 uiCtx?.ui?.notify(`Assignment outcome could not commit: ${String(error)}`, "warning");
             }
-            catch { /* no UI */ }
+            catch { }
             return;
         }
     }
@@ -430,7 +348,6 @@ function enqueueCompletionCallback(pi, id) {
         || meta.completionCallbackSuppressedAt !== undefined)
         return;
     const state = collectRunFailures(id, meta.cwd, true);
-    // Lifecycle, current actionability, and retained history are separate facts (#315).
     const due = pendingFailureAttention(state, Date.now(), { terminal: true });
     getCallbackBatcher(pi).enqueue({
         ...completionCallbackFields(meta, state, due?.incidents ?? []),
@@ -470,7 +387,7 @@ async function enqueueAssignmentOutcome(pi, meta) {
         try {
             deferOutcome(meta, `Outcome reconciliation failed: ${String(error)}`);
         }
-        catch { /* storage remains unavailable; next reconciliation retries */ }
+        catch { }
     }
     finally {
         outcomeEnqueuing.delete(meta.id);
@@ -505,8 +422,6 @@ async function tryEnqueueAssignmentOutcome(pi, meta) {
         return;
     }
     const deliveryHost = outcomeHost;
-    // The Goal scheduler can take up to 20 seconds. Keep the short probe only
-    // for a standalone parent, with no bound Goal or acknowledged check.
     const workflowBudgetMs = 25_000;
     const gate = await requestResumeAdmission(pi, active, {
         timeoutMs: active.goalId || outcome.recipient.goalId ? workflowBudgetMs : 50,
@@ -514,15 +429,11 @@ async function tryEnqueueAssignmentOutcome(pi, meta) {
     });
     outcomeAdmission.set(outcome.eventId, () => gate.allowed ? gate.isCurrent?.() !== false : !active.goalId && !outcome.recipient.goalId && gate.revision === -1);
     if (!gate.allowed && (active.goalId || outcome.recipient.goalId || gate.revision !== -1)) {
-        // Admission controls model execution, not delivery of an already
-        // committed result. Paused Goals still owe their human a notification.
         if (sessionTornDown || outcomeHost !== deliveryHost || uiCtx !== ctx || callbackSuppressionReason(meta)
             || (outcome.recipient.branchId && !ctx.sessionManager.getBranch().some(entry => entry.id === outcome.recipient.branchId))) {
             deferOutcome(meta, "Recorded parent delivery scope changed; automatic reconciliation will retry.");
             return;
         }
-        // Native Pi queues messages during a turn even with triggerTurn:false.
-        // Wait for idle so replay cannot enqueue the same unreceipted message.
         if (!ctx.isIdle()) {
             deferOutcome(meta, "Waiting for an idle parent to append the outcome without starting a turn.");
             return;
@@ -542,7 +453,6 @@ async function tryEnqueueAssignmentOutcome(pi, meta) {
                 content: `${packed.text}\nAutomatic continuation: ${gate.reason}`, details }, { triggerTurn: false });
         }
         catch (error) {
-            // A failed persistence must not look like a durable transcript receipt.
             details.completionEventIds.length = 0;
             throw error;
         }
@@ -555,10 +465,9 @@ async function tryEnqueueAssignmentOutcome(pi, meta) {
         try {
             ctx.ui?.notify(`${meta.name ?? meta.id}: ${outcome.outcome}. Automatic continuation: ${gate.reason}. Inspect subagent_result.`, outcome.outcome === "failed" ? "warning" : "info");
         }
-        catch { /* transcript remains visible */ }
+        catch { }
         return;
     }
-    // Admission may yield across a session switch or Goal/workflow change.
     if (sessionTornDown || outcomeHost !== deliveryHost || !uiCtx || callbackSuppressionReason(meta)
         || !outcomeAdmission.get(outcome.eventId)?.()) {
         deferOutcome(meta, "Parent delivery authority changed; automatic reconciliation will retry.");
@@ -590,17 +499,6 @@ async function tryEnqueueAssignmentOutcome(pi, meta) {
         },
     });
 }
-/**
- * Recover only records explicitly marked pending; legacy terminal runs never replay.
- *
- * Current-parent records are recovered unconditionally (the owner decides, and the
- * session gate still suppresses a different foreground session). A run an
- * interrupted DEAD parent left behind is recovered only by the conversation that
- * launched it: that session id is the ownership proof, so an unrelated session
- * never adopts it. A foreign parent that is still alive keeps ownership — the
- * same `isAbandonedByParent` proof the running-record supervision uses — so this
- * path never takes a live pi's terminal callback (#625, DEV-226 criterion 5).
- */
 function recoverAssignmentOutcomes(pi) {
     for (const [id, pending] of pendingRecipientRecovery) {
         const meta = readMeta(id);
@@ -635,7 +533,7 @@ function recoverAssignmentOutcomes(pi) {
                 else if (outcome)
                     void enqueueAssignmentOutcome(pi, meta);
             }
-            catch { /* retry only the recorded pending handoff */ }
+            catch { }
         }
     }
 }
@@ -679,10 +577,6 @@ function deliverFailureAttention(pi, meta, now) {
     if ((meta.status === "orphaned" || meta.status === "lost") && !isHealthCallbackHandled(meta, meta.status))
         return;
     const state = collectRunFailures(meta.id, meta.cwd, meta.status !== "running" && meta.status !== "orphaned");
-    // Evidence gaps (oversized or malformed log records) are not something the parent can act on
-    // while the child runs; they ride the completion or health callback instead (#315). Once an
-    // orphaned run's health callback is handled there is no later callback that is sure to come
-    // (the run may stay orphaned), so gaps found after it are delivered now (#325).
     const pending = pendingFailureAttention(state, now, { deferObservationGaps: meta.status === "running" });
     if (!pending) {
         finishRecipientRecovery(meta.id, "failure");
@@ -692,7 +586,6 @@ function deliverFailureAttention(pi, meta, now) {
         && meta.completionCallbackSentAt === undefined && meta.completionCallbackSuppressedAt === undefined))
         return;
     trackRecipientRecovery(meta.id, "failure");
-    // Only the pending incidents are rendered; earlier deliveries are counted, not repeated (#315).
     void getCallbackBatcher(pi).deliverUrgent({
         ...failureAttentionFields(meta, state, pending),
         isDelivered: () => failureAttentionHandled(collectRunFailures(meta.id, meta.cwd), pending.incidents),
@@ -721,11 +614,6 @@ function isHealthCallbackHandled(meta, status) {
         ? meta.orphanedCallbackSentAt !== undefined || meta.orphanedCallbackSuppressedAt !== undefined
         : meta.lostCallbackSentAt !== undefined || meta.lostCallbackSuppressedAt !== undefined;
 }
-/**
- * Refresh spend/tool for a run only when the cache is stale or the log grew —
- * and never more often than the hot-path refresh floor, since a live child grows
- * its log on every frame and each refresh re-parses a bounded log tail.
- */
 function spendFor(id, now) {
     const cached = spendCache.get(id);
     if (withinRefreshFloor(cached, now)) {
@@ -745,19 +633,9 @@ function spendFor(id, now) {
     spendCache.set(id, snap);
     return { usage: snap.usage, tool: snap.tool };
 }
-/**
- * Observe health for a widget/navigator row. Best-effort; never throws into the tick.
- * Full log parse is gated by size/mtime so event/detail refresh does not re-read and
- * reparse every complete log when nothing changed (#67).
- *
- * When `displayStatus` is omitted, uses durable `meta.status`.
- * Navigator detail/list pass `effectiveStatus(meta)` so process liveness cannot
- * say "supervised" while the UI shows transient "exited" (#69).
- */
 function observeWidgetHealth(meta, now, displayStatus) {
     try {
         const cached = healthLogCache.get(meta.id);
-        // Inside the floor nothing is read at all — not even the log's stat.
         const { size: logSize, mtimeMs } = withinRefreshFloor(cached, now)
             ? { size: cached.logSize, mtimeMs: cached.mtimeMs }
             : logStatOf(meta.id);
@@ -773,8 +651,6 @@ function observeWidgetHealth(meta, now, displayStatus) {
         }
         const status = displayStatus ?? meta.status;
         return observeRunHealth({
-            // Prefer caller-supplied effective/display status (navigator detail)
-            // so liveness cannot say "supervised" while the UI shows "exited".
             status,
             now,
             facts: resolved.facts,
@@ -796,22 +672,13 @@ function syncWidgetNavSelection(running) {
         return;
     }
     if (!widgetNavSelectedId || !running.some((m) => m.id === widgetNavSelectedId)) {
-        // Start on the row nearest the input line; Down returns to input.
         widgetNavSelectedId = running[running.length - 1]?.id;
     }
 }
-/**
- * Clear the retired legacy subagent widget and refresh the shared navigator.
- * The shared background-work navigator is now the only list surface; keeping
- * this path as clear-only prevents the old `Subagents · N running` widget from
- * duplicating the same run below `background work · N`.
- */
 function renderWidget() {
     const ctx = uiCtx;
     if (!ctx)
         return;
-    // A run can exit after Pi replaced the session that captured this ctx; Pi then throws on any
-    // property read. That session's UI is gone, so drop the ctx instead of failing the finalizer.
     try {
         if (!ctx.hasUI)
             return;
@@ -825,14 +692,13 @@ function renderWidget() {
     try {
         ctx.ui.setWidget("subagents", WIDGET_CLEAR);
     }
-    catch { /* ignore */ }
+    catch { }
     spendCache.clear();
     healthLogCache.clear();
     resetChildEventLogCursor();
     resetParseRunCursor();
     stopTicker();
 }
-/** Clear the retired widget if a UI is present. */
 function ensureTicker() {
     if (!uiCtx?.hasUI)
         return;
@@ -844,33 +710,11 @@ function stopTicker() {
         ticker = undefined;
     }
 }
-// ---- periodic health reconciliation (#63) --------------------------------
-//
-// Reconciles durable supervision status for current-parent running/orphaned
-// runs (process-group-only, ADR 0002): a run whose child is gone but whose
-// captured process group still has live members becomes durable non-terminal
-// `orphaned`; a run with no credible process-group evidence becomes durable
-// terminal `lost`. Escaped/reparented descendants are out of contract.
-// Reconciliation never kills anything; it only writes truth. The ticker
-// exists only while current-parent running/orphaned work needs monitoring.
-/** How often supervision is reconciled. Independent of TUI render scheduling. */
 const HEALTH_TICK_MS = 15_000;
 let healthTicker;
 let managedHealthClose;
-/** ExtensionAPI retained so health transitions can deliver coordinator follow-ups (#65). */
 let healthPi;
 let recoverWorkerWaitsAfterExit;
-/**
- * Deliver a durable, deduped coordinator follow-up for orphaned/lost (#65).
- *
- * Markers live on RunMeta so reloads and repeated health ticks never re-fire.
- * A marker means successful handoff only: written after sendMessage returns, or
- * after a UI warning under callback:false. An unavailable UI, failed or crashed
- * delivery leaves the marker unset so reload/recovery can retry.
- * `callback:false` suppresses the model message only; the scoped frontend UI
- * is notified before recording quiet delivery. Uses the same followUp mechanics as
- * completion, with distinct ATTENTION wording from buildHealthCallbackDelivery.
- */
 function deliverHealthCallback(pi, meta, status, now) {
     if (managementPort)
         return;
@@ -901,7 +745,6 @@ function deliverHealthCallback(pi, meta, status, now) {
         catch {
             return;
         }
-        // The marker acknowledges quiet delivery, never a model turn.
         writeMeta(meta, { patch: current => {
                 if (current.status !== status || isHealthCallbackHandled(current, status) || callbackSuppressionReason(current))
                     return;
@@ -946,15 +789,6 @@ function deliverHealthCallback(pi, meta, status, now) {
         },
     });
 }
-// ---- harness timing: soft deadline, hard ceiling, stuck wake ----------------
-//
-// Timeout control is the harness's job, not the launching prompt's: nothing
-// else enforces an orchestrator's "30-minute attempt", and a parent that only
-// notices late kills a child that was still making progress. Policy lives in
-// timing.ts; this host part reads progress from the child's own event log,
-// writes the steer request the child's control extension (child-steer.ts)
-// delivers, wakes the parent once per event, and stops the run when due.
-/** Incremental progress read per run (rebuilt from the log after /reload). */
 const progressCache = new Map();
 function steerPathFor(id) {
     return join(runDir(id), "steer.json");
@@ -965,8 +799,6 @@ function childSteerExtensionPath() {
 function readProgress(meta) {
     let entry = progressCache.get(meta.id);
     const read = readAppendedLines(logPathFor(meta.id), entry?.cursor);
-    // A fresh (or restarted) fold may have lost the start of a call that is still
-    // running: seed it from the durable record rather than reporting silence.
     if (!entry || read.restarted) {
         entry = { state: emptyProgress(meta.startedAt, meta.timing?.openCalls ?? meta.timing?.inFlight) };
     }
@@ -988,7 +820,6 @@ function readProgress(meta) {
     progressCache.set(meta.id, entry);
     return entry.state;
 }
-/** Merge into the durable timing record under a fresh read. */
 function patchTiming(id, patch) {
     const current = readMeta(id);
     if (!current?.timing)
@@ -1021,10 +852,6 @@ function sameOpenCalls(a, b) {
             && call.name === next.name && call.command === next.command;
     });
 }
-/**
- * One parent wake for a timing event. The marker records a handoff (or an
- * intentional suppression), so reloads and later ticks never repeat it.
- */
 function deliverTimingWake(pi, meta, kind, key, content, isHandled, markHandled) {
     if (meta.purpose === "supervision") {
         markHandled(Date.now());
@@ -1046,13 +873,12 @@ function deliverTimingWake(pi, meta, kind, key, content, isHandled, markHandled)
             patchTiming(meta.id, { pendingWakes: next });
         return;
     }
-    // Foreign/inactive foregrounds must leave the durable notification pending.
     if (callbackSuppressionReason(meta))
         return;
     try {
         uiCtx?.ui.notify(content, "warning");
     }
-    catch { /* ignore */ }
+    catch { }
     if (!pi || meta.callback === false) {
         markHandled(Date.now());
         return;
@@ -1134,18 +960,13 @@ function foldTimingWakeReceipts(meta) {
     for (const wake of acknowledged)
         removeTimingReceipt(meta.id, wake.key);
 }
-/** Stop a run for a timing reason and report it through the ordinary completion callback. */
 function stopForTiming(pi, id, reason, now) {
     if (!patchTiming(id, { stopReason: reason, stoppedAt: now }))
         return false;
     const outcome = stopRun(id, { now: () => now });
     if (outcome.action !== "stopped") {
-        // The child finished on its own first (or an orphaned run's group was already gone and
-        // it was finalized from its log): its own exit is the outcome, not a harness stop.
         patchTiming(id, { stopReason: undefined, stoppedAt: undefined });
         progressCache.delete(id);
-        // A log finalization is terminal evidence discovered here, not by the child
-        // exit handler, so this path still owes the one completion callback (#624).
         if (pi && outcome.action === "finalized")
             enqueueCompletionCallback(pi, id);
         return outcome.action === "finalized";
@@ -1163,17 +984,13 @@ function stopForTiming(pi, id, reason, now) {
         try {
             uiCtx?.ui.notify(`Subagent ${timingLabel(current)} ${note?.short ?? `stopped: ${reason}`}.`, "warning");
         }
-        catch { /* ignore */ }
+        catch { }
     }
     if (pi)
         enqueueCompletionCallback(pi, id);
     renderWidget();
     return true;
 }
-/**
- * Apply the run's timing policy at `now`. Returns true when the run was stopped.
- * Only supervised `running` runs owned by this parent are timed.
- */
 function enforceTiming(pi, meta, now) {
     const timing = meta.timing;
     if (!timing)
@@ -1183,15 +1000,11 @@ function enforceTiming(pi, meta, now) {
     }
     if (timing.stopReason)
         return false;
-    // The ceiling also bounds an orphaned run (child gone, its process group still alive).
     if (meta.status === "orphaned") {
         return timing.ceilingAt !== undefined && now >= timing.ceilingAt ? stopForTiming(pi, meta.id, "ceiling", now) : false;
     }
     if (meta.status !== "running")
         return false;
-    // Progress is folded whenever a control can use it: the stuck or tool-wait
-    // window, or a deadline whose steer must be held behind a running call (the
-    // record of that call must exist before the deadline, not only after it).
     const needsProgress = timing.stuckMs !== undefined || timing.toolWaitMs !== undefined || timing.deadlineAt !== undefined;
     const progress = needsProgress ? readProgress(meta) : undefined;
     const patch = {};
@@ -1206,8 +1019,6 @@ function enforceTiming(pi, meta, now) {
         const first = openCalls[0];
         const openId = first?.id;
         const since = progress.inFlightSince ?? first?.since ?? progress.lastEventAt ?? meta.startedAt;
-        // Durable still-alive evidence: every call the child is waiting on. Survives a
-        // reload whose bounded log read no longer contains a call's start (#620).
         if (openCalls.length > 0) {
             if (!sameOpenCalls(timing.openCalls, openCalls))
                 patch.openCalls = openCalls;
@@ -1222,7 +1033,6 @@ function enforceTiming(pi, meta, now) {
         else if (timing.inFlight?.id !== openId || timing.inFlight.since !== since) {
             patch.inFlight = { id: openId, since };
         }
-        // A finished call needs no marker. Keeping only live call ids bounds the record.
         const openIds = new Set(openCalls.map((call) => call.id));
         const alerted = (timing.toolWaitAlerted ?? []).filter((id) => openIds.has(id));
         if (alerted.length !== (timing.toolWaitAlerted ?? []).length) {
@@ -1230,7 +1040,6 @@ function enforceTiming(pi, meta, now) {
         }
     }
     if (timing.steerRequestedAt !== undefined && timing.steerDeliveredAt === undefined) {
-        // The child's receipt for this run's steer; clamped so a skewed clock cannot move grace earlier than the request.
         const receipt = readSteerReceipt(steerPathFor(meta.id));
         if (receipt?.id === `deadline:${meta.id}`)
             patch.steerDeliveredAt = Math.min(now, Math.max(receipt.at, timing.steerRequestedAt));
@@ -1245,7 +1054,7 @@ function enforceTiming(pi, meta, now) {
             requestSteer(meta, now);
             meta = patchTiming(meta.id, { steerRequestedAt: now }) ?? meta;
         }
-        catch { /* retried on the next tick */ }
+        catch { }
     }
     if (actions.deadlineWake && meta.timing?.steerRequestedAt !== undefined) {
         const t = meta.timing;
@@ -1288,7 +1097,6 @@ function enforceTiming(pi, meta, now) {
     }
     return false;
 }
-/** One reconciliation + durable health-callback recovery pass. */
 function reconcileHealth(ids) {
     if (!managementPort)
         return;
@@ -1305,11 +1113,8 @@ function reconcileHealth(ids) {
     for (const summary of selected) {
         if (!ownedByThisParent(summary))
             continue;
-        // running/orphaned: process reconcile. lost: durable callback recovery only.
         if (summary.status !== "running" && summary.status !== "orphaned" && summary.status !== "lost")
             continue;
-        // Re-read under the id: finalizeRun / subagent_stop may have written a
-        // terminal status since the owned index was read.
         const meta = readMeta(summary.id);
         if (!meta)
             continue;
@@ -1321,9 +1126,6 @@ function reconcileHealth(ids) {
                     summary: meta.status === "lost" ? "Child supervision was lost; outcome is unknown" : "Child supervision interrupted; related work may still be alive" }], now);
         }
         deliverFailureAttention(pi, meta, now);
-        // Interrupted work whose child already exited is finalized from its own
-        // coherent log before any other verdict (and before timing can mislabel
-        // an already-finished run as stopped) (#625).
         let interruptedReconciliation;
         if (meta.status === "running" || meta.status === "orphaned") {
             try {
@@ -1333,7 +1135,7 @@ function reconcileHealth(ids) {
                         notify: (message, level) => { try {
                             ctx?.ui.notify(message, level);
                         }
-                        catch { /* unavailable UI */ } },
+                        catch { } },
                         sendMessage: () => enqueueCompletionCallback(pi, meta.id),
                     });
                     if (observed.finalization?.applied) {
@@ -1344,18 +1146,15 @@ function reconcileHealth(ids) {
                     interruptedReconciliation = observed.reconciliation;
                 }
             }
-            catch { /* best-effort; the ordinary reconciliation below still runs */ }
+            catch { }
         }
         try {
             if (enforceTiming(pi, meta, now))
                 continue;
         }
-        catch { /* timing is best-effort per tick; supervision below still runs */ }
+        catch { }
         if (meta.status === "running" || meta.status === "orphaned") {
             const result = interruptedReconciliation ?? reconcileRun(meta, realProcessProbe, now);
-            // The OS can retire a PID before Node dispatches its close event.
-            // Publishing lost here would seal the assignment outcome ahead of
-            // the exit observer that still owns this attempt.
             if (result.status === "lost" && meta.assignment && directlySupervisedRunIds.has(meta.id))
                 continue;
             if (result.changed) {
@@ -1371,7 +1170,6 @@ function reconcileHealth(ids) {
                     observeFailures(failurePath(meta.id), [{ id: "supervision:orphaned", operation: "supervision:orphaned", kind: "incomplete", summary: "Child supervision interrupted; related work may still be alive" }], now);
                 }
                 if (result.transition) {
-                    // Human-visible health (always) on fresh transitions.
                     if (!callbackSuppressionReason(meta)) {
                         const label = meta.name ? `${meta.name} (${meta.id})` : meta.id;
                         const note = result.status === "orphaned"
@@ -1380,29 +1178,17 @@ function reconcileHealth(ids) {
                         try {
                             ctx?.ui.notify(note, "warning");
                         }
-                        catch { /* ignore */ }
+                        catch { }
                     }
                 }
             }
         }
-        // Canonical loss is an assignment terminal fact even when no recipient
-        // is attached. This manager already proved current epoch, ownership and
-        // process identity above; native foregrounds never enter this pass.
         if (meta.status === "lost" && meta.assignment && pi)
             enqueueCompletionCallback(pi, meta.id);
-        // Durable recovery independent of a fresh transition: any current
-        // orphaned/lost without a successful handoff marker must eventually
-        // deliver exactly one coordinator follow-up (or mark callback:false).
         if (meta.status === "orphaned" || meta.status === "lost") {
             deliverHealthCallback(pi, meta, meta.status, now);
         }
     }
-    // A restart leaves an explicitly interrupted child whose owning pi is gone
-    // (#625). Its record is foreign, so the owner-gated loops above never see it:
-    // finalize it from its own coherent log once the child itself is gone. This
-    // is the human's own interrupted work, not another session's live run, and
-    // `finalizeInterruptedRunFromLog` still requires all process evidence to be
-    // absent, so a live writer is never touched.
     for (const summary of ids ? selected : listMetas({ includeArchived: false })) {
         if (summary.status !== "running" && summary.status !== "orphaned")
             continue;
@@ -1414,9 +1200,8 @@ function reconcileHealth(ids) {
         try {
             finalizeInterruptedRunFromLog(pi, meta, Date.now());
         }
-        catch { /* the next tick retries */ }
+        catch { }
     }
-    // Completed runs can still have failed completion handoffs to retry.
     for (const summary of selected) {
         if (!pi || !ownedByThisParent(summary) || summary.status === "running" || summary.status === "orphaned" || summary.status === "lost")
             continue;
@@ -1427,7 +1212,6 @@ function reconcileHealth(ids) {
     pruneProgressCache();
     syncHealthTicker();
 }
-/** Release progress state for runs that are no longer live (lost, stopped, or finished by any path). */
 function pruneProgressCache() {
     for (const id of [...progressCache.keys()]) {
         const meta = readMeta(id);
@@ -1435,18 +1219,12 @@ function pruneProgressCache() {
             progressCache.delete(id);
     }
 }
-/** Test seam: run ids whose progress state is held in memory. */
 export function progressCacheIdsForTests() {
     return [...progressCache.keys()];
 }
-/** Test seam: drop the in-memory progress fold, as a reloaded extension instance does. */
 export function forgetProgressCacheForTests() {
     progressCache.clear();
 }
-/**
- * This pi's own start-identity token, recorded on every run it spawns so a later
- * process can tell "my parent is gone" from "my parent's pid was recycled".
- */
 function parentStartToken() {
     try {
         return realProcessProbe.startToken(process.pid);
@@ -1455,25 +1233,6 @@ function parentStartToken() {
         return undefined;
     }
 }
-/**
- * Reconcile records whose spawning pi is provably gone.
- *
- * Reconciliation above is owner-gated — a pi must not adjudicate another pi's
- * children — and retention only ever retires TERMINAL records. Those two correct
- * rules trap a `running`/`orphaned` record whose parent died without a clean
- * shutdown: no live process is its owner, so nothing moves it to `lost`, so it
- * never becomes eligible for retention and lives forever. One such record was
- * observed pinning 1.1 GB indefinitely.
- *
- * Adoption is status-only and uses exactly the same evidence rules: reconcileRun
- * owns the verdict. Deliberately NOT done: no notify (this session did not launch
- * the run, so reporting it would be noise about someone else's work), no callback
- * delivery (the coordinator it was meant for no longer exists), and no effect on
- * ticker lifetime — an adopted record never keeps this session's loop alive. It is
- * swept when the loop happens to run, and once at session start.
- *
- * Best-effort; never throws into a caller.
- */
 function reconcileAbandonedRuns(now = Date.now()) {
     let adopted = 0;
     try {
@@ -1486,7 +1245,6 @@ function reconcileAbandonedRuns(now = Date.now()) {
                 continue;
             if (!isAbandonedByParent(summary, realProcessProbe))
                 continue;
-            // Re-read under the id: another pi may have adopted it since the snapshot.
             const meta = readMeta(summary.id);
             if (!meta)
                 continue;
@@ -1501,20 +1259,14 @@ function reconcileAbandonedRuns(now = Date.now()) {
             adopted += 1;
         }
     }
-    catch { /* best-effort */ }
+    catch { }
     return adopted;
 }
-/** Completion batches own their retry timer; only supervision keeps this one alive. */
 function syncHealthTicker() {
     if (!managementPort) {
         stopHealthTicker();
         return;
     }
-    // A replaced instance never restarts supervision loops for a session it no
-    // longer owns; the live instance runs its own. It must still STOP one that is
-    // already armed: a run this instance launched before teardown can finish
-    // afterwards, and returning early here left the interval supervising a
-    // session that no longer exists (#625).
     if (sessionTornDown) {
         stopHealthTicker();
         return;
@@ -1528,7 +1280,6 @@ function syncHealthTicker() {
     else
         stopHealthTicker();
 }
-/** Start the reconciliation loop if it isn't already running. */
 function ensureHealthTicker() {
     if (!managementPort)
         return;
@@ -1536,13 +1287,10 @@ function ensureHealthTicker() {
         managedHealthClose ??= managementPort.observeHealth(ids => reconcileHealth(ids));
         return;
     }
-    // Not gated on `sessionTornDown`: a spawn always means the current session is
-    // doing new work. Only `syncHealthTicker` — the path a late child finalizer
-    // takes — stays closed in a replaced instance.
     if (healthTicker)
         return;
     healthTicker = setInterval(reconcileHealth, HEALTH_TICK_MS);
-    healthTicker.unref?.(); // never keep the process alive on our account
+    healthTicker.unref?.();
 }
 function stopHealthTicker() {
     managedHealthClose?.();
@@ -1552,51 +1300,22 @@ function stopHealthTicker() {
         healthTicker = undefined;
     }
 }
-/** Test/diagnostic seam: whether the periodic reconciliation loop is active. */
 export function isHealthTickerActive() {
     return healthTicker !== undefined || managedHealthClose !== undefined;
 }
-/**
- * Spawn-time identity probe. Production uses the OS-backed probe; extension-
- * level tests substitute a deterministic fake at this kernel boundary (never a
- * mock of a first-party module) via setIdentityProbeForTests.
- */
 let spawnIdentityProbe = realProcessProbe;
 export function setIdentityProbeForTests(probe) {
     spawnIdentityProbe = probe ?? realProcessProbe;
 }
-// ---- minimal subagent navigator (empty-editor ←, #45) --------------------
-// ---- subagent navigator (empty-editor ← list #45, live detail #46) --------
-// ---- subagent navigator (list #45, detail #46, two-press close #47) -------
-//
-// Human-facing TUI surface. Glue points, all gated on isNavigatorUiAvailable so
-// print/RPC sessions never see any of it:
-//   1. an editor wrapper that intercepts bare ← only when the editor is empty
-//      and at least one non-dismissed current-parent run is running,
-//      delegating everything else to the wrapped
-//      editor (composition via navigator.mjs, tested with fakes);
-//   2. a focused overlay (ctx.ui.custom(..., { overlay: true })) listing the
-//      #44 navigatorVisibleRuns newest first, with Enter → live detail view
-//      that refreshes once per second (#46) and two-press `x` Close (#47).
-//      Detail + close-arm timers dispose on back, Escape, overlay close,
-//      selection change, list↔detail return, and session_shutdown.
 let unregisterSubagentProvider;
 let acceptanceProviderRef;
 let acceptanceSpawnToolRef;
 let acceptanceStopToolRef;
 let mainAgentStartedAt;
 const mainAgentTools = new Map();
-/**
- * Observe health for a navigator row/detail (#69). Reuses the size/mtime-gated
- * log cache so the overlay refresh does not reparse every complete log on each
- * paint. Passes effective/display status so detail
- * liveness matches the status line for legacy dead-running metadata.
- * Best-effort; never throws into the TUI.
- */
 function observeNavigatorHealth(meta, now = Date.now()) {
     return observeWidgetHealth(meta, now, effectiveStatus(meta));
 }
-/** Keep expiry and formatting on one observation, only for this refresh. */
 function createNavigatorProjector() {
     const project = createAssignmentProjector();
     const results = new Map();
@@ -1606,7 +1325,6 @@ function createNavigatorProjector() {
         return results.get(meta.id);
     };
 }
-/** Runs that should advertise/open the left-arrow navigator affordance. */
 function navigatorRunningRuns() {
     const project = createAssignmentProjector();
     return sessionVisibleNavigatorRuns(Date.now(), project).filter((m) => ["running", "waiting"].includes(project(m, effectiveStatus(m)).state));
@@ -1617,11 +1335,6 @@ function navigatorRunningCount() {
     return (directNavigatorOwner?.runningCount ?? 0) + (snapshot?.rows.filter((row) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt && ["running", "waiting"].includes(row.assignment.state)).length ?? 0) +
         (workObservationStarted() && snapshot?.status !== "ready" ? 1 : 0);
 }
-/**
- * The visible run set. The durable origin index limits reads to this session;
- * each rebuild still reads owned non-terminal metadata so external status
- * changes are visible immediately without a time-based memo.
- */
 function sessionVisibleNavigatorRuns(now = Date.now(), project = createAssignmentProjector()) {
     const origin = activeCallbackOrigin;
     if (!origin)
@@ -1640,7 +1353,6 @@ function isExpiredTerminalNavigatorRun(meta, now, project = createAssignmentProj
 function isTerminalNavigatorStatus(status) {
     return status !== "running" && status !== "waiting" && status !== "orphaned";
 }
-/** Live detail snapshot for one run (registry + log parse + health). */
 function navigatorDetail(id, now = Date.now()) {
     return buildNavigatorDetail(id, {
         readMeta,
@@ -1654,15 +1366,8 @@ function navigatorDetail(id, now = Date.now()) {
         healthFor: (m) => observeNavigatorHealth(m, now),
     });
 }
-/**
- * Set by the active extension instance: cancel a parked assignment's pending
- * wait. Returns false when the run is not parked, so the ordinary stop path runs.
- */
 let cancelParkedForUi;
-/** Shared #44 stop+dismiss path used by navigator Close (#47). */
 function navigatorCloseRun(id) {
-    // A parked attempt's child already exited cleanly, so "close" must cancel the
-    // pending automatic resume instead of pretending to stop a live process.
     if (parkedWaitForRun(id) && cancelParkedForUi) {
         void cancelParkedForUi(id, "closed from the navigator; the automatic resume is cancelled")
             .then((cancelled) => {
@@ -1674,7 +1379,6 @@ function navigatorCloseRun(id) {
             uiCtx?.ui.notify(`Cancelled the pending wait of ${id}. Writer termination may remain unproven.`, "info");
         })
             .catch((error) => uiCtx?.ui.notify(`Cancellation failed for ${id}: ${String(error)}. The wait remains available for inspection and retry.`, "warning"));
-        // The synchronous navigator must retain the row until the durable operation settles.
         return { action: "missing", id };
     }
     const outcome = executeNavigatorClose(id, {
@@ -1685,12 +1389,8 @@ function navigatorCloseRun(id) {
     });
     if (outcome.action === "dismissed" || outcome.action === "stopped-and-dismissed")
         pendingNavigatorDismissals.add(id);
-    // A closed row is off the hot path: release its caches and retained events.
     forgetRunCaches(id);
     syncHealthTicker();
-    // Close stops (or log-finalizes) the run, which is a terminal transition:
-    // queue its one completion callback so no terminal state is silent (#624).
-    // enqueueCompletionCallback is a no-op for runs that owe no callback.
     if (healthPi)
         enqueueCompletionCallback(healthPi, id);
     return outcome;
@@ -1717,7 +1417,6 @@ function subagentWorkRows(now) {
     }))) : [];
     const sourceRows = [...(snapshot?.rows ?? []), ...local];
     if (snapshot?.status === "ready" && pendingNavigatorDismissals.size) {
-        // A successful local dismissal is already durable; hide its old observation until acknowledged.
         const undismissed = new Set(sourceRows.filter((row) => !row.meta.dismissedAt).map((row) => row.meta.id));
         for (const id of pendingNavigatorDismissals)
             if (!undismissed.has(id))
@@ -1752,7 +1451,7 @@ function mainAgentWorkRow(now) {
     try {
         running ||= uiCtx?.isIdle() === false;
     }
-    catch { /* use event state */ }
+    catch { }
     const model = shortModel(uiCtx?.model?.id);
     const effort = uiCtx?.thinkingLevel;
     const tool = [...mainAgentTools.values()].at(-1);
@@ -1895,7 +1594,7 @@ function createSubagentTranscriptComponent(detail, theme) {
     const ui = { requestRender: () => { try {
             uiCtx?.ui?.requestRender?.();
         }
-        catch { /* ignore */ } } };
+        catch { } } };
     for (const entry of detail.transcript ?? []) {
         if (entry.type === "assistant") {
             const message = {
@@ -1931,7 +1630,6 @@ function ensureSubagentProvider(onOpen = () => { void activateWorkObservation();
         priority: 10,
         onOpen,
         visibleCount: () => navigatorRunningCount(),
-        // The last worker becoming terminal must not hide its retained result.
         showSection: (rows) => rows.length > 0,
         parentRow: (now) => mainAgentWorkRow(now),
         listRows: (now) => subagentWorkRows(now),
@@ -1979,7 +1677,7 @@ function enterWidgetNav(ctx) {
     try {
         renderWidget();
     }
-    catch { /* ignore */ }
+    catch { }
 }
 function exitWidgetNav() {
     if (!widgetNavActive)
@@ -1989,7 +1687,7 @@ function exitWidgetNav() {
     try {
         renderWidget();
     }
-    catch { /* ignore */ }
+    catch { }
 }
 function moveWidgetNavPrevious() {
     const running = navigatorRunningRuns();
@@ -2000,7 +1698,7 @@ function moveWidgetNavPrevious() {
     try {
         renderWidget();
     }
-    catch { /* ignore */ }
+    catch { }
 }
 function returnWidgetNavToInput() {
     const running = navigatorRunningRuns();
@@ -2011,7 +1709,7 @@ function returnWidgetNavToInput() {
         try {
             renderWidget();
         }
-        catch { /* ignore */ }
+        catch { }
         return;
     }
     exitWidgetNav();
@@ -2029,23 +1727,20 @@ function stopWidgetNavSelection(ctx) {
     try {
         navigatorCloseRun(selected.id);
     }
-    catch { /* ignore */ }
+    catch { }
     updateNavigatorFooter(ctx);
     try {
         renderWidget();
     }
-    catch { /* ignore */ }
+    catch { }
 }
-/** Open the focused navigator overlay. No-op without a UI or visible runs. */
 function openNavigator(ctx, initialDetailId, owner) {
     void initialDetailId;
     ensureNavigator(ctx, owner);
 }
-/** Refresh the shared navigator after run changes. */
 function updateNavigatorFooter(ctx) {
     refreshBackgroundWorkNavigator(ctx);
 }
-/** Install the empty-editor ← wrapper once per UI (reload-safe, composable). */
 function ensureNavigator(ctx, owner) {
     if (!isNavigatorUiAvailable(ctx))
         return;
@@ -2059,7 +1754,7 @@ function ensureNavigator(ctx, owner) {
             createTranscriptComponent: createSubagentTranscriptComponent,
         }, owner);
     }
-    catch { /* ignore */ }
+    catch { }
 }
 function forgetRunCaches(id) {
     spendCache.delete(id);
@@ -2080,17 +1775,9 @@ function prepareLaunchWorkspace(options, isolated) {
         worker.once("exit", code => reject(new Error(`Git workspace preparation exited before reporting a result (code ${code}).`)));
     });
 }
-/**
- * Finalize a run once its child exits. Host-facing wrapper around the
- * first-party finalizer (finalization.ts) so tests can exercise the durable
- * path without importing the pi package.
- */
 function finalizeRun(pi, ctx, id, code, recoveredWriterExit = false) {
     progressCache.delete(id);
     directlySupervisedRunIds.delete(id);
-    // Host-facing wrapper around first-party finalizer (finalization.ts).
-    // Coherent child-exit evidence may supersede provisional orphaned/lost
-    // reconciliation; finalization.ts enforces canExitFinalize + lifecycle authority.
     const result = finalizeRunCore(id, code, {
         recoveredWriterExit,
         renderWidget,
@@ -2098,30 +1785,15 @@ function finalizeRun(pi, ctx, id, code, recoveredWriterExit = false) {
             try {
                 ctx?.ui.notify(message, level);
             }
-            catch { /* ignore */ }
+            catch { }
         },
         sendMessage: () => enqueueCompletionCallback(pi, id),
     });
     if (recoveredWriterExit && result.applied) {
-        // The old exit callback is gone. Finish its durable wait handoff after
-        // recovery, including the independent writer and lease proof checks.
         void recoverWorkerWaitsAfterExit?.().catch(() => undefined);
     }
     syncHealthTicker();
 }
-/**
- * Finalize a run whose supervision a previous session interrupted (`/reload`,
- * a session switch, or a quit) once its process evidence is gone (#625).
- *
- * The instance that held the in-memory exit observer is gone, so nothing else
- * reads the child's own log when the process disappears: health reconciliation
- * alone would record an interrupted-but-finished run `lost`, hiding a result
- * that is fully on disk. Only coherent terminal stream evidence is accepted
- * (`agent_end` with every tool call closed); anything else keeps the existing
- * reconciliation verdict, so no failure or completion is manufactured.
- *
- * Runs this instance launched are skipped: their exit observer finalizes them.
- */
 function finalizeInterruptedRunFromLog(pi, meta, now) {
     if (!pi)
         return false;
@@ -2129,7 +1801,6 @@ function finalizeInterruptedRunFromLog(pi, meta, now) {
         return false;
     if (meta.supervisionInterruptedAt === undefined)
         return false;
-    // Process evidence still exists: the child keeps running, nothing to finalize.
     if (reconcileRun(meta, realProcessProbe, now).status !== "lost")
         return false;
     let run;
@@ -2141,19 +1812,9 @@ function finalizeInterruptedRunFromLog(pi, meta, now) {
     }
     if (!run.sawEnd || run.unmatchedToolCalls.length > 0)
         return false;
-    // Exit code is unknown after the observer is gone; the lifecycle authority
-    // classifies from the coherent stream instead of inventing one.
     finalizeRun(pi, uiCtx, meta.id, null, true);
     return true;
 }
-/**
- * Does this process have to supervise this explicit interruption record (#625)?
- *
- * A run this parent launched is this session's own (#625 reload). A run left by
- * a parent that is provably gone has no live owner at all — the restart case —
- * so its recorded interruption is the only thing that can recover it. Anything
- * else belongs to a live pi and is never adjudicated here.
- */
 function ownsInterruptedSupervision(summary) {
     if (summary.management)
         return Boolean(managementPort?.owns(summary));
@@ -2161,7 +1822,6 @@ function ownsInterruptedSupervision(summary) {
         return false;
     return ownedByThisParent(summary) || isAbandonedByParent(summary, realProcessProbe);
 }
-/** True while an interrupted record still needs this process's supervision loop. */
 function needsInterruptedSupervision() {
     try {
         for (const summary of listMetas({ includeArchived: false })) {
@@ -2171,16 +1831,9 @@ function needsInterruptedSupervision() {
                 return true;
         }
     }
-    catch { /* best-effort scheduler gate */ }
+    catch { }
     return false;
 }
-/**
- * Attempt log-evidence finalization for every interrupted run this process has
- * to supervise: its own current-parent ones and the ones a dead parent left
- * behind. Live children are never finalized (`finalizeInterruptedRunFromLog`
- * requires the process evidence to be gone), so this only recovers a child that
- * already finished on its own.
- */
 function recoverInterruptedSubagents(pi) {
     let recovered = 0;
     const now = Date.now();
@@ -2196,22 +1849,10 @@ function recoverInterruptedSubagents(pi) {
             if (finalizeInterruptedRunFromLog(pi, meta, now))
                 recovered += 1;
         }
-        catch { /* best-effort at session start; the health ticker retries */ }
+        catch { }
     }
     return recovered;
 }
-/**
- * Re-prove a continuation's native history identity after its writer lease is held.
- *
- * `planContinuation` validated the saved conversation, but it validated a plan:
- * between that read and admission another process's sweep can retire the shared
- * workspace, the saved history, or the prior run record, and Pi's `--session`
- * opens a missing path by creating a fresh conversation — a silent replacement
- * instead of a refusal. Cleanup now takes the same per-conversation lock this
- * admission takes, so re-reading here is reading a conversation nothing else can
- * retire concurrently. Any change since validation refuses; the cached path is
- * never reopened on the strength of the earlier check.
- */
 function revalidateContinuationUnderLease(plan, origin, authorize) {
     const current = readMeta(plan.prior.id);
     if (!current) {
@@ -2236,10 +1877,6 @@ function revalidateContinuationUnderLease(plan, origin, authorize) {
             `(${plan.conversation.path} -> ${fresh.conversation.path}). Launch a new run instead.`);
     }
 }
-/**
- * The removed launch flag, reported by name so an older caller is told what to
- * do instead of having its request silently dropped.
- */
 const RETAIN_SESSION_REMOVED = "retain_session was removed: every saved conversation persists automatically. " +
     "Omit it, and pass session_id to continue a saved conversation.";
 function assertNoRetiredLaunchOptions(value, label = "") {
@@ -2259,25 +1896,12 @@ function sameLaunchPath(left, right) {
         return false;
     }
 }
-/** Reporting is injected by the supervisor, not part of the caller's tool intent.
- * Older recipes included it; remove only this internal name when reading them. */
 function callerLaunchTools(tools) {
     return normalizeTools(tools).split(",").filter((name) => name !== "report_assignment_result").join(",");
 }
 function sameLaunchTools(left, right) {
     return typeof left === "string" && callerLaunchTools(left) === callerLaunchTools(right);
 }
-/**
- * A continuation may repeat its launch's skill exposure, and only that. The
- * saved paths are absolute (frozen at launch), so a caller repeating relative
- * paths is compared against the recipe's own workspace.
- *
- * Discovery and `[]` are different choices and must never compare equal: a
- * recipe with no `skills` key means "the child discovers the user catalog", and
- * an explicit `[]` means "load no skills at all". Treating an absent key as an
- * empty list would accept a continuation that silently disables discovery for a
- * conversation that was launched with it.
- */
 function sameLaunchSkills(value, recipe) {
     let requested;
     try {
@@ -2326,11 +1950,6 @@ function continuationLaunchConflicts(job, recipe, options) {
     check("allow_nested", (value) => value === recipe.allowNested);
     return conflicts;
 }
-/**
- * Refuse any launch-only option that does not reproduce the saved recipe.
- * Matching values are allowed (a caller that repeats its original launch call is
- * provably asking for the same thing); a missing option just keeps the recipe.
- */
 function assertContinuationLaunchOptions(job, recipe, label, options = { includeName: true }) {
     if (job.retain_session !== undefined)
         throw new ContinuationError(`${label}${RETAIN_SESSION_REMOVED}`);
@@ -2343,11 +1962,6 @@ function assertContinuationLaunchOptions(job, recipe, label, options = { include
         `A continued conversation keeps the recipe it was launched with; omit ${conflicts.length === 1 ? "it" : "them"}. ` +
         `A continuation accepts prompt, session_id, and optional model, thinking, callback, and timing overrides.`);
 }
-/**
- * The attempt that currently owns a saved conversation: the LATEST attempt by
- * `startedAt` (then id, so ties stay deterministic). Never pick an older
- * completed sibling: that would branch history from a superseded attempt.
- */
 function latestConversationAttempt(sessionId, metas) {
     let latest;
     for (const meta of metas) {
@@ -2359,12 +1973,6 @@ function latestConversationAttempt(sessionId, metas) {
     }
     return latest;
 }
-/**
- * Select a saved conversation by its exact native session id and validate it for
- * one more attempt. `planContinuation` owns the refusals (a running/orphaned
- * latest attempt, missing history or workspace, unsupported recipe), so a
- * missing session is the only error added here. Nothing is ever recreated.
- */
 function requestedSessionId(job, cwd) {
     const sessionId = normalizeSessionSelector(job.session_id);
     const sessionName = normalizeSessionSelector(job.session_name);
@@ -2385,8 +1993,6 @@ function continuationPlanFor(sessionId, origin, authorize) {
         throw new ContinuationError(`Cannot continue session ${sessionId}: no saved subagent conversation has that native session id. ` +
             `Check the session id reported by the launching attempt, or omit session_id to start a new conversation.`);
     }
-    // The activity index chooses the attempt, not its frozen execution recipe.
-    // Another process may have republished the authoritative record since indexing.
     const current = readMeta(latest.id);
     if (!current)
         throw new ContinuationError(`Cannot continue ${latest.id}: its saved run record is unavailable.`);
@@ -2398,7 +2004,6 @@ function continuationPlanFor(sessionId, origin, authorize) {
 function timingSchemaFields() {
     return timingParameterSchemas(Type);
 }
-/** String for one role, or an array when the caller assigns more than one. Arrays reach clarification instead of being rejected. */
 function catalogRoleSchema(purpose) {
     const one = `One role by short name (developer) for this ${purpose}; role.developer also works, case-insensitive. Mutually exclusive with agent.`;
     const many = `Two or more role names for this ${purpose}. An array is ambiguous and asks to choose one role or split into separate runs. No child launches until that choice is made.`;
@@ -2407,7 +2012,6 @@ function catalogRoleSchema(purpose) {
         Type.Array(Type.String({ minLength: 1 }), { minItems: 1, description: many }),
     ], { description: `${one} ${many}` }));
 }
-/** Loaded Pi skill metadata from the current prompt resources. No model call, no directory scan. */
 function discoveredSkillsFromContext(ctx) {
     try {
         const loaded = ctx.getSystemPromptOptions?.().skills ?? [];
@@ -2461,13 +2065,10 @@ function installSubagents(pi, managed, generationFd) {
         const { submitManagedLaunch } = await import("./managed-launch-client.domain.mjs");
         return submitManagedLaunch(pi, ctx, key, tool, params, signal, undefined, host, true);
     };
-    // A standalone Subagents install has no Harness extension, so the parent
-    // session applies the same linked-worktree project boundary as its children.
     pi.on("before_agent_start", (event) => {
         restrictContextFilesToWorktree(event.systemPromptOptions, PiCodingAgent.getAgentDir());
     });
     initializeNavigatorPanels(pi);
-    // Each cached factory instance owns the navigator it installs (#460).
     const navigatorOwner = Symbol("subagents navigator factory");
     const agentSessionSettings = createAgentSessionSettings(pi);
     let catalogModelRegistry;
@@ -2497,7 +2098,6 @@ function installSubagents(pi, managed, generationFd) {
             return { ...skillsOverride, source: "session" };
         return savedSkills();
     };
-    /** The same active default a launch sees, shaped for catalog inspection. */
     const readSkillDefaults = () => {
         const skills = activeSkills();
         const value = skills.mode === "inherit" ? undefined : [...skills.paths];
@@ -2516,7 +2116,6 @@ function installSubagents(pi, managed, generationFd) {
         skillsOverride = next;
         pi.appendEntry("pi-better-subagents-skills", { version: 1, ...next });
     };
-    /** The current-session choice, with `{}` preserving explicit discovery. */
     const sessionSkillChoice = () => {
         if (!skillsOverride)
             return undefined;
@@ -2529,7 +2128,6 @@ function installSubagents(pi, managed, generationFd) {
     };
     const activeConcurrencyCap = () => capOverride ?? normalizeConcurrencyCap(loadConfig().maxConcurrent);
     const timingSettingsFor = (cfg = loadConfig()) => ({ ...cfg, ...timingOverride });
-    /** A per-run max_minutes wins; otherwise a session timeout choice beats the environment. */
     const launchTimingParams = (params = {}) => ({
         ...params,
         max_minutes: params.max_minutes ?? timingOverride.maxMinutes,
@@ -2609,10 +2207,6 @@ function installSubagents(pi, managed, generationFd) {
     const countRunning = () => directStorage.getStore() || directSelected() ? foreground.runningCount :
         listActiveMetasForParent(managed?.owner.pid ?? process.pid).filter((meta) => (!managed || meta.spawnPidStartTime === managed.owner.start) && effectiveStatus(meta) === "running").length;
     const capacityGate = () => managed ? managed.capacity(countRunning) : getSharedCapacityGate(countRunning);
-    // Supervised worker operations: the Background observed-waits service owns
-    // durable records, this extension owns the trusted transport its children
-    // talk to. Both are absent in a standalone Subagents install, which is why
-    // the bridge is optional and parking refuses instead of pretending.
     const workerOperations = createWorkerOperationsHost({
         pi,
         managedRoot: managed?.identity.root,
@@ -2623,12 +2217,8 @@ function installSubagents(pi, managed, generationFd) {
         try {
             uiCtx?.ui?.notify?.(message, level);
         }
-        catch { /* no UI */ }
+        catch { }
     };
-    /**
-     * Stop a continuation attempt only when this parent owns it and the token
-     * published with it matches. A pid is never signalled on a guess.
-     */
     const stopPublishedAttempt = createOwnedAttemptStopper();
     cancelParkedForUi = async (id, reason) => {
         const parked = parkedWaitForRun(id);
@@ -2674,14 +2264,9 @@ function installSubagents(pi, managed, generationFd) {
             if (skills.mode === "explicit" && skills.paths.length === 0) {
                 return { ok: false, message: "Add at least one skill path, or choose Load no skills." };
             }
-            // Saving mode and cap must not write a skill key into a config that
-            // never had one. Discovery only replaces a saved choice when a saved
-            // skill value already exists.
             const cfg = loadConfig();
             const savedSkillValue = cfg.defaultSkills;
             const hasSavedSkillChoice = savedSkillValue !== undefined && savedSkillValue !== null;
-            // An environment timeout shown on the page becomes the saved
-            // default; an untouched built-in default still needs no key.
             const savedTiming = {};
             const timeout = timingState();
             if (timingOverride.maxMinutes !== undefined) {
@@ -2713,13 +2298,11 @@ function installSubagents(pi, managed, generationFd) {
                 maxConcurrent: activeConcurrencyCap(),
                 ...savedTiming,
                 ...(skills.mode === "inherit" && !hasSavedSkillChoice ? {} : {
-                    // null is an explicit discovery choice; it must override a saved path list.
                     defaultSkills: skills.mode === "inherit" ? null : [...skills.paths],
                 }),
             });
             const sessionTimeout = timingOverride.maxMinutes;
             resetSettings();
-            // The session timeout beats the environment, even after saving defaults.
             if (sessionTimeout !== undefined)
                 changeTiming("maxMinutes", sessionTimeout);
             return { ok: true, message: "Subagent defaults saved." };
@@ -2830,8 +2413,6 @@ function installSubagents(pi, managed, generationFd) {
         if (data && typeof data === "object")
             data.mode = activeDelegationMode();
     });
-    // Capture for the health ticker (module-level); needed for orphaned/lost
-    // coordinator follow-ups that fire outside a tool-call stack (#65).
     healthPi = pi;
     recoverWorkerWaitsAfterExit = reconcileWorkerWaits;
     let requestedNavigatorObservation = false;
@@ -2843,8 +2424,6 @@ function installSubagents(pi, managed, generationFd) {
     });
     registerSubagentsGoalProvider(pi);
     observeSandboxPermissions(pi);
-    // Record admission identities during registration: inventory actions are not
-    // available while extensions load. A later replacement must fail the identity check.
     const registeredSpawnSchemas = new Map();
     const registerSpawnTool = (definition) => {
         registeredSpawnSchemas.set(definition.name, definition.parameters);
@@ -2892,7 +2471,6 @@ function installSubagents(pi, managed, generationFd) {
                         }
                         return withLaunchDetails(result, "direct", fallback);
                     }, fallback && (() => {
-                        // Runs after Direct storage, task permissions and launch preflight.
                         if (!canFallbackToDirect({ mode, managedFailure: fallback, supportsDirect: !directUnsupported,
                             directPreflight: "passed", cancelled: signal?.aborted === true }))
                             throw new Error(fallback.message);
@@ -3016,19 +2594,7 @@ function installSubagents(pi, managed, generationFd) {
         }
         return { status: "ready", jobs: prepared, snapshot };
     }
-    /**
-     * Shared internal spawn path used by both subagent_spawn and
-     * subagent_spawn_batch. Every launched job becomes a normal subagent run
-     * with its own run ID, process, log, metadata, callback, result/output/stop
-     * behavior, and sandboxing.
-     */
-    async function spawnSubagentRun(ctx, p, batchInfo, resume, 
-    /**
-     * Internal resume identity. Never a tool parameter: an auto-resume
-     * publishes its attempt id and launch token in the coordinator before
-     * this call, and a manual continuation passes neither.
-     */
-    internal) {
+    async function spawnSubagentRun(ctx, p, batchInfo, resume, internal) {
         const direct = directStorage.getStore() ? foreground : undefined;
         const supervisorScope = managed?.supervisorScope;
         if (direct && (resume || p.session_id || p.allow_nested))
@@ -3038,24 +2604,12 @@ function installSubagents(pi, managed, generationFd) {
         const { workspaceChoice, restoreWorkspace, discardWorkspace, markWorkspaceWriter } = await import("./isolated-workspace.domain.mjs");
         const { PREFLIGHT_ENV } = await import("./child-preflight.mjs");
         assertThinkingLevel(p.thinking);
-        // Skill exposure is a caller choice, not a launch: validate its shape
-        // before any attempt directory or capacity effect exists. A continuation
-        // validates too, so a malformed repeat is a shape error rather than being
-        // reported as a recipe conflict.
         normalizeSkillExposure(p.skills, "skills");
-        // A conversation parked on an observed wait resumes through the
-        // coordinator's claim. An ordinary manual continuation would leave that
-        // automatic resume armed for the same assignment, so it is refused until
-        // the human takes the parked attempt over (subagent_stop cancels the wait).
         if (resume && !internal?.resumeWait) {
             const parked = parkedWaitForRun(resume.prior.id);
             if (parked)
                 throw new ContinuationError(manualResumeRefusal(parked));
         }
-        // A continuation re-applies the CURRENT mandatory human permissions to its
-        // frozen confinement intent. Historical metadata can never widen authority,
-        // and a profile that would change confinement refuses instead of silently
-        // moving a live conversation into a different sandbox.
         const permissionPlan = resolveSubagentPermissions(pi, p.sandbox, resume && { runId: resume.prior.id, sandbox: resume.recipe.sandbox });
         if (permissionPlan.sandboxEnabled) {
             const support = describeSandboxSupport();
@@ -3073,14 +2627,10 @@ function installSubagents(pi, managed, generationFd) {
             ? { ...DEFAULT_TASK_PERMISSIONS, processAccess }
             : permissionPlan.permissions;
         const cfg = loadConfig();
-        // Harness-owned timing (soft deadline, ceiling, tool-wait and stuck windows); validated before any side effect.
         resolveRunTiming({ params: launchTimingParams(p), settings: timingSettingsFor(cfg), env: process.env, startedAt: 0 });
         let model;
         let thinking;
         if (resume) {
-            // Preserve the recipe's effective model and effort. Only an explicit
-            // per-attempt model/effort acts as an escalation; a bare foreground or
-            // configured default must not silently replace the owner's choice.
             assertThinkingLevel(resume.recipe.effort, "saved effort");
             const baseModel = parseModelThinking(resume.recipe.model, resume.recipe.effort);
             if (p.model !== undefined) {
@@ -3103,7 +2653,6 @@ function installSubagents(pi, managed, generationFd) {
             model = parsed.model;
             thinking = parsed.thinking;
         }
-        // Continuations revalidate and lease their saved history. Only fresh launches request maintenance.
         if (!resume && !direct) {
             if (managed) {
                 const { cleanupTerminalRunRetentionMs, cleanupSessionRetentionMs, maxRegistryBytes } = cfg;
@@ -3121,23 +2670,13 @@ function installSubagents(pi, managed, generationFd) {
             : callbackOriginFromContext(ctx);
         if (!supervision)
             activeCallbackOrigin = callbackOriginFromContext(ctx);
-        // Sandbox is opt-in. sandbox_dir moves the confinement + working
-        // dir elsewhere. git_clone_workspace prepares a disposable clone with
-        // .git/ inside the writable root for Git-mutating sandboxed subagents.
         const sandboxEnabled = permissionPlan.sandboxEnabled;
-        // An auto-resume carries the attempt id the coordinator already published;
-        // a fresh or manual launch allocates a new one.
         const id = internal?.assignedRunId ?? managed?.attempt() ?? nextRunId();
-        // Attempt identity (`id`) and conversation identity (`sessionId`) are
-        // separate. A continuation keeps the native session; only the attempt is new.
         const sessionId = resume ? resume.conversation.sessionId : id;
         const rootRunId = resume ? resume.rootRunId : id;
         const childSessionDir = resume
             ? resume.recipe.sessionDir
             : sandboxEnabled ? join(sessionsDir(), id) : sessionsDir();
-        // The disposable clone this launch owns (removed if the spawn fails); a caller's sandbox_dir is not ours.
-        // A continuation never prepares another clone: the recipe's workspace already
-        // holds the prior attempt's uncommitted work.
         if (p.isolation === false && p.git_clone_workspace)
             throw new Error("Choose either live checkout or git_clone_workspace.");
         if (p.recover_in_clone && (!resume || resume.recipe.workspace?.mode !== "worktree" || internal?.resumeWait)) {
@@ -3170,11 +2709,6 @@ function installSubagents(pi, managed, generationFd) {
         const ownedCloneWorkspace = !resume && !p.sandbox_dir && (isolated || p.git_clone_workspace) ? taskWorkspaceDir(id) : undefined;
         if (direct && ownedCloneWorkspace)
             ensureOwnedDirectory(dirname(ownedCloneWorkspace));
-        // A launch attempt only becomes a run when `writeMeta` commits. Until
-        // then everything it creates (prompt, control/, provenance, its own
-        // session dir, clone workspace, task scratch) belongs to the attempt and
-        // must go if it fails, so no unreadable record is left in the registry
-        // (#325, #332, #623).
         let lease;
         let spawned;
         let evidence;
@@ -3185,12 +2719,7 @@ function installSubagents(pi, managed, generationFd) {
             if (!resume)
                 mkdirSync(childSessionDir, { recursive: true });
             mkdirSync(runDir(id), { recursive: true });
-            // Claim the directory before anything else is prepared. Until
-            // `meta.json` exists this claim is the only ownership evidence, so a
-            // concurrent purge can tell this live attempt from dead launch debris
-            // (#623 R1). The outer catch drops the whole directory on failure.
             recordLaunchAttempt(id);
-            // Cleanup, restoration and the actual writer share the conversation lease.
             if (resume || managed)
                 lease = acquireConversationLease({ sessionId, attemptId: id });
             if (resume) {
@@ -3213,18 +2742,12 @@ function installSubagents(pi, managed, generationFd) {
                 : isolated || p.git_clone_workspace
                     ? await prepareLaunchWorkspace(workspaceOptions, p.git_clone_workspace ? undefined : isolated)
                     : resolveSubagentWorkspace(workspaceOptions);
-            // Legacy explicit clones launch at the repository root, even when the source is a subdirectory.
             if (!resume && isolated && p.git_clone_workspace)
                 isolated = { ...isolated, subdir: "" };
             let workspaceNote = isolated ? `Git workspace: ${isolated.mode} at ${workspace.cwd}. Base ${isolated.base}.`
                 + (isolated.mode === "worktree" && sandboxEnabled ? " Git metadata is shared outside this checkout. If the sandbox denies a Git operation, report the operation and current changes. The parent can review them here or continue this session with recover_in_clone:true." : "") : "";
             const cwd = workspace.cwd;
             const requestedSandboxDir = workspace.requestedSandboxDir;
-            // Skill exposure is decided once per attempt. A continuation replays the
-            // frozen recipe (including its absence, which keeps discovery); a fresh
-            // launch resolves launch option → catalog role/agent → this session's
-            // default → saved config default → discovery. Relative paths belong to
-            // the workspace the child runs in.
             const sessionSkills = resume ? undefined : sessionSkillChoice();
             if (!resume && !sessionSkills) {
                 const saved = savedSkills();
@@ -3243,12 +2766,9 @@ function installSubagents(pi, managed, generationFd) {
                 });
             if (requestedSandboxDir)
                 mkdirSync(requestedSandboxDir, { recursive: true });
-            // Pi 0.82.1 interprets leading @ as an attachment and leading - as an option.
             const prompt = supervisorScope && /^[-@]/.test(p.prompt) ? `Supervisor investigation\n\n${p.prompt}` : p.prompt;
             const workerPrompt = workspaceNote ? workspaceNote + "\n\n" + prompt : prompt;
             writeFileSync(promptPathFor(id), workerPrompt);
-            // A continuation keeps the recipe's launch intent; only current
-            // permission-driven adjustments are re-derived from it.
             const requestedTools = supervisorScope ? "" : resume ? callerLaunchTools(resume.recipe.tools) : p.tools;
             const requestedExcludeTools = resume ? resume.recipe.excludeTools ?? "" : p.exclude_tools ?? "";
             const clean = resume ? resume.recipe.clean : p.clean === true;
@@ -3257,7 +2777,6 @@ function installSubagents(pi, managed, generationFd) {
             const gitCloneWorkspace = isolated ? isolated.mode === "clone" : resume ? resume.recipe.gitCloneWorkspace : p.git_clone_workspace === true;
             const callbackEnabled = !supervision && (resume ? p.callback ?? resume.recipe.callback : p.callback !== false);
             const launchName = resume ? resume.recipe.name : p.name;
-            // The frozen launch snapshot is the same shape a fresh spawn freezes.
             const launchCatalog = resume
                 ? resume.recipe.catalog
                 : p.catalog;
@@ -3267,16 +2786,7 @@ function installSubagents(pi, managed, generationFd) {
                 allow = [...allow.split(","), ...SUBAGENT_TOOLS.filter((t) => !have.has(t))]
                     .filter(Boolean).join(",");
             }
-            // Exclusions apply to the worker selection before provider admission (ADR 0027).
             const requestedExcludes = new Set(requestedExcludeTools.split(",").map((t) => t.trim()).filter(Boolean));
-            // Supervised worker operations. This only decides which names the
-            // child's loadout carries: clean children, explicit tool lists,
-            // exclusions and task-sandboxed children keep their restrictions, and
-            // the Background host still intersects the captured task authority
-            // with the current profile before any task launches.
-            // Production schemas come from the parent Background extension's own
-            // tool registrations; a bridge tool without one is withheld instead of
-            // being advertised with a permissive fallback schema.
             const productionBridgeSchemas = resolveProductionSchemas(pi, DEFAULT_WORKER_BRIDGE_TOOLS);
             const bridgePlan = planWorkerBridgeTools({
                 allow: allow.split(",").filter(Boolean),
@@ -3319,7 +2829,6 @@ function installSubagents(pi, managed, generationFd) {
             }
             if (!clean) {
                 const names = allow.split(",").filter(Boolean);
-                // Derive the editable loadout before applying the resource policy.
                 if (!resume)
                     addEditablePatch(names, requestedExcludes);
                 allow = [...new Set(names)].join(",");
@@ -3327,10 +2836,6 @@ function installSubagents(pi, managed, generationFd) {
             if (sandboxEnabled && requestedTools === undefined && processAccess === "read") {
                 allow = [...new Set([...allow.split(","), "process_list"])].join(",");
             }
-            // Shell Off confines the child to directly launched applications: a requested bash
-            // becomes the guarded run_application builtin. Exclusions stay exclusions (an excluded
-            // run_application leaves bash out rather than restoring it), and a read-only loadout
-            // keeps no command capability at all.
             const commandSettings = resolveCommandSettings(permissionPlan.permissions);
             if (sandboxEnabled && !commandSettings.shell) {
                 allow = applyDirectApplicationLoadout(allow.split(",").filter(Boolean), {
@@ -3338,11 +2843,7 @@ function installSubagents(pi, managed, generationFd) {
                 }).tools.join(",");
             }
             const bridgeToolNames = new Set(bridgeEnabled ? bridgePlan.tools : []);
-            // A bridge tool the supervisor withholds (no production schema, clean,
-            // excluded) explains itself better than extension admission would.
             const withheldBridgeReasons = new Map(bridgePlan.withheld.map((tool) => [tool.name, tool.reason]));
-            // Candidates for the task-tool plan: exclusions and bridge-supplied
-            // names never reach extension admission.
             const plannedTools = allow.split(",").filter((name) => name && !requestedExcludes.has(name) && !bridgeToolNames.has(name));
             const continuationRuntime = selectContinuationRuntime({ currentDir: selfDir(), recipe: resume?.recipe });
             const workerPath = (path) => continuationRuntime?.mapPath(path) ?? path;
@@ -3359,11 +2860,6 @@ function installSubagents(pi, managed, generationFd) {
                 builtins: [...TASK_BUILTINS, "codemode"], registered: pi.getAllTools?.() ?? [],
                 toolExtensions: normalProviders.toolExtensions, resolvePath: workerResolvePath,
             }) : undefined;
-            // One effective selection feeds the task policy, child preflight, worker
-            // bridge and frozen recipe, so a refused tool cannot leak into any of them
-            // (#669). A name this attempt requires - the caller's explicit `tools`, or a
-            // continuation's frozen loadout - refuses the launch instead of narrowing it;
-            // an inherited default is dropped from the child with the reason.
             const requiredToolNames = new Set(requestedTools === undefined
                 ? []
                 : requestedTools.split(",").map((name) => name.trim()).filter(Boolean));
@@ -3387,8 +2883,6 @@ function installSubagents(pi, managed, generationFd) {
                 }
                 allow = toolSelection.tools.join(",");
             }
-            // Older recipes were frozen before isolated workers gained Harness providers
-            // and inherited workers began loading mappings explicitly.
             const legacyToolLoading = resume !== undefined && !resume.recipe.toolLoadingVersion;
             let extensionConfig = cfg;
             if (!sandboxEnabled && !legacyToolLoading)
@@ -3404,15 +2898,9 @@ function installSubagents(pi, managed, generationFd) {
                 })(), config: extensionConfig, resolvePath: workerResolvePath,
                 configPaths: [configPath(), workerPath(join(selfDir(), "config.json"))],
             };
-            // Bridge tools are supplied by the worker bridge extension, not by a
-            // configured toolExtensions mapping: keep them out of extension
-            // resolution so `unmapped` stays an accurate operator warning and the
-            // frozen launch recipe never depends on bridge availability.
             const extensionAllowlist = () => allow.split(",")
                 .filter(name => !requestedExcludes.has(name) && !bridgeToolNames.has(name)).join(",");
             const { resolution, fullResolution } = await resolveChildLaunch({ ...dependencyOptions, resolution: resolveExtensions({
-                    // Only SDK builtins reach `--tools` and extension resolution: process_list and run_application
-                    // are task builtins that the mandatory guard installs and activates itself.
                     tools: sandboxEnabled ? allow.split(",").filter((name) => SDK_BUILTIN_TOOLS.includes(name)).join(",") : extensionAllowlist(),
                     model, clean, allowNested: sandboxEnabled ? false : allowNested, config: extensionConfig,
                 }) }, taskTools?.trusted.map(tool => tool.loadPath) ?? []);
@@ -3428,12 +2916,8 @@ function installSubagents(pi, managed, generationFd) {
             const { args: resolvedExtArgs, missing } = extensionArgs(resolution, (spec) => resolution.paths[spec] ?? workerResolvePath(spec));
             const trustedExtArgs = fullResolution.specs.map(spec => fullResolution.paths[spec])
                 .filter(path => !resolvedExtArgs.includes(path)).flatMap(path => ["--extension", path]);
-            // Harness child controls ride along in every mode, including clean and unsandboxed runs.
-            // They deliver deadline steers and keep external monitoring with the coordinator.
             const codemodeArgs = !sandboxEnabled && allow.split(",").includes("codemode") && !requestedExcludes.has("codemode")
                 ? ["--extension", join(selfDir(), "child-codemode.ts")] : [];
-            // An isolated worker skips the foreground Harness package. Load just
-            // its model prompt, preserving old continuations' frozen extension list.
             const harnessRoot = resolution.mode !== "inherit" && workerResolvePath("npm:pi-better-harness");
             const modelPrompt = harnessRoot && join(harnessRoot, "extensions", "codex-model-prompt", "index.ts");
             const modelPromptArgs = modelPrompt && existsSync(modelPrompt) &&
@@ -3446,8 +2930,6 @@ function installSubagents(pi, managed, generationFd) {
             const baseExtensionArgs = workerArgs([...resolvedExtArgs, ...ordinaryControls]
                 .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value));
             if (resume?.recipe.extensionArgs) {
-                // A model escalation may change provider auth, but an unchanged tool
-                // must not silently switch implementations with current configuration.
                 const reference = model === resume.recipe.model ? resolution : await resolveChildClosure({
                     ...dependencyOptions, model: resume.recipe.model, virtual: false, resolution: resolveExtensions({
                         tools: sandboxEnabled ? allow.split(",").filter((name) => SDK_BUILTIN_TOOLS.includes(name)).join(",") : extensionAllowlist(),
@@ -3458,8 +2940,6 @@ function installSubagents(pi, managed, generationFd) {
                     ...modelPromptArgs, ...(!resume.recipe.baseExtensionArgs ? trustedExtArgs : []),
                     "--extension", childSteerExtensionPath(), "--extension", join(selfDir(), "child-ownership.ts")]
                     .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value);
-                // Compatible Embedded generations each lease their own built-in worker controls.
-                // Other saved extension paths still have to match exactly.
                 const checkRecipe = managed?.shared ? { ...resume.recipe, baseExtensionArgs: (resume.recipe.baseExtensionArgs ?? resume.recipe.extensionArgs)?.map((value, index, args) => {
                         if (args[index - 1] !== "--extension" || !["child-steer.ts", "child-ownership.ts", "child-codemode.ts"].includes(basename(value))
                             || !dirname(value).endsWith("/src/runtime/domain/subagents"))
@@ -3484,14 +2964,9 @@ function installSubagents(pi, managed, generationFd) {
                 for (const t of SUBAGENT_TOOLS)
                     excludes.add(t);
             }
-            // A continuation reopens the exact saved conversation with `--session`;
-            // never `--session-id`, which would create a replacement session when the
-            // history is missing, and never both (Pi rejects the combination).
             const sessionArgs = resume
                 ? ["--session", resume.conversation.path, "--session-dir", childSessionDir]
                 : ["--session-dir", childSessionDir, "--session-id", id];
-            // Keep the bridge out of the frozen recipe. A Direct worker loads
-            // the same extension only to explain why its bridge is disabled.
             const commandExtArgs = bridgeEnabled || direct
                 ? [...extArgs, "--extension", workerPath(childBridgeExtensionPath(selfDir()))]
                 : extArgs;
@@ -3521,9 +2996,6 @@ function installSubagents(pi, managed, generationFd) {
                 permissions: taskPermissions && { ...taskPermissions, ...commandSettings },
                 applyPatch: taskTools?.applyPatch === true,
                 extensionTools: taskTools?.trusted.map(({ loadPath: _loadPath, ...tool }) => ({ ...tool, root: workerPath(tool.root) })) ?? [],
-                // The sandboxed child's policy enables the guarded operation bridge
-                // only when the fixed bridge adapter path is among its extension
-                // paths; the task guard then admits those tools by exact source.
                 extensionPaths: [
                     ...extArgs.flatMap((arg, index) => arg === "--extension" && extArgs[index + 1] ? [extArgs[index + 1]] : []),
                     ...(bridgeEnabled ? [workerPath(childBridgeExtensionPath(selfDir()))] : []),
@@ -3550,22 +3022,17 @@ function installSubagents(pi, managed, generationFd) {
             launchScratch = taskRuntime?.policy.scratch;
             if (sandboxEnabled && !taskRuntime)
                 throw new Error("Task sandbox has no workspace; refusing an unconfined child.");
-            // Parent-authored trust record, written before the child can run (#325).
             if (taskRuntime)
                 recordTaskRuntimeProvenance(id);
-            // Outside project = Write or Write & delete lets the run change files
-            // outside its workspace: start an APFS local snapshot (macOS, in the
-            // background; a failure is reported, never blocks the run).
             const snapshot = taskRuntime ? takeRecoverySnapshot(taskRuntime.policy.permissions) : undefined;
             if (snapshot?.started) {
                 void snapshot.done.then((outcome) => {
                     if (outcome.ok)
                         return;
-                    // The snapshot can finish after the session was replaced and ctx went stale.
                     try {
                         ctx.ui?.notify?.(`Subagent ${id}: recovery snapshot failed (run continues): ${outcome.detail}`, "warning");
                     }
-                    catch { /* ignore */ }
+                    catch { }
                 });
             }
             const currentCommand = taskRuntime ? { file: taskRuntime.file, fileArgs: [...taskRuntime.fileArgs, ...args] }
@@ -3573,14 +3040,10 @@ function installSubagents(pi, managed, generationFd) {
                     : childRuntimeCommand(selfDir(), args, PiCodingAgent.getPackageDir, generationFd !== undefined);
             const cmd = continuationRuntime?.command(currentCommand) ?? currentCommand;
             const sandboxDir = taskRuntime ? requestedSandboxDir : undefined;
-            // Reservations prevent competing admissions, but do not grandfather
-            // unstarted work after a cap reduction. No await separates this live
-            // occupancy check, child creation, and the running metadata below.
             const maxConcurrent = activeConcurrencyCap();
             if (countRunning() >= maxConcurrent) {
                 throw new Error(`Max concurrent subagents (${maxConcurrent}) reached. Stop or let some finish first.`);
             }
-            // Recheck the saved conversation after asynchronous launch preparation.
             if (resume)
                 revalidateContinuationUnderLease(resume, callbackOrigin, managed?.authorizeConversation);
             if (supervisorScope) {
@@ -3599,10 +3062,6 @@ function installSubagents(pi, managed, generationFd) {
                 ...(evidence && { supervisorEvidence: evidence.plan, supervisorBudget: managed?.supervisorBudget }),
                 configSnapshot: configSnapshot([dirname(configPath()), join(cwd, ".pi")]),
             }), evidence ? { mode: 0o600 } : undefined);
-            // Register the worker's bridge run before the child can start, so the
-            // child's first handshake finds a bound run and its task authority is
-            // already captured. A resume requires the bridge: without it the
-            // attempt could not read evidence or acknowledge its wait.
             let workerBridge;
             if (assignment)
                 registerAssignmentAttempt(assignment, id);
@@ -3614,8 +3073,6 @@ function installSubagents(pi, managed, generationFd) {
                     clean,
                     workspace: cwd,
                     authorityReference: "",
-                    // The assignment deadline the attempt was admitted with; a
-                    // continuation must not silently extend it.
                     deadlineAt: resolveRunTiming({ params: launchTimingParams(p), settings: timingSettingsFor(cfg), env: process.env, startedAt: Date.now() }).deadlineAt ?? null,
                     taskPolicy: taskRuntime?.policy ?? null,
                 });
@@ -3623,8 +3080,6 @@ function installSubagents(pi, managed, generationFd) {
                     .update(JSON.stringify(workerPolicy))
                     .digest("hex")
                     .slice(0, 16)}`;
-                // A resumed attempt keeps the owner captured at park time; a fresh
-                // launch uses the active foreground binding.
                 const owner = internal?.parkOwner ?? ownerBindingFromContext(ctx);
                 try {
                     const handle = await workerOperations.register({
@@ -3651,21 +3106,12 @@ function installSubagents(pi, managed, generationFd) {
                 }
                 catch (error) {
                     const reason = error instanceof Error ? error.message : String(error);
-                    // The child's loadout already promises the bridge (and a
-                    // sandboxed task policy would refuse to start without it), so a
-                    // registration failure refuses this launch instead of letting the
-                    // child run with tools that cannot work.
                     if (internal?.resumeWait) {
                         throw new PreSpawnResumeError(`Cannot resume this conversation without its operation bridge: ${reason}`);
                     }
                     throw new Error(`Cannot supervise this worker's background operations: ${reason}`);
                 }
             }
-            // Last gate before execution: the parent identity, Goal admission
-            // revision, durable claim/token and current policy must all still hold.
-            // The fence returns a synchronous release guard that is invoked with no
-            // await between it and the spawn, so a cancellation or parent change
-            // cannot hide inside a final asynchronous window.
             if (internal?.resumeWait && !resume?.prior.assignment)
                 throw new PreSpawnResumeError("This legacy park has no verified assignment outcome recipient; refusing continuation on an unsupported binding.");
             if (!assignment && bridgeEnabled)
@@ -3681,7 +3127,6 @@ function installSubagents(pi, managed, generationFd) {
             if (internal?.resumeWait) {
                 assertAssignmentPermissionScope(resume?.prior.operations?.policy, workspaceAuthority, Boolean(managed));
             }
-            // Freeze the ordinary recipe before the durable external-launch intent.
             const recipe = buildLaunchRecipe({
                 ...(!legacyToolLoading ? { toolLoadingVersion: 1 } : {}),
                 ...(isolated ? { workspace: isolated, workspaceAuthority } : {}),
@@ -3723,11 +3168,7 @@ function installSubagents(pi, managed, generationFd) {
                 ...(supervisorScope && { supervision: { workspace: supervisorScope.workspace, sessionId: supervisorScope.sessionId, branchId: supervisorScope.branchId } }),
                 sandbox: sandboxDir, taskRuntime: Boolean(taskRuntime), taskScratch: taskRuntime?.policy.scratch, callback: callbackEnabled,
                 ...batchInfo,
-                // The launch record is JSON. Registry freezes that value; it does not
-                // require the resolver's nominal type to carry an index signature.
                 ...(launchCatalog ? { catalog: launchCatalog } : {}),
-                // Supervised-operation binding (references only; the per-run bridge
-                // token stays in the child environment and is never persisted).
                 ...(workerBridge ? {
                     operations: {
                         version: 1,
@@ -3735,8 +3176,6 @@ function installSubagents(pi, managed, generationFd) {
                         conversationId: sessionId,
                         workspace: cwd,
                         authorityReference: workerBridge.authorityReference,
-                        // Captured at park time for a resumed attempt; the worker
-                        // workspace above stays the actual task/sandbox root.
                         ...(internal?.parkOwner
                             ? { branchId: internal.parkOwner.branchId, goalId: internal.parkOwner.goalId }
                             : {
@@ -3779,43 +3218,25 @@ function installSubagents(pi, managed, generationFd) {
                 } }));
             managed?.spawned(id, spawned.pid);
             internal?.onSpawned?.();
-            // Record process identity (pgid, start-time token) so health
-            // reconciliation can tell a supervised child from a recycled pid
-            // or an orphaned process group (#63). Best-effort: when the OS
-            // probes are unavailable the fields stay absent and the run is
-            // reconciled via the conservative old-metadata path.
             const identity = captureProcessIdentity(spawned.pid, spawnIdentityProbe);
             Object.assign(meta, { pid: spawned.pid, ...identity });
-            // This instance holds the exit observer for a run it actually
-            // started; only it can finalize on the exit event (#625).
             directlySupervisedRunIds.add(id);
-            // A launch is live work of the current session, so an earlier
-            // teardown of this instance no longer applies. Without this the
-            // teardown latch would keep supervision from ever settling again
-            // for a run started after it (#625).
             sessionTornDown = false;
-            // Register exit supervision before any fallible post-spawn publication.
-            // A failed metadata write must not strand a running child without a close
-            // handler; the lease stays held until that child has actually exited.
             const exitCompletion = completeOwnedExit(spawned.exit, code => finalizeRun(pi, ctx, id, code), () => { evidence?.close(); lease?.release(); }, async () => {
                 if (workerBridge)
                     workerOperations.release(id, "attempt-exited");
-                // Reconcile this attempt's earlier published writer before its
-                // next park can admit another continuation of the conversation.
                 if (internal?.resumeWait && resume)
                     await settleResumedAttemptExit({
                         attemptId: id,
                         priorPark: { runId: resume.prior.id, ...internal.resumeWait },
                         service: workerOperations.service,
                         status: readMeta(id)?.status ?? "exited",
-                        // The exit handler releases the conversation writer lease just
-                        // above, before this call.
                         writerLeaseReleased: true,
                         notify: (message) => {
                             try {
                                 uiCtx?.ui?.notify?.(message, "warning");
                             }
-                            catch { /* ignore UI failures */ }
+                            catch { }
                         },
                     });
                 if (!direct)
@@ -3830,14 +3251,10 @@ function installSubagents(pi, managed, generationFd) {
             writeMeta(meta);
             managed?.published?.(meta);
             committed = true;
-            // `meta.json` is now the record of this run; the claim has served its
-            // purpose. Best effort: a leftover claim is inert while metadata exists.
             clearLaunchAttempt(id);
             uiCtx = ctx;
             ensureTicker();
-            // Start periodic supervision reconciliation (self-stops when idle).
             ensureHealthTicker();
-            // Footer hint: a visible run now exists, so `← background work · N` shows.
             updateNavigatorFooter(ctx);
             const toolSummary = taskTools ? describeTaskTools(taskTools) : undefined;
             const runtime = resolution.mode === "inherit"
@@ -3854,21 +3271,11 @@ function installSubagents(pi, managed, generationFd) {
                         `Add a toolExtensions entry in config.json.\n`
                     : "");
             const modelNote = catalogDefaultNote(resume ? undefined : p.catalog, model, thinking);
-            // The resolved skill exposure rides with the runtime summary, which every
-            // launch and continuation message already prints.
             const inventoryNote = taskRuntime?.policy.permissions?.processAccess === "read" &&
                 !taskRuntime.policy.tools.includes("process_list") ? " process_list is not in this launch's tool loadout." : "";
             return { id, meta, spawned, runtime: `${runtime}${processPolicy}${inventoryNote}\n${describeSkillExposure(skills)}\n${meta.timing ? `${formatTimingLimits(meta.timing, startedAt)}\n` : ""}`, warn, sandboxDir, modelNote };
         }
         catch (error) {
-            // A launch that never committed metadata is not a run: drop
-            // everything the attempt created so the registry keeps no
-            // unreadable record (#325, #332, #623). A continuation's session
-            // directory belongs to the retained owner and a caller-chosen
-            // `sandbox_dir` is never ours, so `discardFailedLaunch` only
-            // removes this attempt's own paths. A child that already started
-            // must not keep running unsupervised; its log goes with the
-            // attempt, because a record without metadata can never be read.
             if (!committed) {
                 evidence?.close();
                 const { abortUncommittedLaunch } = await import("./launch-abort.domain.mjs");
@@ -3882,55 +3289,31 @@ function installSubagents(pi, managed, generationFd) {
             throw error;
         }
     }
-    /**
-     * Finalize a parked attempt after its child exited.
-     *
-     * The bridge staged the verified checkpoint while the child was still alive;
-     * this is where Background receives the three-fact exit proof
-     * (checkpoint recorded, writer lease released, original writer gone) and the
-     * durable wait leaves `parking`. A park that cannot be proven holds the
-     * generation instead of leaving a resume armed for supervision that stopped.
-     */
     async function settleParkedExit(id) {
         try {
             const result = await finalizeWorkerParkAfterExit({
                 runId: id,
                 service: workerOperations.service,
-                // The exit handler calls this after `lease?.release()`.
                 writerLeaseReleased: true,
             });
             if (result.outcome === "held" && result.reason) {
                 try {
                     uiCtx?.ui?.notify?.(`Subagent ${id} park held: ${result.reason}`, "warning");
                 }
-                catch { /* ignore UI failures */ }
+                catch { }
             }
             else if (result.outcome === "parked" && result.wait?.phase === "ready" && resumeOrchestration) {
-                // The dependency settled while this attempt was exiting: the ready
-                // delivery may already have been dispatched, but reconcile it here.
                 const park = parkedWaitForRun(id);
                 if (park)
                     void resumeOrchestration.resume(park);
             }
         }
         catch {
-            // The durable park record still shows the staged state; reconciliation
-            // at the next session start retries the proof.
         }
         finally {
             syncHealthTicker();
         }
     }
-    /**
-     * Launch one automatic continuation of a parked conversation.
-     *
-     * Everything below is the ordinary continuation admission path
-     * (`planContinuation` → `spawnSubagentRun`), reused unchanged: native session,
-     * frozen recipe, current mandatory permissions, capacity, writer lease. Only
-     * the attempt id/token come from the durable park record written before this
-     * call; every failure is classified as pre-spawn (releasable) or ambiguous
-     * (must be held).
-     */
     async function launchParkedResume(input) {
         const ctx = managed?.continuationContext?.() ?? uiCtx;
         if (!ctx || sessionTornDown) {
@@ -3972,22 +3355,11 @@ function installSubagents(pi, managed, generationFd) {
             }, undefined, plan, {
                 assignedRunId: input.assignedRunId,
                 launchToken: input.launchToken,
-                // Marks this launch as an automatic resume: it may continue a
-                // conversation whose wait is still pending, which a manual
-                // continuation is refused until it takes over.
                 resumeWait: { waitId: input.park.waitId, generation: input.park.generation },
-                // The bridge registration and meta.operations must describe the
-                // owner captured when the worker parked, not the foreground
-                // branch as it stands after the parent's later model turn.
                 parkOwner: owner,
-                // Final dispatch fence: extension resolution, permission
-                // re-resolution, the bridge registration and the writer lease
-                // all happened above. Nothing may have changed since admission.
                 beforeSpawn: ({ permissionPlan }) => assertFinalResumeDispatch({
                     pi,
                     rpc: workerOperations.rpc,
-                    // Getter, not a captured value: the foreground context can be
-                    // replaced during the asynchronous preparation.
                     service: () => workerOperations.service,
                     context: () => managed?.continuationContext?.() ?? uiCtx,
                     park: input.park,
@@ -4001,8 +3373,6 @@ function installSubagents(pi, managed, generationFd) {
             });
         }
         catch (error) {
-            // A child that exists is ambiguous: the coordinator holds the claim
-            // and the next reconciliation must not launch a second execution.
             if (spawned)
                 throw error;
             throw error instanceof PreSpawnResumeError
@@ -4010,11 +3380,6 @@ function installSubagents(pi, managed, generationFd) {
                 : new PreSpawnResumeError(error instanceof Error ? error.message : String(error));
         }
     }
-    /**
-     * Compare two permission resolutions by value. A changed worker authority
-     * during preparation (tightened or relaxed) invalidates the admission and
-     * requires a fresh launch decision.
-     */
     function samePermissionPlan(left, right) {
         const canonical = (value) => {
             const sort = (input) => {
@@ -4028,24 +3393,16 @@ function installSubagents(pi, managed, generationFd) {
             };
             return JSON.stringify(sort(value));
         };
-        // Describe provenance to the caller, but fence on authority, not its display label.
         const { activationSource: _leftSource, ...leftAuthority } = left;
         const { activationSource: _rightSource, ...rightAuthority } = right;
         return canonical(leftAuthority) === canonical(rightAuthority);
     }
-    /** Preserve the original assignment deadline across parking; never extend it. */
     function continuationTiming(prior) {
         const timing = prior.timing;
         if (!timing)
             return {};
         return continuationTimingParams(timing, Date.now());
     }
-    /**
-     * Capacity admission for an automatic resume. The ordinary shared gate is
-     * reserved before any durable pre-spawn record, so a saturated pool leaves the
-     * generation ready (delivery is retried) instead of publishing an
-     * unresumable claim; the recheck covers a cap reduced in the meantime.
-     */
     function resumeCapacity() {
         const gate = capacityGate;
         return {
@@ -4055,7 +3412,6 @@ function installSubagents(pi, managed, generationFd) {
             release: () => gate().release(1),
         };
     }
-    /** Create the resume orchestration lazily (needs an active foreground context). */
     function ensureResumeOrchestration() {
         resumeOrchestration ??= createResumeOrchestration({
             pi,
@@ -4072,11 +3428,6 @@ function installSubagents(pi, managed, generationFd) {
         });
         return resumeOrchestration;
     }
-    /**
-     * Start the supervised-worker path: the local bridge host plus reconciliation
-     * of parked generations left by a previous session. Nothing here runs when the
-     * Background service is absent.
-     */
     async function startWorkerOperations() {
         const ready = await workerOperations.start();
         if (!ready)
@@ -4086,12 +3437,9 @@ function installSubagents(pi, managed, generationFd) {
             return;
         const orchestration = ensureResumeOrchestration();
         try {
-            // Register the continuation adapter first: Background refuses to
-            // register a park wait without one, and ready deliveries are dispatched
-            // to exactly this adapter.
             service.registerContinuationAdapter(orchestration.adapter);
         }
-        catch { /* a host that refuses the adapter leaves parking unavailable */ }
+        catch { }
         try {
             const reconciliation = reconcileWorkerWaits();
             if (managed) {
@@ -4104,7 +3452,7 @@ function installSubagents(pi, managed, generationFd) {
                 uiCtx?.ui?.notify?.(`${historical.length} historical subagent waits remain. Inspect or cancel with /subagents history; dismiss this notice with /subagents history dismiss.`, "warning");
             }
         }
-        catch { /* reconciliation retries on the next session start */ }
+        catch { }
     }
     async function reconcileWorkerWaits() {
         const service = workerOperations.service;
@@ -4117,16 +3465,6 @@ function installSubagents(pi, managed, generationFd) {
             notify: notifyOwnedWait,
         });
     }
-    // ---- subagent_spawn -------------------------------------------------
-    //
-    // One tool launches both fresh work and a continuation of saved work. A
-    // continuation is an ORDINARY attempt of the SAME saved conversation: a new
-    // run id, the prior native session id, the exact saved session file, and the
-    // frozen launch recipe. Old logs/results/callbacks/timing stay under their
-    // own attempt id. Nothing stays alive between attempts, so a parked
-    // conversation occupies zero capacity slots. `session_id` (not the run id)
-    // selects the conversation, and the latest attempt is always the one that
-    // owns it.
     const acceptanceSpawnTool = {
         name: "subagent_spawn",
         label: "Spawn Subagent",
@@ -4185,13 +3523,10 @@ function installSubagents(pi, managed, generationFd) {
                 throw new Error("session_id must be a non-empty native session id.");
             }
             assertNoRetiredLaunchOptions(p);
-            // A present-but-blank role or agent is a mistake, not a request for a catalog-free child.
             const blankSelector = blankCatalogSelector(p);
             if (blankSelector)
                 throw new Error(blankSelector);
             const maxConcurrent = activeConcurrencyCap();
-            // Shared with batch-spawn: reserve before any async work so an interleaved
-            // batch cannot oversubscribe after this check and before writeMeta.
             const gate = capacityGate();
             if (!gate.tryReserve(1, maxConcurrent)) {
                 throw new Error(`Max concurrent subagents (${maxConcurrent}) reached. Stop or let some finish first.`);
@@ -4199,10 +3534,6 @@ function installSubagents(pi, managed, generationFd) {
             let reserved = 1;
             try {
                 if (p.session_id !== undefined) {
-                    // Continue a saved conversation. The same capacity, permission,
-                    // lease, callback, and finalization path runs as for a fresh
-                    // launch; only the conversation and recipe are inherited. The
-                    // catalog is never re-resolved for a saved conversation.
                     const plan = continuationPlanFor(p.session_id, verifiedOriginFromContext(ctx) ?? activeCallbackOrigin, managed?.authorizeConversation);
                     assertContinuationLaunchOptions(p, plan.recipe, "");
                     const continuation = {
@@ -4296,7 +3627,6 @@ function installSubagents(pi, managed, generationFd) {
         },
     };
     registerSpawnTool(acceptanceSpawnTool);
-    // ---- subagent_spawn_batch -------------------------------------------
     registerSpawnTool({
         name: "subagent_spawn_batch",
         label: "Spawn Subagent Batch",
@@ -4375,11 +3705,7 @@ function installSubagents(pi, managed, generationFd) {
             const p = params;
             const cfg = loadConfig();
             const launchAvailable = p.onCapacity === "launch-available";
-            // Shared with single-spawn. Reservations count against maxConcurrent so a
-            // concurrent single spawn cannot take a slot the batch already admitted.
             const gate = capacityGate();
-            // session_id selects one saved conversation, so it is per job: a shared
-            // value would point every job at the same conversation writer.
             if (p.shared?.session_name !== undefined)
                 throw new Error("session_name is per job, never shared.");
             if (p.shared?.session_id !== undefined) {
@@ -4388,7 +3714,6 @@ function installSubagents(pi, managed, generationFd) {
             assertNoRetiredLaunchOptions(p.shared, "shared: ");
             p.jobs.forEach((job, index) => assertNoRetiredLaunchOptions(job, `jobs[${index}]: `));
             validateBatchPlan({ shared: p.shared, jobs: p.jobs, onCapacity: p.onCapacity, config: cfg });
-            // A present-but-blank role or agent rejects the whole batch before any launch.
             const blankSelector = blankCatalogSelector(p.shared, "shared")
                 ?? p.jobs.map((job, index) => blankCatalogSelector(job, `jobs[${index}]`)).find(Boolean);
             if (blankSelector)
@@ -4419,12 +3744,8 @@ function installSubagents(pi, managed, generationFd) {
                 p.jobs = clarified.jobs;
                 validateBatchPlan({ shared: undefined, jobs: p.jobs, onCapacity: p.onCapacity, config: cfg });
             }
-            // reject mode: whole-batch reservation is all-or-nothing. Holding the slots
-            // until each job commits (or the unused remainder is released) closes the
-            // interleaving oversubscribe class — a stale plan alone is not enough.
             if (!launchAvailable) {
                 const maxConcurrent = activeConcurrencyCap();
-                // planBatchLaunches still produces the public error text (incl. pending).
                 planBatchLaunches({
                     jobs: p.jobs,
                     runningCount: countRunning(),
@@ -4433,7 +3754,6 @@ function installSubagents(pi, managed, generationFd) {
                     onCapacity: p.onCapacity,
                 });
                 if (!gate.tryReserve(p.jobs.length, maxConcurrent)) {
-                    // Race: capacity changed between plan and reserve.
                     throw new Error(formatCapacityRejectMessage({
                         jobCount: p.jobs.length,
                         runningCount: countRunning(),
@@ -4447,18 +3767,12 @@ function installSubagents(pi, managed, generationFd) {
             const launched = [];
             const failed = [];
             const skipped = [];
-            // How many reject-mode reserved slots are still held (not yet committed/released).
             let reservedRemaining = launchAvailable ? 0 : p.jobs.length;
-            // Walk every job in order. launch-available reserves one slot at a time and
-            // backfills when a job fails before a normal run is launched (slot released).
             for (let i = 0; i < p.jobs.length; i++) {
                 const job = p.jobs[i];
                 let name = names[i];
                 const merged = mergeJobOptions(p.shared, job);
                 const isContinuation = merged.session_id !== undefined || merged.session_name !== undefined;
-                // A continuation keeps its own frozen model and effort. shared.model
-                // is a default for NEW conversations, so only a per-job value is an
-                // explicit escalation of the saved recipe.
                 const launch = !isContinuation
                     ? { ...merged, name }
                     : { ...merged, name, model: job.model, thinking: job.thinking };
@@ -4472,7 +3786,6 @@ function installSubagents(pi, managed, generationFd) {
                 }
                 try {
                     const sessionId = requestedSessionId(merged, ctx.cwd);
-                    // A saved conversation is never re-resolved against the catalog.
                     if (sessionId === undefined && catalogSnapshot && catalogHost && hasCatalogSelector(merged)) {
                         const explicitName = typeof job.name === "string" && job.name.trim() !== "" ? job.name : undefined;
                         const prepared = await prepareCatalogJob(catalogSnapshot, {
@@ -4513,8 +3826,6 @@ function installSubagents(pi, managed, generationFd) {
                     const reason = err instanceof Error ? err.message : String(err);
                     failed.push({ job: i + 1, name, reason });
                     if (!launchAvailable) {
-                        // reject mode: leave already-launched runs running, release any
-                        // still-held later reservations, and report every later job as failed.
                         if (reservedRemaining > 0) {
                             gate.release(reservedRemaining);
                             reservedRemaining = 0;
@@ -4530,11 +3841,8 @@ function installSubagents(pi, managed, generationFd) {
                             batchId, batchName: p.batchName, launched, skipped, failed,
                         });
                     }
-                    // launch-available: failure did not consume a slot — continue so
-                    // later jobs can use remaining capacity (backfill).
                 }
             }
-            // Safety: any unused reject-mode reservation must not leak.
             if (reservedRemaining > 0) {
                 gate.release(reservedRemaining);
                 reservedRemaining = 0;
@@ -4542,13 +3850,6 @@ function installSubagents(pi, managed, generationFd) {
             return batchLaunchResult({ batchId, batchName: p.batchName, launched, skipped, failed });
         },
     });
-    // ---- model-facing read/stop tools -----------------------------------
-    // The definitions live in tools.ts; registration uses the exact objects
-    // the factories return, so tests invoke the same execute handlers the
-    // model reaches (no drift-prone second copy). Stop's only UI side effect
-    // (widget redraw after a kill) is injected as onStopped.
-    // The foreground origin from session_start; otherwise the calling context's
-    // own session. An unreadable session id stays unavailable (never cwd-wide).
     const toolSession = {
         observeAssignment: observedAssignment,
         observeList: observedList,
@@ -4606,12 +3907,8 @@ function installSubagents(pi, managed, generationFd) {
     const acceptanceStopTool = subagentStopTool(Type, { onStopped: (id) => {
             renderWidget();
             syncHealthTicker();
-            // Stopping a run is a terminal transition, so it owes the caller its one
-            // completion callback even when the caller is the one who asked (#624).
             enqueueCompletionCallback(pi, id);
         } });
-    // A parked attempt may have exited, but its automatic resume is still armed.
-    // Explicit stop must confirm durable cancellation, not just stop a process.
     const acceptanceStopToolWithParked = {
         ...acceptanceStopTool,
         async execute(toolCallId, params, signal, onUpdate, ctx) {
@@ -4888,11 +4185,7 @@ function installSubagents(pi, managed, generationFd) {
     }
     const discoveryTool = agentOperations.createDiscoveryTool(Type);
     pi.registerTool(discoveryTool);
-    // Sections on a host that renders them; text only where it renders none.
-    // Returning a prompt on modern pi would set forceSystemPrompt, and the request
-    // would then carry a snapshot, so sections published after it never arrive.
     pi.on("before_agent_start", (event) => deliverSubagentPrompt(event, subagentPromptSettings(settingsConfig()), profile && profile.snapshot().backends.backgroundTasks !== "managed" ? FOREGROUND_EXECUTION_POLICY_TEXT : undefined));
-    // ---- live-status lifecycle -----------------------------------------
     pi.on("agent_start", async (_event, ctx) => {
         setCallbackBatchContext(pi, ctx);
         getCallbackBatcher(pi).setForegroundRunning(true);
@@ -4917,12 +4210,10 @@ function installSubagents(pi, managed, generationFd) {
             refreshBackgroundWorkNavigator(ctx);
     });
     pi.on("model_select", async (_event, ctx) => {
-        // The selected model is already on ctx. Inspection between this event
-        // and the next /harness-settings agents call must not keep the previous foreground.
         try {
             noteCatalogHost(catalogHostFrom(ctx));
         }
-        catch { /* navigator still redraws */ }
+        catch { }
         refreshBackgroundWorkNavigator(ctx);
     });
     pi.on("thinking_level_select", async (_event, ctx) => {
@@ -4942,13 +4233,10 @@ function installSubagents(pi, managed, generationFd) {
         try {
             noteCatalogHost(catalogHostFrom(ctx));
         }
-        catch { /* catalog inspection stays undecided */ }
+        catch { }
         restoreDelegationMode(ctx);
         recoverAssignmentOutcomes(pi);
     });
-    // Capture a UI-bearing context and, if runs from a prior session are still
-    // alive, resume the ticking widget. Deferred out of the factory per pi's
-    // "no background resources at load" rule.
     let restoreObservation;
     let detachEmbeddedRecipient;
     let offFirstAssignment;
@@ -4973,9 +4261,6 @@ function installSubagents(pi, managed, generationFd) {
         outcomeTicker.unref();
     }
     pi.on("session_start", async (event, ctx) => {
-        // A session begins in this process again (reload, restart, or a session
-        // switch), so the previous session's teardown no longer applies: the
-        // replacing session owns this instance's supervision loops (#625).
         sessionTornDown = false;
         requestedNavigatorObservation = false;
         const startupPending = profile?.start();
@@ -4992,7 +4277,7 @@ function installSubagents(pi, managed, generationFd) {
         try {
             noteCatalogHost(catalogHostFrom(ctx));
         }
-        catch { /* catalog inspection stays undecided */ }
+        catch { }
         try {
             mainAgentStartedAt = ctx.isIdle() ? undefined : Date.now();
         }
@@ -5021,7 +4306,6 @@ function installSubagents(pi, managed, generationFd) {
             }
             else {
                 restoreObservation = setImmediate(warmWorkRuntime);
-                // Another extension can assign work to this recipient before it calls a tool.
                 const origin = activeCallbackOrigin;
                 offFirstAssignment = onMetaChanged(meta => {
                     if (directStorage.getStore() || !meta || !belongsToOrigin(meta, origin))
@@ -5101,19 +4385,7 @@ function installSubagents(pi, managed, generationFd) {
             recoverCompletionCallbacks(pi);
             observeRecipientNotifications(pi);
         }
-        // Reload / session switch hardening (#48):
-        // - Drop any leftover overlay timers/confirm state from a prior session
-        //   (defensive if the host skipped session_shutdown before re-start).
-        // - Reinstall the editor wrapper without stacking (marked factory).
-        // - Repaint the widget even if its last in-memory lines match; the host
-        //   may have dropped extension UI during reload/session replacement.
         ensureSubagentProvider();
-        // A reload/restart leaves detached children alive without an in-memory
-        // exit observer (#625). Finalize any that finished while the foreground
-        // session was gone; live ones stay `running` and the ticker below
-        // supervises them until they exit. This runs BEFORE abandonment
-        // adoption: a finished child's coherent log is terminal evidence, and
-        // `lost` would otherwise win the race and hide the result.
         if (managed)
             recoverInterruptedSubagents(pi);
         if (managed)
@@ -5121,8 +4393,6 @@ function installSubagents(pi, managed, generationFd) {
                 if (meta.assignment)
                     commitAssignmentTerminal(meta);
             }
-        // Adopt records left non-terminal by a pi that died without a clean
-        // shutdown, so the age sweep can eventually retire them.
         if (managed)
             reconcileAbandonedRuns();
         disposeBackgroundWorkNavigator(ctx, navigatorOwner);
@@ -5131,14 +4401,8 @@ function installSubagents(pi, managed, generationFd) {
         ensureNavigator(ctx, navigatorOwner);
         publishAcceptanceHooks();
         updateNavigatorFooter(ctx);
-        // Clear the retired legacy widget so the shared navigator is the only
-        // list surface for running/orphaned subagents.
         renderWidget();
-        // Reattach one watcher after reload; ordinary completion retries belong to the batcher.
         syncHealthTicker();
-        // Supervised worker operations (ADR 0020): the bridge host is bound to this
-        // process, and parked generations from a previous session are reconciled
-        // against the durable coordinator before anything resumes.
         if (managed)
             await startWorkerOperations();
     });
@@ -5151,11 +4415,8 @@ function installSubagents(pi, managed, generationFd) {
         cancelCallbackBatch(pi);
         mainAgentStartedAt = undefined;
         mainAgentTools.clear();
-        // Owned disposal only: a headless child or a stale factory must not clear
-        // the parent's navigator by omitting the context and owner.
         disposeBackgroundWorkNavigator(undefined, navigatorOwner);
     });
-    // Tear down the timer and clear the widget when the session ends.
     pi.on("session_shutdown", async (event, ctx) => {
         directNavigatorOwner = undefined;
         await foreground.close();
@@ -5178,41 +4439,22 @@ function installSubagents(pi, managed, generationFd) {
             unsubscribeRuntimeMode();
         if (typeof unsubscribeSettingsRequest === "function")
             unsubscribeSettingsRequest();
-        // #625: subagent children are detached process groups that outlive this
-        // foreground session. A controlled reload or quit must not destroy
-        // delegated work: record the interruption durably, warn the human, and
-        // leave the child, its log, and its saved state untouched. The next
-        // session of this pi process resumes supervision and finalizes the run
-        // from the child's own log.
         const reason = typeof event?.reason === "string" ? event.reason : "shutdown";
         try {
             const interrupted = managed ? [] : interruptCurrentSessionSubagents(reason, ctx);
             warnInterruptedSubagents(ctx, interrupted, reason);
         }
-        catch { /* shutdown cleanup must never block the session teardown */ }
-        // Late finalizers of surviving children must not restart supervision
-        // loops in this replaced instance.
+        catch { }
         sessionTornDown = true;
-        // This instance's bridge host dies with the session: a surviving child
-        // loses its transport (and therefore refuses to park) instead of talking
-        // to a replaced session's handlers. Durable wait records are untouched.
         try {
             resumeOrchestration?.stop();
         }
-        catch { /* best effort */ }
+        catch { }
         resumeOrchestration = undefined;
         await workerOperations.close().catch(() => { });
-        // Children keep running; their finalizers (if this instance still holds
-        // one) must not reach for a ctx that Pi invalidates once the session is
-        // replaced.
         uiCtx = undefined;
         agentSessionSettings.clear();
         catalogModelRegistry = undefined;
-        // `/reload` keeps the same session identity, so a finalizer that lands
-        // after the replacement still targets the live session and may deliver
-        // its completion. Every other reason replaces or ends that identity, so
-        // the origin is dropped and the pending marker is left for whichever
-        // session owns the run next.
         if (reason !== "reload")
             activeCallbackOrigin = undefined;
         if (typeof unsubscribeDelegationRequest === "function")
@@ -5225,17 +4467,13 @@ function installSubagents(pi, managed, generationFd) {
         spendCache.clear();
         healthLogCache.clear();
         progressCache.clear();
-        // Release the incremental log cursors' retained state with the session.
         resetChildEventLogCursor();
         resetParseRunCursor();
-        // Always dispose navigator detail timers (no UI call — just clearInterval).
-        // Safe in every mode; the dispose hook is only set when a TUI overlay opened.
         disposeBackgroundWorkNavigator(ctx, navigatorOwner);
-        // Widget clear is intentional in every mode that exposes ui, including RPC.
         try {
             ctx.ui.setWidget("subagents", WIDGET_CLEAR);
         }
-        catch { /* ignore */ }
+        catch { }
     });
 }
 export default withHarnessCommands(installSubagents);

@@ -41,7 +41,9 @@ function copyLaunchDomain(source, destination) {
     cpSync(from, to);
     if (!/\.(ts|mjs)$/.test(entry.name)) continue;
     const output = ts.transpileModule(readFileSync(from, "utf8"), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+      // TypeScript source remains beside its generated JavaScript. Keep comments
+      // in the source copy, and keep hand-written MJS comments in place.
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, removeComments: entry.name.endsWith(".ts") },
       transformers: { before: [context => node => {
         const path = value => {
           if (!ts.isStringLiteral(value) || !value.text.startsWith(".")) return value;

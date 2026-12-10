@@ -1,6 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/workspace-files.ts. Do not edit directly.
-// A private content store lets retained checkouts share identical Git objects and files.
-// Source files are never hardlinked into storage. Restoring a file makes an independent copy.
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, copyFileSync, cpSync, existsSync, lchmodSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, } from "node:fs";
 import { dirname, join } from "node:path";
@@ -39,7 +37,6 @@ function saveFile(path, store, hash, buffer) {
         rmSync(temp, { force: true });
     }
 }
-// Directories precede children. Symbolic links are captured as links, never traversed.
 export function snapshotTree(root, store, omit = new Set()) {
     if (!lstatSync(root).isDirectory())
         throw new Error("Expected a directory at " + root);

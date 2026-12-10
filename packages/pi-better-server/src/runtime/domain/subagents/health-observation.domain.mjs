@@ -1,21 +1,9 @@
 // Generated fixed launch domain from packages/pi-better-subagents/health-observation.ts. Do not edit directly.
-/**
- * Multi-dimensional subagent health observations (issue #66).
- *
- * Pure seam: accepts durable status, process-liveness facts, parsed child-event
- * facts, optional raw-log diagnostics, thresholds, and `now`, then produces an
- * observation. Never writes metadata and never kills processes.
- *
- * Event vocabulary follows docs/evidence/issue-64/NOTES.md. Stale is residual:
- * open tools, compaction, and active model-error/retry phases explain silence
- * and must not collapse into stale. Raw log mtime/size is diagnostic only.
- */
 import { statSync } from "node:fs";
 import { DEFAULT_MAX_READ_BYTES, readAppendedLines, parseLogEvent, logReadMetrics } from "./log-cursor.domain.mjs";
 import { logPathFor } from "./registry.domain.mjs";
 import { loadConfig } from "./config.domain.mjs";
 import { observeStall } from "./shared-stall-detector.domain.mjs";
-/** Defaults tuned for coordinator workloads; override per call or via config. */
 export const DEFAULT_HEALTH_THRESHOLDS = Object.freeze({
     quietMs: 60_000,
     staleMs: 5 * 60_000,
@@ -33,7 +21,6 @@ function envDuration(name) {
     const value = Number(raw);
     return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
 }
-/** Merge partial thresholds / config keys onto defaults. */
 export function resolveHealthThresholds(partial) {
     const p = (partial ?? {});
     return {
@@ -43,7 +30,6 @@ export function resolveHealthThresholds(partial) {
         longCompactionMs: positiveMs(p.longCompactionMs ?? p.healthLongCompactionMs, DEFAULT_HEALTH_THRESHOLDS.longCompactionMs),
     };
 }
-/** Load thresholds from extension config.json (best-effort). */
 export function loadHealthThresholdsFromConfig(config = loadConfig()) {
     return healthThresholdsForConfig(config);
 }
@@ -63,11 +49,6 @@ function emptyFacts() {
         longModelCallSupported: false,
     };
 }
-/**
- * Wall-clock time from parsed event provenance only.
- * Never invents timestamps from raw log mtime, `Date.now()`, or stream ordinals —
- * those would promote diagnostic writes into healthy activity.
- */
 function eventTime(e) {
     if (typeof e.at === "number" && Number.isFinite(e.at))
         return e.at;
@@ -79,7 +60,6 @@ function eventTime(e) {
     }
     return undefined;
 }
-/** Clear latched retry intent after later successful child progress. */
 function markRecovered(state) {
     if (state.lastError || state.errorHistory.length > 0 || state.retrying || state.willRetry === true) {
         state.recoveredAfterError = true;
@@ -107,15 +87,6 @@ function pushError(history, entry, max = 8) {
     while (history.length > max)
         history.shift();
 }
-/**
- * Every event type `extractChildEventFacts` below branches on. The fold has no
- * default branch — an event of any other type (`message_update` and friends,
- * which are 98% of a log by volume) cannot move a single fact — so incremental
- * readers may drop unlisted types before parsing them without changing any
- * observation. Keep in step with the fold: `health_observation.test.mjs` fails
- * if the fold branches on a type this set does not name, or names one the fold
- * no longer reads.
- */
 export const CHILD_EVENT_FACT_TYPES = new Set([
     "tool_execution_start",
     "tool_execution_update",
@@ -129,23 +100,13 @@ export const CHILD_EVENT_FACT_TYPES = new Set([
     "agent_end",
     "agent_settled",
 ]);
-/** Leading `{"type":"…"` of an NDJSON event line, read without parsing it. */
 const LEADING_TYPE = /^\s*\{\s*"type"\s*:\s*"([A-Za-z0-9_.-]+)"/;
-/**
- * Whether a raw log line could move any fact. Lines whose type we can read
- * cheaply and that the fold ignores are rejected without a `JSON.parse`; a line
- * whose shape we cannot read cheaply is kept, so the fold stays authoritative.
- */
 export function mayAffectChildEventFacts(line) {
     const match = LEADING_TYPE.exec(line);
     if (!match)
         return true;
     return CHILD_EVENT_FACT_TYPES.has(match[1]);
 }
-/**
- * Extract health-relevant facts from an in-memory event list (tests / callers
- * that already parsed NDJSON). Skips non-objects; ignores raw non-JSON noise.
- */
 export function extractChildEventFacts(events) {
     return createChildEventFactFold()(events);
 }
@@ -175,7 +136,6 @@ function createChildEventFactFold(saved) {
             const type = typeof e.type === "string" ? e.type : undefined;
             if (!type)
                 continue;
-            // Only parsed-event write provenance counts as wall-clock activity.
             const at = eventTime(e);
             if (type === "tool_execution_start") {
                 const toolName = typeof e.toolName === "string" ? e.toolName : "unknown";
@@ -203,7 +163,6 @@ function createChildEventFactFold(saved) {
                 }
                 lastToolAt = at ?? lastToolAt;
                 bumpMeaningful(meaningful, at);
-                // Successful tool completion supersedes prior retry intent (AC9).
                 if (e.isError !== true)
                     markRecovered(recovery);
                 continue;
@@ -269,16 +228,13 @@ function createChildEventFactFold(saved) {
                         recovery.lastError = { message, at };
                         pushError(recovery.errorHistory, recovery.lastError);
                         recovery.recoveredAfterError = false;
-                        // Model-error evidence is meaningful for timing, not healthy progress.
                         bumpMeaningful(meaningful, at);
                     }
                     else {
                         bumpMeaningful(meaningful, at);
-                        // Later successful assistant evidence clears retry/warning (AC9).
                         markRecovered(recovery);
                     }
                 }
-                // user message_end is not child progress
                 continue;
             }
             if (type === "turn_end") {
@@ -301,14 +257,12 @@ function createChildEventFactFold(saved) {
             }
             if (type === "agent_settled") {
                 sawAgentSettled = true;
-                // Settled ends the active retry phase; retain error history for detail.
                 recovery.retrying = false;
                 if (recovery.willRetry === true)
                     recovery.willRetry = false;
                 bumpMeaningful(meaningful, at);
                 continue;
             }
-            // message_update is noisy; intentionally NOT meaningful for stale detection.
         }
         let modelState = "ok";
         if (recovery.retrying || recovery.willRetry === true)
@@ -348,7 +302,6 @@ export function decodeHealthLogState(saved) {
         throw new Error("Invalid health checkpoint");
     return { cursor: saved.cursor, truncated: saved.truncated, fold: createChildEventFactFold(saved.fold) };
 }
-/** Parse the fact-relevant events out of raw NDJSON lines. */
 function parseFactEvents(lines) {
     const events = [];
     const sizes = [];
@@ -363,15 +316,10 @@ function parseFactEvents(lines) {
             sizes.push(s.length);
         }
         catch {
-            // bad JSON — ignore (noise / partial line)
         }
     }
     return { events, sizes };
 }
-// ---- incremental log reading ----------------------------------------------
-//
-// Retain structural facts, not source events. Only newly completed lines enter
-// the fold; a skipped byte window remains explicitly reported in rawLog.
 function maxHealthReadBytes() {
     const raw = process.env.PI_SUBAGENT_MAX_HEALTH_READ_BYTES;
     if (!raw)
@@ -379,16 +327,8 @@ function maxHealthReadBytes() {
     const n = Number(raw);
     return Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_READ_BYTES;
 }
-/**
- * Runs tracked at once. A backstop, not a policy: callers are expected to reset
- * a dismissed run, and this bounds the leak if one forgets.
- */
 const MAX_TRACKED_RUNS = 64;
 const factLogStates = new Map();
-/**
- * Forget the incremental read position for a run (or all runs). Call after a run
- * is dismissed, and in tests that rewrite a log under a reused id.
- */
 export function resetChildEventLogCursor(id) {
     if (id === undefined)
         factLogStates.clear();
@@ -396,7 +336,6 @@ export function resetChildEventLogCursor(id) {
         factLogStates.delete(id);
 }
 function rememberState(id, state) {
-    // Re-insert so the map orders least-recently-read first.
     factLogStates.delete(id);
     factLogStates.set(id, state);
     while (factLogStates.size > MAX_TRACKED_RUNS) {
@@ -406,15 +345,6 @@ function rememberState(id, state) {
         factLogStates.delete(oldest.value);
     }
 }
-/**
- * Read a run log for event facts + raw mtime/size diagnostics.
- * Raw log write time never promotes activity health by itself.
- *
- * Reads incrementally: only bytes appended since the previous call for this id
- * are parsed, so a hot-path caller never re-reads a whole multi-gigabyte log.
- * Pass `logText` to fold a caller-supplied log instead, which bypasses the
- * cursor entirely.
- */
 export function extractChildEventFactsFromLog(id, opts = {}) {
     const path = opts.logPath ?? logPathFor(id);
     const rawLog = {};
@@ -426,10 +356,6 @@ export function extractChildEventFactsFromLog(id, opts = {}) {
     catch (err) {
         rawLog.error = err instanceof Error ? err.message : String(err);
     }
-    // Do not synthesise wall-clock timestamps from raw mtime / now. Untimestamped
-    // events still contribute structural facts (open tools, compacting, model
-    // phase); activity age only moves on parsed-event write provenance.
-    // `opts.now` is accepted for API symmetry with callers but must not mint times.
     void opts.now;
     if (opts.logText !== undefined) {
         const { events } = parseFactEvents(opts.logText.split("\n"));
@@ -484,15 +410,11 @@ function fmtAge(ms) {
     const h = Math.floor(m / 60);
     return `${h}h${m % 60}m`;
 }
-/**
- * Compute a multi-dimensional health observation. Pure.
- */
 export function observeRunHealth(input) {
     const thresholds = resolveHealthThresholds(input.thresholds);
     const now = input.now;
     const facts = input.facts;
     const rawLog = input.rawLog ?? {};
-    // ---- tool dimension
     const active = facts.activeTools[facts.activeTools.length - 1];
     let toolState = "idle";
     let toolAge;
@@ -503,7 +425,6 @@ export function observeRunHealth(input) {
             ? "long_running"
             : "running";
     }
-    // ---- compaction dimension
     let compactionState = "idle";
     let compactionAge;
     if (facts.compacting) {
@@ -513,15 +434,12 @@ export function observeRunHealth(input) {
             ? "long_compacting"
             : "compacting";
     }
-    // ---- model dimension
     const modelState = facts.model.state;
     let listWarning;
     if (modelState === "retrying")
         listWarning = "model retrying";
     else if (modelState === "error")
         listWarning = "model error";
-    // recovered → listWarning stays undefined (cleared from compact/list)
-    // ---- activity (residual stale)
     const anchor = facts.lastMeaningfulAt ?? input.startedAt;
     const meaningfulAgeMs = typeof anchor === "number" ? Math.max(0, now - anchor) : undefined;
     const explainedByPhase = toolState !== "idle"
@@ -537,8 +455,6 @@ export function observeRunHealth(input) {
         now,
         lastProgressAt: facts.lastMeaningfulAt,
         startedAt: input.startedAt,
-        // Terminal work and explicit model/tool/compaction phases can be quiet,
-        // but neither is an unexplained stalled worker.
         exempt: terminal || explainedByPhase,
         thresholds: { quietMs: thresholds.quietMs, stallMs: thresholds.staleMs },
     });
@@ -546,7 +462,6 @@ export function observeRunHealth(input) {
         ? "stale"
         : stall.state === "quiet"
             ? "quiet"
-            // Legacy metadata without any timestamp remains conservative.
             : stall.state === "unknown" && !terminal && !explainedByPhase
                 ? "stale"
                 : "healthy";
@@ -571,7 +486,6 @@ export function observeRunHealth(input) {
         lastError: facts.model.lastError,
         errorHistory: [...facts.model.errorHistory],
         retry: facts.model.retry,
-        // longModelCall omitted — unsupported without explicit lifecycle events (#64)
     };
     const compactFacts = buildCompactFacts({
         activity,
@@ -610,7 +524,6 @@ function buildCompactFacts(p) {
     }
     if (p.model.listWarning)
         facts.push(p.model.listWarning);
-    // Residual stale only when nothing more specific is already listed.
     if (p.activity === "stale" && facts.length === 0)
         facts.push("stale");
     return facts.slice(0, 2);

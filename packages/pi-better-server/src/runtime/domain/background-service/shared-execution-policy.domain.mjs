@@ -1,16 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-execution-policy.ts. Do not edit directly.
-// Generated from packages/pi-better-harness/extensions/execution-policy.ts. Do not edit directly.
-/**
- * Harness-wide scheduling guidance, vendored so standalone extensions share it.
- *
- * Published as a named system-prompt section, never as appended text. A
- * `before_agent_start` handler that returns `systemPrompt` sets
- * `forceSystemPrompt`, and a forced prompt is opaque to pi: `buildSystemPromptState`
- * returns `{ content }` with no sections while `diffSystemPromptSections` keeps
- * diffing the sections the request therefore never shows. The request carries a
- * rendered snapshot, so any section published after that snapshot never reaches
- * it, so every package that speaks here publishes a section.
- */
 export const EXECUTION_POLICY_SECTION = "harness_execution_policy";
 export const EXECUTION_POLICY_TEXT = [
     "Harness execution policy: concurrency is separate from subagent delegation.",
@@ -26,25 +14,10 @@ export const EXECUTION_POLICY_TEXT = [
 export const FOREGROUND_EXECUTION_POLICY_TEXT = EXECUTION_POLICY_TEXT
     .replace(", and watch_delivery for supported merge delivery", "")
     .replace("Workers retain their assigned validation: continue independent work, then park with wait_for_operations when the operation supports durable waits. ", "Workers retain their assigned validation. ");
-/**
- * True when this pi runtime renders custom prompt sections.
- *
- * pi gained `systemPromptOptions.sections` after 0.84.4, and the packages here
- * declare support back to 0.84.4. A section-only publisher is a silent no-op on
- * an older host: the handler runs, the map is populated, and the prompt the model
- * receives is unchanged. Callers must fall back to appending text instead.
- */
 export function supportsPromptSections(options) {
     const sections = options?.sections;
     return typeof sections === "object" && sections !== null;
 }
-/**
- * Publish the policy into `options.sections`.
- *
- * Assignment, not concatenation: two packages publishing the same section write
- * identical text, so load order cannot duplicate or drop it, and a repeated turn
- * rewrites the same value so pi's section diff reports no change.
- */
 export function publishExecutionPolicy(options, policy = EXECUTION_POLICY_TEXT) {
     const target = options;
     const sections = (target.sections ??= {});

@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/launch-context.ts. Do not edit directly.
-/** Capture the invoking foreground before launch preparation can yield. */
 export function captureLaunchContext(ctx) {
     const manager = ctx?.sessionManager;
     if (!manager)

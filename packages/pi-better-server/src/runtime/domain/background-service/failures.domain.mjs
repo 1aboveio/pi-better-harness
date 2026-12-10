@@ -5,10 +5,6 @@ import { getCallbackBatcher } from "./shared-callback-batcher.domain.mjs";
 import { listMetasForOrigin, originOf, readMeta, taskDir } from "./registry.domain.mjs";
 export const failurePath = (id) => join(taskDir(id), "failures.jsonl");
 export const failureSummary = (id) => formatFailureSummary(readFailureState(failurePath(id)));
-/**
- * The failure summary plus whether anything needs action. A navigator row leads with failure text
- * only when something does; the quiet history line never displaces the command (#332).
- */
 export function failureView(id) {
     const state = readFailureState(failurePath(id));
     return { text: formatFailureSummary(state), actionable: actionableFailures(state).length > 0 };
@@ -31,22 +27,15 @@ export function recoverFailure(meta, operation, eventKey, at = Date.now()) {
             kind: "recovered", incidents: [active.id], at,
         }]);
 }
-/**
- * Validate `operation_id` / `expected_exit_codes` before anything is launched (#325), with the same
- * validator the subagent task runtime's bash uses. Background commands are launched by the parent
- * agent itself, so the declaration is trusted; a malformed one refuses the launch.
- */
 export function readTaskIntent(params) {
     const { intent, error } = readCommandIntent({ operationId: params.operation_id, expectedExitCodes: params.expected_exit_codes }, { operationId: "operation_id", expectedExitCodes: "expected_exit_codes" });
     if (error)
         throw new Error(`Invalid command intent: ${error}. The task was not started.`);
     return { ...(intent.operationId ? { operationId: intent.operationId } : {}), ...(intent.expectedExitCodes ? { expectedExitCodes: intent.expectedExitCodes } : {}) };
 }
-/** A structured exit code the caller declared intentional before launch. Signals and timeouts never are. */
 export function isDeclaredExpectedExit(meta, exitCode) {
     return typeof exitCode === "number" && exitCode !== 0 && (meta.expectedExitCodes ?? []).includes(exitCode);
 }
-/** Record a non-zero command exit, classified as expected only when its code was declared before launch. */
 export function recordExitFailure(meta, operation, summary, exitCode, eventKey, options = {}) {
     const declared = isDeclaredExpectedExit(meta, exitCode);
     recordFailure(meta, operation, declared ? `${summary} (declared expected)` : summary, eventKey, { category: "exit", expected: declared || options.expected === true, at: options.at });
@@ -54,23 +43,12 @@ export function recordExitFailure(meta, operation, summary, exitCode, eventKey, 
 function declaredOperation(meta) {
     return meta.operationId ? failureIdentity("bg-operation", meta.kind, meta.operationId, meta.cwd, meta.ssh?.target ?? null) : undefined;
 }
-/**
- * Recovery crosses tasks only within one owner (#325): the same non-empty session id, or, for
- * sessionless tasks, the same spawning process (#312's sessionless ownership rule). The origin
- * index alone treats two sessionless sessions in one cwd as one origin.
- */
 function sameRecoveryOwner(a, b) {
     const sa = a.callbackOrigin?.sessionId, sb = b.callbackOrigin?.sessionId;
     if (sa || sb)
         return Boolean(sa) && sa === sb;
     return a.spawnPid === b.spawnPid && a.spawnPidStartTime === b.spawnPidStartTime;
 }
-/**
- * A task that succeeded with a declared `operationId` recovers the unresolved failures of earlier
- * tasks of the same owner (session, or spawning process when sessionless) that declared the same operation (same kind, cwd, and SSH target) and
- * failed before this task started: a modified retry as a new task. Observation gaps and expected
- * failures are left alone; nothing is matched on command text.
- */
 export function recoverDeclaredOperation(meta, at = Date.now()) {
     const operation = declaredOperation(meta);
     if (!operation)
@@ -97,7 +75,6 @@ export function recoverDeclaredOperation(meta, at = Date.now()) {
 export function createFailureAttention(deliverUrgent) {
     const attentionTimers = new Map();
     let attentionSuspended = false;
-    /** Session shutdown: stop this instance's attention timers; the next session_start reschedules (#324). */
     function suspendFailureAttention() {
         attentionSuspended = true;
         for (const timer of attentionTimers.values())
@@ -113,11 +90,6 @@ export function createFailureAttention(deliverUrgent) {
             clearTimeout(timer);
         attentionTimers.delete(id);
     }
-    /**
-     * Model-facing fields of a running task's failure attention. The notification
-     * identity is per incident set; the inspect target is the real task id.
-     * Only the pending incidents are rows; earlier deliveries are counted, never repeated (#315).
-     */
     function failureAttentionFields(meta, state, pending) {
         const rows = pendingAttentionRows(state, pending.incidents);
         const note = pendingAttentionNote(state, pending.incidents);
@@ -135,7 +107,6 @@ export function createFailureAttention(deliverUrgent) {
             incidentCount: rows.length || undefined,
         };
     }
-    /** Running incidents get one grace wake. Terminal incidents ride the completion callback. */
     function scheduleFailureAttention(pi, id, getActiveSession) {
         stopFailureAttention(id);
         if (attentionSuspended)
@@ -201,7 +172,6 @@ export function createFailureAttention(deliverUrgent) {
     }
     return { suspendFailureAttention, resumeFailureAttention, stopFailureAttention, scheduleFailureAttention, failureAttentionFields };
 }
-/** Shared by the compatibility exports here and the legacy background runtime. */
 export const defaultAttention = createFailureAttention();
 export const { suspendFailureAttention, resumeFailureAttention, stopFailureAttention, scheduleFailureAttention, failureAttentionFields } = defaultAttention;
 export function terminalFailureAttention(id) {

@@ -1,15 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/codex-import.ts. Do not edit directly.
-/**
- * Codex TOML adapter. Parses an explicit file into a native agent proposal.
- *
- * This module does not discover `.codex/agents`, does not write the catalog,
- * and does not resolve model availability. The command module confirms role,
- * replacement mode, and re-import before `saveDefinition`.
- *
- * Codex gives an agent file's model and effort precedence over the
- * conversation. Pi does not copy that rule: explicit invocation parameters
- * and authoritative workflow instructions override definition defaults.
- */
 import { createHash } from "node:crypto";
 import { parse as parseToml, TomlError } from "smol-toml";
 import { CATALOG_SCHEMA_VERSION, DiagnosticCodes, EFFORT_LEVELS, HOST_EXECUTION_CONTROL_KEYS, parseDefinition, serializeDefinition, } from "./catalog-schema.domain.mjs";
@@ -21,11 +10,6 @@ export const PI_VS_CODEX_PRECEDENCE = {
 const MODEL_PATTERN = /^[a-z0-9][a-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const SECRET_KEY = /api[_-]?key|apikey|secret|password|passwd|token|credential|authorization|connectionstring|databaseurl/i;
 const EXACT_SECRET_KEY = /^(?:auth|dsn|access[_-]?token|refresh[_-]?token|credentials)$/i;
-/**
- * Scalar Codex controls this catalog cannot enforce. Objects and arrays are
- * already restrictions. Missing one of these and calling it cosmetic would
- * leave the agent launchable: an unenforced grant of the restricted capability.
- */
 const EXECUTION_KEY_PATTERN = /(?:^|[._-])(?:sandbox(?:[_-]mode|[_-]workspace[_-]write)?|permissions?|mcp(?:[_-]servers?)?|skills?|hooks?|approvals?|web[_-]search(?:[_-]modes)?|allowed[_-]web[_-]search[_-]modes|web[_-]fetch|filesystem|network(?:[_-]access)?|tools?|tool[_-]presets?|shell(?:[_-]environment[_-]policy)?|environment|browsing|internet(?:[_-]access)?)(?:$|[._-])/i;
 const EXTRA_EXECUTION_KEYS = new Set([
     "skills",
@@ -96,10 +80,6 @@ export function suggestBaseRoles(corpus, roles) {
         ambiguous: leaders.length > 1 ? leaders.map((item) => item.id) : [],
     };
 }
-/**
- * Documents the intentional precedence difference. This is not the launch
- * resolver and does not read prose, prompts, or provider registries.
- */
 export function explainCodexImportPrecedence(input) {
     const model = pickPrecedence(input.invocationModel, input.workflowModel, input.agentOverrideModel, input.roleModel);
     const effort = pickPrecedence(input.invocationEffort, input.workflowEffort, input.agentOverrideEffort, input.roleEffort);

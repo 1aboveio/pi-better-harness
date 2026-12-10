@@ -1,76 +1,31 @@
 // Generated fixed launch domain from packages/pi-better-subagents/session-store.ts. Do not edit directly.
-/**
- * Durable native-session storage for subagents.
- *
- * A subagent conversation is an ordinary Pi session file. Its history and the
- * launch recipe needed to continue it therefore belong with the user's Pi agent
- * state, not in the volatile runtime registry under `os.tmpdir()`: changing
- * TMPDIR, a restart, or the age/size sweeps must not strand a completed
- * attempt's saved conversation. This module owns the two durable locations and
- * nothing else:
- *
- * - `<agent dir>/subagents/sessions` — the `--session-dir` of NEW child
- *   launches. Pi's own SessionManager writes there, so no copy or mirror exists.
- * - `<agent dir>/subagents/attempts/<run id>.json` — a compact continuation
- *   record (metadata + frozen launch recipe) published atomically when an
- *   attempt completes. Raw logs, results, timing and callback markers stay in
- *   the volatile registry and are reclaimed by the existing sweeps.
- *
- * The durable store deliberately has no expiry, size cap, or recovery design:
- * cleanup never removes a durable conversation's saved history or attempt
- * record, and a missing saved conversation refuses continuation instead of being
- * recreated. Deleting them is an explicit operator action. Recipes written by
- * older versions that point at the old temporary session directory are legacy:
- * they are read as recorded and never migrated or guessed at.
- */
 import { createHash, randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-/**
- * Test-isolation override for the whole durable root. Production resolves the
- * Pi agent directory; the package's tests point this at a private directory so
- * they never touch the machine's real `~/.pi/agent/subagents`.
- */
 const DURABLE_ROOT_ENV = "PI_SUBAGENT_DURABLE_DIR";
-/** Binds a foreground launch, including its asynchronous finalizer, to its private registry. */
 export const directStorage = new AsyncLocalStorage();
 export const sharedSubagentStorage = new AsyncLocalStorage();
-/** Checkouts stay outside the agent directory, which remains sandbox-denied. */
 export function sharedTaskWorkspaceRoot(root) {
     const namespace = createHash("sha256").update(root).digest("hex");
     return join(realpathSync(tmpdir()), `pi-embedded-subagent-workspaces-${namespace}`);
 }
 const ARCHIVE_VERSION = 1;
-/**
- * Durable "the conversation's newest attempt did not complete" marker. It is
- * published before that attempt's volatile metadata is reclaimed, so an older
- * completed archive can no longer speak for the conversation.
- */
 const ARCHIVE_STATUS_VERSION = 1;
-/** Terminal statuses that leave a conversation unavailable for continuation. */
 const NON_RESUMABLE_STATUSES = new Set(["failed", "killed", "lost"]);
-/** Fields copied into the compact record: what discovery, display, and continuation read. */
 const ARCHIVE_META_KEYS = [
     "id", "name", "status", "pid", "startedAt", "endedAt", "exitCode", "failureReason",
     "lifecycleClassification", "cwd", "promptPreview", "logPath", "sessionId",
     "rootRunId", "resumedFrom", "recipe", "sandbox", "taskRuntime", "callback",
     "batchId", "batchName", "model", "effort", "spawnPid", "spawnPidStartTime",
     "dismissedAt", "purpose", "supervision",
-    // A parked attempt's disposition and operation binding outlive the volatile
-    // run directory: the resume path and cleanup protection read this record.
     "park", "operations", "assignment", "pidStartTime",
 ];
 function isSafeRunId(id) {
     return typeof id === "string" && /^[A-Za-z0-9_-]+$/.test(id);
 }
-/**
- * Root of durable subagent state: `<agent dir>/subagents`, honoring
- * `PI_CODING_AGENT_DIR`. Resolved per call so a foreground that changes its
- * agent directory (and every test) sees the same value the launcher used.
- */
 export function durableSubagentRoot(env = process.env, home = homedir()) {
     const direct = directStorage.getStore();
     if (direct)
@@ -94,22 +49,15 @@ export function retainedLogPath(id) {
     const dir = resultDir(id);
     return dir && join(dir, "output.log");
 }
-/** Durable `--session-dir` for new child launches. */
 export function durableSessionsDir() {
     return join(durableSubagentRoot(), "sessions");
 }
-/** Durable compact continuation records for completed attempts. */
 export function durableAttemptsDir() {
     return join(durableSubagentRoot(), "attempts");
 }
-/**
- * Durable per-conversation markers for the newest attempt that ended WITHOUT a
- * completion (see `recordArchiveStatusTombstone`).
- */
 export function durableSessionStateDir() {
     return join(durableSubagentRoot(), "session-state");
 }
-/** True when `path` is the durable session root or lies beneath it. */
 export function isDurableSessionsPath(path) {
     const root = durableSessionsDir();
     return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
@@ -119,7 +67,6 @@ function attemptPath(id) {
         throw new Error("Invalid run ID.");
     return join(durableAttemptsDir(), `${id}.json`);
 }
-/** Copy the compact fields of one attempt; the raw log and volatile markers stay behind. */
 function compactAttempt(meta) {
     const compact = {};
     for (const key of ARCHIVE_META_KEYS) {
@@ -129,15 +76,6 @@ function compactAttempt(meta) {
     }
     return compact;
 }
-/**
- * Whether this record is the compact durable record of a completed attempt of a
- * durable-layout conversation. Only a completed attempt is archived: a legacy
- * attempt whose recipe points at the old temporary session directory, or a
- * fixture without a recipe, keeps the pre-existing reclaimable behavior, and a
- * failed/killed attempt is not resumable, so archiving it would only pin its
- * clone. The recipe and the attempt must agree about the conversation identity,
- * so a record can never become a second, contradicting source of truth.
- */
 function durableCompletion(meta) {
     if (meta.status !== "completed")
         return false;
@@ -148,23 +86,9 @@ function durableCompletion(meta) {
         return false;
     return isDurableSessionsPath(recipe.sessionDir);
 }
-/**
- * Whether a completed durable-layout attempt still has no published compact
- * record. Its volatile run directory then holds the ONLY copy of the recipe, so
- * the age and size bounds must retain the whole run rather than reclaim it.
- */
 export function archivePublicationPending(meta) {
     return durableCompletion(meta) && isSafeRunId(meta.id) && !publishedAttemptIds().has(meta.id);
 }
-/**
- * Publish the compact record for a completed attempt, atomically.
- *
- * Returns true when this call published or verified an identical record and
- * false when the attempt is not archivable at all. Missing, corrupt or changed
- * records are atomically replaced; redundant retries preserve source identity.
- * IO failures throw:
- * the caller decides whether the volatile record is retained.
- */
 export function archiveCompletedAttempt(meta) {
     if (!durableCompletion(meta))
         return false;
@@ -188,7 +112,7 @@ export function archiveCompletedAttempt(meta) {
         try {
             identical = isDeepStrictEqual(JSON.parse(previous), JSON.parse(payload));
         }
-        catch { /* A corrupt record must be repaired by the real writer. */ }
+        catch { }
     }
     if (!identical) {
         const temp = join(directory, `.${randomBytes(8).toString("hex")}.tmp`);
@@ -200,20 +124,13 @@ export function archiveCompletedAttempt(meta) {
             try {
                 unlinkSync(temp);
             }
-            catch { /* best effort */ }
+            catch { }
             throw error;
         }
     }
-    // The published record now speaks for this conversation, so a marker left by
-    // an older non-completing attempt no longer applies.
     clearSupersededArchiveStatus(meta);
     return true;
 }
-/**
- * Validate one archived record against the run id it was asked for. Anything
- * that does not match is treated as absent: guessing a conversation identity
- * from a damaged or foreign record would continue the wrong history.
- */
 export function parseArchivedAttempt(raw, id, sessionRoot = durableSessionsDir()) {
     let parsed;
     try {
@@ -232,8 +149,6 @@ export function parseArchivedAttempt(raw, id, sessionRoot = durableSessionsDir()
         return undefined;
     if (meta.id !== id)
         return undefined;
-    // Only a completed attempt is ever archived; a record that claims otherwise
-    // cannot speak for the conversation.
     if (meta.status !== "completed")
         return undefined;
     if (typeof meta.startedAt !== "number" || !Number.isFinite(meta.startedAt))
@@ -253,7 +168,6 @@ export function parseArchivedAttempt(raw, id, sessionRoot = durableSessionsDir()
         return undefined;
     return meta;
 }
-/** One published archived completed attempt, ignoring staleness. */
 function readPublishedAttempt(id, requireReadable = false) {
     if (!isSafeRunId(id))
         return undefined;
@@ -262,19 +176,12 @@ function readPublishedAttempt(id, requireReadable = false) {
         raw = readFileSync(attemptPath(id), "utf-8");
     }
     catch (error) {
-        // A direct lookup can refuse continuation as absent. A list also
-        // authorizes tombstone/cleanup decisions, so partial history is unsafe.
         if (requireReadable)
             throw error;
         return undefined;
     }
     return parseArchivedAttempt(raw, id);
 }
-/**
- * One archived completed attempt that may still speak for its conversation, or
- * undefined. A conversation whose newest attempt ended without completing is not
- * resumable, and this record must not offer an older completion as one.
- */
 export function readArchivedAttempt(id) {
     const meta = readPublishedAttempt(id);
     return meta && !archiveSuperseded(meta) ? meta : undefined;
@@ -292,12 +199,6 @@ function attemptsSignature() {
         return `${durableAttemptsDir()}:missing`;
     }
 }
-/**
- * Every published compact record, staleness not applied. The directory
- * signature (which changes when a record is atomically replaced) keeps repeated
- * `listMetas` calls cheap. After a publication, reuse unchanged file identities
- * rather than parsing the entire history again. Markers have their own boundary.
- */
 function archivedAttempts() {
     const signature = attemptsSignature();
     if (archiveListCache?.signature === signature)
@@ -308,8 +209,6 @@ function archivedAttempts() {
     }
     catch (error) {
         const code = error.code;
-        // A missing directory (or a file at that path) contains no archives.
-        // Permission and I/O refusals cannot establish that same absence.
         if (code !== "ENOENT" && code !== "ENOTDIR")
             throw error;
         names = [];
@@ -326,8 +225,6 @@ function archivedAttempts() {
             signature: fileSignature,
             meta: readPublishedAttempt(name.slice(0, -".json".length), true),
         };
-        // Retain successful observations even if a later file refuses a read.
-        // The list signature is committed only after the entire scan succeeds.
         archiveFiles.set(path, entry);
         files.set(path, entry);
         if (entry.meta)
@@ -342,7 +239,6 @@ function publishedAttemptIds() {
     return archiveListCache.ids;
 }
 let visibleArchiveCache;
-/** Every archived completed attempt that may still speak for its conversation. */
 export function listArchivedAttempts() {
     const metas = archivedAttempts();
     const directory = durableSessionStateDir();
@@ -350,8 +246,6 @@ export function listArchivedAttempts() {
     if (visibleArchiveCache?.metas === metas && visibleArchiveCache.signature === signature) {
         return visibleArchiveCache.visible;
     }
-    // Atomic marker add/replace/delete changes the directory identity. Enumerate
-    // published markers once; missing markers never need one stat per archive.
     let names;
     try {
         names = readdirSync(directory);
@@ -366,7 +260,6 @@ export function listArchivedAttempts() {
     visibleArchiveCache = { metas, signature, visible };
     return visible;
 }
-/** Whether this conversation has any published compact record at all. */
 export function hasArchivedAttemptForSession(sessionId) {
     return archivedAttempts().some((meta) => meta.sessionId === sessionId);
 }
@@ -386,7 +279,6 @@ function stateSignature(path) {
         return "missing";
     }
 }
-/** Anything that does not match the requested conversation is treated as absent. */
 export function parseArchivedSessionState(raw, sessionId) {
     let parsed;
     try {
@@ -410,7 +302,6 @@ export function parseArchivedSessionState(raw, sessionId) {
         return undefined;
     return record;
 }
-/** One marker file, re-read only when its inode, size, or timestamps change. */
 const stateCache = new Map();
 function readArchivedSessionState(sessionId) {
     if (!isSafeRunId(sessionId))
@@ -432,29 +323,12 @@ function readArchivedSessionState(sessionId) {
     stateCache.set(path, { signature, state });
     return state;
 }
-/**
- * Whether a marker for a strictly later attempt of this conversation hides this
- * archive. A record at least as new as the marker is unaffected, so the newest
- * completed attempt is always resumable.
- */
 function archiveSuperseded(meta) {
     const state = readArchivedSessionState(meta.sessionId);
     if (!state)
         return false;
     return state.attemptId !== meta.id && state.startedAt >= meta.startedAt;
 }
-/**
- * Publish the "newest attempt did not complete" marker for one conversation,
- * before that attempt's volatile metadata is reclaimed.
- *
- * Without it, reclaiming a failed/killed attempt's record would let an older
- * completed archive look like the conversation's last word and be offered for
- * continuation again. The marker never makes an attempt resumable.
- *
- * Returns false when the record needs no marker (not a non-completing attempt,
- * or the conversation has no published completion to invalidate). IO failures
- * throw so the caller retains the volatile record instead of losing the fact.
- */
 export function recordArchiveStatusTombstone(meta) {
     if (!NON_RESUMABLE_STATUSES.has(meta.status))
         return false;
@@ -465,7 +339,6 @@ export function recordArchiveStatusTombstone(meta) {
     if (!hasArchivedAttemptForSession(meta.sessionId))
         return false;
     const existing = readArchivedSessionState(meta.sessionId);
-    // A newer attempt is already marked; its marker is the stronger evidence.
     if (existing && existing.startedAt >= meta.startedAt)
         return true;
     const directory = durableSessionStateDir();
@@ -488,16 +361,11 @@ export function recordArchiveStatusTombstone(meta) {
         try {
             unlinkSync(temp);
         }
-        catch { /* best effort */ }
+        catch { }
         throw error;
     }
     return true;
 }
-/**
- * Drop a marker the published record supersedes: a completion at least as new as
- * the marker is the conversation's newest attempt, so the marker's claim is no
- * longer true. Best effort — a marker left behind only hides older records.
- */
 function clearSupersededArchiveStatus(meta) {
     const state = readArchivedSessionState(meta.sessionId);
     if (!state)
@@ -507,5 +375,5 @@ function clearSupersededArchiveStatus(meta) {
     try {
         unlinkSync(statePath(meta.sessionId));
     }
-    catch { /* already gone */ }
+    catch { }
 }

@@ -1,19 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-subagents/registry.ts. Do not edit directly.
 import { reclaimWorkspace } from "./isolated-workspace.domain.mjs";
 import { retainResult } from "./retained-result.domain.mjs";
-/**
- * Run registry — durable metadata for each spawned subagent.
- *
- * The authoritative record for every run is a `meta.json` sidecar on disk, so
- * `list` / `output` / `result` keep working across foreground turns, `/reload`,
- * and even a full pi restart. In-memory state holds only the live exit handlers
- * for runs this process spawned.
- *
- * Catalog launches may attach an optional immutable `catalog` snapshot to that
- * same record. Display-label reservations live under `{baseDir()}/labels`
- * (see catalog-identity.ts). They are not a second registry, and removing a
- * run directory does not delete them.
- */
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.domain.mjs";
 import { assignmentRetainsEvidence } from "./assignment-outcomes.domain.mjs";
 import { processStartToken } from "./process-identity.mjs";
@@ -29,19 +16,9 @@ import { basename, dirname, join } from "node:path";
 import { processExists } from "./spawn.domain.mjs";
 import { archiveCompletedAttempt, durableSessionsDir, listArchivedAttempts, readArchivedAttempt, recordArchiveStatusTombstone, retainedLogPath, } from "./session-store.domain.mjs";
 import { failureIdentity, observeFailures, readFailureState } from "./shared-failure-observations.domain.mjs";
-/**
- * True when coherent child-exit evidence may finalize a run in this status.
- * `running` is the normal path; `orphaned`/`lost` are PROVISIONAL
- * reconciliation verdicts (a health tick can observe the just-exited pid
- * before the close handler runs) that the real exit — the stronger evidence —
- * supersedes. True terminal records are never overwritten: finalization is
- * idempotent (`completed`/`failed`) and a deliberate `subagent_stop` kill
- * (`killed`) is not undone by the resulting exit.
- */
 export function canExitFinalize(status) {
     return status === "running" || status === "orphaned" || status === "lost";
 }
-/** Root of the VOLATILE runtime registry, deliberately OUTSIDE any repo. */
 export function baseDir() {
     const direct = directStorage.getStore();
     if (direct)
@@ -51,13 +28,6 @@ export function baseDir() {
         return join(shared, "subagents");
     return join(realpathSync(tmpdir()), "pi-better-subagents");
 }
-/**
- * `--session-dir` for NEW child launches: the durable Pi agent directory
- * (`<agent dir>/subagents/sessions`), not the volatile registry. Saved
- * conversations are ordinary Pi session files, so changing TMPDIR or a restart
- * must not move them. Recipes recorded before this layout keep pointing at the
- * old temporary directory and are read exactly as recorded.
- */
 export function sessionsDir() {
     return durableSessionsDir();
 }
@@ -90,7 +60,6 @@ function metaPathFor(id) {
 export function parkRecordPath(id) {
     return join(runDir(id), "park.json");
 }
-/** Verify the shape before trusting a record read from disk. */
 function parseParkRecord(value) {
     if (!value || typeof value !== "object" || Array.isArray(value))
         return undefined;
@@ -110,11 +79,6 @@ function parseParkRecord(value) {
         return undefined;
     return record;
 }
-/**
- * Write the park disposition atomically and mirror it into the run's metadata.
- * The mirror keeps listings, the Goal provider and cleanup from needing a second
- * read; the file remains the authoritative copy for this attempt.
- */
 export function writeParkRecord(id, record, options = {}) {
     if (!/^[A-Za-z0-9_-]+$/.test(id))
         throw new Error("Invalid run ID.");
@@ -146,7 +110,6 @@ export function writeParkRecord(id, record, options = {}) {
         writeMeta(meta);
     }
 }
-/** Read the attempt's park disposition; absent for an ordinary run. */
 export function readParkRecord(id, listedMeta) {
     try {
         return parseParkRecord(JSON.parse(readFileSync(parkRecordPath(id), "utf-8")));
@@ -154,12 +117,9 @@ export function readParkRecord(id, listedMeta) {
     catch (error) {
         if (error.code !== "ENOENT")
             return undefined;
-        // The volatile run directory may already be reclaimed; the durable
-        // completed-attempt record carries the park snapshot taken at finalization.
         return (listedMeta ?? readMeta(id))?.park;
     }
 }
-/** Merge one phase/reason change into the park disposition. */
 export function updateParkRecord(id, patch) {
     const current = readParkRecord(id);
     if (!current)
@@ -168,18 +128,12 @@ export function updateParkRecord(id, patch) {
     writeParkRecord(id, next);
     return next;
 }
-/** A park still owns a pending continuation: `parking`, `waiting`, `ready`, `resuming` or `held`. */
 export function isPendingPark(record) {
     return record.phase !== "consumed" && record.phase !== "cancelled";
 }
-/**
- * Runs whose park disposition can still resume. Used by cleanup protection and
- * by resume reconciliation; a consumed or cancelled park is not included.
- */
 export function listPendingParkedRuns(metas = listMetas(), purpose) {
     return listParkRecordCandidates(metas, isPendingPark, purpose);
 }
-/** Read live sidecars before consulting the listed disposition of a reclaimed run. */
 export function listParkRecordCandidates(metas = listMetas(), include, purpose) {
     const runs = join(baseDir(), "runs");
     let volatileIds;
@@ -203,7 +157,6 @@ export function listParkRecordCandidates(metas = listMetas(), include, purpose) 
     }
     return parked;
 }
-/** Read recovery sidecars in batches so a large registry does not block socket replies. */
 export async function* scanParkRecords(metas = listMetas(), include) {
     const runs = join(baseDir(), "runs");
     const volatileIds = await readdir(runs).then(ids => new Set(ids), (error) => error.code === "ENOENT" ? new Set() : undefined);
@@ -230,22 +183,7 @@ export async function* scanParkRecords(metas = listMetas(), include) {
             await yieldToIO();
     }
 }
-/**
- * How long a launch attempt that never produced a child is kept before a sweep
- * reclaims it. Launch preparation takes seconds; the grace only exists so a
- * paused or unusually slow launch in another process is never reclaimed under
- * it. A record this old has no metadata and no log, so it can never become a run.
- */
 export const ABANDONED_LAUNCH_GRACE_MS = 60 * 60 * 1000;
-/**
- * Parent-authored provenance for a run launched on the trusted task runtime (#325).
- *
- * `meta.taskRuntime` alone lives in the run directory. The parent only honours a child's
- * structured intent and `failure_disposition` calls when this separate record, written by the
- * parent before the child starts, also exists. It sits outside every run directory, under the
- * registry root that the task runtime's policy denies to the child (`runtimeRoots`), so a future
- * child-writable run directory cannot forge trust by rewriting its own metadata.
- */
 export function taskRuntimeProvenancePath(id) {
     if (!/^[A-Za-z0-9_-]+$/.test(id))
         throw new Error("Invalid run ID.");
@@ -256,10 +194,6 @@ export function recordTaskRuntimeProvenance(id) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     writeFileSync(path, JSON.stringify({ version: 1, id }), { mode: 0o600 });
 }
-/**
- * Remove a run directory together with its provenance record (#325). Every run-removal path
- * uses this, so no provenance outlives its run. Throws when the run directory cannot be removed.
- */
 export function removeRunDirectory(id) {
     const meta = readMeta(id);
     if (meta && assignmentRetainsEvidence(meta))
@@ -267,21 +201,15 @@ export function removeRunDirectory(id) {
     rmSync(runDir(id), { recursive: true, force: true });
     removeTaskRuntimeProvenance(id);
 }
-/**
- * Undo everything a launch prepared before its child failed to spawn (#325, #332). Nothing references
- * the run yet (no metadata), so its run directory and provenance go, plus the per-run session
- * directory and disposable clone workspace of a sandboxed launch and the task scratch. Only the
- * run's own paths are removed: a shared sessions directory or a caller-chosen sandbox_dir is kept.
- */
 export function discardFailedLaunch(id, prepared = {}) {
     try {
         removeRunDirectory(id);
     }
-    catch { /* best effort */ }
+    catch { }
     const remove = (path) => { try {
         rmSync(path, { recursive: true, force: true });
     }
-    catch { /* best effort */ } };
+    catch { } };
     if (prepared.sessionDir && prepared.sessionDir === join(sessionsDir(), id))
         remove(prepared.sessionDir);
     if (prepared.workspaceDir && /^sa_[a-z0-9]+_[a-z0-9]+$/i.test(id) && prepared.workspaceDir === taskWorkspaceDir(id))
@@ -289,18 +217,12 @@ export function discardFailedLaunch(id, prepared = {}) {
     if (prepared.scratch)
         remove(prepared.scratch);
 }
-/** Best-effort removal of a run's provenance record (e.g. after a failed launch). */
 export function removeTaskRuntimeProvenance(id) {
     try {
         rmSync(taskRuntimeProvenancePath(id), { force: true });
     }
-    catch { /* invalid id or already gone */ }
+    catch { }
 }
-/**
- * Provenance records whose run directory no longer exists (e.g. removed by an older version). Only a
- * definite ENOENT counts as gone: any other stat error (permissions, I/O) keeps the record, since
- * deleting a live run's provenance would silently drop it to the exact-retry rule (#332).
- */
 export function orphanedTaskRuntimeProvenance() {
     let names;
     try {
@@ -318,11 +240,6 @@ export function orphanedTaskRuntimeProvenance() {
         return error.code === "ENOENT";
     } });
 }
-/**
- * Whether the parent may honour structured intent for this run. `unknown` means the answer could
- * not be read right now (unreadable metadata or provenance); callers retry instead of caching it.
- * A missing or mismatched provenance record is a definite `unconfined` (the exact-retry rule).
- */
 export function taskRuntimeTrust(id) {
     let raw;
     try {
@@ -376,7 +293,6 @@ function parseLaunch(raw, id) {
     }
     return launchFromSource(parsed);
 }
-/** A committed meta.json is one historical launch. A truncated file is not. */
 function readCommittedMetaLaunch(id) {
     let raw;
     try {
@@ -409,16 +325,6 @@ function applyLaunchRecord(meta, record) {
     else
         delete meta.catalog;
 }
-/**
- * Publish `contents` at `target` so the first complete file wins.
- *
- * `link` of an fsynced temp is atomic: callers either see the winner's
- * bytes or no file. A later link gets EEXIST and leaves the winner in place.
- * This is not another lock. Token recovery can still rename `.meta.lock`
- * after a stale observation (the rename syscall moves whatever inode is at
- * that path), so the lock pathname is not a safe place to remember the
- * first snapshot.
- */
 function publishImmutable(target, contents) {
     try {
         statSync(target);
@@ -485,17 +391,6 @@ function readOptionalUtf8(target) {
         throw error;
     }
 }
-/**
- * Freeze one coherent launch snapshot before `meta.json` is replaced.
- *
- * The exclusive link is the publication. A pause or crash before it leaves
- * no snapshot; a pause or crash after it leaves the whole snapshot. Orphan
- * split anchors are not read: pairing those files is the bug this replaces.
- * A legacy `meta.json` is copied in as one record first, so its name and
- * catalog (including absence or null) beat this writer without being
- * reconciled field by field. The caller's object is then rewritten from
- * whichever record won the link.
- */
 function applyFrozenLaunch(meta) {
     const path = launchRecordPath(meta.id);
     let raw = readOptionalUtf8(path);
@@ -574,7 +469,6 @@ function parseOwner(raw) {
         return undefined;
     }
 }
-/** A live pid is never stale, including when that process is stopped or paused. */
 function ownerIsLive(owner) {
     if (owner.pid === process.pid)
         return true;
@@ -636,7 +530,6 @@ function restoreDisplacedLock(grave, lockPath) {
             throw error;
     }
 }
-/** Drop the lock file only when `predicate` still matches the inode we moved aside. */
 function removeLockIf(lockPath, predicate) {
     let observed;
     try {
@@ -737,12 +630,6 @@ function isSqliteBusy(error) {
     const message = error instanceof Error ? error.message : String(error);
     return /database is locked|SQLITE_BUSY/i.test(message);
 }
-/**
- * Cross-process critical section. Node's built-in SQLite reserved lock is
- * held for the whole section, including while this process is stopped, and
- * the kernel drops it if the process dies. Waiters give up at 5s instead of
- * blocking forever or stealing a live holder.
- */
 function acquireProcessLock(directory) {
     const Ctor = databaseSync();
     if (!Ctor)
@@ -817,14 +704,6 @@ function takeToken(lockPath, payload, deadline, id) {
         return;
     }
 }
-/**
- * Serialize one run's read-modify-write. The owner token, not the lock's age,
- * decides who may recover or release it. A live pid — even one paused well
- * past two seconds — is not stolen. Release renames the lock aside and deletes
- * it only when the moved bytes are still ours, so a newer owner's lock stays.
- * The lock is per run. Metadata transitions that depend on the current record
- * use a patch so that the read and preconditions are repeated after lock loss.
- */
 function withRunMetaLock(id, body) {
     const directory = runDir(id);
     let releaseProcessLock;
@@ -927,13 +806,10 @@ function writeMetaFile(meta) {
 }
 let seq = 0;
 const metaCache = new Map();
-/** Test-only pause/check after the run lock is held and before `meta.json` is replaced. */
 let metaWriteBarrier;
 export function setMetaWriteBarrierForTests(barrier) {
     metaWriteBarrier = barrier;
 }
-// Owned snapshots are process-resident. A cheap directory signature catches
-// cross-process index changes before any cached IDs are reused.
 const indexIdsCache = new Map();
 const initializedIndexes = new Set();
 const metaChangedListeners = new Set();
@@ -947,23 +823,11 @@ export function resetRegistryIoMetrics() {
     registryIo.metadataFileReads = 0;
     registryIo.indexRevisionChecks = 0;
 }
-/** Monotonic, readable, collision-free run id: `sa_<base36-time>_<seq>`. */
 export function nextRunId() {
     seq += 1;
     return `sa_${Date.now().toString(36)}_${seq}`;
 }
-/** Failure-journal operation for durable archive publication. */
 const ARCHIVE_OPERATION = "durable-archive";
-/**
- * Journal the outcome of publishing one attempt's compact durable record in the
- * run's existing failures journal (`failures.jsonl`, read by the output and
- * result payloads). `undefined` reports a verified recovery.
- *
- * While publication keeps failing, the volatile run directory still holds the
- * only copy of the recipe, so both sweeps retain it; this incident is what makes
- * that state visible instead of silent. Best-effort: journaling never throws
- * into finalization or a sweep, and an untouched run keeps no journal.
- */
 export function observeArchivePublication(id, error) {
     try {
         if (!/^[A-Za-z0-9_-]+$/.test(id))
@@ -985,8 +849,6 @@ export function observeArchivePublication(id, error) {
                 }]);
             return;
         }
-        // One open incident per run: repeated sweeps retry the same publication and
-        // must not fill the journal with the same failure.
         if (open && open.status === "unresolved")
             return;
         const detail = error instanceof Error ? error.message : String(error);
@@ -1000,7 +862,7 @@ export function observeArchivePublication(id, error) {
                 evidence: `compact record for ${id}`,
             }]);
     }
-    catch { /* the journal is best-effort; retaining the run is the safety net */ }
+    catch { }
 }
 export function writeMeta(meta, options = {}) {
     if (options.patch && !readMeta(meta.id))
@@ -1025,11 +887,6 @@ export function writeMeta(meta, options = {}) {
         writeMetaFile(meta);
         metaCache.set(meta.id, meta);
         indexMeta(meta);
-        // Publish the compact durable continuation record in the same critical
-        // section, so a completed attempt is never visible only in volatile
-        // storage. Best-effort: a durable write failure must not break a launch
-        // or finalization (the volatile record still exists). It is journaled
-        // instead, and both sweeps retain the run until publication succeeds.
         if (meta.status === "completed") {
             try {
                 if (archiveCompletedAttempt(meta))
@@ -1048,7 +905,7 @@ export function writeMeta(meta, options = {}) {
         try {
             listener(meta);
         }
-        catch { /* best effort */ }
+        catch { }
     }
     return written ? meta : undefined;
 }
@@ -1056,14 +913,13 @@ export function onMetaChanged(listener) {
     metaChangedListeners.add(listener);
     return () => metaChangedListeners.delete(listener);
 }
-/** Drop volatile state in the process observing a committed cleanup. */
 export function notifyRunRemoved(id, meta = metaCache.get(id)) {
     metaCache.delete(id);
     for (const listener of metaChangedListeners) {
         try {
             listener(meta);
         }
-        catch { /* best effort */ }
+        catch { }
     }
 }
 function restoreTaskDeadline(meta) {
@@ -1082,9 +938,6 @@ export function readMeta(id) {
     }
     catch (error) {
         metaCache.delete(id);
-        // Only a MISSING volatile record falls back to the durable copy. An
-        // unreadable or corrupt `meta.json` stays authoritative and is reported
-        // as absent: a possibly stale archive must never replace it.
         if (error.code !== "ENOENT")
             return undefined;
         const archived = readArchivedAttempt(id);
@@ -1095,18 +948,10 @@ export function readMeta(id) {
 }
 export function removeMetaArtifacts(meta, options = {}) {
     try {
-        // A newer failed/killed attempt's volatile record is about to be the only
-        // evidence that the conversation's newest attempt did not complete. Leave
-        // a durable marker first, or an older completed archive would become the
-        // conversation's visible last word and could be continued as if this
-        // attempt had never happened. A marker that cannot be published retains
-        // the run (the throw below): the unsafe direction is deleting both.
-        // Called under the conversation mutation lock by both retention sweeps.
         if (assignmentRetainsEvidence(meta))
             throw new Error("Assignment outcome or uncertain writer still retains this run's evidence.");
         const scratch = meta.taskRuntime && meta.taskScratch && dirname(meta.taskScratch) === realpathSync(tmpdir()) &&
             /^pi-task-scratch-[a-z0-9]{6}$/i.test(basename(meta.taskScratch)) ? meta.taskScratch : undefined;
-        // The runtime reads supervision outcomes by run ID after retirement, even without a timing stop or owned workspace.
         if (meta.purpose === "supervision" || meta.timing?.stopReason || meta.recipe?.workspace || scratch) {
             retainResult(meta, logPathFor(meta.id), scratch);
         }
@@ -1133,11 +978,6 @@ export function removeMetaArtifacts(meta, options = {}) {
         return false;
     }
 }
-/**
- * All runs, newest first: the volatile registry plus durable archived attempts
- * whose raw log/run directory was already reclaimed. The volatile record wins
- * whenever both exist, so a reclaimed log never hides the live one.
- */
 export function listMetas(options = {}) {
     let ids = [];
     try {
@@ -1150,7 +990,7 @@ export function listMetas(options = {}) {
     const seen = new Set();
     const metas = [];
     for (const id of ids) {
-        seen.add(id); // A corrupt volatile record must not be hidden by an older archive.
+        seen.add(id);
         const meta = readMetaForSweep(id);
         if (!meta)
             continue;
@@ -1164,7 +1004,6 @@ export function listMetas(options = {}) {
     }
     return metas.sort((a, b) => b.startedAt - a.startedAt);
 }
-/** Why parsed metadata is not a usable run record, or undefined when it is. */
 export function runMetaShapeProblem(meta, id) {
     if (!meta || typeof meta !== "object" || Array.isArray(meta))
         return "not an object";
@@ -1180,7 +1019,6 @@ export function runMetaShapeProblem(meta, id) {
 function launchAttemptClaimPath(id) {
     return join(runDir(id), ".launch-attempt.json");
 }
-/** Claim this run directory for a launch in progress. The directory must exist. */
 export function recordLaunchAttempt(id) {
     const claim = { version: 1, id, pid: process.pid, at: Date.now() };
     const start = processStartToken(process.pid);
@@ -1188,19 +1026,12 @@ export function recordLaunchAttempt(id) {
         claim.start = start;
     writeFileSync(launchAttemptClaimPath(id), JSON.stringify(claim), { mode: 0o600 });
 }
-/** Drop the claim once `meta.json` is the run's record. Best effort. */
 export function clearLaunchAttempt(id) {
     try {
         unlinkSync(launchAttemptClaimPath(id));
     }
-    catch { /* no claim, or the attempt's directory is already gone */ }
+    catch { }
 }
-/**
- * Whether a launch claim is still owned by a live process. Conservative for one
- * direction only: an unreadable, malformed, or token-less claim counts as live,
- * so the attempt's artifacts are preserved. A dead pid, or a pid whose start
- * token no longer matches (recycled), is a dead attempt.
- */
 function launchAttemptClaimIsLive(id) {
     let raw;
     try {
@@ -1227,36 +1058,13 @@ function launchAttemptClaimIsLive(id) {
     if (typeof start !== "string" || start.length === 0)
         return true;
     const current = cachedStartToken(pid);
-    // An unavailable token does not prove the pid is dead, so the claim stays live.
     return current === undefined || current === start;
 }
-/**
- * True when a launch is preparing this run id right now, so its directory must
- * not be treated as debris. Unreadable state counts as in progress.
- */
 export function launchAttemptInProgress(id) {
     if (!/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(id))
         return false;
     return launchAttemptClaimIsLive(id);
 }
-/**
- * Read one run directory as an abandoned launch attempt, or `undefined`.
- *
- * A launch creates the directory, claims it, writes `prompt.md`, and prepares
- * the sandbox `control/` dir before the child starts and `meta.json` is
- * committed. When that preparation throws, or pi dies in that window, only
- * those artifacts remain: no metadata (nothing was committed) and no
- * `output.log` (the log is created at spawn and removed when the spawn itself
- * fails). Such a directory was never a run: it has no owner, no status, no log
- * and no result, and it can never gain any, so it must not be reported as
- * unreadable run evidence forever.
- *
- * The rule is deliberately narrow in the other direction too. A live launch
- * claim means the attempt is still being prepared and is never debris; a
- * directory WITH a log is not debris either, because a child may have started
- * and its output is real evidence; and a directory without the launch artifacts
- * is left to the age sweep rather than guessed at.
- */
 export function abandonedLaunchRecord(id) {
     if (!/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(id))
         return undefined;
@@ -1267,8 +1075,6 @@ export function abandonedLaunchRecord(id) {
     catch {
         return undefined;
     }
-    // Metadata absence is the claim of debris, so it is re-established as late as
-    // possible: the launch shape first, then every piece of run evidence.
     if (!existsSync(promptPathFor(id)) && !existsSync(join(runDir(id), "control")))
         return undefined;
     if (launchAttemptClaimIsLive(id))
@@ -1291,19 +1097,6 @@ export function abandonedLaunchRecord(id) {
     }
     return { id, mtimeMs };
 }
-/**
- * Reclaim one abandoned launch attempt: its run directory, the per-run session
- * directory a confined launch prepared, and the clone workspace it owned. Only
- * paths named by the attempt's own id are removed (shared sessions and a
- * caller-chosen `sandbox_dir` are never touched), exactly like a failed launch.
- *
- * Classification runs again inside the same per-run lock `writeMeta` publishes
- * under, and the removal happens there, so a launch that commits metadata while
- * the purger waits is preserved instead of deleted. A held or unavailable lock
- * is a live writer, so it is preserved too. This closes the race the earlier
- * shape-only rule lost (#623 review R1): no deletion of a live attempt's
- * metadata or log, and no orphaned child left behind by a purge.
- */
 export function purgeAbandonedLaunch(id) {
     if (!abandonedLaunchRecord(id))
         return "not-debris";
@@ -1312,7 +1105,6 @@ export function purgeAbandonedLaunch(id) {
         withRunMetaLock(id, (owns) => {
             if (!owns())
                 throw new MetadataLockLost();
-            // Re-establish the negative evidence under the publication exclusion.
             if (!abandonedLaunchRecord(id)) {
                 outcome = "not-debris";
                 return;
@@ -1322,8 +1114,6 @@ export function purgeAbandonedLaunch(id) {
         });
     }
     catch {
-        // A live writer (or an unreadable run directory) is never safe to delete.
-        // A directory that disappeared meanwhile is no longer debris.
         return abandonedLaunchRecord(id) ? "retained" : "not-debris";
     }
     if (outcome === "purged") {
@@ -1338,10 +1128,6 @@ export function purgeAbandonedLaunch(id) {
     }
     return outcome;
 }
-/**
- * Inspect one run's metadata without collapsing "missing" and "corrupt":
- * `missing` only when neither metadata nor the run directory exists.
- */
 export function inspectRunMeta(id) {
     let raw;
     try {
@@ -1380,7 +1166,6 @@ export function inspectRunMeta(id) {
     metaCache.set(id, meta);
     return { kind: "ok", meta };
 }
-/** Every run directory, counting unreadable records instead of dropping them. */
 export function listRunRecords() {
     let ids = [];
     try {
@@ -1458,7 +1243,6 @@ function indexMeta(meta) {
         writeIndexEntry(join(baseDir(), "by-origin", originKey(originOf(meta))), meta.id);
     }
     catch {
-        // Indexes are accelerators; meta.json remains authoritative.
     }
 }
 function writeIndexEntry(directory, id) {
@@ -1486,7 +1270,7 @@ function removeIndexEntry(directory, id) {
     try {
         unlinkSync(join(directory, id));
     }
-    catch { /* stale index entries are harmless */ }
+    catch { }
     if (cached && cacheWasCurrent) {
         cached.ids.delete(id);
         cached.signature = indexDirectorySignature(directory);
@@ -1533,7 +1317,6 @@ function ensureIndex(directory, matches) {
         return;
     }
     catch {
-        // Existing registries are backfilled once for each owner.
     }
     indexIdsCache.delete(directory);
     const owned = listMetas().filter(matches);
@@ -1552,11 +1335,8 @@ function ensureActiveParentIndex(directory, parentPid) {
         return;
     }
     catch {
-        // Older registries may have live children without an active index.
     }
     indexIdsCache.delete(directory);
-    // Durable attempt archives contain only completions. A new parent PID
-    // must not backfill its entire historical index just to find live work.
     const parentDirectory = join(baseDir(), "by-parent", String(parentPid));
     const candidates = existsSync(join(parentDirectory, ".initialized"))
         ? readIndexedMetas(parentDirectory)
@@ -1587,11 +1367,6 @@ export function originKey(origin) {
         .digest("hex")
         .slice(0, 24);
 }
-/**
- * Reconcile the recorded status with reality for display. A run marked
- * "running" whose PID is no longer alive exited without our handler firing
- * (foreground pi was closed / restarted) — surface that as "exited".
- */
 export function effectiveStatus(meta) {
     if (meta.status !== "running")
         return meta.status;
@@ -1599,28 +1374,15 @@ export function effectiveStatus(meta) {
         return "running";
     return "exited";
 }
-/**
- * True when a status can yield a FINAL result: everything except `running`
- * and the non-terminal `orphaned`. `lost` is terminal (best-available
- * artifacts, never a completion); `exited` keeps its historic resultable
- * treatment. Used by subagent_result's gate.
- */
 export function isFinalResultStatus(status) {
     return status !== "running" && status !== "orphaned";
 }
-/** True when this meta was spawned by the given parent pi PID (default: this process). */
 export function ownedByThisParent(meta, parentPid = process.pid) {
     return meta.spawnPid === parentPid;
 }
-/** True when the run has been dismissed from the human navigator. */
 export function isDismissed(meta) {
     return typeof meta.dismissedAt === "number";
 }
-/**
- * Mark a run dismissed from the navigator, durably. Idempotent: the first
- * dismissal timestamp wins. Returns the updated meta, or undefined for an
- * unknown id. Only the timestamp changes — all other metadata is preserved.
- */
 export function dismissRun(id, at = Date.now()) {
     const meta = readMeta(id);
     if (!meta)
@@ -1629,16 +1391,9 @@ export function dismissRun(id, at = Date.now()) {
         patch: current => current.dismissedAt === undefined ? { dismissedAt: at } : undefined,
     }) ?? readMeta(id);
 }
-/**
- * Visible navigator runs: current-parent runs that are not dismissed. This is
- * the single visibility calculation shared by the navigator list and the
- * footer count, so they can never drift apart. `subagent_list` does NOT use
- * this — the model-facing list keeps showing dismissed runs.
- */
 export function navigatorVisibleRuns(metas, parentPid = process.pid) {
     return metas.filter((m) => ownedByThisParent(m, parentPid) && !isDismissed(m));
 }
-/** Footer-count seam: how many runs the navigator affordance advertises. */
 export function navigatorVisibleCount(metas, parentPid = process.pid) {
     return navigatorVisibleRuns(metas, parentPid).length;
 }

@@ -1,6 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-sandbox/shared-task-sandbox.ts. Do not edit directly.
-// Generated from packages/task-sandbox/index.ts. Do not edit directly.
-/** The task boundary: trusted Pi owns the runtime; every admitted task tool uses this executor. */
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 const { createBashToolDefinition, createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition } = PiCodingAgent;
 import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readlinkSync, writeFileSync } from "node:fs";
@@ -13,9 +11,7 @@ import { createProcessListToolDefinition, PROCESS_ACCESS_OFF, PROCESS_LIST_TOOL 
 import { createRunApplicationToolDefinition, RUN_APPLICATION_TOOL } from "./shared-task-application.domain.mjs";
 import { createTaskExecutor, directShellInterpreter, SHELL_SCRIPTS_OFF, shellInterpreterOff } from "./shared-task-exec.domain.mjs";
 export const TASK_BUILTINS = Object.freeze(["read", "write", "edit", "bash", PROCESS_LIST_TOOL, RUN_APPLICATION_TOOL]);
-/** Harness adapters that follow the file rules; each is a task builtin only when the profile enables it. */
 export const GUARDED_TASK_TOOLS = Object.freeze([APPLY_PATCH_TOOL]);
-/** Loaded code and its installed dependencies must remain task-read-only. */
 export function runtimeCodeRoot(path) {
     const canonical = canonicalizePath(path);
     let current = dirname(canonical);
@@ -64,19 +60,15 @@ export function writableRuntimeAlias(path, root, permissions, runtimeCompatibili
             accessSync(current, constants.W_OK);
             replaceable = true;
         }
-        catch { /* An OS-protected entry is immutable; its target still needs inspection. */ }
+        catch { }
         const inProject = entry === root || entry.startsWith(root + sep);
         const access = inProject ? permissions.projectFiles
             : compatibility.some((directory) => entry === directory || entry.startsWith(directory + sep)) ? "read-write"
                 : permissions.outsideProject;
-        // Replacing a directory entry needs removal: Write levels only allow that
-        // in their disposable places (temp, hidden home entries, worktree folders).
         const removable = access === "read-write" || compiled.permissions?.storedCredentials === "read-write" ||
             (access === "write" && isRemovableUnderWrite(entry, compiled));
         if (replaceable && removable)
             return entry;
-        // Resolve targets component-by-component: realpath would erase the
-        // intermediate links whose directory entries need protection.
         const target = readlinkSync(entry);
         if (isAbsolute(target)) {
             current = parse(target).root;
@@ -104,19 +96,12 @@ export function createTaskScratch() {
     const path = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-task-scratch-")));
     const anchor = join(path, ".sandbox-anchor");
     writeFileSync(anchor, "", { flag: "wx", mode: 0o400 });
-    // Denying the anchor also prevents renaming/replacing its parent directory.
     return { path, anchor };
 }
 export function createTaskBashOperations(controller, shellPath = () => undefined, diagnostics) {
     const exec = createTaskExecutor(controller, shellPath, diagnostics);
     return { exec: (command, cwd, options) => exec({ kind: "shell", command }, cwd, options) };
 }
-/**
- * Only definitions installed here are admitted as builtins. A distinct schema
- * identity detects later replacement, including overrides using SDK factories.
- * Other tool implementations need an explicit, host-owned admission function;
- * knowing a tool's name or enabling network access never makes it confined.
- */
 export function installTaskTools(pi, options) {
     const { controller } = options;
     const sourceKey = (path) => path.startsWith("<") ? path : canonicalizePath(path);
@@ -159,7 +144,7 @@ export function installTaskTools(pi, options) {
                 options.diagnostics?.observe({ tool: event.toolName, operation: { input: event.input, cwd: ctx?.cwd ?? currentCwd }, resource,
                     basis: "policy-refusal", outcome: "denied" });
             }
-            catch { /* Observation is nonfatal. */ }
+            catch { }
             return { block: true, reason };
         };
         try {
@@ -213,7 +198,7 @@ export function installTaskTools(pi, options) {
                 options.diagnostics?.observe({ tool: event.toolName, operation: { input: event.input, cwd: ctx?.cwd ?? currentCwd }, resource: "unknown",
                     basis: "policy-refusal", outcome: "succeeded" });
             }
-            catch { /* Observation is nonfatal. */ }
+            catch { }
         });
     return { register, bash, assertInstalled(names) {
             const inventory = pi.getAllTools();

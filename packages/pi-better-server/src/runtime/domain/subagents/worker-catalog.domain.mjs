@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/worker-catalog.ts. Do not edit directly.
-/** Shared worker planning. No Pi imports, provider discovery, or child execution. */
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { loadCatalog } from "./catalog-store.domain.mjs";
@@ -56,7 +55,6 @@ export function planWorkers(request, snapshot) {
         const available = request.available.find((item) => item.model === worker.model);
         worker.nativeModel = available?.nativeModel ?? (request.harness === "pi" ? worker.model : null);
         if (request.harness === "pi") {
-            // Let the live Pi catalog apply its own defaults; do not turn them into invocation overrides.
             worker.launch = {
                 role,
                 ...(decision.modelSelection.explicitRequest ? { model: worker.model } : {}),
@@ -78,7 +76,6 @@ export function planWorkers(request, snapshot) {
     }
     const diagnostics = Object.values(slots).flatMap((slot) => slot.diagnostics);
     const ok = Object.values(slots).every((slot) => slot.launch !== null) && !diagnostics.some((item) => item.blocking);
-    // A failed preflight is not a partial launch authorization.
     if (!ok)
         for (const slot of Object.values(slots))
             slot.launch = null;

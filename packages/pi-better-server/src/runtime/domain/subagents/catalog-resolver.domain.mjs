@@ -1,11 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/catalog-resolver.ts. Do not edit directly.
-/**
- * Pure inheritance and inspection over a catalog snapshot.
- *
- * Model availability, tier fallback, and effort adjustment belong to the
- * resolution unit. This module only reports portable preferences and whether
- * a definition is launchable. It does not start a child or read the disk.
- */
 import { DiagnosticCodes, hasBlockingDiagnostic, shortRoleName, } from "./catalog-schema.domain.mjs";
 import { sessionPreferences } from "./agent-session-settings.domain.mjs";
 const CAPABILITIES = {
@@ -108,7 +101,6 @@ function resolveCached(snapshot, id, compute) {
         return compute();
     const roleId = entry.definition?.kind === "agent" ? entry.definition.roleId : undefined;
     const role = roleId ? findEntry(snapshot, roleId) : undefined;
-    // Only the selected definition, its base role and their own preferences contribute.
     const key = JSON.stringify([{ ...entry, unused: undefined }, role && { ...role, unused: undefined }, snapshot.savedSettings?.[id], roleId && snapshot.savedSettings?.[roleId],
         snapshot.sessionSettings?.[id], roleId && snapshot.sessionSettings?.[roleId]]);
     const cached = resolutions.get(key);
@@ -285,11 +277,6 @@ function inheritField(overrides, defaults, key) {
     }
     return absentField();
 }
-/**
- * Skill exposure inherits exactly like a preference: an agent override wins —
- * including an explicit null, which suppresses the role's list — and otherwise
- * the role default applies. `[]` is a real value ("no skills"), not absence.
- */
 function inheritSkillPaths(override, roleDefault) {
     if (override !== undefined) {
         return { value: override === null ? null : [...override], source: "agent-override", explicit: true };
@@ -307,7 +294,6 @@ function fieldFromRole(value) {
 function absentField() {
     return { value: null, source: "absent", explicit: false };
 }
-/** Valid short role names, for an unknown-role message. */
 function validRoleNames(snapshot) {
     return [...snapshot.roles.keys()].map(shortRoleName).sort();
 }

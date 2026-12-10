@@ -1,21 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-sandbox/rules-page.ts. Do not edit directly.
-/**
- * The `/harness-settings sandbox rules` page.
- *
- * A compact keyboard-first editor for the write-deny rules: one selector
- * listing the rules in force in the open project, then any stored rule that
- * cannot apply here, then three actions (add, remove the highlighted rule,
- * restore the packaged defaults). Arrow keys and enter drive it; escape closes
- * it. Nothing here validates a path, reads or
- * writes the override, or touches the controller — every action is one call
- * into `DenyRuleManager`, the same object `/harness-settings sandbox deny …` drives, which is
- * what makes the page and the commands incapable of disagreeing.
- *
- * The page is human-only in the same three ways the rest of the package is: it
- * is reachable only from a slash command, no tool is registered that can open
- * or drive it, and it refuses to run without an interactive UI rather than
- * silently applying a default answer.
- */
 import { chooseSettingsOption } from "./shared-harness-menu.domain.mjs";
 import { basename } from "node:path";
 import { DenyRuleError } from "./deny-rules.domain.mjs";
@@ -25,13 +8,6 @@ const CLOSE_ACTION = "Close";
 const ADD_PROMPT = "Deny writes to";
 const ADD_PLACEHOLDER = "project-relative path, ~/path, or /absolute/path";
 export const RULES_PAGE_NO_UI_REJECTION = "/harness-settings sandbox rules needs an interactive UI. Use /harness-settings sandbox deny list, add, remove, or reset instead.";
-/**
- * Open the rules page and run it until the human closes it.
- *
- * Resolves once the page is closed. Every accepted change is already persisted
- * and in force by then, because the manager applies and announces before it
- * returns.
- */
 export async function openSandboxRulesPage(manager, ctx) {
     if (!ctx.hasUI) {
         ctx.ui.notify(RULES_PAGE_NO_UI_REJECTION, "error");
@@ -39,9 +15,6 @@ export async function openSandboxRulesPage(manager, ctx) {
     }
     let report = manager.report();
     for (;;) {
-        // Rules in force first, then any stored rule that cannot apply here.
-        // Both are selectable, because a stale global rule is exactly the kind a
-        // human opens this page to delete.
         const choices = new Map();
         for (const rule of report.rules)
             choices.set(describeRule(rule), { template: rule.template, label: rule.path });
@@ -56,7 +29,6 @@ export async function openSandboxRulesPage(manager, ctx) {
             ...Array.from(choices.keys(), label => ({ label, group: "Protected paths" })),
             ...[ADD_ACTION, RESTORE_ACTION, CLOSE_ACTION].map(label => ({ label, group: "Actions" })),
         ];
-        // Escape returns undefined, which closes the page the same way Close does.
         const chosen = await chooseSettingsOption(ctx, pageTitle(report), options);
         if (chosen === undefined || chosen === CLOSE_ACTION)
             return;
@@ -74,7 +46,6 @@ export async function openSandboxRulesPage(manager, ctx) {
         report = (await removeRule(manager, ctx, row)) ?? report;
     }
 }
-/** `<n> write-denied paths · <project> · packaged defaults | your override` */
 function pageTitle(report) {
     const project = report.status.projectRoot;
     const count = report.rules.length;
@@ -86,11 +57,6 @@ function pageTitle(report) {
         .filter((part) => part !== undefined)
         .join(" · ");
 }
-/**
- * One rule as one line: the canonical absolute path it denies right now, and
- * the stored template when that differs, so a relative rule never looks like it
- * only applies here.
- */
 function describeRule(rule) {
     return rule.template === rule.path ? rule.path : `${rule.path}   [${rule.template}]`;
 }
@@ -120,12 +86,6 @@ async function restoreDefaults(manager, ctx, report) {
         return undefined;
     return applyChange(ctx, () => manager.reset());
 }
-/**
- * Run one manager call, show the outcome, and keep the page open either way.
- *
- * A refused change is reported and the page is left showing the rules that are
- * really in force — never a hopeful view of the change that did not happen.
- */
 function applyChange(ctx, change) {
     try {
         const report = change();

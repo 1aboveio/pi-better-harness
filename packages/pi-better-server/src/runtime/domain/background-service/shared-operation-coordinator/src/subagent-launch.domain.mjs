@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/subagent-launch.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/subagent-launch.ts. Do not edit directly.
 import { createHash, randomBytes } from "node:crypto";
 import { assertManagedLaunchRecoveryRecords, RECORD_STATES } from "./compatibility.domain.mjs";
 import { StoreError } from "./errors.domain.mjs";
@@ -8,7 +7,7 @@ function decodeAttempts(raw) {
     try {
         attempts = JSON.parse(raw);
     }
-    catch { /* Report the same durable-format refusal. */ }
+    catch { }
     if (!Array.isArray(attempts) || attempts.some(attempt => !attempt || typeof attempt.id !== "string" || !attempt.id
         || !RECORD_STATES.launchAttempt.includes(attempt.state))) {
         throw new StoreError("coordination-compatibility", "Unknown managed launch attempt record. The intent is left in place.");
@@ -23,7 +22,6 @@ function checkedIntent(row) {
     decodeAttempts(intent.attempts);
     return intent;
 }
-/** Fixed launch journal on the coordinator's existing connection and transaction. */
 export class SubagentLaunchJournal {
     context;
     alive;

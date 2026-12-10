@@ -1,14 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-task-exec.ts. Do not edit directly.
-// Generated from packages/task-sandbox/exec.ts. Do not edit directly.
-/**
- * One confined command executor for shell commands and direct application runs.
- *
- * Both shapes reach the same kernel wrapper with the same task environment,
- * scratch directory, output drain, cancellation, timeout and process-group
- * handling. Only the target differs: a shell command, or an exact executable
- * and literal argv. Direct application execution is an interface restriction,
- * not an OS exec deny: descendants of an application can still invoke a shell.
- */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
@@ -21,31 +11,23 @@ import { directApplicationTarget, maybeBuildSandboxCommand, SHELL_EXECUTABLE_NAM
 import { processIdentityDirectory } from "./shared-task-process-identity.domain.mjs";
 export function taskExecutionEnvironment(input) {
     const environment = { ...input };
-    // The authenticated worker transport belongs to trusted Pi, not to its task commands.
-    // Keep explicit undefined values so SDK shell helpers cannot merge them back from process.env.
     for (const key of Object.keys(environment))
         if (key.startsWith("PI_BETTER_OPERATIONS_"))
             environment[key] = undefined;
     return environment;
 }
 const MAX_TIMEOUT_MS = 2_147_483_647;
-/** The profile's documented command-time-limit ceiling, in seconds. */
 const MAX_COMMAND_TIMEOUT_SECONDS = 2_147_483;
 export const SHELL_SCRIPTS_OFF = "Sandbox: Shell scripts are Off. Use run_application for a direct executable, or turn Shell scripts on in /harness-settings sandbox.";
 export function shellInterpreterOff(interpreter) {
     return `Sandbox: Shell scripts are Off; run_application cannot launch the shell interpreter ${interpreter}. ` +
         "Run an application directly, or turn Shell scripts on in /harness-settings sandbox.";
 }
-/** The SDK's timeout contract, kept verbatim so callers keep their error text. */
 export function validateTimeout(timeout) {
     if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > MAX_TIMEOUT_MS)) {
         throw new Error("Invalid timeout: must be a positive, supported number of seconds");
     }
 }
-/**
- * The timeout every command path actually runs with. The profile cap bounds an
- * explicit request and applies on its own when the request omits a timeout.
- */
 export function effectiveCommandTimeout(requested, permissions) {
     const cap = permissions?.commandTimeoutSeconds;
     if (cap === undefined || cap === null)
@@ -67,10 +49,6 @@ function isShellName(path) {
 function pathValue(env) {
     return env.PATH ?? env.Path;
 }
-/**
- * Resolve the executable the way spawn will: a relative or absolute path is
- * taken against the launch cwd, a bare name through the task's PATH.
- */
 function findExecutable(executable, env, cwd) {
     if (executable.includes("/") || (process.platform === "win32" && executable.includes("\\"))) {
         return resolve(cwd, executable);
@@ -86,12 +64,11 @@ function findExecutable(executable, env, cwd) {
                 return candidate;
             }
         }
-        catch { /* A PATH entry may vanish between lookup and use. */ }
+        catch { }
     }
     return undefined;
 }
 let shellIdentities;
-/** Device/inode identities of the known shell binaries on this task's PATH. */
 function knownShellIdentities(env) {
     const path = pathValue(env);
     const cached = shellIdentities;
@@ -105,19 +82,12 @@ function knownShellIdentities(env) {
                 if (info.isFile())
                     ids.add(`${info.dev}:${info.ino}`);
             }
-            catch { /* Not present in this directory. */ }
+            catch { }
         }
     }
     shellIdentities = { path, ids };
     return ids;
 }
-/**
- * The shell interpreter a direct application launch would start, if any.
- *
- * Requested identity (the model's executable token) is checked first, then the
- * resolved canonical executable: a symlink or alternate name that resolves to
- * a shell is still a shell, and a link to a shell's inode is caught too.
- */
 export function directShellInterpreter(executable, env = process.env, cwd = process.cwd()) {
     if (isShellName(executable))
         return executable;
@@ -138,18 +108,16 @@ export function directShellInterpreter(executable, env = process.env, cwd = proc
         if (knownShellIdentities(env).has(`${info.dev}:${info.ino}`))
             return canonical;
     }
-    catch { /* A missing file fails when spawn runs it. */ }
+    catch { }
     return undefined;
 }
-// The standalone SDK embeds its child-process utilities in the binary. Keep one
-// exit hook for live groups and drain output until inherited pipes go quiet.
 const standaloneGroups = new Set();
 function killStandaloneGroups() {
     for (const pid of standaloneGroups) {
         try {
             process.kill(-pid, "SIGKILL");
         }
-        catch { /* The group already exited. */ }
+        catch { }
     }
 }
 const standaloneChildren = {
@@ -190,7 +158,6 @@ async function childProcessLifecycle() {
     const { trackDetachedChildPid, untrackDetachedChildPid } = await import(pathToFileURL(join(sdkUtils, "shell.js")).href);
     return { waitForChildProcess, trackDetachedChildPid, untrackDetachedChildPid };
 }
-/** Spawn one process group, drain both pipes, and stop the group on cancel or timeout. */
 async function spawnTracked(file, fileArgs, options) {
     const { waitForChildProcess, trackDetachedChildPid, untrackDetachedChildPid } = await childProcessLifecycle();
     if (options.signal?.aborted)
@@ -254,13 +221,12 @@ export function createTaskExecutor(controller, shellPath = () => undefined, diag
                     resource: "command-execution", basis, outcome,
                 });
             }
-            catch { /* Observation is nonfatal. */ }
+            catch { }
         };
         const configuredShell = shellPath();
         const local = createLocalBashOperations(configuredShell ? { shellPath: configuredShell } : {});
         const plan = controller.requireLaunchPlan();
         if (!plan.confined) {
-            // A disabled profile restricts nothing: keep the platform's own behavior.
             if (target.kind === "shell") {
                 const result = await local.exec(target.command, cwd, {
                     onData: options.onData,
@@ -290,12 +256,10 @@ export function createTaskExecutor(controller, shellPath = () => undefined, diag
             observed("policy-refusal", "denied");
             throw new Error(SHELL_SCRIPTS_OFF);
         }
-        // An explicit path avoids SDK fallback spawning PATH-resolved `which`.
         const shell = target.kind === "shell" ? getShellConfig(configuredShell ?? "/bin/bash") : undefined;
         if (shell?.commandTransport === "stdin")
             throw new Error("Sandbox: this shell cannot be confined by the available backend.");
         const scratch = plan.policy.runtimeWrite?.[0];
-        // Git inventory otherwise creates optional locks in an outside gitdir it cannot unlink (#419).
         const taskEnv = { GIT_OPTIONAL_LOCKS: "0", ...process.env, ...options.env,
             ...(scratch ? { TMPDIR: scratch, TMP: scratch, TEMP: scratch } : {}) };
         if (options.signal?.aborted)
@@ -310,7 +274,6 @@ export function createTaskExecutor(controller, shellPath = () => undefined, diag
         } : plan.policy;
         if (identityDirectory)
             taskEnv.PATH = `${identityDirectory}:${taskEnv.PATH ?? "/usr/bin:/bin"}`;
-        // Resolve against the launch cwd, not the trusted Pi process cwd.
         const executable = target.kind === "argv" ? findExecutable(target.execPath, taskEnv, cwd) : undefined;
         if (target.kind === "argv" && !executable) {
             throw new Error(`Executable not found: ${target.execPath}`);
@@ -326,7 +289,6 @@ export function createTaskExecutor(controller, shellPath = () => undefined, diag
             throw new Error("aborted");
         validateTimeout(options.timeout);
         const timeout = effectiveCommandTimeout(options.timeout, permissions);
-        // A sibling launch must never rewrite a profile another process is reading.
         const profilePath = `${plan.profilePath}.${randomUUID()}.${target.kind === "argv" ? "app" : "bash"}.sb`;
         try {
             const envArgs = Object.entries(taskEnv)
@@ -348,7 +310,6 @@ export function createTaskExecutor(controller, shellPath = () => undefined, diag
                 options.onData(Buffer.from(`${line}\n`));
             if (options.signal?.aborted)
                 throw new Error("aborted");
-            // No shell or caller-controlled loader environment runs before the boundary.
             const result = await spawnTracked(wrapped.file, wrapped.fileArgs, {
                 cwd, env: { PATH: "/usr/bin:/bin", HOME: plan.policy.home }, onData: options.onData,
                 signal: options.signal, timeout, reportSignal: target.kind === "argv",

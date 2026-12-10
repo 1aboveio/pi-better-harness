@@ -1,8 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-render-scheduler.ts. Do not edit directly.
-/**
- * Schedule TUI paints as replaceable one-shot deadlines. Callers reschedule
- * only while visible state still changes; static and hidden UI stays idle.
- */
 export function createRenderScheduler(requestRender) {
     let timer;
     let disposed = false;

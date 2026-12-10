@@ -4,27 +4,11 @@ import { accessSync, appendFileSync, closeSync, constants, existsSync, mkdirSync
 import { homedir } from "node:os";
 import { dirname, join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-/** Known Git for Windows locations; `bash -lc` needs a real bash, not the WSL shim. */
 const WINDOWS_BASH_CANDIDATES = [
     "C:\\Program Files\\Git\\bin\\bash.exe",
     "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
     "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
 ];
-/**
- * Resolve the shell used for `command` specs.
- *
- * POSIX keeps `/bin/bash`. Windows has no `/bin/bash`, and the `bash.exe` found
- * on PATH is usually the WSL launcher in System32 or the WindowsApps alias,
- * either of which would run the command inside WSL instead of Windows. Prefer
- * an explicit override, then Pi's shellPath, Git for Windows, and a non-WSL
- * `bash.exe` on PATH.
- *
- * Resolved lazily at spawn time, not module load: env-injection extensions
- * (e.g. pi-env) may apply settings.json `env` values after this module is
- * evaluated, and those overrides must still take effect.
- *
- * Exposed for tests and reuse.
- */
 export function resolveDefaultShell(shellPath) {
     const fromEnv = process.env.PI_BETTER_BACKGROUND_TASKS_SHELL;
     if (fromEnv)
@@ -40,7 +24,7 @@ export function resolveDefaultShell(shellPath) {
             accessSync(candidate, constants.F_OK);
             return candidate;
         }
-        catch { /* An unavailable setting leaves standard Windows discovery enabled. */ }
+        catch { }
     }
     const gitCandidates = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]]
         .filter((directory) => Boolean(directory))
@@ -72,7 +56,6 @@ function readWindowsShellSetting() {
         return undefined;
     }
 }
-/** Capture effective session settings before dispatching a Windows launch. */
 export function resolveWindowsLaunchShell(pi) {
     if (process.platform !== "win32")
         return undefined;
@@ -82,7 +65,6 @@ export function resolveWindowsLaunchShell(pi) {
     const settings = pi.getSettings?.();
     return resolveDefaultShell(typeof settings?.shellPath === "string" ? settings.shellPath : undefined);
 }
-/** How long a timed-out process group has to exit on SIGTERM before SIGKILL. */
 const TERMINATION_GRACE_MS = 2_000;
 export function validateCommandSpec(spec) {
     if (spec.shell === false) {
@@ -95,45 +77,16 @@ export function validateCommandSpec(spec) {
         throw new Error("command is required unless shell:false with argv is provided");
     }
 }
-/** Convert a Windows path to the `/c/...` form MSYS bash resolves in redirections. Exposed for tests and reuse. */
 export function toMsysPath(path) {
     const forward = path.replace(/\\/g, "/");
     const [, drive, rest] = /^([A-Za-z]):(\/.+)$/.exec(forward) ?? [];
     return drive && rest ? `/${drive.toLowerCase()}${rest}` : forward;
 }
-/** Single-quote a value for safe literal use in a bash script line. Exposed for tests and reuse. */
 export function bashSingleQuote(value) {
     return `'${value.replace(/'/g, "'\\''")}'`;
 }
-/**
- * Env var carrying the operator's own command into a gated launch (#619).
- *
- * The gate script `eval`s this value instead of concatenating it, so a command
- * containing quotes, heredocs, or multiple lines is parsed exactly as bash would
- * parse it alone. The value is also kept out of the spawned argv.
- */
 export const STEP_GATE_COMMAND_ENV = "PI_BG_STEP_GATE_COMMAND";
-/** Longest failing-step text recorded in task metadata; the log keeps it whole. */
 export const STEP_GATE_COMMAND_CHARS = 160;
-/**
- * Bash script that runs an opt-in step gate around the operator's command (#619).
- *
- * The gate is a bash `errexit` contract, not shell parsing: `set -e` ends the
- * command at the first unhandled failing step with that step's exit code, so a
- * later command — in the same list, a function, a subshell, or a command
- * substitution — can no longer turn a red gate green. A failure the command
- * handles itself (`|| true`, `if`/`while`/`until` conditions, `!`, `&&`/`||`
- * lists) is not a gate failure, and a discarded process-substitution status is
- * not one either. `set -E` lets the ERR trap name a failure inside a shell
- * function (functions run in the main shell); the trap records only main-shell
- * failures (`BASH_SUBSHELL` 0), so a status bash itself discards is never claimed
- * as the verdict — an unhandled command substitution still fails its assignment
- * in the main shell. The EXIT trap writes the verdict to stderr, where the
- * harness reads it back, and forces a failing step's code when the command
- * disabled errexit and would have exited 0.
- *
- * Exposed for tests and reuse.
- */
 export function stepGateScript(id) {
     return [
         "# Step gate (#619) from pi-better-background-tasks: bash errexit ends the command at its first unhandled failing step.",
@@ -168,13 +121,6 @@ export function stepGateScript(id) {
         `eval "\${${STEP_GATE_COMMAND_ENV}}"`,
     ].join("\n");
 }
-/**
- * Read the gate's verdict marker from a task log (#619). Bash writes it as the last
- * line of stderr, so log retention cannot turn a red gate green; a missing marker
- * only costs the failing command's name, never the verdict carried by the exit code.
- *
- * Exposed for tests and reuse.
- */
 export function parseStepGateFailure(logText, id) {
     const marker = `--- step gate [${id}]: first failing step exit=`;
     let found;
@@ -189,7 +135,6 @@ export function parseStepGateFailure(logText, id) {
         const shellExitCode = Number(match[2]);
         if (!Number.isInteger(stepExitCode) || stepExitCode === 0)
             continue;
-        // The marker is the newest evidence, and the shell writes only the first failing step.
         found = {
             stepExitCode,
             shellExitCode: Number.isInteger(shellExitCode) ? shellExitCode : null,
@@ -202,19 +147,6 @@ function boundedStepCommand(value) {
     const oneLine = value.replace(/\s+/g, " ").trim();
     return oneLine.length > STEP_GATE_COMMAND_CHARS ? `${oneLine.slice(0, STEP_GATE_COMMAND_CHARS - 1)}…` : oneLine;
 }
-/**
- * On Windows, numeric fds above 2 are unusable as child stdio: Node spawns the
- * process, but its output handles end up broken, every write fails, and shell
- * tasks exit 1 having produced nothing. (POSIX inherits the fd normally.)
- *
- * Instead of handing the child a log fd, the shell opens and redirects into the
- * log itself. Output stays durable — written by the detached task directly, so
- * logging continues after pi exits — and the child runs with no inherited
- * stdio. Raw argv specs get a bash trampoline (`exec`) that performs the same
- * redirect before replacing itself with the target program.
- *
- * Exposed for tests and reuse.
- */
 export function withWindowsLogRedirect(spec, logPath) {
     const redirectLine = `exec >> ${bashSingleQuote(toMsysPath(logPath))} 2>&1`;
     if (spec.shell === false) {
@@ -222,15 +154,7 @@ export function withWindowsLogRedirect(spec, logPath) {
         return {
             ...spec,
             shell: true,
-            // The trampoline only redirects and execs an absolute program; sourcing
-            // the login profile (/etc/profile and friends) adds seconds of cold-start
-            // cost on a Windows runner and nothing the exec needs.
             loginShell: false,
-            // The MSYS2 runtime rewrites POSIX-looking argv (e.g. `/c`, `/opt/x.sh`)
-            // when exec'ing native Windows binaries. Node spawn passed argv verbatim,
-            // so conversion is disabled to keep raw-argv semantics unchanged. The
-            // redirect target is unaffected: bash resolves it itself, already in
-            // `/c/...` form.
             command: `${redirectLine}\nexport MSYS2_ARG_CONV_EXCL='*'\nexec ${argvText}`,
         };
     }
@@ -263,7 +187,7 @@ export function spawnCommand(spec, logPath, detached, owned = false) {
         const append = (chunk) => { try {
             appendFileSync(logPath, chunk);
         }
-        catch { /* log unavailable */ } };
+        catch { } };
         child.stdout?.on("data", append);
         child.stderr?.on("data", append);
     }
@@ -273,33 +197,25 @@ export function spawnCommand(spec, logPath, detached, owned = false) {
             writeSync(fd, marker);
         }
         else {
-            // The detached child is already running; a throw here would orphan it
-            // with no task metadata, so the marker write is best effort.
             appendFileSync(logPath, marker);
         }
     }
     catch {
-        // Log unavailable; the runtime close handler still records the failure.
     }
     finally {
         if (fd !== undefined) {
             try {
                 closeSync(fd);
             }
-            catch { /* best effort */ }
+            catch { }
         }
     }
-    // Spawn failures (ENOENT, bad cwd, permission denied) surface as an 'error'
-    // event. With no listener Node turns it into an uncaughtException that takes
-    // down the whole host process; log it here and let the runtime's 'close'
-    // handler finalize the task as failed.
     child.on("error", (error) => {
         try {
             const code = error.code ?? "unknown";
             appendFileSync(logPath, `\n--- spawn error ${new Date().toISOString()} code=${code} message=${error.message} ---\n`);
         }
         catch {
-            // Log unavailable; the runtime close handler still records the failure.
         }
     });
     child.on("close", (code, signal) => {
@@ -307,28 +223,10 @@ export function spawnCommand(spec, logPath, detached, owned = false) {
             appendFileSync(logPath, `\n--- exit ${new Date().toISOString()} code=${code ?? "null"} signal=${signal ?? "null"} ---\n`);
         }
         catch {
-            // Log unavailable (swept tmp dir, ACL change): a throw here would crash
-            // the host; the runtime already finalized the task from meta.
         }
     });
     return { child, pgid: detached && child.pid ? child.pid : undefined };
 }
-/**
- * Run one command to completion and collect its output.
- *
- * A timeout has to reach the whole process tree, not just the process spawned
- * here. Two things make that necessary rather than tidy:
- *
- * - The command may not be what runs. Under the Linux write sandbox the spawned
- *   process is `bwrap`, which forks the real command instead of exec'ing it, so
- *   a signal to the spawned pid never reaches the command at all. (macOS
- *   `sandbox-exec` execs its target, which is why the same signal works there.)
- * - `close` fires when the output pipes close, not when the child exits. A
- *   surviving grandchild keeps holding them, so signalling only the direct child
- *   leaves this promise pending indefinitely and the caller's deadline unenforced.
- *
- * So the child leads its own process group, and a timeout signals that group.
- */
 export function runCommandOnce(spec, maxBufferBytes, timeoutMs) {
     return collectCommand(spec, maxBufferBytes, timeoutMs);
 }
@@ -351,15 +249,10 @@ function collectCommand(spec, maxBufferBytes = 1024 * 1024, timeoutMs, ownership
         captureChunk(stderrCapture, chunk, cap);
     });
     return new Promise((resolve, reject) => {
-        // The group outlives the leader as long as any member is alive, so the
-        // kernel keeps the id reserved and this stays addressable after the spawned
-        // process itself has been reaped.
         let drain;
         let drainExpired = false;
         if (ownership && process.platform !== "win32")
             child.once("exit", () => {
-                // Keep reading buffered output. A descendant can hold the pipes open
-                // after the leader exits, so bound the drain without another signal.
                 drain = setTimeout(() => {
                     drainExpired = true;
                     child.stdout?.destroy();
@@ -379,7 +272,6 @@ function collectCommand(spec, maxBufferBytes = 1024 * 1024, timeoutMs, ownership
             catch (error) {
                 if (process.platform === "win32")
                     throw error;
-                // Nothing left in the group: the tree is already gone.
             }
         };
         let escalation;
@@ -393,9 +285,6 @@ function collectCommand(spec, maxBufferBytes = 1024 * 1024, timeoutMs, ownership
                 reject(error);
                 return;
             }
-            // SIGTERM is a request. Whatever still holds the output pipes after the
-            // grace period is exactly what would keep this promise pending, so the
-            // group is killed outright rather than waited on.
             if (!ownership)
                 escalation = setTimeout(() => {
                     try {
@@ -455,7 +344,6 @@ function collectCommand(spec, maxBufferBytes = 1024 * 1024, timeoutMs, ownership
         });
     });
 }
-/** POSIX signals only while the owned group leader is still held by this child handle. */
 export function stopOwnedCommand(child) {
     if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null)
         return;
@@ -473,7 +361,6 @@ export function stopOwnedCommand(child) {
             throw error;
     }
 }
-/** After close, only a signal-zero probe is safe. Group absence cannot establish whole-tree cleanup. */
 export function inspectOwnedCommandCleanup(child) {
     if (child.pid === undefined)
         return undefined;
@@ -494,7 +381,6 @@ function createCaptureBuffer() {
 function asBuffer(chunk) {
     return Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 }
-/** Largest UTF-8 prefix of `buffer` that fits in `maxBytes`. */
 export function utf8PrefixLength(buffer, maxBytes) {
     if (maxBytes <= 0)
         return 0;
@@ -533,12 +419,6 @@ function captureChunk(target, chunk, maxBytes) {
     target.discardedBytes += buffer.length - take;
     target.truncated = true;
 }
-/**
- * Length of `buffer` without a trailing UTF-8 sequence that the cap cut short.
- * Chunk boundaries can split a code point; once capture overflows, the bytes
- * that would have completed it were discarded, so the dangling lead bytes are
- * discarded too instead of decoding to U+FFFD.
- */
 export function completeUtf8Length(buffer) {
     let start = buffer.length - 1;
     while (start >= 0 && buffer.length - start < 4 && (buffer[start] & 0xc0) === 0x80)
@@ -561,16 +441,6 @@ function finishCapture(target) {
         discardedBytes: target.discardedBytes + (stored.length - keep),
     };
 }
-/**
- * Stop a task's process tree.
- *
- * POSIX signals the process group (`-target`), falling back to the direct pid
- * when the group is already gone. Windows has no process groups in libuv, and
- * `process.kill(pid)` would only terminate the spawned `bash.exe` while real
- * work survives in grandchildren — so the tree is terminated with
- * `taskkill /T /F` instead. Windows has no graceful signal delivery, so the
- * requested signal is informational there.
- */
 export function stopProcessGroup(pid, pgid, signal = "SIGTERM") {
     if (process.platform === "win32") {
         const result = spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], {
@@ -585,8 +455,6 @@ export function stopProcessGroup(pid, pgid, signal = "SIGTERM") {
         }
         if (result.status === 0)
             return;
-        // A child can exit between the caller's liveness check and taskkill. That
-        // race is success; any still-live PID means the tree was not terminated.
         if (!processExists(pid))
             return;
         const detail = String(result.stderr ?? result.stdout ?? "").replace(/\s+/g, " ").trim();
@@ -610,13 +478,6 @@ export function processExists(pid) {
         return false;
     }
 }
-/**
- * The executable and argument vector a spec runs as.
- *
- * Shell specs become an explicit `bash -lc` invocation rather than a shell
- * string, so every caller — spawning directly, or wrapping the same launch in an
- * OS sandbox — starts from one definition of what actually executes.
- */
 export function commandExecution(spec) {
     if (spec.shell === false) {
         const [command, ...args] = spec.argv;
@@ -629,8 +490,6 @@ function spawnArgs(spec, detached, stdio, owned = false) {
     const env = { ...process.env, ...spec.env };
     const { execPath, execArgs } = commandExecution(spec);
     if (owned && process.platform === "win32") {
-        // Keep the helper's own startup environment separate from the command's
-        // environment (including preloads). The IPC channel also detects host exit.
         const helperEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "NODE_OPTIONS"));
         const child = spawn(process.execPath, [fileURLToPath(new URL("./direct-windows-job.mjs", import.meta.url))], {
             cwd: spec.cwd, env: helperEnv, windowsHide: true,
@@ -645,8 +504,6 @@ function spawnArgs(spec, detached, stdio, owned = false) {
         env,
         detached,
         stdio,
-        // A detached Windows child gets its own console window unless hidden; these
-        // tasks write to log files and must not flash terminals.
         windowsHide: process.platform === "win32",
     });
 }

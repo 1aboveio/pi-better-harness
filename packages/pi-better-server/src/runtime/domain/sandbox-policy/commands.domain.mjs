@@ -1,16 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-sandbox/commands.ts. Do not edit directly.
-/**
- * The `/harness-settings sandbox` slash command.
- *
- * Sandbox state is human-only by construction: this is a slash command, and the
- * package registers no tool that can read or change it, so the model has no way
- * to disable its own confinement or edit its own deny rules. Turning protection
- * off additionally requires an interactive confirmation and is refused outright
- * without an interactive UI.
- *
- * The `deny` subcommands and the `rules` page are two front ends over one
- * `DenyRuleManager`; this module only parses arguments and renders outcomes.
- */
 import { DenyRuleError, formatDenyRuleReport, } from "./deny-rules.domain.mjs";
 import { openSandboxRulesPage } from "./rules-page.domain.mjs";
 import { formatSandboxReport } from "./status.domain.mjs";
@@ -53,11 +41,8 @@ const DEFAULT_OFF_MESSAGE = [
     "Subagents and Background tasks keep their independent settings.",
 ].join("\n");
 const RESET_TITLE = "Restore the packaged write-deny defaults?";
-/** Build the `/harness-settings sandbox` handler. Exported so its behaviour is directly testable. */
 export function createSandboxCommandHandler({ controller, denyRules, onStateChange, setDefault, setSessionEnabled, describeProcessAccess, openPermissions, }) {
     return async function handleSandboxCommand(args, ctx) {
-        // Only the verbs are case-folded. Everything after them is a path, and
-        // paths are case-sensitive on the filesystems this package supports.
         const trimmed = args.trim();
         const [verb = "", ...tail] = trimmed.split(/\s+/);
         const subcommand = verb.toLowerCase();
@@ -157,8 +142,6 @@ export function createSandboxCommandHandler({ controller, denyRules, onStateChan
     };
 }
 async function handleDeny(denyRules, ctx, action, rest) {
-    // `rest` still carries the action word; the path is whatever follows it,
-    // verbatim, so a path containing spaces survives intact.
     const argument = rest.slice(action.length).trim();
     if (action === "list") {
         ctx.ui.notify(formatDenyRuleReport(denyRules.report()), "info");
@@ -173,8 +156,6 @@ async function handleDeny(denyRules, ctx, action, rest) {
         return;
     }
     if (action === "reset") {
-        // Resetting discards rules the human wrote, so it is confirmed wherever
-        // there is someone to confirm it.
         if (ctx.hasUI && denyRules.hasOverride()) {
             const confirmed = await ctx.ui.confirm(RESET_TITLE, "Every write-deny rule you added or removed will be forgotten.");
             if (!confirmed) {
@@ -187,7 +168,6 @@ async function handleDeny(denyRules, ctx, action, rest) {
     }
     ctx.ui.notify(`Unknown /harness-settings sandbox deny action: ${action}\n\n${DENY_USAGE}`, "error");
 }
-/** Run one rule change and show either the new rule set or why it was refused. */
 function announce(ctx, change) {
     try {
         ctx.ui.notify(formatDenyRuleReport(change()), "info");
@@ -217,7 +197,6 @@ const COMPLETION_DESCRIPTIONS = {
     rules: "Open the write-deny rule manager",
     diagnostics: "Collect and analyze local redacted permission observations",
 };
-/** Argument completions for `/harness-settings sandbox`, including the `deny` actions. */
 export function sandboxArgumentCompletions(argumentPrefix) {
     const prefix = argumentPrefix.trimStart().toLowerCase();
     const denyPrefix = /^deny(\s|$)/.test(prefix) ? prefix.replace(/^deny\s*/, "") : undefined;

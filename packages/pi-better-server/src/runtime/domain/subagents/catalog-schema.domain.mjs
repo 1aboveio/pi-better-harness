@@ -1,31 +1,11 @@
 // Generated fixed launch domain from packages/pi-better-subagents/catalog-schema.ts. Do not edit directly.
-/**
- * Portable pi-agent/v1 definitions.
- *
- * Markdown body plus YAML frontmatter. This module is pure: no filesystem, no
- * Pi APIs, and no child launch. Operations and resolution import these types
- * directly; the extension entrypoint is intentionally not wired here.
- *
- * Portable preferences (model, effort, tier) are catalog data. They are not
- * host execution controls and do not grant tools, sandbox modes, or presets.
- */
 import { isAlias, isCollection, isMap, isPair, isScalar, parseDocument, stringify } from "yaml";
 import { THINKING_LEVELS } from "./thinking.domain.mjs";
 import { parseSupervisorToolAllowlist } from "./supervisor-tool-policy.domain.mjs";
 export const CATALOG_SCHEMA_VERSION = "pi-agent/v1";
 export const PREFERENCE_KEYS = ["model", "effort", "tier"];
-/**
- * Every key `defaults` (roles) and `overrides` (agents) may carry. `skills` is
- * added here but is not a `PreferenceKey`: model resolution consumes preferences,
- * while skill exposure is reproduced by the launcher from the definition.
- */
 export const DEFINITION_PREFERENCE_KEYS = [...PREFERENCE_KEYS, "skills"];
-/** Closed set of thinking levels shared with the existing subagent parser. */
 export const EFFORT_LEVELS = THINKING_LEVELS;
-/**
- * Top-level keys that describe host execution. The catalog preserves them and
- * blocks launch; it never treats them as enforced permissions or tool presets.
- */
 export const HOST_EXECUTION_CONTROL_KEYS = [
     "sandbox",
     "sandbox_mode",
@@ -60,11 +40,6 @@ export const PARSER_LIMITS = {
     maxDescriptionLength: 2_000,
     maxStringLength: 64 * 1024,
 };
-/**
- * Approved bundled-role defaults from DEV-23. Short model names in the product
- * table are OpenAI model ids; stored values use the provider/model form the
- * runtime already uses. Tiers are catalog policy, not benchmark rankings.
- */
 export const APPROVED_ROLE_DEFAULTS = [
     { id: "role.researcher", name: "Researcher", model: "openai/gpt-6.1-terra", effort: "medium", tier: "balanced" },
     { id: "role.explorer", name: "Explorer", model: "openai/gpt-6-luna", effort: "medium", tier: "efficient" },
@@ -112,7 +87,6 @@ export const DiagnosticCodes = {
 const ID_PATTERN = /^(role|agent)\.[a-z0-9]+(?:[.-][a-z0-9]+)*$/;
 const MODEL_PATTERN = /^[a-z0-9][a-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const TIER_PATTERN = /^[a-z][a-z0-9-]{0,32}$/;
-/** POSIX absolute, or a Windows drive/UNC path. */
 const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
 const SECRET_KEY = /^(api[_-]?key|apikey|secret|password|passwd|token|access[_-]?token|refresh[_-]?token|credential|credentials|authorization|auth|databaseurl|connectionstring|dsn)$/i;
 const MULTI_ROLE_KEYS = new Set(["roleIds", "baseRoles", "baseRole", "inherits", "roles"]);
@@ -152,32 +126,19 @@ export function kindForId(id) {
         return "agent";
     return undefined;
 }
-/** Prefix every role id carries. Stored ids and files keep it; people type and read the short name. */
 export const ROLE_ID_PREFIX = "role.";
-/** Short, user-facing role name: `role.developer` becomes `developer`. Any other id is returned unchanged. */
 export function shortRoleName(id) {
     return id.startsWith(ROLE_ID_PREFIX) ? id.slice(ROLE_ID_PREFIX.length) : id;
 }
-/**
- * Canonical role id for a value typed into a `role` field. Trimmed and
- * lowercased; a bare name gains the `role.` prefix, so `Developer` becomes
- * `role.developer`. The result always starts with `role.`, so a role field
- * can never select an `agent.*` named agent.
- */
 export function canonicalRoleId(value) {
     const trimmed = value.trim().toLowerCase();
     if (trimmed === "")
         return trimmed;
     return trimmed.startsWith(ROLE_ID_PREFIX) ? trimmed : `${ROLE_ID_PREFIX}${trimmed}`;
 }
-/** Canonical named-agent id: trimmed and lowercased, since ids are lowercase-only. */
 export function canonicalAgentId(value) {
     return value.trim().toLowerCase();
 }
-/**
- * Canonical id for a field that takes either kind, such as `agents_catalog`
- * inspect. An `agent.` id (any case) is lowercased; anything else is read as a role.
- */
 export function canonicalCatalogId(value) {
     const lowered = value.trim().toLowerCase();
     return lowered.startsWith("agent.") ? lowered : canonicalRoleId(lowered);
@@ -192,7 +153,6 @@ export function setAgentOverride(agent, key, value) {
         return { ...agent, overrides: { ...agent.overrides, effort: value } };
     return { ...agent, overrides: { ...agent.overrides, tier: value } };
 }
-/** Delete one override key so the next resolution inherits that field again. */
 export function removeAgentOverride(agent, key) {
     const overrides = { ...agent.overrides };
     delete overrides[key];
@@ -215,20 +175,16 @@ export function updateAgentOverrides(agent, patch) {
         overrides.effort = set.effort;
     if (Object.prototype.hasOwnProperty.call(set, "tier") && set.tier !== undefined)
         overrides.tier = set.tier;
-    // Skill exposure is a definition value, not a resolution preference, so it
-    // rides the same patch path without joining the model/effort resolution.
     if (Object.prototype.hasOwnProperty.call(set, "skills") && set.skills !== undefined)
         overrides.skills = set.skills;
     return { ...agent, overrides };
 }
-/** The definition's own skill value: undefined inherits, null suppresses, `[]` is none. */
 export function definitionSkillPreference(definition) {
     const preferences = definition.kind === "role" ? definition.defaults : definition.overrides;
     if (!Object.prototype.hasOwnProperty.call(preferences, "skills"))
         return undefined;
     return preferences.skills === null || preferences.skills === undefined ? null : [...preferences.skills];
 }
-/** Absolute definition paths, with the empty selection rejected rather than stored as "none". */
 export function definitionSkillPaths(paths) {
     if (paths.length === 0) {
         throw new Error("Selected skills needs at least one absolute path. Choose No skill catalog for none.");
@@ -244,7 +200,6 @@ export function definitionSkillPaths(paths) {
         return path;
     });
 }
-/** Apply one edit without flattening inherited values or touching other fields. */
 export function applySkillExposure(definition, edit) {
     const paths = edit.mode === "explicit" ? definitionSkillPaths(edit.paths) : undefined;
     const apply = (preferences) => {
@@ -638,11 +593,6 @@ function readInstructionMode(value, diagnostics, sourcePath, id) {
     }
     return mode;
 }
-/**
- * Skill paths in a definition are literal and absolute: a catalog file has no
- * workspace of its own, so a relative path would resolve differently depending
- * on who launches it. Returns undefined for anything that is not such a list.
- */
 function readSkillPaths(value) {
     if (!Array.isArray(value))
         return undefined;
@@ -1009,12 +959,6 @@ function rejectEarly(diagnostics, code, message, sourcePath, markdown) {
     }));
     return { ok: false, diagnostics, ...occupant };
 }
-/**
- * Identity for a rejection that must not run the full parser.
- * Closed, in-limit frontmatter may be parsed. Anything larger, cut off, or
- * containing NUL is only scanned for one plain top-level id inside the
- * frontmatter byte cap. The instruction body is never an identity source.
- */
 function safeEarlyOccupant(markdown) {
     try {
         const source = markdown.charCodeAt(0) === 0xfeff ? markdown.slice(1) : markdown;
@@ -1085,7 +1029,6 @@ function frontmatterSlice(text) {
         return { yaml: rest, closed: false };
     return { yaml: rest.slice(0, closing.index), closed: true };
 }
-/** One unindented plain or quoted id. A trailing comment is kept; aliases and nested keys are not. */
 function occupantFromLines(yaml) {
     const found = [];
     for (const line of yaml.split(/\r?\n/)) {
@@ -1133,12 +1076,6 @@ function plainScalarId(raw) {
         return undefined;
     return ID_PATTERN.test(plain) ? plain : undefined;
 }
-/**
- * Stable id from the top-level `id` key of a parsed document, including when a
- * later field is malformed. Comments and nested values are not identities.
- * Aliases count only when they point at an earlier scalar anchor. Distinct
- * top-level ids are not guessed between.
- */
 function occupantFromDocument(document) {
     if (!isMap(document.contents))
         return {};
@@ -1218,7 +1155,6 @@ function nodesInOrder(root) {
     }
     return ordered;
 }
-/** Iterative cycle check. Shared anchors (a diamond) are not cycles. */
 function yamlGraphIssue(value) {
     const seen = new Set();
     const inStack = new Set();

@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/background-retention.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/background-retention.ts. Do not edit directly.
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_RETENTION_TABLE as TABLE, installEvidencePathFence, pinnedArtifactPaths, recordRetainedPaths } from "./background-retention-evidence.domain.mjs";
 import { requireBackgroundRetentionOptIn } from "./background-retention-transition.domain.mjs";
@@ -21,7 +20,6 @@ export function installBackgroundRetentionFence(ctx) {
     );
     CREATE INDEX background_retention_cancel ON task_cancellation_requests(operation_id) WHERE result_json IS NULL;
     CREATE INDEX background_retention_pin_ref ON evidence_pins(ref) WHERE released_at IS NULL;`);
-    // These guards also cover older SQLite writers that have foreign keys disabled.
     for (const table of ["operations", "wait_dependencies", "evidence_pins", "evidence_reads", "operation_evidence",
         "background_parent_callbacks", "outbox_events", "assignment_cleanup_pending", "task_cancellation_requests"]) {
         const match = `operation_id=NEW.operation_id${table === "operations" ? " OR task_id=NEW.task_id" : ""}`;
@@ -91,7 +89,6 @@ export function previewBackgroundHistory(ctx, cutoff, limit, after, inspect) {
     return { cutoff, eligible: records.filter(record => !record.reasons.length), held: records.filter(record => record.reasons.length),
         nextAfter: rows.length > limit ? records.at(-1).operationId : null };
 }
-/** Commit the reservation before the caller can touch any files. */
 export function reserveBackgroundHistory(ctx, operationId, cutoff, inspect) {
     requireId("operationId", operationId);
     requireCounter("cutoff", cutoff);
@@ -117,7 +114,6 @@ export function reserveBackgroundHistory(ctx, operationId, cutoff, inspect) {
         return { token, reasons };
     });
 }
-/** Recheck references and the exact reservation under the write lock. A throw or crash leaves the committed fence. */
 export function removeBackgroundHistory(ctx, operationId, cutoff, token, remove) {
     return ctx.transaction(() => {
         requireBackgroundRetentionOptIn(ctx);

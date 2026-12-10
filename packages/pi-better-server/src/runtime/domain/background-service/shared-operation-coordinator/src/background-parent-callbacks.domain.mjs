@@ -1,6 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/background-parent-callbacks.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/background-parent-callbacks.ts. Do not edit directly.
-/** Pending parent notifications are obligations, independent of UI retention. */
 import { bumpChangeRevision } from "./discovery.domain.mjs";
 import { mapOperation } from "./rows.domain.mjs";
 import { getRow, getRows, run } from "./sqlite.domain.mjs";
@@ -32,7 +30,6 @@ export function listPendingParentCallbacks(ctx, scope, options = {}) {
         WHERE p.owner_kind='parent-session' AND p.owner_workspace=? AND p.owner_session_id=? AND p.operation_id>? AND o.terminal_revision>0
         ORDER BY p.operation_id LIMIT ?`, ...scopeValues(scope), options.after === undefined ? '' : requireId('after', options.after), pageSize(options.limit)).map(mapOperation);
 }
-/** Transfer one bounded page. An uncertain handoff never reissues the callback. */
 export function claimSharedParentCallbacks(ctx, scope, branchIds, instance) {
     const [workspace, sessionId] = scopeValues(scope);
     const writer = requireId('instance', instance);
@@ -74,7 +71,6 @@ export function listRecentBackgroundTerminals(ctx, options) {
     params.push(pageSize(options.limit));
     return getRows(ctx, `SELECT * FROM operations WHERE ${where} ORDER BY terminal_at,operation_id LIMIT ?`, ...params).map(mapOperation);
 }
-/** Call from the canonical manager in bounded batches, yielding between pages. */
 export function seedPendingParentCallbacks(ctx, options = {}) {
     return ctx.transaction(() => {
         const migration = getRow(ctx, 'SELECT * FROM background_parent_callback_migration WHERE singleton=1');

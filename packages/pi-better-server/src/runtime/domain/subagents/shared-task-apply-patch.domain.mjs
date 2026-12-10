@@ -1,20 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-task-apply-patch.ts. Do not edit directly.
-// Generated from packages/task-sandbox/apply-patch.ts. Do not edit directly.
-/**
- * A guarded `apply_patch`: the Codex patch format, applied only through the
- * task's guarded file operations.
- *
- * Same tool name, parameter schema and patch format as the Codex tool (and
- * `@vanillagreen/pi-codex-minimal-tools`, MIT), so models' habits work. The
- * implementation is this harness's own: it never touches the filesystem
- * directly, so the Project files / Outside project levels, credential rules and
- * protected paths govern it exactly as they govern write, edit and bash.
- *
- * The whole patch is validated first (syntax, file rules, every hunk against
- * the current content). Only then is anything written, one whole file at a
- * time, so no file is ever left half-patched. A failure during the write phase
- * restores what it can and reports exactly what was and was not applied.
- */
 import { dirname, isAbsolute, resolve } from "node:path";
 const BEGIN = "*** Begin Patch";
 const END = "*** End Patch";
@@ -39,7 +23,6 @@ function headerPath(line, prefix, at) {
         throw new PatchError(`Line ${at}: '${prefix.trim()}' needs a path.`);
     return path;
 }
-/** Parse Codex patch text. Throws a PatchError naming the offending line. */
 export function parsePatch(input) {
     if (typeof input !== "string" || !input.trim())
         throw new PatchError("apply_patch needs a non-empty patch in `input`.");
@@ -68,7 +51,7 @@ export function parsePatch(input) {
         if (trimmed.startsWith(ADD)) {
             const path = headerPath(line, ADD, at);
             const body = [];
-            let bare = 0; // Trailing bare empty lines separate sections; inner ones are empty lines.
+            let bare = 0;
             i++;
             while (i < lines.length && !isHeader(lines[i])) {
                 const bodyLine = lines[i];
@@ -101,7 +84,7 @@ export function parsePatch(input) {
             }
             const hunks = [];
             let current;
-            let bare = 0; // Trailing bare empty lines: separators unless more hunk lines follow.
+            let bare = 0;
             while (i < lines.length && !isHeader(lines[i])) {
                 const bodyLine = lines[i];
                 if (bodyLine.startsWith("@@")) {
@@ -127,7 +110,6 @@ export function parsePatch(input) {
                     else if (current.endOfFile && bodyLine !== "")
                         throw new PatchError(`Line ${i + 1}: lines after '${EOF_MARKER}' in ${path}.`);
                     if (bodyLine === "") {
-                        // A bare empty line is an empty context line (models often drop the space).
                         if (!current.endOfFile) {
                             current.lines.push(" ");
                             bare++;
@@ -177,11 +159,9 @@ const normalizers = [
     (line) => line,
     (line) => line.trimEnd(),
     (line) => line.trim(),
-    // Typographic punctuation models sometimes substitute for ASCII.
     (line) => line.trim().replace(/[‐-―−]/g, "-").replace(/[‘’‛]/g, "'")
         .replace(/[“”‟]/g, "\"").replace(/[  -   　]/g, " "),
 ];
-/** First index at or after `from` where `needle` matches, trying stricter comparisons first. */
 function seek(lines, needle, from, endOfFile) {
     if (!needle.length)
         return endOfFile ? lines.length : -1;
@@ -200,7 +180,6 @@ function seek(lines, needle, from, endOfFile) {
     }
     return -1;
 }
-/** Apply every hunk to `content` in order, or throw naming the hunk that does not fit. */
 export function applyHunks(content, hunks, path) {
     const text = splitText(content);
     let cursor = 0;
@@ -216,7 +195,6 @@ export function applyHunks(content, hunks, path) {
         const after = hunk.lines.filter((line) => line[0] !== "-").map((line) => line.slice(1));
         let start;
         if (!before.length) {
-            // Pure insertion: after the anchor, or at the end of the file.
             start = hunk.anchor !== undefined && !hunk.endOfFile ? cursor : text.lines.length;
         }
         else {
@@ -248,10 +226,6 @@ function describe(action) {
         return `delete ${action.path}`;
     return action.moveTo ? `update ${action.path} → ${action.moveTo}` : `update ${action.path}`;
 }
-/**
- * Validate the whole patch against the guarded operations and current files,
- * then write it. Throws a PatchError before any write when anything is wrong.
- */
 export async function applyPatch(input, cwd, ops) {
     const actions = parsePatch(input);
     const files = new Map();
@@ -276,7 +250,6 @@ export async function applyPatch(input, cwd, ops) {
         const message = error instanceof Error ? error.message : String(error);
         throw new PatchError(`apply_patch rejected (${describe(action)}): ${message} Nothing was changed.`);
     };
-    // 1. Validate everything. No write happens in this phase.
     for (const action of actions) {
         try {
             const path = resolvePatchPath(cwd, action.path);
@@ -315,8 +288,6 @@ export async function applyPatch(input, cwd, ops) {
             fail(action, error);
         }
     }
-    // 2. Write whole files first, removals last: a failure part-way then leaves
-    // extra files behind rather than losing content.
     const steps = [];
     for (const [path, state] of files) {
         if (state.current === state.original)
@@ -371,9 +342,7 @@ export async function applyPatch(input, cwd, ops) {
         : { kind: action.kind, path: action.path });
     return { summary: `Applied patch: ${actions.map(describe).join(", ")}.`, changes };
 }
-// ---- tool definition --------------------------------------------------------
 export const APPLY_PATCH_TOOL = "apply_patch";
-/** Same schema as the Codex tool: one `input` string. */
 export const applyPatchParameters = {
     type: "object",
     additionalProperties: false,
@@ -382,7 +351,6 @@ export const applyPatchParameters = {
     },
     required: ["input"],
 };
-/** Every path a patch reads or changes, for serializing with other file tools. */
 export function patchTargets(input, cwd) {
     const paths = new Set();
     for (const action of parsePatch(input)) {
@@ -405,7 +373,6 @@ export function createApplyPatchToolDefinition(cwd, ops, queue) {
             if (!params || typeof params.input !== "string")
                 throw new PatchError("apply_patch requires an `input` string.");
             const input = params.input;
-            // Hold every target's mutation slot so a parallel edit/write cannot interleave.
             const run = (targets) => queue && targets.length
                 ? queue(targets[0], () => run(targets.slice(1)))
                 : applyPatch(input, cwd, ops);

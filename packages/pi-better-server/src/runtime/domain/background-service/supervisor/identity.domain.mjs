@@ -1,35 +1,9 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/supervisor/identity.ts. Do not edit directly.
-/**
- * Process identity rules for the local supervisor.
- *
- * Signalling a numeric pid is only safe when the process behind it is provably
- * the one this task recorded. A live pid is *not* proof: pids are recycled, and
- * "still alive" would let a stop kill an unrelated process. Two kinds of proof
- * exist here:
- *
- * - **Verified identity**: the recorded start token matches what the OS reports
- *   for that pid right now. Required before the caller signals anything.
- * - **Owned handle**: the runner still holds the `ChildProcess` object it
- *   spawned and the child has not exited. The runner may signal that child
- *   directly without a token, because the handle *is* the identity.
- *
- * When no start token is available (for example a platform or sandbox where
- * `ps` cannot run), identity is `unknown`. Callers must refuse to signal, not
- * guess.
- */
 import { processExists } from "../process.domain.mjs";
 import { readProcessStartToken } from "../process-identity.domain.mjs";
 export function readStartToken(pid) {
     return readProcessStartToken(pid);
 }
-/**
- * Decide whether `pid` is provably the recorded process.
- *
- * - `dead` / `absent`: nothing to signal.
- * - `mismatched`: the pid now belongs to a different process; never signal.
- * - `unknown`: alive but unprovable (no recorded or readable start token).
- * - `verified`: safe for the caller to signal.
- */
 export function verifyProcessIdentity(pid, recordedStartToken, reader = readStartToken) {
     if (pid === undefined || !Number.isInteger(pid) || pid <= 0)
         return "absent";
@@ -42,17 +16,6 @@ export function verifyProcessIdentity(pid, recordedStartToken, reader = readStar
         return "unknown";
     return current === recordedStartToken ? "verified" : "mismatched";
 }
-/**
- * Liveness with the same reader the caller uses for signalling.
- *
- * `processIdentityAlive` in production code always reads the OS token directly.
- * A supervisor instance may be given a different reader (a portability or test
- * seam), and it must not decide "alive" with one identity source and "verified"
- * with another: on a platform where the OS token is readable, a fixture token
- * would otherwise make `inspect` call a live command dead and skip cleanup.
- *
- * With the default reader this is exactly `processIdentityAlive`.
- */
 export function identityAlive(pid, recordedStartToken, recordedAt, reader = readStartToken) {
     if (pid === undefined || !Number.isInteger(pid) || pid <= 0)
         return false;
@@ -68,18 +31,9 @@ export function identityAlive(pid, recordedStartToken, recordedAt, reader = read
     }
     return true;
 }
-/** True when the caller may send signals for this verdict. */
 export function identityAllowsSignals(verdict) {
     return verdict === "verified";
 }
-/**
- * Whether the process group still has any member.
- *
- * POSIX keeps a group id reserved while the group is non-empty, which is what
- * makes a group-directed SIGKILL after the leader exited addressable at all.
- * Windows has no process groups in libuv; there the tree is removed with
- * `taskkill /T /F` and this reports false.
- */
 export function processGroupAlive(pgid) {
     if (pgid === undefined || pgid <= 0 || process.platform === "win32")
         return false;
@@ -91,7 +45,6 @@ export function processGroupAlive(pgid) {
         return error.code !== "ESRCH";
     }
 }
-/** Windows has no POSIX group probe. Older cleanup records used that probe there too. */
 export function processGroupExitVerified(pgid, recordedEmpty = false) {
     return process.platform !== "win32" && (recordedEmpty ||
         (pgid !== undefined && Number.isSafeInteger(pgid) && pgid > 0 && !processGroupAlive(pgid)));

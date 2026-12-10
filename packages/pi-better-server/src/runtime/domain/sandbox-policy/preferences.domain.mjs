@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-sandbox/preferences.ts. Do not edit directly.
-/** Persisted foreground-sandbox activation preference. */
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.domain.mjs";
@@ -14,7 +13,6 @@ export class SandboxPreferenceError extends Error {
 export function sandboxPreferencesPath(seams = {}) {
     return harnessSettingsPath(seams);
 }
-/** Read the persisted default. No file means the product default: off. */
 export function readSandboxDefault(seams = {}) {
     const path = sandboxPreferencesPath(seams);
     try {
@@ -38,7 +36,6 @@ function parseSandboxPreferences(parsed, path) {
     }
     return { version: SANDBOX_PREFERENCES_FORMAT_VERSION, default: value.default };
 }
-/** Atomically persist the default used by future sessions. */
 export function writeSandboxDefault(mode, seams = {}) {
     const path = sandboxPreferencesPath(seams);
     try {

@@ -18,13 +18,9 @@ import { formatCallbackFacts } from "./output.domain.mjs";
 import { observeTaskStallAttention } from "./stall-attention.domain.mjs";
 import { FIRST_WATCH_CHECK_WAIT_MS, isTerminalStatus } from "./types.domain.mjs";
 export const DEFAULT_WATCH_TIMEOUT_SECONDS = 15 * 60;
-/** Consecutive blind checks (exit 0, stderr, no condition matched) before a watch is flagged (#359). */
 export const DEFAULT_BLIND_CHECKS = 3;
-/** How long bg_task_watch waits for the first check before returning (#359). */
 export { FIRST_WATCH_CHECK_WAIT_MS } from "./types.domain.mjs";
-/** How to fix a false alarm: some tools write progress or warnings to stderr on success. */
 export const BLIND_CHECK_HINT = "If the stderr is expected (progress or warnings), redirect it (2>/dev/null) or set blind_checks:0.";
-/** Each cached extension factory owns its scheduling and suspension state. */
 export function createBackgroundTaskRuntime(attention = createFailureAttention(), deliverCompletion, admission, sourceWork = (_kind, _id, work) => work(), owned = false) {
     const { resumeFailureAttention, scheduleFailureAttention, stopFailureAttention, suspendFailureAttention } = attention;
     const ownedProcesses = new Map();
@@ -67,27 +63,18 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
     const activeProcessTimeouts = new Set();
     const activeRemoteTasks = new Map();
     const remoteSessionStarts = new Map();
-    /** Tasks whose stop in this instance is waiting on an in-flight tmux start, and kills the session itself. */
     const remoteStopsAwaitingStart = new Set();
     const activePolls = new Set();
     const logRetentionTimers = new Map();
     const LOG_RETENTION_CHECK_MS = 1000;
     const handoffTimers = new Map();
-    // The handoff check backs off from 250 ms to 4 s while the task keeps running,
-    // and returns to 250 ms once its process is gone so the grace period is timed closely.
     const HANDOFF_CHECK_MS = 250;
     const HANDOFF_MAX_CHECK_MS = 4_000;
     const HANDOFF_LOST_GRACE_MS = 5_000;
     let scheduledWorkSuspended = false;
     const REMOTE_SESSION_POLL_MS = 100;
     const BLIND_OPERATION = "watch-blind";
-    /** In-flight first checks of watches launched by this instance, keyed by task id. */
     const firstCheckWaiters = new Map();
-    /**
-     * Wait for a watch's first check, bounded by `timeoutMs` and `signal` (#359). Resolves a pending
-     * outcome when the wait ends first, and undefined when this instance did not launch the watch
-     * or the watch ended without a check.
-     */
     async function awaitFirstWatchCheck(id, timeoutMs = FIRST_WATCH_CHECK_WAIT_MS, signal) {
         const waiter = firstCheckWaiters.get(id);
         if (!waiter)
@@ -99,8 +86,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         let timer;
         let onAbort;
         const timeout = new Promise((resolve) => {
-            // Kept referenced: the launching tool call is waiting on it, and the watch timers are
-            // unref'd, so an unref'd wait could let the event loop drain before the first check.
             timer = setTimeout(() => resolve("timeout"), Math.max(0, timeoutMs));
         });
         const aborted = new Promise((resolve) => {
@@ -127,30 +112,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         firstCheckWaiters.delete(id);
         waiter.resolve(check);
     }
-    /**
-     * Stop this extension instance's scheduled work when its session shuts down (#324).
-     *
-     * Pi emits session_shutdown for /reload, /new, /resume, fork, session switch,
-     * and quit, and the next session loads a fresh extension instance. Work left in
-     * the old instance runs with no active session, so a task finishing there used to
-     * have its completion callback durably suppressed ("active session identity is
-     * unavailable") and the next session never heard about it.
-     *
-     * After suspension this instance schedules nothing and notifies nothing. Work
-     * already in flight (a child's close listener, a remote tmux bootstrap/start, a
-     * timeout kill) still records its result in metadata, but leaves the callback to
-     * the instance that resumes the task. Processes are not stopped.
-     *
-     * Resume is per callback origin: session_start resumes only tasks whose origin
-     * (cwd and session id) matches the new session. After /reload that is every task
-     * of the session. After switching to another session, the previous session's
-     * tasks keep running, but their watches do not poll, remote tmux output is not
-     * collected, and their `timeout_seconds` deadlines are not enforced until that
-     * session is active again; an overdue deadline is enforced immediately on resume.
-     * A local process that exits meanwhile, while this Pi process is still running,
-     * is recorded as terminal and its callback is delivered when its session resumes;
-     * after Pi quits, a resumed task whose process is gone is marked lost instead.
-     */
     function suspendScheduledWork() {
         scheduledWorkSuspended = true;
         for (const timer of watcherTimers.values())
@@ -168,30 +129,17 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         remoteSessionTimers.clear();
         processTimeoutTimers.clear();
         logRetentionTimers.clear();
-        // A launch still waiting on a first check that will not run here reports it as still running.
         for (const id of [...firstCheckWaiters.keys()])
             settleFirstCheck(id, "suspended");
         suspendFailureAttention();
     }
-    /** Allow scheduling again; called at session_start before running tasks are resumed. */
     function resumeScheduledWork() {
         scheduledWorkSuspended = false;
         resumeFailureAttention();
     }
-    /**
-     * Persist the launch-time per-command cap with the task metadata. Reload and
-     * resume go through `readMeta`, so the value travels as ordinary JSON and the
-     * task keeps the cap it launched under.
-     */
     function withCommandPolicy(meta, seconds) {
         return seconds === undefined ? meta : { ...meta, commandTimeoutSeconds: seconds };
     }
-    /**
-     * The step gate applies to a shell command only (#619). A direct argv launch already
-     * reports the real exit code, and a structured SSH command runs under remote
-     * semantics the local gate cannot observe, so both are refused rather than silently
-     * ignored: a gate that quietly does nothing is the masking bug it exists to fix.
-     */
     function stepGateRefusal(params) {
         if (params.require_successful_steps !== true)
             return undefined;
@@ -206,21 +154,14 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         }
         return undefined;
     }
-    /** Read the gate verdict bash wrote at the end of the task log (#619). */
     function readStepGateFailure(meta) {
         try {
             return parseStepGateFailure(readFileSync(meta.logPath, "utf8"), meta.id);
         }
         catch {
-            // A swept temp dir or an unreadable log costs the reason, never the verdict.
             return undefined;
         }
     }
-    /**
-     * The command actually spawned for a gated task: bash runs the gate script and
-     * `eval`s the operator's own command from `STEP_GATE_COMMAND_ENV`. Meta keeps the
-     * operator's command verbatim, so status, log, and recovery never show the wrapper.
-     */
     function withStepGate(spec, id, gated) {
         if (!gated)
             return spec;
@@ -230,13 +171,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         const value = meta.commandTimeoutSeconds;
         return isCommandTimeoutSeconds(value) ? value : undefined;
     }
-    /**
-     * A cap that was persisted but is not a valid number of seconds.
-     *
-     * Metadata can be edited or written by an older build, so a present-but-invalid
-     * value must not quietly mean "unlimited": the task fails closed on resume
-     * instead of running without the cap the operator asked for.
-     */
     function invalidPersistedCommandCap(meta) {
         if (meta.commandTimeoutSeconds === undefined || isCommandTimeoutSeconds(meta.commandTimeoutSeconds))
             return undefined;
@@ -244,20 +178,13 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
     }
     function spawnTask(pi, params, defaultCwd, callbackOrigin, getActiveSession, dependencies = {}) {
         admission?.assert();
-        // Resolved before any task directory, log, or metadata exists so a blocked
-        // launch leaves nothing behind. Structured SSH must also honor launch restrictions.
         const intent = readTaskIntent(params);
-        // A gate that could only be silently ignored is refused before any task state exists (#619).
         const stepGateRefused = stepGateRefusal(params);
         if (stepGateRefused)
             throw new Error(stepGateRefused);
         const stepGated = params.require_successful_steps === true;
         const cwd = params.cwd ?? defaultCwd;
         const sandboxPlan = resolveForegroundSandboxPlan(pi, !!params.ssh, params);
-        // The application/shell switches apply before any task state exists, so a
-        // refused launch leaves no id, directory, or metadata behind. Structured SSH
-        // is checked here too, because its command is a remote shell command. The
-        // launch cwd is passed so a relative alias resolves where the task will run.
         assertBackgroundExecutionAllowed(params, sandboxPlan, { remote: Boolean(params.ssh), cwd });
         const commandLimits = backgroundExecutionLimits(sandboxPlan);
         const resolvedWindowsShell = params.ssh || (owned && params.shell === false) ? undefined : resolveWindowsLaunchShell(pi);
@@ -285,8 +212,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             ? commandSpec
             : confineCommandSpec(commandSpec, sandboxPlan, sandboxProfilePathFor(id), {}, (line) => sandboxNotices.push(line));
         const tmuxBacked = remoteTask?.metadata.remote.session === "tmux";
-        // Outside project = Write or Write & delete can change files outside the
-        // project: start an APFS local snapshot (macOS, background, never blocks).
         const snapshot = !remoteTask && sandboxPlan.confined ? takeRecoverySnapshot(sandboxPlan.permissions) : undefined;
         const spawned = tmuxBacked
             ? undefined
@@ -297,7 +222,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             try {
                 appendLine(logPath, `--- ${line} ---`);
             }
-            catch { /* log gone */ }
+            catch { }
         }
         if (snapshot?.started) {
             void snapshot.done.then((outcome) => {
@@ -305,7 +230,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
                     try {
                         appendLine(logPath, `--- recovery snapshot failed (task continues): ${outcome.detail} ---`);
                     }
-                    catch { /* log gone */ }
+                    catch { }
                 }
             });
         }
@@ -383,10 +308,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
                 enforceLogRetention(latest);
                 if (isTerminalStatus(latest.status))
                     return;
-                // The gate's own marker names the failing step (#619). It never decides the
-                // verdict: bash errexit already exits with that step's code (and the gate's EXIT
-                // trap forces it when a command disabled errexit), so a missing marker loses the
-                // reason, not the failure.
                 const stepGateFailure = latest.requireSuccessfulSteps ? readStepGateFailure(latest) : undefined;
                 const detail = `Process exited with code ${exitCode ?? "unknown"}${signal ? ` (${signal})` : ""}`;
                 if (exitCode !== 0) {
@@ -465,10 +386,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             if (!afterStart)
                 return;
             if (afterStart.status !== "running" || afterStart.stopRequestedAt) {
-                // Stopped (or timed out) while the start was in flight. A stop in this instance awaited the
-                // attempt and kills the session itself. Anything else could not see the attempt: a stop from
-                // an instance loaded by /reload, or a deadline that found the session not yet started. Only
-                // this launch can still reach the session it may just have created, so it kills it (#332).
                 if (!remoteStopsAwaitingStart.has(id))
                     await killSessionStartedAfterStop(afterStart, remoteTask);
                 return;
@@ -492,7 +409,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             failRemoteTask(pi, id, error, getActiveSession);
         }
     }
-    /** Kill a tmux session whose start completed after its task stopped; a failed start may still have left it running. */
     async function killSessionStartedAfterStop(meta, remoteTask) {
         const session = `remote tmux session ${meta.remote?.sessionName} on ${meta.ssh?.target}`;
         try {
@@ -700,16 +616,12 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             void notifyTerminal(pi, meta, getActiveSession);
             return meta;
         }
-        // A corrupt persisted cap must never resume as an unlimited command. Fail
-        // the task before any timer, poll, or launch is scheduled.
         const invalidCap = invalidPersistedCommandCap(meta);
         if (invalidCap) {
             finalize(meta, { status: "failed", reason: invalidCap }, pi, getActiveSession);
             return meta;
         }
         scheduleFailureAttention(pi, meta.id, getActiveSession);
-        // Same Pi process: an earlier (reloaded or switched-away) extension instance may
-        // still hold this task's child or in-flight remote work and record its result.
         const ownedByThisProcess = meta.spawnPid === process.pid && meta.spawnPidStartTime === currentProcessStartToken();
         if (meta.spawnPid !== process.pid || meta.spawnPidStartTime !== currentProcessStartToken()) {
             meta.spawnPid = process.pid;
@@ -719,8 +631,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         scheduleLogRetention(pi, meta.id, getActiveSession);
         const remoteTask = resolvePersistedRemoteTask(meta, dependencies.remoteRunner);
         if (meta.kind === "command_watch") {
-            // Shared display refreshes can revisit an already supervised watch. They
-            // must not replace its captured interval with a new immediate poll.
             if (watcherTimers.has(meta.id) || activePolls.has(meta.id))
                 return meta;
             scheduleWatch(pi, meta.id, 0, getActiveSession, remoteTask
@@ -732,14 +642,11 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             activeRemoteTasks.set(meta.id, remoteTask);
             scheduleRemoteSessionPoll(pi, meta.id, 0, getActiveSession);
             scheduleProcessKill(pi, meta, getActiveSession);
-            // An earlier instance's in-flight timeout kill may still finalize it.
             if (ownedByThisProcess)
                 scheduleHandoff(pi, meta.id, getActiveSession);
             return meta;
         }
         if (ownedByThisProcess) {
-            // A dead pid is not yet "lost" here: the earlier instance's close listener may
-            // still record the real exit. The handoff marks it lost after a grace period.
             scheduleHandoff(pi, meta.id, getActiveSession, remoteTask);
         }
         else if (meta.pid && !processExists(meta.pid)) {
@@ -749,12 +656,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         scheduleProcessKill(pi, meta, getActiveSession);
         return meta;
     }
-    /**
-     * Watch a task whose driver may still be an earlier instance in this process: a
-     * local child's close listener, or a remote tmux launch that was mid-bootstrap.
-     * Deliver the completion once it is recorded terminal, and take over remote
-     * polling once the tmux session is recorded as started (#324).
-     */
     function scheduleHandoff(pi, id, getActiveSession, remoteTask) {
         stopHandoff(id);
         if (scheduledWorkSuspended)
@@ -883,7 +784,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             try {
                 await remoteStartAttempt;
             }
-            catch { /* A failed SSH result can still leave the detached session running. */ }
+            catch { }
             finally {
                 remoteStopsAwaitingStart.delete(id);
             }
@@ -976,9 +877,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
                 return;
             }
             const timeoutMs = remainingDeadlineMs(meta.deadlineAt);
-            // The policy cap bounds one check, never the watch's whole lifetime. The
-            // smaller of it and the caller's remaining timeout_seconds wins, and a
-            // caller's timeout_seconds:0 cannot disable the policy cap.
             const capMs = commandCapMs(meta);
             const pollTimeoutMs = capMs === undefined ? timeoutMs : timeoutMs === undefined ? capMs : Math.min(timeoutMs, capMs);
             const capBound = capMs !== undefined && (timeoutMs === undefined || capMs < timeoutMs);
@@ -1001,7 +899,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
                 exitCode: result.exitCode, signal: result.signal, durationMs: Math.max(0, result.endedAt - result.startedAt),
                 ...(result.timedOut ? { timedOut: true } : {}), stdout: result.stdout, stderr: result.stderr,
             };
-            // A poll that was in flight when the session shut down belongs to a stale instance.
             if (scheduledWorkSuspended || ownedStops.has(id))
                 return;
             appendWatchResult(meta.logPath, result);
@@ -1036,7 +933,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
                     return;
                 }
             }
-            // Evaluate both conditions before deciding whether either can terminate the watch.
             const failure = latest.failureWhen ? evaluateCondition(latest.failureWhen, result) : undefined;
             const success = latest.successWhen ? evaluateCondition(latest.successWhen, result) : undefined;
             for (const [name, match] of [["failure_when", failure], ["success_when", success]]) {
@@ -1125,17 +1021,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             }
         }
     }
-    /**
-     * Blind-check rule (#359). A check that exits 0, writes stderr, and matches neither condition
-     * is probably broken: it prints an error and then reports "still pending" forever (the real
-     * incident was a gcloud --format error followed by `exit 0`). After `blindChecks` such checks
-     * in a row, record one actionable incident; the existing attention path wakes the parent once.
-     * The watch keeps running. A later check with empty stderr, whatever its exit code (including a
-     * non-zero, SSH-transport-failed or condition-error check), or one matching a condition,
-     * recovers it; those failures are recorded as their own incidents. Any other check (non-zero
-     * with stderr) resets the count and leaves the incident open. A clean pending check (exit 0,
-     * no stderr) never counts.
-     */
     function observeBlindCheck(meta, result, pollKey, check) {
         const threshold = meta.blindChecks ?? DEFAULT_BLIND_CHECKS;
         const stderr = result.stderr.trim();
@@ -1152,7 +1037,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             return;
         const lastLine = stderr.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1) ?? "";
         const clipped = lastLine.length > 240 ? `${lastLine.slice(0, 239)}…` : lastLine;
-        // The summary is capped in compact rows; the stderr line rides as evidence, which rows show whole.
         recordFailure(meta, BLIND_OPERATION, `Blind watch check: ${streak} checks in a row exited 0 with stderr and matched no condition; the check may be broken. The watch keeps running.`, pollKey, { category: "blind-check", at: result.endedAt, evidence: `latest stderr: ${clipped} · ${BLIND_CHECK_HINT}` });
     }
     function finalize(meta, terminal, pi, getActiveSession) {
@@ -1209,25 +1093,16 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             return undefined;
         return Math.max(1, deadlineAt - Date.now());
     }
-    /** A validated persisted per-command cap, in milliseconds. */
     function commandCapMs(meta) {
         const seconds = persistedCommandCapSeconds(meta);
         if (seconds === undefined)
             return undefined;
         return Math.max(1, Math.round(seconds * 1000));
     }
-    /**
-     * When a spawned task's command hits the policy cap.
-     *
-     * A spawn task is one command, so the cap runs from the launch (`startedAt`). A
-     * resumed task keeps that same snapshot, which is why the cap is measured from
-     * the persisted start rather than from the moment of resume.
-     */
     function commandCapDeadlineMs(meta) {
         const capMs = commandCapMs(meta);
         return capMs === undefined ? undefined : meta.startedAt + capMs;
     }
-    /** The smaller of the caller's whole-task deadline and the policy cap. */
     function processKillDeadlineMs(meta) {
         const capDeadlineAt = commandCapDeadlineMs(meta);
         if (capDeadlineAt === undefined)
@@ -1236,7 +1111,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             return capDeadlineAt;
         return Math.min(capDeadlineAt, meta.deadlineAt);
     }
-    /** True when the cap, not the caller's timeout_seconds, ends this command first. */
     function capEndsFirst(meta) {
         const capDeadlineAt = commandCapDeadlineMs(meta);
         return capDeadlineAt !== undefined && (meta.deadlineAt === undefined || capDeadlineAt < meta.deadlineAt);
@@ -1332,7 +1206,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
                 }
                 catch (error) {
                     reason = `timeout; could not terminate local process tree: ${readableError(error)}`;
-                    // The task is still running: this is a stop failure, reported as such.
                     recordStopError(meta, reason);
                     return;
                 }
@@ -1353,8 +1226,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
     }
     async function notifyTerminal(pi, meta, getActiveSession) {
         observeTaskStallAttention(readMeta(meta.id) ?? meta);
-        // A suspended instance has no active session: delivering or suppressing here would
-        // be wrong either way. The instance that resumes the task delivers it (#324).
         if (scheduledWorkSuspended)
             return;
         if (meta.callback === false || meta.callbackSentAt || meta.callbackSuppressedAt)
@@ -1362,9 +1233,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         const latest = readMeta(meta.id) ?? meta;
         if (latest.callback === false || latest.callbackSentAt || latest.callbackSuppressedAt)
             return;
-        // Cancellation is an explicit action by the agent or user, so a completion
-        // wakeup would be noise. Record the suppression durably so the session_start
-        // replay path never fires a callback for a cancelled task either.
         if (latest.status === "cancelled") {
             latest.callbackSuppressedAt = Date.now();
             latest.callbackSuppressedReason = "task was cancelled; no completion callback is needed";
@@ -1382,8 +1250,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             source: "background-task",
             id: latest.id,
             label,
-            // Lifecycle plus an attention count; the incident text rides failureRows
-            // with exact counts, so the status field is never a clipped summary (#323).
             status: pending
                 ? `${latest.status}; ${pending.incidents.length} incident${pending.incidents.length === 1 ? "" : "s"} need${pending.incidents.length === 1 ? "s" : ""} attention`
                 : latest.status,
@@ -1440,9 +1306,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         return undefined;
     }
     function commandSpecFromMeta(meta) {
-        // A task that launched under a sandbox re-runs the wrapper it captured then,
-        // not whatever the foreground policy says now — including after a resume in a
-        // later Pi session.
         if (meta.launchArgv?.length) {
             return {
                 argv: meta.launchArgv,
@@ -1459,7 +1322,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             env: meta.env,
         };
     }
-    /** Record a launch vector only when confinement actually rewrote the spec. */
     function launchArgvOf(commandSpec, launchSpec) {
         return launchSpec === commandSpec ? undefined : launchSpec.argv;
     }
@@ -1499,16 +1361,12 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             const log = statSync(meta.logPath);
             const mtimeMs = Math.trunc(log.mtimeMs);
             const maintenance = meta.logMaintenance?.mtimeMs === mtimeMs && meta.logMaintenance.size === log.size;
-            // A watch's log only records its own polls, so its mtime is poll activity and
-            // never evidence that the watch's observed outcome moved. Spawned processes
-            // keep taking real log writes as progress.
             if (meta.kind !== "command_watch" && !maintenance && mtimeMs > (meta.lastProgressAt ?? meta.startedAt)) {
                 meta.lastProgressAt = mtimeMs;
                 writeMeta(meta);
             }
         }
         catch {
-            // Logs are optional progress evidence; retention still proceeds if absent.
         }
         const compacted = retainLogTail(meta.logPath, resolveMaxLogBytes(meta.maxLogBytes));
         if (!compacted)
@@ -1520,18 +1378,15 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             const log = statSync(meta.logPath);
             meta.logMaintenance = { mtimeMs: Math.trunc(log.mtimeMs), size: log.size };
         }
-        catch { /* Missing log remains an evidence gap. */ }
+        catch { }
         writeMeta(meta);
     }
-    /** Results whose capture loss is already counted; one poll result is counted once. */
     const countedCaptureResults = new WeakSet();
     function applyCaptureOverflow(meta, result) {
         const stdout = result.stdoutDiscardedBytes ?? 0;
         const stderr = result.stderrDiscardedBytes ?? 0;
         if (!result.captureTruncated && stdout === 0 && stderr === 0)
             return;
-        // pollWatch counts a result before evaluating conditions, and finalize sees
-        // the same result again when that poll ends the watch.
         if (countedCaptureResults.has(result))
             return;
         countedCaptureResults.add(result);
@@ -1548,13 +1403,6 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             return result.stdout.slice(0, 4000);
         }
     }
-    /**
-     * A watch's state clock advances only when its observed outcome changes. The
-     * poll itself is activity (`lastCheckedAt`), not progress, so a stationary
-     * watch still becomes quiet and then a suspected stall while it keeps polling.
-     * A record with no current fingerprint is adopted without moving the clock, so
-     * an upgrade or reload cannot keep resetting that silence.
-     */
     function observeWatchOutcome(meta, result) {
         const fingerprint = watchOutcomeFingerprint(result);
         const prior = meta.watchFingerprint;
@@ -1571,5 +1419,4 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
     return { awaitFirstWatchCheck, suspendScheduledWork, resumeScheduledWork, spawnTask, startWatchTask, resumeRunningTask, stopTask };
 }
 const defaultRuntime = createBackgroundTaskRuntime(defaultAttention);
-/** Compatibility for callers using the original singleton API. */
 export const { awaitFirstWatchCheck, suspendScheduledWork, resumeScheduledWork, spawnTask, startWatchTask, resumeRunningTask, stopTask } = defaultRuntime;

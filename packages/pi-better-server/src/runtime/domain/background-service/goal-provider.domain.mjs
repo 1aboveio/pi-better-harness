@@ -43,8 +43,6 @@ export function registerBackgroundTasksGoalProvider(pi, directActivity) {
                 const deadlines = [activity.nextDeadline, snapshot.nextDeadline].filter((value) => typeof value === "number" && value > Date.now());
                 return { ...activity, nextDeadline: deadlines.length ? Math.min(...deadlines) : null };
             },
-            // A durable operation change must refresh Goal activity even though it
-            // never writes a mutable legacy registry meta.
             onActivityChanged: (notify, ctx) => {
                 const offRuntime = onBackgroundObservation(pi, notify);
                 const offMeta = onMetaChanged(meta => {

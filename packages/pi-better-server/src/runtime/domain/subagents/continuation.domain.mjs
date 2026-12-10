@@ -1,60 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-subagents/continuation.ts. Do not edit directly.
 import { hasWorkspaceCheckpoint } from "./isolated-workspace.domain.mjs";
-/**
- * Subagent continuation.
- *
- * A subagent attempt is one detached `pi -p` process; its conversation is a
- * saved native session JSONL that outlives the process. Continuation keeps the
- * conversation and allocates a NEW attempt, so old logs, results, callback
- * markers, and timing records stay intact under their own run id.
- *
- * A completed attempt and an interrupted attempt stopped by `subagent_stop`
- * (status `killed`) are both continuable: stopping ends an execution, not the
- * saved conversation or the uncommitted workspace it leaves behind. The stopped
- * attempt is never rewritten; the next attempt keeps `rootRunId` and records
- * `resumedFrom`, so the interruption and its recovery stay distinguishable.
- *
- * This module owns the four seams that decision needs and that the rest of the
- * package must not duplicate:
- *
- * 1. **Saved-conversation identity.** Find the exact JSONL for a session id and
- *    prove its header still names that id and the expected workspace. Pi's
- *    `--session` opens a missing path by creating a fresh conversation, so a
- *    continuation validates first and refuses instead of silently replacing
- *    history.
- * 2. **Launch recipe.** Capture the effective launch (tools, exclusions,
- *    clean/nesting/approval intent, confinement, model, effort, role identity,
- *    workspace intent) on run metadata.
- * 3. **Explicit retention.** `retain_session` records a bounded promise that a
- *    completed conversation and its workspace stay out of cleanup until a
- *    foreground session releases it. Retention lives in the existing runtime
- *    storage, so system-temp reaping can still remove it; a missing
- *    conversation refuses.
- *
- * Foreground-session ownership is provenance, not an authorization boundary:
- * Pi sessions are ordinary files on disk, so any foreground session that can
- * name a continuable attempt with a verifiable saved conversation, workspace,
- * and launch recipe may continue it (or release its optional retention). The new
- * attempt records the INVOKING foreground as its callback origin and its
- * permission admission is re-resolved from the current profile, so continuing
- * transfers the run to the caller instead of borrowing the original owner's
- * authority.
- * 4. **Conversation writer lease.** A cross-process token lease held from
- *    admission through child lifetime and finalization. Duplicate continuations
- *    of one conversation admit exactly one writer. Lease-path and retention
- *    mutations run inside a short kernel-owned per-conversation transaction, so
- *    stale recovery cannot expose an empty path to a competing admission.
- *    Stale leases are recovered only with process-identity or terminal-attempt
- *    evidence, and never while the attempt's own detached child is still alive:
- *    the lease holder and the writer are different processes, so the holder
- *    dying is not quiescence. Missing attempt metadata is also not quiescence —
- *    the launch path spawns before publishing it — so that state needs an
- *    explicit operator recovery.
- *
- * No worker, RPC daemon, or new poller exists between attempts: the next
- * attempt is an ordinary detached launch, and a parked owner occupies no
- * capacity slot.
- */
 import { randomBytes } from "node:crypto";
 import { closeSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, } from "node:fs";
 import { dirname, join } from "node:path";
@@ -63,14 +8,12 @@ import { baseDir, listMetas, processStartToken, readMeta, } from "./registry.dom
 import { processExists } from "./spawn.domain.mjs";
 import { durableSubagentRoot } from "./session-store.domain.mjs";
 const nodeRequire = createRequire(import.meta.url);
-/** A continuation that cannot proceed. The message is the model-facing refusal. */
 export class ContinuationError extends Error {
     constructor(message) {
         super(message);
         this.name = "ContinuationError";
     }
 }
-/** Header lines are small; this bound only prevents reading a whole session. */
 const SESSION_HEADER_BYTES = 256 * 1024;
 function canonicalPath(path) {
     try {
@@ -80,7 +23,6 @@ function canonicalPath(path) {
         return path;
     }
 }
-/** First JSON line of a session file, or undefined when it is not a session header. */
 export function readSessionHeader(path) {
     let fd;
     try {
@@ -107,15 +49,10 @@ export function readSessionHeader(path) {
             try {
                 closeSync(fd);
             }
-            catch { /* read-only handle */ }
+            catch { }
         }
     }
 }
-/**
- * Find the saved conversation for `sessionId` and prove it still belongs to
- * this attempt's workspace. Ambiguity is refused, never guessed: a wrong file
- * would silently continue someone else's history.
- */
 export function findSavedConversation(options) {
     const { sessionDir, sessionId, expectedCwd } = options;
     if (!isSafeRunId(sessionId))
@@ -129,10 +66,6 @@ export function findSavedConversation(options) {
     }
     const matches = [];
     let headerCwd;
-    // Pi names session files `<timestamp>_<sessionId>.jsonl`. Try that exact
-    // suffix first so a resume does not read the header prefix of every
-    // conversation in a busy session directory; fall back to a header scan for
-    // renamed or foreign layouts instead of guessing.
     const direct = names.filter((name) => name.endsWith(`_${sessionId}.jsonl`));
     if (direct.length > 1)
         return { kind: "ambiguous", paths: direct.map((name) => join(sessionDir, name)).sort() };
@@ -169,21 +102,16 @@ export function findSavedConversation(options) {
     }
     return { kind: "ok", conversation: { sessionId, path, cwd: recorded } };
 }
-// ---- launch recipe -------------------------------------------------------
-/** Freeze the effective launch of one attempt for later continuation. */
 export function buildLaunchRecipe(input) {
     const recipe = { version: 1, ...input };
     if (input.excludeTools === "")
         delete recipe.excludeTools;
     if (input.sandboxDir === "")
         delete recipe.sandboxDir;
-    // Absent means discovery. Never write an explicit undefined key, so a recipe
-    // that inherited skills reads back exactly like one written before #664.
     if (input.skills === undefined)
         delete recipe.skills;
     return recipe;
 }
-/** Compare implementation identity separately from current permission admission. */
 export function assertContinuationExtensions(priorId, recipe, baseArgs, trusted) {
     const expected = recipe.baseExtensionArgs ?? recipe.extensionArgs;
     if (expected && JSON.stringify(baseArgs) !== JSON.stringify(expected)) {
@@ -254,11 +182,10 @@ function writeRetention(record) {
         try {
             unlinkSync(temp);
         }
-        catch { /* best effort */ }
+        catch { }
         throw error;
     }
 }
-/** Every parseable retention record, including released ones. */
 export function listRetentionRecords() {
     let names;
     try {
@@ -280,7 +207,6 @@ export function listRetentionRecords() {
     }
     return records;
 }
-/** Session ids whose conversation and workspace must survive cleanup. */
 export function retainedSessionIds() {
     const ids = new Set();
     for (const record of listRetentionRecords()) {
@@ -289,7 +215,6 @@ export function retainedSessionIds() {
     }
     return ids;
 }
-/** Run ids belonging to a retained conversation (every attempt, not just the root). */
 export function retainedRunIds(metas = listMetas()) {
     const sessions = retainedSessionIds();
     const ids = new Set();
@@ -301,7 +226,6 @@ export function retainedRunIds(metas = listMetas()) {
     }
     return ids;
 }
-/** Record an explicit retention request. An existing record keeps its first timestamp. */
 export function retainConversation(options) {
     return withConversationMutation(options.sessionId, () => {
         const existing = readRetention(options.sessionId);
@@ -320,12 +244,8 @@ export function retainConversation(options) {
         return record;
     }, { waitMs: RETENTION_LOCK_WAIT_MS });
 }
-/** Extend retention to a continuation attempt, but never revive a released one. */
 export function refreshRetentionForAttempt(options) {
     return withConversationMutation(options.sessionId, () => {
-        // Read and write inside one critical section: a release acknowledged by
-        // another process before this section began is visible to the re-read
-        // and is never overwritten by an attempt refresh.
         const existing = readRetention(options.sessionId);
         if (!existing || existing.releasedAt !== undefined)
             return undefined;
@@ -334,12 +254,8 @@ export function refreshRetentionForAttempt(options) {
         return record;
     }, { waitMs: RETENTION_LOCK_WAIT_MS });
 }
-/** Mark a validated retention record released. Deletion is left to normal cleanup. */
 export function markRetentionReleased(record, origin, now = Date.now()) {
     return withConversationMutation(record.sessionId, () => {
-        // Re-read under the same lock the refresh path uses. An acknowledged
-        // release is monotonic: it is never revived by a stale attempt refresh
-        // that was planned before this section.
         const current = readRetention(record.sessionId) ?? record;
         if (current.releasedAt !== undefined)
             return current;
@@ -352,15 +268,6 @@ export function markRetentionReleased(record, origin, now = Date.now()) {
         return released;
     }, { waitMs: RETENTION_LOCK_WAIT_MS });
 }
-// ---- ownership and continuation plan ------------------------------------
-/**
- * True when `origin` is the foreground session recorded on the run.
- *
- * This is a provenance/labelling helper, deliberately NOT an admission gate: a
- * different foreground session may continue a continuable attempt (see the
- * module header). Callers that need to route a notification use it to decide
- * which foreground a run belongs to, not to deny an operation.
- */
 export function ownedByOrigin(meta, origin) {
     const recorded = meta.callbackOrigin;
     if (!origin?.sessionId || typeof origin.cwd !== "string")
@@ -381,25 +288,7 @@ function isActiveAttempt(meta) {
     const status = effectiveAttemptStatus(meta);
     return status === "running" || status === "orphaned";
 }
-/**
- * Terminal statuses whose saved conversation may be reopened by a new attempt.
- * A stopped (`killed`) run is an interrupted execution, not a destroyed
- * conversation; other terminal outcomes keep their existing refusal.
- */
 const CONTINUABLE_STATUSES = new Set(["completed", "killed"]);
-/**
- * A recorded writer that may still be appending to the conversation.
- *
- * A fresh launch opens a brand-new session and takes no lease, so a killed
- * attempt can be recorded terminal while its child is still alive (for example
- * SIGTERM is pending behind SIGSTOP). In that state no lease blocks the next
- * writer. Check the prior attempt explicitly — the active-sibling scan excludes
- * it — plus every same-conversation attempt that is not known to have exited.
- * `completed`/`failed` attempts are omitted because their compact durable
- * records drop the process-start identity, so a recycled pid could otherwise
- * block an unrelated conversation. `recordedWriterLive` applies the same pid
- * and start-token evidence the conversation lease uses.
- */
 function findLiveConversationWriter(prior, others, probe) {
     const candidates = [
         prior,
@@ -410,20 +299,10 @@ function findLiveConversationWriter(prior, others, probe) {
     ];
     return candidates.find((meta) => recordedWriterLive(meta, probe));
 }
-/**
- * Validate one continuable attempt for continuation and return the exact
- * conversation plus frozen recipe to relaunch. Every refusal is fail-closed:
- * nothing is spawned and no history is created or replaced.
- */
 export function planContinuation(options) {
     const { id, prior, origin, others } = options;
     if (!prior)
         throw refusal(id, "no such run id.");
-    // The invoking foreground is still required, because the new attempt's
-    // completion callback and navigator entry are routed to it. It is not
-    // required to be the attempt's original owner: the saved session, workspace,
-    // and recipe are the thing being continued, and Pi sessions are shared
-    // on-disk state rather than a per-foreground boundary.
     if (!origin?.sessionId)
         throw refusal(id, "the active foreground session identity is unavailable.");
     if (!CONTINUABLE_STATUSES.has(prior.status)) {
@@ -439,9 +318,6 @@ export function planContinuation(options) {
     const active = others.find((meta) => meta.sessionId === prior.sessionId && meta.id !== prior.id && isActiveAttempt(meta));
     if (active)
         throw refusal(id, `attempt ${active.id} is still active in the same conversation; stop it first.`);
-    // A killed record means stop was requested, not that the writer exited. A
-    // fresh launch has no lease, so this check is the only admission barrier
-    // while the prior child can still append to the saved conversation.
     const writer = findLiveConversationWriter(prior, others, options.probe);
     if (writer) {
         throw refusal(id, `attempt ${writer.id} is still active and may still be writing the conversation (pid ${writer.pid}); wait for it to exit before continuing.`);
@@ -484,15 +360,10 @@ export function planContinuation(options) {
             throw refusal(id, `its saved conversation cannot be verified: ${lookup.detail}.`);
     }
 }
-/** Validate an explicit retention release. Returns the record to mark released. */
 export function planRetentionRelease(options) {
     const { id, prior, origin, others } = options;
     if (!prior)
         throw new ContinuationError(`Cannot release ${id}: no such run id.`);
-    // Release is the same on-disk convenience promise as continuation: any
-    // foreground that can name the attempt may drop optional retention. The
-    // invoking identity is still required, because the record keeps `releasedBy`
-    // and the decision must be attributable to a real foreground session.
     if (!origin?.sessionId)
         throw new ContinuationError(`Cannot release ${id}: the active foreground session identity is unavailable.`);
     const record = readRetention(prior.sessionId);
@@ -506,27 +377,17 @@ export function planRetentionRelease(options) {
         throw new ContinuationError(`Cannot release ${id}: attempt ${active.id} is still active in the same conversation. Stop it first.`);
     return record;
 }
-// ---- cross-process conversation writer lease -----------------------------
 export class ConversationBusyError extends Error {
     constructor(message) {
         super(message);
         this.name = "ConversationBusyError";
     }
 }
-/** A live holder must be visible for this long before its terminal attempt frees the lease. */
 const TERMINAL_ATTEMPT_RECLAIM_MS = 5_000;
 const UNPARSABLE_LEASE_GRACE_MS = 1_000;
-/** Admission is fail-fast: another foreground mutation is a refusal, not a wait. */
 const ADMISSION_LOCK_WAIT_MS = 0;
-/** Release and retention are short cleanup decisions; wait briefly for their lock. */
 const RELEASE_LOCK_WAIT_MS = 1_000;
 const RETENTION_LOCK_WAIT_MS = 1_000;
-/**
- * Stable writer-lease root, independent of TMPDIR: a conversation is ordinary
- * on-disk Pi state, so a foreground that restarts under a different temp root
- * must still see the one writer slot. Retention records stay in the volatile
- * registry as before.
- */
 export function conversationLeaseDir() {
     return join(durableSubagentRoot(), "conversation-leases");
 }
@@ -536,13 +397,6 @@ function leasePathFor(sessionId) {
 function errnoOf(error) {
     return error.code;
 }
-// ---- per-conversation mutation lock --------------------------------------
-/**
- * Refuse rather than proceed when the kernel lock that makes lease and
- * retention mutations serial cannot be created. Node 24 ships `node:sqlite`;
- * on a runtime without it the one-writer guarantee is unavailable, so every
- * admission, release, and retention write fails closed instead of racing.
- */
 export class ConversationLockUnavailableError extends Error {
     constructor(message) {
         super(message);
@@ -591,30 +445,9 @@ function isSqliteBusy(error) {
     const message = error instanceof Error ? error.message : String(error);
     return /database is locked|SQLITE_BUSY/i.test(message);
 }
-/**
- * Stable transaction file for one conversation. It is never renamed or deleted
- * while the conversation is in use: SQLite's reserved lock lives in this file,
- * and the kernel drops that lock when its holder exits.
- */
 function conversationMutationPath(sessionId) {
     return join(conversationLeaseDir(), `${sessionId}.mutations.sqlite`);
 }
-/**
- * Serialize one conversation's lease-path and retention mutations across
- * processes with a short kernel-owned critical section.
- *
- * The body runs while SQLite holds `BEGIN IMMEDIATE` on the conversation's
- * stable transaction file. No other process can enter a conversation mutation
- * at the same time, so a reclaim cannot expose an empty lease path to an
- * admission, and a retention refresh cannot publish a stale unreleased record
- * over an acknowledged release. The transaction is released immediately after
- * the body returns: it covers the mutation, never the detached child's lifetime.
- *
- * `waitMs` defaults to 0 so admission fails fast. Callers that own cleanup may
- * pass a small budget. A body must not call another public conversation
- * mutation for the same conversation; private `*Unlocked` helpers exist for
- * that reason and keep the lock non-reentrant.
- */
 export function withConversationMutation(sessionId, body, options = {}) {
     if (!isSafeRunId(sessionId))
         throw new Error("Invalid session id for a conversation mutation.");
@@ -645,7 +478,7 @@ export function withConversationMutation(sessionId, body, options = {}) {
         try {
             db.close();
         }
-        catch { /* preserve the lock error */ }
+        catch { }
         throw error;
     }
     let result;
@@ -656,11 +489,11 @@ export function withConversationMutation(sessionId, body, options = {}) {
         try {
             db.exec("ROLLBACK");
         }
-        catch { /* closing rolls back too */ }
+        catch { }
         try {
             db.close();
         }
-        catch { /* preserve the body error */ }
+        catch { }
         throw error;
     }
     try {
@@ -690,7 +523,6 @@ function parseLeasePayload(raw) {
         return undefined;
     return payload;
 }
-/** Metadata of the attempt a lease names, when that id is a real run id. */
 function readAttemptMeta(attemptId) {
     if (!isSafeRunId(attemptId))
         return undefined;
@@ -701,20 +533,6 @@ function readAttemptMeta(attemptId) {
         return undefined;
     }
 }
-/**
- * Whether the attempt's recorded child may still be writing the conversation.
- *
- * The lease is taken by the supervising pi process, but the writer is the
- * detached child it spawned: a supervisor can exit — normally, by crash, or as a
- * `killed`/`lost` record whose kill has not landed — while its child keeps
- * appending to the saved session. Recorded process-start identity is compared so
- * a recycled pid cannot stand in for the old writer; an unavailable token proves
- * nothing and counts as alive.
- *
- * The process group is deliberately not writer evidence: only the child pi writes
- * the session, and treating a surviving tool descendant as a writer would strand
- * the conversation until that descendant exits.
- */
 function recordedWriterLive(meta, probe) {
     const pid = meta.pid;
     if (typeof pid !== "number" || pid <= 0 || !processExists(pid))
@@ -726,27 +544,12 @@ function recordedWriterLive(meta, probe) {
         return true;
     return current === meta.pidStartTime;
 }
-/** True when the held pid now belongs to an unrelated process. */
 function holderRecycled(payload, probe) {
     if (payload.start === undefined)
         return false;
     const current = (probe?.startToken ?? processStartToken)(payload.pid);
     return current !== undefined && current !== payload.start;
 }
-/**
- * Whether an existing lease may be recovered. Conservative by design: a live
- * holder keeps its lease unless its recorded start identity proves pid
- * recycling, and a dead or recycled holder is still not quiescence while the
- * attempt's own child is alive. That child outlives the process that took the
- * lease, so it is checked before any creator-death or terminal-status
- * conclusion, including `killed`/`lost` whose kill may not have landed yet.
- *
- * A missing attempt record proves nothing about the child: the launch sequence
- * acquires the lease, spawns the detached child, and only then publishes
- * metadata. A dead holder with no record can therefore be a live writer whose
- * supervisor crashed in that window. Such a lease is refused until an operator
- * explicitly recovers the conversation or starts a new one.
- */
 function leaseReclaimable(leasePath, raw, now, probe, explicitRecovery = false) {
     const payload = parseLeasePayload(raw);
     if (!payload) {
@@ -766,8 +569,6 @@ function leaseReclaimable(leasePath, raw, now, probe, explicitRecovery = false) 
     if (!meta) {
         if (!explicitRecovery)
             return false;
-        // Even an explicit recovery keeps the same grace for this process's own
-        // just-published lease, so an in-flight admission is not stolen from.
         if (own && now - payload.at < TERMINAL_ATTEMPT_RECLAIM_MS)
             return false;
         return true;
@@ -796,16 +597,6 @@ function readLeaseRaw(leasePath) {
         throw error;
     }
 }
-/**
- * Publish one complete lease at its path. The caller holds the conversation
- * mutation lock, so an existing lease was either judged recoverable or
- * admission already refused.
- *
- * A fresh path is published with a hard link (never overwriting an unknown
- * holder). Reclaiming an existing path atomically renames the new complete
- * lease over it, so no reader — including cleanup, which does not take this
- * lock — can observe an empty path while a stale holder is being replaced.
- */
 function publishLeaseUnlocked(leasePath, serialized, replace) {
     const creating = join(dirname(leasePath), `.${randomBytes(8).toString("hex")}.creating`);
     writeFileSync(creating, serialized, { mode: 0o600, flag: "wx" });
@@ -819,7 +610,7 @@ function publishLeaseUnlocked(leasePath, serialized, replace) {
         try {
             unlinkSync(creating);
         }
-        catch { /* best effort */ }
+        catch { }
         if (errnoOf(error) === "EEXIST") {
             throw new ConversationBusyError("Conversation lease changed during a serialized admission.");
         }
@@ -829,10 +620,9 @@ function publishLeaseUnlocked(leasePath, serialized, replace) {
         try {
             unlinkSync(creating);
         }
-        catch { /* best effort */ }
+        catch { }
     }
 }
-/** Remove only the exact lease this holder published. Caller holds the lock. */
 function releaseLeaseUnlocked(leasePath, serialized) {
     const observed = readLeaseRaw(leasePath);
     if (observed === undefined || observed !== serialized)
@@ -845,21 +635,6 @@ function releaseLeaseUnlocked(leasePath, serialized) {
             throw error;
     }
 }
-/**
- * Acquire the conversation writer lease.
- *
- * Admission is one serialized critical section: existing bytes are inspected
- * and a recoverable lease is replaced atomically with this holder's complete
- * lease before the transaction ends. No other admission can enter the section,
- * and the path is never empty during replacement, which is what makes stale
- * recovery unable to displace a newer holder or admit a second writer.
- *
- * `waitMs` defaults to 0 so duplicate admission fails fast instead of stalling
- * the foreground event loop. `explicitRecovery` is an operator escape for a
- * conversation whose writer evidence is permanently unavailable (for example a
- * supervisor killed between spawning its child and publishing metadata); it is
- * never used by ordinary continuation.
- */
 export function acquireConversationLease(options) {
     const { sessionId, attemptId } = options;
     if (!isSafeRunId(sessionId))
@@ -909,7 +684,6 @@ export function acquireConversationLease(options) {
         throw error;
     }
 }
-/** Test/diagnostic seam: the lease currently published for a conversation. */
 export function readConversationLease(sessionId) {
     if (!isSafeRunId(sessionId))
         return undefined;
@@ -922,7 +696,6 @@ export function readConversationLease(sessionId) {
         return undefined;
     }
 }
-/** Release exact undispatched server ownership under the ordinary conversation lock. */
 export function releaseUnspawnedConversationLease(input) {
     return withConversationMutation(input.sessionId, () => {
         const lease = readConversationLease(input.sessionId);

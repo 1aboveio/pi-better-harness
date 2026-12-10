@@ -5,12 +5,6 @@ import { failurePath } from "./failures.domain.mjs";
 import { captureGapsFor, pageTaskLog, readLog } from "./logs.domain.mjs";
 import { belongsToOrigin, inspectMeta, listTaskRecords, originOf } from "./registry.domain.mjs";
 import { formatBackgroundTaskStall, observeBackgroundTaskStall } from "./stall.domain.mjs";
-/**
- * Issue #312 consumer budgets. Defaults follow OUTPUT-POLICY / shared
- * `OUTPUT_BUDGET_BYTES`. Explicit larger pages clamp to `OUTPUT_BUDGET_MAX_BYTES`
- * (hard caps). Totals are UTF-8 bytes of the whole model-facing `content`,
- * including headers, failures, gaps, and continuation.
- */
 export const BACKGROUND_OUTPUT_BUDGET_BYTES = {
     status: OUTPUT_BUDGET_BYTES.status,
     log: OUTPUT_BUDGET_BYTES.log,
@@ -30,7 +24,6 @@ export function listEntryLimit(limit = DEFAULT_LIST_ENTRIES) {
     return Math.max(1, Math.min(Math.floor(limit), MAX_LIST_ENTRIES));
 }
 const STATUS_EXCERPT_ROWS = 3;
-/** Longest incident preview a list lead-in may show; the rest is on bg_task_status. */
 const LIST_LEAD_PREVIEW_BYTES = 200;
 export function backgroundBudget(surface, requested) {
     const fallback = BACKGROUND_OUTPUT_BUDGET_BYTES[surface];
@@ -62,7 +55,6 @@ function stringifyObserved(value) {
         return oneLine(String(value), 200);
     }
 }
-/** Cursor scope: pagination and revision cursors never cross session scopes. */
 function scopeKey(options) {
     return sessionScopeKey({ all: options.all, unavailable: options.sessionUnavailable, origin: options.origin, processId: process.pid });
 }
@@ -83,13 +75,7 @@ function taskGaps(meta) {
 function failureStateFor(id) {
     return readFailureState(failurePath(id));
 }
-/**
- * Failure section computed for the exact bytes the envelope grants it: whole
- * incident rows when they fit, otherwise a count line (total / shown /
- * omitted) with an incident cursor that resumes at the first byte not shown.
- */
 function incidentSection(id, options, state = failureStateFor(id), detail = "compact") {
-    // Only what needs action is listed; history (expected, closed) is one count line without a cursor.
     if (!formatIncidentSummary(state, { maxBytes: Number.MAX_SAFE_INTEGER }).text)
         return undefined;
     const resource = incidentResource(scopeKey(options), id);
@@ -134,7 +120,6 @@ function resultFields(meta) {
         return {};
     return meta.result;
 }
-/** Decision facts: stop error, matched condition and observed value, exit/signal, recorded error. */
 function formatDecision(meta) {
     const lines = [];
     if (meta.status === "running" && meta.stopError) {
@@ -146,13 +131,10 @@ function formatDecision(meta) {
         lines.push(formatCondition(result.matchedCondition, result.matchedValue));
     }
     if (meta.lastExitCode !== undefined || meta.lastSignal) {
-        // A gated task's exit can be a failing step's code rather than the last command's (#619).
         const gate = meta.stepGateFailure ? " (step gate)" : "";
         lines.push(`exit=${meta.lastExitCode ?? "null"}${meta.lastSignal ? ` signal=${meta.lastSignal}` : ""}${gate}`);
     }
     if (meta.stepGateFailure) {
-        // "stopped at that step" is the usual errexit case; a differing shell exit means the
-        // command disabled errexit and the gate's EXIT override or the command decided the exit.
         const gate = meta.stepGateFailure;
         const ending = gate.shellExitCode === null
             ? "the shell exit is unknown"
@@ -177,10 +159,6 @@ export function formatOwnedProcessCleanup(cleanup) {
         case "posix-group-unverified": return "Original POSIX process group termination is unconfirmed. Whole-tree cleanup is unproven.";
     }
 }
-/**
- * Completion-callback facts (no env/command dump). Incident rows are passed
- * whole so the batch can count exactly which it shows.
- */
 export function formatCallbackFacts(meta) {
     const state = failureStateFor(meta.id);
     const pending = pendingFailureAttention(state, Date.now(), { terminal: true });
@@ -190,9 +168,6 @@ export function formatCallbackFacts(meta) {
         meta.logDiscardedBytes ? `retention discarded ${meta.logDiscardedBytes} bytes; not recoverable` : undefined,
         meta.captureDiscardedBytes ? `capture overflow discarded ${meta.captureDiscardedBytes} bytes; not full history` : undefined,
     ].filter((line) => Boolean(line));
-    // History (expected and closed incidents) is not a row, but the callback still says it exists, so a
-    // declared expected exit is not read as a plain failure. It leads the decision: a tight callback
-    // budget keeps a prefix of the decision, and this short line must survive it (#332).
     const history = actionableFailures(state).length ? historyTailLine(state) : quietFailureLine(state);
     const decision = [history, pendingAttentionNote(state, incidents), formatDecision(meta), ...gapLines].filter(Boolean).join("\n") || undefined;
     return {
@@ -269,7 +244,6 @@ function identityLine(meta) {
     const stop = meta.status === "running" && meta.stopError ? " · stop failed" : "";
     return `Background task ${meta.id} is ${meta.status}${stop}.`;
 }
-/** Lifecycle, result, and retained-log facts. A deleted or rewritten log is a change. */
 function contentRevision(meta, stall) {
     return lifecycleContentRevision([
         stall ? [stall.state, stall.observedAt ?? null] : null,
@@ -299,13 +273,9 @@ export function assembleBackgroundContent(input) {
         maxBytes,
         sections: input.sections,
         verbatim: input.verbatim,
-        // Explicit evidence pages always advance: half the page is held for bytes.
-        // Explicit evidence pages and list rows always get room: half the page
-        // is held back from failure/diagnostic sections.
         verbatimReserve: input.surface === "rawPage" || input.surface === "list" ? Math.floor(maxBytes / 2) : undefined,
         gaps: input.gaps,
         statusCursor: input.statusCursor,
-        // ADR 0006 surface contract: background summaries lead with failures.
         failureFirst: true,
     }).text;
 }
@@ -348,11 +318,6 @@ function formatOwnershipGap(id, kind, options) {
         gaps: [{ kind: "read", detail: kind === "foreign" ? "foreign-session" : "ownership-unavailable" }],
     });
 }
-/**
- * Refusal for a mutation (stop, clear) of a task outside the current session
- * scope. Mutations use the same ownership rule as reads (#322): only an owned
- * task changes; nothing about a foreign or unverifiable task is disclosed.
- */
 export function formatMutationRefusal(id, kind, action, options) {
     const verb = action === "stop" ? "stopped" : "dismissed";
     const detail = kind === "foreign"
@@ -370,12 +335,6 @@ export function formatMutationRefusal(id, kind, action, options) {
         gaps: [{ kind: "read", detail: kind === "foreign" ? "foreign-session" : "ownership-unavailable" }],
     });
 }
-/**
- * Current-session ownership, shared by reads and mutations. Without a current
- * session id, ownership is only verified for a task this process launched with
- * the same sessionless origin; a legacy task with no recorded origin is never
- * assumed to be ours.
- */
 export function classifyOwnership(meta, options) {
     if (options.all === true)
         return "allow";
@@ -409,14 +368,6 @@ function asInspection(inspection, idOrOptions) {
     const meta = inspection;
     return { id: meta.id, meta, found: true, readable: true };
 }
-/**
- * Launch result. For a watch, `firstCheck` reports its first check (#359): the check's result,
- * or why the launch stopped waiting while it was still running.
- *
- * The first check gets whatever the status budget leaves after the rest of the launch text, so
- * nothing else is clipped for it. The log path is kept whole or dropped whole: a clipped path
- * looks valid but points nowhere.
- */
 export function formatLaunch(meta, firstCheck) {
     const label = meta.name ? `${meta.name} (${meta.id})` : meta.id;
     const remoteLines = [
@@ -461,11 +412,6 @@ function pendingFirstCheckText(check) {
             return `First check still running after ${formatDuration(check.waitedMs)}; the watch continues in the background. Check it later with bg_task_status.`;
     }
 }
-/**
- * The first check of a watch in at most `maxBytes` (#359). What matters most is kept first: the
- * outcome, the exit-0-with-stderr warning, the newest stderr lines, then the newest stdout lines,
- * so stdout is cut first. Lines are shown oldest to newest.
- */
 export function formatFirstWatchCheck(meta, check, maxBytes = Number.MAX_SAFE_INTEGER) {
     if ("pending" in check)
         return pendingFirstCheckText(check);
@@ -494,7 +440,6 @@ export function formatFirstWatchCheck(meta, check, maxBytes = Number.MAX_SAFE_IN
         return omitted > 0 ? `(${omitted} output line${omitted === 1 ? "" : "s"} omitted; see bg_task_log)` : undefined;
     };
     const fits = () => utf8ByteLength([render(), omissionNote()].filter(Boolean).join("\n")) <= maxBytes;
-    // Newest first within each stream; each kept line goes in front to stay in order.
     for (const line of [...stderr].reverse()) {
         keptErr.unshift(line);
         if (!fits()) {
@@ -538,13 +483,6 @@ function redactedVerbose(meta, options) {
         ...body,
     };
 }
-/**
- * Verbose metadata is explicit evidence under the raw-page budget. When the
- * whole document fits it is returned as plain JSON; otherwise it is paged
- * with a caller cursor like any other retained evidence.
- */
-/** Bounded raw metadata for canonical supervisor tasks. These records contain no
- * environment values and do not invent legacy process ownership fields. */
 export function formatDurableStatusMetadata(meta, options) {
     const json = JSON.stringify(meta, null, 2);
     if (!options.cursor && utf8ByteLength(json) <= backgroundBudget("rawPage", options.maxBytes))
@@ -560,8 +498,6 @@ function formatVerbose(meta, options) {
     const resource = `verbose:${scopeKey(options)}:${meta.id}`;
     if (!options.cursor && utf8ByteLength(json) <= backgroundBudget("rawPage", options.maxBytes))
         return json;
-    // Live process samples are not part of the paged document: CPU/state changes
-    // must not invalidate continuation, even when diagnostics is omitted next time.
     const stableJson = JSON.stringify(redactedVerbose(meta, { ...options, processDiagnostics: undefined }), null, 2);
     return assembleBackgroundContent({
         surface: "rawPage",
@@ -573,15 +509,9 @@ function formatVerbose(meta, options) {
         verbatim: (budget) => pageVerbatimText(stableJson, { cursor: options.cursor, maxBytes: budget, resource }),
     });
 }
-/** Retained raw log pages for this task in this scope. */
 function rawLogPage(meta, options, cursor, budget) {
     return pageTaskLog(meta, { cursor, maxBytes: budget, resource: `log:${scopeKey(options)}:${meta.id}` });
 }
-/**
- * A compact newest-rows excerpt. When earlier rows, older bytes, or a long
- * line's prefix are not shown, the page says so and its cursor starts a raw
- * page at the oldest retained byte (bg_task_log), so nothing is hidden.
- */
 function excerptPage(meta, options, log, budget) {
     const text = log.text || "(log is empty)";
     const encoded = utf8ByteLength(text);
@@ -620,9 +550,6 @@ export function formatStatus(inspection, idOrOptions, maybeOptions) {
         return formatOwnershipGap(meta.id, ownership, options);
     if (isIncidentCursor(options.cursor) || options.history)
         return assembleIncidentPage(meta, options);
-    // A page cursor from another view of this task continues that view instead
-    // of resetting a status revision (#323): a raw/file cursor pages the log,
-    // a text cursor pages verbose metadata.
     const pageKind = cursorKind(options.cursor);
     if (pageKind === "f")
         return formatLog(meta.id, { ...options, raw: true });
@@ -630,8 +557,6 @@ export function formatStatus(inspection, idOrOptions, maybeOptions) {
         return formatVerbose(meta, options);
     if (options.verbose)
         return formatVerbose(meta, options);
-    // A bg_task_list page cursor pages the list, not this task: say so rather than report it as a
-    // stale status cursor (#332).
     const listCursor = pageKind === "l";
     const state = failureStateFor(meta.id);
     const stall = meta.status === "running" ? observeBackgroundTaskStall(meta) : undefined;
@@ -660,8 +585,6 @@ export function formatStatus(inspection, idOrOptions, maybeOptions) {
         });
     }
     const log = readLog(meta.logPath, STATUS_EXCERPT_ROWS);
-    // Change/reset and read-gap facts are short and decision-relevant: they are
-    // budgeted with the decision section, ahead of long incident rows.
     const changeFacts = [
         ...(listCursor ? ["cursor ignored: it is a bg_task_list page cursor; pass it to bg_task_list, or pass this status's statusCursor here."] : []),
         ...(revision.change === "failure" ? ["change=failure"] : []),
@@ -696,7 +619,6 @@ export function formatLog(id, options = {}) {
         return formatOwnershipGap(meta.id, ownership, options);
     const fileCursor = cursorKind(options.cursor) === "f";
     const raw = options.raw === true || options.tailLines === 0 || fileCursor;
-    // Raw evidence keeps whole excerpts and evidence paths.
     const failure = incidentSection(id, options, undefined, raw ? "full" : "compact");
     if (raw) {
         return assembleBackgroundContent({
@@ -855,15 +777,12 @@ export function formatList(options = {}, index = listTaskRecords(), direct) {
     }
     const failing = candidates.filter((meta) => incidentsOf(meta.id) > 0);
     const withIncidents = failing.length;
-    // One leading incident (the newest failing task's top row), then a count:
-    // failures lead the surface without repeating a paragraph per task.
     const listFailure = (budget) => {
         const newest = failing[0];
         if (!newest)
             return undefined;
         const count = `${withIncidents} task${withIncidents === 1 ? "" : "s"}${page ? " on this page" : ""} with unresolved incidents; newest ${newest.id} has ${incidentsOf(newest.id)}. Full incidents: bg_task_status id=${newest.id}.`;
         const top = formatFailureLines(states.get(newest.id))[0] ?? "";
-        // The lead-in is a pointer, not the incident page: at most a short preview.
         const room = Math.min(LIST_LEAD_PREVIEW_BYTES, budget - utf8ByteLength(count) - 1);
         if (room < 48 || !top)
             return count;

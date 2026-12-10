@@ -1,12 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/agent-commands.ts. Do not edit directly.
-/**
- * `/harness-settings agents` list, show/inspect, create, reload, and import-codex.
- *
- * Lifecycle registers `registerAgentCommands`. This module does not edit the
- * extension entry and does not launch children. Import and ambiguous choices
- * write nothing unless the required confirmation is actually collected.
- * Personal scope is the default. Project scope is explicit and trusted-only.
- */
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { presentCatalog, presentCatalogEntry } from "./agent-inspection.domain.mjs";
@@ -47,7 +39,6 @@ export function registerAgentCommands(pi, deps = {}) {
         },
     });
 }
-/** Slash commands and settings shortcuts must resolve against the same live context. */
 export function executeAgentsCommandContext(args, ctx, deps = {}) {
     deps.propagateCommandContext?.(ctx);
     const discoveredSkills = deps.discoverSkills?.(ctx) ?? deps.discoveredSkills;
@@ -60,10 +51,6 @@ export function executeAgentsCommandContext(args, ctx, deps = {}) {
         ui: ctx.ui,
     }, discoveredSkills ? { ...deps, discoveredSkills } : deps);
 }
-/**
- * Older Pi versions do not expose `ctx.scopedModels`, so they retain the
- * unscoped picker. Current hosts use an empty array when no scope is configured.
- */
 function scopedModelsFromContext(ctx) {
     const scoped = ctx.scopedModels;
     return Array.isArray(scoped) ? scoped : [];
@@ -119,7 +106,6 @@ export async function executeAgentsCommand(args, host, deps = {}) {
                 for (const changed of listeners)
                     changed();
             });
-            // A queued update or revocation can arrive before subscribe resolves.
             if (!subscriptionChanged)
                 state.snapshot = initialSnapshot;
             return await executeAgentsCommand(args, host, { ...deps, sharedState: state });
@@ -679,7 +665,6 @@ function finish(host, commandResult) {
         host.ui.notify(commandResult.message, level);
     }
     catch {
-        /* Notification is not a write. */
     }
     return commandResult;
 }
@@ -809,7 +794,6 @@ async function finishInspection(host, commandResult, deps) {
             return commandResult;
         }
         catch {
-            // A non-interactive host may expose custom() without supporting overlays.
         }
     }
     return finish(host, commandResult);

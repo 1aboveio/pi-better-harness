@@ -104,9 +104,7 @@ function acquire(path) {
     }
     throw new Error(`Cannot lock catalog settings at ${path}.`);
 }
-/** Replace only this id's own preferences; null explicitly clears a definition value. */
 export function writeCatalogPreferences(root, id, value) {
-    // Validate literal input before touching disk; updater callbacks run under the lock.
     const selected = typeof value === "function" ? (preferences(id, {}), undefined) : preferences(id, value);
     root = resolve(root);
     const path = join(root, "settings.json");
@@ -114,7 +112,6 @@ export function writeCatalogPreferences(root, id, value) {
     let pending;
     try {
         if (!checkRoot(root)) {
-            // Do not create the caller's user/project configuration directories.
             try {
                 mkdirSync(root, { mode: 0o700 });
             }
