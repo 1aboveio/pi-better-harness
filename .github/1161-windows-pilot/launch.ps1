@@ -40,6 +40,11 @@ if ($LASTEXITCODE -ne 0 -or $npmHash -ne 'ztsxKxt/kkIaAs+2i0GU6I+DRmUdrNasxTZKJe
 }
 tar.exe -xzf $archive -C $tool
 if ($LASTEXITCODE -ne 0) { throw 'npm archive extraction failed.' }
+$seed = Join-Path $root 'npm-seed'
+& $node "$PSScriptRoot/seed-cache.mjs" "$tool/package/bin/npm-cli.js" $seed > "$evidence/seed.stdout" 2> "$evidence/seed.stderr"
+if ($LASTEXITCODE -ne 0) { throw "Public npm seed failed with exit $LASTEXITCODE. See seed.stdout and seed.stderr." }
+$seedContent = Join-Path $seed '_cacache/content-v2'
+if (!(Test-Path -LiteralPath $seedContent -PathType Container)) { throw 'Missing verified npm seed content.' }
 $files = @(
     $driver,
     'scripts/performance/installed-runtime-observations.mjs',
@@ -66,8 +71,10 @@ foreach ($side in @('baseline', 'candidate')) {
     New-Item -ItemType Directory -Path $fixture,$exchange,$output | Out-Null
     Copy-Item -LiteralPath $node -Destination "$fixture/node.exe"
     Copy-Item -LiteralPath $tool -Destination "$fixture/npm-tool" -Recurse
+    # Each ordinary account receives only the verified content bytes, under its existing fixture ACL.
+    Copy-Item -LiteralPath $seedContent -Destination "$fixture/seed-content-v2" -Recurse
     Copy-Item -LiteralPath "$PSScriptRoot/$side","$PSScriptRoot/pi" -Destination $fixture -Recurse
-    foreach ($file in @('pins.json','adapter.mjs','native.mjs','blocked-driver.mjs','run.mjs')) {
+    foreach ($file in @('pins.json','adapter.mjs','native.mjs','blocked-driver.mjs','run.mjs','npm-offline.mjs')) {
         Copy-Item -LiteralPath "$PSScriptRoot/$file" -Destination $fixture
     }
     foreach ($file in $files) {

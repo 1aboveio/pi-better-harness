@@ -3,12 +3,14 @@ import { execFileSync, fork } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { adaptDriver, driverSha256 } from './adapter.mjs';
 import { idleAccounting, windowsAccounting } from './native.mjs';
+import { offlineInstall } from './npm-offline.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const [side, username, profile] = process.argv.slice(2);
@@ -30,6 +32,7 @@ const cache = join(root, 'cache');
 const temp = join(root, 'tmp');
 mkdirSync(root);
 for (const path of [prepared, cache, temp]) mkdirSync(path);
+cpSync(join(here, 'seed-content-v2'), join(cache, '_cacache/content-v2'), { recursive: true });
 const read = path => readFileSync(path);
 const json = path => JSON.parse(read(path));
 const hash = (bytes, name = 'sha256', output = 'hex') => createHash(name).update(bytes).digest(output);
@@ -40,12 +43,9 @@ const npmCli = join(here, 'npm-tool/package/bin/npm-cli.js');
 const env = { SystemRoot: systemRoot, WINDIR: systemRoot, ComSpec: join(system, 'cmd.exe'),
   PATH: `${dirname(process.execPath)};${system}`, HOME: profile, USERPROFILE: profile,
   APPDATA: join(profile, 'AppData', 'Roaming'), LOCALAPPDATA: join(profile, 'AppData', 'Local'),
-  TMPDIR: temp, TMP: temp, TEMP: temp, LC_ALL: 'C', npm_config_cache: cache,
+  TMPDIR: temp, TMP: temp, TEMP: temp, LC_ALL: 'C', npm_config_cache: cache, npm_config_offline: 'true',
   npm_config_userconfig: join(root, 'npmrc'), npm_config_globalconfig: join(root, 'global-npmrc') };
-function npm(args, cwd) {
-  return execFileSync(process.execPath, [npmCli, ...args], { env, cwd, timeout: 180000, windowsHide: true, encoding: 'utf8' });
-}
-assert.equal(npm(['--version'], root).trim(), '11.19.1');
+assert.equal(execFileSync(process.execPath, [npmCli, '--version'], { env, cwd: root, timeout: 180000, windowsHide: true, encoding: 'utf8' }).trim(), '11.19.1');
 mkdirSync(join(prepared, 'npm'));
 cpSync(join(here, 'pi'), join(prepared, 'pi'), { recursive: true });
 cpSync(join(here, side, 'tarballs'), join(prepared, 'tarballs'), { recursive: true });
@@ -61,9 +61,12 @@ for (const [key, name, version] of [['harness', 'pi-better-harness', '0.73.0'], 
   assert.equal(lock.packages[`node_modules/${name}`].integrity, integrity);
   packages[name] = { version, integrity };
 }
-const ci = ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--fetch-retries=1', '--fetch-timeout=30000'];
-writeFileSync(join(exchange, 'pi-install.log'), npm(ci, join(prepared, 'pi')));
-writeFileSync(join(exchange, 'client-install.log'), npm([...ci, '--legacy-peer-deps'], join(prepared, 'npm')));
+const ci = ['ci', '--ignore-scripts', '--no-audit', '--no-fund'];
+for (const [stage, dir, extra] of [['pi-install', 'pi', []], ['client-install', 'npm', ['--legacy-peer-deps']]]) {
+  console.log(`${side} ${stage} offline`);
+  offlineInstall(npmCli, [...ci, ...extra], { cwd: join(prepared, dir), env, timeout: 180000,
+    log: join(exchange, `${stage}.log`), timings: join(root, `${stage}-timing`), stage });
+}
 const piName = '@earendil-works/pi-coding-agent';
 const piRoot = join(prepared, 'pi/node_modules', piName);
 const piMetadata = json(join(piRoot, 'package.json'));
@@ -88,12 +91,13 @@ const metadata = { ready: true, source: pin.source, buildCheckout: pin.checkout,
 writeFileSync(join(prepared, 'prepared.json'), JSON.stringify(metadata));
 save('prepared.json', metadata);
 copyFileSync(join(here, 'fixture/packages/pi-better-server/test/fixtures/agent/extensions/fake.ts'), join(prepared, 'pi/fake.ts'));
-const binding = join(prepared, 'npm/node_modules/@koromix/koffi-win32-x64');
+const binding = createRequire(import.meta.url).resolve(join(prepared, 'npm/node_modules/@koromix/koffi-win32-x64'));
+console.log(`${side} installs verified, opening the native sampler`);
 const driverRoot = join(root, 'fixture');
 cpSync(join(here, 'fixture'), driverRoot, { recursive: true });
 const retained = join(driverRoot, 'scripts/performance/measure-installed-runtime.mjs');
 const driver = join(dirname(retained), 'measure-windows-pilot.mjs');
-const adjusted = adaptDriver(read(retained).toString(), new URL('./native.mjs', import.meta.url).href);
+const adjusted = adaptDriver(read(retained).toString(), new URL('./native.mjs', import.meta.url).href, new URL('./npm-offline.mjs', import.meta.url).href);
 writeFileSync(driver, adjusted);
 const api = windowsAccounting(binding);
 const jobName = String.raw`Local\pi1161-${randomUUID()}`;
