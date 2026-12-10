@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, cpSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { closeSync, constants, cpSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, read, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, type BigIntStats } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 
 export function privateDirectory(path: string, sharedRead = false) {
   const stat = lstatSync(path);
@@ -25,6 +25,7 @@ function within(root: string, path: string) {
 type PackageEntry = { version?: string; optional?: boolean; os?: string[]; cpu?: string[]; link?: boolean };
 export type Generation = { root: string; leaseFd: number; bytes: number; reclaimed: string[] };
 type CheckWindowsPath = (path: string, directory: boolean) => void;
+type ContentEntry = { path: string; stamp: string; stat: BigIntStats };
 
 export function isInstalledForegroundGeneration(agent: string, installed: string) {
   const windows = process.platform === "win32" && process.arch === "x64";
@@ -76,14 +77,13 @@ function supports(values: string[] | undefined, value: string) {
 }
 
 /** npm writes its hidden lock after reification. Reject a stable but unfinished tree too. */
-function installedTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: string) {
+function* inspectInstalledTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: string): Generator<ContentEntry, { fingerprint: string; bytes: number }> {
   const root = join(copy ?? npm, "node_modules");
   const publicLock = readLock(join(npm, "package-lock.json"), checkWindowsPath);
   const hiddenLock = readLock(join(root, ".package-lock.json"), checkWindowsPath);
   const packages = new Map(Object.entries(hiddenLock.packages));
   if (!packages.has("node_modules/pi-better-harness")) throw new Error("Harness is missing from the npm installed lock");
   const hash = createHash("sha256");
-  const contentHash = checkWindowsPath ? createHash("sha256") : undefined;
   let bytes = 0;
   const stamp = (stat: typeof hiddenLock.stat) => [stat.dev, stat.ino, stat.ctimeNs, stat.size, stat.mode].map(String);
   hash.update(JSON.stringify([stamp(publicLock.stat), stamp(hiddenLock.stat)]));
@@ -99,11 +99,12 @@ function installedTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: 
       throw new Error(`npm installed lock is missing ${path}`);
     }
   }
-  function visit(path: string, key: string, layout: "modules" | "scope" | "package" | "files") {
+  function* visit(path: string, key: string, layout: "modules" | "scope" | "package" | "files"): Generator<ContentEntry> {
     const stat = lstatSync(path, { bigint: true });
     if (checkWindowsPath) {
       if (stat.isSymbolicLink() || (stat.isFile() && stat.nlink !== 1n)) throw new Error(`Linked installed runtime path ${path}`);
-      checkWindowsPath(path, stat.isDirectory());
+      // Files get the same ACL check on the descriptor used for the content read.
+      if (!stat.isFile()) checkWindowsPath(path, stat.isDirectory());
     } else if (stat.uid !== BigInt(process.getuid!()) || (!stat.isSymbolicLink() && (stat.mode & 0o022n))) {
       throw new Error(`Unsafe installed runtime path ${path}`);
     }
@@ -111,7 +112,6 @@ function installedTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: 
     // entries, including files changed in place, must predate that commit.
     if (!copy && path !== root && stat.ctimeNs > hiddenLock.stat.ctimeNs) throw new Error(`Installed path changed after npm committed ${path}`);
     hash.update(JSON.stringify([key, stamp(stat)]));
-    contentHash?.update(JSON.stringify([key, stat.isDirectory() ? "directory" : String(stat.size)]));
     if (layout === "package") {
       const entry = packages.get(key);
       const manifest = join(path, "package.json");
@@ -128,6 +128,7 @@ function installedTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: 
       if (layout !== "files") throw new Error(`Unsupported linked npm path ${path}`);
       hash.update(target);
     } else if (stat.isDirectory()) {
+      if (checkWindowsPath) yield { path, stamp: JSON.stringify([key, "directory"]), stat };
       for (const name of readdirSync(path).sort()) {
         let child: typeof layout = "files";
         if (layout === "modules") {
@@ -135,21 +136,97 @@ function installedTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: 
           if (!name.startsWith(".")) child = name.startsWith("@") ? "scope" : "package";
         } else if (layout === "scope") child = "package";
         else if (name === "node_modules") child = "modules";
-        visit(join(path, name), `${key}/${name}`, child);
+        yield* visit(join(path, name), `${key}/${name}`, child);
       }
     } else if (!stat.isFile() || layout !== "files") throw new Error(`Unsupported runtime file ${path}`);
     else {
       bytes += Number(stat.size);
-      contentHash?.update(createHash("sha256").update(readFileSync(path)).digest());
+      if (checkWindowsPath) yield { path, stamp: JSON.stringify([key, String(stat.size)]), stat };
     }
   }
-  visit(root, "node_modules", "modules");
+  yield* visit(root, "node_modules", "modules");
   if (packages.size) throw new Error(`Installed npm package is missing at ${packages.keys().next().value}`);
-  return { fingerprint: hash.digest("hex"), contents: contentHash?.digest("hex"), bytes };
+  return { fingerprint: hash.digest("hex"), bytes };
+}
+
+function installedTree(npm: string) {
+  const result = inspectInstalledTree(npm).next();
+  if (!result.done) throw new Error("Unexpected POSIX content read");
+  return result.value;
+}
+
+const readChunk = promisify(read);
+const readConcurrency = 4;
+const readChunkSize = 64 * 1024;
+
+function sameFile(expected: BigIntStats, current: BigIntStats) {
+  return current.isFile() && current.nlink === 1n && current.dev === expected.dev && current.ino === expected.ino &&
+    current.ctimeNs === expected.ctimeNs && current.size === expected.size && current.mode === expected.mode;
+}
+
+async function digestFile(entry: ContentEntry, openFile: (path: string) => number, readBytes: typeof readChunk) {
+  const { path, stat } = entry;
+  const fd = openFile(path);
+  try {
+    if (!sameFile(stat, fstatSync(fd, { bigint: true }))) throw new Error(`Installed file changed before reading ${path}`);
+    const hash = createHash("sha256");
+    let remaining = stat.size;
+    const buffer = Buffer.allocUnsafe(Number(remaining < BigInt(readChunkSize) ? remaining : BigInt(readChunkSize)));
+    while (remaining > 0n) {
+      const length = remaining < BigInt(buffer.length) ? Number(remaining) : buffer.length;
+      const { bytesRead } = await readBytes(fd, buffer, 0, length, null);
+      if (!bytesRead) throw new Error(`Installed file shortened during reading ${path}`);
+      hash.update(buffer.subarray(0, bytesRead));
+      remaining -= BigInt(bytesRead);
+    }
+    if (!sameFile(stat, fstatSync(fd, { bigint: true })) || !sameFile(stat, lstatSync(path, { bigint: true }))) {
+      throw new Error(`Installed file changed during reading ${path}`);
+    }
+    return hash.digest();
+  } finally { closeSync(fd); }
+}
+
+/** Verify and read bounded groups, then publish digests in the original walk order. */
+export async function readWindowsInstalledTree(npm: string, checkPath: CheckWindowsPath, openFile: (path: string) => number,
+  copy?: string, readBytes = readChunk) {
+  const entries = inspectInstalledTree(npm, checkPath, copy);
+  const hash = createHash("sha256");
+  const batch: ContentEntry[] = [];
+  let files = 0;
+  async function flush() {
+    const current = batch.splice(0);
+    files = 0;
+    const results = await Promise.allSettled(current.map(entry => entry.stat.isFile() ? digestFile(entry, openFile, readBytes) : undefined));
+    // Wait for every opened descriptor to close before propagating the first failure.
+    for (const [index, result] of results.entries()) {
+      if (result.status === "rejected") throw result.reason;
+      hash.update(current[index]!.stamp);
+      if (result.value) hash.update(result.value);
+    }
+  }
+  // Iterator failures can follow earlier files already collected in this group.
+  // Complete that group so a file failure retains its original precedence.
+  for (;;) {
+    let next;
+    try { next = entries.next(); }
+    catch (error) {
+      if (batch.length) await flush();
+      throw error;
+    }
+    if (next.done) {
+      if (batch.length) await flush();
+      return { ...next.value, contents: hash.digest("hex") };
+    }
+    batch.push(next.value);
+    if (next.value.stat.isFile()) files++;
+    if (files === readConcurrency || batch.length === 32) await flush();
+  }
 }
 
 const key = Symbol.for("pi-better-harness:wave-0-generation-v2");
 const selections: Map<string, Generation> = (globalThis as any)[key] ??= new Map();
+const pendingKey = Symbol.for("pi-better-harness:windows-retention-pending-v1");
+const windowsRetentions: Map<string, Promise<Generation>> = (globalThis as any)[pendingKey] ??= new Map();
 
 function installedLocation(agentPath: string, packagePath: string, windows = false) {
   const agent = realpathSync(agentPath);
@@ -237,38 +314,49 @@ export function retainInstalledGeneration(agentPath: string, packagePath: string
 
 export async function retainWindowsInstalledGeneration(agentPath: string, packagePath: string): Promise<Generation> {
   if (process.platform !== "win32" || process.arch !== "x64") throw new Error("Runtime generation retention requires Windows x64");
-  let leaseFd: number | undefined;
   try {
     // These helpers live in the npm tree being replaced. POSIX must be able
     // to classify an unfinished install without resolving either module.
-    const { ensureWindowsCodeDirectory, checkWindowsPrivateChild } = await import("pi-better-server/src/runtime/windows-directory.ts");
+    const { ensureWindowsCodeDirectory, checkWindowsPrivateChild, openWindowsPrivateFile } = await import("pi-better-server/src/runtime/windows-directory.ts");
     const { createWindowsGenerationLease, reclaimWindowsGenerations } = await import("./windows-lease.ts");
     ensureWindowsCodeDirectory(agentPath, false);
     const { agent, npm, installed } = installedLocation(agentPath, packagePath, true);
     const previous = selections.get(agent);
     if (previous) return previous;
-    const state = join(agent, "runtime-generations-windows-v1");
-    ensureWindowsCodeDirectory(state);
-    ensureWindowsCodeDirectory(npm, false);
-    ensureWindowsCodeDirectory(installed, false);
-    const before = installedTree(npm, checkWindowsPrivateChild);
-    const published = mkdtempSync(join(state, `live-${process.pid}-`));
-    checkWindowsPrivateChild(published, true);
-    // A Windows directory with an open child handle may not be renameable.
-    // Create the lease before copying. Only this owner can select the copy.
-    leaseFd = createWindowsGenerationLease(published);
-    cpSync(installed, join(published, "node_modules"), { recursive: true, force: false, errorOnExist: true });
-    const snapshot = installedTree(npm, checkWindowsPrivateChild, published);
-    const after = installedTree(npm, checkWindowsPrivateChild);
-    if (before.fingerprint !== after.fingerprint || before.contents !== after.contents || before.contents !== snapshot.contents) {
-      throw new Error("Installed runtime changed during retention");
+    const key = agent.toLowerCase();
+    let pending = windowsRetentions.get(key);
+    if (!pending) {
+      pending = (async () => {
+        let leaseFd: number | undefined;
+        try {
+          const state = join(agent, "runtime-generations-windows-v1");
+          ensureWindowsCodeDirectory(state);
+          ensureWindowsCodeDirectory(npm, false);
+          ensureWindowsCodeDirectory(installed, false);
+          const before = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile);
+          const published = mkdtempSync(join(state, `live-${process.pid}-`));
+          checkWindowsPrivateChild(published, true);
+          // Create the lease before copying. Only this owner can select the copy.
+          leaseFd = createWindowsGenerationLease(published);
+          cpSync(installed, join(published, "node_modules"), { recursive: true, force: false, errorOnExist: true });
+          const snapshot = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile, published);
+          const after = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile);
+          if (before.fingerprint !== after.fingerprint || before.contents !== after.contents || before.contents !== snapshot.contents) {
+            throw new Error("Installed runtime changed during retention");
+          }
+          const generation = { root: join(published, "node_modules", "pi-better-harness"), leaseFd, bytes: before.bytes,
+            reclaimed: reclaimWindowsGenerations(state, published) };
+          selections.set(agent, generation);
+          return generation;
+        } catch (error) {
+          if (leaseFd !== undefined) closeSync(leaseFd);
+          throw error;
+        }
+      })().finally(() => { windowsRetentions.delete(key); });
+      windowsRetentions.set(key, pending);
     }
-    const generation = { root: join(published, "node_modules", "pi-better-harness"), leaseFd, bytes: before.bytes,
-      reclaimed: reclaimWindowsGenerations(state, published) };
-    selections.set(agent, generation);
-    return generation;
+    return await pending;
   } catch (error) {
-    if (leaseFd !== undefined) closeSync(leaseFd);
     throw selectionError(error);
   }
 }

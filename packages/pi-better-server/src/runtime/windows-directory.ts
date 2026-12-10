@@ -155,6 +155,23 @@ export function checkWindowsPrivateChild(path: string, directory: boolean, missi
   finally { os.close(handle); }
 }
 
+/** The caller owns the descriptor for the same non-inheritable handle checked here. */
+export function openWindowsPrivateFile(path: string): number {
+  const os = api();
+  // Include FILE_READ_DATA in addition to the attribute and security access.
+  const handle = os.openPipe(win32.toNamespacedPath(path), 0x20081, 7, null, 3, 0x02200000, null);
+  if (!handle || BigInt.asIntN(64, handle) === -1n) unsafe(path, `cannot open existing file (Win32 ${os.lastError()})`);
+  try {
+    checkObject(handle, path, false, false);
+    const fd = os.fileDescriptor(handle);
+    if (fd < 0) unsafe(path, "cannot adopt verified file handle");
+    return fd;
+  } catch (error) {
+    os.close(handle);
+    throw error;
+  }
+}
+
 // Bound into the Server's canonical coordinator build. Standalone copies
 // retain their existing refusal on Windows.
 export const windowsSharedState = process.platform === "win32" && process.arch === "x64" ? {

@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, read, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import backgroundTasks from "../../pi-better-background-tasks/src/index.ts";
 import { nativeBackground } from "../../pi-better-background-tasks/src/test-support/native-background.ts";
-import { retainInstalledGeneration } from "../extensions/runtime-generation/generation.ts";
+import { readWindowsInstalledTree, retainInstalledGeneration } from "../extensions/runtime-generation/generation.ts";
 import { observeTaskRecord, taskRecordWriter } from "../extensions/runtime-generation/task-record.ts";
 
 const posix = process.platform === "darwin" || process.platform === "linux";
@@ -26,6 +29,76 @@ function provision(agent: string) {
   };
   return { installed, commit };
 }
+
+const readChunk = promisify(read);
+
+test("Windows tree content reads overlap with bounded buffers and keep the serial digests", async t => {
+  const agent = mkdtempSync(join(tmpdir(), "generation-overlap-"));
+  t.after(() => rmSync(agent, { recursive: true, force: true }));
+  const { installed, commit } = provision(agent);
+  for (let index = 0; index < 12; index++) writeFileSync(join(installed, `data-${index}`), Buffer.alloc(70000, index));
+  commit();
+  const npm = join(agent, "npm");
+  const content = createHash("sha256"), fingerprint = createHash("sha256");
+  const stamp = (path: string) => {
+    const stat = lstatSync(path, { bigint: true });
+    return [stat.dev, stat.ino, stat.ctimeNs, stat.size, stat.mode].map(String);
+  };
+  const publicLock = join(npm, "package-lock.json"), hiddenLock = join(npm, "node_modules", ".package-lock.json");
+  fingerprint.update(JSON.stringify([stamp(publicLock), stamp(hiddenLock)]));
+  fingerprint.update(readFileSync(publicLock)).update(readFileSync(hiddenLock));
+  function serial(path: string, key: string): number {
+    const stat = lstatSync(path);
+    fingerprint.update(JSON.stringify([key, stamp(path)]));
+    content.update(JSON.stringify([key, stat.isDirectory() ? "directory" : String(stat.size)]));
+    if (stat.isDirectory()) return readdirSync(path).sort().reduce((total, name) => total + serial(join(path, name), `${key}/${name}`), 0);
+    content.update(createHash("sha256").update(readFileSync(path)).digest());
+    return stat.size;
+  }
+  const bytes = serial(join(npm, "node_modules"), "node_modules");
+  let active = 0, peak = 0, largest = 0;
+  const actual = await readWindowsInstalledTree(npm, () => {}, path => openSync(path, "r"), undefined, async (...args) => {
+    largest = Math.max(largest, args[1].length);
+    peak = Math.max(peak, ++active);
+    try { await delay(8); return await readChunk(...args); }
+    finally { active--; }
+  });
+  assert.deepEqual(actual, { bytes, fingerprint: fingerprint.digest("hex"), contents: content.digest("hex") });
+  assert.equal(peak, 4);
+  assert.equal(largest, 65536);
+});
+
+test("Windows tree waits for peer reads and rejects a replaced file even with identical bytes", { skip: !posix }, async t => {
+  const agent = mkdtempSync(join(tmpdir(), "generation-read-race-"));
+  t.after(() => rmSync(agent, { recursive: true, force: true }));
+  const { installed, commit } = provision(agent);
+  const replaced = join(installed, "a"), failed = join(installed, "b");
+  writeFileSync(replaced, "same");
+  writeFileSync(failed, "peer");
+  commit();
+  const opened = new Map<number, string>();
+  let peerCompleted = false;
+  const selected = readWindowsInstalledTree(join(agent, "npm"), () => {}, path => {
+    const fd = openSync(path, "r");
+    opened.set(fd, path);
+    return fd;
+  }, undefined, async (...args) => {
+    const path = opened.get(args[0]);
+    if (path === replaced) {
+      renameSync(path, join(agent, "removed-object"));
+      writeFileSync(path, "same");
+    }
+    if (path === failed) {
+      await delay(20);
+      peerCompleted = true;
+      throw new Error("peer read failed");
+    }
+    return readChunk(...args);
+  });
+  await assert.rejects(selected, /Installed file changed during reading .*a$/);
+  assert.ok(peerCompleted);
+  for (const fd of opened.keys()) assert.throws(() => fstatSync(fd), { code: "EBADF" });
+});
 
 test("retains the npm module closure once per process and excludes npm configuration", { skip: !posix }, t => {
   const agent = realpathSync(mkdtempSync(join(tmpdir(), "wave0-generation-")));
