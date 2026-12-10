@@ -27,18 +27,18 @@ const subagents = join(target, "subagents");
 const backgroundSource = join(root, "packages/pi-better-background-tasks/src");
 const backgroundService = join(target, "background-service");
 mkdirSync(subagents, { recursive: true });
-function copyLaunchDomain(source, destination) {
+function copyLaunchDomain(source, destination, { copyTypeScript = true } = {}) {
   mkdirSync(destination, { recursive: true });
   for (const entry of readdirSync(source, { withFileTypes: true })) {
     const from = join(source, entry.name), to = join(destination, entry.name);
     if ((destination.includes("background-service") || destination.includes("sandbox-policy")) && /\.test\./.test(entry.name)) continue;
     if (entry.isDirectory()) {
       if (to === join(backgroundService, "supervisor", "generated")) continue;
-      if (["roles", "shared-operation-coordinator", "src", "supervisor", "shared-ssh-core", "generated"].includes(entry.name)) copyLaunchDomain(from, to);
+      if (["roles", "shared-operation-coordinator", "src", "supervisor", "shared-ssh-core", "generated"].includes(entry.name)) copyLaunchDomain(from, to, { copyTypeScript });
       continue;
     }
     if (!/\.(ts|mjs|md)$/.test(entry.name) && !["config.json", "package.json"].includes(entry.name)) continue;
-    cpSync(from, to);
+    if (copyTypeScript || !entry.name.endsWith(".ts")) cpSync(from, to);
     if (!/\.(ts|mjs)$/.test(entry.name)) continue;
     const output = ts.transpileModule(readFileSync(from, "utf8"), {
       // TypeScript source remains beside its generated JavaScript. Keep comments
@@ -72,7 +72,9 @@ writeFileSync(join(subagents,"workspace-scope.domain.d.mts"), ts.transpileDeclar
 copyLaunchDomain(backgroundSource, backgroundService);
 // Build the Server's copy without rewriting the checked-in Background closure.
 execFileSync(process.execPath, [join(backgroundSource, "supervisor/emit-runner.mjs"), join(backgroundService, "supervisor/generated")]);
-copyLaunchDomain(join(root, "packages/pi-better-sandbox"), join(target, "sandbox-policy"));
+// The Server consumes the emitted Sandbox policy modules. The editable
+// TypeScript sources stay in pi-better-sandbox.
+copyLaunchDomain(join(root, "packages/pi-better-sandbox"), join(target, "sandbox-policy"), { copyTypeScript: false });
 const catalog = join(target, "catalog");
 mkdirSync(catalog, { recursive: true });
 cpSync(join(root, "packages/pi-better-subagents/roles"), join(catalog, "roles"), { recursive: true });
