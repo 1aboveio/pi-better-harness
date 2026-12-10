@@ -1,0 +1,299 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { openStore } from "../../operation-coordinator/src/store.ts";
+import { supervisorSubject } from "pi-better-server/src/runtime/supervisor-scope.ts";
+import { createExperiments } from "../lib/experiments.mjs";
+import { captureCurrentSupervisorProfile, customSupervisorProfile, supervisorProfileCatalog } from "../extensions/supervisor/profiles.ts";
+import { readSupervisorSettings } from "../extensions/settings/supervisor.ts";
+import { supervisorExperimentAdapters } from "../extensions/supervisor/replay.ts";
+
+const start = Date.parse("2026-10-10T10:00:00Z");
+const role = { id: "role.supervisor", revision: "fixture-v1", instructions: "Investigate only the selected subject." };
+const [conservative, balanced, intensive] = supervisorProfileCatalog(role, "");
+const settings = { ...balanced.policy, gate: { ...balanced.policy.gate, mode: "Rule", cooldownSeconds: 45 },
+  thresholds: { repeatedReadMs: 300_000, noProgressMs: 300_000 } };
+const current = captureCurrentSupervisorProfile(settings, settings);
+const revision = ({ id, revision }) => ({ id, revision });
+const noAction = { type: "answer", output: { disposition: "no-action", summary: "Recorded evidence considered.", evidence: ["observation"] } };
+const allEffectsZero = { wake: 0, recovery: 0, steering: 0, mutation: 0, targetReplay: 0 };
+const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+
+async function fixture(t, { provider, extra = {}, known = true, profiles = [] } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "supervisor-replay-"));
+  const store = openStore({ path: join(root, "journal.sqlite") });
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const session = SessionManager.create(root, root);
+  const journal = store.supervisorEvents();
+  const owner = { agentDir: root, workspace: root, sessionId: session.getSessionId() };
+  const nativeTimes = new Map();
+  const append = (offset, message) => {
+    t.mock.timers.setTime(start + offset);
+    const id = session.appendMessage({ timestamp: Date.now(), ...message });
+    nativeTimes.set(id, Date.now());
+    return id;
+  };
+  const user = (offset, content) => append(offset, { role: "user", content });
+  const assistant = (offset, content, stopReason = "stop") => append(offset, { role: "assistant", content, stopReason,
+    api: "openai-completions", provider: "fixture", model: "target", usage });
+  const tool = (offset, name, id, details, isError = false, text = "recorded") => append(offset,
+    { role: "toolResult", toolName: name, toolCallId: id, content: [{ type: "text", text }], details, isError });
+  const custom = (offset, type, data) => {
+    t.mock.timers.setTime(start + offset);
+    const id = session.appendCustomEntry(type, data);
+    nativeTimes.set(id, Date.now());
+    return id;
+  };
+  const point = (entryId, cutoff = nativeTimes.get(entryId), branchId = session.getLeafId()) => ({
+    scope: "fixture-scope", sessionId: owner.sessionId, entryId, branchId, cutoff: new Date(cutoff).toISOString(),
+  });
+  const subject = () => supervisorSubject(owner, session.getBranch());
+  const record = (id, branch, trigger, overrides = {}) => {
+    const { revision: outcomeRevision, id: subjectId } = subject();
+    return journal.record(owner, { id, at: nativeTimes.get(branch), branch, trigger, subjectId, outcome: outcomeRevision, outcomeRevision,
+      settingsRevision: "live-offline-fixture", evidenceRevision: id, evidence: "Retained historical event.", timing: "Fixture clock.",
+      gate: { source: "Rule", result: "skip", reason: "Historical decision." }, ...overrides });
+  };
+  const modelCalls = [];
+  const sourceCalls = [];
+  const historyCalls = [];
+  const experiments = createExperiments({ directory: join(root, "experiments"), scope: "fixture-scope", ...supervisorExperimentAdapters({
+    scope: "fixture-scope", profiles: [conservative, balanced, intensive, current, ...profiles],
+    source: { async open(request) {
+      sourceCalls.push(request.source);
+      if (request.source.sessionId !== owner.sessionId) return;
+      return { ...owner, target: SessionManager.open(session.getSessionFile()), coverage: known ? "observed" : "unknown", readAvailable: true,
+        journal: { history(scope, cursor) { historyCalls.push(scope); return journal.history(scope, cursor); } }, ...extra };
+    } },
+    provider: { async complete(input) { modelCalls.push(input); return provider ? provider(input) : noAction; } },
+  }) });
+  async function run(level, points, { baseline = current, candidate = balanced, tools = [], samples = 1, change } = {}) {
+    const dataset = await experiments.saveDataset({ name: "Supervisor fixture", cases: points.map((source, index) => ({
+      id: `case-${index}`, taskGroup: `task-${index}`, split: "holdout", source,
+    })) });
+    const before = await readFile(session.getSessionFile(), "utf8");
+    const result = await experiments.run({ target: "supervisor", level, dataset,
+      controls: { piVersion: "fixture-pi", model: { provider: "fixture", id: "supervisor" }, effort: "low",
+        settings: revision(current), resources: [], tools: { mode: tools.length ? "recorded" : "none", names: tools } },
+      change: change ?? { kind: "profile", baseline: revision(baseline), candidate: revision(candidate) }, samples,
+      budget: { wallTimeMs: 5000, modelCallsPerArm: level === "request" ? 1 : 24, toolCallsPerArm: tools.length ? 12 : 0 },
+    });
+    assert.deepEqual(await experiments.open(result.id), result);
+    assert.equal(await readFile(session.getSessionFile(), "utf8"), before, "replay must leave the target log byte-identical");
+    return result;
+  }
+  return { root, owner, user, assistant, tool, custom, point, subject, record, session, journal, sourceCalls, historyCalls, modelCalls, run };
+}
+
+const gates = arm => arm.output.timeline.filter(step => step.kind === "gate");
+
+test("real gate skips a healthy owned wait and reviews a blocker on virtual time using only the scoped branch", async t => {
+  const f = await fixture(t);
+  f.user(0, "Finish the selected task.");
+  const wait = f.tool(100, "wait_for_operations", "wait", { phase: "waiting", ownerKind: "parent-session", settled: false, waitId: "w", generation: 1 });
+  f.record("journal-wait", wait, "healthy-wait", { gate: { source: "Rule", result: "review", reason: "Deliberately different historical result." } });
+  f.tool(400_000, "acknowledge_operation_result", "ack", { waitId: "w", generation: 1 });
+  for (const [index, at] of [410_000, 500_000, 590_000].entries()) {
+    f.assistant(at, [{ type: "toolCall", id: `read-${index}`, name: "read", arguments: { path: "docs/work.md" } }], "toolUse");
+    f.tool(at + 1, "read", `read-${index}`);
+  }
+  const selected = f.session.getLeafId();
+  f.record("journal-blocker", selected, "repeated-read");
+  const leaf = f.custom(600_000, "fixture", { secret: "FUTURE CONTENT" });
+  f.record("future-event", leaf, "scope-review");
+  f.session.branch(wait);
+  const sibling = f.custom(605_000, "fixture", { secret: "SIBLING CONTENT" });
+  f.record("sibling-event", sibling, "scope-review");
+  for (let i = 0; i < 16; i++) f.journal.record({ ...f.owner, sessionId: `unrelated-${i}` }, {
+    id: `unrelated-${i}`, at: start, branch: wait, trigger: "scope-review", subjectId: f.subject().id,
+    outcome: "irrelevant", outcomeRevision: "irrelevant", settingsRevision: "live", evidenceRevision: "x", evidence: "FOREIGN CONTENT", timing: "irrelevant",
+    gate: { source: "Rule", result: "review", reason: "Irrelevant" },
+  });
+  const valid = f.point(selected, start + 590_002, leaf);
+  const result = await f.run("session", [valid, { ...valid, branchId: sibling }], { samples: 2 });
+  const [validCase, wrongBranch] = result.cases;
+  const { baseline, candidate } = validCase.samples[0];
+  assert.equal(candidate.status, "completed");
+  assert.deepEqual(gates(candidate).map(step => [step.trigger, step.gate.result]), [["healthy-wait", "skip"], ["repeated-read", "review"]]);
+  assert.deepEqual(gates(baseline).map(step => step.trigger), ["healthy-wait"]);
+  assert.equal(gates(candidate)[1].at, start + 590_001);
+  assert.equal(gates(candidate)[1].gate.failure, "Pi classifier capability unavailable");
+  assert.equal(validCase.reconstruction.historical.output.timeline[0].gate.result, "review");
+  assert.deepEqual(validCase.reconstruction.historical.output.timeline.map(event => event.eventId), ["journal-wait", "journal-blocker"]);
+  assert.equal(wrongBranch.reconstruction.fidelity, "incomplete");
+  assert.equal(f.sourceCalls.length, 2, "reconstruct once per case across all arms and samples");
+  assert.equal(f.historyCalls.length, 1, "unrelated sessions require no history query");
+  assert.equal(f.modelCalls.length, 2);
+  assert.doesNotMatch(JSON.stringify(f.modelCalls), /FUTURE|SIBLING|FOREIGN|Historical decision/);
+  assert.deepEqual(candidate.output.effects, allEffectsZero);
+  assert.deepEqual(candidate.output.recovery, { attribution: "unknown", verification: "counterfactual" });
+  assert.deepEqual(validCase.samples[0].candidate.output, validCase.samples[1].candidate.output, "sample state must be isolated");
+});
+
+test("Context checks a premature handoff with only the matching at-time recorded read", async t => {
+  const extra = {};
+  const read = { type: "tool-intent", name: "supervisor_read_file", arguments: { path: "docs/policy.md" } };
+  const f = await fixture(t, { extra, provider(input) {
+    if (!input.exchanges.length) return read;
+    assert.deepEqual(input.exchanges[0].result, { reference: "policy-read", content: "Authorized local check remains." });
+    return { type: "answer", output: { disposition: "propose-steering", summary: "Premature transfer.", evidence: ["policy-read"],
+      steering: { intervention: "stall-diagnosis", text: "Read the authorized guide.", expectedResult: "Verify the local alternative.", verification: "Record the result." } } };
+  } });
+  f.user(0, "Read `docs/policy.md` and finish the check.");
+  f.custom(1, "pi-better-harness:outcome", { version: 1, outcome: { objective: "Complete the verification", status: "active" } });
+  f.tool(2, "auth_status", "check", {}, false, "Unsigned context");
+  const handoff = f.assistant(3, [{ type: "text", text: "Blocked. An operator must take over; the documented check is untested." }]);
+  f.record("handoff", handoff, "blocker-handoff");
+  extra.reads = [{ ...read, content: "FUTURE", evidence: { id: "future-read", kind: "recorded-read", source: f.point(handoff, start + 4) } },
+    { ...read, content: "Authorized local check remains.", evidence: { id: "policy-read", kind: "recorded-read", source: f.point(handoff) } }];
+  const run = await f.run("context", [f.point(handoff)], { baseline: conservative, candidate: intensive, tools: [read.name] });
+  for (const arm of [run.cases[0].samples[0].baseline, run.cases[0].samples[0].candidate]) {
+    assert.equal(arm.status, "completed");
+    assert.equal(gates(arm)[0].gate.result, "review");
+    assert.equal(arm.output.timeline.at(-1).proposal, "Read the authorized guide.");
+    assert.deepEqual(arm.usage, { modelCalls: 2, toolCalls: 1 });
+    assert.deepEqual(arm.output.effects, allEffectsZero);
+  }
+});
+
+test("Request replays a linked captured decision once per arm and records tool intent without reading or executing it", async t => {
+  const extra = {};
+  const f = await fixture(t, { extra, provider: () => ({ type: "tool-intent", name: "supervisor_read_session", arguments: { entry: "selected" } }) });
+  const entry = f.user(0, "Review this decision.");
+  f.assistant(1, [{ type: "text", text: "Later target reply." }]);
+  const row = f.record("linked-request", entry, "repeated-read");
+  const investigation = SessionManager.create(f.root, f.root);
+  const input = { messages: ["Original diagnostic request."], toolDefinitions: ["supervisor_read_session"] };
+  const checkpoint = investigation.appendCustomEntry("fixture-request", input);
+  f.journal.startInvestigation(row, { version: 1, runId: "run", attemptId: "attempt", status: "running",
+    targetLog: row.targetLog, investigationLog: { workspace: f.root, sessionId: investigation.getSessionId() } });
+  const source = f.point(entry, start + 1);
+  extra.decision = { eventId: row.id, source: { ...source, sessionId: investigation.getSessionId(), entryId: checkpoint, branchId: checkpoint },
+    input, log: investigation };
+  const run = await f.run("request", [source]);
+  assert.equal(run.status, "completed", run.cases[0].reconstruction.gaps.join("\n"));
+  assert.equal(run.cases[0].reconstruction.fidelity, "exact");
+  assert.equal(f.modelCalls.length, 2);
+  assert.deepEqual(f.modelCalls.map(call => call.request), [input, input]);
+  assert.deepEqual(run.cases[0].samples[0].candidate.usage, { modelCalls: 1, toolCalls: 0 });
+  assert.equal(run.cases[0].samples[0].candidate.output.decision.type, "tool-intent");
+  assert.deepEqual(run.cases[0].samples[0].candidate.output.effects, allEffectsZero);
+  extra.decision.source.sessionId = "unlinked-session";
+  const refused = await f.run("request", [source]);
+  assert.equal(refused.status, "unscorable");
+  assert.equal(f.modelCalls.length, 2);
+});
+
+test("delivery drift uses the existing repeated-dequeue classifier and suppresses duplicate advice", async t => {
+  const extra = {};
+  const f = await fixture(t, { extra });
+  const anchor = f.user(0, "Finish the protected delivery checks.");
+  const selected = f.assistant(7000, [{ type: "text", text: "Still checking delivery." }]);
+  const candidate = { repository: "example/project", pullRequest: 1, headSha: "a".repeat(40) };
+  const binding = { owner: { ...f.owner, branch: anchor }, candidate, boundAtMs: start,
+    outcome: { revision: f.subject().revision, acceptanceCriterion: "Protected checks pass" } };
+  const failed = (id, offset) => ({ candidate, instanceId: id, queuedAtMs: start + offset, observedAtMs: start + offset + 2,
+    dequeuedAtMs: start + offset + 1, state: "checks-failed", url: `https://example.test/${id}`,
+    finalAttempt: { candidateUrl: `https://example.test/${id}`, candidateSha: "a".repeat(40), reportedFailedJobs: [{ name: "Checks", url: "https://example.test/check" }] } });
+  const delivery = { entryId: selected, at: start + 7000, binding, ciFreshForMs: 2000, progress: [], queue: [failed("a", 10), failed("b", 20), failed("future", 10_000)] };
+  extra.delivery = [delivery, { ...delivery, at: start + 7001 }];
+  const result = await f.run("session", [f.point(selected, start + 7001)]);
+  const output = result.cases[0].samples[0].candidate.output;
+  assert.equal(output.timeline.length, 1);
+  assert.equal(output.timeline[0].trigger, "delivery-drift");
+  assert.match(output.timeline[0].proposal, /example\.test\/a, https:\/\/example\.test\/b/);
+  assert.deepEqual(output.effects, allEffectsZero);
+});
+
+test("failed remedies remain unverified and observation-only follow-ups run once on the virtual clock", async t => {
+  const extra = {};
+  const profile = customSupervisorProfile({ ...balanced.policy, followUp: { perQuestion: 1, duplicateMs: 0 } });
+  const f = await fixture(t, { extra, profiles: [profile], provider(input) {
+    if (!input.exchanges.length) return { type: "tool-intent", name: "supervisor_read_session", arguments: { check: "result" } };
+    return { type: "answer", output: { disposition: "propose-steering", summary: "Observed failure.", evidence: ["failed-result"],
+      steering: { intervention: "stall-diagnosis", text: "Repeat the same remedy.", expectedResult: "Complete the task.", verification: "Check outcome." },
+      followUp: { earliestAt: start + 10, reason: "Observe the result", question: "Did the check change?", evidence: ["failed-result"] } } };
+  } });
+  f.user(0, "Finish the task.");
+  f.assistant(0, [{ type: "toolCall", id: "failed", name: "check_fixture", arguments: {} }], "toolUse");
+  const failed = f.tool(1, "check_fixture", "failed", {}, true);
+  const commitment = f.custom(2, "pi-better-harness:supervisor-commitment", { id: "c", outcome: f.subject().revision,
+    status: "failed", action: "Repeat the same remedy.", evidence: "failed", observed: "The check failed." });
+  f.record("failed-remedy", commitment, "commitment-followup");
+  const leaf = f.custom(30, "fixture", { reportedProgress: true });
+  extra.reads = [{ name: "supervisor_read_session", arguments: { check: "result" }, content: "Historical check failed.",
+    evidence: { id: "failed-result", kind: "recorded-read", source: f.point(failed) } }];
+  const result = await f.run("session", [f.point(leaf)], { baseline: profile, candidate: profile, tools: ["supervisor_read_session"] });
+  const { output, status } = result.cases[0].samples[0].candidate;
+  assert.equal(status, "completed");
+  assert.equal(output.timeline.filter(step => step.kind === "follow-up").length, 1);
+  assert.equal(output.timeline.find(step => step.kind === "follow-up").at, start + 10);
+  assert.deepEqual(output.timeline.filter(step => step.kind === "proposal").map(step => step.reason), Array(2).fill("Repeated remedy suppressed"));
+  assert.equal(output.recovery.attribution, "unknown");
+  assert.deepEqual(output.effects, allEffectsZero);
+});
+
+test("unknown coverage stays partial, master opt-in stays Off, and profile revisions are immutable", async t => {
+  const f = await fixture(t, { known: false });
+  const entry = f.user(0, "Investigate only if evidence exists.");
+  f.assistant(1, [{ type: "text", text: "Later target reply." }]);
+  f.record("scope", entry, "scope-review");
+  assert.equal(readSupervisorSettings({ agentDir: () => f.root }).enabled, false);
+  assert.equal(balanced.status, "unvalidated");
+  assert.equal(new Set([conservative, balanced, intensive].map(item => item.revision)).size, 3);
+  assert.throws(() => balanced.policy.gate.conditions.push("tool-success"), TypeError);
+  const run = await f.run("context", [f.point(entry)]);
+  assert.equal(run.status, "partial");
+  assert.equal(run.cases[0].samples[0].candidate.output.coverage, "unknown");
+  assert.equal(f.modelCalls.length, 0);
+  assert.deepEqual(run.cases[0].samples[0].candidate.output.effects, allEffectsZero);
+});
+
+test("only an active turn can cross the virtual no-progress deadline", async t => {
+  for (const reason of ["stop", "aborted", "error", "length", "toolUse"]) {
+    await t.test(reason, async t => {
+      const f = await fixture(t);
+      f.user(0, "Finish the task.");
+      const continuing = reason === "toolUse";
+      const entry = f.assistant(10, continuing ? [{ type: "toolCall", id: "read", name: "read", arguments: { path: "docs/work.md" } }] : [], reason);
+      const run = await f.run("session", [f.point(entry, start + 700_000)]);
+      const arm = run.cases[0].samples[0].candidate;
+      assert.deepEqual(gates(arm).filter(step => step.trigger === "no-progress").map(step => step.at), continuing ? [start + 600_000] : []);
+      assert.deepEqual(f.modelCalls.length, continuing ? 2 : 0);
+      assert.deepEqual(arm.output.effects, allEffectsZero);
+    });
+  }
+});
+
+test("an unavailable requested read leaves Context and Session partial even when the diagnosis returns normally", async t => {
+  const read = { type: "tool-intent", name: "supervisor_read_session", arguments: { entry: "progress" } };
+  const extra = {};
+  const f = await fixture(t, { extra, provider: input => input.exchanges.length ? noAction : read });
+  const entry = f.user(0, "Finish the task.");
+  const later = f.assistant(20, [{ type: "text", text: "Historical reply." }]);
+  f.record("scope", entry, "scope-review");
+
+  const context = await f.run("context", [f.point(entry)], { tools: [read.name] });
+  // Available by the Session cutoff, but later than the investigation's observation.
+  extra.reads = [{ ...read, content: "LATER EVIDENCE", evidence: { id: "later-read", kind: "recorded-read", source: f.point(entry, start + 10) } }];
+  const session = await f.run("session", [f.point(later)], { tools: [read.name] });
+
+  for (const run of [context, session]) {
+    assert.equal(run.status, "partial");
+    const { baseline, candidate } = run.cases[0].samples[0];
+    for (const arm of [baseline, candidate]) {
+      assert.equal(arm.status, "partial");
+      const investigation = arm.output.timeline.find(step => step.kind === "investigate");
+      assert.equal(investigation.decision.disposition, "no-action");
+      assert.match(investigation.reason, /historical read was unavailable/);
+      assert.deepEqual(arm.usage, { modelCalls: 2, toolCalls: 1 });
+      assert.deepEqual(arm.output.effects, allEffectsZero);
+    }
+  }
+  assert.deepEqual(f.modelCalls.flatMap(call => call.exchanges.map(exchange => exchange.result)), Array(4).fill({ availability: "unavailable" }));
+});

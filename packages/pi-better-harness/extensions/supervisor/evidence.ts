@@ -13,7 +13,7 @@ export const ENTRY = "pi-better-harness:supervisor-review";
 export const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 
 /** Keep the fingerprint local. File contents and raw tool output never enter a model prompt here. */
-export function readFingerprint(event: ToolResultEvent) {
+export function readFingerprint(event: Pick<ToolResultEvent, "isError" | "toolName" | "input" | "content">) {
   if (event.isError || !["read", "grep", "find", "ls"].includes(event.toolName)) return;
   const hash = createHash("sha256");
   hash.update(JSON.stringify(event.input));

@@ -18,6 +18,7 @@ import { digest, ENTRY, matchesEvidenceScope, observeSupervisorSubject, readFing
 import { foregroundProfile, isHostedRuntime, type RuntimeOwner } from "../shared-runtime-profile.ts";
 import type { SupervisorEvent, SupervisorInvestigation, SupervisorObservation } from "../../../operation-coordinator/src/supervisor-events.ts";
 import { SupervisorClassifier } from "./classifier.ts";
+import { canClassifyObservation, observationGate, observationRule } from "./gate.ts";
 import { handoffScenario, handoffTrigger, isOwnerReviewScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 import { supervisorWait } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { handoffDispositions, handoffEvidence, observedHandoffRead } from "./handoff.ts";
@@ -467,10 +468,9 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     const evidenceEntryId = ctx.sessionManager.getLeafId() ?? undefined;
     const mode = setting.gate.mode;
     const generation = observationGeneration;
-    const rule: SupervisorObservation["gate"] = scope && candidate.ruleReview ? { source: "Rule", result: "review", reason: candidate.ruleReview } :
-      { source: "Rule", result: "skip", reason: candidate.ruleSkip };
+    const rule = observationRule(candidate, !!scope);
     // A known Rule skip only writes an observation. It neither uses nor waits for the analysis slot.
-    const canAnalyze = candidate.trigger !== "healthy-wait" && (!isHandoff || rule.result === "review");
+    const canAnalyze = canClassifyObservation(candidate.trigger, rule);
     const needsAnalysis = !!scope && canAnalyze && (mode !== "Rule" || rule.result === "review");
     const busy = classifying || !!pending;
     const controller = needsAnalysis && !busy ? new AbortController() : undefined;
@@ -481,27 +481,20 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     try {
       if (await attachRecipient.eventRequest("event-lookup", { eventId: id })) return;
       const cooldownKey = `${setting.revision}/${scope?.revision}/${candidate.cooldownKey ?? candidate.trigger}`;
-      const prior = cooldowns.get(cooldownKey);
-      let gate: SupervisorObservation["gate"] = { ...rule, mode };
-      if (!fresh()) {
-        gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed before classification." };
-      } else if (scope && canAnalyze) {
-        const activeAnalysis = needsAnalysis && busy;
-        if (activeAnalysis || prior !== undefined && at - prior < setting.gate.cooldownSeconds * 1000) {
-          gate = { source: "Policy", mode, result: "suppressed", reason: activeAnalysis ? "Another Supervisor analysis is running." : "This trigger is within the review cooldown." };
-        } else if (mode !== "Rule" && controller) {
-          gate = await classifier.gate(ctx.modelRegistry, mode, setting.gate.classifier, candidate, rule, controller.signal, async signal => {
-            const client = await connect(pi, ctx, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
-            try {
-            const { token } = await client.review(scenario, "begin", undefined, scope.revision);
-              if (token) return async () => {
-                try { await client.review(scenario, "release", token, scope.revision); } catch { /* The lease expires independently. */ }
-                finally { client.close(); }
-              };
-              client.close();
-            } catch (error) { client.close(); throw error; }
-          }).catch((): SupervisorObservation["gate"] => ({ source: "Policy", mode, result: "suppressed", reason: "Evidence or classifier admission is unavailable." }));
-        }
+      let gate = observationGate(rule, mode, { eligible: !!scope && canAnalyze, fresh: fresh(), busy: needsAnalysis && busy,
+        at, prior: cooldowns.get(cooldownKey), cooldownSeconds: setting.gate.cooldownSeconds });
+      if (!gate) {
+        gate = await classifier.gate(ctx.modelRegistry, mode, setting.gate.classifier, candidate, rule, controller!.signal, async signal => {
+          const client = await connect(pi, ctx, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+          try {
+            const { token } = await client.review(scenario, "begin", undefined, scope!.revision);
+            if (token) return async () => {
+              try { await client.review(scenario, "release", token, scope!.revision); } catch { /* The lease expires independently. */ }
+              finally { client.close(); }
+            };
+            client.close();
+          } catch (error) { client.close(); throw error; }
+        }).catch((): SupervisorObservation["gate"] => ({ source: "Policy", mode, result: "suppressed", reason: "Evidence or classifier admission is unavailable." }));
       }
       if (!fresh()) gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed during classification." };
       const observation: SupervisorObservation = { id, at, branch, evidenceEntryId, subjectId: scope?.id, trigger: candidate.trigger, outcome: scope?.revision ?? "none",
