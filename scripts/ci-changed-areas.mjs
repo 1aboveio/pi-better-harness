@@ -71,6 +71,7 @@ const AREA_PATTERNS = {
     "docs/tests/sandbox-compatibility.smoke.manifest.json",
   ],
   windows: [
+    "scripts/pack-compact-background-tasks.mjs",
     "packages/harness-settings/runtime-*.ts",
     "packages/pi-better-harness/extensions/settings/runtime-modes.ts",
     "packages/pi-better-harness/bin/pi-better-doctor.mjs",

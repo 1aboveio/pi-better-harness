@@ -34,6 +34,7 @@
   },
   "scripts": {
     "postinstall": "node scripts/sync-runtime-client.mjs",
+    "pack:compact-background": "node scripts/pack-compact-background-tasks.mjs",
     "catalog:check": "node --import tsx scripts/check-agent-catalog.mjs",
     "sync:shared-log-utils": "node scripts/sync-shared-log-utils.mjs",
     "sync:shared-ssh-core": "node scripts/sync-shared-ssh-core.mjs",
@@ -65,6 +66,7 @@
     "@earendil-works/pi-tui": "^0.82.0",
     "@types/node": "^25.0.0",
     "@types/proper-lockfile": "^4.1.4",
+    "esbuild": "0.28.1",
     "tsx": "^4.22.3",
     "typebox": "^1.1.39",
     "typescript": "^6.0.0",

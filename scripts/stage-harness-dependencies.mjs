@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -41,6 +41,15 @@ function packPackage(packageDir, stagingDir, ignoreScripts) {
   return selectPackedResult(packOutput);
 }
 
+function packCompactBackground(stagingDir) {
+  const output = execFileSync(process.execPath, [join(root, "scripts/pack-compact-background-tasks.mjs"), stagingDir], {
+    cwd: root,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  return { filename: basename(JSON.parse(output).filename) };
+}
+
 /**
  * Pack every bundled component and unpack it into the Harness package's
  * node_modules, so `npm pack -w packages/pi-better-harness` bundles the real
@@ -55,7 +64,9 @@ export function stageHarnessDependencies({ harnessRoot = harnessDir, ignoreScrip
   const nodeModulesDir = join(harnessRoot, "node_modules");
   try {
     for (const packageName of stagedPackageNames) {
-      const packed = packPackage(join(root, "packages", packageName), stagingDir, ignoreScripts);
+      const packed = packageName === "pi-better-background-tasks" && !ignoreScripts
+        ? packCompactBackground(stagingDir)
+        : packPackage(join(root, "packages", packageName), stagingDir, ignoreScripts);
       if (!packed?.filename) {
         throw new Error(`npm pack did not return a tarball for ${packageName}`);
       }
