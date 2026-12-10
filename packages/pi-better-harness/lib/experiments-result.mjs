@@ -59,34 +59,73 @@ function aligned(left, right) {
   return rows;
 }
 
-function timeline(output) {
-  return (output?.timeline ?? []).map(step => {
-    const kind = step.kind ?? "gate";
-    const result = step.gate?.result ?? step.decision?.disposition ?? step.reason ?? kind;
-    const body = node("div");
-    body.append(node("p", result), details("Observation and decision evidence", step));
-    if (step.evidence?.length) body.append(provenance(step.evidence));
-    return {key:`${step.at}:${step.trigger}:${kind}`, at:step.at, label:`${step.trigger} · ${kind}`, body};
-  });
+function timelineRows(left, right) {
+  // Pair matching observations in occurrence order, including repeated signals at the same time.
+  const groups = new Map();
+  for (const [arm, steps] of [left?.timeline ?? [], right?.timeline ?? []].entries()) {
+    for (const step of steps) {
+      const key = JSON.stringify([step.at, step.trigger, step.kind ?? "gate"]);
+      if (!groups.has(key)) groups.set(key, [[], []]);
+      groups.get(key)[arm].push(step);
+    }
+  }
+  return [...groups.values()].sort((a,b) => (a[0][0] ?? a[1][0]).at - (b[0][0] ?? b[1][0]).at)
+    .flatMap(([a, b]) => Array.from({length:Math.max(a.length, b.length)}, (_, i) => [a[i], b[i]]));
+}
+
+function timelineCell(step) {
+  const kind = step.kind ?? "gate";
+  const result = step.gate?.result ?? step.decision?.disposition ?? step.reason ?? kind;
+  const body = node("div");
+  body.append(node("p", result), details("Observation and decision evidence", step));
+  if (step.evidence?.length) body.append(provenance(step.evidence));
+  return {label:`${step.trigger} · ${kind}`, body};
 }
 
 function comparison(title, names, rows, timed = false) {
   const area = node("section", undefined, "experiment-comparison");
   area.append(node("h3", title));
-  const header = node("div", undefined, "experiment-pair experiment-comp-head");
-  header.append(...names.map(name => node("strong", name))); area.append(header);
-  for (const pair of rows) {
-    if (timed) area.append(node("time", new Date((pair[0] ?? pair[1]).at).toISOString()));
-    const row = node("div", undefined, "experiment-pair");
-    for (const [index, item] of pair.entries()) {
-      const cell = node("div");
-      cell.append(node("span", names[index], "experiment-mobile-label"),
-        item ? node("h4", item.label) : node("p", "Unmatched · no retained step", "muted"));
-      if (item) cell.append(item.body);
-      row.append(cell);
+  const rendered = node("div");
+  function draw(page) {
+    const fragment = document.createDocumentFragment();
+    for (const pair of page) {
+      if (timed) fragment.append(node("time", new Date((pair[0] ?? pair[1]).at).toISOString()));
+      const row = node("div", undefined, "experiment-pair");
+      for (const [index, value] of pair.entries()) {
+        const item = timed && value ? timelineCell(value) : value;
+        const cell = node("div");
+        cell.append(node("span", names[index], "experiment-mobile-label"),
+          item ? node("h4", item.label) : node("p", "Unmatched · no retained step", "muted"));
+        if (item) cell.append(item.body);
+        row.append(cell);
+      }
+      fragment.append(row);
     }
-    area.append(row);
+    rendered.replaceChildren(fragment);
   }
+  const pageSize = 80;
+  if (timed && rows.length > pageSize) {
+    const previous = node("button", "Previous timeline page"), next = node("button", "Next timeline page");
+    const status = node("p", undefined, "muted"); status.setAttribute("role", "status");
+    let start = 0;
+    function page(offset) {
+      start = offset;
+      draw(rows.slice(start, start + pageSize));
+      status.textContent = `Rows ${start + 1}–${Math.min(start + pageSize, rows.length)} of ${rows.length}`;
+      const active = document.activeElement;
+      previous.disabled = start === 0;
+      next.disabled = start + pageSize >= rows.length;
+      if (active === next && next.disabled) previous.focus();
+      if (active === previous && previous.disabled) next.focus();
+    }
+    previous.onclick = () => page(start - pageSize);
+    next.onclick = () => page(start + pageSize);
+    area.append(status, previous, next);
+    page(0);
+  } else draw(rows);
+  const header = node("div", undefined, "experiment-pair experiment-comp-head");
+  header.append(...names.map(name => node("strong", name)));
+  area.append(header, rendered);
   return area;
 }
 
@@ -152,8 +191,7 @@ export function renderExperimentResult(content, run) {
       const row = [left, right].map(arm => ({label:"Decision", body:decision(arm?.output?.decision ?? arm?.output)}));
       body.append(comparison("Request decisions", names, [row]), node("p", "Zero tools executed. Task completion is unknown.", "muted"));
     } else if (run.spec.target === "supervisor") {
-      const leftTrace = timeline(left?.output), rightTrace = timeline(right?.output);
-      const rows = aligned(leftTrace, rightTrace).sort((a,b) => (a[0] ?? a[1]).at - (b[0] ?? b[1]).at);
+      const rows = timelineRows(left?.output, right?.output);
       body.append(rows.length ? comparison("Shadow observations on common time", names, rows, true) : node("p", "No retained shadow timeline."),
         node("p", "Proposals are counterfactual. Recovery attribution is unknown.", "muted"));
     } else {

@@ -107,6 +107,13 @@ function updateTabs() {
   for (const a of document.querySelectorAll(".experiment-tabs a")) a.href = experimentHref(a.dataset.page);
 }
 
+function collectionOptions(picker, emptyLabel, items, pinned) {
+  const options = [new Option(emptyLabel, ""), ...items.map(item => new Option(`${item.name} · ${item.version.slice(0, 10)}`, item.version))];
+  if (pinned && !items.some(item => item.version === pinned)) options.push(new Option(`Requested dataset · ${pinned}`, pinned));
+  picker.replaceChildren(...options);
+  picker.value = pinned;
+}
+
 function watchRun(read, action, content, id) {
   const area = panel("Run status");
   const live = node("p", "Running"); live.setAttribute("role", "status");
@@ -143,7 +150,30 @@ async function replay({content, read, action, status}) {
   candidate.id = "experiment-candidate";
   const level = select([["request", "Request"], ["context", "Context"], ["session", "Session"]],
     query.get("level") || (target.value === "supervisor" ? "context" : "request"));
-  const collection = select([["", "Selected historical point"]], "");
+  const collection = select([]), pinnedCollection = query.get("collection") || "";
+  collectionOptions(collection, "Selected historical point", [], pinnedCollection);
+  collection.disabled = true;
+  const collectionStatus = node("p");
+  collectionStatus.setAttribute("role", "status");
+  collectionStatus.id = "experiment-collection-status";
+  collection.setAttribute("aria-describedby", collectionStatus.id);
+  let verifiedCollection = "", collectionCheck = 0;
+  async function checkCollection() {
+    const check = ++collectionCheck;
+    const version = collection.value;
+    verifiedCollection = "";
+    collectionStatus.textContent = version ? "Checking dataset and rubric versions…" : "";
+    if (!version) return;
+    try {
+      await read("check-collection", {version});
+      if (check === collectionCheck) {
+        verifiedCollection = version;
+        collectionStatus.textContent = "";
+      }
+    } catch (error) {
+      if (check === collectionCheck) collectionStatus.textContent = error.message;
+    }
+  }
   const samples = numberInput(1, 1, 5), models = numberInput(1, 0, 32), tools = numberInput(0, 0, 64), seconds = numberInput(60, 1, 600);
   const fields = node("div", undefined, "experiment-fields");
   const draft = node("textarea"), custom = node("textarea");
@@ -159,8 +189,9 @@ async function replay({content, read, action, status}) {
   let inputRevision = 0;
   function invalidate() { inputRevision++; review.hidden = true; review.replaceChildren(node("h2", "Frozen inputs")); }
   const source = await sourceFields(read, action, invalidate);
+  const evidenceField = node("div"); evidenceField.append(label("Evidence source", collection), collectionStatus);
   fields.append(label("Target", target), label("Configuration", kind), label("Candidate", candidate), baselineField, label("Level", level),
-    label("Evidence source", collection), label("Samples per arm", samples), label("Model calls per arm", models),
+    evidenceField, label("Samples per arm", samples), label("Model calls per arm", models),
     label("Tool calls per arm", tools), label("Time budget (seconds)", seconds));
   const layout = node("div", undefined, "experiment-split");
   layout.append(config, source.group); content.append(layout, review);
@@ -214,9 +245,10 @@ async function replay({content, read, action, status}) {
   target.onchange = kind.onchange = () => { invalidate(); configuration(); };
   candidate.onchange = () => { exactRevision = choices.find(row => row.id === candidate.value)?.revision; invalidate(); remember(); };
   level.onchange = () => { invalidate(); sync(); remember(); };
-  collection.onchange = () => { invalidate(); remember(); };
+  collection.onchange = () => { invalidate(); remember(); void checkCollection(); };
   for (const field of [baseline, samples, models, tools, seconds, draft, custom, contextScope, contextPath]) field.oninput = invalidate;
   config.append(action("Review inputs", async () => {
+    if (collection.value && verifiedCollection !== collection.value) return;
     if (![samples, models, tools, seconds].every(field => field.reportValidity())) return;
     invalidate();
     const revision = inputRevision;
@@ -242,11 +274,9 @@ async function replay({content, read, action, status}) {
     confirm.focus();
   }, true));
   sync();
-  const collections = read("collections").then(items => {
-    collection.append(...items.map(item => new Option(`${item.name} · ${item.version.slice(0, 10)}`, item.version)));
-    if (query.has("collection")) collection.value = query.get("collection");
-  });
-  await Promise.all([configuration(true), collections, source.ready]);
+  const collections = read("collections").then(items => collectionOptions(collection, "Selected historical point", items, pinnedCollection))
+    .finally(() => { collection.disabled = false; });
+  await Promise.all([configuration(true), collections, source.ready, checkCollection()]);
   remember();
 }
 
@@ -254,8 +284,11 @@ async function datasets({content, read, action}) {
   const existing = panel("Saved datasets"), annotate = panel("Dataset annotation");
   const source = await sourceFields(read, action, () => {});
   const options = await read("collections");
-  const selected = select([["", "New dataset"], ...options.map(item => [item.version, `${item.name} · ${item.version.slice(0, 10)}`])], params().get("collection") || "");
+  const selected = select([]);
+  collectionOptions(selected, "New dataset", options, params().get("collection") || "");
   const preview = node("div");
+  const availabilityStatus = node("p"); availabilityStatus.setAttribute("role", "status");
+  let previewRequest = 0;
   const name = textInput(), reviewer = textInput(), taskGroup = textInput(), startEntry = textInput();
   const split = select([["train", "Development"], ["validation", "Validation"], ["holdout", "Holdout"]]);
   const disposition = select([["unknown", "Unknown"], ["positive", "Positive"], ["negative", "Negative"]]);
@@ -263,9 +296,19 @@ async function datasets({content, read, action}) {
   const checks = node("details"); checks.append(node("summary", "Independent checks"), label("Decision must contain", contains),
     label("Decision must exclude", excludes), label("Task artifact path", file), label("Expected artifact contents", equals));
   async function show() {
+    const request = ++previewRequest;
+    const version = selected.value;
     preview.replaceChildren();
-    if (!selected.value) return;
-    const saved = await read("collection", {version:selected.value});
+    availabilityStatus.textContent = version ? "Checking dataset and rubric versions…" : "";
+    if (!version) return;
+    let saved;
+    try { saved = await read("collection", {version}); }
+    catch (error) {
+      if (request === previewRequest) availabilityStatus.textContent = error.message;
+      return;
+    }
+    if (request !== previewRequest) return;
+    availabilityStatus.textContent = "";
     name.value = saved.dataset.name;
     preview.append(node("p", `Dataset ${saved.dataset.cases.length} cases · rubric ${saved.collection.rubric.slice(0, 10)}`));
     const list = node("ul");
@@ -279,7 +322,12 @@ async function datasets({content, read, action}) {
     }
     preview.append(list, link("Use dataset in Replay", experimentHref("replay", {collection:selected.value})), exportButton(saved, "dataset-" + selected.value.slice(0, 10), action));
   }
-  existing.append(label("Dataset version", selected), action("Open dataset", show), preview);
+  selected.onchange = () => {
+    history.replaceState(null, "", experimentHref("datasets", {collection:selected.value}));
+    updateTabs();
+    void show();
+  };
+  existing.append(label("Dataset version", selected), action("Open dataset", show), availabilityStatus, preview);
   const fields = node("div", undefined, "experiment-fields");
   fields.append(label("Dataset name", name), label("Reviewer", reviewer), label("Task group", taskGroup), label("Split", split),
     label("Label", disposition), label("Interval start entry (optional)", startEntry));

@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { register } from "tsx/esm/api";
 import { WebSocketServer } from "ws";
+import { experimentDigest, experimentStore } from "../lib/experiment-store.mjs";
 import { startPromptWeb } from "../lib/prompt-web.mjs";
 
 async function consoleServer(t, agentDir, experimentPorts) {
@@ -41,6 +42,133 @@ function consoleBrowser(t, name) {
   });
   return browser;
 }
+
+async function experimentReviewFixture(t) {
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const agentDir = realpathSync(mkdtempSync(join(tmpdir(), "w4-review-")));
+  t.after(() => rmSync(agentDir, {recursive:true, force:true}));
+  const workspace = join(agentDir, "workspace"), sessions = join(agentDir, "sessions");
+  mkdirSync(workspace); mkdirSync(sessions);
+  const path = join(workspace, "AGENTS.md");
+  writeFileSync(path, "CURRENT");
+  const manager = SessionManager.create(workspace, sessions);
+  manager.appendModelChange("fixture", "decision");
+  manager.appendThinkingLevelChange("off");
+  manager.appendMessage({role:"user", content:"Review the fixture.", timestamp:Date.now()});
+  manager.appendMessage({role:"system", content:"", sections:{addendum:"Old addendum", project_context:
+    `<project_instructions path="${path}">\nOLD\n</project_instructions>`}, toolsAdded:[], timestamp:Date.now()});
+  const cost = {input:0, output:0, cacheRead:0, cacheWrite:0};
+  manager.appendMessage({role:"assistant", api:"openai-completions", provider:"fixture", model:"decision", stopReason:"stop",
+    content:[{type:"text", text:"Historical answer"}], usage:{...cost, totalTokens:0, cost:{...cost,total:0}}, timestamp:Date.now()});
+  const scope = experimentDigest(agentDir), branchId = manager.getLeafId();
+  const source = {scope, sessionId:manager.getSessionId(), branchId, entryId:branchId, cutoff:manager.getLeafEntry().timestamp};
+  const store = experimentStore(join(agentDir, "harness-experiments"), scope);
+  return {agentDir, path, source, store};
+}
+
+test("Experiments prepares the retained project AGENTS.md at the selected native entry", async t => {
+  const { createConsoleExperiments } = await import("../lib/console-experiments.mjs");
+  const { agentDir, source, path, store } = await experimentReviewFixture(t);
+  const service = await createConsoleExperiments(agentDir);
+  t.after(() => service.close());
+  const args = {op:"prepare", target:"instruction", level:"request", kind:"agents-md", candidate:"draft", contextScope:"project",
+    draft:"NEW", source, samples:1, budget:{wallTimeMs:1000, modelCallsPerArm:1, toolCallsPerArm:0}};
+  const prepared = await service.dispatch(args);
+  assert.ok(prepared.preparation, prepared.unavailable);
+  assert.equal(prepared.before, "OLD");
+  assert.equal(prepared.after, "NEW");
+  assert.deepEqual(await store.readVersion("instruction-revisions", prepared.spec.change.candidate.revision),
+    {kind:"agents-md", scope:"project", path, before:"OLD", after:"NEW"});
+  assert.match((await service.dispatch({...args, contextScope:"global", contextPath:path})).unavailable, /outside the historical instruction scope/);
+  assert.match((await service.dispatch({...args, contextPath:join(agentDir, "workspace", "other.txt")})).unavailable, /identity is unavailable/);
+  assert.equal(readFileSync(path, "utf8"), "CURRENT");
+});
+
+test("Experiments keeps unavailable dataset pins and exposes late Supervisor observations", {
+  skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:60000,
+}, async t => {
+  const {agentDir, source, store} = await experimentReviewFixture(t);
+  const item = {id:"case", source, taskGroup:"fixture", split:"train"};
+  const dataset = await store.saveVersion("datasets", {name:"Fixture dataset", cases:[item]});
+  const rubric = await store.saveVersion("rubrics", {name:"Fixture rubric", expectations:[], review:{reviewer:"Fixture", revision:"1"}});
+  const missingCollection = "f".repeat(64), missingDataset = "d".repeat(64), missingRubric = "e".repeat(64);
+  const collectionWithMissingDataset = await store.saveVersion("collections", {name:"Dataset missing", dataset:missingDataset, rubric, annotations:[]});
+  const collectionWithMissingRubric = await store.saveVersion("collections", {name:"Rubric missing", dataset, rubric:missingRubric, annotations:[]});
+  let modelCalls = 0;
+  const web = await consoleServer(t, agentDir, {createModelRuntime() { modelCalls++; throw Error("Fixture must not run models"); }});
+  const origin = new URL(web.url).origin;
+  const browser = consoleBrowser(t, "w4-review");
+  const click = (role, name) => browser("find", "role", role, "click", "--name", name, "--exact");
+  const api = async (op, args, status) => {
+    const res = await fetch(`${origin}/api`, {method:"POST", headers:{origin, authorization:`Bearer ${web.token}`, "content-type":"application/json"},
+      body:JSON.stringify({action:"experiments", op, ...args})});
+    const result = await res.json();
+    assert.equal(res.status, status, JSON.stringify(result));
+    return result;
+  };
+  for (const [collection, label, version] of [[missingCollection, "Dataset collection", missingCollection],
+    [collectionWithMissingDataset, "Dataset", missingDataset], [collectionWithMissingRubric, "Rubric", missingRubric]]) {
+    const expected = `${label} version ${version} is unavailable.`;
+    await browser("open", `${origin}/experiments/replay?${new URLSearchParams({...source, kind:"system-addendum", collection})}#${web.token}`);
+    await browser("wait", "--text", "Evidence cutoff");
+    await browser("wait", "--text", expected);
+    assert.equal(await browser("get", "value", 'select[aria-describedby="experiment-collection-status"]'), collection);
+    await browser("find", "label", "Candidate addendum", "fill", "NEW", "--exact");
+    await click("button", "Review inputs");
+    assert.equal(await browser("get", "count", 'input[type="checkbox"]'), "0");
+    assert.equal(new URL(await browser("get", "url")).searchParams.get("collection"), collection);
+    assert.equal((await api("prepare", {collection, source, target:"instruction", level:"request", kind:"system-addendum", candidate:"draft", draft:"NEW",
+      samples:1, budget:{wallTimeMs:1000, modelCallsPerArm:1, toolCallsPerArm:0}}, 400)).error, expected);
+    await click("link", "Datasets");
+    await browser("wait", "--text", expected);
+    assert.equal(new URL(await browser("get", "url")).searchParams.get("collection"), collection);
+    assert.equal(await browser("get", "value", `select:has(option[value="${collection}"])`), collection);
+    await browser("find", "label", "Dataset name", "fill", "Must not create a dataset", "--exact");
+    await browser("find", "label", "Reviewer", "fill", "Fixture", "--exact");
+    await click("button", "Save annotation");
+    await browser("wait", "--fn", `document.getElementById('notice').textContent === ${JSON.stringify(expected)}`);
+    assert.equal((await store.listVersions("collections")).length, 2);
+  }
+  assert.deepEqual((await api("runs", {}, 200)).result, []);
+  assert.equal(modelCalls, 0);
+
+  const at = Date.parse(source.cutoff) - 200;
+  const timeline = Array.from({length:161}, (_, index) => ({at:at + index, trigger:`obs${index}`, kind:index === 160 ? "proposal" : "gate"}));
+  const historical = {output:{timeline:timeline.slice(0, 160)}, evidence:[]};
+  for (const [level, suffix] of [["session", "0001"], ["context", "0002"]]) {
+    const id = `00000000-0000-4000-8000-00000000${suffix}`;
+    const journal = await store.start({id, version:1, status:"partial", cases:[item], spec:{target:"supervisor", level, dataset,
+      change:{baseline:{id:"before", revision:"1"}, candidate:{id:"after", revision:"2"}}}, adapters:{}, startedAt:source.cutoff});
+    await journal.source(0, {fidelity:"reconstructed", gaps:[], evidence:[], historical});
+    const arm = steps => ({status:"partial", usage:{modelCalls:0, toolCalls:0}, evidence:[], output:{timeline:steps}});
+    await journal.sample(0, 1, {number:1, baseline:arm([...timeline.slice(0, 160).reverse(), {...timeline[159], reason:"Same time, second occurrence"}]), candidate:arm(timeline)});
+    await browser("open", `${origin}/experiments/results?run=${id}#${web.token}`);
+    await browser("wait", "--text", "Rows 1–80 of 161");
+    assert.equal(await browser("get", "count", ".experiment-comparison time"), "80");
+    await browser("focus", '.experiment-comparison button:last-of-type');
+    await browser("press", "Enter");
+    await browser("wait", "--text", "Rows 81–160 of 161");
+    await browser("press", "Enter");
+    await browser("wait", "--text", "obs160 · proposal");
+    assert.equal(await browser("get", "count", ".experiment-comparison time"), "1");
+    assert.equal(JSON.parse(await browser("eval", "document.activeElement.textContent")), "Previous timeline page");
+    await browser("select", 'select:has(option[value="paired"])', "paired");
+    await browser("wait", "--text", "Rows 1–80 of 162");
+    await click("button", "Next timeline page");
+    await click("button", "Next timeline page");
+    await browser("wait", "--text", "Same time, second occurrence");
+    assert.equal(await browser("get", "count", ".experiment-comparison time"), "2");
+    await browser("wait", "--text", "obs160 · proposal");
+    assert.equal(await browser("get", "count", 'button.primary'), "0");
+  }
+  await browser("set", "viewport", "390", "844");
+  assert.equal(await browser("eval", "document.documentElement.scrollWidth === innerWidth"), "true");
+  const screenshots = process.env.PI_SUPERVISOR_SCREENSHOTS;
+  if (screenshots) {
+    await browser("scrollintoview", '.experiment-comparison button:first-of-type');
+    await browser("screenshot", join(screenshots, "1223-fix2-timeline.png"));
+  }
+});
 
 test("Experiments opens the selected Model Template without starting replay", {
   skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:40000,

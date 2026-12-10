@@ -45,6 +45,9 @@ export type InstructionOutput =
       diff?: { path: string; before: string; after: string }[]; files?: Record<string, string> };
 
 export function instructionRevisionDigest(revision: InstructionRevision): string;
+type RetainedSection = { name: string; text: string; entryId: string };
+export function retainedAgentsFile(input: Pick<InstructionSource, "workspace" | "projectRoot" | "agentDirectory"> & { sections: RetainedSection[] },
+  scope: Extract<InstructionRevision, { kind: "agents-md" }>["scope"], path?: string): { section: RetainedSection; path: string; loaded: string };
 export function createInstructionReplay(options: {
   /** Authorize the principal and resolve session/workspace membership before exposing a native manager. */
   openSource(source: NativeSource, signal: AbortSignal): Awaitable<InstructionSource | undefined>;

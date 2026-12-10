@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { register } from "tsx/esm/api";
 import { ModelRuntime, VERSION } from "@earendil-works/pi-coding-agent";
 import { readCodexTemplate } from "./codex-model-prompt.mjs";
@@ -8,7 +8,7 @@ import { consoleExperimentSources } from "./console-experiment-sources.mjs";
 import { experimentDigest, experimentStore } from "./experiment-store.mjs";
 import { pinSpec } from "./experiment-spec.mjs";
 import { createExperiments } from "./experiments.mjs";
-import { createInstructionReplay, instructionArtifactScorer } from "./instruction-replay.mjs";
+import { createInstructionReplay, instructionArtifactScorer, retainedAgentsFile } from "./instruction-replay.mjs";
 import { begin, catalog, end, readRevision } from "./prompt-revisions.mjs";
 
 const ref = ({ id, revision }) => ({ id, revision });
@@ -207,11 +207,7 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
     } else if (kind === "agents-md") {
       scope = args.contextScope;
       if (!["project", "global", "directory"].includes(scope)) throw Error("Select an AGENTS.md scope.");
-      const root = scope === "global" ? input.agentDirectory : input.projectRoot;
-      const retained = [...section("project_instructions").matchAll(/<project_instructions path="([^"\r\n]+)">\n([\s\S]*?)\n<\/project_instructions>/g)];
-      const match = retained.find(([, file]) => args.contextPath ? file === args.contextPath : dirname(file) === root);
-      if (!match) throw Error("The selected AGENTS.md path has no retained historical text.");
-      [, path, before] = match;
+      ({ path, loaded:before } = retainedAgentsFile(input, scope, args.contextPath || undefined));
       after = draft;
     } else { before = section("addendum"); after = draft; }
     if (typeof before !== "string" || !before || typeof after !== "string" || !after.trim() || Buffer.byteLength(after) > 512 * 1024)
@@ -226,15 +222,26 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
     for (const item of data.cases) await sources.resolve(item.source);
   }
 
+  async function loadCollection(version) {
+    // Keep storage paths private and identify the exact unavailable pin in the Console.
+    const unavailable = (label, id) => () => { throw Error(`${label} version ${id} is unavailable.`); };
+    const collection = await store.readVersion("collections", version).catch(unavailable("Dataset collection", version));
+    const [dataset, rubric] = await Promise.all([
+      history.readDataset(collection.dataset).catch(unavailable("Dataset", collection.dataset)),
+      history.readRubric(collection.rubric).catch(unavailable("Rubric", collection.rubric)),
+    ]);
+    return {version, collection, dataset, rubric};
+  }
+
   async function prepare(args, sources) {
     const { target, level } = args;
     if (!["instruction", "supervisor"].includes(target) || !levels.includes(level)) throw Error("Select an experiment target and level.");
     const config = await configuration(args);
     const chosen = config.list.find(item => item.id === args.candidate && (!item.revision || !args.revision || item.revision === args.revision));
     if (!chosen) throw Error("Select an available candidate revision.");
-    const collection = args.collection ? await store.readVersion("collections", args.collection) : undefined;
-    const opened = collection ? undefined : await sources.resolve(args.source ?? {});
-    const data = collection ? await history.readDataset(collection.dataset) : { name:"Selected replay point", cases:[{
+    const saved = args.collection ? await loadCollection(args.collection) : undefined;
+    const opened = saved ? undefined : await sources.resolve(args.source ?? {});
+    const data = saved?.dataset ?? { name:"Selected replay point", cases:[{
       id:"selected", source:opened.source, taskGroup:opened.source.sessionId, split:"train",
     }] };
     await verifyCases(data, sources);
@@ -278,7 +285,7 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
       if (level === "session") controls.tools = {mode:"isolated", names:["read", "write"].filter(name => input.tools.some(item => item.declaration.name === name))};
     }
     const spec = pinSpec({ target, level, change, controls, budget, samples:args.samples,
-      dataset:collection?.dataset ?? await history.saveDataset(data), ...(collection?.rubric && {rubric:collection.rubric}) });
+      dataset:saved?.collection.dataset ?? await history.saveDataset(data), ...(saved && {rubric:saved.collection.rubric}) });
     const id = randomUUID();
     const pins = pinned.map(profile => ({...ref(profile), version:experimentDigest(profile)}));
     preparations.set(id, { spec, pins, reviewed, expires:Date.now() + 120_000 });
@@ -288,10 +295,11 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
   async function annotate(args, sources) {
     const { source, workspace, event, branch } = await sources.resolve(args.source ?? {});
     const name = args.name?.trim();
-    const prior = args.collection ? await store.readVersion("collections", args.collection) : undefined;
+    const saved = args.collection ? await loadCollection(args.collection) : undefined;
+    const prior = saved?.collection;
     if (!name || name.length > 160 || !["positive", "negative", "unknown"].includes(args.label) || !args.reviewer?.trim())
       throw Error("Enter a dataset name, reviewed label and reviewer.");
-    const data = prior ? await history.readDataset(prior.dataset) : { name, cases:[] };
+    const data = saved?.dataset ?? { name, cases:[] };
     await verifyCases(data, sources);
     if (data.cases.length >= limits.cases) throw Error("Dataset case limit reached.");
     const startEntry = args.startEntry || undefined;
@@ -304,7 +312,7 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
     const criteria = { label:args.label, expected:args.expected || "", ...(args.contains && {contains:args.contains}),
       ...(args.excludes && {excludes:args.excludes}), ...(args.files && {files:args.files}) };
     const evidence = [{kind:event ? "supervisor-event" : "native-entry", id:event?.id ?? source.entryId, source}];
-    const expectations = prior ? (await history.readRubric(prior.rubric)).expectations : [];
+    const expectations = saved?.rubric.expectations ?? [];
     const dataset = await history.saveDataset({name, cases:[...data.cases, {id, source, taskGroup, split:args.split}]});
     const rubric = await history.saveRubric({name, review:{reviewer:args.reviewer.trim(), revision:id},
       expectations:[...expectations, {caseId:id, criteria, source:"Console operator review", evidence}]});
@@ -400,13 +408,15 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
         const versions = await store.listVersions("collections");
         return Promise.all(versions.map(async version => ({version, ...await store.readVersion("collections", version)})));
       }
+      if (args.op === "check-collection") {
+        await loadCollection(args.version);
+        return true;
+      }
       if (args.op === "collection") {
-        const value = await store.readVersion("collections", args.version);
-        const dataset = await history.readDataset(value.dataset);
-        const rubric = await history.readRubric(value.rubric);
-        const availability = await Promise.all(dataset.cases.map(async item => ({ id:item.id,
+        const saved = await loadCollection(args.version);
+        const availability = await Promise.all(saved.dataset.cases.map(async item => ({ id:item.id,
           available:await sources.resolve(item.source).then(() => true, () => false) })));
-        return {version:args.version, collection:value, dataset, rubric, availability};
+        return { ...saved, availability };
       }
       if (args.op === "annotate") return annotate(args, sources);
       throw Error("Unknown Experiments action.");
