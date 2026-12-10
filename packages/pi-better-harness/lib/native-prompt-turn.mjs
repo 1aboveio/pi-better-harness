@@ -17,8 +17,16 @@ export function nativeDecision(message) {
 export function nativeTrajectory(messages) {
   return messages.flatMap(message => {
     if (message.role === "assistant") {
-      const { text, calls, finish } = nativeDecision(message);
-      return [{ text, calls, finish }];
+      const content = [];
+      for (const part of message.content) {
+        if (part.type === "toolCall") content.push({ type: "toolCall", name: part.name, args: part.arguments });
+        if (part.type === "text" && part.text) {
+          const previous = content.at(-1);
+          if (previous?.type === "text") previous.text += part.text;
+          else content.push({ type: "text", text: part.text });
+        }
+      }
+      return [{ content, finish: message.stopReason }];
     }
     return message.role === "toolResult" ? [{ name: message.toolName, content: message.content, isError: !!message.isError }] : [];
   });

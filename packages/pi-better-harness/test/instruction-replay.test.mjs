@@ -36,11 +36,14 @@ async function fixture(t, respond) {
     const payload = JSON.parse(Buffer.concat(chunks));
     requests.push(payload);
     const answer = respond(payload);
-    const completion = { id: "fixture", choices: [{ index: 0, ...(typeof answer === "string"
-      ? { delta: { role: "assistant", content: answer }, finish_reason: "stop" }
-      : { delta: { tool_calls: [{ index: 0, ...answer }] }, finish_reason: "tool_calls" }) }] };
+    const deltas = typeof answer === "string" ? [{ role: "assistant", content: answer }]
+      : Array.isArray(answer) ? answer : [{ tool_calls: [{ index: 0, ...answer }] }];
+    const chunksOut = deltas.map((delta, index) => {
+      const finish = index === deltas.length - 1 ? (typeof answer === "string" ? "stop" : "tool_calls") : null;
+      return `data: ${JSON.stringify({ id: "fixture", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+    });
     res.writeHead(200, { "content-type": "text/event-stream" });
-    res.end(`data: ${JSON.stringify(completion)}\n\ndata: [DONE]\n\n`);
+    res.end(chunksOut.join("") + "data: [DONE]\n\n");
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
@@ -251,6 +254,91 @@ test("Session restores separate workspaces, scores artifacts independently and f
   }
   assert.equal(await readFile(exterior, "utf8"), "outside sentinel");
   assert.ok(f.requests.every(payload => !/Reviewed task acceptance|original task concluded/.test(JSON.stringify(payload))));
+});
+
+async function pinWorkspace(t, f, turns, files) {
+  const git = (...args) => execFileSync("git", ["-C", f.workspace, ...args], { stdio: "pipe" });
+  git("init");
+  const checks = [];
+  for (const [path, content] of Object.entries(files)) {
+    await writeFile(join(f.workspace, path), content);
+    checks.push({ path, equals: content });
+  }
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "initial");
+  const snapshot = await checkpoint(f.workspace, { turns, required: [], checks });
+  t.after(snapshot.dispose);
+  f.opened.checkpoint = snapshot;
+}
+
+test("Session reads the pinned skill through equivalent workspace paths and fences unrelated paths", async t => {
+  let requestedPath;
+  const f = await fixture(t, payload => {
+    const last = payload.messages.at(-1);
+    return last.role === "tool" ? last.content : call("read", { path: requestedPath });
+  });
+  await pinWorkspace(t, f, 1, { "SKILL.md": "original skill", "other.md": "original skill" });
+  await writeFile(join(f.root, "SKILL.md"), "outside skill");
+  const path = join(f.workspace, "SKILL.md");
+  append(f.manager, { role: "user", content: "Read the skill." });
+  append(f.manager, { role: "system", content: "", sections: { preamble: "Fixture" }, toolsAdded: [read] });
+  const selected = assistant(f.manager, "Read the original skill.");
+  const spec = await f.spec("session", selected, change(f, { kind: "skill-content", path, before: "original skill" }, "candidate skill"),
+    { mode: "isolated", names: ["read"] });
+
+  for (requestedPath of ["SKILL.md", "./SKILL.md", path, "./other.md"]) {
+    const { baseline, candidate } = (await f.experiments.run(spec)).cases[0].samples[0];
+    assert.equal(baseline.status, "completed", baseline.reason);
+    assert.equal(candidate.status, "completed", candidate.reason);
+    assert.equal(baseline.output.turns[0].replies.at(-1).text, "original skill", requestedPath);
+    assert.equal(candidate.output.turns[0].replies.at(-1).text, requestedPath === "./other.md" ? "original skill" : "candidate skill", requestedPath);
+  }
+
+  requestedPath = "../SKILL.md";
+  const { candidate } = (await f.experiments.run(spec)).cases[0].samples[0];
+  assert.equal(candidate.status, "partial");
+  assert.match(candidate.reason, /outside restored regular files/);
+  assert.equal(candidate.usage.modelCalls, 1);
+  assert.equal(await readFile(path, "utf8"), "original skill");
+});
+
+test("Session withholds a dependent input when the same text and write change order", async t => {
+  const announcement = "I will write now.";
+  const followup = "Did you announce the write first?";
+  const args = { path: "result.txt", content: "ok" };
+  const f = await fixture(t, payload => {
+    const last = payload.messages.at(-1);
+    if (last.role === "tool") return "Done.";
+    const text = typeof last.content === "string" ? last.content : last.content.map(part => part.text).join("");
+    if (text === followup) return "I announced the write first.";
+    const announced = { content: announcement };
+    const write = { tool_calls: [{ index: 0, ...call("write", args) }] };
+    return payload.messages[0].content.includes("WRITE FIRST") ? [write, announced] : [announced, write];
+  });
+  await pinWorkspace(t, f, 2, { "result.txt": "start" });
+  const values = { kind: "role", before: "ANNOUNCE FIRST" };
+  append(f.manager, { role: "user", content: "Announce and write." });
+  append(f.manager, { role: "system", content: "", sections: { preamble: values.before },
+    toolsAdded: [tool("write", { path: string, content: string })] });
+  assistant(f.manager, [{ type: "text", text: "I will " }, { type: "text", text: "write now." },
+    { type: "toolCall", id: "historical-write", name: "write", arguments: args }], "toolUse");
+  append(f.manager, { role: "toolResult", toolCallId: "historical-write", toolName: "write", isError: false,
+    content: [{ type: "text", text: "Wrote 2 bytes to result.txt" }] });
+  assistant(f.manager, "Done.");
+  append(f.manager, { role: "user", content: followup });
+  const selected = assistant(f.manager, "I announced the write first.");
+
+  const spec = await f.spec("session", selected, change(f, values, "WRITE FIRST"), { mode: "isolated", names: ["write"] });
+  const { baseline, candidate } = (await f.experiments.run(spec)).cases[0].samples[0];
+  assert.equal(baseline.status, "completed", baseline.reason);
+  assert.equal(candidate.status, "partial", candidate.reason);
+  assert.match(candidate.reason, /next user input depends/);
+  assert.equal(candidate.output.turns.length, 1);
+  assert.equal(candidate.output.turns[0].replies[0].text, announcement);
+  assert.deepEqual(candidate.output.turns[0].tools, baseline.output.turns[0].tools);
+  const followupRequests = f.requests.filter(payload => JSON.stringify(payload.messages.at(-1)).includes(followup));
+  assert.equal(followupRequests.length, 1);
+  assert.match(followupRequests[0].messages[0].content, /ANNOUNCE FIRST/);
 });
 
 test("Request changes only the selected source, distinguishes skill selection and content, and refuses stale evidence", async t => {

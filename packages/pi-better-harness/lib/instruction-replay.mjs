@@ -248,18 +248,16 @@ export function createInstructionReplay({ openSource, openCheckpoint, readRevisi
           { status: "partial", reason: answer.errorMessage ?? answer.stopReason, output, evidence };
       }
       const run = async ({ root = cwd, dispatch, artifacts }) => {
-        const guardedDispatch = change?.skillPath ? (name, args) => {
-          const result = dispatch(name, args);
-          if (name !== "read" || result.reason || typeof args?.path !== "string") return result;
-          if (args.path !== revision.path && args.path !== change.skillPath) return result;
-          return result.content === revision.before ? { content: revision.after } : { reason: "Selected skill bytes changed inside the arm" };
-        } : dispatch;
         const { turns, reason } = await nativePromptTurns({ cwd: root, agentDir, input, tools, controls: job.controls,
-          prompt: systemPrompt, runtime, model, limits, dispatch: guardedDispatch });
+          prompt: systemPrompt, runtime, model, limits, dispatch });
         const output = { level: job.level, turns, ...(artifacts && { checkpoint: input.checkpoint, ...artifacts() }) };
         return reason ? { status: "partial", reason, output, evidence } : { status: "completed", output, evidence };
       };
-      return checkpoint ? withTaskWorkspace(checkpoint, run) : run({});
+      const overrideRead = change?.skillPath ? (path, content) => {
+        if (path !== change.skillPath) return;
+        return content === revision.before ? { content: revision.after } : { reason: "Selected skill bytes changed inside the arm" };
+      } : undefined;
+      return checkpoint ? withTaskWorkspace(checkpoint, run, overrideRead) : run({});
     });
   }
 

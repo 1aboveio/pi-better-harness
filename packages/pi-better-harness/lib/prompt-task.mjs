@@ -60,7 +60,7 @@ export async function taskArm(snapshot, body, laterInputs, generate, budget, sig
   });
 }
 
-export async function withTaskWorkspace(snapshot, run) {
+export async function withTaskWorkspace(snapshot, run, overrideRead) {
   const { restoreTree, verifyTree } = await workspaceFiles();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "harness-task-arm-")));
   const files = new Set(snapshot.entries.filter(e => e.type === "file").map(e => e.name));
@@ -79,7 +79,10 @@ export async function withTaskWorkspace(snapshot, run) {
       if (!files.has(path) || realpathSync(join(root, path)) !== join(root, path) ||
           path.split(sep).includes(".git")) return { reason: "Path outside restored regular files" };
       const dest = join(root, path);
-      if (name === "read" && Object.keys(args).every(k => k === "path")) return { content: readFileSync(dest, "utf8") };
+      if (name === "read" && Object.keys(args).every(k => k === "path")) {
+        const content = readFileSync(dest, "utf8");
+        return overrideRead?.(path, content) ?? { content };
+      }
       if (name !== "write" || typeof args.content !== "string" || Object.keys(args).some(k => !["path", "content"].includes(k)))
         return { reason: "Unsupported file arguments" };
       if (!changes.has(path)) changes.set(path, readFileSync(dest, "utf8"));
