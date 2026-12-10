@@ -265,15 +265,13 @@ test("the bundled tarball loads the default extensions and shares one verified s
       "extensions/task-context/workflow-plan-update.ts",
       "extensions/task-context/cancelled-rows.ts",
       "extensions/task-context/types.ts",
-      "node_modules/pi-better-sandbox/index.ts",
-      "node_modules/pi-better-sandbox/shared-sandbox-core.ts",
       "node_modules/pi-better-subagents/shared-sandbox-core.ts",
       "node_modules/pi-better-background-tasks/src/shared-sandbox-core.ts",
     ]) {
       carries(path);
     }
 
-    for (const name of ["pi-better-ssh", "pi-better-goal"]) {
+    for (const name of ["pi-better-ssh", "pi-better-goal", "pi-better-sandbox"]) {
       assert.ok(!packed.some(path => path.startsWith(`node_modules/${name}/`)), `npm installs ${name} from its own package`);
     }
 
@@ -289,7 +287,6 @@ test("the bundled tarball loads the default extensions and shares one verified s
     // owns; a drifted copy would confine differently in the tarball than in tests.
     const canonical = readFileSync(join(repoRoot, "packages/sandbox-core/index.ts"), "utf8");
     for (const staged of [
-      "node_modules/pi-better-sandbox/shared-sandbox-core.ts",
       "node_modules/pi-better-subagents/shared-sandbox-core.ts",
       "node_modules/pi-better-background-tasks/src/shared-sandbox-core.ts",
     ]) {
@@ -299,11 +296,6 @@ test("the bundled tarball loads the default extensions and shares one verified s
         `${staged} in the packed tarball is not the canonical sandbox-core source`,
       );
     }
-
-    assert.ok(
-      !packed.some((path) => path.startsWith("node_modules/pi-better-sandbox/bin/")),
-      "the bundled sandbox must ship no launcher executable",
-    );
 
     await t.test("managed runtime clients distinguish an unsupported host from a broken installation before startup", () => {
       const agentDir = join(workDir, "runtime-agent");

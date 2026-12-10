@@ -18,7 +18,7 @@ const recovering = process.argv.includes("--recover");
 const switchingCache = process.argv.includes("--switch-cache");
 const checkFallback = process.argv.includes("--check-fallback");
 mkdirSync(agent, { recursive: true }); mkdirSync(workspace, { recursive: true });
-const { defaultSandboxPermissions } = await import(pathToFileURL(join(harness, "node_modules/pi-better-sandbox/permissions.ts")));
+const { defaultSandboxPermissions } = await import(pathToFileURL(installed.resolve("pi-better-sandbox/permissions.ts")));
 const permissions = defaultSandboxPermissions();
 const sandboxBaselineRun = process.argv.includes("--sandbox-baseline");
 function savePermissions() {

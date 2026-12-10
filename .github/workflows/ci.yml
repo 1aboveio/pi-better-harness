@@ -750,14 +750,6 @@ jobs:
             extensions/harness-instructions/modules/ownership.md \
             extensions/harness-instructions/modules/verification.md \
             extensions/harness-instructions/modules/collaboration.md \
-            node_modules/pi-better-sandbox/index.ts \
-            node_modules/pi-better-sandbox/shared-sandbox-core.ts \
-            node_modules/pi-better-sandbox/shared-sandbox-diagnostics.ts \
-            node_modules/pi-better-sandbox/diagnostics-command.ts \
-            node_modules/pi-better-sandbox/shared-task-sandbox.ts \
-            node_modules/pi-better-sandbox/shared-task-files.ts \
-            node_modules/pi-better-sandbox/shared-task-exec.ts \
-            node_modules/pi-better-sandbox/shared-task-application.ts \
             node_modules/pi-better-subagents/index.ts \
             node_modules/pi-better-subagents/shared-navigator.ts \
             node_modules/pi-better-subagents/shared-sandbox-core.ts \

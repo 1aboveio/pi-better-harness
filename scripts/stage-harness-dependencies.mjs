@@ -14,7 +14,6 @@ const harnessDir = join(root, "packages/pi-better-harness");
  */
 export const stagedPackageNames = [
   "pi-better-background-tasks",
-  "pi-better-sandbox",
   "pi-better-subagents",
 ];
 
