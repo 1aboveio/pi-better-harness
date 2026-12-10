@@ -59,8 +59,8 @@ test("the installer and bundle declare the same managed components", () => {
 
   assert.deepEqual(
     [...componentPackages].sort(),
-    [...harnessManifest.bundledDependencies, "pi-better-server"].sort(),
-    "the installer manages the bundled extensions and the shared server dependency",
+    Object.keys(harnessManifest.dependencies).filter(name => name.startsWith("pi-better-")).sort(),
+    "the installer manages every Harness component dependency",
   );
   assert.ok(componentPackages.includes("pi-better-server"));
   for (const consumer of ["pi-better-subagents", "pi-better-background-tasks"]) {
@@ -269,11 +269,11 @@ test("the bundled tarball loads the default extensions and shares one verified s
       "node_modules/pi-better-sandbox/shared-sandbox-core.ts",
       "node_modules/pi-better-subagents/shared-sandbox-core.ts",
       "node_modules/pi-better-background-tasks/src/shared-sandbox-core.ts",
-      "node_modules/pi-better-ssh/src/index.ts",
-      "node_modules/pi-better-ssh/src/shared-ssh-core/index.ts",
     ]) {
       carries(path);
     }
+
+    assert.ok(!packed.some(path => path.startsWith("node_modules/pi-better-ssh/")), "npm installs SSH from its own package");
 
     // Plan is retired: no staged package and no extension shim may come back.
     for (const path of packed) {

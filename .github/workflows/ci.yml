@@ -789,8 +789,6 @@ jobs:
             node_modules/pi-better-background-tasks/src/observed-waits.ts \
             node_modules/pi-better-background-tasks/src/supervisor/generated/runner.mjs \
             node_modules/pi-better-background-tasks/src/supervisor/generated/store.mjs \
-            node_modules/pi-better-ssh/src/index.ts \
-            node_modules/pi-better-ssh/src/shared-ssh-core/index.ts \
             node_modules/pi-better-goal/src/index.ts \
             extensions/task-context/index.ts \
             extensions/project-context/index.ts \

@@ -1,1 +1,1 @@
-export { default } from "../../node_modules/pi-better-ssh/src/index.ts";
+export { default } from "pi-better-ssh/src/index.ts";
