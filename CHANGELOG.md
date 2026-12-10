@@ -10,6 +10,14 @@ All notable changes to this project are documented in this file. The format is b
 
 - Join the [Agentier Discord community](https://agentier.app/community) for Pi Better Harness support, feature discussions, and workflow examples. (#1186)
 
+## [pi-better-harness@0.73.1] - 2026-12-10
+
+- Bundle the smaller Background Tasks package.
+
+## [pi-better-background-tasks@0.23.5] - 2026-12-10
+
+- Reduce npm download size while preserving existing module paths and TypeScript declarations.
+
 ## [pi-better-harness@0.73.0] - 2026-12-08
 
 - Restart the local Harness server from the `/harness-server` menu or with `/harness-server restart`. Attached native sessions reconnect when the replacement is ready.

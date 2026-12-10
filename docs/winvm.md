@@ -82,7 +82,8 @@ Use the same VM for the packaged runtime and the installed public tools. Start t
 
 ```sh
 mkdir -p .winvm/packs
-npm pack --silent --pack-destination "$PWD/.winvm/packs" -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
+npm pack --silent --pack-destination "$PWD/.winvm/packs" -w pi-better-server -w pi-better-subagents -w pi-better-harness
+npm run pack:compact-background -- "$PWD/.winvm/packs"
 npm run winvm -- sync --packs .winvm/packs
 ```
 
