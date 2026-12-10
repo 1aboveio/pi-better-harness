@@ -8,6 +8,10 @@
     "checkout": "6df5436f6fa91a8653bcd358beaa6f51cd48dd08",
     "clientLock": "5f45ebee7b447c2bb4fa7a82ad4026908cdbeee34969013c85c2538bd942c431",
     "linuxArchive": "089eaadba84bc087cff329d3cdf38e9bba3fda758a449483ccb7346d060f5dbc",
+    "archives": {
+      "pi-better-server": "e146601216a95f105d2299f3d8116ce43533a919549ca7147f83e00972ee93a8",
+      "pi-better-harness": "31a4c6d01153df64654a0bef631d6c051f67dd221962e99d788a7c177988f423"
+    },
     "payloads": {
       "pi-better-server": "80a6cfd0d3da57f06b33d9c6c373ec4ed1e4ef247d6f59b7286a2375366f006c",
       "pi-better-harness": "f567ff147f290567755371d6d8ef84c1f1cb7b5d2b78b40783810f49b49b04ba"
@@ -18,6 +22,10 @@
     "checkout": "03e744aaea02d73e396ff93981ac5fb731e27dc6",
     "clientLock": "a9a6534ae574f259e47aa6f34583a2dad0835427a687bef3456306494097b5cb",
     "linuxArchive": "5e7ebca0711c1fe8775d01579c9228d48c1bc925cfdd8152a541e93346a13b54",
+    "archives": {
+      "pi-better-server": "95ef3a29a30d0a3fe03369f8b79d6df16f812d342fc46820268cbc9a0479a152",
+      "pi-better-harness": "c9c079e394a4edaa965f17f86982baa700867f9ec052fefa4c4515312bdc2411"
+    },
     "payloads": {
       "pi-better-server": "3e82ca0a619438375ca3ad834c8fb9ff06a1f55d481ba5410f504cdd7f4ff4f9",
       "pi-better-harness": "6f3466773776b934fc84b410615cd8a73337156f4086a04bcb44ac73ad3619d0"

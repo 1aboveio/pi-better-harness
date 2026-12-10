@@ -31,12 +31,13 @@ runner=scripts/performance/measure-installed-runtime.mjs
 runner_hash=224701e7e9b307a20c236397529dd5f8c6795f253df28afa0820966ed586be86
 measured=01f92a0245ef1b0056bd35bc939a46e3f9e61ebf
 [[ $(git -C "$baseline" rev-parse HEAD) == 6df5436f6fa91a8653bcd358beaa6f51cd48dd08 ]]
+[[ $(git -C "$baseline" rev-parse 'HEAD^{tree}') == d8d3951d1854361bc5485ef8f60d0062f35df43c ]]
 [[ $(git -C "$candidate" rev-parse HEAD) == 03e744aaea02d73e396ff93981ac5fb731e27dc6 ]]
 [[ $(git -C "$candidate" rev-parse 'HEAD^{tree}') == 24f6fb7662662e85c0123fa0947a78054c93aa7c ]]
 [[ $(sha256sum "$candidate/$runner" | cut -d ' ' -f 1) == "$runner_hash" ]]
 git -C "$candidate" diff --quiet HEAD
 git -C "$baseline" diff --quiet HEAD
-# All build and measurement subprocesses get a small environment with no Actions or npm credentials.
+# Install and measurement subprocesses get a small environment with no Actions or npm credentials.
 isolated=(env -i "PATH=$PATH" "HOME=$HOME" "TMPDIR=$TMPDIR" LC_ALL=C "npm_config_cache=$npm_config_cache"
   "npm_config_userconfig=$npm_config_userconfig" "npm_config_globalconfig=$npm_config_globalconfig")
 {
@@ -55,21 +56,22 @@ isolated=(env -i "PATH=$PATH" "HOME=$HOME" "TMPDIR=$TMPDIR" LC_ALL=C "npm_config
   printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
 } > "$evidence/host.txt"
 
+# Both trials load the fake extension from the candidate checkout.
+(
+  cd "$candidate"
+  "${isolated[@]}" npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=1 --fetch-timeout=30000
+) > "$evidence/driver-dependencies.log" 2>&1
+
 for side in baseline candidate; do
-  source=${!side}
   fixture="$root/prepared-$side"
   unpacked="$root/unpacked-$side"
   side_evidence="$evidence/$side"
   mkdir -p "$fixture/"{tarballs,pi,npm} "$side_evidence"
   cp "$pilot/pi/"package{,-lock}.json "$fixture/pi/"
   cp "$pilot/$side/"package{,-lock}.json "$fixture/npm/"
-  (
-    cd "$source"
-    "${isolated[@]}" npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=1 --fetch-timeout=30000
-    "${isolated[@]}" bash "$pilot/pack.sh" "$side" "$fixture" "$unpacked"
-  ) > "$side_evidence/pack.log" 2>&1
-  node "$pilot/verify.mjs" prepare "$side" "$fixture" "$unpacked"
-  cp "$fixture/"{prepared,pack}.json "$side_evidence/"
+  cp "$pilot/$side/tarballs/"{pi-better-server-0.16.0,pi-better-harness-0.73.0}.tgz "$fixture/tarballs/"
+  "${isolated[@]}" node "$pilot/verify.mjs" prepare "$side" "$fixture" "$unpacked"
+  cp "$fixture/prepared.json" "$side_evidence/"
   cp "$fixture/npm/package-lock.json" "$side_evidence/installed-client-lock.json"
   (
     cd "$fixture/pi"

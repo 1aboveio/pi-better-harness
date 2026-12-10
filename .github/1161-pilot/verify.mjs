@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, readlinkSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -42,20 +43,24 @@ if (mode === 'inventory') {
   const packages = {};
   const packageAudit = {};
   for (const [name, version] of Object.entries(expectedVersions)) {
-    const root = join(unpacked, name, 'package');
+    const tarPath = join(prepared, `tarballs/${name}-${version}.tgz`);
+    const tar = read(tarPath);
+    const archiveSha256 = hash(tar);
+    const integrity = `sha512-${hash(tar, 'sha512', 'base64')}`;
+    assert.equal(archiveSha256, pin.archives[name], `${side} ${name} archive SHA-256 mismatch`);
+    const row = clientLock.packages[`node_modules/${name}`];
+    assert.equal(row.version, version);
+    assert.equal(row.resolved, `file:../tarballs/${name}-${version}.tgz`);
+    assert.equal(integrity, row.integrity, `${side} ${name} archive differs from the retained lock`);
+    const destination = join(unpacked, name);
+    mkdirSync(destination, { recursive: true });
+    execFileSync('tar', ['-xzf', tarPath, '-C', destination]);
+    const root = join(destination, 'package');
     assert.equal(hash(JSON.stringify(inventory(root))), pin.payloads[name], `${side} ${name} payload differs from the retained pack`);
     const manifest = json(join(root, 'package.json'));
     assert.equal(manifest.name, name);
     assert.equal(manifest.version, version);
-    const tar = read(join(prepared, `tarballs/${name}-${version}.tgz`));
-    const integrity = `sha512-${hash(tar, 'sha512', 'base64')}`;
-    const row = clientLock.packages[`node_modules/${name}`];
-    assert.equal(row.version, version);
-    assert.equal(row.resolved, `file:../tarballs/${name}-${version}.tgz`);
-    assert.ok(row.integrity.startsWith('sha512-'));
-    if (side === 'baseline') assert.equal(integrity, row.integrity, `Baseline ${name} tar must match the exact retained kit`);
-    packageAudit[name] = { payloadSha256: pin.payloads[name], archiveSha256: hash(tar), retainedIntegrity: row.integrity, rebuiltIntegrity: integrity };
-    row.integrity = integrity;
+    packageAudit[name] = { payloadSha256: pin.payloads[name], archiveSha256, integrity };
     packages[name] = { version, integrity };
   }
   const server = join(unpacked, 'pi-better-server/package');
@@ -69,8 +74,6 @@ if (mode === 'inventory') {
   assert.equal(linuxPin.build.platform, 'linux-x64');
   assert.equal(linuxPin.build.piSdkVersion, '1.7.0');
   assert.equal(linuxPin.build.nodeVersion, '24.14.1');
-  // Only the two local tar wrapper integrities can change. All dependency pins stay frozen.
-  save(lockPath, clientLock);
   save(join(prepared, 'prepared.json'), { ready: true, source: pin.source, buildCheckout: pin.checkout, packages,
     pi: { version: '1.7.0', integrity: json(join(prepared, 'pi/package-lock.json')).packages[`node_modules/${piName}`].integrity },
     embeddedServerIdentity, provenance: { packageAudit, linuxPin, originalClientLockSha256: pin.clientLock,
