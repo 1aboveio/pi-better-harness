@@ -4,11 +4,24 @@ import { availableParallelism, release } from "node:os";
 
 const key = "pi-windows-startup-timing";
 const observer = `globalThis[Symbol.for(${JSON.stringify(key)})]`;
+// Pin the raw LF pack members and the CRLF members packed from the Windows checkout.
 const sources = {
-  "runtime-generation/generation.ts": "1aebcad9e14cf97472605c55e8e38065356e9c8a575768b148234e843621e762",
-  "runtime-generation/index.ts": "d000e5835088eb169d1ce242738a2e5a4ddc175030c8c526594a14bb90d4bbc8",
-  "runtime-generation/activate.ts": "fc49ef2ad4e6972a194d423cf06e3c9f1a83bcdf5cd46b7a6023ad720e7c0c5f",
-  "runtime/windows-directory.ts": "23523e579b04069ea6a84bd17c17ece36c47d634a16f0750b5bd052a73439682",
+  "runtime-generation/generation.ts": {
+    lf: "1aebcad9e14cf97472605c55e8e38065356e9c8a575768b148234e843621e762",
+    crlf: "8bdd3fabb7e00cd9b282a7841d959ea3469f0044e62916d71fa12100d67a929f",
+  },
+  "runtime-generation/index.ts": {
+    lf: "d000e5835088eb169d1ce242738a2e5a4ddc175030c8c526594a14bb90d4bbc8",
+    crlf: "a796186fa2490ea01e4e7db32777c86fddb4ae12888bc31c3799be76d04d5016",
+  },
+  "runtime-generation/activate.ts": {
+    lf: "fc49ef2ad4e6972a194d423cf06e3c9f1a83bcdf5cd46b7a6023ad720e7c0c5f",
+    crlf: "36bbd99c18f813bf4cd54397f2e5c5abf143138744fa3babc9d0e2225bae3482",
+  },
+  "runtime/windows-directory.ts": {
+    lf: "23523e579b04069ea6a84bd17c17ece36c47d634a16f0750b5bd052a73439682",
+    crlf: "8a5ea0c9e1c6215a407c9a15993f44013120e67835fac0eb65ea37c0cbcc62fe",
+  },
 };
 export function startupTimingRecord(event, fields) {
   try { writeSync(2, JSON.stringify({ check: key, event, pid: process.pid, ...fields }) + "\n"); }
@@ -18,14 +31,21 @@ export function startupTimingRecord(event, fields) {
 export function startupTimingTransform({ filename = "", source }) {
   const name = filename.replaceAll("\\", "/").split("/").slice(-2).join("/");
   if (!Object.hasOwn(sources, name)) return source;
+  const { lf, crlf } = sources[name];
   const sha256 = createHash("sha256").update(source).digest("hex");
-  if (sha256 !== sources[name]) {
+  if (sha256 !== lf && sha256 !== crlf) {
     startupTimingRecord("unmeasured-source", { name, sha256 });
     return source;
   }
   startupTimingRecord("source", { name, sha256 });
-  const phase = (line, name, details = "") => {
-    source = source.replace(line, `${observer}.begin(${JSON.stringify(name)});\n${line}\n${observer}.end(${JSON.stringify(name)}${details});`);
+  const eol = sha256 === crlf ? "\r\n" : "\n";
+  const phase = (statement, name, details = "") => {
+    const line = statement.replaceAll("\n", eol);
+    source = source.replace(line, [
+      `${observer}.begin(${JSON.stringify(name)});`,
+      line,
+      `${observer}.end(${JSON.stringify(name)}${details});`,
+    ].join(eol));
   };
   const time = (expression, name) => {
     source = source.replaceAll(expression, `${observer}.time(${JSON.stringify(name)}, () => ${expression})`);
