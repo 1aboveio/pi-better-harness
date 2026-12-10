@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { Worker } from "node:worker_threads";
-import { selectPackedResult } from "./stage-harness-dependencies.mjs";
+import { selectPackedResult } from "./npm-pack-result.mjs";
 import {
   sharedSandboxCoreTargets,
   syncSharedSandboxCore,

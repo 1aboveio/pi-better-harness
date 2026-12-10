@@ -677,10 +677,6 @@ jobs:
           path: ${{ runner.temp }}/supervisor-console
           if-no-files-found: warn
 
-      - name: Stage bundled components for isolated workspace tests
-        if: startsWith(matrix.lane, 'workspaces-')
-        run: node scripts/stage-harness-dependencies.mjs
-
       - name: Fetch pinned production runtime for compatibility tests
         if: matrix.lane == 'workspaces-6'
         run: git fetch --no-tags --depth=1 origin 675852f9e740db1d3e0fa2dbd91b401baa27461a
@@ -716,82 +712,9 @@ jobs:
       - name: Package dry run
         if: matrix.lane == 'meta-1'
         run: |
-          npm pack --dry-run --workspaces
-          npm pack --dry-run -w packages/pi-better-harness --json > /tmp/pi-harness-pack.json
-          for path in \
-            bin/pi-better-harness.mjs \
-            lib/cli.mjs \
-            extensions/sandbox/index.ts \
-            extensions/subagents/index.ts \
-            extensions/background-tasks/index.ts \
-            extensions/ssh/index.ts \
-            extensions/server/remote.ts \
-            extensions/server/detach.ts \
-            bin/pi-remote.mjs \
-            extensions/goal/index.ts \
-            extensions/execution-policy.ts \
-            extensions/minimal-output/index.ts \
-            extensions/tool-call-guard/index.ts \
-            extensions/tool-call-guard/waits.ts \
-            extensions/recap/index.ts \
-            extensions/supervisor/index.ts \
-            extensions/harness-server/index.ts \
-            node_modules/pi-better-subagents/supervisor-client.mjs \
-            extensions/recap/summary.ts \
-            extensions/settings/index.ts \
-            extensions/runtime-doctor/index.ts \
-            bin/pi-better-doctor.mjs \
-            lib/runtime-doctor.mjs \
-            extensions/harness-instructions/index.ts \
-            extensions/harness-instructions/AGENTS.md \
-            extensions/harness-instructions/modules/communication.md \
-            extensions/harness-instructions/modules/decisions.md \
-            extensions/harness-instructions/modules/engineering.md \
-            extensions/harness-instructions/modules/ownership.md \
-            extensions/harness-instructions/modules/verification.md \
-            extensions/harness-instructions/modules/collaboration.md \
-            node_modules/pi-better-subagents/index.ts \
-            node_modules/pi-better-subagents/shared-navigator.ts \
-            node_modules/pi-better-subagents/shared-sandbox-core.ts \
-            node_modules/pi-better-subagents/shared-sandbox-diagnostics.ts \
-            node_modules/pi-better-subagents/shared-task-sandbox.ts \
-            node_modules/pi-better-subagents/shared-task-files.ts \
-            node_modules/pi-better-subagents/shared-task-exec.ts \
-            node_modules/pi-better-subagents/shared-task-application.ts \
-            node_modules/pi-better-subagents/task-runtime.mjs \
-            node_modules/pi-better-subagents/task-guard.ts \
-            node_modules/pi-better-subagents/task-policy.ts \
-            node_modules/pi-better-subagents/shared-failure-observations.ts \
-            node_modules/pi-better-subagents/shared-callback-batcher.ts \
-            node_modules/pi-better-subagents/shared-execution-policy.ts \
-            node_modules/pi-better-subagents/shared-worktree-context.ts \
-            node_modules/pi-better-subagents/shared-operation-coordinator/index.ts \
-            node_modules/pi-better-subagents/child-apply-patch.ts \
-            node_modules/pi-better-subagents/child-process-list.ts \
-            node_modules/pi-better-subagents/child-operations.ts \
-            node_modules/pi-better-subagents/worker-waits.ts \
-            node_modules/pi-better-background-tasks/src/index.ts \
-            node_modules/pi-better-background-tasks/src/shared-navigator.ts \
-            node_modules/pi-better-background-tasks/src/shared-sandbox-core.ts \
-            node_modules/pi-better-background-tasks/src/shared-sandbox-diagnostics.ts \
-            node_modules/pi-better-background-tasks/src/shared-failure-observations.ts \
-            node_modules/pi-better-background-tasks/src/shared-callback-batcher.ts \
-            node_modules/pi-better-background-tasks/src/shared-execution-policy.ts \
-            node_modules/pi-better-background-tasks/src/shared-operation-coordinator/index.ts \
-            node_modules/pi-better-background-tasks/src/observed-waits.ts \
-            node_modules/pi-better-background-tasks/src/supervisor/generated/runner.mjs \
-            node_modules/pi-better-background-tasks/src/supervisor/generated/store.mjs \
-            extensions/task-context/index.ts \
-            extensions/project-context/index.ts \
-            extensions/worktree-context.ts
-          do
-            # shellcheck disable=SC2016
-            node -e 'const d = require(process.argv[1]); const pack = Array.isArray(d) ? d[0] : Object.values(d)[0]; if (!pack.files.some((file) => file.path === process.argv[2])) throw new Error(`missing bundled extension: ${process.argv[2]}`);' /tmp/pi-harness-pack.json "$path"
-          done
-
-          # The sandbox ships no launcher: users keep running ordinary `pi`.
-          # shellcheck disable=SC2016
-          node -e 'const d = require("/tmp/pi-harness-pack.json"); const pack = Array.isArray(d) ? d[0] : Object.values(d)[0]; const launcher = pack.files.find((file) => file.path.startsWith("node_modules/pi-better-sandbox/bin/")); if (launcher) throw new Error(`pi-better-sandbox must ship no launcher, found ${launcher.path}`);'
+          npm pack --dry-run --workspaces --json > /tmp/pi-workspaces-pack.json
+          node scripts/verify-runtime-pack.mjs /tmp/pi-workspaces-pack.json \
+            pi-better-harness pi-better-subagents pi-better-background-tasks
 
       # Run last: replace installed peers only, preserving baseline checks and the lockfile.
       - name: Native codemode batch compatibility (Pi 0.99.1)

@@ -114,10 +114,10 @@ export default async function probe(pi) {
           process.send({ status: result.details?.status, text: result.content[0]?.text });
         } else if (action === "background-supervisor-control") {
           // Separate lifetime control for a runner allowed to outlive Pi.
-          const { retainWindowsInstalledGeneration } = await load(join(paths.root, "extensions/runtime-generation/generation.ts"));
+          const { resolveRetainedDependency, retainWindowsInstalledGeneration } = await load(join(paths.root, "extensions/runtime-generation/generation.ts"));
           const generation = await retainWindowsInstalledGeneration(agent, harnessAt(agent));
           assert.equal(generation.root, paths.root);
-          const { createLocalSupervisor } = await load(join(paths.root, "node_modules/pi-better-background-tasks/src/supervisor/supervisor.ts"));
+          const { createLocalSupervisor } = await load(resolveRetainedDependency(paths.root, "pi-better-background-tasks/src/supervisor/supervisor.ts"));
           const supervisor = createLocalSupervisor({ directory: join(ctx.cwd, "supervisor"), generationLease: generation.leaseFd });
           const result = await supervisor.start({ token: "generation-retention", cwd: ctx.cwd, timeoutSeconds: 150,
             argv: [process.execPath, "-e", waitForFile, join(ctx.cwd, "release-runner"), join(paths.root, "package.json")] });
@@ -199,9 +199,8 @@ function installGenerationA(agent, npm, packs, env) {
   mkdirSync(agent, { recursive: true });
   agent = realpathSync(agent);
   const npmRoot = join(agent, "npm"), localPacks = join(agent, "packs");
-  // Pi uses the host SDK. Harness already bundles Subagents and Background.
-  // Only the two npm inputs for this closure need to be reified in the agent.
-  const local = ["pi-better-harness", "pi-better-server"].map(name => {
+  // Pi uses the host SDK. Install the matching local tarballs for the owned runtime dependencies.
+  const local = ["pi-better-harness", "pi-better-server", "pi-better-background-tasks", "pi-better-subagents"].map(name => {
     const candidates = packs.filter(pack => basename(pack).startsWith(name + "-") && pack.endsWith(".tgz"));
     assert.equal(candidates.length, 1, `Expected one candidate tarball for ${name}`);
     const source = candidates[0];

@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 // @ts-expect-error The shared npm pack parser is a JavaScript build helper.
-import { selectPackedResult } from "../../../scripts/stage-harness-dependencies.mjs";
+import { selectPackedResult } from "../../../scripts/npm-pack-result.mjs";
 import { failedResult, FakeRemoteRunner, successfulResult } from "../../ssh-core/test-support/index.js";
 import sshExtension, {
   registerRemoteBashTool as registerRemoteBashToolProduction,

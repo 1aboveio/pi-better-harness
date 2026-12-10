@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import { projectHarnessChangelog } from "./generate-harness-changelog.mjs";
-import { selectPackedResult } from "./stage-harness-dependencies.mjs";
+import { selectPackedResult } from "./npm-pack-result.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -27,7 +27,7 @@ test("current version rejects empty, whitespace-only, and subheading-only notes"
   assert.match(projectHarnessChangelog("## [pi-better-harness@0.42.1]\n### Fixed\n- Include update notes.", "0.42.1"), /- Include update notes\./);
 });
 
-test("real Harness tarball contains projected notes and staged bundled components", async () => {
+test("real Harness tarball contains projected release notes", async () => {
   const dir = mkdtempSync(join(tmpdir(), "harness-changelog-test-"));
   try {
     const output = execFileSync("npm", ["pack", "-w", "packages/pi-better-harness", "--json", "--pack-destination", dir], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -39,8 +39,6 @@ test("real Harness tarball contains projected notes and staged bundled component
     assert.match(notes, /^## \[0\.42\.0\] - 2026-11-10$/m);
     assert.match(notes, /optional durable work ledger/);
     assert.doesNotMatch(notes, /^## \[pi-better-/m);
-    const paths = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" }).split("\n");
-    for (const name of manifest.bundledDependencies) assert.ok(paths.includes(`package/node_modules/${name}/package.json`), name);
     if (process.env.PI_CHANGELOG_PARSER) {
       const { parseChangelog, getNewEntries } = await import(pathToFileURL(resolve(process.env.PI_CHANGELOG_PARSER)).href);
       const file = join(dir, "CHANGELOG.md");

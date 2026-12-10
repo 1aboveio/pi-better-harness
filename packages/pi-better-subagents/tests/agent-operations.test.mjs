@@ -1,4 +1,4 @@
-import { selectPackedResult } from "../../../scripts/stage-harness-dependencies.mjs";
+import { selectPackedResult } from "../../../scripts/npm-pack-result.mjs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";

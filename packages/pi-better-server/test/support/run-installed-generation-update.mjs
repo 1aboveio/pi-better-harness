@@ -5,7 +5,6 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { createServer } from "node:http";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stageHarnessDependencies } from "../../../../scripts/stage-harness-dependencies.mjs";
 
 const [parent, mode = "installed-entry"] = process.argv.slice(2);
 assert.ok(parent && ["installed-entry", "embedded", "ordinary-subagent", "shared-subagent", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
@@ -22,6 +21,7 @@ const workspace = fileURLToPath(new URL("../../../../", import.meta.url));
 const packageDir = name => join(workspace, "packages", name);
 const name = "pi-better-harness";
 const server = "pi-better-server", background = "pi-better-background-tasks", subagents = "pi-better-subagents";
+const goal = "pi-better-goal";
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const manifestOf = directory => json(join(directory, "package.json"));
 const related = [background, subagents, server];
@@ -91,6 +91,10 @@ async function pack(stage, manifest) {
   recordPackage(manifest, join(root, `${manifest.name}-${manifest.version}.tgz`));
 }
 recordPackage(manifestOf(join(inputs, server)), join(inputs, `${server}-${baseline[server]}.tgz`));
+const goalStage = join(root, `pack-${goal}`);
+cpSync(packageDir(goal), goalStage, { recursive: true, filter: path => basename(path) !== "node_modules" });
+const goalManifest = manifestOf(goalStage);
+await pack(goalStage, goalManifest);
 for (const { [server]: version } of [candidate, next, interrupted]) {
   const stage = join(root, `pack-server-${version}`);
   cpSync(packageDir(server), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
@@ -105,43 +109,56 @@ for (const { [server]: version } of [candidate, next, interrupted]) {
   if (version === interrupted[server]) manifest.coexistenceFixture = randomUUID();
   await pack(stage, manifest);
 }
-const candidateStage = join(root, `pack-${candidate[name]}`);
-cpSync(packageDir(name), candidateStage, { recursive: true, filter: path => basename(path) !== "node_modules" });
-stageHarnessDependencies({ harnessRoot: candidateStage, ignoreScripts: true });
+for (const plan of [candidate, next, interrupted, baseline]) {
+  for (const component of [background, subagents]) {
+    const stage = plan === baseline
+      ? join(root, `pack-${baseline[name]}`, "node_modules", component)
+      : join(root, `pack-${component}-${plan[component]}`);
+    if (plan === baseline) {
+      mkdirSync(stage, { recursive: true });
+      await run("tar", ["-xzf", join(root, `${component}-${candidate[component]}.tgz`), "--strip-components=1", "-C", stage], cwd, env);
+    } else {
+      cpSync(packageDir(component), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
+    }
+    const manifest = manifestOf(stage);
+    assert.equal(manifest.dependencies[server], candidate[server], `${component} must use the candidate Server pin`);
+    manifest.version = plan[component];
+    manifest.dependencies[server] = plan[server];
+    if (plan === baseline) {
+      writeFileSync(join(stage, "package.json"), JSON.stringify(manifest));
+      if (component === background) {
+        cpSync(join(inputs, background, "runtime-client/artifacts"), join(stage, "runtime-client/artifacts"), { recursive: true });
+      }
+    } else await pack(stage, manifest);
+  }
+}
 for (const plan of [candidate, baseline, next, interrupted]) {
   const version = plan[name];
   const stage = join(root, `pack-${version}`);
-  if (plan !== candidate) cpSync(candidateStage, stage, { recursive: true });
+  cpSync(packageDir(name), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
   const manifest = manifestOf(stage);
   manifest.version = version;
-  if (plan !== candidate) {
-    for (const name of related) manifest.dependencies[name] = plan[name];
-    for (const packageName of [background, subagents]) {
-      const path = join(stage, "node_modules", packageName, "package.json");
-      const inner = json(path);
-      inner.version = plan[packageName];
-      inner.dependencies[server] = plan[server];
-      writeFileSync(path, JSON.stringify(inner));
-    }
+  assert.equal(manifest.dependencies[goal], goalManifest.version, `Harness must use the candidate ${goal} pin`);
+  for (const dependency of related) {
+    assert.equal(manifest.dependencies[dependency], candidate[dependency], `Harness must use the candidate ${dependency} pin`);
+    manifest.dependencies[dependency] = plan[dependency];
   }
-  if (plan === baseline) {
-    const artifacts = join(stage, "node_modules", background, "runtime-client/artifacts");
-    cpSync(join(inputs, background, "runtime-client/artifacts"), artifacts, { recursive: true });
-  }
+  if (plan === baseline) manifest.bundledDependencies = [background, subagents];
   await pack(stage, manifest);
 }
 const fetched = [];
+const localVersions = { ...candidate, [goal]: goalManifest.version };
 const registry = createServer((req, res) => {
   const path = req.url;
-  if (path === `/${name}` || path === `/${server}`) {
+  const metadataPackage = path?.slice(1);
+  if (Object.hasOwn(localVersions, metadataPackage)) {
     const base = `http://127.0.0.1:${registry.address().port}`;
     fetched.push(path);
     res.setHeader("content-type", "application/json");
     res.setHeader("cache-control", "no-store");
-    const packageName = path.slice(1);
-    const latest = packageName === server ? candidate[server] : readFileSync(join(root, "latest"), "utf8");
-    res.end(JSON.stringify({ name: packageName, "dist-tags": { latest }, versions: Object.fromEntries(packages.filter(({ manifest }) => manifest.name === packageName).map(({ manifest, integrity }) => [manifest.version,
-      { ...manifest, dist: { integrity, tarball: `${base}/${packageName}/-/${packageName}-${manifest.version}.tgz` } }])) }));
+    const latest = metadataPackage === name ? readFileSync(join(root, "latest"), "utf8") : localVersions[metadataPackage];
+    res.end(JSON.stringify({ name: metadataPackage, "dist-tags": { latest }, versions: Object.fromEntries(packages.filter(({ manifest }) => manifest.name === metadataPackage).map(({ manifest, integrity }) => [manifest.version,
+      { ...manifest, dist: { integrity, tarball: `${base}/${metadataPackage}/-/${metadataPackage}-${manifest.version}.tgz` } }])) }));
     return;
   }
   const item = packages.find(({ manifest, path: file }) => path === `/${manifest.name}/-/${basename(file)}`);

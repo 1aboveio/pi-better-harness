@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { arch, cpus, loadavg, release, totalmem } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
@@ -1080,7 +1081,9 @@ function launchStagedDaemon(npm) {
   const manifest = realpathSync(daemonManifest);
   const releaseRoot = dirname(manifest);
   const { build, node, entrypoint } = json(manifest);
-  const pin = json(join(npm, "node_modules/pi-better-harness/node_modules/pi-better-background-tasks/runtime-client/artifacts",
+  const require = createRequire(join(npm, "node_modules/pi-better-harness/package.json"));
+  const background = dirname(require.resolve("pi-better-background-tasks/package.json"));
+  const pin = json(join(background, "runtime-client/artifacts",
     `${process.platform}-${process.arch}.json`)).build;
   assert.equal(build.contentId, pin.contentId, "Staged daemon release must match the installed Background package pin");
   for (const path of [node, entrypoint]) {
