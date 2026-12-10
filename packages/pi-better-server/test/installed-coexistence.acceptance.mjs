@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { delimiter, dirname, join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -24,9 +23,11 @@ const settings = join(agent, "settings.json");
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const names = ["pi-better-background-tasks", "pi-better-subagents"];
 const harness = "pi-better-harness";
-const componentManifest = (directory, name) => installed
-  ? createRequire(join(directory, harness, "package.json")).resolve(`${name}/package.json`)
-  : join(directory, name, "package.json");
+function componentManifest(directory, name) {
+  const nested = join(directory, harness, "node_modules", name, "package.json");
+  // The fixture inspects this same path across npm updates. Node can cache require.resolve results.
+  return installed && existsSync(nested) ? nested : join(directory, name, "package.json");
+}
 const server = "pi-better-server";
 const fullVersion = directory => Object.fromEntries([...names, server].map(name => [name,
   json(componentManifest(directory, name)).version]));

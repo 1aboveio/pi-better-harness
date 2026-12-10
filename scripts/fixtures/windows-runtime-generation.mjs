@@ -42,7 +42,9 @@ async function workerProvider(pi) {
       contextWindow: 16000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
     streamSimple(model) {
       const extension = realpathSync(process.argv.find(arg => basename(arg) === "child-ownership.ts"));
-      const root = join(dirname(extension), "../..");
+      const componentModules = dirname(dirname(extension));
+      const enclosingPackage = dirname(componentModules);
+      const root = basename(enclosingPackage) === "pi-better-harness" ? enclosingPackage : join(componentModules, "pi-better-harness");
       const lease = fstatSync(4, { bigint: true });
       if (process.platform === "win32") {
         const expected = lstatSync(join(root, "../..", "lease-v1"), { bigint: true });
