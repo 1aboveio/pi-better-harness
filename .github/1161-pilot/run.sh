@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+count=${1:-}
+case "$count" in
+  4|16) ;;
+  *) printf 'Expected a Pi count of 4 or 16\n' >&2; exit 2 ;;
+esac
 [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && $(uname -s) == Linux && $(uname -m) == x86_64 && $(id -u) -ne 0 ]]
 [[ $(node -v) == v24.22.3 ]]
 repo=$PWD
@@ -41,7 +46,7 @@ git -C "$baseline" diff --quiet HEAD
 isolated=(env -i "PATH=$PATH" "HOME=$HOME" "TMPDIR=$TMPDIR" LC_ALL=C "npm_config_cache=$npm_config_cache"
   "npm_config_userconfig=$npm_config_userconfig" "npm_config_globalconfig=$npm_config_globalconfig")
 {
-  printf 'Scope: GitHub-hosted Ubuntu x64, ordinary-user, one idle Embedded Pi per side\n'
+  printf 'Scope: GitHub-hosted Ubuntu x64, ordinary-user, %s idle Embedded Pi per side\n' "$count"
   printf 'Pilot: %s  Candidate measured source: %s\n' "$(git rev-parse HEAD)" "$measured"
   id
   uname -a
@@ -87,8 +92,20 @@ done
 snapshot() {
   date -u +'%FT%TZ'
   uptime
-  grep -E '^(MemAvailable|MemTotal):' /proc/meminfo
+  grep -E '^(MemAvailable|MemTotal|SwapTotal|SwapFree):' /proc/meminfo
   grep '^cpu ' /proc/stat
+  grep -E '^(oom_kill|pgmajfault|pswpin|pswpout) ' /proc/vmstat
+  for resource in cpu memory io; do
+    if [[ -r /proc/pressure/$resource ]]; then grep -H . "/proc/pressure/$resource"; fi
+  done
+  local group
+  group=$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)
+  if [[ -n "$group" ]]; then
+    for metric in cpu.max memory.max memory.current memory.peak memory.events; do
+      local path="/sys/fs/cgroup${group%/}/$metric"
+      if [[ -r "$path" ]]; then grep -H . "$path"; fi
+    done
+  fi
 }
 
 for side in baseline candidate; do
@@ -96,7 +113,7 @@ for side in baseline candidate; do
   result="$root/run-$side"
   side_evidence="$evidence/$side"
   command=("${isolated[@]}" PI_BASELINE_SCENARIO=idle PI_BASELINE_SHUTDOWN_BATCH=2
-    node "$runner" "$fixture" "$result" embedded 1 3000)
+    node "$runner" "$fixture" "$result" embedded "$count" 3000)
   printf '%q ' "${command[@]}" > "$side_evidence/command.txt"
   printf '\n' >> "$side_evidence/command.txt"
   snapshot > "$side_evidence/before.txt"
@@ -105,20 +122,27 @@ for side in baseline candidate; do
     pilot "$side_evidence/session-id" "${command[@]}") > "$side_evidence/runner.log" 2>&1 || status=$?
   printf '%s\n' "$status" > "$side_evidence/runner-exit"
   snapshot > "$side_evidence/after.txt"
-  for file in report.json install.log pi-0.jsonl pi-0.stderr samples; do
+  for file in report.json install.log samples; do
     if [[ -e "$result/$file" ]]; then cp -R "$result/$file" "$side_evidence/"; fi
+  done
+  for (( index=0; index<count; index++ )); do
+    for suffix in jsonl stderr; do
+      file="$result/pi-$index.$suffix"
+      if [[ -f "$file" ]]; then cp "$file" "$side_evidence/"; fi
+    done
   done
   node "$pilot/verify.mjs" cleanup "$result" "$side_evidence/session-id" > "$side_evidence/cleanup.json"
   [[ "$status" == 0 ]]
-  node "$pilot/verify.mjs" report "$fixture" "$result" > "$side_evidence/verification.json"
+  node "$pilot/verify.mjs" report "$fixture" "$result" "$count" > "$side_evidence/verification.json"
   node "$pilot/verify.mjs" installed "$fixture" "$result/agent/npm"
 done
 node "$candidate/scripts/performance/summarize-installed-runtime.mjs" "$root/run-baseline" "$root/run-candidate" > "$evidence/comparison.json"
-node --input-type=module - "$evidence" <<'NODE'
+node --input-type=module - "$evidence" "$count" <<'NODE'
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const dir = process.argv[2];
+const count = Number(process.argv[3]);
 const read = path => JSON.parse(readFileSync(`${dir}/${path}`));
 const baseline = read('baseline/report.json');
 const candidate = read('candidate/report.json');
@@ -127,6 +151,7 @@ assert.deepEqual(candidate.pi, baseline.pi);
 const summary = read('comparison.json');
 assert.equal(summary.runs.length, 2);
 assert.deepEqual(summary.runs.map(run => run.source), [baseline.source, candidate.source]);
+assert.ok(summary.runs.every(run => run.count === count && run.gracefulExits === count));
 assert.deepEqual(summary.budgets, []);
-console.log('Verified one hosted idle pair. The comparison has no four-Pi budget verdict.');
+console.log(`Verified one hosted idle pair at ${count} Pi per side. The comparison has no budget verdict.`);
 NODE

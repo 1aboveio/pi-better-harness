@@ -97,6 +97,8 @@ if (mode === 'inventory') {
   assert.equal(hash(read(join(npm, 'node_modules/pi-better-server', privateLock))), pins().privateLock);
 } else if (mode === 'report') {
   const [prepared, resultDir] = [first, second];
+  const count = Number(third);
+  assert.ok([1, 4, 16].includes(count), 'Expected a supported report count');
   const expected = json(join(prepared, 'prepared.json'));
   const report = json(join(resultDir, 'report.json'));
   for (const key of ['source', 'packages', 'pi', 'embeddedServerIdentity']) assert.deepEqual(report[key], expected[key]);
@@ -105,7 +107,7 @@ if (mode === 'inventory') {
   assert.equal(report.machine.node, 'v24.22.3');
   assert.equal(report.mode, 'embedded');
   assert.equal(report.scenario, 'idle');
-  assert.equal(report.count, 1);
+  assert.equal(report.count, count);
   assert.equal(report.windowMs, 3000);
   assert.equal(report.shutdownBatch, 2);
   assert.equal(report.stage, 'finished');
@@ -113,27 +115,62 @@ if (mode === 'inventory') {
   assert.ok(!report.firstFailure && !report.followupFailure);
   assert.deepEqual(report.cleanupFailures, []);
   assert.ok(!report.daemonOwners?.length && !existsSync(report.transport));
-  assert.equal(report.foregrounds.length, 1);
-  const [pi] = report.foregrounds;
-  assert.deepEqual(pi.exit, { code: 0, signal: null });
-  assert.ok(pi.exitMs >= 0 && pi.exitMs < 5000 && pi.startupMs > 0 && pi.firstToolMs > 0);
+  assert.equal(report.foregrounds.length, count);
+  const foregroundPids = new Set(report.foregrounds.map(pi => pi.pid));
+  assert.equal(foregroundPids.size, count);
   const { start, end } = report.windows.idle;
   assert.ok(end.at - start.at >= 3000);
-  const samples = new Map(readdirSync(join(resultDir, 'samples')).map(name => [name, read(join(resultDir, 'samples', name)).toString().trim().split('\n').map(JSON.parse)]));
-  const rows = samples.get(`${pi.pid}-0.jsonl`);
-  assert.ok(rows?.some(row => row.final));
-  const inside = rows.filter(row => row.at >= start.at && row.at <= end.at);
-  assert.ok(inside.length >= 2 && inside.some(row => Number.isFinite(row.lagP99Ms)), 'Missing in-window event-loop samples');
-  for (const sample of inside) assert.ok(sample.cpu && Number.isFinite(sample.rss) && sample.sqlite);
   const pidSets = [start, end].map(point => {
-    assert.ok(point.processes.some(row => row.pid === pi.pid));
+    const present = new Set(point.processes.map(row => row.pid));
+    assert.equal(present.size, point.processes.length);
+    for (const pid of foregroundPids) assert.ok(present.has(pid), `Missing foreground ${pid} at ${point.at}`);
     for (const row of point.processes) {
       assert.ok(row.rssKiB > 0 && /^\d+:\d+:\d+$/.test(row.cpuTime) && Number.isFinite(row.pssKiB) && Number.isFinite(row.privateKiB), 'Missing Linux process accounting');
     }
     return point.processes.map(row => row.pid).sort();
   });
   assert.deepEqual(...pidSets, 'Process population changed across the idle window');
-  console.log(JSON.stringify({ verified: true, source: report.source, idleMs: end.at - start.at, pids: pidSets[0], inWindowMainSamples: inside.length }));
+  const sampleDir = join(resultDir, 'samples');
+  const inWindow = row => row.at >= start.at && row.at <= end.at;
+  const processes = report.foregrounds.map(pi => {
+    assert.deepEqual(pi.exit, { code: 0, signal: null });
+    assert.ok(pi.exitMs >= 0 && pi.exitMs < 5000 && pi.startupMs > 0 && pi.firstToolMs > 0);
+    const rows = read(join(sampleDir, `${pi.pid}-0.jsonl`)).toString().trim().split('\n').map(JSON.parse);
+    assert.ok(rows.every(row => row.pid === pi.pid && row.threadId === 0));
+    assert.ok(rows.at(-1)?.final);
+    const inside = rows.filter(inWindow);
+    assert.ok(inside.length >= 2 && inside.some(row => Number.isFinite(row.lagP99Ms)), `Missing in-window event-loop samples for ${pi.pid}`);
+    for (const [index, sample] of inside.entries()) {
+      assert.ok(Number.isFinite(sample.rss) && sample.sqlite);
+      const previous = inside[index - 1];
+      for (const key of ['user', 'system']) {
+        const counter = sample.cpu?.[key];
+        assert.ok(Number.isSafeInteger(counter) && counter >= (previous?.cpu[key] ?? 0), `Invalid ${key} CPU sample for ${pi.pid}`);
+      }
+      if (previous) assert.ok(sample.at > previous.at, `Sample timestamps did not advance for ${pi.pid}`);
+    }
+    const first = inside[0], last = inside.at(-1);
+    const elapsedMs = last.at - first.at;
+    const deltaMicros = { user: last.cpu.user - first.cpu.user, system: last.cpu.system - first.cpu.system };
+    return { pid: pi.pid, inWindowMainSamples: inside.length, startAtMs: first.at, endAtMs: last.at, elapsedMs, deltaMicros,
+      cpuMsPerSecond: (deltaMicros.user + deltaMicros.system) / elapsedMs };
+  });
+  const excludedSampledPids = new Set();
+  for (const name of readdirSync(sampleDir)) {
+    const pid = Number(name.split('-')[0]);
+    if (foregroundPids.has(pid)) continue;
+    const rows = read(join(sampleDir, name)).toString().trim().split('\n').map(JSON.parse);
+    if (rows.some(inWindow)) excludedSampledPids.add(pid);
+  }
+  const piProcessCpuInWindow = {
+    method: 'Sum per-foreground CPU rates over each Pi process\'s own first-to-last in-window main-thread probe interval. Each counter covers all threads in that Pi process.',
+    excludedBoundaryPids: pidSets[0].filter(pid => !foregroundPids.has(pid)),
+    excludedSampledPids: [...excludedSampledPids].sort((a, b) => a - b),
+    sumCpuMsPerSecond: processes.reduce((sum, row) => sum + row.cpuMsPerSecond, 0),
+    sumDeltaMicros: Object.fromEntries(['user', 'system'].map(key => [key, processes.reduce((sum, row) => sum + row.deltaMicros[key], 0)])),
+    processes,
+  };
+  console.log(JSON.stringify({ verified: true, source: report.source, count, idleMs: end.at - start.at, pids: pidSets[0], piProcessCpuInWindow }));
 } else if (mode === 'cleanup') {
   const [resultDir, sessionFile] = [first, second];
   const session = Number(read(sessionFile));
