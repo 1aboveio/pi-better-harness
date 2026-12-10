@@ -19,9 +19,33 @@ export function registerNativeInstructionRecording(pi) {
             }
         }
     }
+    function retain(ctx, mode, text, boundary) {
+        const leaf = ctx.sessionManager.getLeafEntry();
+        const previous = leaf?.type === "custom" && leaf.customType === nativeInstructionEntry ? leaf.data : prior;
+        const sameMode = previous?.mode === mode || (mode === "legacy" && previous?.mode === "loaded");
+        if (previous?.version === 1 && sameMode && previous.text === text && !previous.gap)
+            return;
+        let gap;
+        if (mode !== "native") {
+            if (typeof text !== "string")
+                gap = "system-prompt-unavailable";
+            else if (Buffer.byteLength(text) > textLimit)
+                gap = "system-prompt-limit";
+            else if (credentials.test(text))
+                gap = "system-prompt-credential";
+        }
+        if (gap && previous?.version === 1 && previous.mode === mode && previous.gap === gap)
+            return;
+        const record = { version: 1, mode, boundary, ...(gap ? { gap } : text === undefined ? {} : { text }) };
+        pi.appendEntry(nativeInstructionEntry, record);
+        prior = record;
+    }
     pi.on("session_start", (event, ctx) => {
         reason = event.reason ?? "startup";
         restore(ctx);
+        // The loader has already replaced Pi's base prompt. The transcript will
+        // not reflect it until a request writes its next system message.
+        retain(ctx, "loaded", ctx.getSystemPrompt?.(), reason);
     });
     pi.on("session_tree", (_event, ctx) => {
         reason = "branch";
@@ -44,23 +68,6 @@ export function registerNativeInstructionRecording(pi) {
         reason = undefined;
         // Pi persists native section deltas itself. For older Pi and forced
         // projections, keep the actual effective text once per change instead.
-        const leaf = ctx.sessionManager.getLeafEntry();
-        const previous = leaf?.type === "custom" && leaf.customType === nativeInstructionEntry ? leaf.data : prior;
-        if (previous?.version === 1 && previous.mode === mode && previous.text === text && !previous.gap)
-            return;
-        let gap;
-        if (mode !== "native") {
-            if (typeof text !== "string")
-                gap = "system-prompt-unavailable";
-            else if (Buffer.byteLength(text) > textLimit)
-                gap = "system-prompt-limit";
-            else if (credentials.test(text))
-                gap = "system-prompt-credential";
-        }
-        if (gap && previous?.version === 1 && previous.mode === mode && previous.gap === gap)
-            return;
-        const record = { version: 1, mode, boundary, ...(gap ? { gap } : text === undefined ? {} : { text }) };
-        pi.appendEntry(nativeInstructionEntry, record);
-        prior = record;
+        retain(ctx, mode, text, boundary);
     });
 }

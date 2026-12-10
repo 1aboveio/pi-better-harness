@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import test from "node:test";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { reconstructNativeInstructions } from "../lib/native-instruction-evidence.mjs";
 import { installCatalog } from "../../../scripts/sync-codex-model-prompts.mjs";
 import register from "../lib/codex-model-prompt.mjs";
 import { shareSession, startPromptWeb } from "../lib/prompt-web.mjs";
@@ -220,6 +221,15 @@ test("recorded Pi requests use the official text through switch, compact, resume
   await check(session, undefined);
   preference(true);
   await check(session, idA);
+  const evidenceAtLeaf = () => {
+    const entryId = manager.getLeafId();
+    return reconstructNativeInstructions(manager, { workspace: dir, sessionId: manager.getSessionId(), branchId: entryId, entryId });
+  };
+  const official = evidenceAtLeaf().sections.find(section => section.name === "model_instructions");
+  if (manager.getBranch().some(entry => entry.type === "message" && entry.message.role === "system")) {
+    assert.match(official?.text, /<model_instructions>/);
+    assert.equal(official.revision?.tag, snapshot.active);
+  }
   const first = requests.at(-1).messages[0].content;
   await check(session, idA);
   assert.equal(requests.at(-1).messages[0].content, first);
@@ -228,6 +238,7 @@ test("recorded Pi requests use the official text through switch, compact, resume
   await session.setModel(runtime.getModel("openai", idB));
   await check(session, idB);
   await session.compact();
+  if (official) assert.equal(evidenceAtLeaf().sections.find(section => section.name === "model_instructions")?.revision?.tag, official.revision.tag);
   await check(session, idB);
   const path = manager.getSessionFile();
   await check(await open(SessionManager.open(path), idB), idB);

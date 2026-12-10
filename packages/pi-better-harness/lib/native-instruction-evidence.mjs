@@ -1,7 +1,19 @@
+import { createHash } from "node:crypto";
 import { nativeInstructionEntry } from "pi-better-subagents/native-instruction-recording.mjs";
+import { codexSectionEntry } from "./codex-model-prompt.mjs";
 
 const maxEntries = 50_000;
-const codexPin = "pi-better-harness:official-codex-release";
+const modelSectionOpen = "<model_instructions>\n";
+const modelSectionClose = "\n</model_instructions>";
+
+function officialSectionRevision(proof, model, text) {
+  if (!proof || !model || proof.model !== `${model.provider}/${model.id}` ||
+      typeof text !== "string" || !text.startsWith(modelSectionOpen) || !text.endsWith(modelSectionClose)) return;
+  const body = text.slice(modelSectionOpen.length, -modelSectionClose.length);
+  if (createHash("sha256").update(body).digest("hex") === proof.sha256) {
+    return { tag: proof.tag, entryId: proof.entryId };
+  }
+}
 
 /** Read an already authorized native SessionManager at an inclusive branch point. */
 export function reconstructNativeInstructions(manager, source, verifiedRequest) {
@@ -58,7 +70,7 @@ export function reconstructNativeInstructions(manager, source, verifiedRequest) 
     result.entryId = entry.id;
     if (entry.type === "custom") {
       if (entry.customType === nativeInstructionEntry) recorded = entry;
-      if (entry.customType === codexPin && typeof entry.data?.tag === "string") codex = { tag: entry.data.tag, entryId: entry.id };
+      if (entry.customType === codexSectionEntry && typeof entry.data?.tag === "string") codex = { ...entry.data, entryId: entry.id };
     } else if (entry.type === "model_change") {
       result.model = { provider: entry.provider, id: entry.modelId, entryId: entry.id };
     } else if (entry.type === "thinking_level_change") {
@@ -74,7 +86,10 @@ export function reconstructNativeInstructions(manager, source, verifiedRequest) 
       checkpointMissing = entry.systemMessage ? undefined : entry.id;
       if (entry.systemMessage) apply(entry.systemMessage, entry.id, checkpointRevision);
     } else if (entry.type === "message" && entry.message?.role === "system") {
-      apply(entry.message, entry.id, codex);
+      const changes = entry.message.sections;
+      const revision = officialSectionRevision(codex, result.model, changes?.model_instructions);
+      if (changes && Object.hasOwn(changes, "model_instructions")) codex = undefined;
+      apply(entry.message, entry.id, revision);
     }
   }
   if (source.entryId !== undefined && result.entryId !== source.entryId) return gap("entry-after-cutoff", true, source.entryId);
@@ -92,7 +107,7 @@ export function reconstructNativeInstructions(manager, source, verifiedRequest) 
 
   const record = recorded?.data;
   result.tools = [...tools.values()];
-  if (recorded && (record?.version !== 1 || !["native", "forced", "legacy"].includes(record.mode))) {
+  if (recorded && (record?.version !== 1 || !["native", "loaded", "forced", "legacy"].includes(record.mode))) {
     return gap("unsupported-instruction-record", true, recorded.id);
   }
   if (record && record.mode !== "native") {
@@ -100,6 +115,10 @@ export function reconstructNativeInstructions(manager, source, verifiedRequest) 
     result.sections = [{ name: "system", text: record.text, entryId: recorded.id, boundary: record.boundary }];
     gap("instruction-sections-unavailable", false, recorded.id);
     if (record.mode === "legacy") gap("legacy-tool-declarations-unavailable", false, recorded.id);
+    if (record.mode === "loaded") {
+      result.tools = [];
+      gap("load-tool-declarations-unavailable", false, recorded.id);
+    }
   } else {
     if (!native) return gap(checkpointMissing ? "compaction-system-checkpoint-unavailable" : "system-prompt-unavailable", true, checkpointMissing);
     result.sections = [...content, ...sections.values()];

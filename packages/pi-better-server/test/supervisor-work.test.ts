@@ -7,7 +7,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { openStore } from "../../operation-coordinator/index.ts";
-import { findSavedConversation } from "../../pi-better-subagents/continuation.ts";
+// @ts-expect-error The daemon uses this generated runtime module.
+import { findSavedConversation } from "../src/runtime/domain/subagents/continuation.domain.mjs";
 import { supervisorSubject } from "../src/runtime/supervisor-scope.ts";
 import { makeEnv, waitFor } from "./helpers.ts";
 

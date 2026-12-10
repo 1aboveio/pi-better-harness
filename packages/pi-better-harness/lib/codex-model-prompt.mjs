@@ -4,6 +4,7 @@ import { readHarnessDefaults } from "./install-settings.mjs";
 
 const section = "model_instructions";
 const pinType = "pi-better-harness:official-codex-release";
+export const codexSectionEntry = "pi-better-harness:official-codex-section";
 const root = new URL("./codex-models/", import.meta.url);
 const texts = new Map();
 let catalog;
@@ -41,10 +42,13 @@ export function readCodexTemplate(tag, model) {
 export default function registerCodexModelPrompt(pi, enabled = () => readHarnessDefaults().openaiModelInstructionTemplate === true) {
   let tag;
   let loaded = null;
+  let pendingSection;
+  let recordedSection;
   function restore(ctx) {
     const entry = ctx.sessionManager?.getBranch?.().findLast(e => e.type === "custom" && e.customType === pinType);
     tag = entry?.data?.tag;
     loaded = null;
+    recordedSection = undefined;
   }
   pi.on("session_start", (event, ctx) => {
     restore(ctx);
@@ -59,6 +63,7 @@ export default function registerCodexModelPrompt(pi, enabled = () => readHarness
   pi.on("session_tree", (_event, ctx) => restore(ctx));
   pi.on("before_agent_start", (event, ctx) => {
     loaded = null;
+    pendingSection = undefined;
     const sections = event.systemPromptOptions?.sections;
     if (sections) delete sections[section];
     const model = ctx.model;
@@ -78,10 +83,24 @@ export default function registerCodexModelPrompt(pi, enabled = () => readHarness
     loaded = { model: model.provider + "/" + model.id, tag, commit: release.commit, sha256 };
     if (sections) {
       sections[section] = text;
+      pendingSection = { options: event.systemPromptOptions, text, source: loaded };
     } else {
       // Pi releases predating named sections assemble each run from its base.
       return { systemPrompt: event.systemPrompt + "\n\n<" + section + ">\n" + text + "\n</" + section + ">" };
     }
+  });
+  pi.on("agent_start", () => {
+    const selected = pendingSection;
+    pendingSection = undefined;
+    if (!selected || selected.options.forceSystemPrompt !== undefined || selected.options.sections[section] !== selected.text) {
+      recordedSection = undefined;
+      return;
+    }
+    const { tag, model, sha256 } = selected.source;
+    const key = `${tag}/${model}/${sha256}`;
+    if (recordedSection === key) return;
+    pi.appendEntry(codexSectionEntry, { tag, model, sha256 });
+    recordedSection = key;
   });
   return ({ includeText = false } = {}) => includeText && loaded
     ? { ...loaded, text: template(loaded.sha256) }

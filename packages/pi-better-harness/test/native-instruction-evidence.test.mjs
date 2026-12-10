@@ -39,11 +39,17 @@ test("Pi records loaded instructions in order across reload and prompt overrides
   const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } });
   settingsManager.setProjectTrusted?.(true);
   let forced;
+  let extensionModelInstructions;
   let loaderReads = 0;
   const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noSkills: true,
     noPromptTemplates: true, noThemes: true, agentsFilesOverride: result => { loaderReads++; return result; },
     extensionFactories: [{ name: "evidence", factory: registerNativeInstructionRecording }, { name: "override", factory(pi) {
-      pi.on("before_agent_start", () => forced ? { systemPrompt: forced } : undefined);
+      pi.on("before_agent_start", event => {
+        if (extensionModelInstructions && event.systemPromptOptions?.sections) {
+          event.systemPromptOptions.sections.model_instructions = extensionModelInstructions;
+        }
+        return forced ? { systemPrompt: forced } : undefined;
+      });
     } }] });
   await loader.reload();
   const sessions = join(root, "sessions");
@@ -70,6 +76,10 @@ test("Pi records loaded instructions in order across reload and prompt overrides
   assert.deepEqual(prompts.slice(1), Array(8).fill(prompts[0]));
 
   await session.reload();
+  manager.appendCustomEntry("test-cutoff", {});
+  const reloaded = manager.getLeafId();
+  manager.appendCustomEntry("pi-better-harness:official-codex-release", { tag: "rust-v0.173.0" });
+  extensionModelInstructions = "Extension-authored instructions";
   const after = await run("After");
   forced = "An extension replaced the instructions.";
   const override = await run("Forced");
@@ -80,13 +90,19 @@ test("Pi records loaded instructions in order across reload and prompt overrides
   const normal = await run("Restored");
   assert.deepEqual(errors, []);
   assert.equal(loaderReads, loadedOnce + 1);
+  forced = "A temporary override before reload.";
+  await run("Temporary override");
+  await writeFile(project, "PROJECT THREE");
+  await session.reload();
+  manager.appendCustomEntry("test-cutoff", {});
+  const terminal = manager.getLeafId();
 
   await Promise.all([global, project, addendum].map(path => rm(path)));
   const path = manager.getSessionFile();
   const originalLog = await readFile(path, "utf8");
   assert.ok(!originalLog.includes(sensitive));
   const loaded = SessionManager.open(path, sessions);
-  const source = { workspace: cwd, sessionId: manager.getSessionId(), branchId: normal };
+  const source = { workspace: cwd, sessionId: manager.getSessionId(), branchId: terminal };
   const evidence = entryId => reconstructNativeInstructions(loaded, { ...source, entryId });
   const text = result => result.sections.map(section => section.text).join("\n\n");
   const old = evidence(before);
@@ -95,9 +111,20 @@ test("Pi records loaded instructions in order across reload and prompt overrides
   assert.equal(changed.fidelity, "reconstructed");
   assert.match(text(old), /HARNESS ONE[\s\S]*GLOBAL ONE[\s\S]*PROJECT ONE/);
   assert.match(text(changed), /HARNESS TWO[\s\S]*GLOBAL ONE[\s\S]*PROJECT TWO/);
+  const atReload = evidence(reloaded);
+  assert.equal(atReload.fidelity, "reconstructed");
+  assert.match(text(atReload), /HARNESS TWO[\s\S]*GLOBAL ONE[\s\S]*PROJECT TWO/);
+  assert.doesNotMatch(text(atReload), /PROJECT ONE|Extension-authored instructions/);
+  const extensionSection = changed.sections.find(section => section.name === "model_instructions");
+  if (prompts.at(-5).includes(extensionModelInstructions)) {
+    assert.match(extensionSection?.text, /Extension-authored instructions/);
+    assert.equal(extensionSection.revision, undefined);
+  }
   assert.doesNotMatch(text(old), /HARNESS TWO|PROJECT TWO|replaced the instructions/);
   assert.deepEqual([old, changed, evidence(override), evidence(normal)].map(text),
-    [prompts[0], prompts.at(-4), prompts.at(-3), prompts.at(-1)]);
+    [prompts[0], prompts.at(-5), prompts.at(-4), prompts.at(-2)]);
+  assert.match(text(evidence(terminal)), /HARNESS TWO[\s\S]*GLOBAL ONE[\s\S]*PROJECT THREE/);
+  assert.doesNotMatch(text(evidence(terminal)), /PROJECT TWO|temporary override before reload/i);
   assert.equal(evidence(override).sections[0].boundary, "run");
   assert.ok(evidence(override).sections.every(section => loaded.getEntry(section.entryId)));
   assert.equal(evidence(omitted).fidelity, "incomplete");
