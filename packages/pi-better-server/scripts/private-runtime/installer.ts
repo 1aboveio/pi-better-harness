@@ -1,12 +1,15 @@
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { gunzipSync } from "node:zlib";
 import { setTimeout as delay } from "node:timers/promises";
-import { digest, nodeDistribution, stable, validatePayload, validateStaged } from "./format.ts";
+import { digest, localStageIdentity, nodeDistribution, stable, validatePayload, validateStaged } from "./format.ts";
 
 const [work, installRoot, expectedSha, mode, expectedBuildId] = process.argv.slice(2) as [string, string, string, string, string | undefined];
+const callerCleans = process.argv[7] === "--caller-cleans";
+const cleanLocalStage = callerCleans && process.argv[8] === "--clean-local-stage";
+const expectedStage = process.argv[9];
 let lock: string | undefined;
 let acquired = false;
 let ownsWork = false;
@@ -78,6 +81,8 @@ function removeOwned(path: string) {
 }
 
 try {
+  if (cleanLocalStage && (mode !== "online" || !expectedStage || dirname(work) !== installRoot || !basename(work).startsWith(".stage-") ||
+      process.cwd() !== work || localStageIdentity(work) !== expectedStage)) throw new Error("permission: unexpected private stage identity");
   writeFileSync(join(work, "installer.pid"), String(process.pid), { flag: "wx", mode: 0o600 });
   ownsWork = true;
   cancelled();
@@ -195,10 +200,15 @@ try {
   process.stderr.write(`Runtime staging ${code === "ENOSPC" ? "disk space" : code === "EACCES" || code === "EPERM" ? "permission" : "verification/install"}: ${String(error)}\n`);
   process.exitCode = 1;
 } finally {
-  if (candidate) removeOwned(candidate);
+  const sameStage = !cleanLocalStage || (ownsWork && localStageIdentity(work) === expectedStage);
+  if (candidate && sameStage) removeOwned(candidate);
   if (acquired && lock) rmSync(lock, { recursive: true, force: true });
   if (ownsWork) {
-    rmSync(join(work, "installer.pid"), { force: true });
-    if (existsSync(join(work, "cancel")) && process.argv[7] !== "--caller-cleans") removeOwned(work);
+    if (cleanLocalStage) {
+      if (localStageIdentity(work) === expectedStage) rmSync(work, { recursive: true, force: true, maxRetries: 3 });
+    } else {
+      rmSync(join(work, "installer.pid"), { force: true });
+      if (!callerCleans && existsSync(join(work, "cancel"))) removeOwned(work);
+    }
   }
 }

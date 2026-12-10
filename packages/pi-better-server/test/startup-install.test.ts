@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { test, type TestContext } from "node:test";
 import { createServerArtifact, decodeServerArtifact, ownPackageDir, readStagedRuntime } from "../src/startup/artifact.ts";
@@ -426,12 +428,13 @@ test("local staging verifies the cached release without a shell or download", as
   await assert.rejects(stageLocalRuntime(options), /Node executable integrity mismatch/);
 });
 
-function localNodeArchiveFixture(t: TestContext) {
+function localNodeArchiveFixture(t: TestContext, npmScript?: string) {
   const setup = fixture(t);
   const { platform } = setup.artifact.build;
   const distribution = nodeDistribution(platform);
   // Wrap the real test Node to keep the fixture archive small. npm uses the local fixture stub.
   const source = setup.work("archive-source", { wrapNode: true });
+  if (npmScript) writeFileSync(join(source, distribution.npmPath), npmScript);
   const executableSha256 = digest(readFileSync(join(source, distribution.nodePath)));
   renameSync(join(source, "node"), join(source, distribution.directory));
   const archive = join(source, "fixture.tar.gz");
@@ -444,6 +447,88 @@ function localNodeArchiveFixture(t: TestContext) {
   t.after(() => Object.assign(pins, originalPins));
   const cache = join(setup.root, `${distribution.directory}-${archiveSha256}.tar.gz`);
   return { ...setup, pins, distribution, bytes, cache, options: { artifact: setup.artifact, installRoot: setup.root } };
+}
+
+for (const stop of ["caller exit", "cooperative cancellation"] as const) {
+test(`a failed local installer removes its private stage after ${stop}`, { skip: process.platform === "win32", timeout: 20_000 }, async t => {
+  const setup = localNodeArchiveFixture(t, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const fixture = path.resolve(process.cwd(), '../../..');
+    const pidFile = path.join(fixture, 'npm-entered');
+    fs.writeFileSync(pidFile + '.tmp', String(process.pid));
+    fs.renameSync(pidFile + '.tmp', pidFile);
+    const finish = setInterval(() => {
+      if (!fs.existsSync(path.join(fixture, 'finish-npm'))) return;
+      clearInterval(finish);
+      process.stderr.write('fixture dependency fetch failed\\n');
+      process.exitCode = 1;
+    }, 10);
+    setTimeout(() => process.exit(2), 10_000).unref();`);
+  writeFileSync(setup.cache, setup.bytes);
+  const other = join(setup.root, ".stage-unknown");
+  mkdirSync(other);
+  writeFileSync(join(other, "keep"), "unrelated staging work");
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { readFileSync } from 'node:fs';
+    import { NODE_DISTRIBUTIONS } from ${JSON.stringify(new URL("../scripts/private-runtime/format.ts", import.meta.url).href)};
+    import { stageLocalRuntime } from ${JSON.stringify(new URL("../src/startup/stage-local.ts", import.meta.url).href)};
+    const [build, sha256, pins, installRoot, artifactPath] = JSON.parse(process.argv[1]);
+    Object.assign(NODE_DISTRIBUTIONS[build.platform], pins);
+    const controller = new AbortController();
+    process.stdin.on('data', () => controller.abort()).on('end', () => process.exit(0));
+    await stageLocalRuntime({ artifact: { build, sha256, bytes: readFileSync(artifactPath) }, installRoot, signal: controller.signal });
+  `, JSON.stringify([setup.artifact.build, setup.artifact.sha256, setup.pins, setup.root, join(setup.root, "archive-source", "artifact.gz")])],
+  { stdio: ["pipe", "ignore", "pipe"] });
+  const callerExit = once(child, "close");
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += String(chunk); });
+  const finishNpm = () => writeFileSync(join(setup.home, "finish-npm"), "");
+  async function waitFor(condition: () => boolean, description: string) {
+    const deadline = Date.now() + 5_000;
+    while (!condition() && Date.now() < deadline) await delay(20);
+    assert.ok(condition(), `${description}\n${stderr}`);
+  }
+  const entered = join(setup.home, "npm-entered");
+  const lock = join(setup.root, "locks", setup.artifact.build.contentId);
+  try {
+    await waitFor(() => existsSync(entered), "private npm must enter before the caller exits");
+    const { pid, work } = JSON.parse(readFileSync(join(lock, "owner.json"), "utf8"));
+    const npmPid = Number(readFileSync(entered, "utf8"));
+    const installerMarker = join(work, "installer.pid");
+    assert.equal(Number(readFileSync(installerMarker, "utf8")), pid);
+    const cancel = join(work, "cancel");
+    if (stop === "caller exit") {
+      child.stdin.end();
+      assert.deepEqual(await callerExit, [0, null], stderr);
+      assert.equal(existsSync(cancel), false);
+    } else {
+      child.stdin.write("abort\n");
+      await waitFor(() => existsSync(cancel), "the live caller must mark its stage cancelled");
+    }
+    assert.ok(process.kill(pid, 0) && process.kill(npmPid, 0), "private processes must still be alive before npm is released");
+    finishNpm();
+    await waitFor(() => !existsSync(lock) && !existsSync(installerMarker), "installer must finish bounded ownership cleanup");
+    assert.deepEqual(readdirSync(join(setup.root, "releases")), []);
+    assert.equal(readFileSync(join(other, "keep"), "utf8"), "unrelated staging work");
+    await waitFor(() => !existsSync(work), "installer must remove the private stage after failure");
+    await waitFor(() => {
+      const state = spawnSync("/bin/ps", ["-o", "stat=", "-p", `${pid},${npmPid}`], { encoding: "utf8" });
+      if (state.error) throw state.error;
+      // An orphan can briefly remain as a zombie while its adopter reaps it.
+      return !state.stdout.trim().split(/\s+/).some(status => status && !status.startsWith("Z"));
+    }, "installer and npm must both stop");
+    if (stop === "cooperative cancellation") {
+      assert.deepEqual(await callerExit, [1, null], stderr);
+      assert.match(stderr, /AbortError/);
+    }
+  } finally {
+    child.stdin.end();
+    await callerExit;
+    finishNpm();
+    if (existsSync(entered)) await waitFor(() => !existsSync(lock), "fixture installer must release its lock");
+  }
+});
 }
 
 test("local staging uses a verified pinned Node archive before network", async t => {
