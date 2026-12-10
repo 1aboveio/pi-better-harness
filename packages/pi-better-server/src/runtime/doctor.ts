@@ -4,7 +4,7 @@ import { homedir, release, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import { decodeServerArtifact, decodeServerArchive, readPackagedServerArchive, readStagedRuntime } from "../startup/artifact.ts";
+import { decodeServerArchive, readPinnedServerArtifact, readStagedRuntime } from "../startup/artifact.ts";
 import { checkDirectory, checkLocalRuntimeRoot, localRuntimeRootCandidates, probeWindowsRuntimeLayout, RuntimeDirectoryError } from "../startup/stage-local.ts";
 import { digest, nodeDistribution, PINNED_NODE_VERSION } from "../../scripts/private-runtime/format.ts";
 import { releasedManagedPlatforms, runtimeStatus } from "./client.ts";
@@ -193,12 +193,11 @@ export async function collectDoctorReport(options: Options, operations: Operatio
       if (!expected || installed !== expected || pin.build?.serverVersion !== expected || pin.build?.platform !== target) throw new Error("Pin differs");
       phase = "archive";
       let remainingBytes = 32 * mib;
-      const bytes = readPackagedServerArchive(dirname(server), target as RuntimePlatform, path => {
+      const { build } = readPinnedServerArtifact(dirname(server), target as RuntimePlatform, pin, path => {
         const part = readBytes(path, remainingBytes);
         remainingBytes -= part.length;
         return part;
       });
-      const { build } = decodeServerArtifact({ ...pin, bytes });
       pins.set(name, build);
       add(id, "artifact", "pass", "pin-and-archive-verified", "The pinned archive passed the production integrity decoder.",
         { server: build.serverVersion, node: build.nodeVersion, pi: build.piSdkVersion, protocol: build.protocolVersion });

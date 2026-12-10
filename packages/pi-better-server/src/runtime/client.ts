@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { resolveNodeIntegrity, RuntimeCacheUnavailable, selectLocalNodeVersion, stageLocalRuntime } from "../startup/stage-local.ts";
 import { inspectDaemonOwner } from "../daemon-owner.ts";
-import { decodeServerArtifact, readActiveRuntime, readPackagedServerArchive, retargetServerArtifact, serverArchiveVariant } from "../startup/artifact.ts";
+import { readActiveRuntime, readPinnedServerArtifact, retargetServerArtifact, serverArchiveVariant } from "../startup/artifact.ts";
 import { isSupportedManagedNode, PINNED_NODE_VERSION, BUNDLED_NODE_VERSIONS, validateBuild } from "../../scripts/private-runtime/format.ts";
 import type { RuntimePlatform, ServerArtifact, ServerBuild } from "../startup/managed-types.ts";
 import { managedNodeLaunch } from "./node-options.ts";
@@ -185,8 +185,7 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   const readArtifact = (version: string): ServerArtifact => {
     const manifest = JSON.parse(readFileSync(manifestPath(version), "utf8"));
     const serverDir = dirname(createRequire(import.meta.url).resolve("pi-better-server/package.json"));
-    const artifact = { ...manifest, bytes: readPackagedServerArchive(serverDir, platform, readFileSync, version) };
-    decodeServerArtifact(artifact);
+    const artifact = readPinnedServerArtifact(serverDir, platform, manifest, readFileSync, version);
     if (artifact.build.platform !== platform) throw new Error(`Artifact targets ${artifact.build.platform}, expected ${platform}`);
     if (artifact.build.nodeVersion !== version) throw new Error(`Artifact has Node ${artifact.build.nodeVersion}, expected ${version}`);
     return artifact;

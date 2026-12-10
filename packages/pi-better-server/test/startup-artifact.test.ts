@@ -4,7 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { createServerArtifact, createServerArchiveParts, decodeServerArtifact, ownPackageDir, readPackagedServerArchive, readStagedRuntime, serverArchiveVariant } from "../src/startup/artifact.ts";
+import { createServerArtifact, createServerArchiveParts, decodeServerArtifact, ownPackageDir, readPackagedServerArchive, readPinnedServerArtifact, readStagedRuntime, serverArchiveVariant } from "../src/startup/artifact.ts";
 import { digest, isSupportedManagedNode, stable } from "../scripts/private-runtime/format.ts";
 
 test("Pi supplies the extension's TypeBox while the private runtime installs its own", () => {
@@ -85,6 +85,27 @@ test("packaged Node variants share source and bind the selected version into the
     assert.throws(() => createServerArtifact({ packageDir, platform, nodeVersion }), /unsupported platform/);
   }
   assert.throws(() => createServerArtifact({ packageDir, platform, nodeVersion: "22.19.0" }), /Missing or invalid managed Node integrity/);
+});
+
+test("the indexed package rebuilds the pinned runtime and rejects tampered source", t => {
+  const packageDir = fixture(t);
+  const platform = "win32-x64";
+  const { build, bytes, sha256 } = createServerArtifact({ platform, packageDir });
+  const index = join(packageDir, "runtime-artifacts", "source-files.json");
+  const { files } = decodeServerArtifact({ build, bytes, sha256 });
+  mkdirSync(join(packageDir, "runtime-artifacts"));
+  const paths = files.map(file => file.path);
+  writeFileSync(index, JSON.stringify(paths));
+  const pin = { build, source: "package-files" as const };
+  const rebuilt = readPinnedServerArtifact(packageDir, platform, pin);
+  assert.deepEqual(decodeServerArtifact(rebuilt), decodeServerArtifact({ build, bytes, sha256 }));
+
+  writeFileSync(join(packageDir, "src/server.ts"), "export const changed = true;\n");
+  assert.throws(() => readPinnedServerArtifact(packageDir, platform, pin), /source integrity mismatch/);
+  writeFileSync(index, JSON.stringify([...paths, "../outside.ts"]));
+  assert.throws(() => readPinnedServerArtifact(packageDir, platform, pin), /unsafe or duplicate path/);
+  rmSync(index);
+  assert.throws(() => readPinnedServerArtifact(packageDir, platform, pin), { code: "ENOENT" });
 });
 
 test("artifact rejects symlink source and corrupt compressed data", (t) => {

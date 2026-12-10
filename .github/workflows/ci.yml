@@ -349,6 +349,7 @@ jobs:
           }
         env:
           SUITE: ${{ matrix.suite }}
+          PI_SERVER_INDEXED_PACK: "1"
 
       - name: Verify installed startup profiles as an ordinary Windows user
         env:
