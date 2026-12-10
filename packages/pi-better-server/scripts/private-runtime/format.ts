@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { isAbsolute, posix, win32 } from "node:path";
 import type { RuntimePlatform, ServerBuild, StagedRuntime } from "../../src/startup/managed-types.ts";
 
@@ -80,6 +81,14 @@ export function nodeDistribution(platform: RuntimePlatform, version: string = PI
     throw new Error(`Missing or invalid managed Node integrity for ${version} on ${platform}`);
   }
   return { ...paths, archiveSha256: pins.archiveSha256, executableSha256: pins.executableSha256 };
+}
+
+// Bind local installer cleanup to the private directory created by this attempt.
+export function localStageIdentity(path: string): string | undefined {
+  const uid = process.getuid?.();
+  if (uid === undefined) return undefined;
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (stat?.isDirectory() && stat.uid === BigInt(uid) && (stat.mode & 0o077n) === 0n) return `${stat.dev}:${stat.ino}`;
 }
 
 export function digest(value: string | Buffer): string { return createHash("sha256").update(value).digest("hex"); }

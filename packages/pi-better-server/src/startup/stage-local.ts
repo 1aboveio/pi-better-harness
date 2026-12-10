@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:p
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { windowsSystemRoot } from "../runtime/windows-native.ts";
-import { digest, isSupportedManagedNode, knownNodeIntegrity, managedNodeDownload, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
+import { digest, isSupportedManagedNode, knownNodeIntegrity, localStageIdentity, managedNodeDownload, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
 import { decodeServerArtifact } from "./artifact.ts";
 import { download, MAX_DOWNLOAD_BYTES, type StageRuntimeOptions } from "./install.ts";
 import type { RuntimePlatform, ServerBuild, StagedRuntime } from "./managed-types.ts";
@@ -223,9 +223,19 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
   const distribution = nodeDistribution(artifact.build.platform, artifact.build.nodeVersion, artifact.build.nodeIntegrity);
   const finalRoot = join(root, "releases", artifact.build.contentId);
   const work = mkdtempSync(join(root, ".stage-"));
+  const workIdentity = windows ? undefined : localStageIdentity(work);
+  if (!windows && !workIdentity) throw new RuntimeDirectoryError("unsafe-ownership", "permission: unsafe private stage", work);
+  let installerCleans = false;
   const node = join(work, distribution.nodePath);
   // The installer cooperatively cancels at its publication boundary and releases its own lock.
-  const cancel = () => writeFileSync(join(work, "cancel"), "");
+  const cancel = () => {
+    if (workIdentity && localStageIdentity(work) !== workIdentity) return;
+    try { writeFileSync(join(work, "cancel"), ""); }
+    catch (error) {
+      // The installer can finish removing the stage before its caller sees child exit.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  };
   signal?.addEventListener("abort", cancel, { once: true });
   try {
     signal?.throwIfAborted();
@@ -293,7 +303,10 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
     const home = join(work, "home");
     const env = { HOME: home, ...(systemRoot ? { SystemRoot: systemRoot, USERPROFILE: home, TEMP: work, TMP: work } : {}),
       PATH: dirname(node) };
-    const result = await execute(node, [join(work, "installer.ts"), work, root, sha, reuse ? "reuse-only" : "online", artifact.build.contentId, "--caller-cleans"],
+    // A POSIX cold installer can unlink its own executable and outlive this caller.
+    const handoff = !reuse && workIdentity ? ["--clean-local-stage", workIdentity] : [];
+    installerCleans = handoff.length > 0;
+    const result = await execute(node, [join(work, "installer.ts"), work, root, sha, reuse ? "reuse-only" : "online", artifact.build.contentId, "--caller-cleans", ...handoff],
       { cwd: work, env, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }).catch(error => {
         if (windows && ["EPERM", "EACCES"].includes(error.code)) {
           throw new Error(`permission: Windows refused to start the verified runtime in ${root}: ${error.message}`, { cause: error });
@@ -310,6 +323,11 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
     throw error;
   } finally {
     signal?.removeEventListener("abort", cancel);
-    rmSync(work, { recursive: true, force: true, maxRetries: 3 });
+    // Keep the fallback for failed launches and older payloads. A remaining PID marker
+    // means the installer did not relinquish its stage, so leave it for explicit repair.
+    if ((!workIdentity || localStageIdentity(work) === workIdentity) &&
+        (!installerCleans || !lstatSync(join(work, "installer.pid"), { throwIfNoEntry: false }))) {
+      rmSync(work, { recursive: true, force: true, maxRetries: 3 });
+    }
   }
 }
