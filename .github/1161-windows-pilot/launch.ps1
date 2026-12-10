@@ -17,7 +17,7 @@ function Assert-Revision($directory, $commit, $tree) {
     git -C $directory diff --quiet HEAD
     if ($LASTEXITCODE -ne 0) { throw "Modified checkout $directory" }
 }
-Assert-Revision $candidate '03e744aaea02d73e396ff93981ac5fb731e27dc6' '24f6fb7662662e85c0123fa0947a78054c93aa7c'
+Assert-Revision $candidate '6a34b6fa6c4c7e996c12dfe4fadbae39f7d05644' 'fda03bbb09490f180ebe09d6913cfb0d74471f8a'
 $privateLock = 'packages/pi-better-server/scripts/private-runtime/package-lock.json'
 if ((Get-FileHash -LiteralPath "$candidate/$privateLock").Hash.ToLowerInvariant() -ne 'a73c77db3b9069efbd71e39eeae0decd0f413f5578556a0297e458f31454a586') {
     throw 'Committed private runtime lock mismatch.'
