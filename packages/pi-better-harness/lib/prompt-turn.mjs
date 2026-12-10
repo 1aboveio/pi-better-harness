@@ -51,3 +51,25 @@ export function recordedDispatch(records) {
     return { content: structuredClone(next.content) };
   };
 }
+
+export function nativeRecordedDispatch(messages) {
+  const calls = new Map();
+  const records = [];
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      for (const part of message.content) if (part.type === "toolCall") calls.set(part.id, part);
+    }
+    if (message.role !== "toolResult") continue;
+    const call = calls.get(message.toolCallId);
+    if (call?.name === message.toolName) {
+      records.push({ name: call.name, args: call.arguments, content: message.content, isError: message.isError });
+      calls.delete(call.id);
+    }
+  }
+  return (name, args) => {
+    const record = records.find(item => item.name === name && isDeepStrictEqual(item.args, args));
+    if (!record || records.some(item => item.name === name && isDeepStrictEqual(item.args, args) && !isDeepStrictEqual(item, record)))
+      return { reason: "No unambiguous recorded result available at the cutoff" };
+    return { content: structuredClone(record.content), isError: record.isError };
+  };
+}

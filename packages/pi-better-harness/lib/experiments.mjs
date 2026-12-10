@@ -13,9 +13,10 @@ function executionControls(spec, arm) {
   const value = spec.change[arm];
   if (kind === "model" || kind === "effort") {
     controls[kind] = value;
-    return { controls };
+    return { controls, ...(spec.target === "instruction" && { settingOverride: kind }) };
   }
-  return { controls, override: { kind, ...(scope && { scope }), value } };
+  return { controls, override: { kind, ...(scope && { scope }), value,
+    ...(spec.target === "instruction" && { pairedValue: spec.change[arm === "baseline" ? "candidate" : "baseline"] }) } };
 }
 
 function armBudget(spec, signal) {
