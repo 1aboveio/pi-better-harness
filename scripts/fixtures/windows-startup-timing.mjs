@@ -7,8 +7,8 @@ const observer = `globalThis[Symbol.for(${JSON.stringify(key)})]`;
 // Pin the raw LF pack members and the CRLF members packed from the Windows checkout.
 const sources = {
   "runtime-generation/generation.ts": {
-    lf: "910349d91e7c94699152ac78acba3239ba1de36020dd0986548d273c068fa1b0",
-    crlf: "c5200963dc849b8e30349a55b4fa5bd611c5eba2a7eecbc63d653e7f6ffcb7bd",
+    lf: "b4bac3ef8354bab154ed02fbd4c4b2e6a4c3c6e0d638593ddb437473ad9e2fff",
+    crlf: "679992ff8c8291c33757509bc117af9f3ac25d00ba345e709f908e95361fcee6",
   },
   "runtime-generation/index.ts": {
     lf: "d000e5835088eb169d1ce242738a2e5a4ddc175030c8c526594a14bb90d4bbc8",

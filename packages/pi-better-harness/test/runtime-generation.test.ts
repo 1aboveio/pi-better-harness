@@ -32,6 +32,40 @@ function provision(agent: string) {
 
 const readChunk = promisify(read);
 
+test("Windows tree reports a file's ACL before its ctime and preserves walk-order failures", async t => {
+  const agent = mkdtempSync(join(tmpdir(), "generation-acl-order-"));
+  t.after(() => rmSync(agent, { recursive: true, force: true }));
+  const { installed, commit } = provision(agent);
+  const npm = join(agent, "npm"), stale = join(installed, "a"), later = join(installed, "b");
+  writeFileSync(stale, "a");
+  writeFileSync(later, "b");
+  commit();
+  await delay(25);
+  writeFileSync(stale, "a");
+  const committed = lstatSync(join(npm, "node_modules", ".package-lock.json"), { bigint: true });
+  assert.ok(lstatSync(stale, { bigint: true }).ctimeNs > committed.ctimeNs);
+
+  const aclRefusal = new Error("untrusted Allow access mask");
+  const verify = async (unsafe: string) => {
+    const opened = new Map<number, string>();
+    try {
+      return await readWindowsInstalledTree(npm, () => {}, path => {
+        if (path === unsafe) throw aclRefusal;
+        const fd = openSync(path, "r");
+        opened.set(fd, path);
+        return fd;
+      }, undefined, async (...args) => {
+        assert.notEqual(opened.get(args[0]), stale, "Read a file whose ctime is past the lock commit");
+        return readChunk(...args);
+      });
+    } finally {
+      for (const fd of opened.keys()) assert.throws(() => fstatSync(fd), { code: "EBADF" });
+    }
+  };
+  await assert.rejects(verify(stale), error => error === aclRefusal);
+  await assert.rejects(verify(later), /Installed path changed after npm committed .*a$/);
+});
+
 test("Windows tree content reads overlap with bounded buffers and keep the serial digests", async t => {
   const agent = mkdtempSync(join(tmpdir(), "generation-overlap-"));
   t.after(() => rmSync(agent, { recursive: true, force: true }));

@@ -25,7 +25,7 @@ function within(root: string, path: string) {
 type PackageEntry = { version?: string; optional?: boolean; os?: string[]; cpu?: string[]; link?: boolean };
 export type Generation = { root: string; leaseFd: number; bytes: number; reclaimed: string[] };
 type CheckWindowsPath = (path: string, directory: boolean) => void;
-type ContentEntry = { path: string; stamp: string; stat: BigIntStats };
+type ContentEntry = { path: string; stamp: string; stat: BigIntStats; changedAfterCommit?: boolean };
 
 export function isInstalledForegroundGeneration(agent: string, installed: string) {
   const windows = process.platform === "win32" && process.arch === "x64";
@@ -101,16 +101,18 @@ function* inspectInstalledTree(npm: string, checkWindowsPath?: CheckWindowsPath,
   }
   function* visit(path: string, key: string, layout: "modules" | "scope" | "package" | "files"): Generator<ContentEntry> {
     const stat = lstatSync(path, { bigint: true });
+    const readWindowsContent = checkWindowsPath && layout === "files" && stat.isFile();
     if (checkWindowsPath) {
       if (stat.isSymbolicLink() || (stat.isFile() && stat.nlink !== 1n)) throw new Error(`Linked installed runtime path ${path}`);
       // Files get the same ACL check on the descriptor used for the content read.
-      if (!stat.isFile()) checkWindowsPath(path, stat.isDirectory());
+      if (!readWindowsContent) checkWindowsPath(path, stat.isDirectory());
     } else if (stat.uid !== BigInt(process.getuid!()) || (!stat.isSymbolicLink() && (stat.mode & 0o022n))) {
       throw new Error(`Unsafe installed runtime path ${path}`);
     }
     // Rewriting the hidden lock can advance node_modules' ctime. All package
     // entries, including files changed in place, must predate that commit.
-    if (!copy && path !== root && stat.ctimeNs > hiddenLock.stat.ctimeNs) throw new Error(`Installed path changed after npm committed ${path}`);
+    const changedAfterCommit = !copy && path !== root && stat.ctimeNs > hiddenLock.stat.ctimeNs;
+    if (changedAfterCommit && !readWindowsContent) throw new Error(`Installed path changed after npm committed ${path}`);
     hash.update(JSON.stringify([key, stamp(stat)]));
     if (layout === "package") {
       const entry = packages.get(key);
@@ -141,7 +143,7 @@ function* inspectInstalledTree(npm: string, checkWindowsPath?: CheckWindowsPath,
     } else if (!stat.isFile() || layout !== "files") throw new Error(`Unsupported runtime file ${path}`);
     else {
       bytes += Number(stat.size);
-      if (checkWindowsPath) yield { path, stamp: JSON.stringify([key, String(stat.size)]), stat };
+      if (readWindowsContent) yield { path, stamp: JSON.stringify([key, String(stat.size)]), stat, changedAfterCommit };
     }
   }
   yield* visit(root, "node_modules", "modules");
@@ -168,6 +170,8 @@ async function digestFile(entry: ContentEntry, openFile: (path: string) => numbe
   const { path, stat } = entry;
   const fd = openFile(path);
   try {
+    // ACL edits can advance ctime. Preserve the ACL refusal before the lock cutoff.
+    if (entry.changedAfterCommit) throw new Error(`Installed path changed after npm committed ${path}`);
     if (!sameFile(stat, fstatSync(fd, { bigint: true }))) throw new Error(`Installed file changed before reading ${path}`);
     const hash = createHash("sha256");
     let remaining = stat.size;
